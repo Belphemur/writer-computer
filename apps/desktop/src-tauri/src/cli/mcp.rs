@@ -78,6 +78,9 @@ pub struct ToolSpec {
     /// The app shows the card and writes only on approval (`CommandSpec::approves_in_app`): the
     /// backend lets the call through in every mode.
     pub approves_in_app: bool,
+    /// What the call is (`CommandSpec::row`): a read or a search may run without a prompt
+    /// (`agent::tool_table::is_writer_read_tool`).
+    pub kind: registry::Kind,
 }
 
 impl ToolSpec {
@@ -102,6 +105,7 @@ impl From<&CommandSpec> for ToolSpec {
             needs_card: spec.destructive || spec.open_world,
             asks_when: spec.asks_when,
             approves_in_app: spec.approves_in_app,
+            kind: spec.row().kind,
         }
     }
 }
@@ -116,6 +120,7 @@ pub fn tool_of(command: &str) -> ToolSpec {
             needs_card: false,
             asks_when: &[],
             approves_in_app: false,
+            kind: registry::Kind::Other,
         })
 }
 
@@ -793,6 +798,41 @@ mod tests {
         result["content"][0]["text"].as_str().unwrap().to_string()
     }
 
+    /// ADR 2026-12-16: the shell route prints the text the tool returns (one handler), so the
+    /// pane's readers of a result (a run's sections, a marker line) serve both routes. A run's
+    /// timing differs from one run to the next (the first one may install): the status line's
+    /// parenthesised timing is left out.
+    #[test]
+    fn a_run_reads_the_same_by_tool_and_by_shell() {
+        let f = Fixture::new();
+        let env = f.env();
+        let vault = f.vault.path().canonicalize().unwrap();
+        let steady = |text: &str| -> String {
+            let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+            let first = first.split(" (").next().unwrap_or(first);
+            format!("{first}\n{rest}").trim().to_string()
+        };
+        let tool = f.call("run_python", json!({"code": "print('hello')"}));
+        let argv: Vec<String> = [
+            format!("vault={}", vault.display()),
+            "run_python".into(),
+            "code=print('hello')".into(),
+        ]
+        .into();
+        let shell = execute_invocation(&super::super::args::parse(&argv).unwrap(), &vault, &env);
+        if shell.code == EXIT_OK {
+            assert_eq!(tool["isError"], false);
+            assert_eq!(steady(&text_of(&tool)), steady(&shell.stdout));
+        } else {
+            // a machine with no sandbox: the refusal is the same text too
+            assert_eq!(tool["isError"], true);
+            assert_eq!(
+                text_of(&tool),
+                shell.stderr.trim().trim_start_matches("writer: ")
+            );
+        }
+    }
+
     /// ADR 2026-12-15: a tool that reads the index runs inside the app beside the app's own open
     /// index of the same vault (a second connection, as the `writer` process was): two calls at
     /// once both answer.
@@ -1189,6 +1229,7 @@ mod tests {
             needs_card: false,
             asks_when: ASKS,
             approves_in_app: false,
+            kind: registry::Kind::Edit,
         };
         let vectors: [(Value, bool); 8] = [
             (json!({"online": false}), false),

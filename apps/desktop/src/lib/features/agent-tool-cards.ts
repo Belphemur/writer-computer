@@ -56,6 +56,24 @@ export interface AgentToolCardContribution {
    *  Declared here, by the card that answers, because it is the one that knows which commands
    *  can carry it; a command no card names never gets a card from its output. */
   resultCommands?: readonly string[];
+  /** The marker line this feature's results end with (protocol, not content): the agent pane's
+   *  Writer row takes it out of the shown text and puts its facts in the row's footer. */
+  resultMarker?: ResultMarker;
+}
+
+/** One marker line of a tool result (ADR 2026-12-16), read by the feature that writes it. */
+export interface ResultMarker {
+  /** The index of the marker line in `lines` by the feature's own position rule (the skills
+   *  marker: the last marker line, when it reads), `-1` when there is none. Never every line that
+   *  starts like one: a script may print such a line and it stays. */
+  lineOf: (lines: readonly string[]) => number;
+  /** What the line adds to the row's footer: short facts, as label and value. */
+  facts: (line: string) => readonly MarkerFact[];
+}
+
+export interface MarkerFact {
+  label: string;
+  value: string;
 }
 
 export type OwnedAgentToolCard = AgentToolCardContribution & { owner: string };
@@ -110,3 +128,11 @@ function resolved(command: string, c: AgentToolCardContribution): ResolvedToolCa
     waitingLabel: c.waitingLabel ?? "Waiting for you",
   };
 }
+
+/** The markers of the features that are on whose results `command` is: a card's own `commands`
+ *  only. A command a card merely names in `resultCommands` (`run_python`) runs a script, which can
+ *  print any line: its row shows its whole output and no footer, so no script can forge one. */
+export const resultMarkers = (command: string): ResultMarker[] =>
+  agentToolCardContributions
+    .list()
+    .flatMap((c) => (c.resultMarker && c.commands.includes(command) ? [c.resultMarker] : []));

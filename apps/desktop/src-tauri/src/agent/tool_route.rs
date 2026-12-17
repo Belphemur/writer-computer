@@ -241,7 +241,7 @@ pub fn notice(reason: Reason) -> String {
 
 /// One tool as the shell takes it: `writer name key=…`, a verbatim parameter (a script) as `key=-`
 /// with a heredoc. From the registry's own parameters, never written by hand.
-fn shell_form(spec: &CommandSpec) -> Vec<String> {
+pub(crate) fn shell_form(spec: &CommandSpec) -> Vec<String> {
     let required: Vec<&str> = spec
         .params
         .iter()

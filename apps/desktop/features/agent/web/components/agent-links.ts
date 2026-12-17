@@ -28,6 +28,12 @@ export function vaultLinkHandlers(relative: string) {
   return target ? linkHandlers(target) : {};
 }
 
+/** Event props that open a note named like a wikilink (a Writer command's `file=`), resolved
+ *  through the vault index from the active note, like a browser link. */
+export function noteLinkHandlers(name: string) {
+  return linkHandlers(wikiLinkTarget(name, getActiveFilePath));
+}
+
 /** The link target of a vault-relative note at a 1-based line (an inline quote's label): opens
  *  the note and reveals the line, for every gesture. */
 export function vaultLineTarget(relative: string, line: number): LinkTarget | null {

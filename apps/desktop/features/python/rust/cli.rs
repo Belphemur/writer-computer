@@ -15,7 +15,9 @@
 //! This is the glue (parameters, settings, environment); the run is `crate::pysandbox`.
 
 use crate::cli::args::Args;
-use crate::cli::registry::{cmd, p, pvs, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
+use crate::cli::registry::{
+    cmd, p, pvs, row, CommandSpec, Kind, Show, NO_FLAGS, NO_FORMATS, NO_PARAMS,
+};
 use crate::cli::{CliError, Ctx, Env};
 use crate::ipc::client::ClientError;
 use crate::ipc::ErrorCode;
@@ -27,21 +29,27 @@ const FEATURE: Option<&str> = Some("python");
 type Param = crate::cli::registry::ParamSpec;
 
 const CODE: Param = crate::cli::registry::CODE;
-const DEPENDENCIES: Param = p(
-    "dependencies",
-    "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
-);
-const FILES: Param = p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; when Writer's agent runs it, every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; run from a plain terminal it sees the vault and applies nothing; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
+const DEPENDENCIES: Param = Param {
+    show: Some(Show::List),
+    ..p(
+        "dependencies",
+        "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
+    )
+};
+const FILES: Param = Param { show: Some(Show::List), ..p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; when Writer's agent runs it, every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; run from a plain terminal it sees the vault and applies nothing; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=") };
 const TIMEOUT: Param = crate::cli::registry::TIMEOUT;
 /// Implies `online`: an offline script has no network to use a key on.
-const SECRETS: Param = p(
+const SECRETS: Param = Param {
+    show: Some(Show::SecretName),
+    ..p(
     "secrets",
     concat!(
         "names of secrets the user stored in Writer and granted to the agent, one per line (JIRA_TOKEN). ",
         crate::never_sees!(),
         " Writer puts the value in this run's environment (os.environ[\"JIRA_TOKEN\"]) and replaces it with [JIRA_TOKEN] in the output. Use list_secrets for the names. The call asks the user and waits for the answer: approved, it runs in that same call. If it says it is still waiting, do not call again: Writer runs it when they approve and tells you in a message"
     ),
-);
+)
+};
 
 const PARAMS: &[Param] = &[CODE, DEPENDENCIES, FILES, TIMEOUT, SECRETS];
 
@@ -62,6 +70,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         asks_when: &[ONLINE, "secrets"],
         approves_in_app: true,
         note: Some(network_note),
+        row: row(Kind::Execute, "Ran Python", "Running Python").titled(&[]).counted("script", "scripts").reports(),
         ..cmd!(
             "run_python",
             "Python",
@@ -80,6 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         feature: FEATURE,
         agent_only: true,
         gate: Some(sandbox_gate),
+        row: row(Kind::Other, "Listed secrets", "Listing secrets"),
         ..cmd!(
             "list_secrets",
             "Python",
@@ -97,6 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         agent_only: true,
         gate: Some(sandbox_gate),
         shell_forms: &[&["name", "reason"], &["secrets"]],
+        row: row(Kind::Other, "Asked for secret", "Asking for secret").titled(&["name"]).counted("secret request", "secret requests"),
         ..cmd!(
             "ask_user_for_secret",
             "Python",
@@ -116,8 +127,9 @@ pub static COMMANDS: &[CommandSpec] = &[
 const NEVER_SEES: &str = crate::never_sees!();
 
 const ASK_PARAMS: &[Param] = &[
-    pvs("secrets", "JSON list of the secrets to ask for, at most 5: [{\"name\":\"DD_API_KEY\",\"reason\":\"what the script does with it\",\"hint\":\"where the user gets it\"}]. Name capitals, digits and underscores, starting with a letter, like JIRA_TOKEN; the hint is optional. Use it, or name and reason for one"),
-    p("name", "one secret's name, like JIRA_TOKEN (instead of secrets)"),
+    Param { show: Some(Show::Json), ..pvs("secrets", "JSON list of the secrets to ask for, at most 5: [{\"name\":\"DD_API_KEY\",\"reason\":\"what the script does with it\",\"hint\":\"where the user gets it\"}]. Name capitals, digits and underscores, starting with a letter, like JIRA_TOKEN; the hint is optional. Use it, or name and reason for one") },
+
+    Param { show: Some(Show::SecretName), ..p("name", "one secret's name, like JIRA_TOKEN (instead of secrets)") },
     p("reason", "one or two sentences the user reads: what the script does with it (with name)"),
     p("hint", "where the user gets it, such as Atlassian > Account settings > API tokens (with name)"),
 ];

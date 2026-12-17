@@ -9,6 +9,7 @@
  */
 import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
+import { writerCommandOf } from "./tool-kinds";
 import { parse as parseYaml } from "yaml";
 import { embedLine } from "@/lib/attachments";
 import type {
@@ -131,6 +132,9 @@ export type ChatNoteTool = {
   /** A call of another server's tool named like Writer's (ADR 2026-12-15): it stays someone
    *  else's when the note is read back. Absent on Writer's own calls and every other tool. */
   foreign?: true;
+  /** A shell call the backend read as a bare `writer <command>` (ADR 2026-12-16): a reopened chat
+   *  shows the same Writer row. Its arguments capped field by field (`capWriterArgs`). */
+  writerCommand?: { command: string; input: unknown; streamed: string[]; vault?: string };
 };
 
 export type ChatNoteAsk = {
@@ -390,6 +394,28 @@ function parseHeaderTime(s: string): number {
 /** JSON that is safe inside an HTML comment: `<` and `>` become unicode escapes. */
 function commentJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+/** The longest a text argument of a Writer call is kept in the note, by budget: a cut value ends
+ *  with "…" (the cut mark). */
+const WRITER_FIELD_CAPS = [200, 60, 20];
+
+/** A Writer call's arguments for the note: each text value capped in place, so the record keeps
+ *  its fields and a reopened row shows them (ADR 2026-12-16); `capToolInput` when even the
+ *  smallest cap leaves it over the budget. */
+export function capWriterArgs(input: unknown): unknown {
+  const rec = input && typeof input === "object" && !Array.isArray(input) ? input : null;
+  if (!rec) return capToolInput(input);
+  for (const max of WRITER_FIELD_CAPS) {
+    const capped = Object.fromEntries(
+      Object.entries(rec).map(([k, v]) => [
+        k,
+        typeof v === "string" && v.length > max ? `${v.slice(0, max - 1)}…` : v,
+      ]),
+    );
+    if ((JSON.stringify(capped) ?? "").length <= MAX_TOOL_INPUT_CHARS) return capped;
+  }
+  return capToolInput(input);
 }
 
 export function capToolInput(input: unknown): unknown {
@@ -790,7 +816,17 @@ export function foldAssistantEvents(
       }
       case "tool-call-input": {
         const t = tools.get(ev.toolCallId);
-        if (t) t.input = capToolInput(ev.input);
+        if (!t) break;
+        t.input = writerCommandOf(t) ? capWriterArgs(ev.input) : capToolInput(ev.input);
+        if (ev.writerCommand) {
+          const { command, input, streamed, vault } = ev.writerCommand;
+          t.writerCommand = {
+            command,
+            input: capWriterArgs(input),
+            streamed,
+            ...(vault ? { vault } : {}),
+          };
+        }
         break;
       }
       case "tool-call-finished": {

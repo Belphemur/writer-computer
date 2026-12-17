@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { CodeBlock } from "./code-block";
 import {
   Alert02Icon,
   ArrowDown01Icon,
@@ -20,14 +21,13 @@ import {
   executeCode,
   inputJson,
   isEmptyInput,
+  rowSpec,
   toolSpec,
-  toolKind,
   toolRole,
-  toolLabel,
-  writerCommandKind,
   type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
-import { viaShellLabel } from "@features/agent/web/lib/shell-writer";
+import { rowLabel, writerCallOf } from "@features/agent/web/lib/writer-call";
+import { WriterCallBody } from "./writer-row";
 import { blockCard, cardInputOf } from "@features/agent/web/lib/block-card";
 import { selectCardAnswer, useCardAnswers } from "@features/agent/web/stores/card-answers-store";
 import { useChatId } from "@features/agent/web/lib/chat-id-context";
@@ -74,9 +74,6 @@ function StatusIcon({ status }: { status: ToolStatus }) {
   return <Ico icon={icon} className={tone} />;
 }
 
-const MAX_LINES = 2000;
-const HEAD_LINES = 500;
-
 /** A script's result is often JSON: colour it with the same table as its code when it parses. */
 function isJson(text: string): boolean {
   if (text.length > 64 * 1024) return false;
@@ -86,33 +83,6 @@ function isJson(text: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** Code block that shows the first 500 lines of a >2,000 line text with "Show all" (spec 3.5). */
-export function CodeBlock({ text, label }: { text: string; label: string }) {
-  const [all, setAll] = useState(false);
-  const lines = text.split("\n");
-  const cut = !all && lines.length > MAX_LINES;
-  return (
-    <div>
-      <pre
-        aria-label={label}
-        tabIndex={0}
-        className="max-h-64 overflow-auto rounded-md bg-[var(--surface-subtle)] p-2 font-[var(--mono-font)] text-[12px] leading-snug whitespace-pre-wrap break-words text-text-secondary"
-      >
-        {cut ? lines.slice(0, HEAD_LINES).join("\n") : text}
-      </pre>
-      {cut && (
-        <button
-          type="button"
-          onClick={() => setAll(true)}
-          className="mt-1 text-[11px] text-text-muted underline hover:text-text-primary"
-        >
-          Show all {lines.length} lines
-        </button>
-      )}
-    </div>
-  );
 }
 
 export function ToolRow({
@@ -131,19 +101,17 @@ export function ToolRow({
   const running = block.status === "running" || block.status === "waiting";
   const input = isEmptyInput(block.input) ? "" : inputJson(block.input, block.inputText);
   const emptyOutput = toolSpec(block).emptyOutput;
-  // a bare `writer <command>` in the shell is a call of Writer's tool by the other route (the MCP
-  // server is not connected), as the backend read it: shown as that command, with its cards
-  const viaShell = block.writerCommand;
-  const label = viaShell
-    ? viaShellLabel(viaShell, running)
-    : toolLabel(block, block.input, running);
+  // a call of one of Writer's own commands, by its tool or as a bare `writer <command>` in the
+  // shell (the backend read it), is the Writer row: the registry's words and fields
+  const call = writerCallOf(block);
+  const label = rowLabel(block, running);
   // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
   const found = blockCard(block);
   const card = found?.card;
   const answer = useCardAnswers(selectCardAnswer(chatId, found?.waitKey ?? null));
   const cardWaiting = found?.waitKey != null && answer === null;
   const cardInput = cardInputOf(block);
-  const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block);
+  const kind = rowSpec(block).kind;
   const code = toolRole(block) === "codemode" ? executeCode(block.input) : null;
   return (
     <div data-agent-tool data-status={block.status} className={nested ? "pl-4" : undefined}>
@@ -160,7 +128,10 @@ export function ToolRow({
           className="shrink-0 text-text-icon-muted"
         />
         <Ico icon={KIND_ICON[kind]} className="shrink-0 text-text-icon-muted" />
-        <span className="min-w-0 flex-1 truncate font-[var(--mono-font)]" title={label}>
+        <span
+          className={`min-w-0 flex-1 truncate ${call ? "" : "font-[var(--mono-font)]"}`}
+          title={label}
+        >
           {label}
         </span>
         <span className="flex shrink-0 items-center gap-1 text-[11px] text-text-muted">
@@ -172,7 +143,9 @@ export function ToolRow({
       </button>
       {(open || (childrenBlocks?.length ?? 0) > 0) && (
         <div id={bodyId} className="space-y-1.5 px-2 pb-2 pl-8">
+          {open && call && <WriterCallBody block={block} call={call} />}
           {open &&
+            !call &&
             (code ? (
               // Code Mode is JavaScript: colour it with the same code editor styles the diff uses
               <CodeText
@@ -195,6 +168,7 @@ export function ToolRow({
           )}
           {/* a nested call's empty output is not shown, unless its tool has words for it */}
           {open &&
+            !call &&
             block.output !== null &&
             (block.output !== "" || block.parentToolCallId === null || emptyOutput) && (
               <>

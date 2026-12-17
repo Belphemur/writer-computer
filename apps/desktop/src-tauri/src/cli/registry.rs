@@ -5,6 +5,7 @@
 use super::args::Args;
 use super::CliError;
 use super::{cmd_app, cmd_files, cmd_graph, cmd_notes, cmd_query, cmd_skills, mcp, Ctx};
+pub use crate::tool_kind::Kind;
 
 pub type Handler = fn(&Ctx, &Args, &CommandSpec) -> Result<String, CliError>;
 
@@ -32,6 +33,150 @@ pub struct ParamSpec {
     /// ([`CommandSpec::params_in`]). A call that names it anyway still parses: the command itself
     /// refuses it, saying what to send instead (`skill_update`'s `code` and `edits`, ADR 2026-12-16).
     pub shown: Option<fn(&super::Env) -> bool>,
+    /// How its value reads in the agent pane's row of a call ([`Show`]); `None`: by rule
+    /// ([`ParamSpec::show`]).
+    pub show: Option<Show>,
+    /// Plumbing, not something the person reads (a session or call id): the row leaves it out.
+    pub hidden: bool,
+}
+
+/// How a parameter's value reads in the agent pane's row of a call (ADR 2026-12-16 "Show Writer's
+/// own tool calls as readable rows"): one field component per kind on the web, never one per
+/// command. A value that needs something these cannot say gets a new kind here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// Plain text.
+    Text,
+    /// An exact vault-relative file path: a link.
+    Path,
+    /// A file name resolved like a wikilink: a link.
+    Note,
+    /// A search query: quoted in a title.
+    Query,
+    /// Program text, in the code view, coloured as a file with this extension (`py`) when known.
+    Code(Option<&'static str>),
+    /// JSON, or text that may be JSON (decoded once when it parses, else shown as text).
+    Json,
+    /// One item per line (or a JSON list).
+    List,
+    /// Names of stored secrets (never a value).
+    SecretName,
+}
+
+impl Show {
+    /// The word the generated table carries (`writer-commands.json`).
+    pub fn word(self) -> &'static str {
+        match self {
+            Show::Text => "text",
+            Show::Path => "path",
+            Show::Note => "note",
+            Show::Query => "query",
+            Show::Code(_) => "code",
+            Show::Json => "json",
+            Show::List => "list",
+            Show::SecretName => "secret-name",
+        }
+    }
+}
+
+impl ParamSpec {
+    /// How the value reads ([`Show`]): what the parameter sets, else by rule from what it already
+    /// declares: a standard-input parameter is code, a literal one JSON (shown as text when it does
+    /// not parse), any other text.
+    pub fn show(&self) -> Show {
+        self.show.unwrap_or(if self.stdin {
+            Show::Code(None)
+        } else if self.literal {
+            Show::Json
+        } else {
+            Show::Text
+        })
+    }
+}
+
+/// How a call of the command reads in the agent pane (ADR 2026-12-16): its kind, the words of its
+/// title and the parameters whose values complete it. A field left `None` is given by rule
+/// ([`CommandSpec::row`]), so every command reads; `cli::writer_commands` lists the commands that
+/// rely on the rule.
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    pub kind: Option<Kind>,
+    /// "Ran skill", "Searched": the title's words once the call ended.
+    pub past: Option<&'static str>,
+    /// "Running skill", "Searching": while it runs.
+    pub present: Option<&'static str>,
+    /// What a group of such calls counts: ("search", "searches").
+    pub noun: Option<(&'static str, &'static str)>,
+    /// The parameters whose values follow the words, in order (the ones given).
+    pub title: Option<&'static [&'static str]>,
+    /// The result is a run's report (`pysandbox::Report::render`): the row shows its sections.
+    pub report: bool,
+}
+
+/// Every fact of a [`Row`] by rule.
+pub const RULE: Row = Row {
+    kind: None,
+    past: None,
+    present: None,
+    noun: None,
+    title: None,
+    report: false,
+};
+
+/// A row with its kind and words; the title parameters by rule unless [`Row::titled`] sets them.
+pub const fn row(kind: Kind, past: &'static str, present: &'static str) -> Row {
+    Row {
+        kind: Some(kind),
+        past: Some(past),
+        present: Some(present),
+        ..RULE
+    }
+}
+
+/// A row with its words only: the kind and the title parameters by rule.
+pub const fn words(past: &'static str, present: &'static str) -> Row {
+    Row {
+        past: Some(past),
+        present: Some(present),
+        ..RULE
+    }
+}
+
+impl Row {
+    pub const fn titled(self, title: &'static [&'static str]) -> Row {
+        Row {
+            title: Some(title),
+            ..self
+        }
+    }
+
+    pub const fn counted(self, one: &'static str, many: &'static str) -> Row {
+        Row {
+            noun: Some((one, many)),
+            ..self
+        }
+    }
+
+    /// The result is a run's report.
+    pub const fn reports(self) -> Row {
+        Row {
+            report: true,
+            ..self
+        }
+    }
+}
+
+/// A [`Row`] with every fact given (by the command or by rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowFacts {
+    pub kind: Kind,
+    pub past: String,
+    pub present: String,
+    pub noun: (String, String),
+    pub title: Vec<&'static str>,
+    pub report: bool,
+    /// The call opens one file (a sub-agent card counts it as a file read): a read.
+    pub reads_file: bool,
 }
 
 pub struct CommandSpec {
@@ -101,6 +246,8 @@ pub struct CommandSpec {
     /// group is rendered from the parameters' own declarations (a heredoc for a `stdin` one), never
     /// written out; a name that is not a declared parameter fails a test. Empty: the made form.
     pub shell_forms: &'static [&'static [&'static str]],
+    /// How a call reads in the agent pane ([`Row`], [`CommandSpec::row`]).
+    pub row: Row,
 }
 
 thread_local! {
@@ -174,6 +321,48 @@ impl CommandSpec {
     pub fn chat_bound(&self) -> bool {
         self.agent_only || self.secret_param.is_some()
     }
+
+    /// How a call reads ([`Row`]), each fact the command leaves out given by rule from what it
+    /// already declares: the kind an edit for a write and `other` for anything else (a read or a
+    /// search says so: it is what lets a tool run without a prompt, `agent::tool_table`), the
+    /// words "Ran <command>", the noun of its kind ("note" for a read, "search" for a search, else
+    /// "command"), and the title its first required parameter, else its path parameters.
+    pub fn row(&self) -> RowFacts {
+        let r = self.row;
+        let kind = r
+            .kind
+            .unwrap_or(if self.writes { Kind::Edit } else { Kind::Other });
+        let visible = || self.params.iter().filter(|p| !p.hidden);
+        let title = r.title.map(<[_]>::to_vec).unwrap_or_else(|| {
+            match visible().find(|p| p.required && !matches!(p.show(), Show::Code(_))) {
+                Some(p) => vec![p.name],
+                None => visible()
+                    .filter(|p| matches!(p.show(), Show::Path | Show::Note))
+                    .map(|p| p.name)
+                    .collect(),
+            }
+        });
+        RowFacts {
+            kind,
+            past: r
+                .past
+                .map_or_else(|| format!("Ran {}", self.name), str::to_string),
+            present: r
+                .present
+                .map_or_else(|| format!("Running {}", self.name), str::to_string),
+            noun: {
+                let (one, many) = r.noun.unwrap_or(match kind {
+                    Kind::Read => ("note", "notes"),
+                    Kind::Search => ("search", "searches"),
+                    _ => ("command", "commands"),
+                });
+                (one.to_string(), many.to_string())
+            },
+            title,
+            report: r.report,
+            reads_file: kind == Kind::Read,
+        }
+    }
 }
 
 /// Is this argument value "set"? The one definition of every `asks_when` check: absent, null,
@@ -209,6 +398,8 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         literal: false,
         stdin: false,
         shown: None,
+        show: None,
+        hidden: false,
     }
 }
 
@@ -224,6 +415,7 @@ pub(crate) const fn reqt(name: &'static str, desc: &'static str) -> ParamSpec {
 pub(crate) const fn pj(name: &'static str, desc: &'static str) -> ParamSpec {
     ParamSpec {
         verbatim: true,
+        show: Some(Show::Json),
         ..p(name, desc)
     }
 }
@@ -249,6 +441,7 @@ pub(crate) const fn pvs(name: &'static str, desc: &'static str) -> ParamSpec {
 pub(crate) const fn reqj(name: &'static str, desc: &'static str) -> ParamSpec {
     ParamSpec {
         verbatim: true,
+        show: Some(Show::Json),
         ..req(name, desc)
     }
 }
@@ -279,32 +472,63 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         literal: false,
         stdin: false,
         shown: None,
+        show: None,
+        hidden: false,
     }
 }
+
+/// A parameter shown as a path (a link in the row).
+pub(crate) const fn path_param(p: ParamSpec) -> ParamSpec {
+    ParamSpec {
+        show: Some(Show::Path),
+        ..p
+    }
+}
+
+/// Plumbing the row leaves out (a session or call id).
+pub(crate) const fn hidden(p: ParamSpec) -> ParamSpec {
+    ParamSpec { hidden: true, ..p }
+}
+
+/// The query of the two search commands.
+const QUERY: ParamSpec = ParamSpec {
+    show: Some(Show::Query),
+    ..req(
+        "query",
+        "words, \"phrase\", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/",
+    )
+};
 
 /// A Python program run in Writer's sandbox: `run_python`'s `code`, and `skill_update`'s (ADR
 /// 2026-12-16), which is this declaration made optional. One parameter, given the same ways
 /// everywhere: inline, `code=-` (standard input) or `code=@<vault file>` on the shell route.
-pub(crate) const CODE: ParamSpec = reqs(
-    "code",
-    "the script: a whole program, print what you need to see",
-);
+pub(crate) const CODE: ParamSpec = ParamSpec {
+    show: Some(Show::Code(Some("py"))),
+    ..reqs(
+        "code",
+        "the script: a whole program, print what you need to see",
+    )
+};
 /// How long such a program may run (`pysandbox::parse_timeout`, the one parser of it).
 pub(crate) const TIMEOUT: ParamSpec = p(
     "timeout",
     "seconds the script may run, default 30, at most 300",
 );
-pub(crate) const FILE: ParamSpec = p(
-    "file",
-    "file name, resolved like a wikilink (no folder, no extension)",
-);
+pub(crate) const FILE: ParamSpec = ParamSpec {
+    show: Some(Show::Note),
+    ..p(
+        "file",
+        "file name, resolved like a wikilink (no folder, no extension)",
+    )
+};
 /// The `archived` flag of the commands that list or search files: they leave out the archive
 /// folder (`crate::archive`) unless it is set. The one description the agent reads.
 pub(crate) const ARCHIVED: (&str, &str) = (
     "archived",
     "also include files in the archive folder (left out by default); use it when the user asks about archived or old projects",
 );
-pub(crate) const PATH: ParamSpec = p("path", "exact vault-relative path, e.g. folder/note.md");
+pub(crate) const PATH: ParamSpec =
+    path_param(p("path", "exact vault-relative path, e.g. folder/note.md"));
 
 const RELOCATE_FLAGS: &[(&str, &str)] = &[
     (
@@ -375,6 +599,7 @@ macro_rules! cmd {
             agent_only: false,
             approves_in_app: false,
             shell_forms: &[],
+            row: $crate::cli::registry::RULE,
         }
     };
 }
@@ -385,7 +610,9 @@ const SCORE_HELP: &str = "add score 0-1 (1 = best of this query) and match kind"
 
 pub static COMMANDS: &[CommandSpec] = &[
     // Vault
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Read, "Read vault info", "Reading vault info"),
+        ..cmd!(
         "vault",
         "Vault",
         "Show the current vault (one value with info=)",
@@ -395,8 +622,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_files::vault
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Read, "Listed vaults", "Listing vaults"),
+        ..cmd!(
         "vaults",
         "Vault",
         "List the vaults Writer knows (recent workspaces)",
@@ -409,9 +639,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_files::vaults
-    ),
+    )
+    },
     // Files and folders
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Search, "Listed files", "Listing files").titled(&["folder", "ext"]),
+        ..cmd!(
         "files",
         "Files",
         "List files",
@@ -424,8 +657,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_files::files
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Read, "Looked up", "Looking up"),
+        ..cmd!(
         "file",
         "Files",
         "Show information about a file",
@@ -435,8 +671,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_files::file
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed folders", "Listing folders").titled(&["folder"]),
+        ..cmd!(
         "folders",
         "Files",
         "List folders",
@@ -446,8 +685,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_files::folders
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Read, "Looked up folder", "Looking up folder"),
+        ..cmd!(
         "folder",
         "Files",
         "Show information about a folder",
@@ -460,9 +702,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_files::folder
-    ),
+    )
+    },
     // Content
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Read, "Read", "Reading").counted("note", "notes"),
+        ..cmd!(
         "read",
         "Content",
         "Print a file's contents",
@@ -472,16 +717,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_notes::read
-    ),
+    )
+    },
     CommandSpec {
         asks_when: &["overwrite"],
+        row: row(Kind::Edit, "Created", "Creating").titled(&["name", "path"]).counted("note", "notes"),
         ..cmd!(
         "create",
         "Content",
         "Create a note",
         &[
             p("name", "note name (default Untitled)"),
-            p("path", "exact path"),
+            path_param(p("path", "exact path")),
             p("content", "initial text"),
             p("template", "note whose text is the starting content")
         ],
@@ -496,7 +743,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         cmd_notes::create
     )
     },
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Edit, "Appended to", "Appending to").titled(&["file", "path"]).counted("note", "notes"),
+        ..cmd!(
         "append",
         "Content",
         "Append text to a file",
@@ -514,8 +763,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         writes,
         cmd_notes::append
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Edit, "Prepended to", "Prepending to").titled(&["file", "path"]).counted("note", "notes"),
+        ..cmd!(
         "prepend",
         "Content",
         "Insert text after the frontmatter",
@@ -530,8 +782,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         writes,
         cmd_notes::prepend
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Edit, "Moved", "Moving").titled(&["file", "path", "to", "name"]).counted("move", "moves"),
+        ..cmd!(
         "move",
         "Content",
         "Move and/or rename a file and update links to it",
@@ -550,8 +805,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         destroys,
         cmd_notes::mv
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Edit, "Title of", "Title of").titled(&["file", "path", "set"]),
+        ..cmd!(
         "title",
         "Content",
         "Show, set or clear a note's display title (the title property); the file is not renamed",
@@ -582,8 +840,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         writes,
         cmd_notes::title
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Edit, "Deleted", "Deleting").counted("deletion", "deletions"),
+        ..cmd!(
         "delete",
         "Content",
         "Move a file to the trash",
@@ -593,19 +854,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         destroys,
         cmd_notes::delete
-    ),
+    )
+    },
     // Search
     CommandSpec {
         mcp_default_flags: &["score"],
+        row: row(Kind::Search, "Searched", "Searching").titled(&["query", "path"]).counted("search", "searches"),
         ..cmd!(
         "search",
         "Search",
         "List files whose text or name matches a query, best match first",
         &[
-            req(
-                "query",
-                "words, \"phrase\", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/"
-            ),
+            QUERY,
             p("path", "limit to this folder"),
             p("limit", "maximum number of files"),
             p("format", "text | json")
@@ -624,15 +884,13 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         mcp_default_flags: &["score"],
+        row: row(Kind::Search, "Searched", "Searching").titled(&["query", "path"]).counted("search", "searches"),
         ..cmd!(
         "search:context",
         "Search",
         "Matching lines as path:line: text, best file first",
         &[
-            req(
-                "query",
-                "words, \"phrase\", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/"
-            ),
+            QUERY,
             p("path", "limit to this folder"),
             p("limit", "maximum number of lines"),
             p("format", "text | json")
@@ -649,7 +907,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     )
     },
     // Properties
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Search, "Listed properties", "Listing properties").titled(&["file", "path", "name"]),
+        ..cmd!(
         "properties",
         "Properties",
         "List properties (of one file, or the vault with counts)",
@@ -669,8 +929,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("yaml"),
         reads,
         cmd_query::properties
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Edit, "Set", "Setting").titled(&["name", "file", "path"]).counted("property", "properties"),
+        ..cmd!(
         "property:set",
         "Properties",
         "Set a property in a note's frontmatter",
@@ -692,8 +955,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         writes,
         cmd_query::property_set
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Read property", "Reading property").titled(&["name", "file", "path"]).counted("property", "properties"),
+        ..cmd!(
         "property:read",
         "Properties",
         "Print a property value (a list one item per line); format=json prints the value as JSON (text in quotes, numbers, true/false, arrays, objects), what property:set value= takes back, except a list holding maps or lists, which it refuses",
@@ -708,8 +974,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_query::property_read
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Edit, "Removed property", "Removing property").titled(&["name", "file", "path"]).counted("property", "properties"),
+        ..cmd!(
         "property:remove",
         "Properties",
         "Remove a property",
@@ -723,9 +992,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         writes,
         cmd_query::property_remove
-    ),
+    )
+    },
     // Tags
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Search, "Listed tags", "Listing tags").titled(&["file", "path"]),
+        ..cmd!(
         "tags",
         "Tags",
         "List tags",
@@ -743,8 +1015,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("tsv"),
         reads,
         cmd_query::tags
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Looked up tag", "Looking up tag"),
+        ..cmd!(
         "tag",
         "Tags",
         "Show a tag",
@@ -757,9 +1032,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_query::tag
-    ),
+    )
+    },
     // Tasks
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Search, "Listed tasks", "Listing tasks").titled(&["file", "path", "filter"]),
+        ..cmd!(
         "tasks",
         "Tasks",
         "List tasks (filter= takes a Bases expression over task rows)",
@@ -786,9 +1064,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_query::tasks
-    ),
+    )
+    },
     // Graph (SPECs/note-graph-spec.md 8.1)
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Search, "Found neighbors of", "Finding neighbors of"),
+        ..cmd!(
         "graph:neighbors",
         "Graph",
         "Notes within a few links of a note, with how each is reached",
@@ -807,14 +1088,23 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::neighbors
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Found a path", "Finding a path").titled(&["from", "to"]),
+        ..cmd!(
         "graph:path",
         "Graph",
         "The shortest chain of links between two notes",
         &[
-            req("from", "start note, resolved like a wikilink"),
-            req("to", "end note"),
+            ParamSpec {
+                show: Some(Show::Note),
+                ..req("from", "start note, resolved like a wikilink")
+            },
+            ParamSpec {
+                show: Some(Show::Note),
+                ..req("to", "end note")
+            },
             p("maxdepth", "most links to follow (default 6)"),
             p("format", "text | json | tsv")
         ],
@@ -823,8 +1113,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::path
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed relationships", "Listing relationships").titled(&["file", "path", "label"]),
+        ..cmd!(
         "graph:relationships",
         "Graph",
         "Property links (manager: [[X]]); with no file or label, the property names in use",
@@ -839,8 +1132,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::relationships
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Found backlinks of", "Finding backlinks of"),
+        ..cmd!(
         "graph:backlinks",
         "Graph",
         "Notes linking to a note, with kind, property, section and optionally the line",
@@ -858,8 +1154,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::backlinks
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Found notes related to", "Finding notes related to"),
+        ..cmd!(
         "graph:related",
         "Graph",
         "Notes not linked to a note but sharing linked notes with it",
@@ -874,8 +1173,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::related
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed hubs", "Listing hubs"),
+        ..cmd!(
         "graph:hubs",
         "Graph",
         "The most linked notes",
@@ -888,8 +1190,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::hubs
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed note groups", "Listing note groups"),
+        ..cmd!(
         "graph:components",
         "Graph",
         "Groups of connected notes, largest first, with one example each",
@@ -902,8 +1207,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::components
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed orphans", "Listing orphans"),
+        ..cmd!(
         "graph:orphans",
         "Graph",
         "Notes with no link in or out",
@@ -916,8 +1224,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::orphans
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed dead ends", "Listing dead ends"),
+        ..cmd!(
         "graph:deadends",
         "Graph",
         "Notes with no outgoing link",
@@ -927,8 +1238,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::deadends
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed unresolved links", "Listing unresolved links"),
+        ..cmd!(
         "graph:unresolved",
         "Graph",
         "Links that match no file, with how many and which notes hold them",
@@ -938,9 +1252,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_graph::unresolved
-    ),
+    )
+    },
     // Structure
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Read, "Read outline of", "Reading outline of"),
+        ..cmd!(
         "outline",
         "Structure",
         "Headings of a file",
@@ -950,8 +1267,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("tree"),
         reads,
         cmd_query::outline
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Read, "Counted words in", "Counting words in"),
+        ..cmd!(
         "wordcount",
         "Structure",
         "Words and characters of a file",
@@ -961,9 +1281,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         reads,
         cmd_query::wordcount
-    ),
+    )
+    },
     // The running app (over the local socket, `ipc/`)
-    cmd!(
+    CommandSpec {
+        row: row(Kind::Read, "Checked Writer", "Checking Writer"),
+        ..cmd!(
         "status",
         "App",
         "Show whether Writer is running, its version and the open vaults",
@@ -973,8 +1296,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_app::status
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Other, "Opened", "Opening"),
+        ..cmd!(
         "open",
         "App",
         "Open a file in the vault's Writer window",
@@ -992,8 +1318,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         writes,
         cmd_app::open
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Other, "Revealed", "Revealing"),
+        ..cmd!(
         "reveal",
         "App",
         "Reveal a file or folder in the sidebar of the vault's Writer window",
@@ -1003,8 +1332,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         writes,
         cmd_app::reveal
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Read, "Checked the active tab", "Checking the active tab"),
+        ..cmd!(
         "active",
         "App",
         "Show the active tab of the vault's Writer window: path, kind and line (never its text)",
@@ -1014,7 +1346,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_app::active
-    ),
+    )
+    },
     // Skills
     cmd!(
         "skills:sync",
@@ -1056,8 +1389,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Run one tool of the agent with its arguments as a JSON object, for a backend plugin that serves it (one vault; not a tool itself)",
         &[
             req("name", "the tool's name, like skill_run"),
-            req("session", "the backend's session id the call is made in (set by Writer's plugin; the app maps it to the chat)"),
-            req("call", "the id of the tool call the plugin is running (set by Writer's plugin; the app serves it once, while it runs)"),
+            hidden(req("session", "the backend's session id the call is made in (set by Writer's plugin; the app maps it to the chat)")),
+            hidden(req("call", "the id of the tool call the plugin is running (set by Writer's plugin; the app serves it once, while it runs)")),
             reqj("arguments", "the tool's arguments as one JSON object, or - for standard input"),
         ],
         NO_FLAGS,

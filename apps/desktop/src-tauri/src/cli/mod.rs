@@ -33,6 +33,7 @@ mod shell_gate;
 #[cfg(test)]
 mod skill_doc;
 pub mod vault;
+pub mod writer_commands;
 
 #[cfg(test)]
 mod route_tests;

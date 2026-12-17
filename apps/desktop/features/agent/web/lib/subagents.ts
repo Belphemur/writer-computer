@@ -16,7 +16,6 @@ import { roleLabelOf, roleOf } from "./agent-roles";
 import {
   readsFile,
   toolKind,
-  toolLabel,
   toolRole,
   primaryArg,
   asRecord,
@@ -24,6 +23,7 @@ import {
   truncate,
 } from "./tool-kinds";
 import type { Block, Chat, SubagentMeta, SubagentResume, ToolBlock, Turn } from "./transcript";
+import { rowLabel, writerCallOf } from "./writer-call";
 
 /** A launch call: the tool that starts a sub-agent (`Agent`, `Task`), or one that resumes an ended
  *  one (`SendMessage`, role `resume`), by the tools registry. */
@@ -104,7 +104,8 @@ export function subagentCounts(children: readonly Block[]): SubagentCounts {
   const read = new Set<string>();
   for (const t of tools) {
     if (!readsFile(t)) continue;
-    const rec = asRecord(t.input);
+    // a Writer read by either route names its file in its arguments
+    const rec = writerCallOf(t)?.args ?? asRecord(t.input);
     const path = rec?.file_path ?? rec?.path;
     read.add(typeof path === "string" ? path : t.id);
   }
@@ -156,7 +157,7 @@ export function subagentSummary(run: SubagentSegmentData): string {
 export function subagentActivity(run: SubagentSegmentData): string {
   const last = run.children[run.children.length - 1];
   if (!last) return "";
-  if (last.kind === "tool") return toolLabel(last, last.input, last.status === "running");
+  if (last.kind === "tool") return rowLabel(last, last.status === "running");
   if (last.kind === "thinking") return "Thinking…";
   if (last.kind === "text") return truncate(firstLine(last.text), 120);
   return "";

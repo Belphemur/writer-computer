@@ -15,7 +15,7 @@ import {
   toolRole,
 } from "@features/agent/web/lib/tool-kinds";
 import { Ico } from "./agent-icon";
-import { CodeBlock } from "./tool-row";
+import { CodeBlock } from "./code-block";
 
 /** What approving any shell command means, whichever backend runs it. */
 const SHELL_WARNING = "Runs with your full account rights.";

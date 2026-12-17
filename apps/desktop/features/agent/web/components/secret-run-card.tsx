@@ -14,7 +14,7 @@ import { SplitButton } from "@/components/split-button";
 import type { SecretRunAnswer } from "@features/agent/web/lib/events";
 import { inputJson } from "@features/agent/web/lib/tool-kinds";
 import { Ico } from "./agent-icon";
-import { CodeBlock } from "./tool-row";
+import { CodeBlock } from "./code-block";
 
 const BUTTON =
   "rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50";

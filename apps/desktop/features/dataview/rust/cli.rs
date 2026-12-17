@@ -4,10 +4,11 @@
 //! (`cli::feature_off`) answers "turned off" while `features.dataview.enabled` is false.
 
 use crate::cli::cmd_dql;
-use crate::cli::registry::{cmd, p, CommandSpec, FILE, NO_FLAGS, PATH};
+use crate::cli::registry::{cmd, p, row, CommandSpec, Kind, FILE, NO_FLAGS, PATH};
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec {
     feature: Some("dataview"),
+    row: row(Kind::Search, "Queried Dataview", "Querying Dataview").titled(&[]),
     ..cmd!(
         "dql",
         "Dataview",

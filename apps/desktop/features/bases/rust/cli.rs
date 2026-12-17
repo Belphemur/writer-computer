@@ -4,7 +4,9 @@
 //! (`cli::feature_off`) answers "turned off" while `features.bases.enabled` is false.
 
 use crate::cli::cmd_bases;
-use crate::cli::registry::{cmd, p, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, NO_PARAMS, PATH};
+use crate::cli::registry::{
+    cmd, p, row, CommandSpec, Kind, FILE, NO_FLAGS, NO_FORMATS, NO_PARAMS, PATH,
+};
 
 /// Every command here is `Some("bases")`: one place names the feature.
 const FEATURE: Option<&str> = Some("bases");
@@ -12,6 +14,7 @@ const FEATURE: Option<&str> = Some("bases");
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        row: row(Kind::Search, "Listed bases", "Listing bases"),
         ..cmd!(
             "bases",
             "Bases",
@@ -26,6 +29,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: row(Kind::Search, "Listed views of", "Listing views of"),
         ..cmd!(
             "base:views",
             "Bases",
@@ -40,6 +44,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: row(Kind::Edit, "Created a note in", "Creating a note in")
+            .titled(&["file", "path", "view", "name"])
+            .counted("note", "notes"),
         ..cmd!(
             "base:create",
             "Bases",
@@ -63,6 +70,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: row(Kind::Search, "Queried", "Querying").titled(&["file", "path", "view"]),
         ..cmd!(
             "base:query",
             "Bases",

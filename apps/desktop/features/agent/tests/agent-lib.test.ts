@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vite-plus/test";
+import writerCommands from "@shared/agent-tools/writer-commands.json";
 import { contextRefLabel, estimateTokens } from "@features/agent/web/lib/context-text";
 import { createEventPump } from "@features/agent/web/lib/client";
 import type { AgentEvent, AgentEventEnvelope } from "@features/agent/web/lib/events";
@@ -31,8 +32,9 @@ describe("tool kinds", () => {
     expect(toolKind("mcp__writer__search")).toBe("search");
     expect(toolKind("mcp__writer__graph_backlinks")).toBe("search");
     expect(toolKind("mcp__writer__read")).toBe("read");
-    // a write tool and another server's tool take the generic row
-    expect(toolKind("mcp__writer__create")).toBe("other");
+    // a write is an edit by the registry's kind (ADR 2026-12-16), another server's tool the generic row
+    expect(toolKind("mcp__writer__create")).toBe("edit");
+    expect(toolKind("mcp__other__create")).toBe("other");
     expect(toolLabel("mcp__writer__search", { query: "pricing" }, false)).toBe("Searched pricing");
     expect(toolLabel("mcp__writer__read", { file: "a/note.md" }, true)).toBe("Reading note.md");
     // rows of old chats keep their rendering
@@ -85,6 +87,61 @@ describe("tool kinds", () => {
     expect(permissionSummary({ ...base, tool: "WebFetch", input: { url: "https://x.test" } })).toBe(
       "The agent wants to use WebFetch: https://x.test",
     );
+    // a Writer write has the registry's kind `edit`, but the card still says the use of its tool
+    // (ADR 2026-12-16: approval cards unchanged), never "edit" for a delete
+    expect(
+      permissionSummary({ ...base, tool: "mcp__writer__delete", input: { path: "Plan.md" } }),
+    ).toBe("The agent wants to use mcp__writer__delete: Plan.md");
+  });
+
+  // ADR 2026-12-16: the permission card reads exactly as before the registry described Writer's
+  // calls. The old hand-written classes (`writer-mcp.json`, deleted) are frozen here as the
+  // reference: every Writer tool they did not name read as the fallback, and still does.
+  it("words a Writer tool's permission as before the registry described it", () => {
+    const OLD_CLASSES: [RegExp, string, string[]][] = [
+      [
+        /^(search|search_context|files|folders|tags?|tasks|graph_.+|bases?(_.+)?|dql|properties|property_read)$/,
+        "search",
+        ["query", "file", "path", "name", "tag", "format"],
+      ],
+      [/^(read|file|folder|outline|wordcount|active|status|vaults?)$/, "read", ["file", "path"]],
+      [/^run_python$/, "execute", ["files", "dependencies"]],
+    ];
+    const FALLBACK = ["description", "query", "path", "file_path", "command", "url"];
+    const input = { path: "p.md", name: "n", file: "f", query: "q", description: "d" };
+    const base = {
+      requestId: "r",
+      toolCallId: null,
+      displayName: null,
+      description: null,
+      decisionReason: null,
+      suggestions: [],
+      input,
+    };
+    const tools = Object.values(writerCommands.commands).flatMap((c) =>
+      "tool" in c && c.tool ? [{ tool: c.tool, kind: c.kind }] : [],
+    );
+    expect(tools.length).toBeGreaterThan(50);
+    const fallbackArg = FALLBACK.map((k) => (input as Record<string, string>)[k]).find(Boolean);
+    for (const { tool, kind } of tools) {
+      const name = `mcp__writer__${tool}`;
+      const now = permissionSummary({ ...base, tool: name });
+      const cls = OLD_CLASSES.find(([re]) => re.test(tool));
+      const asFallback = `The agent wants to use ${name}: ${fallbackArg}`;
+      if (!cls) {
+        expect(now, tool).toBe(asFallback);
+        continue;
+      }
+      // a tool the old classes named never raises this card: reads and searches run without a
+      // prompt (Rust pins that set, `writer_commands_the_read_tools_are_the_ones_they_were`) and
+      // run_python is approved by Writer's own card; base_create (a write the old regex took for a
+      // search) is the one that asks, and now reads as every other write
+      if (tool === "base_create") {
+        expect(now).toBe(asFallback);
+        continue;
+      }
+      expect(kind === "search" || kind === "read" || tool === "run_python", tool).toBe(true);
+    }
   });
 });
 
