@@ -265,12 +265,23 @@ impl TempRoot {
         scan
     }
 
+    /// A run may `chmod` the folder's root where the sandbox does not forbid it (bubblewrap,
+    /// Landlock): locked, the look could not open it and no run could have it. The folder is
+    /// Writer's own and was just found to be the one it made, so its owner mode is put back.
+    fn unlock_root(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(&self.dir).is_ok_and(|m| m.permissions().mode() & 0o700 != 0o700) {
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+
     /// Is there room in the folder for a run? See [`check_room`]; the folder must be
     /// [`intact`](Self::intact) first, else the run is refused with a line saying so.
     pub fn check_room(&self) -> Result<Room, String> {
         if !self.intact() {
             return Err(REPLACED.into());
         }
+        self.unlock_root();
         check_room(&self.dir)
     }
 }

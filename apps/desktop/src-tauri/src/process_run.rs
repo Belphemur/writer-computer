@@ -60,6 +60,78 @@ pub struct RunOptions {
     pub on_unswept: Option<UnsweptHook>,
 }
 
+/// The sweep of a run's processes, where the system has one: macOS. Elsewhere there is none (an
+/// uninhabited type, never started), so the run loop is the same on every system.
+#[cfg(target_os = "macos")]
+mod os_sweep {
+    use super::*;
+    use std::sync::Arc;
+    pub type Sweeper = sweep::Sweep;
+
+    /// The run's mark, which every process of its tree inherits (set in `cmd`'s environment).
+    pub fn mark(cmd: &mut Command, opts: &RunOptions) -> Option<String> {
+        opts.kill_group_on_exit.then(|| {
+            let mark = uuid::Uuid::new_v4().simple().to_string();
+            cmd.env(sweep::MARK_ENV, &mark);
+            mark
+        })
+    }
+
+    pub fn start(
+        child: &ScopedChild,
+        mark: Option<String>,
+        unswept: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Sweeper> {
+        use std::os::fd::AsRawFd;
+        let mark = mark?;
+        let outputs: Vec<i32> = [
+            child.stdout_fd().map(|f| f.as_raw_fd()),
+            child.stderr_fd().map(|f| f.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Some(sweep::Sweep::new(
+            Arc::new(crate::ipc::peer::SystemProcesses),
+            mark,
+            child.id(),
+            &outputs,
+            unswept,
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod os_sweep {
+    use super::*;
+    use std::sync::Arc;
+
+    /// No sweep on this system: never made.
+    pub enum Sweeper {}
+
+    impl Sweeper {
+        pub fn poll(&mut self) {
+            match *self {}
+        }
+        pub fn finish(&mut self) -> bool {
+            match *self {}
+        }
+    }
+
+    pub fn mark(_: &mut Command, _: &RunOptions) -> Option<String> {
+        None
+    }
+
+    /// The hook is the sweep's to call, and there is no sweep: it is never called here.
+    pub fn start(
+        _: &ScopedChild,
+        _: Option<String>,
+        _unswept: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Sweeper> {
+        None
+    }
+}
+
 /// A callback for [`RunOptions::on_unswept`].
 #[derive(Clone)]
 pub struct UnsweptHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
@@ -240,12 +312,7 @@ pub fn run_to_end(
         cmd.stdin(Stdio::piped());
     }
     // the run's mark: every process of its tree inherits it (`sweep`)
-    #[cfg(target_os = "macos")]
-    let mark = uuid::Uuid::new_v4().simple().to_string();
-    #[cfg(target_os = "macos")]
-    if opts.kill_group_on_exit {
-        cmd.env(sweep::MARK_ENV, &mark);
-    }
+    let mark = os_sweep::mark(&mut cmd, opts);
     let mut child: ScopedChild = match spawner.process(&mut cmd) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(RunError::Absent),
@@ -256,25 +323,9 @@ pub fn run_to_end(
         hook(child.id());
     }
     // no process of the run survives its end (macOS: `sweep`; bubblewrap's PID namespace ends
-    // with the run, Landlock alone gets the group kill)
-    #[cfg(target_os = "macos")]
-    let mut sweep = opts.kill_group_on_exit.then(|| {
-        use std::os::fd::AsRawFd;
-        let outputs: Vec<i32> = [
-            child.stdout_fd().map(|f| f.as_raw_fd()),
-            child.stderr_fd().map(|f| f.as_raw_fd()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        sweep::Sweep::new(
-            std::sync::Arc::new(crate::ipc::peer::SystemProcesses),
-            mark.clone(),
-            child.id(),
-            &outputs,
-            opts.on_unswept.as_ref().map(|h| h.0.clone()),
-        )
-    });
+    // with the run, Landlock alone gets the group kill): the same steps on every system, the
+    // sweep itself exists on macOS only (`os_sweep`)
+    let mut sweep = os_sweep::start(&child, mark, opts.on_unswept.as_ref().map(|h| h.0.clone()));
     if let (Some(text), Some(mut si)) = (opts.stdin.clone(), child.take_stdin()) {
         // on a thread: a child that never reads must not outlive the timeout; one that exits
         // early closes the pipe and its exit status tells the story
@@ -314,10 +365,8 @@ pub fn run_to_end(
     // only where something is polled (macOS, a run that is swept) the wait is short
     let sweeping = cfg!(target_os = "macos") && opts.kill_group_on_exit;
     let mut timed_out = false;
-    #[cfg(target_os = "macos")]
     let mut last_poll = Instant::now();
     let status = loop {
-        #[cfg(target_os = "macos")]
         if let Some(s) = sweep.as_mut() {
             if last_poll.elapsed() >= Duration::from_millis(2) {
                 s.poll();
@@ -345,7 +394,6 @@ pub fn run_to_end(
         // (a run swept at its end is looked at every couple of milliseconds)
         std::thread::sleep(Duration::from_millis(if sweeping { 2 } else { 10 }));
     };
-    #[cfg(target_os = "macos")]
     if let Some(s) = sweep.as_mut() {
         s.finish();
     }

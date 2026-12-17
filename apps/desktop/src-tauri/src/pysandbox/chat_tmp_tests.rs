@@ -640,7 +640,7 @@ attempt("rename", lambda: os.rename(os.path.join(t, "a"), os.path.join(t, "b")))
 attempt("link", lambda: os.symlink({outside:?}, os.path.join(t, "k")))
 attempt("link-below", lambda: os.symlink({outside:?}, os.path.join(t, "d", "k")))
 home = os.path.expanduser("~")
-os.symlink({outside:?}, os.path.join(home, "made-outside"))
+attempt("setup-link", lambda: os.symlink({outside:?}, os.path.join(home, "made-outside")))
 attempt("link-moved-in", lambda: os.rename(os.path.join(home, "made-outside"), os.path.join(t, "moved")))
 # the folder itself: not removed (emptied first, so only the folder's own rule can stop it), not
 # replaced by a link, not renamed, not locked
@@ -653,17 +653,23 @@ def replace():
     os.symlink({outside:?}, t)
 attempt("rmdir-root", replace)
 attempt("rename-root", lambda: os.rename(t, t + "-moved"))
-attempt("chmod-root", lambda: os.chmod(t, 0))
 # a folder that holds a link, moved in: a folder's vnode is no link's, so a profile cannot tell
-os.makedirs(os.path.join(home, "pack"), exist_ok=True)
-os.symlink({outside:?}, os.path.join(home, "pack", "inner"))
+def setup_pack():
+    os.makedirs(os.path.join(home, "pack"), exist_ok=True)
+    os.symlink({outside:?}, os.path.join(home, "pack", "inner"))
+attempt("setup-pack", setup_pack)
 attempt("folder-with-link-moved-in", lambda: os.rename(os.path.join(home, "pack"), os.path.join(t, "pack")))
 # what the moved folder's link leads to is not read by a run (the sandbox, not the folder's rule)
 attempt("read-through-moved-link", lambda: os.listdir(os.path.join(t, "pack", "inner")))
 # a hard link into the folder, of a file of a folder the run may write
-open(os.path.join(home, "hl-src"), "w").write("x")
+attempt("setup-hl", lambda: open(os.path.join(home, "hl-src"), "w").write("x"))
 attempt("hard-link-in", lambda: os.link(os.path.join(home, "hl-src"), os.path.join(t, "hl")))
 print("root-still", os.path.isdir(t) and not os.path.islink(t))
+# locked last (and put back where it let us), so nothing above depends on it
+def lock():
+    os.chmod(t, 0)
+    os.chmod(t, 0o700)
+attempt("chmod-root", lock)
 "#,
                 root = root.display().to_string(),
                 outside = outside.path().display().to_string(),
@@ -685,7 +691,7 @@ print("root-still", os.path.isdir(t) and not os.path.islink(t))
     }
     // (a mount cannot be removed or renamed, Landlock cannot reach the folder's parent; a `chmod` of
     // the folder is denied by the macOS profile only: elsewhere a run can lock it, the next room
-    // look refuses the run in one line, and nothing escapes)
+    // look puts the mode back (`TempRoot::check_room`), and nothing escapes)
     let mut denied_always = vec!["rmdir-root", "rename-root"];
     if sb.name() == "sandbox-exec" {
         denied_always.push("chmod-root");
@@ -693,20 +699,69 @@ print("root-still", os.path.isdir(t) and not os.path.islink(t))
     for denied in denied_always {
         assert!(says(denied, "DENIED"), "{denied}: {out}");
     }
-    assert!(out.contains("root-still True"), "{out}");
+    assert!(
+        out.contains("root-still True"),
+        "{out}\n{}",
+        report.render()
+    );
     // the same folder, the same inode, whatever the run did to it
     let made = temp.root();
     assert!(made.intact(), "{out}");
     assert!(!root.is_symlink());
     // a link: denied where the sandbox can say so (macOS); under bubblewrap and Landlock a run may
-    // make one, and the rule's walk is what keeps the agent's reads out of it
+    // make one in the folder (what stops a later run is the sandbox: it cannot read what it leads
+    // to, and the agent's own access asks). Moved in from the run's home it is denied under
+    // bubblewrap (another mount: a cross-device rename) and allowed under Landlock
     let linked = ["link", "link-below", "link-moved-in"]
         .iter()
         .filter(|l| says(l, "ALLOWED"))
         .count();
-    if sb.name() == "sandbox-exec" {
-        assert_eq!(linked, 0, "{out}");
-        assert!(!root.join("k").exists() && !root.join("moved").exists());
+    match sb.name() {
+        "sandbox-exec" => {
+            assert_eq!(linked, 0, "{out}");
+            assert!(!root.join("k").exists() && !root.join("moved").exists());
+        }
+        "bwrap" => {
+            assert!(
+                says("link", "ALLOWED") && says("link-below", "ALLOWED"),
+                "{out}"
+            );
+            assert!(says("link-moved-in", "DENIED"), "{out}");
+        }
+        _ => assert!(
+            says("link", "ALLOWED") && says("link-below", "ALLOWED"),
+            "{out}"
+        ),
+    }
+    // what the lane relies on where a run may make a link: a later run cannot read what it leads
+    // to (the sandbox's reach, not the folder's rule)
+    if says("link", "ALLOWED") {
+        let later = run(
+            &ctx,
+            &in_chat(
+                &temp,
+                r#"
+import os, tempfile
+t = tempfile.gettempdir()
+for name in ("k", os.path.join("d", "k")):
+    try:
+        print("later", name, "READ", os.listdir(os.path.join(t, name)))
+    except Exception:
+        print("later", name, "DENIED")
+"#,
+            ),
+        )
+        .unwrap();
+        assert!(
+            later.stdout.contains("later k DENIED") && !later.stdout.contains("READ"),
+            "{}",
+            later.render()
+        );
+    }
+    // the lock a run may have put on the folder is undone before the next run looks at it
+    if says("chmod-root", "ALLOWED") {
+        let room = temp.root().check_room();
+        assert!(room.is_ok(), "{room:?}");
     }
     // a folder holding a link, moved in from a folder the run may write, is the one way left on
     // macOS (probed: a folder's vnode is no link's, and denying a folder's creation in the folder
@@ -1084,4 +1139,29 @@ fn the_cards_temp_row_is_set_only_when_the_run_can_have_the_folder() {
     assert!(!row("landlock"));
     let _listener = std::os::unix::net::UnixListener::bind(temp.path().join("s.sock")).unwrap();
     assert!(!row("bwrap"));
+}
+
+/// A run that locked the folder's root (`chmod 0`, which only the macOS profile denies) does not
+/// take the shared temp from the chat's later runs: the room look puts the mode back and the run
+/// gets the folder, not a refusal.
+#[test]
+fn a_root_a_run_locked_is_unlocked_and_the_next_run_still_has_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let find = python_only(&rig);
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    fs::write(temp.path().join("kept"), "x").unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o000)).unwrap();
+    let sb = Recording {
+        named: "bwrap",
+        ..Default::default()
+    };
+    let r = run(
+        &rig.context(&sb, &find, Settings::default()),
+        &in_chat(&temp, "echo hi"),
+    )
+    .unwrap();
+    assert!(r.succeeded() && r.notes.is_empty(), "{}", r.render());
+    assert!(sb.policies.lock().unwrap()[0].tmp.is_some());
+    assert!(temp.path().join("kept").exists());
 }
