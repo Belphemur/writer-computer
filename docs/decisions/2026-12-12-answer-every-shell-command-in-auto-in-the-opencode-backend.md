@@ -36,6 +36,7 @@ A shell request with a command Writer can read still passes the shell gate first
 - Bad, because a command that reads the server's process environment (`ps -E -p <server>`, `/proc/<pid>/environ`) now runs in `auto` without a card. The password is in that environment (`SPECs/opencode-backend-spec.md` 10.9, captures `perm-env-ps-probe`), so the model can reach the local server's API through the shell. This is the accepted meaning of `auto`; `manual` remains the mode that cards such commands, and the shell is the user's full account authority anyway.
 - Bad, because an unseen command can no longer be refused by Writer for being unseen; only the shell gate's text analysis can refuse it. A codemode script's whole-script `execute.before` gate still applies to literal `tools.shell` commands.
 - Neutral: `dontAsk`, `manual`, `acceptEdits` and Plan are unchanged.
+- 2026-12-16: the whole-script `execute.before` pre-gate noted above is now rewrite-only ([ADR 2026-12-16](2026-12-16-make-code-modes-shell-pre-gate-rewrite-only-and-redirect-shell-python-at-runtime.md)): it applies deterministic literal `tools.shell` rewrites and never refuses the script; every inner shell call is judged at runtime on the actual command, including a dynamically built Python call rewritten to `writer run_python`.
 
 ## Implementation Plan
 

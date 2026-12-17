@@ -17,9 +17,9 @@ pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> 
     Ok(gate(ctx, args)?.decide(command).to_json())
 }
 
-/// `writer codemode_gate`: the same gate's decision for a whole codemode script (`code=-`
-/// on stdin), as JSON for the plugin's `execute.before` hook: allow, deny with the reason,
-/// or rewrite with the script to run instead.
+/// `writer codemode_gate`: the same gate's deterministic literal rewrites for a codemode
+/// script (`code=-` on stdin), as JSON for the plugin's `execute.before` hook: allow as
+/// written, or rewrite with the rewritten script; every inner shell call is judged at runtime.
 pub fn codemode_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let code = args.require("code")?;
     Ok(gate(ctx, args)?.codemode_decide(code).to_json())
@@ -150,5 +150,45 @@ mod tests {
             decide("security find-generic-password -s Writer -w")["kind"],
             "deny"
         );
+    }
+
+    /// `writer codemode_gate`: rewrite-only for a codemode script. Literal Python is rewritten
+    /// before the script runs; a denied literal, a dynamic Python command and a dynamic curl
+    /// command come back as allow with the script enough to reach the runtime shell gate.
+    #[test]
+    fn codemode_gate_rewrites_literals_and_never_refuses() {
+        let vault = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut env = Env::system();
+        env.app_data_dir = Some(data.path().to_path_buf());
+        let root = vault.path().canonicalize().unwrap();
+        let codemode = |code: &str| -> Value {
+            let out = execute(
+                &[
+                    format!("vault={}", root.display()),
+                    "codemode_gate".into(),
+                    format!("code={code}"),
+                ],
+                &root,
+                &env,
+            );
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            serde_json::from_str(&out.stdout).unwrap()
+        };
+        let d = codemode(
+            "const r = await tools.shell({command: \"python3 -c 'print(1)'\"}); return r;",
+        );
+        assert_eq!(d["kind"], "rewrite");
+        assert!(d["code"].as_str().unwrap().contains("writer run_python"));
+        assert!(d.get("reason").is_none());
+        for code in [
+            "await tools.shell({command: 'pip install requests'})",
+            "const c = 'python3 -c x'; await tools.shell({command: c})",
+            "const ip = '1.2.3.4'; await tools.shell({command: `curl -s --resolve komga.dogehub.cloud:443:${ip} https://x`})",
+        ] {
+            let d = codemode(code);
+            assert_eq!(d["kind"], "allow", "{code}: {d}");
+            assert!(d.get("reason").is_none());
+        }
     }
 }
