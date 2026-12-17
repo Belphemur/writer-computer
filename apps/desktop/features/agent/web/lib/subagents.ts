@@ -110,8 +110,9 @@ export const isListed = (b: Block, reported: boolean): boolean =>
  *  shown twice). */
 function listedBlocks(blocks: readonly Block[], report: string): Block[] {
   const shown = report.trim();
+  // the report is kept cut at the cap: the closing text is compared as it would be kept
   return blocks.filter(
-    (b) => isListed(b, shown !== "") && !(b.kind === "text" && b.text.trim() === shown),
+    (b) => isListed(b, shown !== "") && !(b.kind === "text" && keptReport(b.text).trim() === shown),
   );
 }
 
@@ -194,8 +195,11 @@ export const REPORT_CUT_TEXT = `Report cut at ${MAX_SUBAGENT_SUMMARY_CHARS / 102
  *  row. */
 export function subagentSummary(run: SubagentSegmentData): string {
   if (run.meta?.summary?.trim()) return run.meta.summary.trim();
-  for (let i = run.children.length - 1; i >= 0; i--) {
-    const b = run.children[i]!;
+  // the latest run's own closing text: never an earlier run's (before the last restart)
+  const parts = runParts(run);
+  const latest = parts[parts.length - 1]!.blocks;
+  for (let i = latest.length - 1; i >= 0; i--) {
+    const b = latest[i]!;
     if (b.kind === "text" && b.text.trim()) return b.text.trim();
   }
   return "";
@@ -263,6 +267,10 @@ export function listedParts(run: SubagentSegmentData): ListedPart[] {
     return { ...part, report, blocks: listedBlocks(part.blocks, report) };
   });
 }
+
+/** Nothing to open onto: no listed row and no divider. */
+export const partsEmpty = (parts: readonly ListedPart[]): boolean =>
+  parts.every((p) => p.blocks.length === 0 && !p.resume);
 
 /** Every listed row of a run, in order ([`listedParts`] without the dividers). */
 export const listedRows = (parts: readonly ListedPart[]): Block[] => parts.flatMap((p) => p.blocks);

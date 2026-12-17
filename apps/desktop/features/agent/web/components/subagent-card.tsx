@@ -12,6 +12,8 @@ import { shortModelName } from "@features/agent/web/lib/model-label";
 import {
   listedParts,
   listedRows,
+  partsEmpty,
+  type ListedPart,
   shownSummary,
   REPORT_CUT_TEXT,
   reportCut,
@@ -83,7 +85,7 @@ export async function revealSubagentCard(chatId: string, callId: string): Promis
   );
   if (!card) return;
   scrollIntoScroller(card, { block: "center", behavior: "smooth" });
-  card.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+  card.querySelector<HTMLElement>("[data-agent-subagent-head]")?.focus({ preventScroll: true });
 }
 
 export const STATE_TEXT: Record<SubagentState, string> = {
@@ -212,6 +214,27 @@ export function SubagentReport({
   );
 }
 
+/** A run's listed rows, cut at its restarts by a "Resumed" divider that keeps the earlier run's
+ *  report: the one list of a run's calls, in the card and in the tray. */
+export function RunPartsList({
+  parts,
+  running,
+}: {
+  parts: readonly ListedPart[];
+  running: boolean;
+}) {
+  return (
+    <>
+      {parts.map((part, i) => (
+        <Fragment key={i}>
+          {part.resume && <ResumedDivider resume={part.resume} />}
+          <SegmentList segments={segmentBlocks(part.blocks)} running={running} />
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
 /** Where a run was resumed (the orchestrator sent it a message): a quiet line in its call list. The
  *  report of the run before stays readable here. */
 function ResumedDivider({ resume }: { resume: SubagentResume }) {
@@ -275,8 +298,10 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
   const counts = subagentCounts(listedRows(parts));
   // nothing to open onto: no rows and no divider (a run that only handed back says nothing more
   // under its report, and its header is no toggle; one with no report says so)
-  const empty = parts.every((p) => p.blocks.length === 0 && !p.resume);
+  const empty = partsEmpty(parts);
   const opens = !(empty && summary);
+  // a header that opens nothing is no button, but the reveal can still focus it
+  const Head = opens ? "button" : "div";
   return (
     <section
       data-agent-subagent={run.id}
@@ -285,12 +310,17 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
       aria-label={`${label} sub-agent${task ? `: ${task}` : ""}`}
       className="rounded-lg border border-[var(--line-subtle)] bg-[var(--surface-card)]"
     >
-      <button
-        type="button"
-        aria-expanded={opens ? open : undefined}
-        aria-controls={opens ? bodyId : undefined}
-        onClick={opens ? () => setOpen(!open) : undefined}
-        className={`flex w-full flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left ${opens ? "hover:bg-[var(--item-hover-bg)]" : ""}`}
+      <Head
+        data-agent-subagent-head
+        {...(opens
+          ? {
+              type: "button" as const,
+              "aria-expanded": open,
+              "aria-controls": bodyId,
+              onClick: () => setOpen(!open),
+            }
+          : { tabIndex: -1 })}
+        className={`flex w-full flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left ${opens ? "hover:bg-[var(--item-hover-bg)]" : "outline-none"}`}
       >
         <span className="flex w-full items-center gap-1.5 text-[12.5px]">
           <Ico
@@ -340,7 +370,7 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
           {plural(counts.filesRead, "file read", "files read")} ·{" "}
           {plural(counts.edits, "edit", "edits")}
         </span>
-      </button>
+      </Head>
       {/* the report: the first thing under the header, open or closed */}
       {summary && (
         <SubagentReport
@@ -357,12 +387,7 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
           {empty ? (
             <p className="text-[12px] text-text-muted">No activity recorded.</p>
           ) : (
-            parts.map((part, i) => (
-              <Fragment key={i}>
-                {part.resume && <ResumedDivider resume={part.resume} />}
-                <SegmentList segments={segmentBlocks(part.blocks)} running={false} />
-              </Fragment>
-            ))
+            <RunPartsList parts={parts} running={false} />
           )}
         </div>
       )}

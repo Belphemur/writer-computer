@@ -13,6 +13,7 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 import { Transcript } from "@features/agent/web/components/transcript";
 import { SubagentTray } from "@features/agent/web/components/subagent-tray";
 import { renderFinishedParts } from "@features/agent/web/components/assistant-text";
+import { revealSubagentCard } from "@features/agent/web/components/subagent-card";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
 import {
   emptyMeta,
@@ -83,6 +84,12 @@ function runEvents(opts: { report?: string | null; handback?: ToolOutcome } = {}
     status("completed", report),
   ];
 }
+
+/** A text block `text` the sub-agent of `a1` wrote (its message linked to the run). */
+const subText = (id: string, text: string): AgentEvent[] => [
+  { type: "subagent-message", messageId: id, parentToolCallId: "a1" },
+  { type: "text", messageId: id, blockIndex: 0, text },
+];
 
 const chatOf = (events: readonly AgentEvent[]): Chat =>
   reduceEvents(
@@ -288,11 +295,18 @@ describe("a run's hand-back call", () => {
         status("completed", "done"),
       ]),
     );
-    const head = $("[data-agent-subagent] > button")!;
+    const head = $("[data-agent-subagent-head]", card())!;
+    // no button that does nothing: not in the tab order, no hover, still focusable by script
+    expect(head.tagName).toBe("DIV");
+    expect(head.tabIndex).toBe(-1);
+    expect(head.className).not.toContain("hover:");
     expect(head.hasAttribute("aria-expanded")).toBe(false);
     expect(head.hasAttribute("aria-controls")).toBe(false);
     act(() => head.click());
     expect([...card().children]).toHaveLength(2); // the header and the report
+    // the Changes card's link still lands on it
+    await act(async () => revealSubagentCard("c", "a1"));
+    expect(document.activeElement).toBe(head);
   });
 
   it("a run that only handed back, twice, keeps its divider and earlier report and says no 'No activity'", async () => {
@@ -326,6 +340,52 @@ describe("a run's hand-back call", () => {
   });
 });
 
+describe("the closing text and the report", () => {
+  it("a closing text over the cap that is the report is not listed beside the cut card", async () => {
+    const long = "w".repeat(MAX_SUBAGENT_SUMMARY_CHARS + 200);
+    await mount(
+      chatOf([
+        started("a1", LAUNCH, null),
+        status("running"),
+        started("r1", READ, "a1"),
+        finished("r1"),
+        ...subText("mx", long),
+        status("completed", long),
+      ]),
+    );
+    expect($("[data-agent-report-cut]", card())).not.toBeNull();
+    act(() => header().click());
+    expect($$("[data-agent-tool]", card())).toHaveLength(0); // the group is closed: one row hidden
+    expect($("[data-agent-group]", card())).not.toBeNull();
+    expect($$("[data-agent-text]", card())).toHaveLength(0);
+  });
+
+  it("an earlier run's closing text is never the latest run's report", async () => {
+    const chat = chatOf([
+      started("a1", LAUNCH, null),
+      status("running"),
+      started("r1", READ, "a1"),
+      finished("r1"),
+      ...subText("m1", "first"),
+      status("completed"),
+      status("running"),
+      started("h2", HANDBACK, "a1"),
+      finished("h2"),
+      status("completed"),
+    ]);
+    await mount(chat);
+    // no report to show in its place: the latest run's hand-back is listed and counted
+    expect($("[data-agent-subagent-summary]", card())).toBeNull();
+    expect($("[data-agent-subagent-counts]", card())!.textContent).toContain("2 tool calls");
+    openAll();
+    expect(
+      $$("[data-agent-tool]", card())
+        .map((r) => r.textContent)
+        .join(),
+    ).toContain(HANDBACK);
+  });
+});
+
 describe("the tray and the card list and count a run's calls alike", () => {
   it("a run working again: the earlier run's delivered hand-back is in neither", async () => {
     const chat = chatOf([
@@ -346,6 +406,9 @@ describe("the tray and the card list and count a run's calls alike", () => {
     const rows = $$("[data-agent-tool]", body).map((r) => r.textContent ?? "");
     expect(rows).toHaveLength(2);
     expect(rows.join()).not.toContain(HANDBACK);
+    // the hidden hand-back's report is reachable where it is hidden: at the tray's divider
+    act(() => $("[data-agent-subagent-resumed] button", body)!.click());
+    expect($("[data-agent-subagent-earlier-report]", body)!.textContent!.trim()).toBe("first");
   });
 
   it("a report-less first run keeps its hand-back row though a later run has a report", async () => {

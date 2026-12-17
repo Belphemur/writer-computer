@@ -17,11 +17,12 @@ import {
   statusMark,
   type SessionChangesView,
 } from "@features/agent/web/lib/session-changes";
-import { formatDuration, segmentBlocks } from "@features/agent/web/lib/timeline";
+import { formatDuration } from "@features/agent/web/lib/timeline";
 import { shortModelName } from "@features/agent/web/lib/model-label";
 import {
   listedParts,
   listedRows,
+  partsEmpty,
   shownSummary,
   reportCut,
   subagentActivity,
@@ -44,7 +45,7 @@ import { useNow } from "@features/agent/web/hooks/use-now";
 import { useCopySelection } from "@features/agent/web/hooks/use-copy-selection";
 import { Counts, OriginMarker } from "./change-parts";
 import { roleIcon } from "./role-icons";
-import { SegmentList, STATE_TEXT, SubagentReport } from "./subagent-card";
+import { RunPartsList, STATE_TEXT, SubagentReport } from "./subagent-card";
 
 /** From this many runs on, the tray folds into one summary line. */
 const FOLD_AT = 3;
@@ -109,8 +110,8 @@ function TrayLine({
   // an ended run's report, first in its open line (none while it works); the rows and the count
   // are the transcript card's ([`listedParts`])
   const report = shownSummary(run);
-  const listed = listedRows(listedParts(run));
-  const tools = subagentCounts(listed).toolCalls;
+  const parts = listedParts(run);
+  const tools = subagentCounts(listedRows(parts)).toolCalls;
   const model = subagentModel(run);
   const waiting = running && subagentWaiting(run);
   const activity = waiting ? "Waiting for permission" : running ? subagentActivity(run) : "";
@@ -172,8 +173,10 @@ function TrayLine({
               className="pb-1"
             />
           )}
-          {listed.length > 0 ? (
-            <SegmentList segments={segmentBlocks(listed)} running={running} />
+          {/* the card's list: a hand-back is hidden only where its report shows, an earlier
+              run's at its divider */}
+          {!partsEmpty(parts) ? (
+            <RunPartsList parts={parts} running={running} />
           ) : report ? null : (
             <p className="text-[12px] text-text-muted">{running ? "Starting…" : "No activity."}</p>
           )}
