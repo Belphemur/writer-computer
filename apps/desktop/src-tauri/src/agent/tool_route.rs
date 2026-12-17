@@ -775,7 +775,6 @@ mod tests {
                 route,
                 route_note: note.as_deref(),
                 guidance: guidance_text.as_deref(),
-                temp: None,
             });
             vec![
                 block,

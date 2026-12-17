@@ -30,15 +30,8 @@ impl Entry<'_> {
     pub fn is_file(&self) -> bool {
         self.kind() == libc::S_IFREG
     }
-    pub fn is_link(&self) -> bool {
-        self.kind() == libc::S_IFLNK
-    }
     pub fn is_socket(&self) -> bool {
         self.kind() == libc::S_IFSOCK
-    }
-    /// A pipe, a device: what a read would wait on or a program would misread.
-    pub fn is_special(&self) -> bool {
-        !(self.is_dir() || self.is_file() || self.is_link() || self.is_socket())
     }
     /// More than one name (a regular file).
     pub fn has_other_names(&self) -> bool {

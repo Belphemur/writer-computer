@@ -969,8 +969,6 @@ pub struct BundleInput<'a> {
     pub route: Route,
     /// On the shell route, the route note (`tool_route::note`) the Writer block carries.
     pub route_note: Option<&'a str>,
-    /// The chat's temp folder, for the Writer block's temp line (`None`: no line).
-    pub temp: Option<&'a str>,
 }
 
 /// The Writer system block for a chat: the vault's folder name and, for a project chat, its name
@@ -989,7 +987,6 @@ fn writer_block(input: &BundleInput) -> String {
         guidance: input.guidance,
         route: input.route,
         route_note: input.route_note,
-        temp: input.temp,
         place: writer_prompt::Place {
             vault,
             project: input
@@ -1128,7 +1125,6 @@ impl ProjectPort for ProjectLibrary {
             None => None,
         };
         let manifest = detail.as_ref().map(|d| ctx.sources.manifest(ctx.root, d));
-        let temp = ctx.temp.map(|t| t.to_string_lossy());
         let bundle = build(&BundleInput {
             root: ctx.root,
             project: detail.as_ref(),
@@ -1144,7 +1140,6 @@ impl ProjectPort for ProjectLibrary {
             guidance: ctx.guidance,
             route: ctx.route,
             route_note: ctx.route_note,
-            temp: temp.as_deref(),
         })
         .map_err(|e| e.to_string())?;
         Ok(
@@ -1266,7 +1261,6 @@ mod tests {
             guidance: None,
             route: Route::Mcp,
             route_note: None,
-            temp: None,
         })
     }
 
@@ -1503,7 +1497,6 @@ mod tests {
             route: Route::Mcp,
             route_note: None,
             sources: &SpawnSources::new(None),
-            temp: None,
         };
         let s = lib.append_system_prompt(&ctx).unwrap().unwrap();
         assert!(s.starts_with("from ui\n\n"));
@@ -1725,7 +1718,6 @@ mod tests {
             route,
             route_note: None,
             sources,
-            temp: None,
         }
     }
 
@@ -2267,7 +2259,6 @@ mod tests {
             guidance: None,
             route: Route::Mcp,
             route_note: None,
-            temp: None,
         })
         .unwrap();
         let s = b.append_system_prompt.unwrap();
@@ -2298,7 +2289,6 @@ mod tests {
             guidance: None,
             route: Route::Mcp,
             route_note: None,
-            temp: None,
         };
         for cli in [false, true] {
             let b = build(&input(cli)).unwrap();
@@ -2324,7 +2314,6 @@ mod tests {
             guidance: None,
             route: Route::Mcp,
             route_note: None,
-            temp: None,
         })
         .unwrap();
         let s = b.append_system_prompt.unwrap();
@@ -2354,7 +2343,6 @@ mod tests {
             guidance: None,
             route: Route::Mcp,
             route_note: None,
-            temp: None,
         })
         .unwrap();
         let expected = format!(

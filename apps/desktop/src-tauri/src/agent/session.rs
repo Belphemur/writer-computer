@@ -712,13 +712,11 @@ impl AgentSessions {
         }
         // The chat's backend: its adapter names the tools, takes the MCP server and renders the
         // roles.
-        // The extra folders the backend works in: the vault above a project (the chat's temp
-        // folder is not one, see `temp_dir` below), each backend told them its own way.
-        let add_dirs = (cwd != p.root)
-            .then_some(p.root.as_path())
-            .into_iter()
-            .map(|d| d.to_string_lossy().into_owned())
-            .collect();
+        let add_dirs = if cwd != p.root {
+            vec![p.root.to_string_lossy().into_owned()]
+        } else {
+            Vec::new()
+        };
         // Writer's own MCP server (the search and vault tools), when the launcher exists and is a
         // path the backend can be given. Built first: what the features tell every agent about
         // their tools is only true while this server serves them, and a backend with its own tool
@@ -840,7 +838,6 @@ impl AgentSessions {
                 .any(|c| super::shell_gate::is_gated_pattern(c)),
             guidance.shell_patterns(),
         )
-        // (the chat's temp folder is not told to the shell gate: a read of it asks, see `temp_dir`)
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
         .with_saved({
@@ -897,7 +894,6 @@ impl AgentSessions {
                 route,
                 route_note: route_note.as_deref(),
                 sources: &sources,
-                temp: None,
             })?;
             Ok(Rendering {
                 route,
@@ -941,12 +937,6 @@ impl AgentSessions {
                 agents,
                 cli_dir: p.cli_dir.clone(),
                 memory_dir,
-                // The agent's own access to the chat's temp folder asks as anywhere outside the
-                // vault: no `--add-dir`, no allow rule, no OpenCode answer, no shell-gate leave
-                // (ADR 2026-12-17, the split). The session keeps the folder for its runs
-                // (`Session::temp_root`). The card-free paths stay in the code, tested, for the
-                // follow-up (spec "Temp folder: the agent's access") and are all behind this one value.
-                temp_dir: None,
                 mcp,
                 skills,
                 user_skills,
@@ -986,7 +976,6 @@ impl AgentSessions {
             agents: None,
             cli_dir: None,
             memory_dir: None,
-            temp_dir: None,
             mcp: None,
             skills: Vec::new(),
             user_skills: None,
@@ -1139,7 +1128,6 @@ impl AgentSessions {
             agents: None,
             cli_dir: None,
             memory_dir: None,
-            temp_dir: None,
             mcp: None,
             skills: Vec::new(),
             user_skills: None,

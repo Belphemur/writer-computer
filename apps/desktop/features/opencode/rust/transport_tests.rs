@@ -47,7 +47,6 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         agents: None,
         cli_dir: None,
         memory_dir: None,
-        temp_dir: None,
         mcp: None,
         skills: Vec::new(),
         user_skills: None,
@@ -3462,55 +3461,4 @@ fn always_allow_of_a_shell_request_is_never_an_opencode_saved_rule() {
         .log()
         .iter()
         .all(|l| !l.contains("permission/saved") || l.starts_with("GET")));
-}
-
-/// ADR 2026-12-17: the chat's temp folder the launch carries is the chat's own to OpenCode too: an
-/// edit of a file in it is answered `once` with no card (here in manual mode), one beside it is a
-/// card.
-#[test]
-fn the_chats_temp_folder_from_the_launch_is_written_without_a_card() {
-    let r = Rig::new("2.4.0");
-    let d = tempfile::tempdir().unwrap();
-    let temp = d.path().canonicalize().unwrap().join("chat-tmp/t");
-    std::fs::create_dir_all(&temp).unwrap();
-    let mut l = launch(AgentPermissionMode::Manual);
-    l.temp_dir = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp);
-    l.add_dirs = vec![temp.to_string_lossy().into_owned()];
-    r.t.start(&StartRequest {
-        gen: 1,
-        session_id: "chat",
-        resume: false,
-        launch: &l,
-    })
-    .unwrap();
-    r.t.send(&Outbound {
-        text: "hello",
-        files: &[],
-        delivery: Delivery::Start { receipt: &new_id() },
-    });
-    let fake = r.fake();
-    wait_for("the stream", 10, || fake.streams() == 1);
-    wait_for("the prompt", 10, || {
-        !fake.find("POST", "/prompt").is_empty()
-    });
-    let inside = temp.join("pack.json").to_string_lossy().into_owned();
-    let beside = d.path().join("other.json").to_string_lossy().into_owned();
-    fake.emit(&asked_event("per_fake_t", SESSION, "edit", &inside));
-    fake.emit(&asked_event("per_fake_b", SESSION, "edit", &beside));
-    wait_for("the temp write answered", 10, || {
-        fake.find("POST", "/permission/per_fake_t/reply").len() == 1
-    });
-    assert_eq!(
-        fake.find("POST", "/permission/per_fake_t/reply")[0].body["decision"],
-        "once"
-    );
-    r.until("the card", |l| {
-        l.iter().any(|i| match &i.message {
-            Message::Mapped(m) => m.events.iter().any(|e| {
-                matches!(e, AgentEvent::PermissionRequest { request_id, .. } if request_id == "per_fake_b")
-            }),
-            _ => false,
-        })
-    });
-    assert!(fake.find("POST", "/permission/per_fake_b/reply").is_empty());
 }

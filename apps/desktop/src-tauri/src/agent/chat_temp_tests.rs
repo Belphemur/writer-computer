@@ -150,7 +150,7 @@ fn a_chat_that_ended_hands_no_folder_and_dropping_the_session_deletes_it() {
     assert!(root.intact());
     session.shutdown();
     // the gates close with the call itself; the files are removed off its thread
-    assert!(root.ended() && !root.intact() && !root.holds(&temp.join("x")));
+    assert!(root.ended() && !root.intact());
     h.wait_until("gone", || !temp.exists());
     assert!(
         session.temp_root().is_none(),
@@ -181,31 +181,27 @@ fn a_chat_with_no_app_data_has_no_folder_and_its_launch_names_none() {
     );
 }
 
-/// The folder's "a run is in flight" is the chat's run lease and nothing else: held from the
-/// lease's start to its drop (a late run, a Stop and a dropped call end it by dropping it, after
-/// its process really ended), and the last lease of an ended chat clears the folder.
+/// The folder is held by the chat's run lease and by nothing else: from the lease's start to its
+/// drop (a late run, a Stop and a dropped call end it by dropping it, after its process really
+/// ended), and the last lease of an ended chat clears the folder.
 #[test]
-fn the_folder_is_in_flight_exactly_as_long_as_a_run_lease_lives() {
+fn the_folder_is_held_exactly_as_long_as_a_run_lease_lives() {
     let h = Harness::new(&["ok-turn"], "normal");
     let temp = start_in_app(&h, CHAT, "w");
     let s = h.sessions.get("w", CHAT).unwrap();
     let root = s.temp_root().unwrap();
-    assert_eq!(root.runs_in_flight(), 0);
     let (a, b) = (s.begin_run().unwrap(), s.begin_run().unwrap());
-    assert_eq!(root.runs_in_flight(), 2);
-    // a Stop fires the tokens; the runs (late ones too) still hold the folder until they end
+    // a Stop fires the tokens; the runs (late ones too) still hold their places until they end
     h.sessions.cancel("w", CHAT).unwrap();
     assert!(a.token.is_cancelled());
-    assert_eq!(root.runs_in_flight(), 2);
+    assert_eq!(h.sessions.runs_in_flight("w", CHAT), 2);
     drop(a);
-    assert_eq!(root.runs_in_flight(), 1);
     // the chat ends with a run still going: the files stay until its last run has ended
     std::fs::write(temp.join("made-by-the-run"), "x").unwrap();
     s.shutdown();
     assert!(root.ended());
-    assert!(root.runs_in_flight() == 1 && temp.join("made-by-the-run").exists());
+    assert!(temp.join("made-by-the-run").exists());
     drop(b);
-    assert_eq!(root.runs_in_flight(), 0);
     h.wait_until("gone", || !temp.exists());
 }
 

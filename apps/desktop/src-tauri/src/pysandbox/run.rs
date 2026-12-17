@@ -102,9 +102,19 @@ pub const PATHS_HINT: &str = "Paths outside the vault need `files=`";
 pub const TMP_HINT: &str =
     "The machine's `/tmp` is closed to scripts: write temp files under `$TMPDIR` (in a chat, the chat's temp folder)";
 
-/// Said when a process of the run could not be ended with it (`process_run`'s sweep).
-const UNSWEPT_NOTE: &str =
-    "a process of this run could not be stopped and may still change this chat's temp folder";
+/// Said when a process of the run could not be ended with it (`process_run`'s sweep), by whether
+/// the run had the chat's temp folder.
+fn unswept_note(chat_tmp: bool) -> String {
+    if chat_tmp {
+        "a process of this run could not be stopped and may still change this chat's temp folder"
+    } else {
+        "a process of this run could not be stopped and may still be running"
+    }
+    .into()
+}
+
+/// Said to a run of a chat whose temp folder was tainted by an earlier run's survivor.
+const TAINTED_TMP_NOTE: &str = "this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped";
 
 /// Did a failed run name the machine's temp folder (`/tmp`, `/private/tmp`, `/var/tmp`) as a path
 /// it could not use? Text only.
@@ -1201,6 +1211,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // (looked at again: the folder may have changed while the card was open or the packages
         // installed, as the saved-results folder is, `reach_again`)
         let (chat_tmp, tmp_refused) = match &req.chat_tmp {
+            // a process of an earlier run could not be ended and may still use the folder: it is no
+            // run's any more until the chat ends (`TempRoot::taint`)
+            Some(tmp) if tmp.tainted() => (None, Some(TAINTED_TMP_NOTE.into())),
             Some(tmp) => {
                 let room = tmp.check_room().map_err(Error::BadFile)?;
                 fit_tmp(ctx.sandbox, tmp.path(), &room)
@@ -1561,7 +1574,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             (failed && names_vault_prefix(&stderr)).then_some(VAULT_PREFIX_HINT)
         };
         // a value the run was given, written to the chat's temp folder where its other runs and
-        // its agent read it with no card of its own: the file goes (ADR 2026-12-17, "secrets")
+        // its other runs read it with no card of their own: the file goes (ADR 2026-12-17, "secrets")
         let secret_files = match (&req.chat_tmp, chat_tmp.is_some(), scrub.is_empty()) {
             (Some(tmp), true, false) => {
                 tmp.remove_files_with_secrets(began_at, scrub.scan_overlap(), &|bytes| {
@@ -1589,7 +1602,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     notes.push(line.clone());
                 }
                 if unswept.load(std::sync::atomic::Ordering::SeqCst) {
-                    notes.push(UNSWEPT_NOTE.into());
+                    notes.push(unswept_note(chat_tmp.is_some()));
                 }
                 if secret_files.removed > 0 {
                     notes.push(format!(
@@ -1809,7 +1822,13 @@ mod report_vectors {
     #[test]
     fn the_notes_a_run_adds_for_the_temp_folder_are_in_the_vectors() {
         let all = vectors().to_string();
-        assert!(all.contains(&format!("note: {}", super::UNSWEPT_NOTE)));
+        for line in [
+            super::unswept_note(true),
+            super::unswept_note(false),
+            super::TAINTED_TMP_NOTE.to_string(),
+        ] {
+            assert!(all.contains(&format!("note: {line}")), "{line}");
+        }
         for line in [
             "file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
             "this chat's temp folder could not be fully checked for the secret, so everything in it was removed",

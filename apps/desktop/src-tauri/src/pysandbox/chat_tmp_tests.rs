@@ -708,27 +708,26 @@ print("root-still", os.path.isdir(t) and not os.path.islink(t))
     // a folder holding a link, moved in from a folder the run may write, is the one way left on
     // macOS (probed: a folder's vnode is no link's, and denying a folder's creation in the folder
     // would deny `mkdir` as well): so a path of the folder can lead outside after a run. What
-    // stops it: the sandbox, for every later run (it cannot read what the link leads to), and the
-    // rule's walk, for whoever else would follow it.
+    // stops a later run is the sandbox: it cannot read what the link leads to (the agent's own
+    // access to the folder asks, so nothing else follows it card-free)
     if sb.name() == "sandbox-exec" {
         assert!(says("folder-with-link-moved-in", "ALLOWED"), "{out}");
     }
     if says("folder-with-link-moved-in", "ALLOWED") {
         assert!(says("read-through-moved-link", "DENIED"), "{out}");
-        assert!(!made.holds_deep(&root), "{out}");
-        assert!(made.holds(&root.join("a.txt")) && !made.holds(&root.join("pack/inner/x")));
-        assert!(!made.holds(&root.join("pack/inner")), "{out}");
     }
-    // a hard link into the folder: denied by the macOS profile (`file-link`); elsewhere the rule's
-    // answer for the file is no (`holds`: a file with a second name), and the room look hides it
+    // a hard link into the folder: denied by the macOS profile (`file-link`); elsewhere the room
+    // look names it and the next run does not see it
     if sb.name() == "sandbox-exec" {
         assert!(says("hard-link-in", "DENIED"), "{out}");
     } else if says("hard-link-in", "ALLOWED") {
-        assert!(!made.holds(&root.join("hl")), "{out}");
-    }
-    if linked > 0 {
-        assert!(!made.holds_deep(&root));
-        assert!(!made.holds(&root.join("k")) || !root.join("k").is_symlink());
+        assert!(
+            !super::chat_tmp::check_room(&root)
+                .unwrap()
+                .hard_links
+                .is_empty(),
+            "{out}"
+        );
     }
     assert_eq!(
         fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
@@ -749,7 +748,7 @@ impl Approver for Gives {
 }
 
 /// A run that was given a secret and wrote its value (or a shape of it) into the chat's temp
-/// folder, where the chat's other runs and its agent read with no card of their own: the file is
+/// folder, where the chat's other runs read with no card of their own: the file is
 /// removed, one line says so (no name, no value), and nothing else of the folder is touched.
 #[test]
 fn a_file_with_a_runs_secret_in_the_chats_temp_folder_is_removed_and_said_so_in_one_line() {
@@ -966,36 +965,29 @@ fn the_last_run_of_an_ended_chat_clears_the_folder_it_made_again() {
     assert!(!dir.exists(), "no folder is left behind a chat that ended");
 }
 
-/// A file with a second name may be another folder's file (a run that could write elsewhere
-/// linked it in): the rule says no to it and to the folder that holds it (S4), as it does to a
-/// link. A process of a run that could not be ended taints the folder: nothing is inside until
-/// the chat ends, while the folder itself still serves the runs (S1).
-#[cfg(unix)]
+/// A process of an earlier run could not be ended (the folder is tainted): the next run of the
+/// chat is not given the folder, its temp is its own, and its report says so in one line.
 #[test]
-fn a_file_with_a_second_name_and_a_tainted_folder_are_not_inside() {
-    let dir = tempfile::tempdir().unwrap();
-    let temp = dir.path().canonicalize().unwrap().join("t");
-    fs::create_dir_all(temp.join("d")).unwrap();
-    let elsewhere = dir.path().join("elsewhere.txt");
-    fs::write(&elsewhere, "x").unwrap();
-    fs::write(temp.join("plain.txt"), "x").unwrap();
-    fs::write(temp.join("d/plain.txt"), "x").unwrap();
-    let root = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap();
-    assert!(root.holds(&temp.join("plain.txt")) && root.holds_deep(&temp));
-    fs::hard_link(&elsewhere, temp.join("d/linked.txt")).unwrap();
-    assert!(!root.holds(&temp.join("d/linked.txt")));
-    assert!(root.holds(&temp.join("d/plain.txt")));
+fn a_run_of_a_chat_whose_folder_was_tainted_gets_a_temp_of_its_own_and_says_so() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let first = run(&ctx, &in_chat(&temp, "echo hi")).unwrap();
+    assert!(first.succeeded(), "{}", first.render());
+    assert!(sb.policies.lock().unwrap()[0].tmp.is_some());
+    temp.root().taint();
+    let r = run(&ctx, &in_chat(&temp, "echo hi")).unwrap();
+    assert!(r.succeeded(), "{}", r.render());
     assert!(
-        !root.holds_deep(&temp),
-        "a folder with a second name inside"
+        sb.policies.lock().unwrap()[1].tmp.is_none(),
+        "the folder is not the run's"
     );
-    assert!(!root.holds_deep(&temp.join("d")));
-    fs::remove_file(temp.join("d/linked.txt")).unwrap();
-    assert!(root.holds_deep(&temp));
-    // tainted: no for everything, for every copy of the root, until the chat ends
-    let copy = root.clone();
-    root.taint();
-    assert!(copy.tainted());
-    assert!(!copy.holds(&temp.join("plain.txt")) && !copy.holds_deep(&temp));
-    assert!(copy.intact(), "the folder still serves the runs");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("an earlier run could not be stopped")),
+        "{:?}",
+        r.notes
+    );
 }

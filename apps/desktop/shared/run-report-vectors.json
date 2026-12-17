@@ -427,6 +427,46 @@
         "extra": null,
         "raise": null
       }
+    },
+    {
+      "name": "a note of the temp folder sweep: a process of this run could no",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": ["a process of this run could not be stopped and may still be running"]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: a process of this run could not be stopped and may still be running\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: a process of this run could not be stopped and may still be running",
+        "raise": null
+      }
+    },
+    {
+      "name": "a note of the temp folder sweep: this chat's temp folder is not",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": [
+          "this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped",
+        "raise": null
+      }
     }
   ]
 }

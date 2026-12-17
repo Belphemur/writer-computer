@@ -901,7 +901,6 @@ mod tests {
                 settings: &s,
                 append_system_prompt: None,
                 add_dirs: &[],
-                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp: Some(&w),

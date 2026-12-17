@@ -8658,7 +8658,6 @@ impl ProjectPort for BlockPort {
                 route: ctx.route,
                 route_note: ctx.route_note,
                 guidance: ctx.guidance,
-                temp: ctx.temp.and_then(Path::to_str),
             },
         )))
     }

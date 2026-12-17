@@ -250,8 +250,8 @@ pub struct Request {
     /// took it out): a run whose reach is not bound then says so, even when the folder is not
     /// there yet; a run that named nothing stays silent when nothing is saved.
     pub reach_named: bool,
-    /// The chat's temp folder (`ChatHandle::temp_dir`, ADR 2026-12-17): the run's `TMPDIR`, read
-    /// and write, shared with the chat's other runs and its agent. Filled by the app from the chat
+    /// The chat's temp folder (`ChatHandle::temp_root`, ADR 2026-12-17): the run's `TMPDIR`, read
+    /// and write, shared with the chat's other runs. Filled by the app from the chat
     /// that asked, never from a caller's arguments; in no approval, digest or key. `None` (the run
     /// gets a temp of its own, deleted with it) for a run of no chat and a staged root.
     pub chat_tmp: Option<chat_tmp::TempRoot>,

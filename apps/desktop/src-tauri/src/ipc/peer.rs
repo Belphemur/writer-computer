@@ -455,7 +455,7 @@ impl Processes for SystemProcesses {
             )
         };
         if got <= 0 {
-            return look_failed(got);
+            return self.unreadable(pid);
         }
         // (a full buffer may have cut the list)
         if got as usize >= fds.len() {
@@ -485,7 +485,7 @@ impl Processes for SystemProcesses {
         let mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
         let mut len: libc::size_t = 0;
         // SAFETY: a size query, then a read into a buffer of that size
-        unsafe {
+        let buf = unsafe {
             if libc::sysctl(
                 mib.as_ptr() as *mut _,
                 3,
@@ -495,7 +495,7 @@ impl Processes for SystemProcesses {
                 0,
             ) != 0
             {
-                return errno_look();
+                return self.unreadable(pid);
             }
             if len == 0 {
                 return Look::Found(false);
@@ -510,11 +510,12 @@ impl Processes for SystemProcesses {
                 0,
             ) != 0
             {
-                return errno_look();
+                return self.unreadable(pid);
             }
             buf.truncate(len);
-            Look::Found(buf.windows(needle.len()).any(|w| w == needle.as_bytes()))
-        }
+            buf
+        };
+        Look::Found(env_of(&buf).contains(&needle.as_bytes()))
     }
 
     #[cfg(target_os = "macos")]
@@ -574,6 +575,54 @@ fn parent_from_stat(stat: &str) -> Option<u32> {
 fn start_from_stat(stat: &str) -> Option<u64> {
     let after = &stat[stat.rfind(')')? + 1..];
     after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The strings of the environment in a `KERN_PROCARGS2` buffer: `argc` (an int), the executable's
+/// path, NUL padding, the `argc` arguments, then the environment. Arguments are never read as it.
+#[cfg(any(target_os = "macos", test))]
+fn env_of(buf: &[u8]) -> Vec<&[u8]> {
+    let Some(head) = buf.get(..4) else {
+        return Vec::new();
+    };
+    let argc = i32::from_ne_bytes(head.try_into().unwrap_or_default()).max(0);
+    let mut at = 4;
+    let next = |from: &mut usize| -> Option<&[u8]> {
+        let rest = buf.get(*from..)?;
+        let end = rest.iter().position(|b| *b == 0)?;
+        *from += end + 1;
+        Some(&rest[..end])
+    };
+    // the executable's path, then the padding after it
+    if next(&mut at).is_none() {
+        return Vec::new();
+    }
+    while buf.get(at) == Some(&0) {
+        at += 1;
+    }
+    for _ in 0..argc {
+        if next(&mut at).is_none() {
+            return Vec::new();
+        }
+    }
+    let mut env = Vec::new();
+    while let Some(one) = next(&mut at) {
+        if !one.is_empty() {
+            env.push(one);
+        }
+    }
+    env
+}
+
+#[cfg(target_os = "macos")]
+impl SystemProcesses {
+    /// A table call on `pid` did not answer: gone when the process is not there any more, and a
+    /// failure otherwise (a process that is there and cannot be read is not "nothing found").
+    fn unreadable<T>(&self, pid: u32) -> Look<T> {
+        match self.info(pid) {
+            Look::Gone => Look::Gone,
+            _ => Look::Failed,
+        }
+    }
 }
 
 /// A failed `proc_*` call (`got`, with errno): the process is not there or not this user's (so no
@@ -846,6 +895,19 @@ mod tests {
             allowed(&t, seen, BACKEND_PID, &dir.1, 1),
             Allowed::default()
         );
+    }
+
+    /// Only the environment part of a process's arguments is the environment: the same text in an
+    /// argument is not the run's mark.
+    #[test]
+    fn the_environment_is_read_after_the_arguments_and_never_from_them() {
+        let mut buf = 2i32.to_ne_bytes().to_vec();
+        buf.extend(b"/bin/sh\0\0\0");
+        buf.extend(b"sh\0RUN_SWEEP_ID=in-an-argument\0");
+        buf.extend(b"A=1\0RUN_SWEEP_ID=real\0\0");
+        let env = env_of(&buf);
+        assert_eq!(env, vec![&b"A=1"[..], &b"RUN_SWEEP_ID=real"[..]]);
+        assert!(env_of(&[1, 0]).is_empty());
     }
 
     #[test]

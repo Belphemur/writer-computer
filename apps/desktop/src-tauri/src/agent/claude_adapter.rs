@@ -145,36 +145,6 @@ impl ClaudeAdapter {
     pub fn deny_skill(name: &str) -> String {
         format!("Skill({name})")
     }
-
-    /// Not used while the agent's access to the chat's temp folder asks (`Session::config_for`
-    /// hands the agent no folder; spec "The split"), kept tested for the follow-up.
-    ///
-    /// The `--allowedTools` rules that let the file tools work in the chat's temp folder `dir`
-    /// with no question (ADR 2026-12-17): Claude's rule of its read tools and the one of its edit
-    /// tools (a `Read(..)` rule covers Read, Grep and Glob, an `Edit(..)` rule every tool that
-    /// writes a file), named by role from the tool table, on the absolute `//<dir>/**`. Recorded
-    /// with the real CLI (`fixtures/k-k04-chat-temp-rules.json`): a path with a space works, a link
-    /// in the folder, or in a folder inside it (`k-k05-...`), that leads out is resolved by the CLI at
-    /// each call and still asked, plan mode still asks. The rules are fixed at launch: they cannot
-    /// follow the folder's run-in-flight state (a swap between the CLI's check and its write is not
-    /// covered; a `PreToolUse` hook on the write tools would, `k-k06-...`, see the spec). None for a path the rule
-    /// would read as a pattern (or not absolute, or not text): the folder is then asked like any.
-    pub fn temp_rules(root: &crate::pysandbox::chat_tmp::TempRoot) -> Vec<String> {
-        let Some(dir) = root.path().to_str().filter(|d| {
-            // (and what a rule of the CLI's own syntax would read as more than a name)
-            root.intact()
-                && crate::pysandbox::chat_tmp::is_plain_path(d)
-                && !d.ends_with('/')
-                && !d.chars().any(|c| "]})(\\!#,".contains(c))
-        }) else {
-            return Vec::new();
-        };
-        [Role::Read, Role::Replace]
-            .into_iter()
-            .filter_map(|role| table().name_of(role))
-            .map(|tool| format!("{tool}(/{dir}/**)"))
-            .collect()
-    }
 }
 
 impl RoleAdapter for ClaudeAdapter {
@@ -299,39 +269,6 @@ mod tests {
             "the probe no longer shows what the decision rests on"
         );
         assert_eq!(ClaudeAdapter::deny_skill("proj-skill"), "Skill(proj-skill)");
-    }
-
-    /// The temp folder's rules: the read and edit families on `//<dir>/**`, a space kept (K4),
-    /// and none for a path the rule syntax would read otherwise, or for a folder that is no longer
-    /// the one made.
-    #[test]
-    fn the_temp_folders_rules_name_the_read_and_edit_families_on_that_folder_only() {
-        use crate::pysandbox::chat_tmp::TempRoot;
-        let base = tempfile::tempdir().unwrap();
-        let base = base.path().canonicalize().unwrap();
-        let rules = |name: &str| {
-            let dir = base.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            ClaudeAdapter::temp_rules(&TempRoot::adopt(&dir).unwrap())
-        };
-        let dir = base.join("Application Support/t");
-        assert_eq!(
-            rules("Application Support/t"),
-            [
-                format!("Read(/{}/**)", dir.display()),
-                format!("Edit(/{}/**)", dir.display())
-            ]
-        );
-        for bad in [
-            "b*c", "b?c", "[b]", "{b}", "b)c", "b(c", "b\\c", "!b", "#b", "b,c", "b\nc",
-        ] {
-            assert!(rules(bad).is_empty(), "{bad}");
-        }
-        // replaced by a link since it was made: no rule
-        let made = TempRoot::adopt(&dir).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
-        std::os::unix::fs::symlink(&base, &dir).unwrap();
-        assert!(ClaudeAdapter::temp_rules(&made).is_empty());
         // the adapter never hands a name it refuses, and refuses only natives that are off
         let mut off = crate::agent::skills::test_native("proj-skill");
         off.enabled = false;

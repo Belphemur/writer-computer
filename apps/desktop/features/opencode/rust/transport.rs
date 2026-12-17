@@ -140,8 +140,6 @@ pub struct Ask<'a> {
     pub cwd: &'a Path,
     /// The chat's memory folder (setting `agent.memory` = `vault`), absolute.
     pub memory: Option<&'a Path>,
-    /// The chat's temp folder (ADR 2026-12-17), canonical: a file in it is the chat's own.
-    pub temp: Option<&'a crate::pysandbox::chat_tmp::TempRoot>,
     /// The tool call that raised the request, by the name the server gave it (`execute` for an
     /// inner call of a codemode script), `None` when the call is not known.
     pub via: Option<&'a str>,
@@ -317,8 +315,6 @@ struct TState {
     model: Option<ModelRef>,
     system_prompt: Option<String>,
     memory: Option<PathBuf>,
-    /// The chat's temp folder (`LaunchConfig::temp_dir`).
-    temp: Option<crate::pysandbox::chat_tmp::TempRoot>,
     /// What the user allowed for this chat only (`{action, resource}`): Writer answers a matching
     /// request of the chat's own session itself.
     kept: Vec<AllowRule>,
@@ -613,7 +609,6 @@ impl Transport for OpencodeTransport {
             st.mode = Some(s.permission_mode);
             st.system_prompt = req.launch.system_prompt.clone();
             st.memory = req.launch.memory_dir.clone();
-            st.temp = req.launch.temp_dir.clone();
             st.gate = req.launch.shell_gate.clone();
             if let Some(m) = s.model.as_deref().and_then(ModelRef::parse) {
                 st.model = Some(ModelRef {
@@ -1934,7 +1929,6 @@ impl TInner {
             root: &self.root,
             cwd: &self.cwd,
             memory: st.memory.as_deref(),
-            temp: st.temp.as_ref(),
             via: call.and_then(|call| st.map.as_ref()?.call_name(call)),
             input: call.and_then(|call| st.map.as_ref()?.call_input(call)),
             args: d["metadata"].get("input"),

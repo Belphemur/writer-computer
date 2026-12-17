@@ -483,11 +483,10 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
     }
     // The chat's temp folder itself (ADR 2026-12-17): a run may write in it, never remove, rename,
     // replace or change the mode of the folder (it could put a link of its own at its path, and
-    // everything that reads the folder as the chat's own would follow it), and never make a
-    // symbolic link inside it, where one would lead anywhere (the shell gate and OpenCode read
-    // the folder with no card). Where the sandbox cannot say so (bubblewrap binds the folder, so
-    // it cannot be removed or renamed; Landlock has no such rule), the walk of the one rule
-    // (`chat_tmp::TempRoot::holds_deep`) is the guard.
+    // everything that uses the folder as the chat's own would follow it), and never make a
+    // symbolic link or a hard link inside it, where one would lead anywhere. Where the sandbox
+    // cannot say so (bubblewrap binds the folder, so it cannot be removed or renamed; Landlock has
+    // no such rule), the identity check (`TempRoot::intact`) and the room look are the guard.
     if let Some(t) = &policy.tmp {
         let root = param("T", &t.path)?.replacen("subpath", "literal", 1);
         hiding.push_str(&format!("(deny file-write* {root})\n"));

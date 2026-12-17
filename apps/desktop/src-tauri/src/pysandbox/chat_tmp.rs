@@ -3,7 +3,7 @@
 //! is, its mode, its life (make, delete, sweep) and how full it is. The chat's session owns one
 //! [`ChatTemp`] (`agent::runner::Session`): made before the backend launches, kept across a restart
 //! of the chat's process, deleted when the chat ends; a run of the chat is handed its path by the
-//! app (`ChatHandle::temp_dir`), never by a call's arguments.
+//! app (`ChatHandle::temp_root`), never by a call's arguments.
 //!
 //! `<app data>/python/chat-tmp/<app start>/<random>/`: the app start's folder
 //! ([`crate::app_start::id`]) so the next start sweeps every earlier one, a crash included; the
@@ -110,17 +110,13 @@ impl Drop for ChatTemp {
     }
 }
 
-/// A chat's temp folder as a use sees it: its path and the identity (device and inode) it had when
-/// made, and the one rule for what is inside it. Cheap to clone; every use that asks "is this in
-/// the chat's temp folder" asks here (the shell gate, both OpenCode answers, the room look), never
-/// by a path prefix of its own.
-///
-/// A script of the chat can write in the folder, so it can plant a link there that leads anywhere,
-/// and where the sandbox cannot forbid it, replace the folder itself with one. So a path is
-/// inside only when the folder is still that same real directory ([`TempRoot::intact`]) and no
-/// link is on the way ([`TempRoot::holds`]); a use that can follow links below the path (a
-/// recursive or link-following command, an ask for the folder as a whole) asks
-/// [`TempRoot::holds_deep`].
+/// A chat's temp folder as the app's own code sees it: its path and the identity (device and
+/// inode) it had when made, whether the chat ended, how many runs hold it and whether a survivor
+/// of a run taints it. Cheap to clone. The folder is the runs' alone (the agent's own access to it
+/// asks, `agent-python-sandbox-spec.md` "The split"); a script of the chat can write in it, so it
+/// can plant a link there, and where the sandbox cannot forbid it, replace the folder itself with
+/// one: a run is given the folder only while it is still that same real directory
+/// ([`TempRoot::intact`]) and its look finds room ([`TempRoot::check_room`]).
 #[derive(Clone)]
 pub struct TempRoot {
     dir: PathBuf,
@@ -169,21 +165,19 @@ impl TempRoot {
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && identity(&m) == self.id)
     }
 
-    /// A run of the chat begins to be able to write in the folder: until the guard drops, the rule
-    /// answers "not inside" for every caller ([`holds`](Self::holds)), so a call the agent makes
-    /// meanwhile gets its card as it did before the folder: what a run can do to the folder, a
-    /// link moved in or a file swapped, may happen between a check and its use. The guard also
-    /// clears the folder when it drops and the chat ended meanwhile ([`reap`](Self::reap)). The
-    /// one place that calls it is the chat's own run lease (`Session::begin_run`, which owns the
-    /// count of runs in flight): this count is derived from it, never kept apart.
+    /// A run of the chat begins to be able to write in the folder: until the guard drops the
+    /// chat's folder is in use, and the guard clears it when it drops last and the chat ended
+    /// meanwhile ([`reap`](Self::reap)). The one place that calls it is the chat's own run lease
+    /// (`Session::begin_run`, which owns the count of runs in flight): this count is derived from
+    /// it, never kept apart, and held until the run's process really ended.
     pub fn begin_run(&self) -> RunGuard {
         self.live.fetch_add(1, Ordering::SeqCst);
         RunGuard(self.clone())
     }
 
     /// A process of a run of this chat outlived the run and could not be ended (`process_run`'s
-    /// sweep): until the chat ends no call is judged inside the folder ([`holds`](Self::holds)),
-    /// so every access to it asks as it did before the folder.
+    /// sweep): until the chat ends the folder is no run's (`run::fit_tmp`: the run keeps a temp of
+    /// its own and says so), since the survivor may be changing it.
     pub fn taint(&self) {
         self.tainted.store(true, Ordering::SeqCst);
     }
@@ -191,73 +185,6 @@ impl TempRoot {
     /// Was the folder tainted ([`taint`](Self::taint))?
     pub fn tainted(&self) -> bool {
         self.tainted.load(Ordering::SeqCst)
-    }
-
-    /// How many runs of the chat hold the folder now.
-    pub fn runs_in_flight(&self) -> usize {
-        self.live.load(Ordering::SeqCst)
-    }
-
-    /// Is `path` (absolute, no `..`) in the folder: it [`intact`](Self::intact), no run of the chat
-    /// is in flight, no link is on the way from it (each part that exists is looked at, not
-    /// followed; the file itself included), and what is there is a folder or a regular file (a
-    /// pipe would hang a read)? A link a script planted may lead anywhere, so a path through one
-    /// is not in the folder. What is not there yet leads nowhere (only "not found" says so: any
-    /// other error is "not inside").
-    pub fn holds(&self, path: &Path) -> bool {
-        let Ok(rest) = path.strip_prefix(&self.dir) else {
-            return false;
-        };
-        if !self.intact() || self.runs_in_flight() > 0 || self.tainted() {
-            return false;
-        }
-        let mut at = self.dir.clone();
-        let mut parts = rest.components().peekable();
-        while let Some(part) = parts.next() {
-            let std::path::Component::Normal(name) = part else {
-                return false;
-            };
-            at.push(name);
-            match fs::symlink_metadata(&at) {
-                Ok(m) if m.file_type().is_symlink() => return false,
-                Ok(m) if parts.peek().is_none() && !(m.is_dir() || m.is_file()) => return false,
-                // a file with a second name may be another file's (a run that could write
-                // elsewhere linked it in): what the agent edits there is edited there too
-                Ok(m) if m.is_file() && super::grants::has_other_names(&m) => return false,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-                Err(_) => return false,
-            }
-        }
-        true
-    }
-
-    /// [`holds`](Self::holds) for a use that can follow links below `path`: when `path` is a
-    /// folder, the whole of it holds no link and no pipe or device either. The walk is the room
-    /// look's, with its bounds: past them, or a folder it cannot read, is "not inside", and so is one
-    /// that holds a file with a second name.
-    pub fn holds_deep(&self, path: &Path) -> bool {
-        if !self.holds(path) {
-            return false;
-        }
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.is_dir() => look(path, CAP_BYTES, MAX_ENTRIES).is_ok_and(|r| {
-                !(r.room.has_link
-                    || r.room.has_special
-                    || r.room.too_many_links
-                    || !r.room.hard_links.is_empty())
-            }),
-            _ => true,
-        }
-    }
-
-    /// One judgement of a command or a call: the same folder asked about more than once is
-    /// walked once ([`Judgement`]); nothing is kept past it.
-    pub fn judge(&self) -> Judgement<'_> {
-        Judgement {
-            root: self,
-            deep: Default::default(),
-        }
     }
 
     /// Has the chat ended (its folder is deleted)? Nothing is inside a folder that is gone.
@@ -338,47 +265,20 @@ impl TempRoot {
     }
 }
 
-/// [`TempRoot::holds_deep`] for the duration of one judgement: each path is walked once however
-/// many words of the command name it. No cache across judgements (the folder changes).
-pub struct Judgement<'a> {
-    root: &'a TempRoot,
-    deep: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
-}
-
-impl Judgement<'_> {
-    pub fn holds_deep(&self, path: &Path) -> bool {
-        if let Some(known) = self.deep.borrow().get(path) {
-            return *known;
-        }
-        let answer = self.root.holds_deep(path);
-        self.deep.borrow_mut().insert(path.to_path_buf(), answer);
-        answer
-    }
-}
-
 /// A run of the chat in flight ([`TempRoot::begin_run`]).
 pub struct RunGuard(TempRoot);
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        self.0.live.fetch_sub(1, Ordering::SeqCst);
-        self.0.reap();
+        if self.0.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.reap();
+        }
     }
 }
 
 /// The line a run is refused with when the folder is no longer the one made for the chat.
 pub const REPLACED: &str =
     "this chat's temp folder is not the folder Writer made for it any more: close the chat to get a new one";
-
-/// A path a rule can name literally (never a pattern): absolute, no `..`, no control character and
-/// none of the glob characters (`*?[{`). The one test every answer about the folder makes of a path
-/// before it asks [`TempRoot::holds`] (OpenCode's answers; Claude's allow rules add the characters
-/// of their own syntax, `ClaudeAdapter::temp_rules`).
-pub fn is_plain_path(p: &str) -> bool {
-    p.starts_with('/')
-        && !p.split('/').any(|c| c == "..")
-        && !p.chars().any(|c| c.is_control() || "*?[{".contains(c))
-}
 
 /// What [`TempRoot::remove_files_with_secrets`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -460,11 +360,6 @@ pub struct Room {
     pub hard_links: Vec<PathBuf>,
     /// More than [`MAX_HIDDEN`] hard links are there.
     pub too_many_links: bool,
-    /// A symbolic link is in it, anywhere: what a use that follows links ([`TempRoot::holds_deep`])
-    /// must not meet.
-    pub has_link: bool,
-    /// A pipe or a device is in it: a read of it would wait.
-    pub has_special: bool,
 }
 
 /// What a look at a folder found and how it ended.
@@ -474,15 +369,13 @@ struct Look {
     end: End,
 }
 
-/// The one measuring walk: the folder's sockets, hard links, links and special files, and what
+/// The one measuring walk: the folder's sockets and hard links, and what
 /// it takes on disk, stopping at `cap` bytes or `max_entries` entries. `Err` is a folder that
 /// could not be opened at all.
 fn look(dir: &Path, cap: u64, max_entries: usize) -> Result<Look, ()> {
     let mut room = Room::default();
     let mut bytes: u64 = 0;
     let end = walk(dir, max_entries, &mut |e| {
-        room.has_link |= e.is_link();
-        room.has_special |= e.is_special();
         if e.is_dir() {
             return ControlFlow::Continue(());
         }
@@ -617,150 +510,65 @@ mod tests {
         assert!(temp.root().intact());
         temp.delete();
         assert!(!temp.root().intact());
-        assert!(!temp.root().holds(&temp.path().join("a")));
     }
 
-    /// The one rule: a path is inside only while the folder is the real directory that was made
-    /// and no link is on the way; a folder removed and replaced by a link (a script could, before
-    /// the sandbox forbade it) or by another directory at the same path is not it.
+    /// The folder is the run's only while it is the real directory that was made: one removed and
+    /// replaced by a link (a script could, before the sandbox forbade it) or by another directory
+    /// at the same path is not it, and a run is refused in one line.
     #[cfg(unix)]
     #[test]
-    fn the_rule_is_false_for_a_root_that_is_a_link_or_another_inode() {
+    fn the_folder_is_not_intact_as_a_link_or_another_inode() {
         let (_d, data) = data();
         let elsewhere = tempfile::tempdir().unwrap();
         fs::write(elsewhere.path().join("x"), "private").unwrap();
         let temp = ChatTemp::make(&data).unwrap();
         let root = temp.root().clone();
-        let at = |n: &str| root.path().join(n);
-        fs::write(at("a"), "a").unwrap();
+        fs::write(root.path().join("a"), "a").unwrap();
         assert!(root.intact());
-        assert!(root.holds(&at("a")) && root.holds(&at("not-yet")) && root.holds(root.path()));
-        assert!(root.holds_deep(root.path()) && root.holds_deep(&at("a")));
-        // beside it, `..` and relative never are
-        assert!(!root.holds(&root.path().parent().unwrap().join("other")));
-        assert!(!root.holds(&at("../x")) && !root.holds(Path::new("a")));
-        // a link on the way, the file itself included
-        std::os::unix::fs::symlink(elsewhere.path(), at("dir")).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path().join("x"), at("file")).unwrap();
-        assert!(!root.holds(&at("dir/x")) && !root.holds(&at("dir")));
-        assert!(!root.holds(&at("file")));
         // the folder itself replaced by a link to another folder
         let moved = root.path().with_file_name("moved");
         fs::rename(root.path(), &moved).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), root.path()).unwrap();
         assert!(!root.intact());
-        assert!(!root.holds(&at("x")) && !root.holds_deep(&at("x")) && !root.holds(root.path()));
         assert_eq!(root.check_room().unwrap_err(), REPLACED);
         // and by another real directory at the same path: another inode
         fs::remove_file(root.path()).unwrap();
         fs::create_dir(root.path()).unwrap();
-        assert!(!root.intact() && !root.holds(&at("x")));
+        assert!(!root.intact());
         assert_eq!(root.check_room().unwrap_err(), REPLACED);
         // put back, it is the same folder again
         fs::remove_dir(root.path()).unwrap();
         fs::rename(&moved, root.path()).unwrap();
-        assert!(root.intact() && root.holds(&at("a")));
+        assert!(root.intact());
         assert!(
-            TempRoot::adopt(&at("dir")).is_none(),
-            "a link is not a folder to adopt"
+            TempRoot::adopt(&root.path().join("a")).is_none(),
+            "a file is not a folder to adopt"
         );
-        assert!(TempRoot::adopt(&at("a")).is_none());
     }
 
-    /// While a run of the chat is in flight, nothing is "inside" for any caller: what the run does
-    /// to the folder can land between a check and its use, so the call asks as it did before the
-    /// folder was the chat's; with no run in flight it is card-free again.
+    /// The last run of an ended chat to end clears what it made again; one that is not the last
+    /// leaves the folder to the run still going.
     #[test]
-    fn a_run_in_flight_makes_the_rule_say_no_and_the_last_one_to_end_clears_an_ended_chat() {
+    fn the_last_run_to_end_clears_an_ended_chat() {
         let (_d, data) = data();
         let temp = ChatTemp::make(&data).unwrap();
         let root = temp.root().clone();
-        let file = root.path().join("a");
-        fs::write(&file, "a").unwrap();
-        assert!(root.holds(&file) && root.holds_deep(root.path()));
-        let one = root.begin_run();
-        let two = root.begin_run();
-        assert_eq!(root.runs_in_flight(), 2);
-        assert!(!root.holds(&file) && !root.holds_deep(root.path()));
-        // the room look is the run's own: it still works
+        let (one, two) = (root.begin_run(), root.begin_run());
+        // the room look is the run's own: it works while runs are in flight
         assert!(root.check_room().is_ok());
-        drop(one);
-        assert!(!root.holds(&file), "one run is still in flight");
-        drop(two);
-        assert!(root.holds(&file) && root.holds_deep(root.path()));
-        // the chat ends while a run goes: the run's end clears what it made again
-        let run = root.begin_run();
         temp.delete();
         fs::create_dir(root.path()).unwrap();
         fs::write(root.path().join("late"), "x").unwrap();
-        drop(run);
+        drop(one);
+        assert!(root.path().join("late").exists(), "a run is still going");
+        drop(two);
         assert!(!root.path().exists());
     }
 
-    /// Only a missing path "leads nowhere": any other error looking at a part of the path (a
-    /// folder it may not enter, a name too long) is "not inside", never "not there yet". And the
-    /// same judgement walks a folder once.
+    /// The room look's bounds: past the walk's entry bound it is an error, never a partial answer.
     #[cfg(unix)]
     #[test]
-    fn only_a_missing_path_leads_nowhere_and_a_judgement_walks_a_folder_once() {
-        use std::os::unix::fs::PermissionsExt;
-        let (_d, data) = data();
-        let temp = ChatTemp::make(&data).unwrap();
-        let root = temp.root();
-        fs::create_dir(root.path().join("locked")).unwrap();
-        fs::write(root.path().join("locked/f"), "x").unwrap();
-        assert!(root.holds(&root.path().join("locked/not-yet")));
-        fs::set_permissions(
-            root.path().join("locked"),
-            fs::Permissions::from_mode(0o000),
-        )
-        .unwrap();
-        // the folder cannot be entered: its parts are not known, so not inside
-        assert!(!root.holds(&root.path().join("locked/f")));
-        fs::set_permissions(
-            root.path().join("locked"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        // a file used as a folder (`a/b` where `a` is a file) is no "not there yet" either
-        fs::write(root.path().join("plain"), "x").unwrap();
-        assert!(!root.holds(&root.path().join("plain/b")));
-        // a judgement answers the same path from its first walk, even if the folder changes under
-        // it (a fresh one sees the change)
-        fs::create_dir(root.path().join("d")).unwrap();
-        let judged = root.judge();
-        assert!(judged.holds_deep(&root.path().join("d")));
-        std::os::unix::fs::symlink("/", root.path().join("d/l")).unwrap();
-        assert!(
-            judged.holds_deep(&root.path().join("d")),
-            "memo within one judgement"
-        );
-        assert!(!root.judge().holds_deep(&root.path().join("d")));
-    }
-
-    /// For a use that can follow links below a folder, the folder is inside only when nothing in
-    /// its tree is a link; over the walk's bounds it is not inside.
-    #[cfg(unix)]
-    #[test]
-    fn a_folder_holding_a_link_anywhere_is_not_inside_for_a_use_that_follows_links() {
-        let (_d, data) = data();
-        let outside = tempfile::tempdir().unwrap();
-        let temp = ChatTemp::make(&data).unwrap();
-        let root = temp.root();
-        fs::create_dir_all(root.path().join("a/b")).unwrap();
-        fs::create_dir_all(root.path().join("c")).unwrap();
-        assert!(root.holds_deep(root.path()));
-        std::os::unix::fs::symlink(outside.path(), root.path().join("a/b/l")).unwrap();
-        assert!(!root.holds_deep(root.path()));
-        assert!(!root.holds_deep(&root.path().join("a")));
-        // a sibling of the link's folder is clean, a file always is
-        assert!(root.holds_deep(&root.path().join("c")));
-        fs::write(root.path().join("f"), "x").unwrap();
-        assert!(root.holds_deep(&root.path().join("f")));
-        // a dangling link counts, and the room look says so
-        assert!(check_room(root.path()).unwrap().has_link);
-        assert!(!check_room(&root.path().join("c")).unwrap().has_link);
-        // past the walk's entry bound: not inside (the bounds, here small, are the room check's)
+    fn the_room_look_is_bounded_by_its_entries() {
         let many = tempfile::tempdir().unwrap();
         for i in 0..5 {
             fs::File::create(many.path().join(i.to_string())).unwrap();
@@ -864,13 +672,7 @@ mod tests {
         for i in 0..10 {
             fs::write(outside.path().join(i.to_string()), vec![0u8; 4096]).unwrap();
         }
-        assert_eq!(
-            check_room(temp.path()).unwrap(),
-            Room {
-                has_link: true,
-                ..Room::default()
-            }
-        );
+        assert_eq!(check_room(temp.path()).unwrap(), Room { ..Room::default() });
         fs::remove_file(temp.path().join("out")).unwrap();
         assert_eq!(check_room(temp.path()).unwrap(), Room::default());
         fs::write(temp.path().join("own"), "x").unwrap();

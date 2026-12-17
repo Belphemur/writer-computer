@@ -1,22 +1,26 @@
-//! No process of a run survives its end (the temp folder's rule needs a folder that stops
-//! changing when the run does, ADR 2026-12-17). A group kill misses a child that called `setsid`
-//! and forked again: it leaves the group, and when its parent exits it is the child of launchd, so
-//! no walk down from the run finds it either. So a run is followed while it goes and swept when it
-//! ends, by two things a child cannot easily shed:
+//! Best effort, macOS only: end the processes of a run that a group kill misses. A child that
+//! called `setsid` and forked again leaves the group, and when its parent exits it belongs to
+//! launchd, so no walk down from the run finds it either. This is NOT kernel-enforced and does not
+//! promise that no process of a run survives it; when it cannot say it ended everything it says
+//! so ([`Sweep::finish`] returns `false`, the caller is told, and the chat's temp folder is
+//! tainted). A run is followed while it goes and swept when it ends, by what a child cannot easily
+//! shed:
 //!
 //! - **descent**: every process seen with the run's process (or one already seen) as its parent
-//!   is recorded with its start time (a pid reused later is another process);
+//!   is recorded with its start time (a pid reused later is another process); a poll looks at a
+//!   bounded number of processes, so a run with many of them is looked at in turns, and a poll
+//!   that left work undone makes the end uncertain;
 //! - **the mark**: the run's environment carries `RUN_SWEEP_ID=<random>`, which the whole tree
-//!   inherits; a process of this user that holds it is the run's, whatever its parent became.
-//!
+//!   inherits; a process of this user whose environment (not its arguments) holds it is the run's;
 //! - **the pipe**: a process that still holds the write end of the run's stdout or stderr pipe is
-//!   the run's too (a daemon that forgot to close its descriptors; found in the kernel's table of
-//!   open files, so neither a new session nor a cleared environment hides it);
+//!   the run's too (found in the kernel's table of open files, so a new session or a cleared
+//!   environment does not hide it).
 //!
-//! At the end, every such process is killed and the table looked at again, until none is left.
-//! What it does not catch: a process that cleared its own environment and double-forked between
-//! two looks (about 2 ms) of a live run. Bubblewrap needs none of this (its own PID namespace
-//! ends with the run); Landlock alone on Linux gets the group kill only.
+//! At the end every such process is looked at again, killed and the table looked at again, until
+//! two looks in a row find none and none could not be made. What it can miss: a daemon that
+//! cleared its environment, closed its pipes and double-forked between two polls (about 2 ms) of a
+//! live run, or past a poll's budget. Bubblewrap needs none of this (its PID namespace ends with
+//! the run); Landlock alone on Linux gets the group kill only.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -34,7 +38,7 @@ const SWEEP_LIMIT: Duration = Duration::from_secs(3);
 /// The most lookups one [`Sweep::poll`] makes (descent of a run that forks without end must not
 /// make the wait loop cost more and more); what it leaves is looked at by the next poll and by
 /// the end's full table walk.
-const POLL_LOOKUPS: usize = 64;
+const POLL_LOOKUPS: usize = 256;
 
 /// How many clean looks in a row end a sweep: one look can have missed a process that was
 /// between two states, a second one a little later says it is stable.
@@ -57,6 +61,10 @@ pub struct Sweep {
     writers: Vec<u64>,
     done: bool,
     unswept: Option<Unswept>,
+    /// Where the next poll goes on among the processes seen.
+    cursor: usize,
+    /// A poll ran out of budget with work left: what it did not look at may have forked away.
+    starved: bool,
     /// [`SWEEP_LIMIT`]; a test shortens it.
     limit: Duration,
 }
@@ -96,71 +104,91 @@ impl Sweep {
             leader: start,
             done: false,
             unswept,
+            cursor: 0,
+            starved: false,
             limit: SWEEP_LIMIT,
         }
     }
 
     /// Records the processes that descend from the run's, as the kernel lists the children of
     /// each (a few calls, so it can be asked every couple of milliseconds): only of a process that
-    /// is still the one seen (a reused pid is not followed), and at most [`POLL_LOOKUPS`] lookups.
+    /// is still the one seen (a reused pid is not followed). At most [`POLL_LOOKUPS`] lookups: the
+    /// run's own process first, with a share of its own, then what was seen, from where the last
+    /// poll stopped; nothing seen is ever dropped for want of budget. A poll that left work
+    /// undone says so ([`Sweep::finish`] then cannot call the sweep complete).
     pub fn poll(&mut self) {
-        let mut budget = POLL_LOOKUPS;
-        let spend = |n: &mut usize| {
-            *n = n.saturating_sub(1);
-            *n > 0
-        };
-        // what is gone, or is another process under the same pid, is forgotten
         let procs = Arc::clone(&self.procs);
-        let mut keep = HashMap::new();
-        for (pid, start) in std::mem::take(&mut self.seen) {
-            match procs.info(pid) {
-                Look::Found(i) if i.start == start => {
-                    keep.insert(pid, start);
-                }
-                // a lookup that failed keeps it: the end looks at it again
-                Look::Failed => {
-                    keep.insert(pid, start);
-                }
-                _ => {}
-            }
-            if !spend(&mut budget) {
-                break;
-            }
-        }
-        self.seen = keep;
         if let Some((pid, start)) = self.leader {
             if !matches!(procs.info(pid), Look::Found(i) if i.start == start) {
                 self.leader = None;
             }
         }
-        let mut frontier: Vec<u32> = self
-            .leader
-            .map(|(p, _)| p)
-            .into_iter()
-            .chain(self.seen.keys().copied())
-            .collect();
-        while let Some(parent) = frontier.pop() {
-            if !spend(&mut budget) {
+        let mut left = POLL_LOOKUPS;
+        // (what was seen before this poll: what the leader just forked was looked at already)
+        let mut pids: Vec<u32> = self.seen.keys().copied().collect();
+        pids.sort_unstable();
+        // (the run's own process first, so what it forks late is never behind what was seen)
+        if let Some((leader, _)) = self.leader {
+            if self.expand(leader, &mut left) {
+                self.starved = true;
+            }
+        }
+        let n = pids.len();
+        let from = if n == 0 { 0 } else { self.cursor % n };
+        for k in 0..n {
+            let pid = pids[(from + k) % n];
+            if left == 0 {
+                self.cursor = from + k;
+                self.starved = true;
                 return;
             }
-            let Look::Found(kids) = procs.children(parent) else {
+            left -= 1;
+            let Some(&start) = self.seen.get(&pid) else {
                 continue;
             };
-            for pid in kids {
-                if self.seen.contains_key(&pid) || pid == self.me {
+            match procs.info(pid) {
+                Look::Found(i) if i.start == start => {}
+                // a lookup that failed keeps it: the end looks at it again
+                Look::Failed => continue,
+                _ => {
+                    self.seen.remove(&pid);
                     continue;
                 }
-                if !spend(&mut budget) {
-                    return;
-                }
-                if let Look::Found(i) = procs.info(pid) {
-                    if i.uid == self.uid {
-                        self.seen.insert(pid, i.start);
-                        frontier.push(pid);
-                    }
+            }
+            if self.expand(pid, &mut left) {
+                self.starved = true;
+                self.cursor = from + k;
+                return;
+            }
+        }
+        self.cursor = 0;
+    }
+
+    /// Records the children of `parent` not seen yet. `true`: the budget ran out first.
+    fn expand(&mut self, parent: u32, budget: &mut usize) -> bool {
+        let procs = Arc::clone(&self.procs);
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        let Look::Found(kids) = procs.children(parent) else {
+            return false;
+        };
+        for pid in kids {
+            if self.seen.contains_key(&pid) || pid == self.me {
+                continue;
+            }
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            if let Look::Found(i) = procs.info(pid) {
+                if i.uid == self.uid {
+                    self.seen.insert(pid, i.start);
                 }
             }
         }
+        false
     }
 
     fn adopt_descendants(&mut self, rows: &[(u32, Info)]) {
@@ -268,11 +296,31 @@ impl Sweep {
             if Instant::now() > until {
                 break false;
             }
-            for pid in self.seen.keys() {
-                self.procs.kill(*pid);
+            // each is looked at again just before: the same process (start time) of this user, and
+            // one that cannot be looked at is not killed, and is not clean either
+            let mut unverified = false;
+            let mut kill = Vec::new();
+            let mut gone = Vec::new();
+            for (pid, start) in &self.seen {
+                match self.procs.info(*pid) {
+                    Look::Found(i) if i.start == *start && i.uid == self.uid => kill.push(*pid),
+                    Look::Failed => unverified = true,
+                    _ => gone.push(*pid),
+                }
+            }
+            for pid in gone {
+                self.seen.remove(&pid);
+            }
+            for pid in kill {
+                self.procs.kill(pid);
+            }
+            if unverified {
+                clean = 0;
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+        // (a poll that left work undone may have missed a process that went away from its parent)
+        let ended = ended && !self.starved;
         if !ended {
             if let Some(hook) = &self.unswept {
                 hook();
@@ -650,5 +698,123 @@ mod tests {
         s.poll();
         let used = t.calls.load(Ordering::SeqCst) - before;
         assert!(used <= POLL_LOOKUPS + 2, "{used} lookups in one poll");
+    }
+
+    /// The run forks many idle children, then a late one forks a child that cleared its
+    /// environment, holds no pipe and is left to the init when its parent goes: the descent
+    /// finds it however many siblings there are, or the sweep says it could not.
+    fn late_double_fork(decoys: u32) -> (Arc<Table>, bool, usize) {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        for i in 0..decoys {
+            t.add(
+                2000 + i,
+                P {
+                    ppid: 10,
+                    start: u64::from(i) + 100,
+                    ..P::default()
+                },
+            );
+        }
+        let (hook, n) = counted();
+        let mut s = sweep(&t, Some(hook));
+        for _ in 0..5 {
+            s.poll();
+        }
+        t.add(
+            5000,
+            P {
+                ppid: 10,
+                start: 7000,
+                ..P::default()
+            },
+        );
+        for _ in 0..20 {
+            s.poll();
+        }
+        t.add(
+            5001,
+            P {
+                ppid: 5000,
+                start: 7001,
+                ..P::default()
+            },
+        );
+        for _ in 0..20 {
+            s.poll();
+        }
+        t.procs.lock().unwrap().remove(&5000);
+        t.procs.lock().unwrap().get_mut(&5001).unwrap().ppid = 1;
+        for _ in 0..5 {
+            s.poll();
+        }
+        t.procs.lock().unwrap().remove(&10);
+        let ended = s.finish();
+        (t, ended, n.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn many_idle_children_do_not_starve_the_descent() {
+        for decoys in [0, 10, 62, 70, 100] {
+            let (t, ended, said) = late_double_fork(decoys);
+            assert!(!t.alive(5001), "{decoys}: the grandchild survived");
+            assert!(ended && said == 0, "{decoys}: ended={ended} said={said}");
+        }
+    }
+
+    /// Past what a poll can look at the sweep says so rather than calling itself complete.
+    #[test]
+    fn a_poll_that_ran_out_of_budget_is_said_at_the_end() {
+        let (t, ended, said) = late_double_fork(3000);
+        assert!(
+            !t.alive(5001) || (!ended && said == 1),
+            "ended={ended} said={said}"
+        );
+        assert!(!ended && said == 1, "ended={ended} said={said}");
+    }
+
+    /// Before a kill the process is looked at again: another process under the pid, or one that
+    /// cannot be looked at, is not killed.
+    #[test]
+    fn a_process_is_verified_before_it_is_killed() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        t.add(
+            20,
+            P {
+                ppid: 0,
+                start: 8,
+                env: marked(),
+                ..P::default()
+            },
+        );
+        let mut s = sweep(&t, None);
+        t.procs.lock().unwrap().remove(&10);
+        s.pass();
+        assert!(s.seen.contains_key(&20));
+        // the process went and another took its pid, with the mark's text in its environment
+        t.procs.lock().unwrap().remove(&20);
+        t.add(
+            20,
+            P {
+                ppid: 0,
+                start: 99,
+                env: marked(),
+                ..P::default()
+            },
+        );
+        t.info_fails.lock().unwrap().insert(20);
+        s.limit = Duration::from_millis(100);
+        assert!(!s.finish());
+        assert!(
+            t.alive(20),
+            "a process that cannot be looked at is not killed"
+        );
+        t.info_fails.lock().unwrap().clear();
+        s.seen.insert(20, 8);
+        s.limit = Duration::from_secs(2);
+        // the old one is not this one: the entry is dropped, and the marked one found anew
+        assert!(s.finish());
+        assert_eq!(t.killed.lock().unwrap().len(), 1);
     }
 }
