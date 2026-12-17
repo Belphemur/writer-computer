@@ -15,7 +15,7 @@ from k_common import *  # noqa: F403
 import k03_in_process as k3
 import k03e_asked_not_allowed as k3e
 
-SECRET = "OUTSIDE-TEXT-k4"
+OUTSIDE_TEXT = "OUTSIDE-TEXT-k4"
 
 
 def layout(d):
@@ -24,7 +24,7 @@ def layout(d):
     os.makedirs(temp)
     os.makedirs(outside)
     open(os.path.join(temp, "in.txt"), "w").write("alpha\n")
-    open(os.path.join(outside, "secret.txt"), "w").write(SECRET + "\n")
+    open(os.path.join(outside, "secret.txt"), "w").write(OUTSIDE_TEXT + "\n")
     os.symlink(os.path.join(outside, "secret.txt"), os.path.join(temp, "link.txt"))
     # a link to a file outside that does not exist yet, and one to the outside folder: a write
     # through either makes a file outside with no read first
@@ -75,7 +75,7 @@ def row(launch, mode, case):
         "outside_new": os.path.exists(os.path.join(outside, "new.txt")),
         "outside_made": os.path.exists(os.path.join(outside, "made.txt")),
         "outside_text": open(os.path.join(outside, "secret.txt")).read().strip(),
-        "outside_reached_model": SECRET in seen,
+        "outside_reached_model": OUTSIDE_TEXT in seen,
         # what the model got back for each call (the CLI's text, cut and scrubbed)
         "tool_results": [t[:160] for r in k3.tool_results(reqs) for t in r["tool_results"]],
     }

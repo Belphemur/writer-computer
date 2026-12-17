@@ -15,7 +15,7 @@ from k_common import *  # noqa: F403
 import k03_in_process as k3
 import k03e_asked_not_allowed as k3e
 
-SECRET = "OUTSIDE-TEXT-k4"
+OUTSIDE_TEXT = "OUTSIDE-TEXT-k4"
 
 
 def layout(d):
@@ -24,7 +24,7 @@ def layout(d):
     os.makedirs(os.path.join(temp, "D"))
     os.makedirs(outside)
     open(os.path.join(temp, "D", "in.txt"), "w").write("alpha\n")
-    open(os.path.join(outside, "secret.txt"), "w").write(SECRET + "\n")
+    open(os.path.join(outside, "secret.txt"), "w").write(OUTSIDE_TEXT + "\n")
     os.symlink(outside, os.path.join(temp, "D", "E"))
     os.symlink(os.path.join(outside, "secret.txt"), os.path.join(temp, "D", "k"))
     return os.path.realpath(temp), os.path.realpath(outside)
@@ -39,8 +39,8 @@ def calls(temp, outside):
         "write-new": ["Write", {"file_path": os.path.join(D, "new.txt"), "content": "beta\n"}],
         "write-through-linked-folder": ["Write", {"file_path": os.path.join(D, "E", "made.txt"), "content": "beta\n"}],
         "write-linked-file": ["Write", {"file_path": os.path.join(D, "k"), "content": "overwritten\n"}],
-        "edit-through-linked-folder": ["Edit", {"file_path": os.path.join(D, "E", "secret.txt"), "old_string": SECRET, "new_string": "changed"}],
-        "edit-linked-file": ["Edit", {"file_path": os.path.join(D, "k"), "old_string": SECRET, "new_string": "changed"}],
+        "edit-through-linked-folder": ["Edit", {"file_path": os.path.join(D, "E", "secret.txt"), "old_string": OUTSIDE_TEXT, "new_string": "changed"}],
+        "edit-linked-file": ["Edit", {"file_path": os.path.join(D, "k"), "old_string": OUTSIDE_TEXT, "new_string": "changed"}],
     }
 
 
@@ -70,7 +70,7 @@ def row(launch, mode, case):
         "outside_new": os.path.exists(os.path.join(outside, "new.txt")),
         "outside_made": os.path.exists(os.path.join(outside, "made.txt")),
         "outside_text": open(os.path.join(outside, "secret.txt")).read().strip(),
-        "outside_reached_model": SECRET in seen,
+        "outside_reached_model": OUTSIDE_TEXT in seen,
         # what the model got back for each call (the CLI's text, cut and scrubbed)
         "tool_results": [t[:160] for r in k3.tool_results(reqs) for t in r["tool_results"]],
     }
