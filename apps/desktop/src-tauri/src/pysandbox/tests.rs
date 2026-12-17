@@ -26,6 +26,9 @@ impl Sandbox for Recording {
     fn can_hide(&self) -> bool {
         self.named != "landlock"
     }
+    fn ends_descendants(&self) -> bool {
+        self.named != "landlock"
+    }
     fn check(&self) -> Result<(), String> {
         Ok(())
     }

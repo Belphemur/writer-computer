@@ -235,6 +235,9 @@ fn the_chats_temp_folder_follows_the_saved_results_rule_for_hard_links_and_socke
         let (tmp, why) = super::run::fit_tmp(sb, path, &socket);
         assert!(tmp.is_none());
         assert!(why.unwrap().ends_with("it holds a unix socket"));
+    }
+    // a plain folder: shared where the sandbox ends a run's every process (the next test)
+    for sb in [&bwrap, &seatbelt] {
         let (tmp, why) = super::run::fit_tmp(sb, path, &Room::default());
         assert!(tmp.is_some_and(|t| t.hidden.is_empty()) && why.is_none());
     }
@@ -845,6 +848,33 @@ fn the_scan_for_a_secret_follows_no_link_and_sees_a_value_across_a_piece_and_pas
 /// and when the walk could not look at everything (a folder it cannot open, the entry bound) the
 /// folder's whole contents are cleared and it is said, never left half-checked.
 #[cfg(unix)]
+/// A run of the chat renames the secret file away and puts another file under its name while the
+/// scan reads it (`holds` runs mid-read, as such a run could): the name no longer refers to the
+/// file that was read, so removing it would leave the secret: the scan fails closed and clears.
+#[test]
+fn a_secret_file_renamed_away_while_it_is_read_does_not_survive_the_scan() {
+    use std::time::{Duration, SystemTime};
+    let rig = Rig::new();
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let secret = temp.path().join("a.txt");
+    fs::write(&secret, "TOKEN").unwrap();
+    let moved = temp.path().join("kept.txt");
+    let (s, m) = (secret.clone(), moved.clone());
+    let swapped = std::cell::Cell::new(false);
+    let holds = move |b: &[u8]| {
+        let hit = b.windows(5).any(|w| w == b"TOKEN");
+        if hit && !swapped.replace(true) {
+            fs::rename(&s, &m).unwrap();
+            fs::write(&s, "decoy").unwrap();
+        }
+        hit
+    };
+    let since = SystemTime::now() - Duration::from_secs(60);
+    let scan = temp.root().remove_files_with_secrets(since, 16, &holds);
+    assert!(scan.cleared, "{scan:?}");
+    assert!(!moved.exists(), "the secret file survived under a new name");
+}
+
 #[test]
 fn the_scan_for_a_secret_fails_closed_and_clears_the_folder_when_it_could_not_look_at_all_of_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -990,4 +1020,68 @@ fn a_run_of_a_chat_whose_folder_was_tainted_gets_a_temp_of_its_own_and_says_so()
         "{:?}",
         r.notes
     );
+}
+
+/// A sandbox that cannot end every process of a run (Landlock alone: the process group only) does
+/// not share the chat's folder, a survivor could write a secret into it after the scan and
+/// nothing would say so: the run keeps a temp of its own and the answer says why. bubblewrap (its
+/// process namespace) and macOS (the sweep, then the taint) keep sharing.
+#[test]
+fn a_sandbox_that_cannot_end_every_process_does_not_share_the_chats_temp_folder() {
+    let rig = Rig::new();
+    let find = python_only(&rig);
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    for (named, shared) in [("landlock", false), ("bwrap", true), ("sandbox-exec", true)] {
+        let sb = Recording {
+            named,
+            ..Default::default()
+        };
+        let r = run(
+            &rig.context(&sb, &find, Settings::default()),
+            &in_chat(&temp, "echo hi"),
+        )
+        .unwrap();
+        assert!(r.succeeded(), "{named}: {}", r.render());
+        assert_eq!(
+            sb.policies.lock().unwrap()[0].tmp.is_some(),
+            shared,
+            "{named}"
+        );
+        let expect: &[&str] = if shared {
+            &[]
+        } else {
+            &["this chat's temp folder is not this run's, so its temp is its own: this machine's sandbox cannot end every process of a run (install bubblewrap)"]
+        };
+        assert_eq!(r.notes, expect, "{named}");
+    }
+}
+
+/// The card's information row says the run is given the chat's temp folder only when it is: not
+/// on a sandbox that cannot share it, not for a folder with a socket in it.
+#[test]
+fn the_cards_temp_row_is_set_only_when_the_run_can_have_the_folder() {
+    let rig = Rig::new();
+    let find = python_only(&rig);
+    let (_base, temp) = short_temp();
+    let online = Settings {
+        binary: None,
+        network: true,
+    };
+    let row = |named: &'static str| {
+        let sb = Recording {
+            named,
+            ..Default::default()
+        };
+        let asked = Asked::default();
+        let mut ctx = rig.context(&sb, &find, online.clone());
+        ctx.secrets = Some(&asked);
+        ctx.ask = true;
+        run(&ctx, &in_chat(&temp, "echo hi")).unwrap();
+        let seen = asked.0.lock().unwrap();
+        seen[0].2.chat_temp
+    };
+    assert!(row("bwrap"));
+    assert!(!row("landlock"));
+    let _listener = std::os::unix::net::UnixListener::bind(temp.path().join("s.sock")).unwrap();
+    assert!(!row("bwrap"));
 }

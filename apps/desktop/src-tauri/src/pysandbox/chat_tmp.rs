@@ -206,8 +206,12 @@ impl TempRoot {
     /// agent, so a value a script wrote there would be read by them without the card that gave it
     /// to this run. The walk is `tree_walk`'s (no link followed, nothing reached by a path that
     /// could be swapped), files are read in pieces that overlap by `overlap` bytes, and the change
-    /// time is the file system's own (a run cannot set it back). It fails closed: a changed file
-    /// that cannot be read is removed too (a script can lock its own file), and when the walk
+    /// time is the file system's own (a run cannot set it back). Other runs of the chat may be live
+    /// while it scans (the folder is shared): a name they swap is caught, a file they move into a
+    /// folder the walk has left is not, so a secret-holding run's leak is best effort against a
+    /// hostile sibling run. It fails closed: a changed file
+    /// that cannot be read is removed too (a script can lock its own file), a file is removed only while
+    /// its name still refers to the file that was read (`Entry::unlink_if_same`), and when the walk
     /// could not look at everything (the entry bound, a folder it cannot open, a removal that
     /// failed) the folder's whole contents are cleared (`stage::clear_contents`, which opens locked
     /// folders), [`SecretScan::cleared`].
@@ -236,14 +240,20 @@ impl TempRoot {
         }
         let mut failed = false;
         let end = walk(&self.dir, max_entries, &mut |e| {
-            if e.is_file()
-                && e.changed() >= since
-                && !matches!(file_holds(e, overlap, holds), Holds::No)
-            {
-                if e.unlink() {
-                    scan.removed += 1;
-                } else {
-                    failed = true;
+            if e.is_file() && e.changed() >= since {
+                let removed = match file_holds(e, overlap, holds) {
+                    Holds::No => None,
+                    // not known clean: whatever the name holds now goes
+                    Holds::Unreadable => Some(e.unlink()),
+                    // the name must still be the file that was read: a run of the chat that
+                    // renamed it away and put another under the name (the folder is shared) must
+                    // not keep the secret; a swap is a failure, which clears the folder
+                    Holds::Yes(file) => Some(e.unlink_if_same(&file)),
+                };
+                match removed {
+                    Some(true) => scan.removed += 1,
+                    Some(false) => failed = true,
+                    None => {}
                 }
             }
             ControlFlow::Continue(())
@@ -291,7 +301,8 @@ pub struct SecretScan {
 
 /// What a look into one file found.
 enum Holds {
-    Yes,
+    /// It does; the file as it was read, to check the name still refers to it.
+    Yes(std::fs::File),
     No,
     /// It could not be opened or read: it is not known to be clean.
     Unreadable,
@@ -314,7 +325,7 @@ fn file_holds(entry: &Entry<'_>, overlap: usize, holds: &dyn Fn(&[u8]) -> bool) 
         };
         buf.extend_from_slice(&piece[..n]);
         if holds(&buf) {
-            return Holds::Yes;
+            return Holds::Yes(file);
         }
         let keep = buf.len().saturating_sub(overlap);
         buf.drain(..keep);

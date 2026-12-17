@@ -198,6 +198,14 @@ pub trait Sandbox: Send + Sync {
     fn can_hide(&self) -> bool {
         true
     }
+    /// Does it end every process a run started, with the run? Bubblewrap's own process namespace
+    /// does; on macOS `process_run`'s sweep looks for the rest and says when it could not (the
+    /// chat's temp folder is then tainted). Landlock alone has the process group only: a child
+    /// that left it outlives the run, so the chat's temp folder is not shared with such a run
+    /// (`run::fit_tmp`).
+    fn ends_descendants(&self) -> bool {
+        true
+    }
 }
 
 /// The file descriptor number bubblewrap's `--seccomp` is given: replaced by the real one when the
@@ -917,6 +925,10 @@ impl Sandbox for Landlock {
     }
 
     fn can_hide(&self) -> bool {
+        false
+    }
+
+    fn ends_descendants(&self) -> bool {
         false
     }
 

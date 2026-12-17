@@ -72,6 +72,30 @@ impl Entry<'_> {
         ok.then_some(file)
     }
 
+    /// Removes the entry only if its name still refers to `file` (an open file got from
+    /// [`Self::open_file`]): same device and inode, looked at by the directory descriptor, no link
+    /// followed. A name swapped since (a file renamed away, another put under the name) is not
+    /// removed and `false` is said, so the caller can fail closed. A swap between this look and
+    /// the removal itself is the one window left (the system has no remove-if-same call).
+    pub fn unlink_if_same(&self, file: &std::fs::File) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut open: libc::stat = unsafe { std::mem::zeroed() };
+        let mut named: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: stat buffers we own, a descriptor that is open, a name we own
+        let same = unsafe {
+            libc::fstat(file.as_raw_fd(), &mut open) == 0
+                && libc::fstatat(
+                    self.dirfd,
+                    self.name.as_ptr(),
+                    &mut named,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0
+                && open.st_dev == named.st_dev
+                && open.st_ino == named.st_ino
+        };
+        same && self.unlink()
+    }
+
     /// Removes the entry by the descriptor and name it was looked at by (never through a link).
     pub fn unlink(&self) -> bool {
         // SAFETY: a name we own, relative to a descriptor that is open for the visit
@@ -128,6 +152,69 @@ pub fn walk(
     end
 }
 
+/// One step of reading a directory stream.
+enum Step {
+    Name(CString),
+    End,
+    /// The read failed (not the end of the directory).
+    Failed,
+}
+
+/// The next name of the stream, `.` and `..` skipped; a null that is not the end is a failure.
+fn read_one(dir: *mut libc::DIR) -> Step {
+    loop {
+        clear_errno();
+        // SAFETY: `dir` is an open directory stream
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            return if errno() == 0 {
+                Step::End
+            } else {
+                Step::Failed
+            };
+        }
+        // SAFETY: `d_name` is NUL-terminated
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            return Step::Name(name.to_owned());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn errno_slot() -> *mut libc::c_int {
+    // SAFETY: the thread's own errno
+    unsafe { libc::__errno_location() }
+}
+#[cfg(not(target_os = "linux"))]
+fn errno_slot() -> *mut libc::c_int {
+    // SAFETY: the thread's own errno
+    unsafe { libc::__error() }
+}
+fn clear_errno() {
+    // SAFETY: the thread's own errno
+    unsafe { *errno_slot() = 0 };
+}
+fn errno() -> libc::c_int {
+    // SAFETY: the thread's own errno
+    unsafe { *errno_slot() }
+}
+
+/// Up to `limit` names from `next`, applying the entry budget while reading (a directory of
+/// millions of names is never held whole). Returns the names, whether more were there than the
+/// budget allows, and whether a read failed before the end.
+fn collect(limit: usize, next: &mut dyn FnMut() -> Step) -> (Vec<CString>, bool, bool) {
+    let mut names = Vec::new();
+    loop {
+        match next() {
+            Step::Name(n) if names.len() < limit => names.push(n),
+            Step::Name(_) => return (names, true, false),
+            Step::End => return (names, false, false),
+            Step::Failed => return (names, false, true),
+        }
+    }
+}
+
 fn descend(
     fd: libc::c_int,
     path: &Path,
@@ -149,21 +236,16 @@ fn descend(
         end.unreadable = true;
         return;
     }
-    let mut names: Vec<CString> = Vec::new();
-    loop {
-        // SAFETY: `dir` is an open directory stream
-        let ent = unsafe { libc::readdir(dir) };
-        if ent.is_null() {
-            break;
-        }
-        // SAFETY: `d_name` is NUL-terminated
-        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-        if name.to_bytes() != b"." && name.to_bytes() != b".." {
-            names.push(name.to_owned());
-        }
-    }
+    let (names, cut, failed) = collect(*left, &mut || read_one(dir));
     // SAFETY: closing the stream (and its duplicate descriptor) opened above
     unsafe { libc::closedir(dir) };
+    if failed {
+        // a read that failed part way: what follows was not listed
+        end.unreadable = true;
+    }
+    if cut {
+        end.cut = true;
+    }
     for name in &names {
         if end.stopped {
             return;
@@ -242,6 +324,65 @@ mod tests {
         assert!(end.unreadable && !end.complete(), "{end:?}");
         assert_eq!(seen, [root.join("sub")], "nothing under the link was met");
         assert!(outside.join("private").exists());
+    }
+
+    /// A read that fails part way is not the end of the directory: the walk says it did not look at
+    /// everything. (The seam: a real `readdir` failure cannot be staged.)
+    #[test]
+    fn a_failed_read_is_not_the_end_of_a_directory() {
+        let name = |n: &str| Step::Name(CString::new(n).unwrap());
+        let mut steps = vec![name("a"), Step::Failed, name("never")].into_iter();
+        let (names, cut, failed) = collect(10, &mut || steps.next().unwrap());
+        assert_eq!(names.len(), 1);
+        assert!(failed && !cut);
+        let mut steps = vec![name("a"), Step::End].into_iter();
+        let (_, cut, failed) = collect(10, &mut || steps.next().unwrap());
+        assert!(!failed && !cut);
+    }
+
+    /// The budget applies while a directory is read: names past it are not collected.
+    #[test]
+    fn names_past_the_budget_are_not_collected() {
+        let mut n = 0;
+        let (names, cut, _) = collect(3, &mut || {
+            n += 1;
+            Step::Name(CString::new(n.to_string()).unwrap())
+        });
+        assert_eq!((names.len(), cut), (3, true));
+        assert_eq!(n, 4, "one past the budget is read to know, no more");
+    }
+
+    /// A name swapped after the file was opened (renamed away, another file put under it) is not
+    /// removed by `unlink_if_same`; the file it was opened as is still there to be found.
+    #[test]
+    fn a_name_swapped_after_the_open_is_not_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap().join("t");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a"), "secret").unwrap();
+        let mut results = Vec::new();
+        walk(&root, 10, &mut |e| {
+            let file = e.open_file().unwrap();
+            // the same name, the same file: removed
+            if e.path.ends_with("a") {
+                fs::rename(root.join("a"), root.join("moved")).unwrap();
+                fs::write(root.join("a"), "other").unwrap();
+                results.push(e.unlink_if_same(&file));
+                results.push(root.join("a").exists() && root.join("moved").exists());
+            }
+            ControlFlow::Continue(())
+        });
+        assert_eq!(results, vec![false, true]);
+        let mut again = Vec::new();
+        walk(&root, 10, &mut |e| {
+            if e.path.ends_with("moved") {
+                let file = e.open_file().unwrap();
+                again.push(e.unlink_if_same(&file));
+            }
+            ControlFlow::Continue(())
+        });
+        assert_eq!(again, vec![true]);
+        assert!(!root.join("moved").exists());
     }
 
     #[test]

@@ -116,6 +116,11 @@ fn unswept_note(chat_tmp: bool) -> String {
 /// Said to a run of a chat whose temp folder was tainted by an earlier run's survivor.
 const TAINTED_TMP_NOTE: &str = "this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped";
 
+/// Why a run keeps a temp of its own where the sandbox cannot end every process of a run
+/// ([`Sandbox::ends_descendants`]) and nothing sweeps for the rest.
+pub(super) const NO_SURVIVOR_GUARD: &str =
+    "this machine's sandbox cannot end every process of a run (install bubblewrap)";
+
 /// Did a failed run name the machine's temp folder (`/tmp`, `/private/tmp`, `/var/tmp`) as a path
 /// it could not use? Text only.
 pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
@@ -150,6 +155,10 @@ pub(super) fn fit_tmp(
         Some(Unfit::CannotHide) => {
             "it holds a hard link this machine's sandbox cannot hide (install bubblewrap)"
         }
+        // a process of a run that outlives it (outside the killed group) could write a secret
+        // into the folder after the scan, and nothing would say so: shared only where the sandbox
+        // ends every process of a run, or the sweep says it could not
+        None if !sandbox.ends_descendants() => NO_SURVIVOR_GUARD,
         Some(Unfit::Socket) => "it holds a unix socket",
         None => {
             let hidden = room
@@ -171,6 +180,25 @@ pub(super) fn fit_tmp(
             "this chat's temp folder is not this run's, so its temp is its own: {why}"
         )),
     )
+}
+
+/// The chat's temp folder as this run can have it, and the line the answer says when it cannot:
+/// a tainted one is no run's ([`TempRoot::taint`]); the rest is [`fit_tmp`]'s. The one place both
+/// looks at the folder (the card's, the run's) decide it.
+pub(super) fn tmp_for_run(
+    sandbox: &dyn Sandbox,
+    tmp: Option<&super::chat_tmp::TempRoot>,
+) -> Result<(Option<super::policy::Tmp>, Option<String>), Error> {
+    Ok(match tmp {
+        // a process of an earlier run could not be ended and may still use the folder: it is no
+        // run's any more until the chat ends
+        Some(tmp) if tmp.tainted() => (None, Some(TAINTED_TMP_NOTE.into())),
+        Some(tmp) => {
+            let room = tmp.check_room().map_err(Error::BadFile)?;
+            fit_tmp(sandbox, tmp.path(), &room)
+        }
+        None => (None, None),
+    })
 }
 
 /// Did a failed run look for a path in the home folder it was not granted? Its stderr says a path
@@ -1120,6 +1148,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             &stage::mounts_digest(&file_mounts),
             req.timeout.as_secs(),
         );
+        // the folder as the run can have it at this first look (the second look, after the card,
+        // may differ: the answer says so then)
+        let (tmp_at_the_card, _) = tmp_for_run(ctx.sandbox, req.chat_tmp.as_ref())?;
         let values = approver
             .approve(&super::secrets::RunCall {
                 names: &req.secrets,
@@ -1134,7 +1165,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     saved_results: reach.is_some() && sends_out,
                     // (a card that opens only because the run sends data out, as the saved results'
                     // row says it: the folder is no reason for a card)
-                    chat_temp: req.chat_tmp.is_some() && sends_out,
+                    chat_temp: tmp_at_the_card.is_some() && sends_out,
                 },
             })
             .map_err(Error::Denied)?;
@@ -1210,16 +1241,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // the chat's temp folder, as this run can have it
         // (looked at again: the folder may have changed while the card was open or the packages
         // installed, as the saved-results folder is, `reach_again`)
-        let (chat_tmp, tmp_refused) = match &req.chat_tmp {
-            // a process of an earlier run could not be ended and may still use the folder: it is no
-            // run's any more until the chat ends (`TempRoot::taint`)
-            Some(tmp) if tmp.tainted() => (None, Some(TAINTED_TMP_NOTE.into())),
-            Some(tmp) => {
-                let room = tmp.check_room().map_err(Error::BadFile)?;
-                fit_tmp(ctx.sandbox, tmp.path(), &room)
-            }
-            None => (None, None),
-        };
+        let (chat_tmp, tmp_refused) = tmp_for_run(ctx.sandbox, req.chat_tmp.as_ref())?;
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
         // the vault's write rows are staged and copied back, never bound; what it reads is mounted
@@ -1826,6 +1848,10 @@ mod report_vectors {
             super::unswept_note(true),
             super::unswept_note(false),
             super::TAINTED_TMP_NOTE.to_string(),
+            format!(
+                "this chat's temp folder is not this run's, so its temp is its own: {}",
+                super::NO_SURVIVOR_GUARD
+            ),
         ] {
             assert!(all.contains(&format!("note: {line}")), "{line}");
         }
