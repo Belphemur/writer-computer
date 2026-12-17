@@ -224,6 +224,35 @@ pub fn start(
     }
 }
 
+/// What a run with a staged root (`Request::staged_root`, ADR 2026-12-16) left in it: read back
+/// by the one tree comparison ([`writeback::tree_changes`] over the folder taken out of the run's
+/// reach) and the one no-link open ([`writeback::open_source`]). Nothing here is judged as a skill
+/// file: the caller's plan does that.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RootChanges {
+    /// Files made or changed, with their bytes as read.
+    pub changed: Vec<(String, Vec<u8>)>,
+    /// Files of the staged tree that are gone.
+    pub deleted: Vec<String>,
+    /// What cannot be taken, with why: a link, a special file, a hard link, a file replaced by
+    /// something else.
+    pub refused: Vec<(String, String)>,
+    /// Over the caps the run was given ([`super::StagedRoot::caps`]): why nothing of the run is
+    /// taken.
+    pub over: Option<String>,
+}
+
+/// A run's folder that is no longer the one it was given (a link or another folder in its place).
+const REPLACED_COPY: &str = "the run replaced its copy of the vault";
+
+/// A run's folder holding more entries than its read-back may look at.
+const TOO_MANY_ENTRIES: &str = "too many entries";
+
+/// A pipe, a socket or a device in a staged root: in no baseline, so looked for on its own.
+const SPECIAL: &str = "a special file";
+/// A file with another name elsewhere: what it holds is not only the run's.
+const HARD_LINK: &str = "a hard link";
+
 impl Active {
     /// A tree layer (the clone, or the fallback's staged copies and links) over the run's `vault/`:
     /// its identity is taken now, before the script can touch it.
@@ -329,7 +358,7 @@ impl Active {
         skill: Option<&SkillWriteBack>,
         linked: &super::skill::LinkedSkills,
     ) -> (WriteReport, Vec<String>) {
-        let ((mut changes, mut refused), source, start) = match self.changes(work) {
+        let ((mut changes, mut refused), source, start) = match self.changes(work, None) {
             Ok(c) => c,
             Err(Error::BadFile(why)) => {
                 return (
@@ -407,10 +436,84 @@ impl Active {
         (report, at_view)
     }
 
+    /// [`RootChanges`] of a tree layer whose folder is the run's staged root: the folder checked,
+    /// moved out of the run's reach and compared with how it began, then each made or changed
+    /// file measured and read through no link by the copy-back's own steps, within `caps`
+    /// ([`writeback::measured`]).
+    pub fn root_changes(&self, work: &Work, caps: &writeback::Caps) -> Result<RootChanges, Error> {
+        use std::os::unix::fs::MetadataExt;
+        // what the walks may look at before anything is compared: the staged tree (its files, links
+        // and folders) and room for the most the caps let the run add, each file at the deepest
+        // path they allow
+        let entries = match self {
+            Active::Tree { baseline, .. } => baseline
+                .entries()
+                .saturating_add(caps.files.saturating_mul(caps.path_entries)),
+            _ => 0,
+        };
+        // the same check, said of what this run was given
+        let found = match self.changes(work, Some(entries)) {
+            Err(Error::BadFile(why)) if why == REPLACED_COPY => {
+                Err(Error::BadFile("the run replaced its copy of the skill".into()))
+            }
+            Err(Error::BadFile(why)) if why == TOO_MANY_ENTRIES => {
+                return Ok(RootChanges {
+                    over: Some(format!(
+                        "the run left more than {entries} entries (files and folders) in {}: nothing was read",
+                        caps.place
+                    )),
+                    ..RootChanges::default()
+                })
+            }
+            other => other,
+        };
+        let ((changes, refused), source, _) = found?;
+        let mut out = RootChanges {
+            refused,
+            ..RootChanges::default()
+        };
+        let (dir, _) = source("");
+        writeback::walk(&dir, &mut |rel, _, m| {
+            let t = m.file_type();
+            if !(t.is_dir() || t.is_file() || t.is_symlink()) {
+                out.refused.push((rel, SPECIAL.into()));
+            } else if t.is_file() && m.nlink() > 1 {
+                // the folder is out of the run's reach by now: no link is made after this look
+                out.refused.push((rel, HARD_LINK.into()));
+            }
+            t.is_dir()
+        })?;
+        let mut made = Vec::new();
+        for (rel, kind) in changes {
+            if kind == writeback::Kind::Deleted {
+                out.deleted.push(rel);
+            } else {
+                made.push(rel);
+            }
+        }
+        match writeback::measured(&made, &source, caps) {
+            Err(over) => {
+                out.over = Some(over.why);
+                out.refused.extend(over.refused);
+            }
+            Ok((read, refused)) => {
+                out.changed = read;
+                out.refused.extend(refused);
+            }
+        }
+        out.refused.sort();
+        out.refused.dedup();
+        out.deleted.sort();
+        Ok(out)
+    }
+
     #[allow(clippy::type_complexity)]
+    /// `entries`: a tree layer's folder is first walked within that many entries
+    /// ([`writeback::walk_within`]), refused past them (`TOO_MANY_ENTRIES`) before any comparison.
     fn changes(
         &self,
         work: &Work,
+        entries: Option<usize>,
     ) -> Result<(LayerChanges, Box<dyn Fn(&str) -> Source + '_>, &MetaTree), Error> {
         match self {
             Active::Tree {
@@ -431,15 +534,16 @@ impl Active {
                 let vault = work.vault();
                 let moved = dir.dir.join("clone");
                 if !same(&vault) {
-                    return Err(Error::BadFile(
-                        "the run replaced its copy of the vault".into(),
-                    ));
+                    return Err(Error::BadFile(REPLACED_COPY.into()));
                 }
                 std::fs::rename(&vault, &moved).map_err(Error::from)?;
                 if !same(&moved) {
-                    return Err(Error::BadFile(
-                        "the run replaced its copy of the vault".into(),
-                    ));
+                    return Err(Error::BadFile(REPLACED_COPY.into()));
+                }
+                if let Some(n) = entries {
+                    if !writeback::walk_within(&moved, n, &mut |_, _, _| true)? {
+                        return Err(Error::BadFile(TOO_MANY_ENTRIES.into()));
+                    }
                 }
                 let changes = writeback::tree_changes(&moved, baseline)?;
                 Ok((

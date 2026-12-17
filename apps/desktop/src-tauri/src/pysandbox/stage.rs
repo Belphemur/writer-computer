@@ -139,6 +139,24 @@ pub fn write_skill(
     })
 }
 
+/// Writes a run's staged root (`Request::staged_root`, ADR 2026-12-16) into [`Work::vault`], where
+/// the vault would be: every file writable by the run, each path plain (one that is not refuses the
+/// run before anything is written for it).
+pub fn write_root(work: &Work, files: &[(String, Vec<u8>)]) -> Result<(), Error> {
+    let root = work.vault();
+    for (rel, bytes) in files {
+        if !plain_staged(rel) {
+            return Err(Error::BadFile(format!("staged path is not plain: {rel}")));
+        }
+        let to = root.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(Error::from)?;
+        }
+        fs::write(&to, bytes).map_err(Error::from)?;
+    }
+    Ok(())
+}
+
 /// A staged skill folder as [`write_skill`] left it: the entry to execute, what the folder held,
 /// and the folder's own identity (device, inode), so a folder put in its place is never walked.
 #[derive(Debug)]

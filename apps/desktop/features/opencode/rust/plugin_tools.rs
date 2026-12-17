@@ -51,17 +51,19 @@ fn tool_entry(spec: &CommandSpec, env: &crate::cli::Env) -> Value {
         "name": tool.name,
         "action": OpencodeAdapter.tool_name(&tool),
         "description": mcp::description(spec, env),
-        "input": mcp::input_schema(spec),
+        "input": mcp::input_schema(spec, env),
     })
 }
 
 /// The tools the plugin declares: the chat-bound ones in force (the same feature switches and
 /// gates the MCP server answers `tools/list` with), in registry order.
 pub fn entries(env: &crate::cli::Env) -> Vec<Value> {
-    mcp::chat_bound_tool_specs(env)
-        .into_iter()
-        .map(|spec| tool_entry(spec, env))
-        .collect()
+    crate::cli::registry::one_list(|| {
+        mcp::chat_bound_tool_specs(env)
+            .into_iter()
+            .map(|spec| tool_entry(spec, env))
+            .collect()
+    })
 }
 
 /// The text of `server.js`. `command` is the `writer` launcher and its leading `vault=<root>`
@@ -178,10 +180,10 @@ export default {{
   setup(ctx) {{
     ctx.tool.hook("execute.before", async (event) => {{
       if (event.tool === CODEMODE_TOOL && typeof event.input?.code === "string") {{
-        // a codemode script is gated as a whole before it runs: python in a shell call inside
-        // it is rewritten to Writer's run_python, a refused command refuses the script
+        // a codemode script's pre-gate only applies deterministic literal rewrites: python in
+        // a literal shell call is rewritten to Writer's run_python; every inner shell call is
+        // judged at runtime by the shell hook below on the actual command
         const decision = await codemodeGate(event.input.code, await sessionDirectory(ctx, event.sessionID));
-        if (decision.kind === "deny") throw new Error(decision.reason);
         if (decision.kind === "rewrite") event.input.code = decision.code;
         return;
       }}
@@ -432,7 +434,7 @@ mod tests {
             assert_eq!(e["description"], mcp::description(spec, &env(data.path())));
             assert_eq!(
                 e["input"],
-                mcp::input_schema(spec),
+                mcp::input_schema(spec, &env(data.path())),
                 "one schema, two routes"
             );
             // the action is the name the MCP route gave the tool: the rules and answers match it
@@ -530,9 +532,17 @@ const run = async (tool, command) => {
   try { await hooks["execute.before"](event); await hooks["execute.after"](event); } catch (e) { error = e.message; }
   return { command: event.input.command, text: event.result.content[0].text, error };
 };
+const runExecute = async (code) => {
+  const event = { tool: "execute", sessionID: "s1", id: "call_2", input: { code } };
+  let error = null;
+  try { await hooks["execute.before"](event); } catch (e) { error = e.message; }
+  return { code: event.input.code, error };
+};
 console.log(JSON.stringify([
   await run("shell", "python3 -c 'x'"),
   await run("read", "python3 -c 'x'"),
+  await runExecute("const c = 'python3 -c x'; await tools.shell({ command: c });"),
+  await runExecute("await tools.shell({ command: \"python3 -c 'print(1)'\" });"),
 ]));
 "#,
         )
@@ -551,19 +561,40 @@ console.log(JSON.stringify([
             );
             serde_json::from_slice(&out.stdout).unwrap()
         };
-        // rewrite: the command is replaced and the note starts the output; another tool is left alone
-        let r = run(
-            json!({"kind":"rewrite","command":"writer run_python online=true code=-","note":"NOTE"}),
-        );
+        // rewrite: the command is replaced and the note starts the output; another tool is left
+        // alone; an execute script's literal call is substituted
+        let r = run(json!({
+            "kind": "rewrite",
+            "command": "writer run_python online=true code=-",
+            "note": "NOTE",
+            "code": "await tools.shell({ command: \"writer run_python online=true code=-\" });",
+        }));
         assert_eq!(r[0]["command"], "writer run_python online=true code=-");
         assert_eq!(r[0]["text"], "NOTE\nout\n");
         assert_eq!(r[1]["command"], "python3 -c 'x'");
         assert_eq!(r[1]["text"], "out\n");
-        // deny: the call is rejected with the reason
+        assert_eq!(
+            r[2]["code"],
+            "await tools.shell({ command: \"writer run_python online=true code=-\" });"
+        );
+        assert!(r[2]["error"].is_null());
+        // deny: the shell call is rejected with the reason
         let r = run(
             json!({"kind":"deny","reason":"Declare packages in run_python","redirect":"run_python"}),
         );
         assert_eq!(r[0]["error"], "Declare packages in run_python");
+        // the codemode pre-gate never refuses a script: a deny for the script leaves it as
+        // written so the runtime shell hook decides the actual inner call
+        assert!(r[2]["error"].is_null());
+        assert_eq!(
+            r[2]["code"],
+            "const c = 'python3 -c x'; await tools.shell({ command: c });"
+        );
+        assert!(r[3]["error"].is_null());
+        assert_eq!(
+            r[3]["code"],
+            "await tools.shell({ command: \"python3 -c 'print(1)'\" });"
+        );
         // the call starts where its session does: the gate is given that directory
         let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
         assert!(argv.lines().any(|l| l == "cwd=/work/s1"), "{argv}");
@@ -579,11 +610,22 @@ console.log(JSON.stringify([
         // a kind this does not know is a gate that failed
         let r = run(json!({"kind":"approve"}));
         assert_eq!(r[0]["error"], "Writer could not check this shell command");
-        // ask and allow: nothing changes, the host's permission flow follows
+        // ask and allow: nothing changes, the host's permission flow follows (for an execute
+        // script too: a dynamically built command is left for the runtime shell hook)
         for kind in ["ask", "allow"] {
             let r = run(json!({ "kind": kind }));
             assert_eq!(r[0]["command"], "python3 -c 'x'");
             assert!(r[0]["error"].is_null());
+            assert_eq!(
+                r[2]["code"],
+                "const c = 'python3 -c x'; await tools.shell({ command: c });"
+            );
+            assert!(r[2]["error"].is_null());
+            assert_eq!(
+                r[3]["code"],
+                "await tools.shell({ command: \"python3 -c 'print(1)'\" });"
+            );
+            assert!(r[3]["error"].is_null());
         }
         // a gate that cannot answer fails closed
         std::fs::write(&answer, "not json").unwrap();

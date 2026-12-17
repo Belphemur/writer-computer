@@ -545,6 +545,11 @@ export type Preview = {
 	 *  card says so in one line (`trust::says_data_writes`).
 	 */
 	writesData?: boolean,
+	/**
+	 *  An update a script made (`skill_update`'s `code`, ADR 2026-12-16): its source, which the card
+	 *  offers behind a disclosure under "Made by a script". `None` for any other card.
+	 */
+	script?: string | null,
 };
 
 /**  The user's answer on a card. */

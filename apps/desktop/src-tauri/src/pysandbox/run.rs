@@ -71,6 +71,9 @@ pub struct Report {
     /// Lines for the agent about the call itself (a vault ` rw` line that was ignored): rendered
     /// after the output.
     pub notes: Vec<String>,
+    /// A run with a staged root (`Request::staged_root`) that ended by itself: what the script left
+    /// in it. `None` for every other run, and for one that timed out or was stopped.
+    pub root: Option<super::layer::RootChanges>,
 }
 
 /// Said after a failed run whose error mentions `vault/`: the layout before ADR 2026-12-11.
@@ -565,38 +568,9 @@ fn exec(
     })
 }
 
-/// The folder that holds an interpreter's files: `<prefix>/bin/python` gives `<prefix>`, through
-/// symlinks (a virtual environment's `python` points at the real one). The run may read all of it,
-/// so a prefix that is, or holds, the home folder, the vault, Writer's data or `/` (a `python3`
-/// dropped straight into a home folder) is refused: the sandbox would open them.
+/// [`toolchain::prefix`] of `python` for this run: its home folder, vault and Writer's data.
 fn interpreter_root(ctx: &Context, python: &Path) -> Result<PathBuf, Error> {
-    let real = python.canonicalize().map_err(Error::from)?;
-    let root = real
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| Error::BadBinary(format!("{} has no prefix folder", python.display())))?;
-    let home = ctx
-        .env
-        .iter()
-        .find(|(k, _)| k == "HOME")
-        .map(|(_, v)| PathBuf::from(v))
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .and_then(|h| h.canonicalize().ok());
-    let guarded = [
-        home,
-        ctx.vault_root.canonicalize().ok(),
-        ctx.data_dir.canonicalize().ok(),
-    ];
-    let opens = |p: &Path| p.starts_with(&root);
-    if root.parent().is_none() || guarded.iter().flatten().any(|p| opens(p)) {
-        return Err(Error::BadBinary(format!(
-            "{}: its folder ({}) would give scripts your home folder, vault or Writer's data; use an interpreter installed in its own folder (a venv, Homebrew, /usr/bin)",
-            python.display(),
-            root.display()
-        )));
-    }
-    Ok(root)
+    toolchain::prefix(python, &ctx.env, Some(&ctx.vault_root), &ctx.data_dir)
 }
 
 /// The last lines of what uv said, for an error message.
@@ -746,14 +720,45 @@ fn build_env(
 /// Run one request: the whole of the module doc.
 pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let requirements = deps::merge(&req.code, &req.dependencies)?;
-    let chosen = toolchain::select(
-        ctx.settings.binary.as_deref(),
-        ctx.find,
-        !requirements.is_empty(),
-    )?;
+    // a run on a staged root (ADR 2026-12-16) has that tree and nothing else: refused here, in one
+    // place, before anything is made
+    let staged_root = req.staged_root.as_ref();
+    if staged_root.is_some() {
+        let reach = [
+            (
+                !requirements.is_empty(),
+                "dependencies (a script here uses the standard library only)",
+            ),
+            (!req.files.is_empty(), "vault files"),
+            (!req.grants.is_empty(), "folders"),
+            (!req.secrets.is_empty(), "secrets"),
+            (req.staged_entry.is_some(), "a skill's folder"),
+            (ctx.settings.network, "the network"),
+        ];
+        if let Some((_, what)) = reach.iter().find(|(asked, _)| *asked) {
+            return Err(Error::BadFile(format!("this run cannot have {what}")));
+        }
+    }
+    // the layer the vault gets: none for a staged root, which is never the vault
+    let offered = if staged_root.is_some() {
+        Layer::Mounts
+    } else {
+        ctx.layer
+    };
+    // a staged root runs on python itself: it installs nothing, so an environment step would only
+    // cost time no budget of its caller counts (`toolchain::staged`)
+    let chosen = if staged_root.is_some() {
+        Toolchain::Python(toolchain::staged(ctx.settings.binary.as_deref(), ctx.find)?)
+    } else {
+        toolchain::select(
+            ctx.settings.binary.as_deref(),
+            ctx.find,
+            !requirements.is_empty(),
+        )?
+    };
     // ADR 2026-12-11: where the machine has a copy-on-write layer the whole vault is the run's and a
     // vault ` rw` line is a no-op (said in the answer); else the 2026-12-10 rules stand
-    let layered = ctx.layer != Layer::Mounts;
+    let layered = offered != Layer::Mounts;
     let (lines, dropped) = grants::drop_vault_lines(req.grants.clone(), layered);
     let ignored: Vec<String> = req
         .ignored_vault_lines
@@ -832,7 +837,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // (a skill run with no chat; the fallback would otherwise apply vault writes without one), so
     // the whole folder is read-only there and the run says so
     let data_view = skill_view.filter(|_| {
-        ctx.layer.writes_skill_data() && ctx.secrets.is_some_and(|a| a.records_changes())
+        offered.writes_skill_data() && ctx.secrets.is_some_and(|a| a.records_changes())
     });
     let (staged_entry, skill_start) = match &req.staged_entry {
         Some(entry) => {
@@ -859,8 +864,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // approval of the files is tied to (`staged_digest`)
     // the skills a link reaches, protected by their real path too: looked for once, for every step
     // of this run (a vault past the project walk's bounds refuses every run, before anything runs)
-    let linked = super::skill::LinkedSkills::of(&ctx.vault_root)
-        .map_err(|e| Error::BadFile(super::skill::run_refused(&e)))?;
+    let linked = if staged_root.is_some() {
+        super::skill::LinkedSkills::none()
+    } else {
+        super::skill::LinkedSkills::of(&ctx.vault_root)
+            .map_err(|e| Error::BadFile(super::skill::run_refused(&e)))?
+    };
     let file_mounts = stage::mounts_in(&ctx.vault_root, &req.files, &linked)?;
     // what the run sees of the vault: all of it where there is a layer, else the named paths
     // (read-only mounts, ADR 2026-12-10, 3b: no file or size limit)
@@ -868,7 +877,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // hides (an unreadable folder, too many entries) is read-only for this run, like a clone that
     // fails: the named files are mounted, and the answer says why
     let mut unscanned: Option<String> = None;
-    let mounts = if ctx.layer == Layer::Clone {
+    let mounts = if offered == Layer::Clone {
         // the clone leaves hidden entries out as it copies: no walk for a list of them
         vec![stage::whole_vault_mount(&ctx.vault_root)]
     } else if layered {
@@ -897,7 +906,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let layer = if unscanned.is_some() {
         Layer::Mounts
     } else {
-        super::layer::possible(ctx.layer, &mounts, &vault_rows(layered, &grants, false))
+        super::layer::possible(offered, &mounts, &vault_rows(layered, &grants, false))
     };
     // a run approved on its paths runs on exactly those paths
     if let Some(approved) = &req.staged_digest {
@@ -1012,45 +1021,60 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // after the probe said it would work): the vault is read-only for this run, the named
         // files only, and the answer says why
         let mut degraded: Option<String> = None;
-        let (mut active, mut overlays) = match super::layer::start(
-            layer,
-            ctx.sandbox,
-            &ctx.vault_root,
-            &work,
-            &layers,
-            &mounts,
-            &write_rows,
-            &linked,
-        )? {
-            Ok((active, overlays)) => (active, overlays),
-            Err(cause) => {
-                // no layer here: the written paths are staged (copied, no limit) and the rest is
-                // mounted read-only; the copy-back compares the staged tree with how it began
-                degraded = layered.then(|| unscanned.clone().unwrap_or(cause));
-                let write_rows = if layered { Vec::new() } else { write_rows };
-                let start =
-                    stage::stage_writable(&ctx.vault_root, &work.vault(), &write_rows, &linked)?;
-                // what the vault hides is looked at again now, not as it was before the approval
-                // and the install: a secret-named file made meanwhile is hidden too
-                let fresh = stage::mounts_in(&ctx.vault_root, &req.files, &linked)?;
-                if stage::mounts_digest(&fresh) != stage::mounts_digest(&file_mounts) {
-                    return Err(Error::BadFile(
-                        "the files this run reads changed after they were approved; ask again"
-                            .into(),
-                    ));
+        let (mut active, mut overlays) = if let Some(tree) = staged_root {
+            // the staged root where the vault would be, writable: the tree layer over it is how
+            // the run began, and nothing of the vault is laid out
+            stage::write_root(&work, &tree.files)?;
+            let baseline = super::writeback::baseline_of(&work.vault())?;
+            (
+                super::layer::Active::tree(baseline, Default::default(), &work, &layers)?,
+                Vec::new(),
+            )
+        } else {
+            match super::layer::start(
+                layer,
+                ctx.sandbox,
+                &ctx.vault_root,
+                &work,
+                &layers,
+                &mounts,
+                &write_rows,
+                &linked,
+            )? {
+                Ok((active, overlays)) => (active, overlays),
+                Err(cause) => {
+                    // no layer here: the written paths are staged (copied, no limit) and the rest is
+                    // mounted read-only; the copy-back compares the staged tree with how it began
+                    degraded = layered.then(|| unscanned.clone().unwrap_or(cause));
+                    let write_rows = if layered { Vec::new() } else { write_rows };
+                    let start = stage::stage_writable(
+                        &ctx.vault_root,
+                        &work.vault(),
+                        &write_rows,
+                        &linked,
+                    )?;
+                    // what the vault hides is looked at again now, not as it was before the approval
+                    // and the install: a secret-named file made meanwhile is hidden too
+                    let fresh = stage::mounts_in(&ctx.vault_root, &req.files, &linked)?;
+                    if stage::mounts_digest(&fresh) != stage::mounts_digest(&file_mounts) {
+                        return Err(Error::BadFile(
+                            "the files this run reads changed after they were approved; ask again"
+                                .into(),
+                        ));
+                    }
+                    stage::link_mounts(&work.vault(), &fresh, &write_rows, landlock)?;
+                    again.extend(
+                        fresh
+                            .iter()
+                            .filter(|m| !(m.file && landlock))
+                            .map(mount_grant),
+                    );
+                    let baseline = super::writeback::baseline_of(&work.vault())?;
+                    (
+                        super::layer::Active::tree(baseline, start, &work, &layers)?,
+                        Vec::new(),
+                    )
                 }
-                stage::link_mounts(&work.vault(), &fresh, &write_rows, landlock)?;
-                again.extend(
-                    fresh
-                        .iter()
-                        .filter(|m| !(m.file && landlock))
-                        .map(mount_grant),
-                );
-                let baseline = super::writeback::baseline_of(&work.vault())?;
-                (
-                    super::layer::Active::tree(baseline, start, &work, &layers)?,
-                    Vec::new(),
-                )
             }
         };
         // the running skill's own folder at its vault path, read-only: the one thing the view
@@ -1172,7 +1196,25 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         };
         // copy-back (docs/decisions/2026-12-10-let-a-skill-script-or-a-python-run-write-to-the-vault-by-copy-back-and-to-tmp.md): only a run that ended by itself, any exit code, applies
         // anything; a timeout or a kill applies nothing
-        let writes = if let Some(cause) = &degraded {
+        // a staged root's changes are the caller's to judge: read back, never applied anywhere
+        let mut root: Option<super::layer::RootChanges> = None;
+        let writes = if let Some(staged) = staged_root {
+            // only a script that exited 0 has a result: a failed one answers its report (exit
+            // code, stderr) with nothing read back
+            if ended_by_itself(&done, binds_tmp) && done.output.code == Some(0) {
+                // a copy the script made unreadable or replaced is a result not taken, said as
+                // one (the run itself ended), never an error that invites the call again
+                root = Some(
+                    active
+                        .root_changes(&work, &staged.caps)
+                        .unwrap_or_else(|e| super::layer::RootChanges {
+                            over: Some(format!("the run's folder could not be read back: {e}")),
+                            ..Default::default()
+                        }),
+                );
+            }
+            None
+        } else if let Some(cause) = &degraded {
             Some(super::writeback::WriteReport::nothing(
                 super::writeback::no_layer(cause),
             ))
@@ -1266,7 +1308,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             (scrub.stream(out), scrub.stream(err))
         };
         let failed = !done.timed_out && done.output.code != Some(0);
-        let hint = if grants.is_empty()
+        let hint = if staged_root.is_some() {
+            // the hints name the vault and `files=`, which such a run has neither of
+            None
+        } else if grants.is_empty()
             && failed
             && missed_a_home_path(&stderr, ctx.home.as_deref(), &work.dir)
         {
@@ -1286,6 +1331,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             installed,
             hint,
             writes,
+            root,
             notes: {
                 let mut notes = Vec::new();
                 if degraded.is_none() && !ignored.is_empty() {
@@ -1293,7 +1339,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 }
                 // the vault could not be given a layer on this machine (the probe said so): the
                 // older rules applied, and the real cause is named
-                if let (false, Some(cause)) = (layered, &ctx.layer_cause) {
+                if let (false, Some(cause), None) = (layered, &ctx.layer_cause, staged_root) {
                     notes.push(scrub.text(&super::writeback::older_rules_note(cause)));
                 }
                 // a skill's folder is read-only in its run: what the run changed of it is said,

@@ -78,6 +78,13 @@ fn required<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, Stri
     text(args, key)?.ok_or_else(|| format!("{key} is required"))
 }
 
+/// `body=` of an update as the write keeps it: given whenever it is there, blank included (a blank
+/// body is a body, which the plan then judges). The one reading of it, for [`Write::parse`] and
+/// [`producer_of`], so no body the write keeps is unseen by the rule that `code` comes alone.
+fn body_of(args: &Map<String, Value>) -> Result<Option<&str>, String> {
+    text(args, "body")
+}
+
 /// `files=`: a JSON object of path to whole text.
 fn files_of(args: &Map<String, Value>) -> Result<BTreeMap<String, String>, String> {
     let Some(raw) = text(args, "files")?.filter(|t| !t.trim().is_empty()) else {
@@ -140,11 +147,14 @@ impl Write {
                 place,
                 name,
                 description: text(args, "description")?.map(str::to_string),
-                body: text(args, "body")?.map(str::to_string),
+                body: body_of(args)?.map(str::to_string),
                 files,
                 secrets,
                 paths,
                 network,
+                skill_md: None,
+                carried: None,
+                based_on: Default::default(),
             })),
             other => Err(format!("{other} is not a skill write")),
         }
@@ -164,6 +174,118 @@ impl Write {
         }
     }
 }
+
+/// How a `skill_update` call gives its change (ADR 2026-12-16): whole texts only, exact `edits`, or
+/// `code`, a script run on a private copy of the skill. Resolved into the update's whole texts
+/// once per call, before the plan (`skills_edit`, `skills_script`).
+#[derive(Debug, Clone)]
+pub enum Producer {
+    Whole,
+    Edits(Vec<crate::skills_edit::Edit>),
+    Code {
+        code: String,
+        timeout: std::time::Duration,
+    },
+}
+
+/// The producer a call names. `code` and `edits` are an update's only, never both, and `code` is
+/// the only change of its call: with `body`, `files` or `edits` it is an error.
+pub fn producer_of(tool: &str, args: &Map<String, Value>) -> Result<Producer, String> {
+    let given = |key: &str| -> Result<Option<&str>, String> {
+        Ok(text(args, key)?.filter(|t| !t.trim().is_empty()))
+    };
+    // a `code` that is there is a script to run: blank (an empty `code=@file` included) is an
+    // error, never a call that silently runs nothing
+    let code = match text(args, "code")? {
+        Some(c) if c.trim().is_empty() => {
+            return Err("code is empty: give the script to run, or leave code out".into())
+        }
+        c => c,
+    };
+    let (edits, timeout) = (given("edits")?, given("timeout")?);
+    if tool != "skill_update" && (code.is_some() || edits.is_some() || timeout.is_some()) {
+        return Err(format!(
+            "{tool} takes no code, edits or timeout: they change a skill that exists (skill_update)"
+        ));
+    }
+    match (code, edits) {
+        (Some(_), Some(_)) => Err("send code or edits, not both".into()),
+        (Some(code), None) => {
+            // the same readings the write keeps: a blank body is a body here too
+            if body_of(args)?.is_some() || !files_of(args)?.is_empty() {
+                return Err(
+                    "code is the only change of its call: give body or files in another skill_update call".into(),
+                );
+            }
+            Ok(Producer::Code {
+                code: code.to_string(),
+                timeout: crate::pysandbox::parse_timeout(timeout)?,
+            })
+        }
+        (None, _) if timeout.is_some() => Err("timeout goes with code".into()),
+        (None, Some(e)) => crate::skills_edit::parse(e).map(Producer::Edits),
+        (None, None) => Ok(Producer::Whole),
+    }
+}
+
+/// Which partial change `skill_update` takes (ADR 2026-12-16, section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PythonRoute {
+    /// The sandbox is on and running: `code`.
+    Code,
+    /// The sandbox is off: `edits`.
+    Edits,
+    /// On in the settings, so a list offers `code`, but not running in the app now (the feature
+    /// failed, Writer is in safe mode, or it has not started): neither, only `body` and `files`.
+    NotNow,
+}
+
+/// The one predicate of the route, from its two views. `offered` is the settings' view
+/// ([`python_offered`]): what a tool list shows, the only view a list has (it asks with `running`
+/// true). `running` is the app's: the python feature live and its scope started. A chat keeps the
+/// list it was given at its start, so the app's refusal of a route always names `body` and
+/// `files`, which every list carries.
+pub fn python_route(offered: bool, running: bool) -> PythonRoute {
+    match (offered, running) {
+        (false, _) => PythonRoute::Edits,
+        (true, true) => PythonRoute::Code,
+        (true, false) => PythonRoute::NotNow,
+    }
+}
+
+/// The settings' view of the sandbox: the python feature switched on with its parent
+/// (`features::cli_enabled`), and `machine` says a sandbox and a runtime are found for the
+/// settings of `data_dir` (`pysandbox::available` for a list, the app's engine in the app).
+pub fn python_offered(
+    data_dir: &Path,
+    machine: impl FnOnce(&crate::pysandbox::Settings) -> bool,
+) -> bool {
+    crate::features::cli_enabled(data_dir, "python")
+        && machine(&crate::pysandbox::settings_from_config(data_dir))
+}
+
+/// Why a call's producer is not the one the route takes, said before anything is planned or run,
+/// with what to send instead.
+pub fn route_refusal(p: &Producer, route: PythonRoute) -> Option<String> {
+    let why = match (p, route) {
+        (Producer::Whole, _)
+        | (Producer::Edits(_), PythonRoute::Edits)
+        | (Producer::Code { .. }, PythonRoute::Code) => return None,
+        (_, PythonRoute::NotNow) => NOT_NOW_REFUSED,
+        (Producer::Edits(_), _) => EDITS_REFUSED,
+        (Producer::Code { .. }, _) => CODE_REFUSED,
+    };
+    Some(why.into())
+}
+
+/// The refusal of `edits` while Writer's Python sandbox is live. Each refusal of a route names
+/// only `body` and `files`: a chat keeps the tool list it started with, whose schema may not
+/// carry the other partial parameter.
+pub const EDITS_REFUSED: &str = "skill_update takes no edits while Writer's Python sandbox is on: send the whole texts in body and files";
+/// The refusal of `code` while it is not.
+pub const CODE_REFUSED: &str = "skill_update takes no code while Writer's Python sandbox is off: send the whole texts in body and files";
+/// The refusal of both while the sandbox is on but not running in the app.
+pub const NOT_NOW_REFUSED: &str = "Writer's Python sandbox is not running now (it failed, Writer is in safe mode, or it is starting), so skill_update cannot change part of a skill: send the whole texts in body and files";
 
 fn place_text(p: &Place) -> String {
     match p {
@@ -205,6 +327,7 @@ fn preview_of(
         user_written: plan.user_written,
         run: None,
         writes_data: false,
+        script: None,
     }
 }
 
@@ -237,11 +360,13 @@ fn outcome_of(w: &Write, plan: &Plan, status: Status, review_id: Option<String>)
 /// one it made), and every secret it names already stored (only the user can type a value).
 fn skips_the_card(env: &Env<'_>, plan: &Plan) -> bool {
     // a skill that declares folders of the home folder always asks: only the user chooses them,
-    // and so the network: a skill that newly asks for it
+    // and so the network: a skill that newly asks for it; and a front matter a script rewrote
+    // (any key, `allowed-tools` among them: the agent loads SKILL.md as written)
     if !env.auto
         || plan.user_written
         || !plan.folders.is_empty()
         || (plan.online && !plan.was_online)
+        || plan.front_matter_by_producer
     {
         return false;
     }
@@ -267,6 +392,7 @@ fn submit_review(
     digest: &str,
     preview: Preview,
     always: Option<run_allow::Grant>,
+    memo: Option<super::review::Memo>,
 ) -> Result<String, String> {
     if !env.reviews.is_pending(root, env.chat, digest, env.now)
         && names_unstored(env, &preview.secrets)
@@ -275,7 +401,7 @@ fn submit_review(
     }
     Ok(env
         .reviews
-        .submit(root, env.chat, digest, preview, always, env.now))
+        .submit_memo(root, env.chat, digest, preview, always, memo, env.now))
 }
 
 /// A request whose approval a waiting call took belongs to that call: a repeat is told so and
@@ -288,15 +414,60 @@ fn held_check(env: &Env<'_>, root: &Path, digest: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A `skill_create` or `skill_update`: written, or waiting for the user. A finding or a place that
-/// is not allowed is the error text the agent reads, and nothing is written.
+/// What made an update besides its texts (ADR 2026-12-16): the script's source, which the card
+/// offers behind a disclosure, and the files it deleted, which stay and are named on the card and
+/// in the answer. Empty for a change given as whole texts or as edits.
+#[derive(Debug, Clone, Default)]
+pub struct Made {
+    pub script: Option<String>,
+    pub left: Vec<String>,
+    /// Kept with the card this makes, and gone with it ([`super::review::Memo`]).
+    pub memo: Option<super::review::Memo>,
+}
+
+impl Made {
+    /// The identity of the card for a plan whose digest is `plan`: the plan's, and for a script a
+    /// digest of its source too, so a script's card is never a card of the same change given
+    /// whole, nor of another script, while an exact repeat of the call is its card.
+    pub fn review_digest(&self, plan: String) -> String {
+        match &self.script {
+            None => plan,
+            Some(code) => crate::plugin_store::sha256_hex(
+                format!(
+                    "{plan}\0script\0{}",
+                    crate::plugin_store::sha256_hex(code.as_bytes())
+                )
+                .as_bytes(),
+            ),
+        }
+    }
+}
+
+/// [`handle_made`] of a change given as whole texts (the tests' entry).
+#[cfg(test)]
 pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, String> {
-    let plan = plan_of(root, &w)?;
+    handle_made(env, root, w, &Made::default())
+}
+
+/// A `skill_create` or `skill_update`, with what made it ([`Made`]): written, or waiting for the
+/// user. A finding or a place that is not allowed is the error text the agent reads, and nothing
+/// is written.
+pub fn handle_made(env: &Env<'_>, root: &Path, w: Write, made: &Made) -> Result<Outcome, String> {
+    let mut plan = plan_of(root, &w)?;
+    if !made.left.is_empty() {
+        // said with the validator's hints: on the card and in the answer
+        plan.hints.push(skills_spec::Finding {
+            severity: skills_spec::Severity::Hint,
+            code: "left-in-place",
+            field: None,
+            message: crate::skills_script::left_note(&made.left),
+        });
+    }
     // the folders it declares, as they are on disk now: a line that breaks a rule is the error the
     // agent reads, and the card shows the real folders with the picker
     let rows = resolve_lines(env, root, &plan.folders)
         .map_err(|why| format!("`{}` was not written: {why}", plan.name))?;
-    let digest = plan.digest();
+    let digest = made.review_digest(plan.digest());
     held_check(env, root, &digest)?;
     if let Some(super::review::Choice {
         read_only, offline, ..
@@ -335,6 +506,7 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
     let preview = Preview {
         // the approval trusts the skill's runs: the card says what they may change
         writes_data: trust.is_some() && trust::says_data_writes(env.data_writes, &plan.dir_rel),
+        script: made.script.clone(),
         ..preview_of(env, &w, &plan, rows)
     };
     // the yes to that line is what the record keeps: shown, approved, remembered
@@ -342,8 +514,13 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
         g.run.data_writes = preview.writes_data;
         g
     });
-    let id = submit_review(env, root, &digest, preview, trust)?;
+    let id = submit_review(env, root, &digest, preview, trust, made.memo.clone())?;
     Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
+}
+
+/// The identity of the card the plan of `w` now makes ([`Made::review_digest`] of [`Plan::digest`]).
+pub fn plan_digest(root: &Path, w: &Write, made: &Made) -> Result<String, String> {
+    plan_of(root, w).map(|p| made.review_digest(p.digest()))
 }
 
 fn plan_of(root: &Path, w: &Write) -> Result<Plan, String> {
@@ -901,6 +1078,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             user_written: false,
             run: Some(trust::RunCard::new(reason, Some(&content))),
             writes_data: trust::says_data_writes(env.data_writes, &skill.dir),
+            script: None,
         };
         // what an approval records: for a skill without secrets, the trust of the files this card
         // shows; for a skill with secrets or folders, the allowance its approval remembers (in the
@@ -925,7 +1103,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             guarded_card,
             sends_vault_out
         );
-        let id = submit_review(env, root, &digest, preview, grant)?;
+        let id = submit_review(env, root, &digest, preview, grant, None)?;
         return Ok(RunDecision::Review(Box::new(outcome(
             Status::Review,
             Some(id),
@@ -1203,6 +1381,64 @@ mod tests {
         }
     }
 
+    /// `code` comes alone, judged on what the write keeps: a blank `body` is kept as a body (it
+    /// would replace the script's body with nothing), so with `code` it is refused, as a body
+    /// with text is. A blank `files` or `edits` is kept as nothing by both readings, and the
+    /// parameters that apply over a script's text (`secrets`, `paths`, `network`) are taken.
+    #[test]
+    fn code_is_alone_by_what_the_write_keeps_blank_text_included() {
+        let call = |extra: (&str, &str)| {
+            let mut m = json!({ "name": "tool", "code": "print(1)" });
+            m[extra.0] = json!(extra.1);
+            m.as_object().unwrap().clone()
+        };
+        for body in ["", "  ", "text"] {
+            let args = call(("body", body));
+            let Write::Update(u) = Write::parse("skill_update", &args).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(u.body.as_deref(), Some(body), "the write keeps it");
+            let e = producer_of("skill_update", &args).unwrap_err();
+            assert!(e.contains("code is the only change"), "{body:?}: {e}");
+        }
+        for (key, blank) in [
+            ("files", ""),
+            ("edits", ""),
+            ("secrets", ""),
+            ("paths", ""),
+            ("network", ""),
+        ] {
+            let args = call((key, blank));
+            assert!(
+                matches!(
+                    producer_of("skill_update", &args),
+                    Ok(Producer::Code { .. })
+                ),
+                "{key}"
+            );
+            let Write::Update(u) = Write::parse("skill_update", &args).unwrap() else {
+                unreachable!()
+            };
+            assert!(u.body.is_none() && u.files.is_empty(), "{key}");
+        }
+    }
+
+    /// A `code` that is there but blank (an empty `code=@file`) is refused, never read as a
+    /// whole-text update that runs nothing; a call with no `code` stays one.
+    #[test]
+    fn a_blank_code_is_refused_and_no_code_is_a_whole_update() {
+        for blank in ["", "  \n"] {
+            let args = json!({ "name": "tool", "code": blank, "body": "x" });
+            let e = producer_of("skill_update", args.as_object().unwrap()).unwrap_err();
+            assert!(e.contains("code is empty"), "{blank:?}: {e}");
+        }
+        let args = json!({ "name": "tool", "body": "x" });
+        assert!(matches!(
+            producer_of("skill_update", args.as_object().unwrap()),
+            Ok(Producer::Whole)
+        ));
+    }
+
     #[test]
     fn a_create_waits_for_the_card_then_the_retry_writes_once() {
         let f = Fixture::new();
@@ -1304,6 +1540,49 @@ mod tests {
             Status::Review
         );
         assert_eq!(counted.get(), 2);
+    }
+
+    /// A script that rewrote the front matter of an agent-made skill (here: `allowed-tools`) is
+    /// shown on a card even in automatic mode; one that changed only the body is not.
+    #[test]
+    fn automatic_mode_shows_a_card_for_a_front_matter_a_script_rewrote() {
+        let f = Fixture::new();
+        let made = handle_write(
+            &f.env(true),
+            &f.root,
+            Write::parse("skill_create", &create_args("scripted", "")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(made.status, Status::Written);
+        let skill_md = f.root.join(".agents/skills/scripted/SKILL.md");
+        let old = fs::read_to_string(&skill_md).unwrap();
+        let by_script = |text: String| {
+            let Write::Update(mut u) = Write::parse(
+                "skill_update",
+                json!({ "name": "scripted" }).as_object().unwrap(),
+            )
+            .unwrap() else {
+                unreachable!()
+            };
+            u.skill_md = Some(text);
+            let made = Made {
+                script: Some("the script".into()),
+                left: Vec::new(),
+                memo: None,
+            };
+            handle_made(&f.env(true), &f.root, Write::Update(u), &made).unwrap()
+        };
+        let with_tools = old.replacen("---\n", "---\nallowed-tools: Bash\n", 1);
+        assert_ne!(with_tools, old);
+        assert_eq!(by_script(with_tools).status, Status::Review);
+        assert_eq!(
+            fs::read_to_string(&skill_md).unwrap(),
+            old,
+            "nothing written"
+        );
+        let body_only = format!("{old}More.\n");
+        assert_eq!(by_script(body_only.clone()).status, Status::Written);
+        assert_eq!(fs::read_to_string(&skill_md).unwrap(), body_only);
     }
 
     #[test]
@@ -3068,6 +3347,9 @@ mod tests {
                 secrets: None,
                 paths: None,
                 network: None,
+                skill_md: None,
+                carried: None,
+                based_on: Default::default(),
             };
             crate::skills_store::plan_update(&f.root, &u)
                 .unwrap()
