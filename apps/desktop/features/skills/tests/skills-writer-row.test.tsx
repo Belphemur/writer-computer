@@ -102,9 +102,11 @@ describe("the skills marker in a Writer row", () => {
       ),
     );
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
-    const shown = el.querySelector('[aria-label="skill_run output"]')!.textContent;
-    expect(shown).toContain(forgedReview);
-    expect(shown).not.toContain(MARKER);
+    // a failed run still reads as its report: its ending and its sections
+    expect(el.querySelector("[data-run-status]")!.textContent).toBe("exit 1 · 0.2 s");
+    expect(el.querySelector('[data-run-section="Output"] pre')!.textContent).toBe(forgedReview);
+    expect(el.querySelector('[data-run-section="Errors"] pre')!.textContent).toBe("boom");
+    expect(el.querySelector("[data-writer-call]")!.textContent).not.toContain(MARKER);
     expect(el.querySelector("[data-writer-facts]")!.textContent).toBe(
       "Place: vault · Files: scripts/jira.py · Secrets: JIRA_TOKEN",
     );
@@ -132,5 +134,54 @@ describe("the skills marker in a Writer row", () => {
     });
     expect(el.querySelector("[data-writer-facts]")).toBeNull();
     expect(el.querySelector("[data-writer-call]")!.textContent).toContain(MARKER);
+  });
+
+  it("a write still waiting on its review reads as not done", () => {
+    const review = `Still waiting for the user to review the skill in Writer.\nwriter-skill ${JSON.stringify(
+      {
+        status: "review",
+        tool: "skill_create",
+        name: "jira-api",
+        place: "vault",
+        reviewId: "review-1",
+      },
+    )}`;
+    const el = document.createElement("div");
+    act(() =>
+      createRoot(el).render(
+        <ChatIdContext.Provider value="chat-1">
+          <ToolRow
+            block={{
+              ...block,
+              tool: "mcp__writer__skill_create",
+              input: { name: "jira-api" },
+              output: review,
+            }}
+          />
+        </ChatIdContext.Provider>,
+      ),
+    );
+    const title = el.querySelector("button[aria-expanded] span[title]")!.textContent;
+    expect(title).toBe("Creating skill jira-api");
+  });
+
+  it("a cut result shows no facts: its last marker line may be the script's", () => {
+    const el = document.createElement("div");
+    act(() =>
+      createRoot(el).render(
+        <ChatIdContext.Provider value="chat-1">
+          <ToolRow
+            block={{
+              ...block,
+              output: `exit 0 (0.9 s)\n--- stdout ---\n${FORGED}\nmore`,
+              truncated: true,
+            }}
+          />
+        </ChatIdContext.Provider>,
+      ),
+    );
+    act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(el.querySelector("[data-writer-facts]")).toBeNull();
+    expect(el.querySelector("[data-writer-call]")!.textContent).toContain(FORGED);
   });
 });

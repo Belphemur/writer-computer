@@ -38,6 +38,30 @@ pub struct ParamSpec {
     pub show: Option<Show>,
     /// Plumbing, not something the person reads (a session or call id): the row leaves it out.
     pub hidden: bool,
+    /// The file the command opens for the value: the value with the first of these added when it
+    /// ends with none of them ([`with_suffix`]; `create path=New` makes `New.md`, `base:views
+    /// file=Tasks` reads `Tasks.base`), so the row links the file the command used. Empty: as
+    /// written.
+    pub suffixes: &'static [&'static str],
+}
+
+/// The suffixes of a note a command creates (`create`): `New` is `New.md`.
+pub(crate) const NOTE_SUFFIXES: &[&str] = &[".md", ".markdown"];
+
+/// `value` with the first of `suffixes` added when it ends with none of them (any case): the one
+/// rule of [`ParamSpec::suffixes`], used by the commands themselves (the web twin is
+/// `features/agent/web/lib/writer-call.ts`, `withSuffix`).
+pub(crate) fn with_suffix(value: &str, suffixes: &[&str]) -> String {
+    let l = value.to_ascii_lowercase();
+    match suffixes.first() {
+        Some(first) if !suffixes.iter().any(|s| l.ends_with(s)) => format!("{value}{first}"),
+        _ => value.to_string(),
+    }
+}
+
+/// A parameter whose file is the value with one of `suffixes` ([`ParamSpec::suffixes`]).
+pub(crate) const fn suffixed(p: ParamSpec, suffixes: &'static [&'static str]) -> ParamSpec {
+    ParamSpec { suffixes, ..p }
 }
 
 /// How a parameter's value reads in the agent pane's row of a call (ADR 2026-12-16 "Show Writer's
@@ -113,6 +137,17 @@ pub struct Row {
     pub report: bool,
     /// How the generic permission card speaks of the tool, when not by rule ([`RowFacts::card`]).
     pub card: Option<Kind>,
+    /// A flag that makes the call write nothing (`dry-run`, `check`), and the words the title takes
+    /// when it is given, so a preview never reads as done.
+    pub preview: Option<Preview>,
+}
+
+/// The words of a call that only previews ([`Row::previews`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preview {
+    pub flag: &'static str,
+    pub past: &'static str,
+    pub present: &'static str,
 }
 
 /// Every fact of a [`Row`] by rule.
@@ -124,6 +159,7 @@ pub const RULE: Row = Row {
     title: None,
     report: false,
     card: None,
+    preview: None,
 };
 
 /// A row with its kind and words; the title parameters by rule unless [`Row::titled`] sets them.
@@ -168,6 +204,23 @@ impl Row {
         }
     }
 
+    /// With `flag` given the call writes nothing: the title takes these words.
+    pub const fn previews(
+        self,
+        flag: &'static str,
+        past: &'static str,
+        present: &'static str,
+    ) -> Row {
+        Row {
+            preview: Some(Preview {
+                flag,
+                past,
+                present,
+            }),
+            ..self
+        }
+    }
+
     /// The generic permission card speaks of the tool as `kind`, not by rule.
     pub const fn carded(self, kind: Kind) -> Row {
         Row {
@@ -193,6 +246,8 @@ pub struct RowFacts {
     /// `other` and any other call its kind, so the card reads as it did before the registry
     /// described the rows (ADR 2026-12-16: cards unchanged).
     pub card: Kind,
+    /// [`Row::preview`].
+    pub preview: Option<Preview>,
 }
 
 pub struct CommandSpec {
@@ -380,6 +435,7 @@ impl CommandSpec {
             title,
             report: r.report,
             reads_file: kind == Kind::Read,
+            preview: r.preview,
             card: r
                 .card
                 .unwrap_or(if self.writes { Kind::Other } else { kind }),
@@ -422,6 +478,7 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         shown: None,
         show: None,
         hidden: false,
+        suffixes: &[],
     }
 }
 
@@ -496,6 +553,7 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         shown: None,
         show: None,
         hidden: false,
+        suffixes: &[],
     }
 }
 
@@ -750,7 +808,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Create a note",
         &[
             p("name", "note name (default Untitled)"),
-            path_param(p("path", "exact path")),
+            suffixed(path_param(p("path", "exact path")), NOTE_SUFFIXES),
             p("content", "initial text"),
             p("template", "note whose text is the starting content")
         ],
@@ -807,7 +865,10 @@ pub static COMMANDS: &[CommandSpec] = &[
     )
     },
     CommandSpec {
-        row: row(Kind::Edit, "Moved", "Moving").titled(&["file", "path", "to", "name"]).counted("move", "moves"),
+        row: row(Kind::Edit, "Moved", "Moving")
+            .titled(&["file", "path", "to", "name"])
+            .counted("move", "moves")
+            .previews("dry-run", "Checked move of", "Checking move of"),
         ..cmd!(
         "move",
         "Content",

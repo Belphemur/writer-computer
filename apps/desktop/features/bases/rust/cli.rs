@@ -5,8 +5,12 @@
 
 use crate::cli::cmd_bases;
 use crate::cli::registry::{
-    cmd, p, row, CommandSpec, Kind, FILE, NO_FLAGS, NO_FORMATS, NO_PARAMS, PATH,
+    cmd, p, row, suffixed, CommandSpec, Kind, ParamSpec, FILE, NO_FLAGS, NO_FORMATS, NO_PARAMS,
+    PATH,
 };
+
+/// A base's `file=`, which the commands read as `<name>.base` (`cmd_bases::base_target`).
+const BASE_FILE: ParamSpec = suffixed(FILE, cmd_bases::BASE_SUFFIXES);
 
 /// Every command here is `Some("bases")`: one place names the feature.
 const FEATURE: Option<&str> = Some("bases");
@@ -34,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "base:views",
             "Bases",
             "List the views of a base",
-            &[FILE, PATH],
+            &[BASE_FILE, PATH],
             NO_FLAGS,
             NO_FORMATS,
             None,
@@ -55,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "Bases",
             "Create a note in a base view",
             &[
-                FILE,
+                BASE_FILE,
                 PATH,
                 p("view", "view name"),
                 p("name", "note name"),
@@ -79,7 +83,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "Bases",
             "Run a base view",
             &[
-                FILE,
+                BASE_FILE,
                 PATH,
                 p("view", "view name"),
                 p("format", "json | csv | tsv | md | paths")

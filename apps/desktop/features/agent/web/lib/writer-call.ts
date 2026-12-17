@@ -50,7 +50,10 @@ function titleValue(call: WriterCall, name: string): string | null {
 /** "Ran skill jira-api · scripts/jira.py", "Searched \"city launches\"": the command's words and
  *  the values of its title parameters that the call gave. */
 export function writerTitle(call: WriterCall, running: boolean): string {
-  const words = running ? call.spec.present : call.spec.past;
+  // a call that only previews (`dry-run`, `check`) never reads as done
+  const preview = call.spec.preview;
+  const said = preview && call.args[preview.flag] === true ? preview : call.spec;
+  const words = running ? said.present : said.past;
   const values = call.spec.title.flatMap((n) => titleValue(call, n) ?? []);
   return values.length > 0 ? `${words} ${values.join(" · ")}` : words;
 }
@@ -88,4 +91,13 @@ export function shownResult(text: string, command: string): { text: string; fact
     lines.splice(at, 1);
   }
   return { text: lines.join("\n"), facts };
+}
+
+/** The file a parameter's value names (`registry::with_suffix`, its Rust twin): the value with the
+ *  first of `suffixes` added when it ends with none of them, any case (`create path=New` made
+ *  `New.md`). What a path or note field links; the field still shows the value as given. */
+export function withSuffix(value: string, suffixes: readonly string[] = []): string {
+  const lower = value.toLowerCase();
+  const first = suffixes[0];
+  return first === undefined || suffixes.some((s) => lower.endsWith(s)) ? value : value + first;
 }

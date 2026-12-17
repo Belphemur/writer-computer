@@ -63,6 +63,12 @@ fn entry(c: &CommandSpec) -> Value {
     e.insert("noun".into(), json!([row.noun.0, row.noun.1]));
     e.insert("title".into(), json!(row.title));
     e.insert("card".into(), json!(row.card));
+    if let Some(p) = row.preview {
+        e.insert(
+            "preview".into(),
+            json!({ "flag": p.flag, "past": p.past, "present": p.present }),
+        );
+    }
     if row.report {
         e.insert("report".into(), json!(true));
     }
@@ -82,6 +88,9 @@ fn entry(c: &CommandSpec) -> Value {
             }
             if p.hidden {
                 v.insert("hidden".into(), json!(true));
+            }
+            if !p.suffixes.is_empty() {
+                v.insert("suffixes".into(), json!(p.suffixes));
             }
             Value::Object(v)
         })
@@ -143,6 +152,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A preview's flag is one the command takes (a typo would leave the done words on a call that
+    /// wrote nothing), and the commands that only preview with a flag say so.
+    #[test]
+    fn writer_commands_a_preview_names_a_flag_of_its_command() {
+        let mut previews: Vec<(&str, &str)> = Vec::new();
+        for c in registry::commands() {
+            if let Some(p) = c.row().preview {
+                assert!(
+                    c.flags.iter().any(|(f, _)| *f == p.flag),
+                    "{}: {}",
+                    c.name,
+                    p.flag
+                );
+                previews.push((c.name, p.flag));
+            }
+        }
+        previews.sort_unstable();
+        assert_eq!(
+            previews,
+            [
+                ("excalidraw:add", "check"),
+                ("excalidraw:create", "check"),
+                ("excalidraw:update", "check"),
+                ("move", "dry-run"),
+            ]
+        );
+    }
+
+    /// The file a suffixed parameter names is the one the command opens: the one rule
+    /// (`registry::with_suffix`) for `create`'s path and a base's `file=`.
+    #[test]
+    fn writer_commands_a_suffixed_value_names_the_file_the_command_opens() {
+        use registry::{with_suffix, NOTE_SUFFIXES};
+        assert_eq!(with_suffix("New", NOTE_SUFFIXES), "New.md");
+        assert_eq!(with_suffix("New.md", NOTE_SUFFIXES), "New.md");
+        assert_eq!(with_suffix("New.MARKDOWN", NOTE_SUFFIXES), "New.MARKDOWN");
+        let suffixes = |cmd: &str, param: &str| {
+            let c = registry::find(cmd).unwrap();
+            c.params.iter().find(|p| p.name == param).unwrap().suffixes
+        };
+        assert_eq!(suffixes("create", "path"), NOTE_SUFFIXES);
+        for c in ["base:views", "base:create", "base:query"] {
+            assert_eq!(
+                suffixes(c, "file"),
+                crate::cli::cmd_bases::BASE_SUFFIXES,
+                "{c}"
+            );
+        }
+    }
+
+    /// Words true for every outcome of the call: `git:sync` without a remote only saves a version,
+    /// so its row never says it synced.
+    #[test]
+    fn writer_commands_a_sync_without_a_remote_never_reads_as_synced() {
+        let r = registry::find("git:sync").unwrap().row();
+        assert!(!r.past.starts_with("Synced"), "{}", r.past);
+        assert_eq!(r.past, "Ran version history sync");
     }
 
     /// The commands whose words come by rule ("Ran <command>"): plumbing a person never sees run

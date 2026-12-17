@@ -132,13 +132,16 @@ describe("the Writer row", () => {
   });
 
   it("shows a run as its ending, output and errors, an empty one left out", () => {
+    // a run that exits non-zero is a failed tool call whose text is its report
     const host = render(
       tool({
         tool: `${CLAUDE}run_python`,
         input: { code: "print(1)" },
+        status: "error",
         output: "exit 1 (0.4 s)\n--- stdout ---\nstart\n--- stderr ---\nValueError: bad\n",
       }),
     );
+    expect(host.querySelector("[data-run-status]")!.className).toContain("agent-error");
     expect(title(host)).toBe("Ran Python");
     expect(host.querySelector("[data-run-status]")!.textContent).toBe("exit 1 · 0.4 s");
     const sections = [...host.querySelectorAll("[data-run-section]")].map((s) => [
@@ -248,6 +251,28 @@ describe("the Writer row", () => {
       )!.className;
     expect(ending("exit 2 (0.1 s)\n--- stderr ---\nboom\n")).toContain("agent-error");
     expect(ending("exit 0 (0.1 s)\n--- stdout ---\nfine\n")).not.toContain("agent-error");
+  });
+
+  it("a call that only previews never reads as done", () => {
+    const move = (input: Record<string, unknown>) =>
+      title(render(tool({ tool: `${CLAUDE}move`, input })));
+    expect(move({ path: "a.md", to: "B" })).toBe("Moved a.md · B");
+    expect(move({ path: "a.md", to: "B", "dry-run": true })).toBe("Checked move of a.md · B");
+    const draw = title(
+      render(
+        tool({ tool: `${CLAUDE}excalidraw_add`, input: { path: "D.excalidraw", check: true } }),
+      ),
+    );
+    expect(draw).toBe("Checked drawing D.excalidraw");
+  });
+
+  it("a task's title names its target, a ref or the task itself", () => {
+    expect(title(render(tool({ tool: `${CLAUDE}task_add`, input: { text: "Draft" } })))).toBe(
+      "Added task Draft",
+    );
+    expect(title(render(tool({ tool: `${CLAUDE}task_done`, input: { ref: "Tasks.md:3" } })))).toBe(
+      "Completed task in Tasks.md:3",
+    );
   });
 
   it("never shows a hidden parameter", () => {

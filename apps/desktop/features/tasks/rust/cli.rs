@@ -11,7 +11,7 @@ const FEATURE: Option<&str> = Some("tasks");
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
-        row: words("Added task to", "Adding task to"),
+        row: words("Added task", "Adding task").titled(&["text", "path"]),
         ..cmd!(
             "task:add",
             "Tasks",
@@ -34,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        row: words("Completed task in", "Completing task in"),
+        row: words("Completed task in", "Completing task in").titled(&["ref", "file", "path"]),
         ..cmd!(
             "task:done",
             "Tasks",
@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        row: words("Edited task in", "Editing task in"),
+        row: words("Edited task in", "Editing task in").titled(&["ref", "file", "path"]),
         ..cmd!(
             "task:edit",
             "Tasks",

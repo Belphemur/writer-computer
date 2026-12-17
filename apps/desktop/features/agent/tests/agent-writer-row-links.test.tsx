@@ -87,12 +87,13 @@ describe("the links of a Writer row's fields", () => {
     expect(h.navigate).toHaveBeenLastCalledWith("/v/Projects/Plan.md");
   });
 
-  it("a note field resolves like a wikilink and opens on middle click in a new tab", async () => {
+  // the command resolves `file=` from the vault root, so the link does too, whatever note is open
+  it("a note field resolves as the command did and opens on middle click in a new tab", async () => {
     act(() => {
       dispatchMouse(field("file"), "auxclick", { button: 1 });
     });
     await flush();
-    expect(h.resolve).toHaveBeenLastCalledWith("Plan", "/v/Today.md");
+    expect(h.resolve).toHaveBeenLastCalledWith("Plan", null);
     expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: true });
   });
 
@@ -126,5 +127,31 @@ describe("the links of a Writer row's fields", () => {
     expect(h.newTab).not.toHaveBeenCalled();
     expect(h.navigate).not.toHaveBeenCalled();
     expect(h.resolve).not.toHaveBeenCalled();
+  });
+
+  // the command opens the value with its suffix (`ParamSpec::suffixes`): so does the link
+  it("a suffixed field opens the file the command used, and still shows the value", async () => {
+    const show = (b: ToolBlock) => {
+      act(() =>
+        root.render(
+          <ChatIdContext.Provider value="chat-1">
+            <ToolRow block={b} />
+          </ChatIdContext.Provider>,
+        ),
+      );
+    };
+    show({ ...block, id: "t2", tool: "mcp__writer__create", input: { path: "Notes/New" } });
+    // the row stays open from `beforeEach`: same component, new block
+    expect(field("path").textContent).toBe("Notes/New");
+    act(() => {
+      dispatchMouse(field("path"), "click", { button: 0 });
+    });
+    expect(h.navigate).toHaveBeenLastCalledWith("/v/Notes/New.md");
+    show({ ...block, id: "t3", tool: "mcp__writer__base_views", input: { file: "Tasks" } });
+    act(() => {
+      dispatchMouse(field("file"), "auxclick", { button: 1 });
+    });
+    await flush();
+    expect(h.resolve).toHaveBeenLastCalledWith("Tasks.base", null);
   });
 });

@@ -22,6 +22,7 @@ import {
   toolKind,
   toolLabel,
   truncate,
+  writerCommandSpec,
   type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
 import { capWriterArgs } from "@features/agent/web/lib/chat-note";
@@ -168,11 +169,29 @@ describe("the one cut", () => {
     expect(truncate("😀".repeat(30), 20)).toBe(`${"😀".repeat(19)}…`);
     expect(Array.from(truncate("😀".repeat(30), 20)).length).toBe(20);
     expect(overChars("😀😀", 2)).toBeNull();
-    const note = capWriterArgs({ code: "😀".repeat(5000) }) as { code: string };
+    const note = capWriterArgs({ code: "😀".repeat(5000) }, writerCommandSpec("run_python")) as {
+      code: string;
+    };
     expect(note.code.endsWith("😀…")).toBe(true);
     expect(keptReport("😀".repeat(MAX_SUBAGENT_SUMMARY_CHARS + 1))).toBe(
       `${"😀".repeat(MAX_SUBAGENT_SUMMARY_CHARS)}…`,
     );
+  });
+});
+
+describe("a Writer call's arguments in the note", () => {
+  const read = writerCommandSpec("read");
+  it("keeps arguments that fit whole, a long path included", () => {
+    const input = { path: `${"d/".repeat(100)}a.md` };
+    expect(capWriterArgs(input, read)).toEqual(input);
+  });
+  it("never cuts a value the row links: the others are cut, else no fields at all", () => {
+    const path = `${"d/".repeat(100)}a.md`;
+    const capped = capWriterArgs({ path, x: "y".repeat(400) }, read) as Record<string, string>;
+    expect(capped.path).toBe(path);
+    expect(capped.x!.endsWith("…")).toBe(true);
+    // a path that alone is over the budget: the input as capped text, no field to link
+    expect(typeof capWriterArgs({ path: "d/".repeat(400) }, read)).toBe("string");
   });
 });
 

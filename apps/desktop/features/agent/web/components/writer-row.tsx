@@ -8,6 +8,7 @@ import { inputJson, type WriterParam, type WriterShow } from "@features/agent/we
 import { parseRunReport, type RunReport } from "@features/agent/web/lib/run-report";
 import {
   givenFlags,
+  withSuffix,
   shownParams,
   shownResult,
   type WriterCall,
@@ -60,10 +61,12 @@ type FieldProps = { value: unknown; param: WriterParam; label: string; elsewhere
  *  runs in another vault. */
 function Link({
   value,
+  param,
   elsewhere,
   handlers,
 }: {
   value: string;
+  param: WriterParam;
   elsewhere: boolean;
   handlers: typeof vaultLinkHandlers | typeof noteLinkHandlers;
 }) {
@@ -72,7 +75,7 @@ function Link({
     <button
       type="button"
       className="text-left break-all text-[var(--link-color)] hover:underline"
-      {...handlers(value)}
+      {...handlers(withSuffix(value, param.suffixes))}
     >
       {value}
     </button>
@@ -83,11 +86,11 @@ function Link({
 const FIELD: Record<WriterShow, (p: FieldProps) => ReactNode> = {
   text: ({ value, label }) => <Text value={asText(value)} label={label} />,
   query: ({ value, label }) => <Text value={asText(value)} label={label} />,
-  path: ({ value, elsewhere }) => (
-    <Link value={asText(value)} elsewhere={elsewhere} handlers={vaultLinkHandlers} />
+  path: ({ value, param, elsewhere }) => (
+    <Link value={asText(value)} param={param} elsewhere={elsewhere} handlers={vaultLinkHandlers} />
   ),
-  note: ({ value, elsewhere }) => (
-    <Link value={asText(value)} elsewhere={elsewhere} handlers={noteLinkHandlers} />
+  note: ({ value, param, elsewhere }) => (
+    <Link value={asText(value)} param={param} elsewhere={elsewhere} handlers={noteLinkHandlers} />
   ),
   code: ({ value, param, label }) => (
     <CodeText
@@ -199,15 +202,24 @@ function RunSections({ report }: { report: RunReport }) {
 }
 
 function Result({ block, call }: { block: ToolBlock; call: WriterCall }) {
-  const failed = block.status === "error" || block.status === "rejected";
   const command = call.spec.name;
-  const isRun = !failed && call.spec.report === true;
+  // a run that failed is a failed call whose text is still its report (`exit 1`, a timeout): it
+  // reads as one; a refusal or a denial is no report and reads as its message (`parseRunReport`
+  // gives `null`). A call the user rejected never ran.
+  const isRun = block.status !== "rejected" && call.spec.report === true;
   // the transcript re-renders on every streamed event: read a result once per text, and again
   // once a feature's marker is switched on or off
   const cards = useAgentToolCardsVersion();
+  // a cut result may have lost the app's marker, its last line, and kept one the script printed:
+  // it is shown as it came, with no facts
   const shown = useMemo(
-    () => (block.output === null ? null : shownResult(block.output, command)),
-    [block.output, command, cards],
+    () =>
+      block.output === null
+        ? null
+        : block.truncated
+          ? { text: block.output, facts: [] }
+          : shownResult(block.output, command),
+    [block.output, block.truncated, command, cards],
   );
   const report = useMemo(
     () => (shown && isRun ? parseRunReport(shown.text) : null),

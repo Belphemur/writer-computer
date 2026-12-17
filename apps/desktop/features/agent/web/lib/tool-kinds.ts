@@ -130,6 +130,9 @@ export type WriterParam = {
   extension?: string;
   /** Plumbing (a session or call id): never shown. */
   hidden?: boolean;
+  /** The file the command opens is the value with the first of these when it ends with none
+   *  (`ParamSpec::suffixes`): what a link opens (`withSuffix`). */
+  suffixes?: string[];
 };
 
 /** One command as the registry describes its call (`CommandSpec::row`). */
@@ -149,6 +152,8 @@ export type WriterCommandSpec = {
   readsFile?: boolean;
   /** How the generic permission card speaks of the tool (`RowFacts::card`). */
   card: ToolKind;
+  /** With `flag` given the call writes nothing: the title's words then (`Row::previews`). */
+  preview?: { flag: string; past: string; present: string };
   params: WriterParam[];
   flags: string[];
 };

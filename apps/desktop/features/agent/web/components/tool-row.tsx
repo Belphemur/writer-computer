@@ -105,7 +105,6 @@ export function ToolRow({
   // a call of one of Writer's own commands, by its tool or as a bare `writer <command>` in the
   // shell (the backend read it), is the Writer row: the registry's words and fields
   const call = writerCallOf(block);
-  const label = rowLabel(block, running);
   // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on; read
   // again when a feature switches (`blockCard` keys its cache on the same version)
   useAgentToolCardsVersion();
@@ -113,6 +112,9 @@ export function ToolRow({
   const card = found?.card;
   const answer = useCardAnswers(selectCardAnswer(chatId, found?.waitKey ?? null));
   const cardWaiting = found?.waitKey != null && answer === null;
+  // a call whose card still waits on the user has not done its work (a skill written only once
+  // its review is answered): it reads in its present words, never as done
+  const label = rowLabel(block, running || cardWaiting);
   const cardInput = cardInputOf(block);
   const kind = rowSpec(block).kind;
   const code = toolRole(block) === "codemode" ? executeCode(block.input) : null;

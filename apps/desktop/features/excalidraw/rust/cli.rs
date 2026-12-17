@@ -33,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
         asks_when: &["overwrite"],
-        row: words("Created drawing", "Creating drawing"),
+        row: words("Created drawing", "Creating drawing").previews("check", "Checked drawing", "Checking drawing"),
         ..cmd!(
             "excalidraw:create",
             GROUP,
@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        row: words("Added to drawing", "Adding to drawing"),
+        row: words("Added to drawing", "Adding to drawing").previews("check", "Checked drawing", "Checking drawing"),
         ..cmd!(
             "excalidraw:add",
             GROUP,
@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        row: words("Updated drawing", "Updating drawing"),
+        row: words("Updated drawing", "Updating drawing").previews("check", "Checked drawing", "Checking drawing"),
         ..cmd!(
             "excalidraw:update",
             GROUP,

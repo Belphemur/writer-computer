@@ -212,7 +212,11 @@
         },
         {
           "name": "path",
-          "show": "path"
+          "show": "path",
+          "suffixes": [
+            ".md",
+            ".markdown"
+          ]
         },
         {
           "name": "content",
@@ -317,6 +321,11 @@
         "name"
       ],
       "card": "other",
+      "preview": {
+        "flag": "dry-run",
+        "past": "Checked move of",
+        "present": "Checking move of"
+      },
       "params": [
         {
           "name": "file",
@@ -1440,7 +1449,10 @@
       "params": [
         {
           "name": "file",
-          "show": "note"
+          "show": "note",
+          "suffixes": [
+            ".base"
+          ]
         },
         {
           "name": "path",
@@ -1468,7 +1480,10 @@
       "params": [
         {
           "name": "file",
-          "show": "note"
+          "show": "note",
+          "suffixes": [
+            ".base"
+          ]
         },
         {
           "name": "path",
@@ -1510,7 +1525,10 @@
       "params": [
         {
           "name": "file",
-          "show": "note"
+          "show": "note",
+          "suffixes": [
+            ".base"
+          ]
         },
         {
           "name": "path",
@@ -1571,6 +1589,11 @@
         "path"
       ],
       "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked drawing",
+        "present": "Checking drawing"
+      },
       "params": [
         {
           "name": "path",
@@ -1600,6 +1623,11 @@
         "path"
       ],
       "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked drawing",
+        "present": "Checking drawing"
+      },
       "params": [
         {
           "name": "file",
@@ -1632,6 +1660,11 @@
         "path"
       ],
       "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked drawing",
+        "present": "Checking drawing"
+      },
       "params": [
         {
           "name": "file",
@@ -1912,8 +1945,8 @@
     "git:sync": {
       "tool": "git_sync",
       "kind": "edit",
-      "past": "Synced version history",
-      "present": "Syncing version history",
+      "past": "Ran version history sync",
+      "present": "Running version history sync",
       "noun": [
         "command",
         "commands"
@@ -2411,13 +2444,14 @@
     "task:add": {
       "tool": "task_add",
       "kind": "edit",
-      "past": "Added task to",
-      "present": "Adding task to",
+      "past": "Added task",
+      "present": "Adding task",
       "noun": [
         "command",
         "commands"
       ],
       "title": [
+        "text",
         "path"
       ],
       "card": "other",
@@ -2463,6 +2497,7 @@
         "commands"
       ],
       "title": [
+        "ref",
         "file",
         "path"
       ],
@@ -2497,6 +2532,7 @@
         "commands"
       ],
       "title": [
+        "ref",
         "file",
         "path"
       ],

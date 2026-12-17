@@ -9,7 +9,13 @@
  */
 import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
-import { truncate, writerCommandOf } from "./tool-kinds";
+import {
+  truncate,
+  writerCommandOf,
+  writerCommandSpec,
+  type WriterCommandSpec,
+  type WriterShow,
+} from "./tool-kinds";
 import { parse as parseYaml } from "yaml";
 import { embedLine } from "@/lib/attachments";
 import { keptReport } from "./subagents";
@@ -400,15 +406,25 @@ function commentJson(value: unknown): string {
  *  with "…" (the cut mark). */
 const WRITER_FIELD_CAPS = [200, 60, 20];
 
-/** A Writer call's arguments for the note: each text value capped in place, so the record keeps
- *  its fields and a reopened row shows them (ADR 2026-12-16); `capToolInput` when even the
- *  smallest cap leaves it over the budget. */
-export function capWriterArgs(input: unknown): unknown {
+/** The show kinds a Writer row turns into a link: a cut value would link to another file. */
+const LINK_SHOWS: ReadonlySet<WriterShow> = new Set(["path", "note"]);
+
+/** A Writer call's arguments for the note: whole when they fit; else each text value capped in
+ *  place, so the record keeps its fields and a reopened row shows them (ADR 2026-12-16). A value
+ *  the row links (a path, a note: `spec`'s show kinds) is never cut, since a cut one would link
+ *  elsewhere; `capToolInput` (no fields, so no link) when even the smallest cap leaves it over
+ *  the budget. */
+export function capWriterArgs(input: unknown, spec: WriterCommandSpec | undefined): unknown {
   const rec = input && typeof input === "object" && !Array.isArray(input) ? input : null;
   if (!rec) return capToolInput(input);
+  if ((JSON.stringify(rec) ?? "").length <= MAX_TOOL_INPUT_CHARS) return rec;
+  const links = new Set(spec?.params.filter((p) => LINK_SHOWS.has(p.show)).map((p) => p.name));
   for (const max of WRITER_FIELD_CAPS) {
     const capped = Object.fromEntries(
-      Object.entries(rec).map(([k, v]) => [k, typeof v === "string" ? truncate(v, max) : v]),
+      Object.entries(rec).map(([k, v]) => [
+        k,
+        typeof v === "string" && !links.has(k) ? truncate(v, max) : v,
+      ]),
     );
     if ((JSON.stringify(capped) ?? "").length <= MAX_TOOL_INPUT_CHARS) return capped;
   }
@@ -814,12 +830,17 @@ export function foldAssistantEvents(
       case "tool-call-input": {
         const t = tools.get(ev.toolCallId);
         if (!t) break;
-        t.input = writerCommandOf(t) ? capWriterArgs(ev.input) : capToolInput(ev.input);
+        // a Writer tool's own input; a shell call's Writer arguments are its `writerCommand`
+        const writer = writerCommandOf(t);
+        t.input =
+          writer !== undefined
+            ? capWriterArgs(ev.input, writerCommandSpec(writer))
+            : capToolInput(ev.input);
         if (ev.writerCommand) {
           const { command, input, streamed, vault } = ev.writerCommand;
           t.writerCommand = {
             command,
-            input: capWriterArgs(input),
+            input: capWriterArgs(input, writerCommandSpec(command)),
             streamed,
             ...(vault ? { vault } : {}),
           };

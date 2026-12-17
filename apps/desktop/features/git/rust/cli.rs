@@ -106,7 +106,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        row: words("Synced version history", "Syncing version history"),
+        // without a remote it only saves a version: words true for both outcomes
+        row: words("Ran version history sync", "Running version history sync"),
         ..cmd!(
             "git:sync",
             GROUP,
