@@ -51,7 +51,7 @@ All docs except CLAUDE.md, AGENTS.md, TODOS.md, and CHANGELOG.md live in `./docs
 
 - [docs/workflows/agent-loop.md](./docs/workflows/agent-loop.md) — repeatable autonomous task execution loop
 - [docs/workflows/agent-review.md](./docs/workflows/agent-review.md) — review personas, findings format, quality checklist, escalation rules
-- [docs/workflows/worktrees.md](./docs/workflows/worktrees.md) — creating and managing parallel worktrees
+- [docs/workflows/worktrees.md](./docs/workflows/worktrees.md) — lane worktrees under `.claude/worktrees/`: each runs its own `pnpm install` (one shared store), all build Rust into the one shared target folder `.claude/worktrees/.target`, and each is removed as soon as its pull request merges
 - [docs/workflows/subagents.md](./docs/workflows/subagents.md) — the lead orchestrates, the `writer-engineer` sub-agent (`.claude/agents/writer-engineer.md`) implements: decide with the user and write the ADR first, brief fully, parallel lanes in worktrees, lead validates, commits, builds
 - [.agents/skills/writer-decisions/SKILL.md](./.agents/skills/writer-decisions/SKILL.md) — how the maintainer answers design and UX questions: use it to recommend an option before asking, and to decide in auto mode, with the hard limits that always wait for them
 - [.agents/skills/writer-pr-review/SKILL.md](./.agents/skills/writer-pr-review/SKILL.md) — handling review comments on a PR (human and bot): `scripts/pr_review.py` lists threads, replies and resolves; verify every claim, fix what is real with a test, trigger CodeRabbit (no automatic reviews under 10 stars), answer every thread with evidence, squash-merge only when every thread is resolved and CI is green
@@ -96,6 +96,7 @@ All docs except CLAUDE.md, AGENTS.md, TODOS.md, and CHANGELOG.md live in `./docs
 - Load only docs relevant to the current task and scope.
 - If a behavior or rule changes in practice, update the owning doc in the same task.
 - Delegation: the lead session orchestrates and delegates implementation to `writer-engineer` sub-agents per [docs/workflows/subagents.md](./docs/workflows/subagents.md); sub-agents never commit, push, build or add dependencies.
+- Worktrees: always remove a lane's worktree as part of landing it (right after its pull request merges, once it holds no uncommitted or unpushed work), and never leave one behind for a later session. Lane worktrees share one Rust target folder and pnpm's one store; never give a lane its own `target` or link `node_modules` across checkouts. See [docs/workflows/worktrees.md](./docs/workflows/worktrees.md).
 - In autonomous/loop mode, complete exactly one task at a time and commit immediately. Do not batch unless the user explicitly asks.
 - When coding or reviewing, follow the Engineering Guardrails below and the guidelines in linked docs.
 - Agent skills: third-party skills (like `adr-skill`) are pinned in `skills-lock.json` and installed with `npx skills experimental_install`; they are git-ignored. Our own skills live in `.agents/skills/<name>/` and are whitelisted in `.gitignore`.
