@@ -39,7 +39,7 @@ A sub-agent has no memory of the conversation, so the brief carries everything:
 
 ## Running several at once
 
-- Independent lanes run in parallel. Overlapping lanes either share one agent (send it the follow-up) or get separate worktrees (`git worktree add -b <lane> .claude/worktrees/<lane> <base>`).
+- Independent lanes run in parallel. Overlapping lanes either share one agent (send it the follow-up) or get separate worktrees (`git worktree add -b <lane> .claude/worktrees/<lane> <base>`, then its own `pnpm install --offline --frozen-lockfile`; see [worktrees.md](./worktrees.md)).
 - Follow-ups from the user mid-task go to the running agent (`SendMessage`), not to a second agent on the same files.
 - A sub-agent never repeats work another one owns.
 
@@ -48,8 +48,9 @@ A sub-agent has no memory of the conversation, so the brief carries everything:
 1. Read the report critically: deviations, duplicated code, scope creep, a claim not backed by a test. Fix or send it back.
 2. Run the validation on the combined tree (`vp check`, `vp test run`, `cargo test`, `cargo fmt --check`), rebasing a worktree lane onto the branch first.
 3. One signed, conventional commit per finished task (`git commit -S`), ending with the `Co-Authored-By` line; push to `origin` only.
-4. Build and relaunch the app only when the user allows it (they may be using it).
-5. Tell the user, in plain words: what changed, what was tested, what only the real app can show, and any open question.
+4. Once the lane's pull request has merged, remove its worktree and local branch ([worktrees.md](./worktrees.md)); a lane is not landed while its worktree exists.
+5. Build and relaunch the app only when the user allows it (they may be using it).
+6. Tell the user, in plain words: what changed, what was tested, what only the real app can show, and any open question.
 
 ## Tests and the real CLI
 
