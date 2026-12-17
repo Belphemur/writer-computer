@@ -945,6 +945,39 @@ mod secrets {
         assert_eq!(h.chat.reads.lock().unwrap().as_slice(), [false, true]);
     }
 
+    /// A `files=` line that names a saved result of this chat before its folder exists (or a file
+    /// under it that is not there) is no grant and asks nothing, and the run says the saved
+    /// results are not readable; a run that names nothing says nothing when nothing is saved.
+    #[test]
+    fn a_named_saved_result_under_a_missing_folder_runs_and_says_it_is_not_readable() {
+        let (h, _home) = host_with_home();
+        *h.chat.results.lock().unwrap() = Some(".claude/projects/-h-V/S/tool-results".into());
+        let run = |files: &str| {
+            call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": "echo hi", "files": files, "online": false, "chat": "chat-1"}),
+            )
+            .unwrap()
+        };
+        let out = run("~/.claude/projects/-h-V/S/tool-results/x.txt");
+        assert_eq!(out["ok"], true, "{out}");
+        let text = out["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "saved tool results are not readable in this run: nothing is saved there yet"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("x.txt"), "{text}");
+        let out = run("");
+        assert!(
+            !out["text"].as_str().unwrap().contains("saved tool results"),
+            "{out}"
+        );
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
+    }
+
     /// A backend that saves no tool results (OpenCode: `BackendOps::saved_results` is `None`, so
     /// `ChatHandle::agent_results` is): no reach, no note, no card for a run that asks nothing,
     /// and Claude Code's folder stays never granted.
@@ -3148,6 +3181,7 @@ fn an_inline_only_script_needs_the_install_allowance() {
         secrets: Vec::new(),
         ignored_vault_lines: Vec::new(),
         agent_results: None,
+        reach_named: false,
         staged_root: None,
     };
     let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";

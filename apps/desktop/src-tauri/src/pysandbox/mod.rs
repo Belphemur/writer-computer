@@ -226,6 +226,10 @@ pub struct Request {
     /// read-only (`grants::Reading`). Filled by the app from the chat that asked, never from a
     /// caller's arguments; `None` for a run of no chat and for a skill's run.
     pub agent_results: Option<std::path::PathBuf>,
+    /// A `files=` line named `agent_results` or a file in it (`grants::Reading::outside_reach`
+    /// took it out): a run whose reach is not bound then says so, even when the folder is not
+    /// there yet; a run that named nothing stays silent when nothing is saved.
+    pub reach_named: bool,
     /// The run's root in place of the vault (ADR 2026-12-16, a `skill_update` with `code`): these
     /// files (relative path and bytes) are written, writable, where the vault would be, the script
     /// starts there, and the vault itself is never laid out, cloned, mounted or looked through.
@@ -274,6 +278,7 @@ impl Request {
             staged_root: Some(StagedRoot { files, caps }),
             // a script on a private copy of a skill reads nothing of the home folder
             agent_results: None,
+            reach_named: false,
         }
     }
 }

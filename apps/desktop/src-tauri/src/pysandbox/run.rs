@@ -813,6 +813,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let (reach, reach_refused) = match reach {
         Some(Ok(g)) => fit_reach(ctx.sandbox, g),
         Some(Err(why)) => (None, Some(why)),
+        // nothing saved yet: silent, unless a line named it (that input is missing)
+        None if req.reach_named => (None, Some("nothing is saved there yet".to_string())),
         None => (None, None),
     };
     let mut folders = grants::folders(&grants);

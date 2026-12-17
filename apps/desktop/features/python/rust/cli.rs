@@ -337,6 +337,7 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         secrets: Vec::new(),
         ignored_vault_lines,
         agent_results: None,
+        reach_named: false,
         staged_root: None,
     };
     // the network only for a call that asked for it, and only past the refusal above

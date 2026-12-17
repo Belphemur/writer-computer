@@ -201,6 +201,7 @@ fn request(code: &str) -> Request {
         secrets: vec![],
         ignored_vault_lines: Vec::new(),
         agent_results: None,
+        reach_named: false,
         staged_root: None,
     }
 }
@@ -291,6 +292,17 @@ mod fake {
             .grants
             .iter()
             .all(|g| g.root() != grants::Root::Home));
+        // not there yet but named in `files=`: that input is missing, and the run says so
+        let named = Request {
+            reach_named: true,
+            ..gone.clone()
+        };
+        let r = run(&ctx, &named).unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+        assert_eq!(
+            r.notes,
+            ["this chat's saved tool results are not readable in this run: nothing is saved there yet"]
+        );
         // no home folder known: the run goes on without them and says so
         ctx.home = None;
         let r = run(&ctx, &with).unwrap();
