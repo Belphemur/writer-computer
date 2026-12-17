@@ -916,6 +916,8 @@ mod tests {
             "~/a/../b",
             "/etc",
             "elsewhere",
+            // a chat's saved tool results are its own runs', never a skill's declaration
+            "~/.claude/projects/-Users-u-V/0b5f4c1e-6e7b-4c1a-9d2e-3f4a5b6c7d8e/tool-results",
         ] {
             let r = check("x", &text(bad), true);
             assert!(r.has_errors(), "{bad}");

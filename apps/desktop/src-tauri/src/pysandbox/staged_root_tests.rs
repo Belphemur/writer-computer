@@ -268,6 +268,10 @@ fn a_staged_root_needs_a_python_that_starts_and_never_replaces_the_setting() {
 #[test]
 fn a_staged_root_has_nothing_else_and_installs_nothing() {
     let rig = Rig::new();
+    assert!(
+        staged("true").agent_results.is_none(),
+        "it is built with none"
+    );
     let (sb, find) = (Recording::default(), python_only(&rig));
     let ctx = rig.context(&sb, &find, Settings::default());
     let pep723 = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";
@@ -286,6 +290,14 @@ fn a_staged_root_has_nothing_else_and_installs_nothing() {
                 ..staged("true")
             },
             "secrets",
+        ),
+        // a skill's script on its private copy reads nothing of the chat's, like `skill_run`
+        (
+            Request {
+                agent_results: Some(rig.data.join("results")),
+                ..staged("true")
+            },
+            "a chat's saved tool results",
         ),
     ] {
         let e = run(&ctx, &req).unwrap_err().to_string();

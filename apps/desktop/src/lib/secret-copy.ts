@@ -22,6 +22,18 @@ export const WHOLE_VAULT_TEXT: string = vaultWrite.wholeVaultText;
 const WHOLE_VAULT_ROW: string = vaultWrite.wholeVaultRow;
 export const isWholeVaultRow = (row: { folder: string }): boolean => row.folder === WHOLE_VAULT_ROW;
 
+/** The row of an online run that also reads the chat's saved tool results (decided 2026-12-17):
+ *  information only, never part of what is approved (`grants::saved_results_folder`). */
+export const SAVED_RESULTS_TEXT: string = vaultWrite.savedResultsText;
+const SAVED_RESULTS_ROW: string = vaultWrite.savedResultsRow;
+export const isSavedResultsRow = (row: { folder: string }): boolean =>
+  row.folder === SAVED_RESULTS_ROW;
+
+/** The rows of a card that are part of what is approved: every row but the saved results one,
+ *  which is shown only (what decides the card's buttons, as Rust decides the allowance). */
+export const approvedRows = <T extends { folder: string }>(rows: readonly T[]): T[] =>
+  rows.filter((r) => !isSavedResultsRow(r));
+
 /** The vault-write section of every approval (ADR 2026-12-10): the same words the native dialogs
  *  say (`shared/vault-write-copy.json`, read by `secret_confirm.rs` too). */
 export const VAULT_WRITES_TITLE: string = vaultWrite.title;
@@ -45,6 +57,7 @@ export const vaultPath = (row: { folder: string }): string =>
  *  it is read and write. */
 export function folderLabel(row: { folder: string; mode: "read" | "readWrite" }): string {
   if (isWholeVaultRow(row)) return WHOLE_VAULT_TEXT.toLowerCase();
+  if (isSavedResultsRow(row)) return SAVED_RESULTS_TEXT.toLowerCase();
   if (isVaultRow(row)) {
     return row.mode === "readWrite"
       ? `writes vault: ${vaultPath(row)}`

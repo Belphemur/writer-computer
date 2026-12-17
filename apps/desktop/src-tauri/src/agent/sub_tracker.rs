@@ -17,6 +17,12 @@
 //!   with the CLI's `task_notification`, whose own report is its result; a foreground run ends
 //!   with its launch result, which is its report. A final state is never overwritten; a
 //!   notification can still add the report to a state `task_updated` already settled.
+//! - Report (`subagent-status.report`, the one source of a run's report on every backend): the
+//!   first that arrives of the hand-back's (the input key the tool table names, `Args::report`;
+//!   the hand-back returning `Ok` ends the run with it), the completion signal's
+//!   (`TaskSignal::Notified`) and a foreground launch's result. Normally the hand-back's: it
+//!   returns before the CLI's signals. It follows a final state at most once, so a later source
+//!   adds nothing.
 
 use super::events::{AgentEvent, SubagentRunStatus, TaskSignal, ToolOutcome, TurnFinishReason};
 use super::roles::role_label;
@@ -96,8 +102,9 @@ pub struct SubTracker {
     /// resumed the run with a message) keeps its id but names the message's call in
     /// `tool_use_id`; this map still finds the run.
     task_launch: HashMap<String, String>,
-    /// The `SubagentHandback` calls (a sub-agent delivering its report), by call id.
-    handbacks: HashSet<String>,
+    /// The hand-back calls (a sub-agent delivering its report), by call id, with the report their
+    /// input carries (the key the tool table names, `Args::report`) once it arrived.
+    handbacks: HashMap<String, Option<String>>,
     /// Every call id seen, the main agent's too (`must_confine` tells a main call from one never
     /// seen).
     seen: HashSet<String>,
@@ -137,7 +144,7 @@ impl SubTracker {
             launches: HashMap::new(),
             tasks: HashSet::new(),
             task_launch: HashMap::new(),
-            handbacks: HashSet::new(),
+            handbacks: HashMap::new(),
             seen: HashSet::new(),
         }
     }
@@ -166,7 +173,7 @@ impl SubTracker {
                 // the sub-agent's last tool: it delivers the run's report, so the run is over when
                 // it returns
                 if self.tools.is_handback(tool) {
-                    self.handbacks.insert(tool_call_id.clone());
+                    self.handbacks.insert(tool_call_id.clone(), None);
                     self.resumed(p, Child::Handback)
                 } else {
                     self.resumed(p, Child::Work)
@@ -181,6 +188,11 @@ impl SubTracker {
                 input,
                 ..
             } => {
+                if self.handbacks.contains_key(tool_call_id) {
+                    let report = self.handback_report(input);
+                    self.handbacks.insert(tool_call_id.clone(), report);
+                    return Decided::default();
+                }
                 // a resume call names no type: its run takes its label from the run it continues
                 if let Some(launch) = self.launches.get_mut(tool_call_id).filter(|l| !l.resume) {
                     launch.label = launch_label(self.tools, input);
@@ -198,25 +210,33 @@ impl SubTracker {
                 outcome,
                 ..
             } => {
-                // the sub-agent handed its report back: the run is over, whatever else is said
+                // the sub-agent handed its report back: the run is over, whatever else is said, and
+                // the report its input carried is the run's unless one arrived first. The call is
+                // forgotten at its result, whatever the outcome.
                 let handed_back = self
                     .handbacks
-                    .contains(tool_call_id)
-                    .then(|| self.parents.get(tool_call_id).cloned())
-                    .flatten()
-                    .filter(|_| *outcome == ToolOutcome::Ok);
+                    .remove(tool_call_id)
+                    .filter(|_| *outcome == ToolOutcome::Ok)
+                    .and_then(|report| Some((self.parents.get(tool_call_id)?.clone(), report)));
                 Decided::after(match handed_back {
-                    Some(run) => {
+                    Some((run, report)) => {
                         if let Some(l) = self.launches.get_mut(&run) {
                             l.handed_back = true;
                         }
-                        self.settle(&run, SubagentRunStatus::Completed, None)
+                        self.settle(&run, SubagentRunStatus::Completed, report)
                     }
                     None => self.on_launch_result(tool_call_id, output, *outcome),
                 })
             }
             _ => Decided::default(),
         }
+    }
+
+    /// The report a hand-back's input carries, under the key the tool table names; `None` when
+    /// it is missing or blank.
+    fn handback_report(&self, input: &Value) -> Option<String> {
+        let key = self.tools.handback_args()?.report.as_deref()?;
+        nonblank(input.get(key)?.as_str()?)
     }
 
     /// The launch call got its `tool_result`.
@@ -239,7 +259,7 @@ impl SubTracker {
             ToolOutcome::Rejected => self.settle(call, SubagentRunStatus::Stopped, None),
             ToolOutcome::Ok if launch.background => self.running(call),
             ToolOutcome::Ok => {
-                let report = (!output.trim().is_empty()).then(|| output.to_string());
+                let report = nonblank(output);
                 self.settle(call, SubagentRunStatus::Completed, report)
             }
         }
@@ -515,6 +535,12 @@ impl SubTracker {
         })
     }
 
+    /// How many hand-back calls wait for their result (tests).
+    #[cfg(test)]
+    fn handbacks_held(&self) -> usize {
+        self.handbacks.len()
+    }
+
     #[cfg(test)]
     fn status_of(&self, call: &str) -> Option<SubagentRunStatus> {
         self.launches.get(call)?.status
@@ -563,6 +589,11 @@ enum Child {
     Handback,
 }
 
+/// A report as the tracker keeps it: `None` when blank.
+fn nonblank(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| text.to_string())
+}
+
 fn status_event(call: &str, status: SubagentRunStatus, report: Option<String>) -> AgentEvent {
     AgentEvent::SubagentStatus {
         tool_call_id: call.to_string(),
@@ -582,6 +613,7 @@ impl Default for SubTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::tool_table::Role;
     use serde_json::json;
     use SubagentRunStatus::{Completed, Failed, Interrupted, Running, Stopped};
 
@@ -815,6 +847,175 @@ mod tests {
         assert_eq!(
             t.on_task(&notified("a1", Completed, Some("done"))),
             vec![st("a1", Completed, Some("done"))]
+        );
+    }
+
+    /// The table's hand-back call of run `run`, with `report` in the input key the table names
+    /// for it (`None`: no such key in the input).
+    fn handback(t: &mut SubTracker, call: &str, run: &str, report: Option<&str>) {
+        let tools = t.tools;
+        started(t, call, tools.name_of(Role::Handback).unwrap(), Some(run));
+        let key = tools
+            .handback_args()
+            .and_then(|a| a.report.clone())
+            .unwrap();
+        let mut body = serde_json::Map::new();
+        if let Some(r) = report {
+            body.insert(key, Value::String(r.into()));
+        }
+        input(t, call, Value::Object(body));
+    }
+
+    /// A background run that has gone to the background (its launch result came).
+    fn background_run(t: &mut SubTracker, call: &str) {
+        let tools = t.tools;
+        started(t, call, tools.name_of(Role::Launch).unwrap(), None);
+        t.on_task(&TaskSignal::AsyncLaunched { call: call.into() });
+        result(t, call, "", ToolOutcome::Ok);
+    }
+
+    #[test]
+    fn a_handback_settles_the_run_with_the_report_its_input_carries() {
+        let mut t = SubTracker::default();
+        background_run(&mut t, "a1");
+        handback(&mut t, "h1", "a1", Some("## Found\n- one"));
+        assert_eq!(
+            result(&mut t, "h1", "ok", ToolOutcome::Ok),
+            [st("a1", Completed, Some("## Found\n- one"))]
+        );
+        // the run has its report: the CLI's completion signal adds nothing
+        assert!(t
+            .on_task(&notified("a1", Completed, Some("## Found\n- one")))
+            .is_empty());
+    }
+
+    /// A foreground run: the hand-back's report comes first, the launch result adds nothing.
+    #[test]
+    fn a_foreground_runs_handback_report_wins_over_its_launch_result() {
+        let mut t = SubTracker::default();
+        started(&mut t, "a1", "Agent", None);
+        handback(&mut t, "h1", "a1", Some("handed back"));
+        assert_eq!(
+            result(&mut t, "h1", "ok", ToolOutcome::Ok),
+            [st("a1", Completed, Some("handed back"))]
+        );
+        assert!(result(&mut t, "a1", "the launch result", ToolOutcome::Ok).is_empty());
+    }
+
+    #[test]
+    fn a_handback_with_an_empty_or_no_report_settles_without_one() {
+        for report in [None, Some(""), Some("  \n ")] {
+            let mut t = SubTracker::default();
+            background_run(&mut t, "a1");
+            handback(&mut t, "h1", "a1", report);
+            assert_eq!(
+                result(&mut t, "h1", "ok", ToolOutcome::Ok),
+                [st("a1", Completed, None)],
+                "{report:?}"
+            );
+            // the completion signal's report still follows, once
+            assert_eq!(
+                t.on_task(&notified("a1", Completed, Some("late"))),
+                [st("a1", Completed, Some("late"))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_or_rejected_handback_does_not_settle_the_run() {
+        for outcome in [ToolOutcome::Error, ToolOutcome::Rejected] {
+            let mut t = SubTracker::default();
+            background_run(&mut t, "a1");
+            handback(&mut t, "h1", "a1", Some("never delivered"));
+            assert!(
+                result(&mut t, "h1", "boom", outcome).is_empty(),
+                "{outcome:?}"
+            );
+            assert_eq!(t.status_of("a1"), Some(Running));
+            // the completion signal is then the end, with its own report
+            assert_eq!(
+                t.on_task(&notified("a1", Completed, Some("from the CLI"))),
+                [st("a1", Completed, Some("from the CLI"))]
+            );
+        }
+    }
+
+    /// The first report that arrives is the run's: a completion signal before the hand-back's
+    /// result ends the run with its own, and the hand-back then adds nothing.
+    #[test]
+    fn a_notification_before_the_handbacks_result_is_the_one_end() {
+        let mut t = SubTracker::default();
+        background_run(&mut t, "a1");
+        handback(&mut t, "h1", "a1", Some("from the hand-back"));
+        assert_eq!(
+            t.on_task(&notified("a1", Completed, Some("from the CLI"))),
+            [st("a1", Completed, Some("from the CLI"))]
+        );
+        assert!(result(&mut t, "h1", "ok", ToolOutcome::Ok).is_empty());
+    }
+
+    #[test]
+    fn a_handback_retried_after_a_failed_one_settles_with_its_report() {
+        let mut t = SubTracker::default();
+        background_run(&mut t, "a1");
+        handback(&mut t, "h1", "a1", Some("lost"));
+        assert!(result(&mut t, "h1", "boom", ToolOutcome::Error).is_empty());
+        handback(&mut t, "h2", "a1", Some("delivered"));
+        assert_eq!(
+            result(&mut t, "h2", "ok", ToolOutcome::Ok),
+            [st("a1", Completed, Some("delivered"))]
+        );
+    }
+
+    /// A run already ended by another signal keeps its state; the hand-back's report follows once.
+    #[test]
+    fn a_handback_on_a_run_already_ended_adds_only_its_report() {
+        for end in [Interrupted, Stopped] {
+            let mut t = SubTracker::default();
+            background_run(&mut t, "a1");
+            t.on_task(&notified("a1", end, None));
+            handback(&mut t, "h1", "a1", Some("late"));
+            assert_eq!(
+                t.status_of("a1"),
+                Some(end),
+                "{end:?}: the call revives nothing"
+            );
+            assert_eq!(
+                result(&mut t, "h1", "ok", ToolOutcome::Ok),
+                [st("a1", end, Some("late"))],
+                "{end:?}"
+            );
+        }
+    }
+
+    /// A hand-back is forgotten once its result came, whatever the outcome.
+    #[test]
+    fn a_handback_is_forgotten_when_its_result_arrives() {
+        let mut t = SubTracker::default();
+        background_run(&mut t, "a1");
+        handback(&mut t, "h1", "a1", Some("one"));
+        handback(&mut t, "h2", "a1", Some("two"));
+        assert_eq!(t.handbacks_held(), 2);
+        result(&mut t, "h1", "boom", ToolOutcome::Error);
+        result(&mut t, "h2", "ok", ToolOutcome::Ok);
+        assert_eq!(t.handbacks_held(), 0);
+    }
+
+    /// Each run of a resumed sub-agent hands back its own report.
+    #[test]
+    fn a_resumed_runs_handback_carries_its_own_report() {
+        let mut t = SubTracker::default();
+        background_run(&mut t, "a1");
+        handback(&mut t, "h1", "a1", Some("first"));
+        result(&mut t, "h1", "ok", ToolOutcome::Ok);
+        assert_eq!(
+            t.on_task(&started_task("a1", true)),
+            [st("a1", Running, None)]
+        );
+        handback(&mut t, "h2", "a1", Some("second"));
+        assert_eq!(
+            result(&mut t, "h2", "ok", ToolOutcome::Ok),
+            [st("a1", Completed, Some("second"))]
         );
     }
 

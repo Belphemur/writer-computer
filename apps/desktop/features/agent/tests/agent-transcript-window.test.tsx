@@ -229,7 +229,9 @@ describe("the transcript mounts a page", () => {
     // the card of a run is part of its turn: it appears when that turn is mounted
     const card = document.createElement("div");
     card.setAttribute("data-agent-subagent", "call1");
-    card.append(document.createElement("button"));
+    const head = document.createElement("button");
+    head.setAttribute("data-agent-subagent-head", "");
+    card.append(head);
     const observer = new MutationObserver(() => {
       if (turns().length >= 60 - 3 && !card.isConnected) turns()[0]!.append(card);
     });
@@ -246,7 +248,7 @@ describe("the transcript mounts a page", () => {
     observer.disconnect();
     expect(turns().length).toBeGreaterThanOrEqual(60 - 3);
     expect(card.isConnected).toBe(true);
-    expect(document.activeElement).toBe(card.querySelector("button"));
+    expect(document.activeElement).toBe(head);
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
     expect(scroll).not.toHaveBeenCalled(); // the transcript's own scroller moves, never the DOM scrollIntoView
   });

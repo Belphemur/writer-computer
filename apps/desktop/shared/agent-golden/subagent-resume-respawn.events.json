@@ -133,12 +133,6 @@
     "type": "subagent-status",
     "toolCallId": "toolu_01",
     "status": "completed",
-    "report": null
-  },
-  {
-    "type": "subagent-status",
-    "toolCallId": "toolu_01",
-    "status": "completed",
     "report": "The file /vault/a.txt exists. Its exact content is a single line:\n\none\n\nI didn't modify any files."
   },
   {
@@ -355,7 +349,7 @@
     "type": "subagent-status",
     "toolCallId": "toolu_04",
     "status": "completed",
-    "report": null
+    "report": "again\n\nI re-read /vault/a.txt as asked. It still contains the single line \"one\". I didn't modify any files."
   },
   {
     "type": "session-started",
@@ -374,12 +368,6 @@
     "skills": [],
     "mcpServers": [],
     "cliVersion": "2.1.345"
-  },
-  {
-    "type": "subagent-status",
-    "toolCallId": "toolu_04",
-    "status": "completed",
-    "report": "again\n\nI re-read /vault/a.txt as asked. It still contains the single line \"one\". I didn't modify any files."
   },
   {
     "type": "usage",

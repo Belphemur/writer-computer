@@ -275,6 +275,10 @@ impl crate::ipc::ChatHandle for SessionChat {
         root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
     }
 
+    fn agent_results(&self, home: &std::path::Path) -> Option<PathBuf> {
+        self.0.saved_results(home)
+    }
+
     fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<crate::ipc::Approval, String> {
         self.0.approve_run_as(
             run.route,
@@ -286,6 +290,7 @@ impl crate::ipc::ChatHandle for SessionChat {
             run.tool_call.clone(),
             std::time::Instant::now(),
             run.owner,
+            run.reads_results,
         )
     }
 

@@ -81,7 +81,7 @@ pub struct Confined {
 
 /// Canonicalise `path`, tolerating a tail that does not exist yet (the nearest
 /// existing ancestor is canonicalised and the rest re-attached).
-fn resolve_lenient(path: &Path) -> Result<PathBuf, VaultOpError> {
+pub(crate) fn resolve_lenient(path: &Path) -> Result<PathBuf, VaultOpError> {
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = path.to_path_buf();
     loop {

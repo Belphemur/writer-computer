@@ -191,29 +191,66 @@ impl Report {
     }
 }
 
-/// The resolved folders of a run and the variables they set.
-type Granted = (Vec<Grant>, Vec<(String, String)>);
+/// The resolved folders of a run, the variables they set, and its fixed read-only reach: the
+/// chat's saved tool results (`grants::Resolver::results_reach`), never a grant, so never on a
+/// card, in a key or in a digest; `Some(Err)` when the chat has one this run cannot read.
+type Granted = (
+    Vec<Grant>,
+    Vec<(String, String)>,
+    Option<Result<Grant, String>>,
+);
 
 /// The folders a run is granted, on disk now, and the variables they set: checked against the
 /// rules at run time whatever was checked when they were declared and approved. Nothing is
-/// resolved for a run with none, so such a run needs no home folder.
+/// resolved for a run with none and no saved tool results, so such a run needs no home folder.
 fn resolve_grants(
     ctx: &Context,
     lines: &[GrantLine],
     allowed: &grants::Choices,
+    agent_results: Option<&Path>,
 ) -> Result<Granted, Error> {
-    if lines.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+    if lines.is_empty() && agent_results.is_none() {
+        return Ok((Vec::new(), Vec::new(), None));
     }
-    let home = ctx
+    let resolver = ctx
         .home
         .as_deref()
-        .ok_or_else(|| Error::BadGrant("Writer could not find the home folder".into()))?;
-    let resolver = Resolver::new(home, Some(&ctx.data_dir), &ctx.vault_root, allowed)
-        .map_err(Error::BadGrant)?;
+        .ok_or_else(|| "Writer could not find the home folder".to_string())
+        .and_then(|home| {
+            Ok(
+                Resolver::new(home, Some(&ctx.data_dir), &ctx.vault_root, allowed)?
+                    .reading(grants::Reading::new(Some(home), agent_results)),
+            )
+        });
+    let resolver = match resolver {
+        Ok(r) => r,
+        // with no line, only the reach needed the home folder: said in the answer, never a refusal
+        Err(why) if lines.is_empty() => return Ok((Vec::new(), Vec::new(), Some(Err(why)))),
+        Err(why) => return Err(Error::BadGrant(why)),
+    };
     let resolved = resolver.resolve_all(lines).map_err(Error::BadGrant)?;
     let env = resolver.env(&resolved);
-    Ok((resolved, env))
+    Ok((resolved, env, resolver.results_reach()))
+}
+
+/// The reach as this run can have it: it never refuses a run, so what the sandbox cannot honour for
+/// it leaves it out, and the second value says why (in the answer). A sandbox that cannot hide
+/// ([`Sandbox::can_hide`]) cannot keep what it holds that has keys from the script; a socket in it
+/// at the look could be connected to, and the reach must not turn on the unix-socket filter for a
+/// run that asks nothing, so it is left out wherever it is (a socket made there after the look is
+/// the known limit).
+pub(super) fn fit_reach(sandbox: &dyn Sandbox, reach: Grant) -> (Option<Grant>, Option<String>) {
+    let why = if !reach.hidden.is_empty() && !sandbox.can_hide() {
+        Some("this machine's sandbox cannot hide the keys they may hold (install bubblewrap)")
+    } else if reach.has_socket {
+        Some("they hold a unix socket")
+    } else {
+        None
+    };
+    match why {
+        Some(why) => (None, Some(why.to_string())),
+        None => (Some(reach), None),
+    }
 }
 
 /// Each grant is also at its home-relative path inside the run's `HOME`, linked to the real folder,
@@ -344,6 +381,7 @@ fn mount_grant(m: &stage::Mount) -> Grant {
         has_socket: false,
         file: m.file,
         hidden: m.hidden.clone(),
+        reach: false,
     }
 }
 
@@ -748,6 +786,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             (!req.files.is_empty(), "vault files"),
             (!req.grants.is_empty(), "folders"),
             (!req.secrets.is_empty(), "secrets"),
+            (req.agent_results.is_some(), "a chat's saved tool results"),
             (req.staged_entry.is_some(), "a skill's folder"),
             (ctx.settings.network, "the network"),
         ];
@@ -783,11 +822,23 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         .chain(dropped)
         .collect();
     // before anything is made: a grant that breaks a rule or is gone leaves nothing behind
-    let (mut grants, grant_env) = resolve_grants(ctx, &lines, &req.allowed)?;
+    let (mut grants, grant_env, reach) =
+        resolve_grants(ctx, &lines, &req.allowed, req.agent_results.as_deref())?;
+    // the chat's saved tool results, read-only and asked of no one: one this run cannot read is
+    // said in the answer, never a refused run
+    let (reach, reach_refused) = match reach {
+        Some(Ok(g)) => fit_reach(ctx.sandbox, g),
+        Some(Err(why)) => (None, Some(why)),
+        // nothing saved yet: silent, unless a line named it (that input is missing)
+        None if req.reach_named => (None, Some("nothing is saved there yet".to_string())),
+        None => (None, None),
+    };
     let mut folders = grants::folders(&grants);
-    // a run that can send data out (the network, a secret) and reads the whole vault says so on its
-    // card and in its approval key (ADR 2026-12-11, 6): an approval given without it never covers it
-    if layered && (ctx.settings.network || !req.secrets.is_empty()) {
+    // a run that can send data out (the network, a secret) says what it reads on its card: the whole
+    // vault in its approval key too (ADR 2026-12-11, 6: an approval given without it never covers
+    // it), the chat's saved tool results as one row in nothing approved (decided 2026-12-17)
+    let sends_out = ctx.settings.network || !req.secrets.is_empty();
+    if layered && sends_out {
         folders.push(grants::whole_vault_folder());
         folders.sort_by_key(grants::Folder::key);
     }
@@ -968,6 +1019,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 requirements: &requirements,
                 files: &staged,
                 timeout_secs: req.timeout.as_secs(),
+                reads_results: reach.is_some() && sends_out,
             })
             .map_err(Error::Denied)?;
         (values, approver.read_only(), approver.sockets())
@@ -1013,11 +1065,22 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // since the card (or since the first look) is another folder. Unix sockets are the user's
         // choice at run time, so they are not compared: they are checked against the snapshot of
         // the approval, and the policy is built from this fresh look
-        let mut again = resolve_grants(ctx, &lines, &req.allowed)?.0;
+        let (mut again, _, reach_again) =
+            resolve_grants(ctx, &lines, &req.allowed, req.agent_results.as_deref())?;
         grants::make_read_only(&mut again, &read_only);
         if !same_but_sockets(&again, &grants) {
             return Err(Error::BadGrant(
                 "a folder changed after it was approved; ask again".into(),
+            ));
+        }
+        // the saved tool results too: a link made since the first look is another folder (one
+        // that appeared since is not bound: the first look decided)
+        if reach
+            .as_ref()
+            .is_some_and(|r| reach_again.and_then(Result::ok).as_ref() != Some(r))
+        {
+            return Err(Error::BadGrant(
+                "this chat's saved tool results changed as the run began; run it again".into(),
             ));
         }
         if again
@@ -1026,6 +1089,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         {
             return Err(Error::BadGrant(grants::SOCKETS_AFTER_APPROVAL.into()));
         }
+        // bound read-only like a grant, never approved as one
+        again.extend(reach.iter().cloned());
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
         // the vault's write rows are staged and copied back, never bound; what it reads is mounted
@@ -1136,7 +1201,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             .chain([script_path.into()])
             .chain(req.args.iter().map(OsString::from))
             .collect();
-        link_grants(&work, &grants)?;
+        link_grants(
+            &work,
+            &grants.iter().chain(&reach).cloned().collect::<Vec<_>>(),
+        )?;
         let wrapped = ctx
             .sandbox
             .wrap(&policy, &python, &args)
@@ -1377,6 +1445,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 }
                 if view_missing {
                     notes.push(super::writeback::NO_SKILL_VIEW.to_string());
+                }
+                if let Some(why) = &reach_refused {
+                    notes.push(scrub.text(&format!(
+                        "this chat's saved tool results are not readable in this run: {why}"
+                    )));
+                }
+                // what the reach hides is counted, never named
+                if let Some(n) = reach.as_ref().map(|g| g.hidden.len()).filter(|n| *n > 0) {
+                    notes.push(format!(
+                        "{n} of this chat's saved tool results not readable in this run (a secret's name, or a hard link)"
+                    ));
                 }
                 notes
             },

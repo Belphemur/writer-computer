@@ -241,6 +241,15 @@ pub struct Request {
     /// Vault ` rw` lines the caller dropped because this machine gives scripts a copy-on-write
     /// vault (`grants::without_vault_lines`, ADR 2026-12-11): the run says they were ignored.
     pub ignored_vault_lines: Vec<String>,
+    /// The folder where the chat's agent saved its large tool results for its session
+    /// (`ChatHandle::agent_results`): the one folder under a denied one this run may read,
+    /// read-only (`grants::Reading`). Filled by the app from the chat that asked, never from a
+    /// caller's arguments; `None` for a run of no chat and for a skill's run.
+    pub agent_results: Option<std::path::PathBuf>,
+    /// A `files=` line named `agent_results` or a file in it (`grants::Reading::outside_reach`
+    /// took it out): a run whose reach is not bound then says so, even when the folder is not
+    /// there yet; a run that named nothing stays silent when nothing is saved.
+    pub reach_named: bool,
     /// The run's root in place of the vault (ADR 2026-12-16, a `skill_update` with `code`): these
     /// files (relative path and bytes) are written, writable, where the vault would be, the script
     /// starts there, and the vault itself is never laid out, cloned, mounted or looked through.
@@ -292,6 +301,9 @@ impl Request {
             ignored_vault_lines: Vec::new(),
             staged_root: Some(StagedRoot { files, caps }),
             timeout_raise: None,
+            // a script on a private copy of a skill reads nothing of the home folder
+            agent_results: None,
+            reach_named: false,
         }
     }
 }
