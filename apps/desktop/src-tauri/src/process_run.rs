@@ -5,6 +5,9 @@
 //! (`agent/binary.rs`) all run here; callers only build the command (program, environment, cwd,
 //! which pipes). Nothing here names `std::process::Child` or logs anything.
 
+#[cfg(any(target_os = "macos", test))]
+mod sweep;
+
 use crate::features::scope::{ScopedChild, Spawner};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -51,6 +54,92 @@ pub struct RunOptions {
     pub kill_group_on_exit: bool,
     /// Called with the child's pid right after it is spawned (git's credential vouch records it).
     pub on_spawn: Option<SpawnHook>,
+    /// Called when a run that asked for [`Self::kill_group_on_exit`] ended and a process of it
+    /// could not be ended (macOS, `sweep`): the caller says what that costs. Never on a run whose
+    /// every process ended.
+    pub on_unswept: Option<UnsweptHook>,
+}
+
+/// The sweep of a run's processes, where the system has one: macOS. Elsewhere there is none (an
+/// uninhabited type, never started), so the run loop is the same on every system.
+#[cfg(target_os = "macos")]
+mod os_sweep {
+    use super::*;
+    use std::sync::Arc;
+    pub type Sweeper = sweep::Sweep;
+
+    /// The run's mark, which every process of its tree inherits (set in `cmd`'s environment).
+    pub fn mark(cmd: &mut Command, opts: &RunOptions) -> Option<String> {
+        opts.kill_group_on_exit.then(|| {
+            let mark = uuid::Uuid::new_v4().simple().to_string();
+            cmd.env(sweep::MARK_ENV, &mark);
+            mark
+        })
+    }
+
+    pub fn start(
+        child: &ScopedChild,
+        mark: Option<String>,
+        unswept: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Sweeper> {
+        use std::os::fd::AsRawFd;
+        let mark = mark?;
+        let outputs: Vec<i32> = [
+            child.stdout_fd().map(|f| f.as_raw_fd()),
+            child.stderr_fd().map(|f| f.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Some(sweep::Sweep::new(
+            Arc::new(crate::ipc::peer::SystemProcesses),
+            mark,
+            child.id(),
+            &outputs,
+            unswept,
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod os_sweep {
+    use super::*;
+    use std::sync::Arc;
+
+    /// No sweep on this system: never made.
+    pub enum Sweeper {}
+
+    impl Sweeper {
+        pub fn poll(&mut self) {
+            match *self {}
+        }
+        pub fn finish(&mut self) -> bool {
+            match *self {}
+        }
+    }
+
+    pub fn mark(_: &mut Command, _: &RunOptions) -> Option<String> {
+        None
+    }
+
+    /// The hook is the sweep's to call, and there is no sweep: it is never called here.
+    pub fn start(
+        _: &ScopedChild,
+        _: Option<String>,
+        _unswept: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Sweeper> {
+        None
+    }
+}
+
+/// A callback for [`RunOptions::on_unswept`].
+#[derive(Clone)]
+pub struct UnsweptHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for UnsweptHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnsweptHook")
+    }
 }
 
 /// A callback for [`RunOptions::on_spawn`].
@@ -71,6 +160,7 @@ impl RunOptions {
             max_out: DEFAULT_MAX_OUT,
             kill_group_on_exit: false,
             on_spawn: None,
+            on_unswept: None,
         }
     }
 
@@ -92,6 +182,12 @@ impl RunOptions {
 
     pub fn kill_group_on_exit(mut self) -> Self {
         self.kill_group_on_exit = true;
+        self
+    }
+
+    /// `hook` runs when a process of the run could not be ended with it ([`Self::on_unswept`]).
+    pub fn on_unswept(mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_unswept = Some(UnsweptHook(hook));
         self
     }
 
@@ -215,6 +311,8 @@ pub fn run_to_end(
     if opts.stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    // the run's mark: every process of its tree inherits it (`sweep`)
+    let mark = os_sweep::mark(&mut cmd, opts);
     let mut child: ScopedChild = match spawner.process(&mut cmd) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(RunError::Absent),
@@ -224,6 +322,10 @@ pub fn run_to_end(
     if let Some(SpawnHook(hook)) = &opts.on_spawn {
         hook(child.id());
     }
+    // no process of the run survives its end (macOS: `sweep`; bubblewrap's PID namespace ends
+    // with the run, Landlock alone gets the group kill): the same steps on every system, the
+    // sweep itself exists on macOS only (`os_sweep`)
+    let mut sweep = os_sweep::start(&child, mark, opts.on_unswept.as_ref().map(|h| h.0.clone()));
     if let (Some(text), Some(mut si)) = (opts.stdin.clone(), child.take_stdin()) {
         // on a thread: a child that never reads must not outlive the timeout; one that exits
         // early closes the pipe and its exit status tells the story
@@ -260,8 +362,17 @@ pub fn run_to_end(
     }
     drop(tx);
     let start = Instant::now();
+    // only where something is polled (macOS, a run that is swept) the wait is short
+    let sweeping = cfg!(target_os = "macos") && opts.kill_group_on_exit;
     let mut timed_out = false;
+    let mut last_poll = Instant::now();
     let status = loop {
+        if let Some(s) = sweep.as_mut() {
+            if last_poll.elapsed() >= Duration::from_millis(2) {
+                s.poll();
+                last_poll = Instant::now();
+            }
+        }
         if opts.kill_group_on_exit && exited_unreaped(child.id()) {
             // kills the group's leftovers, then reaps (the exit status is kept)
             child.kill();
@@ -280,8 +391,12 @@ pub fn run_to_end(
             timed_out = true;
             break None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // (a run swept at its end is looked at every couple of milliseconds)
+        std::thread::sleep(Duration::from_millis(if sweeping { 2 } else { 10 }));
     };
+    if let Some(s) = sweep.as_mut() {
+        s.finish();
+    }
     if !timed_out && spawner.token().is_cancelled() {
         // the scope stopped and killed the child's group under us
         return Err(RunError::Cancelled);
@@ -450,6 +565,78 @@ mod tests {
             0,
             "the background child is alive"
         );
+    }
+
+    /// A script that starts a daemon which left the group (`setsid`), whose parent is gone (the
+    /// child of launchd), and which keeps writing `log`; then `tail`.
+    #[cfg(target_os = "macos")]
+    fn with_daemon(log: &std::path::Path, tail: &str) -> String {
+        format!(
+            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ while (1) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nfor i in $(seq 1 200); do [ -s {log} ] && break; sleep 0.05; done\n{tail}",
+            log = log.display()
+        )
+    }
+
+    /// The daemon is a process of the run all the same: gone when the run ends, whether or not it
+    /// kept its environment is the one thing a sweep cannot see.
+    #[cfg(target_os = "macos")]
+    fn assert_daemon_gone(log: &std::path::Path) {
+        let size = || std::fs::metadata(log).map_or(0, |m| m.len());
+        let at_end = size();
+        assert!(at_end > 0, "the daemon never wrote");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(size(), at_end, "the daemon went on writing after the run");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setsid_grandchild_that_keeps_writing_is_gone_when_the_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let f = finished(&with_daemon(&log, "echo hi"), 20_000, Keep::Ends, 64, true);
+        assert_eq!(f.output.stdout, "hi\n");
+        assert_daemon_gone(&log);
+    }
+
+    /// The other ways a run ends: the timeout, and a Stop (the chat's token, which a dropped
+    /// call and the chat's close fire too).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setsid_grandchild_is_gone_when_the_run_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        // (the script waits for the daemon's first write, then sleeps past the timeout)
+        let f = finished(&with_daemon(&log, "sleep 30"), 5_000, Keep::Ends, 64, true);
+        assert!(f.timed_out);
+        assert_daemon_gone(&log);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setsid_grandchild_is_gone_when_the_run_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let token = crate::features::scope::CancelToken::default();
+        let stopper = token.clone();
+        let watched = log.clone();
+        let t = std::thread::spawn(move || {
+            // Stop once the daemon is up and writing (a loaded machine starts it late), then a
+            // moment more
+            let until = Instant::now() + Duration::from_secs(20);
+            while std::fs::metadata(&watched).map_or(0, |m| m.len()) == 0 && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            stopper.cancel();
+        });
+        let mut o = opts(20_000);
+        o.kill_group_on_exit = true;
+        let spawner = Spawner::detached().with_token(token);
+        let r = run_to_end(&spawner, sh(&with_daemon(&log, "sleep 30")), &o, Keep::Ends);
+        t.join().unwrap();
+        assert_eq!(r.unwrap_err(), RunError::Cancelled);
+        assert_daemon_gone(&log);
     }
 
     #[test]

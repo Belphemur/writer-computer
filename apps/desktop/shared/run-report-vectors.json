@@ -340,6 +340,154 @@
       "name": "a status line with nothing after it is no run",
       "text": "exit 0 (0.9 s)",
       "parsed": null
+    },
+    {
+      "name": "a chat temp file removed for a secret and the folder cleared, after the output",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "stdout": "hi\n",
+        "notes": [
+          "1 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
+          "this chat's temp folder could not be fully checked for the secret, so everything in it was removed"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n--- stdout ---\nhi\nnote: 1 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder\nnote: this chat's temp folder could not be fully checked for the secret, so everything in it was removed\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": "hi\nnote: 1 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder\nnote: this chat's temp folder could not be fully checked for the secret, so everything in it was removed",
+        "errors": null,
+        "extra": null,
+        "raise": null
+      }
+    },
+    {
+      "name": "a chat temp file removed for a secret, no output",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": [
+          "1 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: 1 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: 1 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
+        "raise": null
+      }
+    },
+    {
+      "name": "a process of the run could not be stopped, no output",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": [
+          "a process of this run could not be stopped and may still change this chat's temp folder"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: a process of this run could not be stopped and may still change this chat's temp folder\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: a process of this run could not be stopped and may still change this chat's temp folder",
+        "raise": null
+      }
+    },
+    {
+      "name": "a process of the run could not be stopped, after the output",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "stdout": "hi\n",
+        "notes": [
+          "a process of this run could not be stopped and may still change this chat's temp folder"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n--- stdout ---\nhi\nnote: a process of this run could not be stopped and may still change this chat's temp folder\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": "hi\nnote: a process of this run could not be stopped and may still change this chat's temp folder",
+        "errors": null,
+        "extra": null,
+        "raise": null
+      }
+    },
+    {
+      "name": "a note of the temp folder sweep: a process of this run could no",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": ["a process of this run could not be stopped and may still be running"]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: a process of this run could not be stopped and may still be running\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: a process of this run could not be stopped and may still be running",
+        "raise": null
+      }
+    },
+    {
+      "name": "a note of the temp folder: the sandbox cannot end every process",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": [
+          "this chat's temp folder is not this run's, so its temp is its own: this machine's sandbox cannot end every process of a run (install bubblewrap)"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: this chat's temp folder is not this run's, so its temp is its own: this machine's sandbox cannot end every process of a run (install bubblewrap)\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: this chat's temp folder is not this run's, so its temp is its own: this machine's sandbox cannot end every process of a run (install bubblewrap)",
+        "raise": null
+      }
+    },
+    {
+      "name": "a note of the temp folder sweep: this chat's temp folder is not",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": [
+          "this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped",
+        "raise": null
+      }
     }
   ]
 }

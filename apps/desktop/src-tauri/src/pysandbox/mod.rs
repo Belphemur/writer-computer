@@ -29,6 +29,7 @@
 
 pub mod app_run;
 mod boot;
+pub mod chat_tmp;
 mod deps;
 mod engine;
 mod envs;
@@ -46,6 +47,7 @@ mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;
 mod toolchain;
+mod tree_walk;
 pub mod writeback;
 
 pub use deps::parse_list as file_list;
@@ -248,6 +250,11 @@ pub struct Request {
     /// took it out): a run whose reach is not bound then says so, even when the folder is not
     /// there yet; a run that named nothing stays silent when nothing is saved.
     pub reach_named: bool,
+    /// The chat's temp folder (`ChatHandle::temp_root`, ADR 2026-12-17): the run's `TMPDIR`, read
+    /// and write, shared with the chat's other runs. Filled by the app from the chat
+    /// that asked, never from a caller's arguments; in no approval, digest or key. `None` (the run
+    /// gets a temp of its own, deleted with it) for a run of no chat and a staged root.
+    pub chat_tmp: Option<chat_tmp::TempRoot>,
     /// The run's root in place of the vault (ADR 2026-12-16, a `skill_update` with `code`): these
     /// files (relative path and bytes) are written, writable, where the vault would be, the script
     /// starts there, and the vault itself is never laid out, cloned, mounted or looked through.
@@ -302,6 +309,8 @@ impl Request {
             // a script on a private copy of a skill reads nothing of the home folder
             agent_results: None,
             reach_named: false,
+            // and shares no chat's temp folder: its temp is its own (ADR 2026-12-17)
+            chat_tmp: None,
         }
     }
 }

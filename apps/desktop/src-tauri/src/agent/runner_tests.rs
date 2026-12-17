@@ -6835,7 +6835,7 @@ fn approve_owned(
         None,
         Instant::now(),
         true,
-        false,
+        Default::default(),
     )
 }
 
@@ -6991,7 +6991,7 @@ fn an_approval_a_waiting_call_took_is_held_for_it_and_a_retry_opens_no_second_ca
             None,
             Instant::now(),
             true,
-            false,
+            Default::default(),
         )
     };
     assert!(matches!(owned(&session), Ok(Approval::Granted { .. })));
@@ -9853,15 +9853,21 @@ fn a_run_that_begins_after_the_chats_end_is_stopped_before_it_starts() {
 /// Decided 2026-12-17: an online run that also reads the chat's saved tool results shows one fixed
 /// row on its card, and the row is in nothing approved: the same key (a ticket for the run without
 /// it covers the run with it), an allowance that never holds it and covers both.
+/// Decided 2026-12-17: an online run that also reads the chat's saved tool results, or that is
+/// given the chat's temp folder, shows one fixed row each on its card, and the rows are in nothing
+/// approved: the same key (a ticket for the run without them covers the run with them), an
+/// allowance that never holds them and covers every combination, and they never open a card by
+/// themselves.
 #[test]
-fn the_saved_results_row_is_shown_on_the_card_and_never_approved() {
+fn the_information_rows_are_shown_on_the_card_and_never_approved() {
     use crate::ipc::{Approval, ToolRoute::Agent};
+    use crate::pysandbox::grants::{chat_temp_folder, saved_results_folder, InfoRows};
     let mut h = Harness::new(&FOUR_TURNS, "normal");
     let port = Arc::new(FakeApprovals::default());
     h.sessions.ports().set_approvals(port.clone());
     let session = idle_session(&mut h);
     let rows = folder_rows(&["~/data"]);
-    let ask = |digest: &str, reads: bool| {
+    let ask = |digest: &str, saved_results: bool, chat_temp: bool| {
         session
             .approve_run_as(
                 Agent,
@@ -9873,7 +9879,10 @@ fn the_saved_results_row_is_shown_on_the_card_and_never_approved() {
                 None,
                 Instant::now(),
                 false,
-                reads,
+                InfoRows {
+                    saved_results,
+                    chat_temp,
+                },
             )
             .unwrap()
     };
@@ -9887,21 +9896,27 @@ fn the_saved_results_row_is_shown_on_the_card_and_never_approved() {
         } => (request_id, folders),
         _ => unreachable!(),
     };
-    let row = crate::pysandbox::grants::saved_results_folder();
-    assert!(matches!(ask("d1", true), Approval::Waiting(_)));
+    let (results, temp) = (saved_results_folder(), chat_temp_folder());
+    assert!(matches!(ask("d1", true, true), Approval::Waiting(_)));
     let (id, shown) = open(&mut h);
-    assert!(shown.contains(&row), "{shown:?}");
-    // Allow once: the ticket is the run's key, with or without the row
+    assert!(
+        shown.contains(&results) && shown.contains(&temp),
+        "{shown:?}"
+    );
+    // Allow once: the ticket is the run's key, with or without the rows
     h.sessions
         .answer_secret_run("w", CHAT, &id, SecretRunAnswer::Once, &[])
         .unwrap();
     h.turn_finished(CHAT);
-    assert!(matches!(ask("d1", false), Approval::Granted { .. }));
-    // without the reach, no row
-    assert!(matches!(ask("d2", false), Approval::Waiting(_)));
+    assert!(matches!(ask("d1", false, false), Approval::Granted { .. }));
+    // without the reach and without the folder, no row
+    assert!(matches!(ask("d2", false, false), Approval::Waiting(_)));
     let (id, shown) = open(&mut h);
-    assert!(!shown.contains(&row), "{shown:?}");
-    // Allow for this chat: the allowance never holds the row and covers the run with the reach
+    assert!(
+        !shown.contains(&results) && !shown.contains(&temp),
+        "{shown:?}"
+    );
+    // Allow for this chat: the allowance never holds a row and covers the run with any of them
     h.sessions
         .answer_secret_run("w", CHAT, &id, SecretRunAnswer::ForChat, &[])
         .unwrap();
@@ -9913,10 +9928,19 @@ fn the_saved_results_row_is_shown_on_the_card_and_never_approved() {
         .unwrap()
         .0
         .iter()
-        .any(|f| f.contains(&row.folder)));
-    assert!(matches!(ask("d3", true), Approval::Granted { .. }));
+        .any(|f| f.contains(&results.folder) || f.contains(&temp.folder)));
+    for (saved, folder) in [(true, false), (false, true), (true, true)] {
+        let digest = format!("d3-{saved}-{folder}");
+        assert!(
+            matches!(ask(&digest, saved, folder), Approval::Granted { .. }),
+            "an allowance covers the run with saved={saved} temp={folder}"
+        );
+    }
     assert!(session.allowances()[0]
         .folders
         .iter()
-        .all(|f| f.folder != row.folder));
+        .all(|f| f.folder != results.folder && f.folder != temp.folder));
 }
+
+#[path = "chat_temp_tests.rs"]
+mod chat_temp;

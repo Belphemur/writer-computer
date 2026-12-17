@@ -402,7 +402,7 @@ mod secrets {
         folders: Mutex<Vec<(Vec<String>, bool)>>,
         /// Where the chat's agent saved its tool results (`ChatHandle::agent_results`), home-relative.
         results: Mutex<Option<String>>,
-        /// `RunApproval::reads_results` of each approval asked (the card's fixed row).
+        /// `RunApproval::info.saved_results` of each approval asked (the card's fixed row).
         reads: Mutex<Vec<bool>>,
         /// What `begin_run` gives a run: the chat's token (`None`: the chat has none, as a chat
         /// of no session), and the refusal when the chat has no place left.
@@ -489,7 +489,7 @@ mod secrets {
                 .lock()
                 .unwrap()
                 .push((crate::pysandbox::grants::keys(run.folders), run.online));
-            self.reads.lock().unwrap().push(run.reads_results);
+            self.reads.lock().unwrap().push(run.info.saved_results);
             if *self.held.lock().unwrap() && !run.owner {
                 return Ok(crate::ipc::Approval::Held);
             }
@@ -705,6 +705,7 @@ mod secrets {
                 timeout_raise: None,
                 agent_results,
                 reach_named: false,
+                chat_tmp: None,
             },
             network: false,
             approver: None,
@@ -2225,7 +2226,7 @@ mod secrets {
             requirements: &[],
             files: &[],
             timeout_secs: 30,
-            reads_results: false,
+            info: Default::default(),
         };
         // the call the grant was taken for runs on it, asking nothing
         assert!(approver("d1").approve(&call_of("d1")).is_ok());
@@ -3668,6 +3669,7 @@ fn an_inline_only_script_needs_the_install_allowance() {
         agent_results: None,
         reach_named: false,
         staged_root: None,
+        chat_tmp: None,
         timeout_raise: None,
     };
     let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";

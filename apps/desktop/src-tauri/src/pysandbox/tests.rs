@@ -26,6 +26,9 @@ impl Sandbox for Recording {
     fn can_hide(&self) -> bool {
         self.named != "landlock"
     }
+    fn ends_descendants(&self) -> bool {
+        self.named != "landlock"
+    }
     fn check(&self) -> Result<(), String> {
         Ok(())
     }
@@ -203,6 +206,7 @@ fn request(code: &str) -> Request {
         agent_results: None,
         reach_named: false,
         staged_root: None,
+        chat_tmp: None,
         timeout_raise: None,
     }
 }
@@ -239,7 +243,7 @@ mod fake {
 
     /// Claude Code's folder in a fake home: this session's saved results, its transcript, another
     /// session's results and a settings file beside them.
-    fn claude_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(super) fn claude_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let home_dir = tempfile::tempdir().unwrap();
         let home = home_dir.path().canonicalize().unwrap();
         let dir = home.join(".claude/projects/-h-V");
@@ -430,7 +434,7 @@ mod fake {
                 self.0
                     .lock()
                     .unwrap()
-                    .push((call.reads_results, call.digest.to_string()));
+                    .push((call.info.saved_results, call.digest.to_string()));
                 Ok(SecretPairs::default())
             }
         }
@@ -2688,11 +2692,11 @@ mod real {
         crate::plugin_env::which(name).ok().flatten()
     }
 
-    fn sandbox() -> Option<Box<dyn Sandbox>> {
+    pub(super) fn sandbox() -> Option<Box<dyn Sandbox>> {
         host(crate::platform::Os::current(), &find).ok()
     }
 
-    fn python() -> Option<PathBuf> {
+    pub(super) fn python() -> Option<PathBuf> {
         find("python3")
     }
 
@@ -4594,3 +4598,7 @@ fn a_runtime_is_found_only_when_uv_python3_or_the_setting_names_one() {
 #[cfg(unix)]
 #[path = "staged_root_tests.rs"]
 mod staged_root;
+
+#[cfg(unix)]
+#[path = "chat_tmp_tests.rs"]
+mod chat_tmp_runs;

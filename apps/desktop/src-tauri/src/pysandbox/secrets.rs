@@ -114,9 +114,10 @@ pub struct RunCall<'a> {
     /// The files staged for the script (paths relative to the vault).
     pub files: &'a [String],
     pub timeout_secs: u64,
-    /// The run reads the chat's saved tool results and can send data out: the card says so in one
-    /// row, outside `digest` and `folders` (decided 2026-12-17).
-    pub reads_results: bool,
+    /// What the run is also given that the card says in one row each, outside `digest` and
+    /// `folders` (decided 2026-12-17): the chat's saved tool results (when it can send data out)
+    /// and its temp folder.
+    pub info: super::grants::InfoRows,
 }
 
 /// `(NAME, value)` pairs; a redacted `Debug`, so no log line or error can carry a value.
@@ -568,6 +569,13 @@ impl Scrubber {
 
     pub fn is_empty(&self) -> bool {
         self.forms.is_empty()
+    }
+
+    /// The length of the longest form of any value: how far a scan of a file in pieces must
+    /// overlap (a base64 form wrapped at 76 characters adds a line break to each, so twice and a
+    /// margin).
+    pub fn scan_overlap(&self) -> usize {
+        2 * self.forms.iter().map(|f| f.needle.len()).max().unwrap_or(0) + 64
     }
 
     /// Does `hay` hold any form of any value (the exact one or a shape of it)? The same forms as

@@ -557,6 +557,11 @@ function PendingReview({
           <FolderGrants folders={preview.folders} modes={modes} />
         </div>
       )}
+      {preview.info.length > 0 && (
+        <div data-skill-card-info>
+          <FolderGrants folders={preview.info} />
+        </div>
+      )}
       {!run && (preview.online || preview.wasOnline) && (
         <NetworkChoice preview={preview} refuse={refuseNetwork} onRefuse={setRefuseNetwork} />
       )}

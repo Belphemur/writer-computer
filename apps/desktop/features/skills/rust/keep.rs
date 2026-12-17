@@ -101,6 +101,7 @@ pub fn preview(ask: &DataAsk, changes: &[DataChange]) -> Preview {
         reads: Vec::new(),
         online: false,
         was_online: false,
+        info: Vec::new(),
         online_blocked: None,
         user_written: false,
         run: Some(RunCard {

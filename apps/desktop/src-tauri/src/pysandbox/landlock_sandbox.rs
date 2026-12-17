@@ -72,8 +72,7 @@ impl Plan {
                 .collect(),
         };
         let read_write = policy
-            .writes
-            .iter()
+            .writable()
             .cloned()
             .chain(
                 policy
@@ -273,6 +272,7 @@ mod tests {
             cwd: "/data/runs/r1".into(),
 
             overlays: Vec::new(),
+            tmp: None,
         }
     }
 
@@ -311,6 +311,7 @@ mod tests {
             cwd: "/cache".into(),
 
             overlays: Vec::new(),
+            tmp: None,
         });
         assert_eq!(plan.read, [PathBuf::from("/")]);
         assert_eq!(&plan.read_write[..2], ["/cache", "/env"].map(PathBuf::from));
@@ -364,6 +365,7 @@ mod tests {
             cwd: work.clone(),
 
             overlays: Vec::new(),
+            tmp: None,
         };
         let mut cmd = Command::new("/bin/bash");
         cmd.args(["-c", &script]).current_dir(&work);

@@ -124,9 +124,10 @@ pub struct RunApproval<'a> {
     /// The call owns the approval it waited for (its second pass, or its continuation after the
     /// wait): only an owner may spend a ticket that a waiting call took.
     pub owner: bool,
-    /// The run also reads the chat's saved tool results (decided 2026-12-17): one fixed row on the
-    /// card, never part of the key, the digest, a ticket or an allowance.
-    pub reads_results: bool,
+    /// What the run is also given (decided 2026-12-17): one fixed row each on the card (the chat's
+    /// saved tool results, its temp folder), never part of the key, the digest, a ticket or an
+    /// allowance.
+    pub info: crate::pysandbox::grants::InfoRows,
 }
 
 /// What the app decided about an online run.
@@ -208,6 +209,12 @@ pub trait ChatHandle: Send + Sync {
     /// under `home` (`Session::saved_results`): a script of this chat may read it
     /// (`pysandbox::grants::Reading`). The default, for a chat whose agent saves none, is `None`.
     fn agent_results(&self, _home: &std::path::Path) -> Option<PathBuf> {
+        None
+    }
+    /// The chat's temp folder (ADR 2026-12-17), made and owned by the chat's session for its life
+    /// (`Session::temp_root`): a run of this chat gets it as its `TMPDIR`. The default, for a chat
+    /// that has none, is `None` (the run's temp is its own).
+    fn temp_root(&self) -> Option<crate::pysandbox::chat_tmp::TempRoot> {
         None
     }
     /// Writer's own approval of an online run that uses `run.names`: [`Approval::Granted`] when the

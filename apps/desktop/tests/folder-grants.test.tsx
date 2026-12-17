@@ -200,4 +200,15 @@ describe("the folder rows' picker", () => {
     await act(async () => root.render(<FolderGrants folders={[row("~/.aws")]} />));
     expect(container.querySelector("[data-saved-results]")).toBeNull();
   });
+
+  it("an online run given the chat's temp folder shows one fixed row, no folder (2026-12-17)", async () => {
+    const copy = (await import("@shared/vault-write-copy.json")).default;
+    await act(async () =>
+      root.render(<FolderGrants folders={[row(copy.chatTempRow), row("~/.aws")]} />),
+    );
+    expect(container.querySelector("[data-chat-temp]")?.textContent).toBe(copy.chatTempText);
+    expect(rows().map((r) => r.querySelector("code")?.textContent)).toEqual(["~/.aws"]);
+    await act(async () => root.render(<FolderGrants folders={[row("~/.aws")]} />));
+    expect(container.querySelector("[data-chat-temp]")).toBeNull();
+  });
 });

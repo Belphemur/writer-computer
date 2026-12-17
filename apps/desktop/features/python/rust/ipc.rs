@@ -340,7 +340,7 @@ impl Approver for AppApprover {
                 route: self.route,
                 tool_call: self.tool_call.clone(),
                 owner: self.owner,
-                reads_results: call.reads_results,
+                info: call.info,
             }),
         };
         if let (true, Ok(Approval::Granted { read_only, sockets })) = (self.defer, &approval) {
@@ -475,6 +475,8 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         ignored_vault_lines,
         agent_results,
         reach_named,
+        // the chat's temp folder, from the chat that asked (ADR 2026-12-17)
+        chat_tmp: chat.temp_root(),
         staged_root: None,
         timeout_raise: None,
     };

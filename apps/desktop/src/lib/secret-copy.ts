@@ -29,10 +29,21 @@ const SAVED_RESULTS_ROW: string = vaultWrite.savedResultsRow;
 export const isSavedResultsRow = (row: { folder: string }): boolean =>
   row.folder === SAVED_RESULTS_ROW;
 
-/** The rows of a card that are part of what is approved: every row but the saved results one,
- *  which is shown only (what decides the card's buttons, as Rust decides the allowance). */
+/** The row of an online run that is also given the chat's temp folder (decided 2026-12-17, as the
+ *  saved results row): information only, never part of what is approved (`grants::chat_temp_folder`),
+ *  and never a card by itself. */
+export const CHAT_TEMP_TEXT: string = vaultWrite.chatTempText;
+const CHAT_TEMP_ROW: string = vaultWrite.chatTempRow;
+export const isChatTempRow = (row: { folder: string }): boolean => row.folder === CHAT_TEMP_ROW;
+
+/** A row a card shows and no approval holds (`grants::InfoRows`). */
+export const isInfoRow = (row: { folder: string }): boolean =>
+  isSavedResultsRow(row) || isChatTempRow(row);
+
+/** The rows of a card that are part of what is approved: every row but the information ones,
+ *  which are shown only (what decides the card's buttons, as Rust decides the allowance). */
 export const approvedRows = <T extends { folder: string }>(rows: readonly T[]): T[] =>
-  rows.filter((r) => !isSavedResultsRow(r));
+  rows.filter((r) => !isInfoRow(r));
 
 /** The vault-write section of every approval (ADR 2026-12-10): the same words the native dialogs
  *  say (`shared/vault-write-copy.json`, read by `secret_confirm.rs` too). */
@@ -58,6 +69,7 @@ export const vaultPath = (row: { folder: string }): string =>
 export function folderLabel(row: { folder: string; mode: "read" | "readWrite" }): string {
   if (isWholeVaultRow(row)) return WHOLE_VAULT_TEXT.toLowerCase();
   if (isSavedResultsRow(row)) return SAVED_RESULTS_TEXT.toLowerCase();
+  if (isChatTempRow(row)) return CHAT_TEMP_TEXT.toLowerCase();
   if (isVaultRow(row)) {
     return row.mode === "readWrite"
       ? `writes vault: ${vaultPath(row)}`

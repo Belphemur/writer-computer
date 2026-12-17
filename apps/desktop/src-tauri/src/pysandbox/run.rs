@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Everything a run needs from the outside: injected so a test runs with a fake interpreter and a
@@ -95,6 +96,110 @@ pub(crate) fn names_vault_prefix(stderr: &str) -> bool {
 
 /// Said after a failed run that looked for a path of the home folder it was not given.
 pub const PATHS_HINT: &str = "Paths outside the vault need `files=`";
+
+/// Said after a failed run that wrote to the machine's temp folder, which no script may use (where
+/// the sandbox cannot show the chat's temp folder at `/tmp`: macOS, Landlock).
+pub const TMP_HINT: &str =
+    "The machine's `/tmp` is closed to scripts: write temp files under `$TMPDIR` (in a chat, the chat's temp folder)";
+
+/// Said when a process of the run could not be ended with it (`process_run`'s sweep), by whether
+/// the run had the chat's temp folder.
+fn unswept_note(chat_tmp: bool) -> String {
+    if chat_tmp {
+        "a process of this run could not be stopped and may still change this chat's temp folder"
+    } else {
+        "a process of this run could not be stopped and may still be running"
+    }
+    .into()
+}
+
+/// Said to a run of a chat whose temp folder was tainted by an earlier run's survivor.
+const TAINTED_TMP_NOTE: &str = "this chat's temp folder is not this run's, so its temp is its own: a process of an earlier run could not be stopped";
+
+/// Why a run keeps a temp of its own where the sandbox cannot end every process of a run
+/// ([`Sandbox::ends_descendants`]) and nothing sweeps for the rest.
+pub(super) const NO_SURVIVOR_GUARD: &str =
+    "this machine's sandbox cannot end every process of a run (install bubblewrap)";
+
+/// Did a failed run name the machine's temp folder (`/tmp`, `/private/tmp`, `/var/tmp`) as a path
+/// it could not use? Text only.
+pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
+    let said_so = [
+        "PermissionError",
+        "Operation not permitted",
+        "Permission denied",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m));
+    said_so
+        && super::policy::MACHINE_TMP.iter().any(|t| {
+            ['\'', '"', ' ', '\n'].iter().any(|before| {
+                stderr.contains(&format!("{before}{t}/"))
+                    || stderr.contains(&format!("{before}{t}{before}"))
+            })
+        })
+}
+
+/// The chat's temp folder as this run can have it, by [`fit_reach`]'s rule ([`unfit`]): one that
+/// holds a hard link (hidden, `chat_tmp::Room::hard_links`) where the sandbox cannot hide, or a
+/// unix socket at the look, is not this run's (nor one with more hard links than a run hides), and the run keeps a temp of its own; the second
+/// value is the line the answer says. Like the reach, it is never counted for the unix-socket
+/// filter (it is no grant), and a socket placed there after the look is the same known limit.
+pub(super) fn fit_tmp(
+    sandbox: &dyn Sandbox,
+    path: &Path,
+    room: &super::chat_tmp::Room,
+) -> (Option<super::policy::Tmp>, Option<String>) {
+    let why = match unfit(sandbox, !room.hard_links.is_empty(), room.has_socket) {
+        _ if room.too_many_links => "it holds more hard links than a run can hide",
+        Some(Unfit::CannotHide) => {
+            "it holds a hard link this machine's sandbox cannot hide (install bubblewrap)"
+        }
+        // a process of a run that outlives it (outside the killed group) could write a secret
+        // into the folder after the scan, and nothing would say so: shared only where the sandbox
+        // ends every process of a run, or the sweep says it could not
+        None if !sandbox.ends_descendants() => NO_SURVIVOR_GUARD,
+        Some(Unfit::Socket) => "it holds a unix socket",
+        None => {
+            let hidden = room
+                .hard_links
+                .iter()
+                .map(|path| grants::Hidden {
+                    path: path.clone(),
+                    dir: false,
+                    token: false,
+                })
+                .collect();
+            let path = path.to_path_buf();
+            return (Some(super::policy::Tmp { path, hidden }), None);
+        }
+    };
+    (
+        None,
+        Some(format!(
+            "this chat's temp folder is not this run's, so its temp is its own: {why}"
+        )),
+    )
+}
+
+/// The chat's temp folder as this run can have it, and the line the answer says when it cannot:
+/// a tainted one is no run's ([`TempRoot::taint`]); the rest is [`fit_tmp`]'s. The one place both
+/// looks at the folder (the card's, the run's) decide it.
+pub(super) fn tmp_for_run(
+    sandbox: &dyn Sandbox,
+    tmp: Option<&super::chat_tmp::TempRoot>,
+) -> Result<(Option<super::policy::Tmp>, Option<String>), Error> {
+    Ok(match tmp {
+        // a process of an earlier run could not be ended and may still use the folder: it is no
+        // run's any more until the chat ends
+        Some(tmp) if tmp.tainted() => (None, Some(TAINTED_TMP_NOTE.into())),
+        Some(tmp) => {
+            let room = tmp.check_room().map_err(Error::BadFile)?;
+            fit_tmp(sandbox, tmp.path(), &room)
+        }
+        None => (None, None),
+    })
+}
 
 /// Did a failed run look for a path in the home folder it was not granted? Its stderr says a path
 /// is missing or denied and names the user's home folder, or the run's own `HOME` followed by a
@@ -240,16 +345,37 @@ fn resolve_grants(
 /// run that asks nothing, so it is left out wherever it is (a socket made there after the look is
 /// the known limit).
 pub(super) fn fit_reach(sandbox: &dyn Sandbox, reach: Grant) -> (Option<Grant>, Option<String>) {
-    let why = if !reach.hidden.is_empty() && !sandbox.can_hide() {
-        Some("this machine's sandbox cannot hide the keys they may hold (install bubblewrap)")
-    } else if reach.has_socket {
-        Some("they hold a unix socket")
-    } else {
-        None
+    let why = match unfit(sandbox, !reach.hidden.is_empty(), reach.has_socket) {
+        Some(Unfit::CannotHide) => {
+            Some("this machine's sandbox cannot hide the keys they may hold (install bubblewrap)")
+        }
+        Some(Unfit::Socket) => Some("they hold a unix socket"),
+        None => None,
     };
     match why {
         Some(why) => (None, Some(why.to_string())),
         None => (Some(reach), None),
+    }
+}
+
+/// Why the sandbox cannot honour a folder the app hands a run that asked nothing of it (the chat's
+/// saved tool results, [`fit_reach`]; its temp folder, [`fit_tmp`]): the one rule for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unfit {
+    /// It has entries to hide and this sandbox cannot hide ([`Sandbox::can_hide`]).
+    CannotHide,
+    /// It held a unix socket at the look, on every sandbox: it must not turn on the unix-socket
+    /// filter for a run that asked nothing, nor be connected to.
+    Socket,
+}
+
+pub(super) fn unfit(sandbox: &dyn Sandbox, hides: bool, has_socket: bool) -> Option<Unfit> {
+    if hides && !sandbox.can_hide() {
+        Some(Unfit::CannotHide)
+    } else if has_socket {
+        Some(Unfit::Socket)
+    } else {
+        None
     }
 }
 
@@ -428,6 +554,8 @@ fn home_vars_in(work: &Work, tmpdir: &Path) -> Vec<(String, String)> {
     vec![
         pair("HOME", lossy(&work.dir)),
         pair("TMPDIR", lossy(tmpdir)),
+        pair("TMP", lossy(tmpdir)),
+        pair("TEMP", lossy(tmpdir)),
         pair("XDG_CACHE_HOME", lossy(&work.dir.join("cache"))),
         pair("XDG_CONFIG_HOME", lossy(&work.dir.join("config"))),
         pair("MPLCONFIGDIR", lossy(&work.dir.join("mpl"))),
@@ -567,6 +695,7 @@ fn seccomp_pipe(_: &[u8], _: &mut Command) -> Result<((), i32), Error> {
 }
 
 /// Runs a wrapped program to its end. `limits`: the script's, `None` for the install phase.
+#[allow(clippy::too_many_arguments)]
 fn exec(
     spawner: &Spawner,
     wrapped: Wrapped,
@@ -575,6 +704,7 @@ fn exec(
     timeout: Duration,
     max_out: u64,
     limits: Option<&Limits>,
+    on_unswept: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<Finished, Error> {
     let mut cmd = Command::new(&wrapped.program);
     // a seccomp program rides on a pipe the wrapper reads (`bwrap --seccomp`); `_filter` keeps the
@@ -611,9 +741,12 @@ fn exec(
     if let Some(plan) = &wrapped.confine {
         super::landlock_sandbox::confine(&mut cmd, plan).map_err(Error::NoSandbox)?;
     }
-    let opts = RunOptions::new(timeout)
+    let mut opts = RunOptions::new(timeout)
         .max_out(max_out)
         .kill_group_on_exit();
+    if let Some(hook) = on_unswept {
+        opts = opts.on_unswept(hook);
+    }
     process_run::run_to_end(spawner, cmd, &opts, Keep::Ends).map_err(|e| match e {
         RunError::Absent => Error::Io("the sandbox or interpreter program is missing".into()),
         RunError::Timeout => Error::Io("timed out".into()),
@@ -703,6 +836,7 @@ fn build_env(
         cwd: work.dir.clone(),
 
         overlays: Vec::new(),
+        tmp: None,
     };
     let path = ctx
         .env
@@ -754,6 +888,7 @@ fn build_env(
             ctx.limits.install_timeout,
             ctx.limits.max_out,
             None,
+            None,
         )?;
         if done.timed_out {
             return Err(Error::Install(format!(
@@ -787,6 +922,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             (!req.grants.is_empty(), "folders"),
             (!req.secrets.is_empty(), "secrets"),
             (req.agent_results.is_some(), "a chat's saved tool results"),
+            (req.chat_tmp.is_some(), "a chat's temp folder"),
             (req.staged_entry.is_some(), "a skill's folder"),
             (ctx.settings.network, "the network"),
         ];
@@ -877,9 +1013,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             }
         }
     }
-    let base = ctx.data_dir.join("python");
-    fs::create_dir_all(&base).map_err(Error::from)?;
-    let base = base.canonicalize().map_err(Error::from)?;
+    let base = stage::python_base(&ctx.data_dir)?;
     let runs = stage::boot_dir(&base, "runs", ctx.boot.as_deref())?;
     let layers = stage::boot_dir(&base, "layers", ctx.boot.as_deref())?;
     stage::sweep(&runs, Duration::from_secs(3600), |_| true);
@@ -983,6 +1117,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             ));
         }
     }
+    // the chat's temp folder has room, before anyone is asked: a full one refuses the run, in one
+    // line, and nothing runs (ADR 2026-12-17, 1). Not part of the digest or of any approval
+    if let Some(tmp) = &req.chat_tmp {
+        tmp.check_room().map_err(Error::BadFile)?;
+    }
     // A run that names secrets is decided here, on what the app observed: after staging (so the
     // files' contents are in the digest) and before anything executes or installs. The values
     // exist from this point only, and only in this function's `values`.
@@ -1009,6 +1148,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             &stage::mounts_digest(&file_mounts),
             req.timeout.as_secs(),
         );
+        // the folder as the run can have it at this first look (the second look, after the card,
+        // may differ: the answer says so then)
+        let (tmp_at_the_card, _) = tmp_for_run(ctx.sandbox, req.chat_tmp.as_ref())?;
         let values = approver
             .approve(&super::secrets::RunCall {
                 names: &req.secrets,
@@ -1019,7 +1161,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 requirements: &requirements,
                 files: &staged,
                 timeout_secs: req.timeout.as_secs(),
-                reads_results: reach.is_some() && sends_out,
+                info: grants::InfoRows {
+                    saved_results: reach.is_some() && sends_out,
+                    // (a card that opens only because the run sends data out, as the saved results'
+                    // row says it: the folder is no reason for a card)
+                    chat_temp: tmp_at_the_card.is_some() && sends_out,
+                },
             })
             .map_err(Error::Denied)?;
         (values, approver.read_only(), approver.sockets())
@@ -1091,6 +1238,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         }
         // bound read-only like a grant, never approved as one
         again.extend(reach.iter().cloned());
+        // the chat's temp folder, as this run can have it
+        // (looked at again: the folder may have changed while the card was open or the packages
+        // installed, as the saved-results folder is, `reach_again`)
+        let (chat_tmp, tmp_refused) = tmp_for_run(ctx.sandbox, req.chat_tmp.as_ref())?;
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
         // the vault's write rows are staged and copied back, never bound; what it reads is mounted
@@ -1186,6 +1337,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             // entries (`tmp/`, the home links) are in the folder above it
             cwd: work.vault(),
             overlays,
+            tmp: chat_tmp.clone(),
         };
         // `-I` also takes the script's folder off `sys.path` (safe-path), which would hide a
         // staged skill's siblings: a staged run keeps the same isolation as `-E -s` (no
@@ -1210,12 +1362,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             .wrap(&policy, &python, &args)
             .map_err(Error::NoSandbox)?;
         let mut env = narrow(&ctx.env);
-        // TMPDIR: the run's own `/tmp` under bubblewrap (a tmpfs of its own), else its folder's `tmp/`
-        // (mode 0700, deleted with the run folder); the machine's temp folders are in no rule
-        let tmpdir = if binds_tmp {
-            PathBuf::from("/tmp")
-        } else {
-            work.tmp()
+        // TMPDIR: the chat's temp folder by its real path, the same inside and outside the sandbox
+        // (ADR 2026-12-17); with none, the run's own `/tmp` under bubblewrap (a tmpfs of its own),
+        // else its folder's `tmp/` (mode 0700, deleted with the run folder); the machine's temp
+        // folders are in no rule
+        let tmpdir = match &chat_tmp {
+            Some(tmp) => tmp.path.clone(),
+            None if binds_tmp => PathBuf::from("/tmp"),
+            None => work.tmp(),
         };
         env.extend(home_vars_in(&work, &tmpdir));
         env.push(pair("MPLBACKEND", "Agg"));
@@ -1235,6 +1389,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         }
 
         let started = Instant::now();
+        // (a margin: a file changed just before the script began is looked at too)
+        let began_at = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let unswept = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = exec(
             ctx.spawner,
             wrapped,
@@ -1243,6 +1402,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             req.timeout,
             ctx.limits.max_out,
             Some(&ctx.limits),
+            Some(Arc::new({
+                // a process of the run that could not be ended may change the chat's temp folder
+                // after the run: it is then no one's to call safe until the chat ends
+                let (tmp, said) = (req.chat_tmp.clone(), Arc::clone(&unswept));
+                move || {
+                    said.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(t) = &tmp {
+                        t.taint();
+                    }
+                }
+            })),
         )?;
         let duration = started.elapsed();
         // the staged skill folder, out of the script's reach, and what the run did to it: the
@@ -1413,6 +1583,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         let hint = if staged_root.is_some() {
             // the hints name the vault and `files=`, which such a run has neither of
             None
+        } else if failed && !binds_tmp && missed_the_machine_tmp(&stderr) {
+            // before the home folder's: a script's own path is under the home folder too
+            Some(TMP_HINT)
         } else if grants.is_empty()
             && failed
             && missed_a_home_path(&stderr, ctx.home.as_deref(), &work.dir)
@@ -1421,6 +1594,16 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         } else {
             // a script written for the old `vault/<path>` layout
             (failed && names_vault_prefix(&stderr)).then_some(VAULT_PREFIX_HINT)
+        };
+        // a value the run was given, written to the chat's temp folder where its other runs and
+        // its other runs read it with no card of their own: the file goes (ADR 2026-12-17, "secrets")
+        let secret_files = match (&req.chat_tmp, chat_tmp.is_some(), scrub.is_empty()) {
+            (Some(tmp), true, false) => {
+                tmp.remove_files_with_secrets(began_at, scrub.scan_overlap(), &|bytes| {
+                    scrub.contains(bytes)
+                })
+            }
+            _ => Default::default(),
         };
         Ok(Report {
             exit: done.output.code,
@@ -1437,6 +1620,30 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             root,
             notes: {
                 let mut notes = Vec::new();
+                if let Some(line) = &tmp_refused {
+                    notes.push(line.clone());
+                }
+                if unswept.load(std::sync::atomic::Ordering::SeqCst) {
+                    notes.push(unswept_note(chat_tmp.is_some()));
+                }
+                if secret_files.removed > 0 {
+                    notes.push(format!(
+                        "{} file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
+                        secret_files.removed
+                    ));
+                }
+                if secret_files.cleared {
+                    notes.push(
+                        "this chat's temp folder could not be fully checked for the secret, so everything in it was removed"
+                            .into(),
+                    );
+                }
+                // what the chat's temp folder hides is counted, never named
+                if let Some(n) = chat_tmp.as_ref().map(|t| t.hidden.len()).filter(|n| *n > 0) {
+                    notes.push(format!(
+                        "{n} of this chat's temp files not readable in this run (a hard link)"
+                    ));
+                }
                 if degraded.is_none() && !ignored.is_empty() {
                     notes.push(scrub.text(&super::writeback::ignored_note(&ignored)));
                 }
@@ -1631,6 +1838,29 @@ mod report_vectors {
     fn vectors() -> serde_json::Value {
         serde_json::from_str(include_str!("../../../shared/run-report-vectors.json"))
             .expect("the vectors are JSON")
+    }
+
+    /// The lines a run adds to its report are the ones the vectors pin (both readers agree on them).
+    #[test]
+    fn the_notes_a_run_adds_for_the_temp_folder_are_in_the_vectors() {
+        let all = vectors().to_string();
+        for line in [
+            super::unswept_note(true),
+            super::unswept_note(false),
+            super::TAINTED_TMP_NOTE.to_string(),
+            format!(
+                "this chat's temp folder is not this run's, so its temp is its own: {}",
+                super::NO_SURVIVOR_GUARD
+            ),
+        ] {
+            assert!(all.contains(&format!("note: {line}")), "{line}");
+        }
+        for line in [
+            "file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
+            "this chat's temp folder could not be fully checked for the secret, so everything in it was removed",
+        ] {
+            assert!(all.contains(line), "{line}");
+        }
     }
 
     #[test]

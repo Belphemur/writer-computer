@@ -279,6 +279,10 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.saved_results(home)
     }
 
+    fn temp_root(&self) -> Option<crate::pysandbox::chat_tmp::TempRoot> {
+        self.0.temp_root()
+    }
+
     fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<crate::ipc::Approval, String> {
         self.0.approve_run_as(
             run.route,
@@ -290,7 +294,7 @@ impl crate::ipc::ChatHandle for SessionChat {
             run.tool_call.clone(),
             std::time::Instant::now(),
             run.owner,
-            run.reads_results,
+            run.info,
         )
     }
 

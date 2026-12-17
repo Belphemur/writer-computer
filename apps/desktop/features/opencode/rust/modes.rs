@@ -1938,4 +1938,50 @@ mod tests {
             json!([vault, "/data/agent-skills/writer-bbbbbbbb/skills"])
         );
     }
+
+    /// What a real server asks for a folder outside the session's directory (C11, 2.5.1, the chat's
+    /// temp folder as it was captured): the folder as a whole as `external_directory`, then the
+    /// file itself, or a shell command. Since the split the chat's temp folder is no one's but the
+    /// runs': every one of these asks is a card, in every mode but Auto (which answers everything for any
+    /// folder), for the chat and for a sub-agent.
+    #[test]
+    fn the_asks_a_real_server_sends_for_the_chats_temp_folder_are_cards() {
+        let p = ModePolicy::new(table());
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/global-c11-outside-session-folder.json"
+        ))
+        .unwrap();
+        let mut seen = 0;
+        for variant in fixture["variants"].as_array().unwrap() {
+            for a in variant["asks"].as_array().unwrap() {
+                let action = a["action"].as_str().unwrap();
+                let resources: Vec<String> = a["resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.as_str().unwrap().replace("<work>", "/work"))
+                    .collect();
+                // (Auto answers everything, for any folder)
+                for mode in MODES
+                    .into_iter()
+                    .filter(|m| *m != AgentPermissionMode::Auto)
+                {
+                    for from in [Asker::Own, Asker::SubAgent(Some("writer-worker"))] {
+                        let a = ask(
+                            Path::new("/vault"),
+                            from,
+                            mode,
+                            action,
+                            &resources,
+                            Path::new("/vault"),
+                            None,
+                        );
+                        assert!(!p.auto_allow(&a), "{action} {resources:?} {mode:?}");
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen > 20, "{seen}");
+    }
 }

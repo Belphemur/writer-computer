@@ -519,6 +519,12 @@ export type Preview = {
 	 *  real folder, the name when it was a link, and the mode; one row each on the card.
 	 */
 	folders: Folder[],
+	/**
+	 *  A run: what it is also given that the card says in one row each and no approval holds
+	 *  (`grants::InfoRows`: the chat's temp folder), never part of `folders`, a digest, a key or
+	 *  an allowance.
+	 */
+	info: Folder[],
 	hints: string[],
 	/**  A run: the arguments and whether the skill declares the network. */
 	args: string[],

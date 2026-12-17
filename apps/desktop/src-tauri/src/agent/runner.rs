@@ -114,6 +114,9 @@ pub(crate) struct SessionInit {
     pub sink: Sink,
     /// The agent this chat runs on.
     pub backend: Arc<Backend>,
+    /// The chat's temp folder (ADR 2026-12-17), made before the first launch names it; the session
+    /// owns it from here. `None` where none could be made (the chat's runs keep their own temp).
+    pub temp: Option<crate::pysandbox::chat_tmp::ChatTemp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -713,6 +716,11 @@ pub struct Session {
     live: AtomicBool,
     /// The route memory's writes of this chat (`remember_route`).
     route_writes: Arc<RouteWrites>,
+    /// The chat's temp folder (ADR 2026-12-17). The session owns it because the session is what
+    /// lives as long as the chat is open in this app run: a restart of its process (a reload, the
+    /// idle end and the next message) keeps the session, and so the folder; every end of the chat
+    /// deletes it ([`Self::shutdown`], [`Self::finish_terminal`], the drop as a backstop).
+    temp: Option<crate::pysandbox::chat_tmp::ChatTemp>,
     /// Fired when the chat ends, never before (an idle end of its process or a reload is not its
     /// end): every token in [`Self::runs`] is its child.
     ended: CancelToken,
@@ -825,6 +833,7 @@ impl Session {
             log,
             live: AtomicBool::new(false),
             route_writes: Arc::default(),
+            temp: init.temp,
             runs: Mutex::new(ended.child()),
             ended,
             inner: StateLock::new(Inner {
@@ -941,6 +950,36 @@ impl Session {
         ops.session_id_ok(&id)
             .then(|| ops.saved_results(home, self.project_dir(), &id))
             .flatten()
+    }
+
+    /// The chat's temp folder (ADR 2026-12-17), the same path for the chat's whole life; `None`
+    /// once the chat has ended (the folder is gone) or when none could be made.
+    pub fn temp_root(&self) -> Option<crate::pysandbox::chat_tmp::TempRoot> {
+        if self.is_terminal() {
+            return None;
+        }
+        self.temp.as_ref().map(|t| t.root().clone())
+    }
+
+    /// Ends the chat's temp folder: from this call nothing is inside it for any gate
+    /// (`ChatTemp::end`), and its files are removed off the calling thread (`TempRoot::reap`, no
+    /// link followed; up to 2 GiB must not hold a vault switch or a window's close, the way
+    /// `finish_terminal` never waited on it). With no thread to do it (the host stopped), here.
+    /// Every end of the chat calls it; the drop of the session and the next start's sweep are the
+    /// backstops.
+    fn delete_temp(&self) {
+        let Some(temp) = &self.temp else { return };
+        if !temp.end() {
+            return;
+        }
+        let root = temp.root().clone();
+        if self
+            .spawner
+            .spawn("agent-temp-delete", move |_| root.reap())
+            .is_err()
+        {
+            temp.delete();
+        }
     }
 
     /// Whether the calling thread holds a chat's state lock; `transport_tests` uses it to prove
@@ -2746,6 +2785,9 @@ impl Session {
         self.live_runs.end();
         self.drop_pending(g);
         self.drop_open_cards(g);
+        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
+        // off the chat's lock
+        self.delete_temp();
         self.points.emit(
             &api::CHAT_ENDED,
             &api::ChatEnded {
@@ -3689,14 +3731,24 @@ impl Session {
         now: Instant,
     ) -> Result<Approval, String> {
         self.approve_run_as(
-            route, names, folders, online, digest, input, tool_call, now, false, false,
+            route,
+            names,
+            folders,
+            online,
+            digest,
+            input,
+            tool_call,
+            now,
+            false,
+            grants::InfoRows::default(),
         )
     }
 
     /// [`Session::approve_run_call`] for the call that owns the approval it waited for (`owner`:
     /// its second pass or its continuation): only it may spend a ticket a waiting call took.
-    /// `reads_results`: the run also reads this chat's saved tool results (decided 2026-12-17): a
-    /// card shows it as one fixed row, never part of what is approved or remembered.
+    /// `info`: what the run is also given (decided 2026-12-17: this chat's saved tool results, its
+    /// temp folder): a card shows each as one fixed row, never part of what is approved or
+    /// remembered.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn approve_run_as(
         &self,
@@ -3709,7 +3761,7 @@ impl Session {
         tool_call: Option<String>,
         now: Instant,
         owner: bool,
-        reads_results: bool,
+        info: grants::InfoRows,
     ) -> Result<Approval, String> {
         // a chat that is not live is refused before any approval is looked at: a remembered
         // "Always allow" never lets a dead session's call through
@@ -3798,11 +3850,9 @@ impl Session {
             via_shell: route == crate::ipc::ToolRoute::Shell,
         });
         log::info!(target: "agent", "agent: asked the user to approve a run with {} secret(s)", names.len());
-        // the saved results row is shown, never kept with the request: no answer remembers it
+        // the information rows are shown, never kept with the request: no answer remembers them
         let mut shown = shown;
-        if reads_results {
-            shown.push(grants::saved_results_folder());
-        }
+        shown.extend(info.rows());
         self.log.push(AgentEvent::SecretRunRequest {
             request_id: request_id.clone(),
             secrets: names.to_vec(),
@@ -4385,7 +4435,15 @@ impl Session {
     pub(crate) fn begin_run(&self) -> Result<crate::ipc::RunLease, String> {
         let token = self.runs.lock();
         let release = self.live_runs.take()?;
-        Ok(crate::ipc::RunLease::new(token.clone(), release))
+        // the chat's temp folder counts the same fact, derived from this lease and from nothing
+        // else: it says "a run may be writing here" from before the run starts until its process
+        // really ended (a late run, a Stop and a dropped call included), and its last end clears
+        // an ended chat's folder
+        let in_flight = self.temp.as_ref().map(|t| t.root().begin_run());
+        Ok(crate::ipc::RunLease::new(token.clone(), move || {
+            drop(in_flight);
+            release();
+        }))
     }
 
     /// The runs in flight now, for a resync (same reason as [`Self::allowances`]).
@@ -4420,21 +4478,27 @@ impl Session {
         }
     }
 
-    /// Window closed, vault switched, trust revoked, app exit: kill the group at once.
+    /// Window closed, vault switched, trust revoked, feature off, app exit: kill the group at once.
+    /// The chat's temp folder goes here too, off the chat's lock, whether or not the chat was
+    /// already closing: the exit of the process may never be seen when the app quits. Every caller
+    /// is a close step under the close budget (`close.rs`: the window's teardown, the exit hooks,
+    /// the feature's stop).
     pub(crate) fn shutdown(&self) {
-        let mut g = self.inner.lock();
-        if g.terminal {
-            return;
+        {
+            let mut g = self.inner.lock();
+            if !g.terminal {
+                g.terminal = true;
+                g.queue.clear();
+                self.stop_runs();
+                if g.live_gen.is_some() {
+                    g.closing = Some(Closing::Shutdown);
+                    self.signal(&g, Close::Kill);
+                } else {
+                    self.finish_terminal(&mut g, SessionEndReason::VaultSwitched, None, None);
+                }
+            }
         }
-        g.terminal = true;
-        g.queue.clear();
-        self.stop_runs();
-        if g.live_gen.is_some() {
-            g.closing = Some(Closing::Shutdown);
-            self.signal(&g, Close::Kill);
-        } else {
-            self.finish_terminal(&mut g, SessionEndReason::VaultSwitched, None, None);
-        }
+        self.delete_temp();
     }
 
     /// Idle for longer than the limit: end the process quietly (the next message resumes).

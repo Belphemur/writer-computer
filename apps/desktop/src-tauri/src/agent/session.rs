@@ -997,6 +997,7 @@ impl AgentSessions {
                 shared: Arc::downgrade(&self.shared),
                 sink,
                 backend,
+                temp: None,
             },
             config,
             make,
@@ -1059,13 +1060,28 @@ impl AgentSessions {
             }
         }
         let existing = existing.filter(|s| !s.is_terminal());
-
+        // the chat's temp folder (ADR 2026-12-17): the open chat's own, else a new one made now,
+        // before the launch that names it; the session owns it from `session_for` on
+        let made = match &existing {
+            Some(_) => None,
+            None => p
+                .cli_dir
+                .as_deref()
+                .and_then(route_memory::dir_of)
+                .and_then(|data| {
+                    crate::pysandbox::chat_tmp::ChatTemp::make(data)
+                        .inspect_err(|e| {
+                            log::warn!(target: "agent", "agent: no temp folder for a chat: {e}")
+                        })
+                        .ok()
+                }),
+        };
         let (config, missing) = match self.config_for(&backend, &p, &cwd) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!(target: "agent", "agent: could not prepare the project context");
                 // surface it on the chat; no process starts without its instructions
-                let session = self.session_for(&backend, &p, &cwd, existing, None)?;
+                let session = self.session_for(&backend, &p, &cwd, existing, None, made)?;
                 session.fail(&SpawnError::Invalid(format!(
                     "Could not prepare the project context: {e}"
                 )));
@@ -1075,7 +1091,7 @@ impl AgentSessions {
                 });
             }
         };
-        let session = self.session_for(&backend, &p, &cwd, existing, Some(config))?;
+        let session = self.session_for(&backend, &p, &cwd, existing, Some(config), made)?;
         if let Some(err) = missing {
             session.fail(&err);
         } else if let Err(err) = session.ensure_process() {
@@ -1094,6 +1110,7 @@ impl AgentSessions {
         cwd: &Path,
         existing: Option<Arc<Session>>,
         config: Option<LaunchConfig>,
+        temp: Option<crate::pysandbox::chat_tmp::ChatTemp>,
     ) -> Result<Arc<Session>, Rejected> {
         if let Some(s) = existing {
             if let Some(c) = config {
@@ -1135,6 +1152,7 @@ impl AgentSessions {
                 shared: Arc::downgrade(&self.shared),
                 sink: Arc::clone(&p.sink),
                 backend: Arc::clone(backend),
+                temp,
             },
             config,
         )

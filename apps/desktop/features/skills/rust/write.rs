@@ -61,6 +61,9 @@ pub struct Env<'a> {
     /// A vault or project skill's run may change its own `references/` and `assets/` on this
     /// machine's layer (`Layer::writes_skill_data`): what the card says.
     pub data_writes: bool,
+    /// The chat has a temp folder a run of it is given (`ChatHandle::temp_root`): an online run or
+    /// one with secrets says so in one information row on its card.
+    pub chat_temp: bool,
     pub now: Instant,
 }
 
@@ -348,6 +351,7 @@ fn preview_of(
         reads: Vec::new(),
         online: plan.online,
         was_online: plan.was_online,
+        info: Vec::new(),
         online_blocked: (plan.online && !plan.was_online)
             .then(|| online_blocked(env))
             .flatten(),
@@ -1126,6 +1130,12 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             reads: run.files.clone(),
             online,
             was_online: false,
+            // (as the Python card says it: only a run that sends data out, never a card by itself)
+            info: crate::pysandbox::grants::InfoRows {
+                saved_results: false,
+                chat_temp: env.chat_temp && (online || !skill.secrets.is_empty()),
+            }
+            .rows(),
             online_blocked: online.then(|| online_blocked(env)).flatten(),
             user_written: false,
             run: Some(trust::RunCard::new(reason, Some(&content))),
@@ -1400,6 +1410,7 @@ mod tests {
                 auto,
                 layered: self.layered,
                 data_writes: true,
+                chat_temp: false,
                 now: Instant::now(),
             }
         }

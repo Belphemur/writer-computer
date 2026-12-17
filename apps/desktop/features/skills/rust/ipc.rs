@@ -177,6 +177,7 @@ fn with_env<T>(
         auto,
         layered: layer != crate::pysandbox::Layer::Mounts,
         data_writes: layer.writes_skill_data(),
+        chat_temp: handle.temp_root().is_some(),
         now: Instant::now(),
     };
     Ok(f(&env))
@@ -974,6 +975,9 @@ async fn execute(
         // a skill declares its folders; the chat's saved tool results are `run_python`'s only
         agent_results: None,
         reach_named: false,
+        // the same temp folder as the chat's `run_python` (ADR 2026-12-17, 2), from the chat that
+        // asked; none for a run of no chat
+        chat_tmp: chat.as_ref().and_then(|c| c.temp_root()),
         staged_root: None,
         // a skill's time is its own, raised by its own parameter
         timeout_raise: Some(format!("skill_update {}=", super::write::RUN_TIMEOUT)),

@@ -6,8 +6,11 @@ import {
   VAULT_WRITES_ALLOWS,
   VAULT_WRITES_TITLE,
   SAVED_RESULTS_TEXT,
+  CHAT_TEMP_TEXT,
   WHOLE_VAULT_TEXT,
   isSavedResultsRow,
+  isChatTempRow,
+  isInfoRow,
   isVaultRow,
   isWholeVaultRow,
   vaultPath,
@@ -157,10 +160,9 @@ export function FolderGrants({
 }) {
   const whole = folders.some(isWholeVaultRow);
   const results = folders.some(isSavedResultsRow);
+  const temp = folders.some(isChatTempRow);
   const vault = folders.filter(isVaultRow);
-  const home = folders.filter(
-    (r) => !isVaultRow(r) && !isWholeVaultRow(r) && !isSavedResultsRow(r),
-  );
+  const home = folders.filter((r) => !isVaultRow(r) && !isWholeVaultRow(r) && !isInfoRow(r));
   return (
     <>
       {whole && (
@@ -171,6 +173,11 @@ export function FolderGrants({
       {results && (
         <p data-saved-results className={FIXED_ROW}>
           {SAVED_RESULTS_TEXT}
+        </p>
+      )}
+      {temp && (
+        <p data-chat-temp className={FIXED_ROW}>
+          {CHAT_TEMP_TEXT}
         </p>
       )}
       <VaultWrites rows={vault} modes={modes} />

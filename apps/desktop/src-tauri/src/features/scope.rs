@@ -291,6 +291,20 @@ impl ScopedChild {
         self.child.stdin.take()
     }
 
+    /// The read end of the child's stdout pipe, while it is still held here.
+    #[cfg(unix)]
+    pub fn stdout_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        self.child.stdout.as_ref().map(|s| s.as_fd())
+    }
+
+    /// The read end of the child's stderr pipe, while it is still held here.
+    #[cfg(unix)]
+    pub fn stderr_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        self.child.stderr.as_ref().map(|s| s.as_fd())
+    }
+
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
     }
