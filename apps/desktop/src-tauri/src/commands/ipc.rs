@@ -328,8 +328,8 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.note_late(text);
     }
 
-    fn run_token(&self) -> Option<crate::features::scope::CancelToken> {
-        Some(self.0.run_token())
+    fn begin_run(&self) -> Result<Option<crate::ipc::RunLease>, String> {
+        self.0.begin_run().map(Some)
     }
 
     fn count_secret_prompt(&self) -> Result<(), String> {

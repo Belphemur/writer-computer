@@ -58,9 +58,9 @@ const RUN_TIMEOUT: ParamSpec = p(
     super::write::RUN_TIMEOUT,
     concat!(
         "seconds each run of the skill's scripts may take, default ",
-        crate::default_timeout_secs!(),
+        crate::pysandbox::default_timeout_secs!(),
         ", at most ",
-        crate::max_timeout_secs!(),
+        crate::pysandbox::max_timeout_secs!(),
         ": set it when a script needs longer, every skill_run then gets it; left as it is when absent. The user sees it on the card"
     ),
 );

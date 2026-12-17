@@ -734,6 +734,9 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
     case "chat-secret-allowances":
       return { ...chat, secretAllowances: event.allowances };
 
+    case "runs-in-flight":
+      return { ...chat, runsInFlight: event.count };
+
     case "secret-run-covered": {
       // under the call that ran: the one the route named, else the working run_python (or the
       // shell call that is one); with none, a line of its own, never silent
@@ -1076,6 +1079,10 @@ type ChatErrorKind = NonNullable<Chat["error"]>["kind"];
 /** A turn is running and takes a message into it (a starting or cancelling one does not). */
 export const canSteer = (chat: Chat): boolean =>
   chat.state === "running" || chat.state === "awaiting-permission";
+
+/** Stop has something to stop: a turn is busy, or a run of the chat goes on after it (a late run
+ *  the call handed to Writer; `runs-in-flight`, from the session). */
+export const canStop = (chat: Chat): boolean => isBusy(chat) || (chat.runsInFlight ?? 0) > 0;
 
 export const isBusy = (chat: Chat): boolean =>
   chat.state === "running" ||

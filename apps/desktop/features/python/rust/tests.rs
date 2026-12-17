@@ -404,6 +404,14 @@ mod secrets {
         results: Mutex<Option<String>>,
         /// `RunApproval::reads_results` of each approval asked (the card's fixed row).
         reads: Mutex<Vec<bool>>,
+        /// What `begin_run` gives a run: the chat's token (`None`: the chat has none, as a chat
+        /// of no session), and the refusal when the chat has no place left.
+        run_token: Mutex<Option<crate::features::scope::CancelToken>>,
+        no_place: Mutex<Option<String>>,
+        /// The runs begun so far, and from which of them a Stop has already fired the token (the
+        /// way a Stop between the call and its late pass does).
+        begun: std::sync::atomic::AtomicUsize,
+        stopped_from: Mutex<Option<usize>>,
     }
 
     impl FakeChat {
@@ -425,6 +433,10 @@ mod secrets {
                 folders: Mutex::default(),
                 results: Mutex::default(),
                 reads: Mutex::default(),
+                run_token: Mutex::default(),
+                no_place: Mutex::default(),
+                begun: Default::default(),
+                stopped_from: Mutex::default(),
             }
         }
 
@@ -514,6 +526,19 @@ mod secrets {
         }
         fn note_late(&self, text: String) {
             self.late.lock().unwrap().push(text);
+        }
+        fn begin_run(&self) -> Result<Option<crate::ipc::RunLease>, String> {
+            if let Some(why) = self.no_place.lock().unwrap().clone() {
+                return Err(why);
+            }
+            let n = self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let token = self.run_token.lock().unwrap().clone();
+            if let (Some(token), Some(from)) = (&token, *self.stopped_from.lock().unwrap()) {
+                if n >= from {
+                    token.cancel();
+                }
+            }
+            Ok(token.map(|t| crate::ipc::RunLease::new(t, || {})))
         }
     }
 
@@ -639,6 +664,11 @@ mod secrets {
         agent_results: Option<PathBuf>,
     ) -> BoxFuture<'static, Result<crate::pysandbox::Report, IpcError>> {
         let host: Arc<dyn Host> = h.clone();
+        let chat = chat.map(|token| {
+            let c = FakeChat::of(h.vault.clone());
+            *c.run_token.lock().unwrap() = Some(token);
+            Arc::new(c) as Arc<dyn ChatHandle>
+        });
         let run = crate::pysandbox::app_run::AppRun {
             vault: h.vault.clone(),
             request: crate::pysandbox::Request {
@@ -778,15 +808,17 @@ mod secrets {
         );
     }
 
-    /// A run whose chat already ended is refused before anything is staged or spawned.
+    /// A run whose chat already stopped or ended is refused before anything is staged or spawned,
+    /// and told so as a stop: a late pass says nothing for it.
     #[test]
-    fn a_run_of_a_chat_that_ended_is_refused_before_it_starts() {
+    fn a_run_of_a_chat_that_stopped_is_refused_before_it_starts_and_counts_as_stopped() {
         let (h, _) = host();
         let ended = crate::features::scope::CancelToken::default();
         ended.cancel();
         let e = tauri::async_runtime::block_on(chat_run(&h, Some(ended), "echo x > ran.txt"))
             .unwrap_err();
-        assert_eq!(e.message, crate::pysandbox::app_run::CHAT_ENDED_REFUSAL);
+        assert_eq!(e.message, crate::pysandbox::app_run::STOPPED_BEFORE_START);
+        assert!(crate::pysandbox::app_run::was_stopped(&e));
         assert!(found(&h.engine.data_dir, "ran.txt").is_empty());
         assert!(found(&h.vault, "ran.txt").is_empty());
     }
@@ -2020,11 +2052,14 @@ mod secrets {
         let said = out["text"].as_str().unwrap();
         assert!(said.contains("you get its output in a message"), "{out}");
         assert!(!said.contains("call run_python again"), "{out}");
+        // the user did approve this one, and the call says so; the later note claims nothing
+        assert!(said.starts_with("The user approved this run"), "{out}");
         let told = until_told(&h, 1);
         assert!(
             told[0].contains("succeeded") && told[0].contains("done-late"),
             "{told:?}"
         );
+        assert!(!told[0].contains("approved"), "{told:?}");
         assert!(marker.exists(), "it ran, once");
         assert_eq!(h.chat.late.lock().unwrap().len(), 1);
     }
@@ -2040,16 +2075,116 @@ mod secrets {
         let out = call(&h, ipc::RUN_ONLINE, run_args("echo done-after")).unwrap();
         let said = out["text"].as_str().unwrap();
         assert!(said.contains("you get its output in a message"), "{out}");
+        // nobody approved this one (a remembered grant covered it): no sentence says someone did
+        assert!(!said.contains("approved"), "{out}");
         let told = until_told(&h, 1);
         assert!(
             told[0].contains("succeeded") && told[0].contains("done-after"),
             "{told:?}"
         );
+        assert!(!told[0].contains("approved"), "{told:?}");
         assert_eq!(h.chat.runs.lock().unwrap().len(), 1, "asked once");
         // a run that fits the route's time runs in the call
         *h.chat.route_limit.lock().unwrap() = None;
         let out = call(&h, ipc::RUN_ONLINE, run_args("echo inline")).unwrap();
         assert!(out["text"].as_str().unwrap().contains("inline"), "{out}");
+    }
+
+    /// A late run whose token fired before it began (a Stop between the call and its pass) is a
+    /// stopped run: the agent hears nothing, where it used to be told "the chat ended".
+    #[test]
+    fn a_late_run_stopped_before_it_starts_tells_the_agent_nothing() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        *h.chat.route_limit.lock().unwrap() = Some(std::time::Duration::from_secs(10));
+        // the call's own pass (it asks nothing and defers) runs; the Stop comes before the late one
+        *h.chat.run_token.lock().unwrap() = Some(Default::default());
+        *h.chat.stopped_from.lock().unwrap() = Some(1);
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        let out = call(&h, ipc::RUN_ONLINE, run_args(&code)).unwrap();
+        assert!(out["text"]
+            .as_str()
+            .unwrap()
+            .contains("you get its output in a message"));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(
+            h.chat.late.lock().unwrap().is_empty(),
+            "a stop says nothing"
+        );
+        assert!(!marker.exists(), "nothing ran");
+    }
+
+    /// A chat with no place left for a run (4 are going) refuses the call by name, before its
+    /// approval is asked and before anything is staged: no card, no question, nothing runs.
+    #[test]
+    fn a_call_the_chat_has_no_place_for_is_refused_by_name_with_no_card() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        let sentence = "4 runs are already going in this chat; wait for one to finish";
+        *h.chat.no_place.lock().unwrap() = Some(sentence.into());
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        let e = call(&h, ipc::RUN_ONLINE, run_args(&code)).unwrap_err();
+        assert_eq!(e.message, sentence);
+        assert!(!marker.exists());
+        assert_eq!(h.chat.cards.lock().unwrap().len(), 0, "no card");
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 0, "nothing asked");
+        // a place came back: the same call runs
+        *h.chat.no_place.lock().unwrap() = None;
+        let out = call(&h, ipc::RUN_ONLINE, run_args("echo went")).unwrap();
+        assert!(out["text"].as_str().unwrap().contains("went"), "{out}");
+    }
+
+    /// A grant a deferred pass carried is for the call it was taken for: another call (its digest
+    /// differs) is asked as any call is.
+    #[test]
+    fn a_carried_grant_is_spent_only_by_the_call_it_was_taken_for() {
+        use crate::pysandbox::secrets::{Approver, RunCall};
+        let (h, _) = host();
+        let host: Arc<dyn Host> = h.clone();
+        let chat: Arc<dyn ChatHandle> = h.chat.clone();
+        let approver = |digest: &str| {
+            let carried: ipc::Carried = Default::default();
+            *carried.lock().unwrap() = Some(ipc::CarriedGrant {
+                digest: digest.into(),
+                read_only: vec![],
+                sockets: vec![],
+            });
+            ipc::AppApprover {
+                host: host.clone(),
+                chat: chat.clone(),
+                route: crate::ipc::ToolRoute::Agent,
+                tool_call: None,
+                parked: Default::default(),
+                owner: false,
+                read_only: Default::default(),
+                sockets: Default::default(),
+                defer: false,
+                carried,
+            }
+        };
+        let call_of = |digest: &'static str| RunCall {
+            names: &[],
+            folders: &[],
+            online: true,
+            digest,
+            code: "print(1)",
+            requirements: &[],
+            files: &[],
+            timeout_secs: 30,
+            reads_results: false,
+        };
+        // the call the grant was taken for runs on it, asking nothing
+        assert!(approver("d1").approve(&call_of("d1")).is_ok());
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 0);
+        // another call is asked (the chat here answers with a card to wait on)
+        let _ = approver("d1").approve(&call_of("d2"));
+        assert_eq!(
+            h.chat.runs.lock().unwrap().len(),
+            1,
+            "asked, as any call is"
+        );
     }
 
     /// The wait ran out with the card open: the call says it is still waiting and not to call

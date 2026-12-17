@@ -721,6 +721,8 @@ pub struct Session {
     /// stops everything, the turn's runs and any late run still going), so the chat keeps working
     /// and its next run gets the new one.
     runs: Mutex<CancelToken>,
+    /// The runs in flight, counted and limited (`live_runs`): their places are leases.
+    live_runs: Arc<super::live_runs::LiveRuns>,
     inner: StateLock,
 }
 
@@ -819,6 +821,7 @@ impl Session {
             changes: Arc::clone(&shared.changes),
             points: shared.points.clone(),
             timing: shared.timing,
+            live_runs: super::live_runs::LiveRuns::new(Arc::clone(&log)),
             log,
             live: AtomicBool::new(false),
             route_writes: Arc::default(),
@@ -4369,9 +4372,25 @@ impl Session {
     }
 
     /// The token the chat's runs in flight watch: fired by a Stop ([`Self::stop_turn_runs`]) or the
-    /// chat's end ([`Self::stop_runs`]).
+    /// chat's end ([`Self::stop_runs`]). A run gets it with its place ([`Self::begin_run`]).
+    #[cfg(test)]
     pub(crate) fn run_token(&self) -> CancelToken {
         self.runs.lock().clone()
+    }
+
+    /// A place for one more run, with the token it watches, or the refusal when the chat has
+    /// [`super::live_runs::MAX_RUNS_IN_FLIGHT`] going. The token is read under the lock a Stop
+    /// renews it under, so a run never holds one a Stop fired before it began and still starts.
+    /// The place is given back when the lease drops.
+    pub(crate) fn begin_run(&self) -> Result<crate::ipc::RunLease, String> {
+        let token = self.runs.lock();
+        let release = self.live_runs.take()?;
+        Ok(crate::ipc::RunLease::new(token.clone(), release))
+    }
+
+    /// The runs in flight now, for a resync (same reason as [`Self::allowances`]).
+    pub(crate) fn runs_in_flight(&self) -> usize {
+        self.live_runs.count()
     }
 
     fn close_locked(self: &Arc<Self>, mut g: StateGuard<'_>) {

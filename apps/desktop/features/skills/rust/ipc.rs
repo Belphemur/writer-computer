@@ -283,7 +283,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     // the change the call asks for, resolved once (a script runs once): every pass below and the
     // late continuation plan this same update, and the plan's digest of the disk catches a change
     // made meanwhile
-    let asked = match asked_of(&call, handle.as_ref(), &budget).await? {
+    let asked = match asked_of(&call, &handle, &budget).await? {
         Ok(asked) => asked,
         Err(said_instead) => return Ok(said_instead),
     };
@@ -360,7 +360,7 @@ struct Asked {
 /// the call's answer when there is nothing to review (a script that failed or changed nothing).
 async fn asked_of(
     call: &Call,
-    handle: &dyn ChatHandle,
+    handle: &Arc<dyn ChatHandle>,
     budget: &crate::ipc::Budget,
 ) -> Result<Result<Arc<Asked>, Value>, IpcError> {
     let chat_id = handle.id();
@@ -420,7 +420,7 @@ async fn asked_of(
                     return Ok(Ok(earlier));
                 }
             }
-            run_update_script(call, handle.run_token(), root, update, code, timeout, key).await
+            run_update_script(call, Some(handle.clone()), root, update, code, timeout, key).await
         }
     }
 }
@@ -483,7 +483,7 @@ fn earlier_script(key: &str, root: &Path, chat: &str) -> Option<Arc<Asked>> {
 #[allow(clippy::too_many_arguments)] // the call's flat context, one line each
 async fn run_update_script(
     call: &Call,
-    runs: Option<crate::features::scope::CancelToken>,
+    chat: Option<Arc<dyn ChatHandle>>,
     root: PathBuf,
     update: crate::skills_store::Update,
     code: String,
@@ -517,7 +517,7 @@ async fn run_update_script(
             approver: None,
             ask: false,
             // stopped with the chat that asked
-            chat: runs,
+            chat,
         },
     )
     .await?;
@@ -678,9 +678,7 @@ pub(crate) async fn run_checked(
     let outcome: Result<Value, IpcError> = async {
         let mut decided = match decide(false).await {
             // a call that waited holds this approval and runs it: this one is told so
-            Err(e) if e.message == crate::ipc::CARD_HELD_TEXT => {
-                return Ok(said(true, &e.message))
-            }
+            Err(e) if e.message == crate::ipc::CARD_HELD_TEXT => return Ok(said(true, &e.message)),
             other => other?,
         };
         let via_card = matches!(decided, RunDecision::Review(_));
@@ -723,7 +721,7 @@ pub(crate) async fn run_checked(
                                     );
                                     return Ok(said(
                                         true,
-                                        "The user approved this run. It would not finish inside the time this call has left, so it runs now in Writer and you get its output in a message: do not call again.",
+                                        &crate::ipc::LateWhy::ApprovedTooLong.answer(),
                                     ));
                                 }
                                 decided = RunDecision::Approved(approved);
@@ -741,7 +739,7 @@ pub(crate) async fn run_checked(
                         crate::ipc::finish_later(
                             &handle,
                             Some((waiter, review::PENDING_TTL)),
-                || {},
+                            || {},
                             move || late_run_text(host, app, root, project, run, chat, true),
                         );
                     }
@@ -764,12 +762,15 @@ pub(crate) async fn run_checked(
                     let (host, root, project, run) =
                         (host.clone(), root.clone(), project.clone(), run.clone());
                     let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
-                    crate::ipc::finish_later(&handle, None, || {}, move || {
-                        late_run_text(host, app, root, project, run, chat, false)
-                    });
+                    crate::ipc::finish_later(
+                        &handle,
+                        None,
+                        || {},
+                        move || late_run_text(host, app, root, project, run, chat, false),
+                    );
                     return Ok(said(
                         true,
-                        "This run would not leave time in this call to ask the user about its data changes, so it runs now in Writer and you get its output in a message: do not call again.",
+                        &why_it_goes_on(budget.left(), &approved).answer(),
                     ));
                 }
                 // from here the run is going on: a caller that ends now loses its output
@@ -805,6 +806,21 @@ fn leaves_room(left: Option<Duration>, timeout: Duration, may_ask: bool, has_dep
             Duration::ZERO
         };
     left.is_none_or(|l| l >= need)
+}
+
+/// Why a run approved with no card goes on after its call (`left` is what the call has): the keep
+/// card only when the run alone would have fitted, else the run is simply too long for the call.
+fn why_it_goes_on(left: Option<Duration>, approved: &Approved) -> crate::ipc::LateWhy {
+    if leaves_room(
+        left,
+        approved.timeout,
+        false,
+        app_run::may_install(&approved.code, ""),
+    ) {
+        crate::ipc::LateWhy::NoRoomToKeep
+    } else {
+        crate::ipc::LateWhy::TooLong
+    }
 }
 
 /// May this run ask "Keep these changes?": a vault or project skill whose approval holds no yes.
@@ -861,7 +877,7 @@ async fn late_run_text(
         }
         Ok(RunDecision::Review(_)) => {
             return Some(format!(
-                "The user approved the run of `{skill}` but it changed and needs a new review: call skill_run again."
+                "The run of `{skill}` did not go: it changed and needs a new review: call skill_run again."
             ))
         }
         Err(e) => Err(e),
@@ -869,30 +885,20 @@ async fn late_run_text(
     late_ran_text(&skill, ran)
 }
 
-/// What the agent hears about a late run of `skill`, wherever it was decided: nothing for a run
-/// that was stopped (a Stop, the chat's end: Stop stops everything, the maintainer's decision of
-/// 2026-12-17).
+/// What the agent hears about a late run of `skill`, wherever it was decided (`late_run_note`:
+/// one text, nothing for a run that was stopped).
 fn late_ran_text(skill: &str, ran: Result<Value, IpcError>) -> Option<String> {
-    if ran.as_ref().is_err_and(app_run::was_stopped) {
-        return None;
-    }
-    Some(match ran.map(|v| reply_of(&v)) {
+    let what = format!("`{skill}`");
+    match ran.map(|v| reply_of(&v)) {
         Ok(Ok(reply)) => {
             let (ok, text) = reply.rendered();
-            format!(
-                "The user approved the run of `{skill}`; it {}. Output:\n{}",
-                if ok { "succeeded" } else { "failed" },
-                app_run::capped(&text)
-            )
+            crate::ipc::late_run_note(&what, Ok((ok, text)))
         }
-        Ok(Err(_)) => {
-            format!("The run of `{skill}` finished in a shape this version does not know.")
-        }
-        Err(e) => format!(
-            "The user approved the run of `{skill}` but it did not run: {}",
-            e.message
-        ),
-    })
+        Ok(Err(_)) => Some(format!(
+            "The run of {what} finished in a shape this version does not know."
+        )),
+        Err(e) => crate::ipc::late_run_note(&what, Err(e)),
+    }
 }
 
 /// What the agent hears when the user approved a skill write after its call had answered "still
@@ -968,7 +974,7 @@ async fn execute(
                 && f.mode == crate::pysandbox::grants::Mode::ReadWrite
         });
     // stopped with the chat that asked; a run of no chat keeps going to its own end
-    let runs = chat.as_ref().and_then(|c| c.run_token());
+    let runs = chat.clone();
     let approver: Option<Box<dyn Approver + Send>> =
         (!approved.secrets.is_empty() || writes).then(|| {
             Box::new(SkillApprover {
@@ -3071,6 +3077,12 @@ pub(crate) mod tests {
                 app_run::RUN_STOPPED,
             ));
             assert_eq!(late_ran_text("s", stopped), None);
+            // a Stop that came before the run began is a stop too
+            let early = Err(IpcError::new(
+                crate::ipc::ErrorCode::Unavailable,
+                app_run::STOPPED_BEFORE_START,
+            ));
+            assert_eq!(late_ran_text("s", early), None);
             let other = Err(IpcError::new(
                 crate::ipc::ErrorCode::Unavailable,
                 "no sandbox",
@@ -3078,6 +3090,30 @@ pub(crate) mod tests {
             assert!(late_ran_text("s", other)
                 .unwrap()
                 .contains("did not run: no sandbox"));
+        }
+
+        /// A run that goes on after its call says the true reason: the keep card only when the run
+        /// itself would have fitted, else that it is too long for the call.
+        #[test]
+        fn a_late_run_says_the_keep_card_only_when_the_run_itself_fits() {
+            use crate::ipc::LateWhy;
+            let mut a = approved("echo hi", &[], false);
+            a.timeout = Duration::from_secs(10);
+            assert_eq!(
+                why_it_goes_on(Some(Duration::from_secs(15)), &a),
+                LateWhy::NoRoomToKeep
+            );
+            assert_eq!(
+                why_it_goes_on(Some(Duration::from_secs(5)), &a),
+                LateWhy::TooLong
+            );
+            let mut long = approved("echo hi", &[], false);
+            long.timeout = Duration::from_secs(1800);
+            assert_eq!(
+                why_it_goes_on(Some(Duration::from_secs(95)), &long),
+                LateWhy::TooLong,
+                "a long writer-timeout is not about the keep card"
+            );
         }
 
         /// The run is given its skill's own time (`Approved::timeout`, from

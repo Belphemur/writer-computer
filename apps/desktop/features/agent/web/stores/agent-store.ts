@@ -43,6 +43,7 @@ import {
   canSteer,
   createChat,
   failSend,
+  canStop,
   isBusy,
   isComposerDisabled,
   markCancelling,
@@ -342,7 +343,7 @@ async function ensureRuntime(): Promise<Runtime> {
       snapshot: (a) => client.snapshot(a),
       schedule: testClient?.schedule,
       onBatch: (id, events, last) => useAgentStore.getState().ingest(id, events, last),
-      onResync: (id, state, allowances, cardWaits) =>
+      onResync: (id, state, allowances, cardWaits, runsInFlight) =>
         useAgentStore.setState((s) => {
           const chat = s.chats[id];
           if (!chat) return s;
@@ -354,7 +355,8 @@ async function ensureRuntime(): Promise<Runtime> {
           const sameWaits =
             JSON.stringify(Object.keys(chat.cardWaits ?? {}).sort()) ===
             JSON.stringify(Object.keys(folded.cardWaits ?? {}).sort());
-          if (sameState && sameAllowances && sameWaits) return s;
+          const sameRuns = (chat.runsInFlight ?? 0) === runsInFlight;
+          if (sameState && sameAllowances && sameWaits && sameRuns) return s;
           return {
             chats: {
               ...s.chats,
@@ -362,6 +364,7 @@ async function ensureRuntime(): Promise<Runtime> {
                 ...folded,
                 state: sameState ? chat.state : state,
                 secretAllowances: allowances,
+                runsInFlight,
               },
             },
           };
@@ -1689,8 +1692,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
     stop: async () => {
       const chatId = get().activeChatId;
       const chat = chatId ? get().chats[chatId] : null;
-      if (!chatId || !chat || !isBusy(chat) || chat.state === "cancelling") return;
-      set((s) => withChat(s, chatId, markCancelling(s.chats[chatId]!)));
+      if (!chatId || !chat || !canStop(chat) || chat.state === "cancelling") return;
+      // an idle chat whose run goes on has no turn to mark as cancelling: the cancel alone stops
+      // the run, and the session's count says when it is gone
+      if (isBusy(chat)) set((s) => withChat(s, chatId, markCancelling(s.chats[chatId]!)));
       try {
         const { client } = await ensureRuntime();
         await client.cancel({ chatId });

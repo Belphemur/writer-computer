@@ -244,6 +244,7 @@ describe("event pump", () => {
       events: [],
       allowances,
       cardWaits,
+      runsInFlight: 2,
     }));
     const onResync = vi.fn();
     const p = createEventPump({
@@ -255,7 +256,7 @@ describe("event pump", () => {
     p.push(env("c", 1));
     p.push(env("c", 4)); // a gap: the ring may have dropped the event that announced the allowance
     await vi.waitFor(() =>
-      expect(onResync).toHaveBeenCalledWith("c", "idle", allowances, cardWaits),
+      expect(onResync).toHaveBeenCalledWith("c", "idle", allowances, cardWaits, 2),
     );
   });
 

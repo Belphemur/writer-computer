@@ -164,20 +164,18 @@ pub fn sandbox_found(find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
 /// `metadata.writer-timeout`). Each number is written once, in its macro, so a text built at
 /// compile time (`concat!`, a tool's parameter) says the same as the constant; every wait that
 /// must outlast a run derives from [`MAX_TIMEOUT_SECS`] (`app_run::RUN_WAIT`, `skills:write`).
-#[macro_export]
-#[doc(hidden)]
 macro_rules! default_timeout_secs {
     () => {
         30
     };
 }
-#[macro_export]
-#[doc(hidden)]
 macro_rules! max_timeout_secs {
     () => {
         1800
     };
 }
+// crate-internal: used as `crate::pysandbox::default_timeout_secs!()`
+pub(crate) use {default_timeout_secs, max_timeout_secs};
 pub const DEFAULT_TIMEOUT_SECS: u64 = default_timeout_secs!();
 pub const MAX_TIMEOUT_SECS: u64 = max_timeout_secs!();
 /// The most the install phase may take ([`Limits::install_timeout`]): a constant so the waits

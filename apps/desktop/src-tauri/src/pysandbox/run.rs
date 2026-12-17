@@ -1302,7 +1302,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             Some(super::writeback::WriteReport::nothing(
                 super::writeback::no_layer(cause),
             ))
-        } else if ended_by_itself(&done, binds_tmp) {
+        } else if ended_by_itself(&done, binds_tmp) && !ctx.spawner.token().is_cancelled() {
+            // (a run whose token fired after its script exited, a Stop or a caller that went away,
+            // applies nothing either: it takes the branch below)
             // with no Changes record for Undo (a plain terminal, an agent Writer did not start, a
             // skill run with no chat) a layered run sees the vault but applies nothing (ADR
             // 2026-12-11, 6); the fallback never gets this far without an approver (above)
@@ -1315,6 +1317,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
                 let answer = if !part.running().still_there(&ctx.vault_root) {
                     super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
+                } else if ctx.spawner.token().is_cancelled() {
+                    super::secrets::KeepData::Discarded(super::writeback::RUN_STOPPED.into())
                 } else {
                     let changes = super::skill::data_changes(part);
                     ctx.secrets.map_or(
@@ -1337,11 +1341,25 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     part.changes.apply.clear();
                 }
             }
+            // the token looked at once more, after the keep card (it may have waited minutes) and
+            // right before the copy-back: a run that was stopped meanwhile writes nothing
+            let stopped = ctx.spawner.token().is_cancelled();
+            if stopped {
+                if let Some(part) = skill_part.as_mut().filter(|p| !p.changes.apply.is_empty()) {
+                    let paths: Vec<String> =
+                        part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
+                    skill_data_note = Some(super::writeback::data_not_kept_note(
+                        &paths,
+                        super::writeback::RUN_STOPPED,
+                    ));
+                    part.changes.apply.clear();
+                }
+            }
             let (report, at_view) = active.finish(
                 &ctx.vault_root,
                 &work,
                 &write_grants,
-                apply,
+                apply && !stopped,
                 &|paths| {
                     ctx.secrets
                         .map(|a| a.before_vault_writes(paths))

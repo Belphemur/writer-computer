@@ -125,6 +125,7 @@ export const AGENT_EVENT_TYPES = [
   "secret-run-request",
   "secret-resolved",
   "chat-secret-allowances",
+  "runs-in-flight",
   "secret-run-covered",
   "card-waiting",
   "usage",

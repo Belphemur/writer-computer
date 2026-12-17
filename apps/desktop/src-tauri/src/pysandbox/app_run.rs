@@ -257,10 +257,12 @@ pub struct AppRun {
     /// The approver decides this run though it names no secret (an agent's online run). Explicit:
     /// the engine never infers it from the approver or the network.
     pub ask: bool,
-    /// The token of the chat that asked for the run (`ChatHandle::run_token`): fired when that
-    /// chat ends, which stops the run; a run whose chat already ended is refused. `None`: a run
-    /// of no chat, stopped with its call or the Python feature.
-    pub chat: Option<crate::features::scope::CancelToken>,
+    /// The chat that asked for the run: it gives the run a place and its token
+    /// (`ChatHandle::begin_run`), held until the run ends. Its Stop, end, window and vault fire
+    /// that token, which stops the run; a run whose chat already stopped is refused, and so is one
+    /// the chat has no place for. `None`: a run of no chat, stopped with its call or the Python
+    /// feature.
+    pub chat: Option<Arc<dyn crate::ipc::ChatHandle>>,
 }
 
 /// Fires the run's own token when the future that awaits the run is dropped before the run
@@ -277,17 +279,18 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Said when a run's chat has ended before it started: nothing runs.
-pub const CHAT_ENDED_REFUSAL: &str = "the chat ended: nothing was run";
+/// Said when the run's token had already fired when it began (a Stop or the chat's end came
+/// first): nothing runs, and it counts as stopped ([`was_stopped`]).
+pub const STOPPED_BEFORE_START: &str = "the run was stopped before it started: nothing was run";
 
 /// A run its token stopped (a Stop, the chat's end, the feature's stop) before it ended by itself:
 /// nothing of it was written to the vault. A late run that ends so tells the chat nothing
 /// ([`was_stopped`]): Stop stops everything (the maintainer's decision, 2026-12-17).
 pub const RUN_STOPPED: &str = "the run was stopped: nothing of it was written to the vault";
 
-/// Was this the error of a run its token stopped ([`RUN_STOPPED`])?
+/// Was this the error of a run its token stopped ([`RUN_STOPPED`], [`STOPPED_BEFORE_START`])?
 pub fn was_stopped(e: &IpcError) -> bool {
-    e.message == RUN_STOPPED
+    e.message == RUN_STOPPED || e.message == STOPPED_BEFORE_START
 }
 
 /// Runs `run` off the async threads, owned by the Python feature's scope, and answers its report.
@@ -304,17 +307,25 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
         }
     }
     // the run's own token: fired by the scope's stop, the chat's end, or this future's drop
-    let token = match run.chat.as_ref() {
-        Some(chat) if chat.is_cancelled() => {
-            return Err(IpcError::new(ErrorCode::Unavailable, CHAT_ENDED_REFUSAL))
+    // the chat's place for the run, held until the run itself ends (not only its caller's wait)
+    let lease = match run.chat.as_ref() {
+        Some(chat) => chat
+            .begin_run()
+            .map_err(|why| IpcError::new(ErrorCode::Unavailable, why))?,
+        None => None,
+    };
+    let token = match lease.as_ref() {
+        Some(l) if l.token.is_cancelled() => {
+            return Err(IpcError::new(ErrorCode::Unavailable, STOPPED_BEFORE_START))
         }
-        Some(chat) => crate::features::scope::CancelToken::child_of(&[spawner.token(), chat]),
+        Some(l) => crate::features::scope::CancelToken::child_of(&[spawner.token(), &l.token]),
         None => spawner.token().child(),
     };
     let spawner = spawner.with_token(token.clone());
     let mut stop = StopOnDrop(Some(token.clone()));
     let host = Arc::clone(host);
     let ran = tokio::task::spawn_blocking(move || {
+        let _place = lease;
         // the user's folder choices, read here (the keyring) and never taken from the call
         let mut request = run.request;
         request.allowed = host.folder_choices();

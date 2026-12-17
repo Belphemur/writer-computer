@@ -87,6 +87,7 @@
 
 ## Up Next
 
+- Late-run and card signals are strings (low): `DEFERRED` (`features/python/rust/ipc.rs`), `app_run::was_stopped` matching two texts, and `CARD_HELD_TEXT` are compared by message; make them a typed error or enum the passes return, with the texts rendered at the edge.
 - Long script runs, to check in a real window (low): a 30-minute `run_python` and skill run through Claude and through OpenCode (whether Claude moves a long in-process tool call to a background task is unknown), Stop and chat close killing a run, the late note after the shell's limit, the "Runs up to" chip.
 - Python folder grants, a denied folder reached through a link ([spec](SPECs/agent-python-sandbox-spec.md) "Folder grants"): `deny_hit` is lexical on the named and the real home-relative path, so a denied folder reached by its real path through a link is not denied (`~/.claude` a link to `~/dotfiles/claude` makes `~/dotfiles/claude/settings.json` grantable). Deny by the real paths of the deny list's entries too.
 - `WRITER_UPDATE_GOLDEN=1 cargo test golden` rewrites `shared/agent-mcp/menu.json` unformatted, so `vp check` fails until `vp fmt` (low): write it in the formatter's shape.

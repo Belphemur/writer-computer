@@ -9760,6 +9760,70 @@ fn stop_kills_the_chats_runs_in_flight_and_the_next_run_goes_on() {
     assert!(s.run_token().is_cancelled());
 }
 
+/// The runs of a chat in flight are counted and limited (decided 2026-12-17: 4 at a time, python
+/// and skill runs together): the fifth is refused by name while the others go on, no card asked;
+/// a place comes back when its run ends however it ended (answered, failed, stopped, dropped); the
+/// pane is told each count (`runs-in-flight`) and a resync reads it.
+#[test]
+fn a_chat_has_at_most_four_runs_in_flight_and_a_finished_run_frees_its_place() {
+    use super::live_runs::MAX_RUNS_IN_FLIGHT;
+    let chat = fresh_chat();
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    assert_eq!(MAX_RUNS_IN_FLIGHT, 4);
+    let mut leases: Vec<_> = (0..MAX_RUNS_IN_FLIGHT)
+        .map(|_| s.begin_run().expect("a place"))
+        .collect();
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 4);
+    // the fifth is refused in words the agent can act on, while the four go on
+    let refused = s.begin_run().err().expect("no fifth place");
+    assert_eq!(
+        refused,
+        "4 runs are already going in this chat; wait for one to finish"
+    );
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 4);
+    // a Stop fires every token but a place is given back only when the run itself ends
+    h.sessions.cancel("w", &chat).unwrap();
+    assert!(leases.iter().all(|l| l.token.is_cancelled()));
+    assert!(s.begin_run().is_err());
+    // a run that ends (answered, failed, stopped or dropped alike: the lease drops) frees its place
+    drop(leases.pop());
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 3);
+    let again = s.begin_run().expect("its place came back");
+    assert!(
+        !again.token.is_cancelled(),
+        "after a Stop a run has a fresh token"
+    );
+    drop(leases);
+    drop(again);
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 0);
+    // the pane heard every count, in order
+    let counts: Vec<u32> = std::iter::from_fn(|| {
+        match h.next(&chat, "runs-in-flight", |e| {
+            matches!(e, AgentEvent::RunsInFlight { .. })
+        }) {
+            AgentEvent::RunsInFlight { count } => Some(count),
+            _ => None,
+        }
+    })
+    .take(10)
+    .collect();
+    assert_eq!(counts, [1, 2, 3, 4, 3, 4, 3, 2, 1, 0]);
+}
+
+/// The chat's end gives no place to a run that begins after it.
+#[test]
+fn a_run_that_begins_after_the_chats_end_is_stopped_before_it_starts() {
+    let chat = fresh_chat();
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    h.sessions.close("w", &chat).unwrap();
+    let lease = s.begin_run().expect("a place is counted all the same");
+    assert!(lease.token.is_cancelled());
+}
+
 /// Decided 2026-12-17: an online run that also reads the chat's saved tool results shows one fixed
 /// row on its card, and the row is in nothing approved: the same key (a ticket for the run without
 /// it covers the run with it), an allowance that never holds it and covers both.

@@ -264,6 +264,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
       events: (log.get(chatId) ?? []).filter((e) => e.seq > afterSeq),
       allowances: [],
       cardWaits: [],
+      runsInFlight: 0,
     }),
     subscribe: async (handler) => {
       handlers.add(handler);

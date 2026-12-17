@@ -650,6 +650,49 @@ mod fake {
         assert!(writes.told.lock().unwrap().is_empty(), "{out}");
     }
 
+    /// The run's token fires while "Keep these changes?" is open (a Stop, or its caller went away)
+    /// and the answer is yes: its data changes are still not written, and the result says it was
+    /// stopped.
+    #[test]
+    fn a_run_stopped_while_the_keep_card_is_open_writes_no_skill_data() {
+        use crate::features::scope::{CancelToken, Spawner};
+        let rig = Rig::new();
+        let own = rig.vault.join(".agents/skills/s");
+        fs::create_dir_all(own.join("scripts")).unwrap();
+        fs::create_dir_all(own.join("references")).unwrap();
+        fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
+        fs::write(own.join("references/table.md"), "a\n").unwrap();
+        let code = "d=$(dirname \"$0\")/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
+        fs::write(own.join("scripts/run.py"), code).unwrap();
+        let token = CancelToken::default();
+        let fire = token.clone();
+        let writes = Writes {
+            meanwhile: Some(Box::new(move || fire.cancel())),
+            ..Default::default()
+        };
+        let spawner = Spawner::detached().with_token(token);
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&writes);
+        ctx.spawner = &spawner;
+        let req = Request {
+            staged_skill: crate::skills_run::skill_files(&own).unwrap().files,
+            staged_entry: Some("scripts/run.py".into()),
+            skill_view: Some(".agents/skills/s".into()),
+            ..request(code)
+        };
+        let r = run(&ctx, &req).unwrap();
+        let out = r.render();
+        assert_eq!(writes.asked.lock().unwrap().len(), 1, "{out}");
+        assert_eq!(
+            fs::read_to_string(own.join("references/table.md")).unwrap(),
+            "a\n",
+            "{out}"
+        );
+        assert!(out.contains(super::writeback::RUN_STOPPED), "{out}");
+        assert!(writes.told.lock().unwrap().is_empty(), "{out}");
+    }
+
     /// A plain run is unchanged by skill staging: its code alone, no skill folder in its home and
     /// none at a vault path, whatever a caller put in `skill_view`.
     #[test]
@@ -924,6 +967,54 @@ mod fake {
         assert!(r.timed_out);
         assert!(!rig.vault.join("Reports/a.md").exists());
         assert!(r.render().contains("nothing was written"), "{}", r.render());
+        assert!(approver.told.lock().unwrap().is_empty());
+    }
+
+    /// The run's token fires after its script exited and before the copy-back (a Stop, or a
+    /// caller that went away: `StopOnDrop`): the run writes nothing, though it ended by itself.
+    #[test]
+    fn a_run_stopped_after_its_script_exited_writes_nothing() {
+        use crate::features::scope::{CancelToken, Spawner};
+        struct StopsMeanwhile {
+            token: CancelToken,
+            told: std::sync::Mutex<Vec<String>>,
+        }
+        impl Approver for StopsMeanwhile {
+            fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+                Ok(SecretPairs::default())
+            }
+            fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
+                self.told.lock().unwrap().extend(paths.iter().cloned());
+                Vec::new()
+            }
+            // asked after the script exited, before anything is written
+            fn records_changes(&self) -> bool {
+                self.token.cancel();
+                true
+            }
+        }
+        let rig = Rig::new();
+        fs::create_dir_all(rig.vault.join("Reports")).unwrap();
+        let token = CancelToken::default();
+        let spawner = Spawner::detached().with_token(token.clone());
+        let approver = StopsMeanwhile {
+            token,
+            told: Default::default(),
+        };
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let home = tempfile::tempdir().unwrap();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.path().to_path_buf());
+        ctx.secrets = Some(&approver);
+        ctx.ask = true;
+        ctx.spawner = &spawner;
+        let r = run(
+            &ctx,
+            &writes_request("echo x > Reports/a.md", &["Reports/ rw"]),
+        )
+        .unwrap();
+        assert_eq!(r.exit, Some(0), "the script ended by itself");
+        assert!(!rig.vault.join("Reports/a.md").exists(), "{}", r.render());
         assert!(approver.told.lock().unwrap().is_empty());
     }
 

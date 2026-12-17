@@ -153,6 +153,14 @@ fn an_old_only_in_the_front_matter_names_the_parameters() {
         e.contains("front matter") && e.contains("description"),
         "{e}"
     );
+    // the list is the one table the guard's hints come from: every parameter, the run time too
+    assert!(
+        e.ends_with("use the description, secrets, paths, network or run_timeout parameter"),
+        "{e}"
+    );
+    for (_, param) in crate::skills_store::FRONT_MATTER_PARAMS {
+        assert!(e.contains(param), "{param}: {e}");
+    }
 }
 
 #[test]

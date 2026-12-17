@@ -9,6 +9,7 @@
 //! Tauri-free, free of any feature and of the agent's own types: the session and the socket's
 //! handlers share only this and `secret_request`.
 
+use super::protocol::IpcError;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -117,6 +118,51 @@ pub fn finish_later<Fut>(
             chat.note_late(text);
         }
     });
+}
+
+/// Why a call answered that its run goes on after it. The agent's sentence is the reason, true
+/// for the branch, and what it is to do: wait for the message, never call again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LateWhy {
+    /// The run would not finish inside the time the call has left (no card, or a grant that
+    /// needed none).
+    TooLong,
+    /// The user approved it during the call, with too little time left for it.
+    ApprovedTooLong,
+    /// The run fits, but not with the "Keep these changes?" card it may ask after it.
+    NoRoomToKeep,
+}
+
+impl LateWhy {
+    pub fn answer(self) -> String {
+        let why = match self {
+            LateWhy::TooLong => "This run would not finish inside the time this call has left",
+            LateWhy::ApprovedTooLong => {
+                "The user approved this run, but it would not finish inside the time this call has left"
+            }
+            LateWhy::NoRoomToKeep => {
+                "This run would not leave time in this call to ask the user about its data changes"
+            }
+        };
+        format!("{why}, so it runs now in Writer and you get its output in a message: do not call again.")
+    }
+}
+
+/// What the agent hears when a run that went on after its call has ended, whatever the way it was
+/// decided (the user's late approval, a remembered one, none needed): one text, claiming nothing
+/// about who approved. A run that was stopped says nothing (`None`): Stop stops everything (the
+/// maintainer's decision, 2026-12-17), and the one who stopped it knows. `ran` is the outcome, and
+/// whether the script succeeded with its report.
+pub fn late_run_note(what: &str, ran: Result<(bool, String), IpcError>) -> Option<String> {
+    Some(match ran {
+        Err(e) if crate::pysandbox::app_run::was_stopped(&e) => return None,
+        Ok((succeeded, output)) => format!(
+            "The run of {what} {}. Output:\n{}",
+            if succeeded { "succeeded" } else { "failed" },
+            crate::pysandbox::app_run::capped(&output)
+        ),
+        Err(e) => format!("The run of {what} did not run: {}", e.message),
+    })
 }
 
 /// Room kept below a route's limit when a call that waited decides whether it can still do its
@@ -386,6 +432,59 @@ mod tests {
             t.fetch_add(1, Ordering::SeqCst);
         }));
         assert_eq!(told.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_late_run_is_told_in_one_neutral_text_and_a_stopped_one_says_nothing() {
+        use crate::pysandbox::app_run::{RUN_STOPPED, STOPPED_BEFORE_START};
+        let ok = late_run_note("run_python", Ok((true, "hi".into()))).unwrap();
+        let failed = late_run_note("`s`", Ok((false, "boom".into()))).unwrap();
+        let refused = late_run_note(
+            "run_python",
+            Err(IpcError::new(
+                super::super::protocol::ErrorCode::Unavailable,
+                "no place",
+            )),
+        )
+        .unwrap();
+        assert_eq!(ok, "The run of run_python succeeded. Output:\nhi");
+        assert_eq!(failed, "The run of `s` failed. Output:\nboom");
+        assert_eq!(refused, "The run of run_python did not run: no place");
+        // it claims nobody approved anything: it may have been a remembered grant, or none needed
+        for text in [&ok, &failed, &refused] {
+            assert!(!text.contains("approved"), "{text}");
+        }
+        // Stop stops everything and the one who stopped it knows: nothing is told, whichever way
+        // the stop reached the run
+        for stopped in [RUN_STOPPED, STOPPED_BEFORE_START] {
+            let e = IpcError::new(super::super::protocol::ErrorCode::Unavailable, stopped);
+            assert_eq!(late_run_note("run_python", Err(e)), None);
+        }
+    }
+
+    #[test]
+    fn each_reason_a_run_goes_on_after_its_call_is_its_own_true_sentence() {
+        let all = [
+            LateWhy::TooLong,
+            LateWhy::ApprovedTooLong,
+            LateWhy::NoRoomToKeep,
+        ];
+        let texts: Vec<String> = all.iter().map(|w| w.answer()).collect();
+        for t in &texts {
+            assert!(
+                t.ends_with("so it runs now in Writer and you get its output in a message: do not call again."),
+                "{t}"
+            );
+        }
+        // only a run the user approved in the call says so
+        assert!(texts[1].starts_with("The user approved this run"));
+        assert!(!texts[0].contains("approved") && !texts[2].contains("approved"));
+        // only the keep card is about the data changes
+        assert!(texts[2].contains("data changes") && !texts[0].contains("data changes"));
+        assert_eq!(
+            texts.len(),
+            texts.iter().collect::<std::collections::HashSet<_>>().len()
+        );
     }
 
     /// A sender whose receiver closed learns that nobody took the answer (the session then sends

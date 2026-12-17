@@ -295,9 +295,9 @@ pub(crate) const TIMEOUT: ParamSpec = p(
     "timeout",
     concat!(
         "seconds the script may run, default ",
-        crate::default_timeout_secs!(),
+        crate::pysandbox::default_timeout_secs!(),
         ", at most ",
-        crate::max_timeout_secs!(),
+        crate::pysandbox::max_timeout_secs!(),
         ". ",
         "From the shell, a run that would outlast the shell command's own time limit goes on in Writer and its output comes in a message; with no Writer app to take it, the run is cut at that limit."
     ),

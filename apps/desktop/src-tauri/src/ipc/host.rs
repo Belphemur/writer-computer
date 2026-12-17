@@ -166,6 +166,35 @@ impl ToolRoute {
     }
 }
 
+/// One of a chat's places for a run in flight, held from the run's start to its end. Its token is
+/// what Stop, the chat's end, its window and its vault fire; dropping the lease gives the place
+/// back, however the run ended (it answered, failed, was stopped or its caller went away).
+pub struct RunLease {
+    pub token: crate::features::scope::CancelToken,
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl RunLease {
+    /// A lease on `token`; `release` runs once when it is dropped.
+    pub fn new(
+        token: crate::features::scope::CancelToken,
+        release: impl FnOnce() + Send + 'static,
+    ) -> RunLease {
+        RunLease {
+            token,
+            release: Some(Box::new(release)),
+        }
+    }
+}
+
+impl Drop for RunLease {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
 /// What the socket's commands may do to one chat: nothing that carries a value.
 pub trait ChatHandle: Send + Sync {
     /// The chat's id, as the card in its pane knows it: what a ticket for a skill write or run is
@@ -217,12 +246,14 @@ pub trait ChatHandle: Send + Sync {
     /// card disappears, a later answer is refused as unknown and no note is queued. The default
     /// does nothing.
     fn expire_run_card(&self, _request_id: &str) {}
-    /// The chat's token for the runs it asks for, fired when the chat ends (closed, its window
-    /// closed, its vault left): a run of the chat is made a child of it (`app_run::run_in_app`), so
-    /// it is killed then, and refused once it has fired. `None`: a chat with no such end (a test
-    /// double); its runs end with their call or the Python feature.
-    fn run_token(&self) -> Option<crate::features::scope::CancelToken> {
-        None
+    /// A place for one run of this chat (a Python run, a skill's script), asked at its start and
+    /// held to its end ([`RunLease`]): the token the chat's Stop, end, window and vault stop it by
+    /// (a run whose chat already ended is refused), and one of the chat's few places at once
+    /// ([`crate::agent::live_runs::MAX_RUNS_IN_FLIGHT`]; the refusal is a sentence the agent can
+    /// act on). `None`: a chat with no such end (a test double); its runs end with their call or
+    /// the Python feature.
+    fn begin_run(&self) -> Result<Option<RunLease>, String> {
+        Ok(None)
     }
     /// How long a call waits on a card of this chat: [`super::CARD_WAIT`]; a test host shortens it.
     fn card_wait(&self) -> std::time::Duration {
