@@ -20,7 +20,9 @@ import {
 import { formatDuration, segmentBlocks } from "@features/agent/web/lib/timeline";
 import { shortModelName } from "@features/agent/web/lib/model-label";
 import {
-  listedBlocks,
+  listedParts,
+  listedRows,
+  shownSummary,
   reportCut,
   subagentActivity,
   subagentCounts,
@@ -28,7 +30,6 @@ import {
   subagentIcon,
   subagentLabel,
   subagentModel,
-  subagentSummary,
   subagentTask,
   subagentWaiting,
   trayRuns,
@@ -105,10 +106,11 @@ function TrayLine({
   const label = subagentLabel(run);
   const task = subagentTask(run) || label;
   const elapsed = subagentElapsed(run, now);
-  // an ended run's report, first in its open line (none while it works)
-  const report = running ? "" : subagentSummary(run);
-  const listed = listedBlocks(run.children, [report]);
-  const tools = subagentCounts(run.children, [report]).toolCalls;
+  // an ended run's report, first in its open line (none while it works); the rows and the count
+  // are the transcript card's ([`listedParts`])
+  const report = shownSummary(run);
+  const listed = listedRows(listedParts(run));
+  const tools = subagentCounts(listed).toolCalls;
   const model = subagentModel(run);
   const waiting = running && subagentWaiting(run);
   const activity = waiting ? "Waiting for permission" : running ? subagentActivity(run) : "";

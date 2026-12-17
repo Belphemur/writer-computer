@@ -10,7 +10,9 @@ import {
 import { segmentBlocks, formatDuration, type Segment } from "@features/agent/web/lib/timeline";
 import { shortModelName } from "@features/agent/web/lib/model-label";
 import {
-  listedBlocks,
+  listedParts,
+  listedRows,
+  shownSummary,
   REPORT_CUT_TEXT,
   reportCut,
   subagentCounts,
@@ -19,9 +21,7 @@ import {
   subagentLabel,
   subagentStartWord,
   subagentModel,
-  runParts,
   subagentState,
-  subagentSummary,
   subagentTask,
   type SubagentSegmentData,
   type SubagentState,
@@ -269,19 +269,14 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
   const label = subagentLabel(run);
   const task = subagentTask(run);
   // the report of the latest run; while it works again the earlier ones are at their dividers
-  const summary = running ? "" : subagentSummary(run);
+  const summary = shownSummary(run);
   const model = subagentModel(run);
-  // the reports shown with the rows: the summary and each earlier run's at its divider
-  const shown = [summary, ...(run.meta?.resumes ?? []).map((r) => r.report ?? "")];
-  const counts = subagentCounts(run.children, shown);
-  // cut at the restarts first (`resumes[].at` counts every block), then each part's listed rows
-  const parts = runParts(run).map((part) => ({
-    ...part,
-    blocks: listedBlocks(part.blocks, shown),
-  }));
+  const parts = listedParts(run);
+  const counts = subagentCounts(listedRows(parts));
   // nothing to open onto: no rows and no divider (a run that only handed back says nothing more
-  // under its report; one with no report says so)
+  // under its report, and its header is no toggle; one with no report says so)
   const empty = parts.every((p) => p.blocks.length === 0 && !p.resume);
+  const opens = !(empty && summary);
   return (
     <section
       data-agent-subagent={run.id}
@@ -292,10 +287,10 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
     >
       <button
         type="button"
-        aria-expanded={open}
-        aria-controls={bodyId}
-        onClick={() => setOpen(!open)}
-        className="flex w-full flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--item-hover-bg)]"
+        aria-expanded={opens ? open : undefined}
+        aria-controls={opens ? bodyId : undefined}
+        onClick={opens ? () => setOpen(!open) : undefined}
+        className={`flex w-full flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left ${opens ? "hover:bg-[var(--item-hover-bg)]" : ""}`}
       >
         <span className="flex w-full items-center gap-1.5 text-[12.5px]">
           <Ico
@@ -328,7 +323,7 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
             {elapsed !== null && (
               <span data-agent-subagent-elapsed>· {formatDuration(elapsed)}</span>
             )}
-            <Ico icon={open ? ArrowDown01Icon : ArrowRight01Icon} />
+            {opens && <Ico icon={open ? ArrowDown01Icon : ArrowRight01Icon} />}
           </span>
         </span>
         {task && (
@@ -357,7 +352,7 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
         />
       )}
       {/* a run that did nothing but hand its report back has nothing more to open onto */}
-      {open && !(empty && summary) && (
+      {open && opens && (
         <div id={bodyId} className="space-y-1 border-t border-[var(--line-subtler)] px-2 py-1.5">
           {empty ? (
             <p className="text-[12px] text-text-muted">No activity recorded.</p>

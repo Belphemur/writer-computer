@@ -12,6 +12,7 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 
 import { Transcript } from "@features/agent/web/components/transcript";
 import { SubagentTray } from "@features/agent/web/components/subagent-tray";
+import { renderFinishedParts } from "@features/agent/web/components/assistant-text";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
 import {
   emptyMeta,
@@ -25,6 +26,8 @@ import { appendUserTurn, createChat, reduceEvents } from "@features/agent/web/li
 import { selectionMarkdown } from "@features/agent/web/lib/selection-markdown";
 import {
   MAX_SUBAGENT_SUMMARY_CHARS,
+  listedParts,
+  listedRows,
   splitRuns,
   subagentCounts,
   subagentSummary,
@@ -225,7 +228,7 @@ describe("a run's hand-back call", () => {
   it("is not listed among the run's rows nor counted once it delivered", async () => {
     const chat = chatOf(runEvents());
     const run = splitRuns(chat.turns[0]!).runs.get("a1")!;
-    expect(subagentCounts(run.children, [subagentSummary(run)]).toolCalls).toBe(1);
+    expect(subagentCounts(listedRows(listedParts(run))).toolCalls).toBe(1);
     await mount(chat);
     expect($("[data-agent-subagent-counts]", card())!.textContent).toBe(
       "1 tool call · 1 file read · 0 edits",
@@ -275,6 +278,23 @@ describe("a run's hand-back call", () => {
     expect(order).toEqual(["row", "divider", "row"]);
   });
 
+  it("a run that only handed back, once, has a header that is no toggle", async () => {
+    await mount(
+      chatOf([
+        started("a1", LAUNCH, null),
+        status("running"),
+        started("h1", HANDBACK, "a1"),
+        finished("h1"),
+        status("completed", "done"),
+      ]),
+    );
+    const head = $("[data-agent-subagent] > button")!;
+    expect(head.hasAttribute("aria-expanded")).toBe(false);
+    expect(head.hasAttribute("aria-controls")).toBe(false);
+    act(() => head.click());
+    expect([...card().children]).toHaveLength(2); // the header and the report
+  });
+
   it("a run that only handed back, twice, keeps its divider and earlier report and says no 'No activity'", async () => {
     const chat = chatOf([
       started("a1", LAUNCH, null),
@@ -303,6 +323,48 @@ describe("a run's hand-back call", () => {
     act(() => $("[data-agent-tray-run] > button")!.click());
     act(() => $("[data-agent-tray-body] [data-agent-group] > button")!.click());
     expect($$("[data-agent-tray-body] [data-agent-tool]")).toHaveLength(1);
+  });
+});
+
+describe("the tray and the card list and count a run's calls alike", () => {
+  it("a run working again: the earlier run's delivered hand-back is in neither", async () => {
+    const chat = chatOf([
+      ...runEvents({ report: "first" }),
+      status("running"),
+      started("r2", READ, "a1"),
+      { type: "tool-call-input", toolCallId: "r2", input: { file_path: "/vault/b.md" } },
+    ]);
+    await mount(chat);
+    expect(card().getAttribute("data-state")).toBe("running");
+    expect($("[data-agent-subagent-counts]", card())!.textContent).toContain("2 tool calls");
+    act(() => root.render(<SubagentTray chat={chat} />));
+    expect($("[data-agent-tray-tools]")!.textContent).toBe("2 tools");
+    act(() => $("[data-agent-tray-run] > button")!.click());
+    const body = $("[data-agent-tray-body]")!;
+    for (const g of $$("[data-agent-group] > button", body))
+      if (g.getAttribute("aria-expanded") === "false") act(() => g.click());
+    const rows = $$("[data-agent-tool]", body).map((r) => r.textContent ?? "");
+    expect(rows).toHaveLength(2);
+    expect(rows.join()).not.toContain(HANDBACK);
+  });
+
+  it("a report-less first run keeps its hand-back row though a later run has a report", async () => {
+    const chat = chatOf([
+      ...runEvents({ report: null }),
+      status("running"),
+      started("r2", READ, "a1"),
+      finished("r2"),
+      started("h2", HANDBACK, "a1"),
+      finished("h2"),
+      status("completed", "second"),
+    ]);
+    await mount(chat);
+    // r1, h1 (run 1 has no report: its hand-back is its trace), r2; h2 is the report's
+    expect($("[data-agent-subagent-counts]", card())!.textContent).toContain("3 tool calls");
+    openAll();
+    const rows = $$("[data-agent-tool]", card()).map((r) => r.textContent ?? "");
+    expect(rows).toHaveLength(3);
+    expect(rows.filter((r) => r.includes(HANDBACK))).toHaveLength(1);
   });
 });
 
@@ -384,6 +446,24 @@ describe("an earlier run's report at its divider", () => {
     expect(earlier.className).toBe(top.className);
     expect(earlier.closest("[data-agent-subagent-report]")).not.toBeNull();
     expect(earlier.querySelector("strong")!.textContent).toBe("first");
+  });
+});
+
+describe("the render cache of a report", () => {
+  it("renders again when the same owner holds a new text, never the stale one", async () => {
+    const owner = {};
+    expect(renderFinishedParts(owner, "**one**").join("")).toContain("<strong");
+    const again = renderFinishedParts(owner, "*two*").join("");
+    expect(again).toContain("two");
+    expect(again).not.toContain("one");
+    // and in the component: the same owner, a changed text
+    const { SubagentReport } = await import("@features/agent/web/components/subagent-card");
+    const el = (text: string) => (
+      <SubagentReport text={text} owner={owner} cut={false} dataAttr="data-r" className="" />
+    );
+    act(() => root.render(el("first text")));
+    act(() => root.render(el("second text")));
+    expect($("[data-r]")!.textContent!.trim()).toBe("second text");
   });
 });
 

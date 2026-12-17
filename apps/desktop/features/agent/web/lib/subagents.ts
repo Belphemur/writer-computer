@@ -97,34 +97,30 @@ export const subagentModel = (run: SubagentSegmentData): string | null =>
 export const subagentWaiting = (run: SubagentSegmentData): boolean =>
   run.children.some((b) => b.kind === "tool" && b.status === "waiting");
 
-/** A block the run's rows list and its counts count: every block but a hand-back call that
- *  delivered while the run has a report to show in its place (`reported`: the card at the top of
- *  the block, an earlier run's at its divider). A hand-back that failed, was rejected or still
- *  runs delivered nothing yet, and one of a run with no report is its only trace: both listed.
- *  The one rule of the rows (the card, the tray) and the counts. */
+/** A block the rows list and the counts count: every block but a hand-back call that delivered
+ *  while its own run (its part, [`listedParts`]) has a report to show in its place (`reported`:
+ *  the card at the top of the block, an earlier run's at its divider). A hand-back that failed,
+ *  was rejected or still runs delivered nothing yet, and one of a run with no report is its only
+ *  trace: both listed. The one rule of the rows (the card, the tray) and the counts. */
 export const isListed = (b: Block, reported: boolean): boolean =>
   !(reported && b.kind === "tool" && b.status === "ok" && isHandback(b));
 
-/** The blocks of a run (or a part of one) that its rows list ([`isListed`]), given the `reports`
- *  shown with them; less a text block that is one of those reports (the sub-agent's closing text
- *  is its report: not shown twice). */
-export function listedBlocks(blocks: readonly Block[], reports: readonly string[]): Block[] {
-  const shown = new Set(reports.map((r) => r.trim()).filter(Boolean));
-  const reported = shown.size > 0;
+/** The blocks of one part of a run that its rows list ([`isListed`]), given the `report` shown
+ *  in its place; less a text block equal to it (the sub-agent's closing text is its report: not
+ *  shown twice). */
+function listedBlocks(blocks: readonly Block[], report: string): Block[] {
+  const shown = report.trim();
   return blocks.filter(
-    (b) => isListed(b, reported) && !(b.kind === "text" && shown.has(b.text.trim())),
+    (b) => isListed(b, shown !== "") && !(b.kind === "text" && b.text.trim() === shown),
   );
 }
 
 export type SubagentCounts = { toolCalls: number; filesRead: number; edits: number };
 
-/** Tool calls the sub-agent made, distinct files it read, edit-kind calls; the listed ones only
- *  ([`listedBlocks`], with the `reports` shown beside them). */
-export function subagentCounts(
-  children: readonly Block[],
-  reports: readonly string[] = [],
-): SubagentCounts {
-  const tools = listedBlocks(children, reports).filter((b): b is ToolBlock => b.kind === "tool");
+/** Tool calls, distinct files read and edit-kind calls among `blocks` (a run's listed rows,
+ *  [`listedRows`], for the card and the tray). */
+export function subagentCounts(blocks: readonly Block[]): SubagentCounts {
+  const tools = blocks.filter((b): b is ToolBlock => b.kind === "tool");
   const read = new Set<string>();
   for (const t of tools) {
     if (!readsFile(t)) continue;
@@ -246,6 +242,30 @@ export function runParts(run: SubagentSegmentData): RunPart[] {
   parts.push({ resume, blocks: run.children.slice(from) });
   return parts;
 }
+
+/** The report a run shows at the top of its block and its tray line: the latest run's, none while
+ *  it works again (the earlier ones are at their dividers). */
+export const shownSummary = (run: SubagentSegmentData): string =>
+  subagentState(run) === "running" ? "" : subagentSummary(run);
+
+/** A part of a run with the report shown in its place and the rows it lists. */
+export type ListedPart = RunPart & { report: string };
+
+/** The run's parts as the card and the tray show them, the one source of their rows and counts:
+ *  cut at the restarts first (`resumes[].at` counts every block), then each part listed against
+ *  its own report: an earlier part's is the next part's `resume.report` (at its divider), the
+ *  last part's the shown summary ([`shownSummary`]). */
+export function listedParts(run: SubagentSegmentData): ListedPart[] {
+  const parts = runParts(run);
+  const summary = shownSummary(run);
+  return parts.map((part, i) => {
+    const report = i + 1 < parts.length ? (parts[i + 1]!.resume?.report ?? "") : summary;
+    return { ...part, report, blocks: listedBlocks(part.blocks, report) };
+  });
+}
+
+/** Every listed row of a run, in order ([`listedParts`] without the dividers). */
+export const listedRows = (parts: readonly ListedPart[]): Block[] => parts.flatMap((p) => p.blocks);
 
 const stringOf = (v: unknown): string => (typeof v === "string" ? v : "");
 
