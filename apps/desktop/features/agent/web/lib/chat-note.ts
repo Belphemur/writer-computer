@@ -9,6 +9,13 @@
  */
 import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
+import {
+  truncate,
+  writerCommandOf,
+  writerCommandSpec,
+  type WriterCommandSpec,
+  type WriterShow,
+} from "./tool-kinds";
 import { parse as parseYaml } from "yaml";
 import { embedLine } from "@/lib/attachments";
 import { keptReport } from "./subagents";
@@ -130,6 +137,9 @@ export type ChatNoteTool = {
   /** A call of another server's tool named like Writer's (ADR 2026-12-15): it stays someone
    *  else's when the note is read back. Absent on Writer's own calls and every other tool. */
   foreign?: true;
+  /** A shell call the backend read as a bare `writer <command>` (ADR 2026-12-16): a reopened chat
+   *  shows the same Writer row. Its arguments capped field by field (`capWriterArgs`). */
+  writerCommand?: { command: string; input: unknown; streamed: string[]; vault?: string };
 };
 
 export type ChatNoteAsk = {
@@ -390,6 +400,35 @@ function parseHeaderTime(s: string): number {
 /** JSON that is safe inside an HTML comment: `<` and `>` become unicode escapes. */
 function commentJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+/** The longest a text argument of a Writer call is kept in the note, by budget: a cut value ends
+ *  with "…" (the cut mark). */
+const WRITER_FIELD_CAPS = [200, 60, 20];
+
+/** The show kinds a Writer row turns into a link: a cut value would link to another file. */
+const LINK_SHOWS: ReadonlySet<WriterShow> = new Set(["path", "note"]);
+
+/** A Writer call's arguments for the note: whole when they fit; else each text value capped in
+ *  place, so the record keeps its fields and a reopened row shows them (ADR 2026-12-16). A value
+ *  the row links (a path, a note: `spec`'s show kinds) is never cut, since a cut one would link
+ *  elsewhere; `capToolInput` (no fields, so no link) when even the smallest cap leaves it over
+ *  the budget. */
+export function capWriterArgs(input: unknown, spec: WriterCommandSpec | undefined): unknown {
+  const rec = input && typeof input === "object" && !Array.isArray(input) ? input : null;
+  if (!rec) return capToolInput(input);
+  if ((JSON.stringify(rec) ?? "").length <= MAX_TOOL_INPUT_CHARS) return rec;
+  const links = new Set(spec?.params.filter((p) => LINK_SHOWS.has(p.show)).map((p) => p.name));
+  for (const max of WRITER_FIELD_CAPS) {
+    const capped = Object.fromEntries(
+      Object.entries(rec).map(([k, v]) => [
+        k,
+        typeof v === "string" && !links.has(k) ? truncate(v, max) : v,
+      ]),
+    );
+    if ((JSON.stringify(capped) ?? "").length <= MAX_TOOL_INPUT_CHARS) return capped;
+  }
+  return capToolInput(input);
 }
 
 export function capToolInput(input: unknown): unknown {
@@ -790,7 +829,22 @@ export function foldAssistantEvents(
       }
       case "tool-call-input": {
         const t = tools.get(ev.toolCallId);
-        if (t) t.input = capToolInput(ev.input);
+        if (!t) break;
+        // a Writer tool's own input; a shell call's Writer arguments are its `writerCommand`
+        const writer = writerCommandOf(t);
+        t.input =
+          writer !== undefined
+            ? capWriterArgs(ev.input, writerCommandSpec(writer))
+            : capToolInput(ev.input);
+        if (ev.writerCommand) {
+          const { command, input, streamed, vault } = ev.writerCommand;
+          t.writerCommand = {
+            command,
+            input: capWriterArgs(input, writerCommandSpec(command)),
+            streamed,
+            ...(vault ? { vault } : {}),
+          };
+        }
         break;
       }
       case "tool-call-finished": {

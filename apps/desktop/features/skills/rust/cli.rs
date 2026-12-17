@@ -20,7 +20,8 @@ use crate::agent::skills;
 use crate::cli::args::Args;
 use crate::cli::cmd_app::{call_app, with_agent_call};
 use crate::cli::registry::{
-    cmd, p, pj, pv, reqs, reqv, CommandSpec, ParamSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS,
+    cmd, p, pj, pv, reqs, reqv, row, CommandSpec, Kind, ParamSpec, Show, NO_FLAGS, NO_FORMATS,
+    NO_PARAMS,
 };
 use crate::cli::{CliError, Ctx, Env};
 use crate::skills_spec::Severity;
@@ -37,15 +38,24 @@ const FILES: ParamSpec = pj(
     "files",
     "JSON object of the other files: a path under scripts/, references/ or assets/ to its whole text",
 );
-const SECRETS: ParamSpec = p(
-    "secrets",
-    "names of the secrets the script needs, separated by spaces, like JIRA_TOKEN: names only, never a value (the user types the values in Writer)",
-);
+const SECRETS: ParamSpec = ParamSpec {
+    show: Some(Show::SecretName),
+    ..p(
+        "secrets",
+        "names of the secrets the script needs, separated by spaces, like JIRA_TOKEN: names only, never a value (the user types the values in Writer)",
+    )
+};
 
-const PATHS: ParamSpec = p(
+/// A skill's instructions: Markdown.
+const MARKDOWN: Option<Show> = Some(Show::Code(Some("md")));
+
+const PATHS: ParamSpec = ParamSpec {
+    show: Some(Show::List),
+    ..p(
     "paths",
     "folders of the user's home folder the script reads, one per line: the narrowest, like ~/.aws or ~/.aws/config, read-only unless the tool must write (add ` rw`). The user chooses on the card what is kept; never ~/.ssh or credential files (keys are secrets)",
-);
+)
+};
 
 const NETWORK: ParamSpec = p(
     "network",
@@ -68,7 +78,10 @@ const RUN_TIMEOUT: ParamSpec = p(
 const CREATE_PARAMS: &[ParamSpec] = &[
     reqv("name", "the skill's name: lowercase letters, digits and single hyphens; it is the folder name"),
     reqv("description", "what the skill does and when to use it, at most 1024 characters: the line agents pick skills by"),
-    reqs("body", "the instructions (Markdown): when and how to run the script, short"),
+    ParamSpec {
+        show: MARKDOWN,
+        ..reqs("body", "the instructions (Markdown): when and how to run the script, short")
+    },
     PLACE,
     FILES,
     SECRETS,
@@ -82,7 +95,8 @@ const RUN_PARAMS: &[ParamSpec] = &[
     reqv("script", "a Python file under that skill's scripts/, like scripts/run.py"),
     pj("args", "JSON list of strings: the script's command-line arguments, like [\"--dry-run\"]"),
     p("place", "vault, global or the project's folder, only when the skill's name is in more than one place"),
-    p("files", "vault files the script reads, only on a machine with no copy-on-write vault (the answer says so); otherwise the script starts at the vault root and sees all of it, so name nothing. Relative to the vault root, never your working directory (../ is refused)"),
+    ParamSpec { show: Some(Show::List), ..p("files", "vault files the script reads, only on a machine with no copy-on-write vault (the answer says so); otherwise the script starts at the vault root and sees all of it, so name nothing. Relative to the vault root, never your working directory (../ is refused)") },
+
 ];
 
 /// Does the list served in `env` offer `code` (ADR 2026-12-16, section 3): the route of the one
@@ -142,16 +156,25 @@ const UPDATE_PARAMS: &[ParamSpec] = &[
         "the new description; left as it is when absent",
     ),
     // verbatim, not the standard-input one: that is `code`'s, as on `run_python`
-    pv("body", "the new instructions; left as they are when absent"),
+    ParamSpec {
+        show: MARKDOWN,
+        ..pv("body", "the new instructions; left as they are when absent")
+    },
     FILES,
-    p(
-        "secrets",
-        "the new list of secret names, replacing the old; left as it is when absent",
-    ),
-    p(
-        "paths",
-        "the new list of home folders, replacing the old; left as it is when absent. The user chooses on the card what is kept",
-    ),
+    ParamSpec {
+        show: Some(Show::SecretName),
+        ..p(
+            "secrets",
+            "the new list of secret names, replacing the old; left as it is when absent",
+        )
+    },
+    ParamSpec {
+        show: Some(Show::List),
+        ..p(
+            "paths",
+            "the new list of home folders, replacing the old; left as it is when absent. The user chooses on the card what is kept",
+        )
+    },
     NETWORK,
     RUN_TIMEOUT,
     CODE,
@@ -172,6 +195,7 @@ fn partial_note(env: &Env) -> String {
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        row: row(Kind::Other, "Listed skills", "Listing skills"),
         ..cmd!(
             "skill_list",
             "Skills",
@@ -190,6 +214,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         // only the agent's MCP server serves them: a shell is refused (the approval is a card in
         // the chat that owns the server)
         agent_only: true,
+        row: row(Kind::Edit, "Created skill", "Creating skill").titled(&["name"]).counted("skill", "skills"),
         ..cmd!(
             "skill_create",
             "Skills",
@@ -209,6 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         // the chat that owns the server)
         agent_only: true,
         note: Some(partial_note),
+        row: row(Kind::Edit, "Updated skill", "Updating skill").titled(&["name"]).counted("skill", "skills").reports(),
         ..cmd!(
             "skill_update",
             "Skills",
@@ -227,6 +253,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         // only the agent's MCP server serves them: a shell is refused (the approval is a card in
         // the chat that owns the server)
         agent_only: true,
+        row: row(Kind::Execute, "Ran skill", "Running skill").titled(&["skill", "script"]).counted("skill run", "skill runs").reports(),
         ..cmd!(
             "skill_run",
             "Skills",
@@ -307,10 +334,23 @@ fn write_tool(ctx: &Ctx, args: &Args, tool: &str) -> Result<String, CliError> {
     } else {
         WRITE_KEYS
     };
-    match from_app(ctx, "skills:write", forwarded(Some(tool), args, keys))? {
-        Reply::Outcome(o) => Ok(o.render(None)),
+    // a write answers its outcome, a line, or the report of an update's script that failed
+    answered(from_app(
+        ctx,
+        "skills:write",
+        forwarded(Some(tool), args, keys),
+    )?)
+}
+
+/// The text of the app's answer, a failed one as a failed tool call (`Reply::rendered`, the one
+/// rendering: a run's report ends with the app's marker, a failed one too).
+fn answered(reply: Reply) -> Result<String, CliError> {
+    match reply {
         Reply::Said { ok, text } => said(ok, text),
-        Reply::Ran { .. } => Err(CliError::fail("Writer answered a write with a run")),
+        reply => match reply.rendered() {
+            (true, text) => Ok(text),
+            (false, text) => Err(CliError::fail(text)),
+        },
     }
 }
 
@@ -336,18 +376,8 @@ fn skill_update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliEr
 /// side only forwards the call and renders the answer.
 fn skill_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let map = forwarded(None, args, RUN_KEYS);
-    match from_app(ctx, "skills:run", map)? {
-        Reply::Said { ok, text } => said(ok, text),
-        reply => {
-            let (ok, text) = reply.rendered();
-            // a failed script is a failed tool call: the whole report is the error text
-            if ok {
-                Ok(text)
-            } else {
-                Err(CliError::fail(text))
-            }
-        }
-    }
+    // a failed script is a failed tool call: the whole report is the error text
+    answered(from_app(ctx, "skills:run", map)?)
 }
 
 fn skill_list(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {

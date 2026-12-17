@@ -8,7 +8,7 @@ import { createElement, useEffect, useState, type ComponentType } from "react";
 import { defineFeature } from "@/lib/features/registry";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
 import manifest from "../feature.json";
-import { parseOutcome } from "./lib/outcome";
+import { outcomeFacts, outcomeLineOf, parseOutcome } from "./lib/outcome";
 
 export const SKILLS_SECTION_ID = "skills";
 
@@ -60,6 +60,8 @@ export default defineFeature({
           return o?.status === "review" ? (o.reviewId ?? null) : null;
         },
         waitingLabel: "Waiting for your review",
+        // the `writer-skill` line ends every skill tool's result: the row hides it, shows its facts
+        resultMarker: { lineOf: outcomeLineOf, facts: outcomeFacts },
       },
     ],
   },

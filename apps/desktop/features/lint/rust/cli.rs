@@ -7,7 +7,7 @@
 
 use crate::cli::args::Args;
 use crate::cli::format::json_pretty;
-use crate::cli::registry::{cmd, p, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH};
+use crate::cli::registry::{cmd, p, words, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH};
 use crate::cli::{CliError, Ctx, Target};
 use crate::config;
 use crate::lint::{self, rules, Finding, FixScope, Options};
@@ -21,6 +21,7 @@ const RULES_HELP: &str = "rule ids to run, e.g. MD009,MD012; default the rules o
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        row: words("Checked formatting of", "Checking formatting of"),
         ..cmd!(
             "lint",
             GROUP,
@@ -35,6 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Fixed formatting of", "Fixing formatting of"),
         ..cmd!(
             "lint:fix",
             GROUP,

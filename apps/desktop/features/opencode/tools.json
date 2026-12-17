@@ -20,7 +20,8 @@
       "present": "Running",
       "noun": ["command", "commands"],
       "args": {
-        "primary": ["command"]
+        "primary": ["command"],
+        "inert": ["description", "timeout"]
       }
     },
     {

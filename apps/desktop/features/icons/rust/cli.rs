@@ -4,13 +4,14 @@
 //! (`cli::feature_off`) answers "turned off" while `features.icons.enabled` is false.
 
 use crate::cli::cmd_icons;
-use crate::cli::registry::{cmd, p, req, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH};
+use crate::cli::registry::{cmd, p, req, words, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH};
 
 const FEATURE: Option<&str> = Some("icons");
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        row: words("Set icon of", "Setting icon of").titled(&["file", "path", "icon"]),
         ..cmd!(
             "icon:set",
             "Icons",
@@ -30,6 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Looked up icon of", "Looking up icon of"),
         ..cmd!(
             "icon:get",
             "Icons",
@@ -44,6 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Removed icon of", "Removing icon of"),
         ..cmd!(
             "icon:remove",
             "Icons",

@@ -7,7 +7,7 @@
 use crate::cli::args::Args;
 use crate::cli::cmd_app;
 use crate::cli::format::json_pretty;
-use crate::cli::registry::{cmd, p, CommandSpec, NO_FLAGS, PATH};
+use crate::cli::registry::{cmd, p, words, CommandSpec, NO_FLAGS, PATH};
 use crate::cli::{CliError, Ctx};
 use crate::config;
 use crate::git::history::{self, Against, FileDiff};
@@ -22,6 +22,7 @@ const GROUP: &str = "Git";
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        row: words("Checked version history", "Checking version history"),
         ..cmd!(
             "git:status",
             GROUP,
@@ -36,6 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Listed versions of", "Listing versions of"),
         ..cmd!(
             "git:log",
             GROUP,
@@ -54,6 +56,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Compared versions of", "Comparing versions of"),
         ..cmd!(
             "git:diff",
             GROUP,
@@ -73,6 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Showed a version of", "Showing a version of"),
         ..cmd!(
             "git:show",
             GROUP,
@@ -87,6 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Restored a version of", "Restoring a version of"),
         ..cmd!(
             "git:restore",
             GROUP,
@@ -101,6 +106,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        // without a remote it only saves a version: words true for both outcomes
+        row: words("Ran version history sync", "Running version history sync"),
         ..cmd!(
             "git:sync",
             GROUP,
@@ -115,6 +122,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Resolved a conflict in", "Resolving a conflict in"),
         ..cmd!(
             "git:resolve",
             GROUP,
@@ -129,6 +137,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Saved a version", "Saving a version"),
         ..cmd!(
             "git:commit",
             GROUP,

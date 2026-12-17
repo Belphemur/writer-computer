@@ -4,13 +4,14 @@
 //! one gate (`cli::feature_off`) answers "turned off" while `features.agent.enabled` is false.
 
 use crate::cli::cmd_project;
-use crate::cli::registry::{cmd, req, CommandSpec, NO_FLAGS, NO_FORMATS};
+use crate::cli::registry::{cmd, req, words, CommandSpec, NO_FLAGS, NO_FORMATS};
 
 const FEATURE: Option<&str> = Some("agent");
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        row: words("Archived project", "Archiving project"),
         ..cmd!(
             "project:archive",
             "Agent",
@@ -25,6 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Unarchived project", "Unarchiving project"),
         ..cmd!(
             "project:unarchive",
             "Agent",

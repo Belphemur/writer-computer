@@ -358,6 +358,13 @@ pub(super) struct Segment {
     pub word_live: Vec<bool>,
     /// The command's redirections, in order ([`Mode::Gate`] only; empty otherwise).
     pub redirects: Vec<Redirection>,
+    /// A word the shell rewrites before the program sees it, beyond [`Segment::word_live`]: an
+    /// unquoted backslash escape, an unquoted `~` (bash's home folder at a word's start, after its
+    /// first `=` or after a `:`; anywhere else zsh may still read it), zsh's `^` glob and `==` (a
+    /// word-initial `=` after a key). Only the Writer call recogniser asks it
+    /// (`shell_writer::classify`): the words it shows must be the words that run. The other
+    /// readers keep their own handling of these (the gate resolves `~/` through the home folder).
+    pub rewritten: bool,
 }
 
 /// The characters recorded in [`Segment::live`]: expansion (`$`), input redirection and comment
@@ -402,6 +409,8 @@ struct Scanner {
     spans: Vec<(usize, usize)>,
     word_live: Vec<bool>,
     redirects: Vec<Redirection>,
+    /// [`Segment::rewritten`] of the segment being read.
+    rewritten: bool,
     cur: String,
     cur_live: bool,
     in_word: bool,
@@ -478,6 +487,7 @@ impl Scanner {
                 spans: std::mem::take(&mut self.spans),
                 word_live: std::mem::take(&mut self.word_live),
                 redirects: std::mem::take(&mut self.redirects),
+                rewritten: std::mem::take(&mut self.rewritten),
             });
         }
     }
@@ -679,6 +689,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
         spans: Vec::new(),
         word_live: Vec::new(),
         redirects: Vec::new(),
+        rewritten: false,
         cur: String::new(),
         cur_live: false,
         in_word: false,
@@ -742,10 +753,13 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                     }
                 }
             }
-            '\\' => match cur.next() {
-                Some('\n') | None => {}
-                Some(n) => s.push_char(n, start),
-            },
+            '\\' => {
+                s.rewritten = true;
+                match cur.next() {
+                    Some('\n') | None => {}
+                    Some(n) => s.push_char(n, start),
+                }
+            }
             // ANSI-C quoting: a backslash escapes, so `\'` does not end the word. The text is not
             // what it says (`$'\x41'` is `A`), so the word is live
             '$' if cur.peek() == Some('\'') => {
@@ -803,6 +817,10 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 if WORD_LIVE.contains(c) || initial_eq {
                     s.cur_live = true;
                 }
+                // a `~`, zsh's `^`, or `==` (`key==cmd`): see `Segment::rewritten`
+                if c == '~' || c == '^' || (c == '=' && s.in_word && s.cur.ends_with('=')) {
+                    s.rewritten = true;
+                }
                 s.push_char(c, start);
             }
         }
@@ -825,6 +843,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 spans: Vec::new(),
                 word_live: Vec::new(),
                 redirects: Vec::new(),
+                rewritten: s.rewritten,
             }),
         }
     }

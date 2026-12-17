@@ -67,6 +67,7 @@ mod telemetry;
 pub mod terminals;
 pub mod text_diff;
 mod tls;
+pub mod tool_kind;
 #[cfg(desktop)]
 mod updater;
 pub mod url_value;

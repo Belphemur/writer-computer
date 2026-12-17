@@ -1728,9 +1728,7 @@ impl Session {
             *writer_command = g
                 .tool_names
                 .get(tool_call_id)
-                .filter(|t| tools.is_shell(t))
-                .and_then(|t| tools.primary_arg(t, input))
-                .and_then(|text| super::shell_writer::classify(text, launcher.as_deref()));
+                .and_then(|t| super::shell_writer::tag(tools, t, input, launcher.as_deref()));
         }
         // the line that tells the person the shell is the route, pushed right after `init`'s own
         let mut route_notice: Option<AgentEvent> = None;

@@ -1549,3 +1549,101 @@ mod timed_out_tests {
         }
     }
 }
+
+/// The run's result text is one shape with two readers: this renderer and the agent pane's
+/// sections (`features/agent/web/lib/run-report.ts`), pinned by `shared/run-report-vectors.json`.
+#[cfg(test)]
+mod report_vectors {
+    use super::super::writeback::{Kind, WriteReport};
+    use super::Report;
+    use serde::Deserialize;
+    use std::time::Duration;
+
+    #[derive(Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Writes {
+        written: Vec<(String, String)>,
+        refused: Vec<(String, String)>,
+        discarded: Vec<(String, String)>,
+        conflicts: Vec<String>,
+        nothing: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Given {
+        exit: Option<i32>,
+        timed_out: bool,
+        timeout_s: u64,
+        timeout_raise: Option<String>,
+        duration_ms: u64,
+        installed_ms: Option<u64>,
+        stdout: String,
+        stderr: String,
+        cut: u64,
+        hint: Option<String>,
+        notes: Vec<String>,
+        writes: Option<Writes>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        report: Option<Given>,
+        text: String,
+    }
+
+    fn report_of(g: Given) -> Report {
+        Report {
+            exit: g.exit,
+            timed_out: g.timed_out,
+            timeout: Duration::from_secs(g.timeout_s),
+            timeout_raise: g.timeout_raise,
+            duration: Duration::from_millis(g.duration_ms),
+            stdout: g.stdout,
+            stderr: g.stderr,
+            cut: g.cut,
+            installed: g.installed_ms.map(Duration::from_millis),
+            hint: g.hint.map(|h| &*Box::leak(h.into_boxed_str())),
+            writes: g.writes.map(|w| WriteReport {
+                written: w
+                    .written
+                    .into_iter()
+                    .map(|(path, kind)| {
+                        let kind = match kind.as_str() {
+                            "created" => Kind::Created,
+                            "modified" => Kind::Modified,
+                            _ => Kind::Deleted,
+                        };
+                        (path, kind)
+                    })
+                    .collect(),
+                refused: w.refused,
+                discarded: w.discarded,
+                conflicts: w.conflicts,
+                nothing: w.nothing,
+            }),
+            notes: g.notes,
+            root: None,
+        }
+    }
+
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../shared/run-report-vectors.json"))
+            .expect("the vectors are JSON")
+    }
+
+    #[test]
+    fn the_run_report_vectors_are_what_render_writes() {
+        let v = vectors();
+        let cases: Vec<Case> = serde_json::from_value(v["cases"].clone()).expect("cases");
+        let mut rendered = 0;
+        for c in cases {
+            if let Some(given) = c.report {
+                assert_eq!(report_of(given).render(), c.text, "{}", c.name);
+                rendered += 1;
+            }
+        }
+        assert!(rendered >= 8, "{rendered}");
+    }
+}
