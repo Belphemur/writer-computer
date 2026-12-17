@@ -29,6 +29,11 @@ const SAVED_RESULTS_ROW: string = vaultWrite.savedResultsRow;
 export const isSavedResultsRow = (row: { folder: string }): boolean =>
   row.folder === SAVED_RESULTS_ROW;
 
+/** The rows of a card that are part of what is approved: every row but the saved results one,
+ *  which is shown only (what decides the card's buttons, as Rust decides the allowance). */
+export const approvedRows = <T extends { folder: string }>(rows: readonly T[]): T[] =>
+  rows.filter((r) => !isSavedResultsRow(r));
+
 /** The vault-write section of every approval (ADR 2026-12-10): the same words the native dialogs
  *  say (`shared/vault-write-copy.json`, read by `secret_confirm.rs` too). */
 export const VAULT_WRITES_TITLE: string = vaultWrite.title;

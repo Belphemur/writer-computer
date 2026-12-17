@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Runs the program as it is and remembers every policy it was asked to enforce. `named`: the
-/// sandbox it stands for (`landlock`), else `recording`.
+/// sandbox it stands for (`landlock`, which cannot hide), else `recording`.
 #[derive(Default)]
 struct Recording {
     policies: Mutex<Vec<Policy>>,
@@ -22,6 +22,9 @@ impl Sandbox for Recording {
         } else {
             self.named
         }
+    }
+    fn can_hide(&self) -> bool {
+        self.named != "landlock"
     }
     fn check(&self) -> Result<(), String> {
         Ok(())
@@ -198,6 +201,7 @@ fn request(code: &str) -> Request {
         secrets: vec![],
         ignored_vault_lines: Vec::new(),
         agent_results: None,
+        reach_named: false,
         staged_root: None,
         chat_tmp: None,
     }
@@ -235,7 +239,7 @@ mod fake {
 
     /// Claude Code's folder in a fake home: this session's saved results, its transcript, another
     /// session's results and a settings file beside them.
-    fn claude_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(super) fn claude_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let home_dir = tempfile::tempdir().unwrap();
         let home = home_dir.path().canonicalize().unwrap();
         let dir = home.join(".claude/projects/-h-V");
@@ -289,6 +293,17 @@ mod fake {
             .grants
             .iter()
             .all(|g| g.root() != grants::Root::Home));
+        // not there yet but named in `files=`: that input is missing, and the run says so
+        let named = Request {
+            reach_named: true,
+            ..gone.clone()
+        };
+        let r = run(&ctx, &named).unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+        assert_eq!(
+            r.notes,
+            ["this chat's saved tool results are not readable in this run: nothing is saved there yet"]
+        );
         // no home folder known: the run goes on without them and says so
         ctx.home = None;
         let r = run(&ctx, &with).unwrap();
@@ -346,24 +361,26 @@ mod fake {
         }
     }
 
-    /// A socket in the reach beside a folder the user allowed sockets for: the reach is left out,
-    /// never the user's grant, and the run is not refused for it.
+    /// A socket in the reach at the look leaves the reach out, with or without a folder allowed
+    /// sockets (so it never turns on the unix-socket filter of a run that asks nothing); without
+    /// one it is bound.
     #[test]
-    fn a_socket_in_the_reach_beside_a_folder_allowed_sockets_leaves_the_reach_out() {
-        let g = |sockets: bool, has_socket: bool| grants::Grant {
+    fn a_reach_that_holds_a_socket_is_left_out_with_a_note() {
+        let g = |has_socket: bool| grants::Grant {
             line: grants::parse_line("~/a").unwrap(),
             path: PathBuf::from("/h/a"),
             real: "~/a".into(),
             write_pending: false,
-            sockets,
+            sockets: false,
             has_socket,
             file: false,
             hidden: Vec::new(),
+            reach: true,
         };
         let sb = Recording::default();
-        let (kept, why) = crate::pysandbox::run::fit_reach(&sb, &[g(true, true)], g(false, true));
+        let (kept, why) = crate::pysandbox::run::fit_reach(&sb, g(true));
         assert!(kept.is_none() && why.unwrap().contains("socket"));
-        let (kept, why) = crate::pysandbox::run::fit_reach(&sb, &[g(false, false)], g(false, true));
+        let (kept, why) = crate::pysandbox::run::fit_reach(&sb, g(false));
         assert!(kept.is_some() && why.is_none());
     }
 
@@ -421,7 +438,12 @@ mod fake {
         let (_keep, home, results) = claude_home();
         let (sb, find) = (Recording::default(), python_only(&rig));
         let asked = Asked::default();
-        for (online, reach) in [(true, true), (true, false), (false, true)] {
+        for (online, reach, secrets) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
             let mut ctx = rig.context(
                 &sb,
                 &find,
@@ -435,14 +457,20 @@ mod fake {
             ctx.ask = true;
             let req = Request {
                 agent_results: reach.then(|| results.clone()),
+                secrets: if secrets {
+                    vec!["JIRA_TOKEN".into()]
+                } else {
+                    Vec::new()
+                },
                 ..request("echo hi")
             };
             run(&ctx, &req).unwrap();
         }
         let asked = asked.0.lock().unwrap();
+        // a secret sends data out like the network does: the row, offline too
         assert_eq!(
             asked.iter().map(|a| a.0).collect::<Vec<_>>(),
-            [true, false, false]
+            [true, false, false, true]
         );
         assert_eq!(asked[0].1, asked[1].1, "the reach is in no digest");
     }

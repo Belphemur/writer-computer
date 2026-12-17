@@ -12,6 +12,8 @@ Spec `SPECs/opencode-backend-spec.md` section 4.13. They need no model, no login
 
 `python3 -I run.py --work <scratch> --scenarios global --fixtures ..` runs `s38` (when servers start: which first call boots the location, C1 and C9), `s39` (levers that keep a global server off, the names step, risk 10.1 at scale: C2), `s40` (rewrite plus `POST /api/location/reload`, `/connect`, `/disconnect`: C3), `s41` (global agents: C4), `s42` (permission merge: C5), `s43` (pinned scalars and arrays: C6), `s44` (provider lever, `auto`: C7), `s45` (server names with `.`, space, `:`: C8), `s46` (a global plugin: C10). Each writes a small fact file `global-<name>.json` through `gc_helpers.save()`, which scrubs paths, user and host names, ports, ids and the words the Rust fixture check refuses, and aborts if a local detail is left; they sit beside the other fixtures and the same Rust check (`no_fixture_holds_a_name...`) covers them. Claude's twins, K1 and K2, are in `src-tauri/src/agent/fixtures/tools/` (`k01_mcp_list.py`, `k02_disallowed.py`).
 
+`s47_outside_session_folder.py` (C11, the chat's temp folder, ADR 2026-12-17) runs the same way but on its own, recorded with opencode 2.5.1: `OC_WORK=<scratch> OC_FIXTURES=.. python3 -I s47_outside_session_folder.py` writes `global-c11-outside-session-folder.json`, the asks of a file tool and a read-only shell command on a folder outside the session's directory, a link out of it included.
+
 ## After an OpenCode upgrade
 
 1. Refresh the contract and read the diff of what Writer uses:

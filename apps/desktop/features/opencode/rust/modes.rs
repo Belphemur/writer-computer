@@ -130,6 +130,33 @@ pub fn writes_only_temp(edit_action: &str, ask: &Ask<'_>) -> bool {
         })
 }
 
+/// The permission OpenCode asks before a file tool works on a folder outside the session's
+/// directory, its resource that folder followed by `/*` (recorded with 2.5.1,
+/// `fixtures/global-c11-outside-session-folder.json`: before the `edit` of a `write` or an `edit`,
+/// and alone for a `read`; never for a shell command). The path is the call's own, links not
+/// resolved: a call through a link in the folder asks for `<link>/*`.
+pub const EXTERNAL_DIRECTORY: &str = "external_directory";
+
+/// An [`EXTERNAL_DIRECTORY`] ask for the chat's temp folder only (ADR 2026-12-17): every resource
+/// is the folder or a folder in it, with no link on its way there (`chat_tmp::holds`), then `/*`
+/// and no other pattern. The tool's own ask that follows (an edit) is decided by its own rule.
+pub fn reaches_only_temp(ask: &Ask<'_>) -> bool {
+    let Some(temp) = ask.temp else {
+        return false;
+    };
+    ask.action == EXTERNAL_DIRECTORY
+        && !ask.resources.is_empty()
+        && ask.resources.iter().all(|r| {
+            r.strip_suffix("/*").is_some_and(|dir| {
+                let path = Path::new(dir);
+                !dir.contains(['*', '?', '[', '{', '\0'])
+                    && path.is_absolute()
+                    && !dir.split('/').any(|c| c == "..")
+                    && crate::pysandbox::chat_tmp::holds(temp, path)
+            })
+        })
+}
+
 fn in_memory(ask: &Ask<'_>, memory: &Path, resource: &str) -> bool {
     vault_file(ask, resource).is_some_and(|abs| abs != memory && abs.starts_with(memory))
 }
@@ -494,6 +521,7 @@ impl Policy for ModePolicy {
             return false;
         }
         self.reads_only(ask)
+            || reaches_only_temp(ask)
             || self.writer_tool_call(ask)
             || self.codemode_call(ask)
             || self.edit_allowed(ask)
@@ -2061,5 +2089,82 @@ mod tests {
         assert!(!p.auto_allow(&a), "no folder: asks");
         a.temp = Some(&temp);
         assert!(p.auto_allow(&a));
+    }
+
+    /// What a real server asks for the chat's temp folder (C11, `fixtures/global-c11-...`, 2.5.1):
+    /// each recorded ask, on the same layout, is answered `once` with no card, except the two made
+    /// through the link the folder holds to a folder outside, which stay cards.
+    #[cfg(unix)]
+    #[test]
+    fn the_asks_a_real_server_sends_for_the_chats_temp_folder_are_answered_and_a_link_out_is_not() {
+        let p = ModePolicy::new(table());
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().canonicalize().unwrap();
+        let temp = work.join("App Data/chat-tmp/t");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::create_dir_all(work.join("App Data/chat-tmp/outside")).unwrap();
+        std::os::unix::fs::symlink(work.join("App Data/chat-tmp/outside"), temp.join("dir"))
+            .unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/global-c11-outside-session-folder.json"
+        ))
+        .unwrap();
+        let mut seen = 0;
+        for v in fixture["variants"].as_array().unwrap() {
+            for a in v["asks"].as_array().unwrap() {
+                let action = a["action"].as_str().unwrap();
+                let resources: Vec<String> = a["resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        r.as_str()
+                            .unwrap()
+                            .replace("<work>", &work.to_string_lossy())
+                    })
+                    .collect();
+                let through_link = resources.iter().any(|r| r.contains("/t/dir/"));
+                let input = json!({ "command": resources[0] });
+                let mut ask = ask(
+                    Path::new("/vault"),
+                    Asker::Own,
+                    AgentPermissionMode::Manual,
+                    action,
+                    &resources,
+                    Path::new("/vault"),
+                    None,
+                );
+                ask.temp = Some(&temp);
+                ask.input = Some(&input);
+                assert_eq!(
+                    p.auto_allow(&ask),
+                    !through_link,
+                    "{}: {action} {resources:?}",
+                    v["variant"]
+                );
+                // with no temp folder, every one of them is a card
+                ask.temp = None;
+                assert!(!p.auto_allow(&ask), "{action} {resources:?}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 9, "the capture's asks");
+        // the folder ask is for that folder only: beside it, or a pattern inside it, is a card
+        let beside = [format!("{}/*", work.join("App Data/chat-tmp/u").display())];
+        let pattern = [format!("{}/*.txt", temp.display())];
+        let parent = [format!("{}/*", temp.parent().unwrap().display())];
+        for r in [&beside, &pattern, &parent] {
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                AgentPermissionMode::Manual,
+                EXTERNAL_DIRECTORY,
+                r,
+                Path::new("/vault"),
+                None,
+            );
+            a.temp = Some(&temp);
+            assert!(!p.auto_allow(&a), "{r:?}");
+        }
     }
 }

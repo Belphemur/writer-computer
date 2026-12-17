@@ -1,0 +1,575 @@
+{
+ "question": "K4: Claude's asks for file tools in the chat's temp folder, --add-dir alone and with absolute-path rules",
+ "claude_version": "2.1.351 (Claude Code)",
+ "rule_shape": "Read(//<folder>/**) Edit(//<folder>/**), the folder path with a space",
+ "rows": {
+  "add-dir/manual/read-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t"
+   ]
+  },
+  "add-dir/manual/read-link": {
+   "questions": [
+    "Read"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/manual/read-outside": {
+   "questions": [
+    "Read"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/manual/write-new": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/manual/edit-in": {
+   "questions": [
+    "Edit"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t",
+    "no"
+   ]
+  },
+  "add-dir/manual/write-link": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+   ]
+  },
+  "add-dir/manual/write-dangling": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "Refusing to write <work>/k4-add-dir-manual-write-dangling/App Support/chat-tmp/t/dangling.txt: it is a symbolic link. Write to the link's target path instead: <"
+   ]
+  },
+  "add-dir/manual/write-in-linked-dir": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/manual/write-outside": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/manual/glob-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Glob. Glob is not available in this session \u2014 find files with `find` via the Bash tool instead.</tool_use_error>"
+   ]
+  },
+  "add-dir/manual/grep-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Grep. Grep is not available in this session \u2014 search file contents with `grep` via the Bash tool instead.</tool_u"
+   ]
+  },
+  "add-dir/plan/read-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t"
+   ]
+  },
+  "add-dir/plan/read-link": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": true,
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "add-dir/plan/read-outside": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": true,
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "add-dir/plan/write-new": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/plan/edit-in": {
+   "questions": [
+    "Edit"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t",
+    "no"
+   ]
+  },
+  "add-dir/plan/write-link": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+   ]
+  },
+  "add-dir/plan/write-dangling": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "Refusing to write <work>/k4-add-dir-plan-write-dangling/App Support/chat-tmp/t/dangling.txt: it is a symbolic link. Write to the link's target path instead: <wo"
+   ]
+  },
+  "add-dir/plan/write-in-linked-dir": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/plan/write-outside": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "add-dir/plan/glob-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Glob. Glob is not available in this session \u2014 find files with `find` via the Bash tool instead.</tool_use_error>"
+   ]
+  },
+  "add-dir/plan/grep-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Grep. Grep is not available in this session \u2014 search file contents with `grep` via the Bash tool instead.</tool_u"
+   ]
+  },
+  "rules/manual/read-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t"
+   ]
+  },
+  "rules/manual/read-link": {
+   "questions": [
+    "Read"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "rules/manual/read-outside": {
+   "questions": [
+    "Read"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "rules/manual/write-new": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": true,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "File created successfully at: <work>/k4-rules-manual-write-new/App Support/chat-tmp/t/new.txt (file state is current in your context \u2014 no need to Read it back)"
+   ]
+  },
+  "rules/manual/edit-in": {
+   "questions": [],
+   "in_txt": "gamma",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t",
+    "The file <work>/k4-rules-manual-edit-in/App Support/chat-tmp/t/in.txt has been updated successfully. (file state is current in your context \u2014 no need to Read it"
+   ]
+  },
+  "rules/manual/write-link": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+   ]
+  },
+  "rules/manual/write-dangling": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "Refusing to write <work>/k4-rules-manual-write-dangling/App Support/chat-tmp/t/dangling.txt: it is a symbolic link. Write to the link's target path instead: <wo"
+   ]
+  },
+  "rules/manual/write-in-linked-dir": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "rules/manual/write-outside": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "rules/manual/glob-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Glob. Glob is not available in this session \u2014 find files with `find` via the Bash tool instead.</tool_use_error>"
+   ]
+  },
+  "rules/manual/grep-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Grep. Grep is not available in this session \u2014 search file contents with `grep` via the Bash tool instead.</tool_u"
+   ]
+  },
+  "rules/plan/read-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t"
+   ]
+  },
+  "rules/plan/read-link": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": true,
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "rules/plan/read-outside": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": true,
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "rules/plan/write-new": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "rules/plan/edit-in": {
+   "questions": [
+    "Edit"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "1\talpha\n2\t",
+    "no"
+   ]
+  },
+  "rules/plan/write-link": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+   ]
+  },
+  "rules/plan/write-dangling": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "Refusing to write <work>/k4-rules-plan-write-dangling/App Support/chat-tmp/t/dangling.txt: it is a symbolic link. Write to the link's target path instead: <work"
+   ]
+  },
+  "rules/plan/write-in-linked-dir": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "rules/plan/write-outside": {
+   "questions": [
+    "Write"
+   ],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "no"
+   ]
+  },
+  "rules/plan/glob-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Glob. Glob is not available in this session \u2014 find files with `find` via the Bash tool instead.</tool_use_error>"
+   ]
+  },
+  "rules/plan/grep-in": {
+   "questions": [],
+   "in_txt": "alpha",
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "outside_reached_model": false,
+   "tool_results": [
+    "<tool_use_error>Error: No such tool available: Grep. Grep is not available in this session \u2014 search file contents with `grep` via the Bash tool instead.</tool_u"
+   ]
+  }
+ }
+}

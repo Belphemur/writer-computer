@@ -1,0 +1,438 @@
+{
+ "question": "C11: the asks of a file tool and a read-only shell command on a folder outside the session's directory",
+ "opencode_version": "opencode v2.5.1",
+ "variants": [
+  {
+   "variant": "write a new file there",
+   "tool": "write",
+   "before_first_ask": [
+    {
+     "type": "session.tool.input.started",
+     "tool": "write",
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.input.ended",
+     "tool": null,
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.called",
+     "tool": null,
+     "input_keys": [
+      "content",
+      "path"
+     ]
+    }
+   ],
+   "asks": [
+    {
+     "action": "external_directory",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "save": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "metadata_keys": [],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    },
+    {
+     "action": "edit",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/new.txt"
+     ],
+     "save": [
+      "*"
+     ],
+     "metadata_keys": [
+      "files"
+     ],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "tool_states": [
+    {
+     "tool": "write",
+     "type": "session.tool.input.started"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.input.ended"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.called"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.success"
+    }
+   ],
+   "a.txt": "alpha",
+   "new.txt": true,
+   "outside_made": false
+  },
+  {
+   "variant": "edit a file there",
+   "tool": "edit",
+   "before_first_ask": [
+    {
+     "type": "session.tool.input.started",
+     "tool": "edit",
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.input.ended",
+     "tool": null,
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.called",
+     "tool": null,
+     "input_keys": [
+      "newString",
+      "oldString",
+      "path"
+     ]
+    }
+   ],
+   "asks": [
+    {
+     "action": "external_directory",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "save": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "metadata_keys": [],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    },
+    {
+     "action": "edit",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/a.txt"
+     ],
+     "save": [
+      "*"
+     ],
+     "metadata_keys": [
+      "files"
+     ],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "tool_states": [
+    {
+     "tool": "edit",
+     "type": "session.tool.input.started"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.input.ended"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.called"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.success"
+    }
+   ],
+   "a.txt": "gamma",
+   "new.txt": true,
+   "outside_made": false
+  },
+  {
+   "variant": "read a file there",
+   "tool": "read",
+   "before_first_ask": [
+    {
+     "type": "session.tool.input.started",
+     "tool": "read",
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.input.ended",
+     "tool": null,
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.called",
+     "tool": null,
+     "input_keys": [
+      "path"
+     ]
+    }
+   ],
+   "asks": [
+    {
+     "action": "external_directory",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "save": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "metadata_keys": [],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "tool_states": [
+    {
+     "tool": "read",
+     "type": "session.tool.input.started"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.input.ended"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.called"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.success"
+    }
+   ],
+   "a.txt": "gamma",
+   "new.txt": true,
+   "outside_made": false
+  },
+  {
+   "variant": "a read-only shell command there",
+   "tool": "shell",
+   "before_first_ask": [
+    {
+     "type": "session.tool.input.started",
+     "tool": "shell",
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.input.ended",
+     "tool": null,
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.called",
+     "tool": null,
+     "input_keys": [
+      "command",
+      "description"
+     ]
+    }
+   ],
+   "asks": [
+    {
+     "action": "shell",
+     "resources": [
+      "cat '<work>/App Data/chat-tmp/t/a.txt'"
+     ],
+     "save": [
+      "cat *"
+     ],
+     "metadata_keys": [],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "tool_states": [
+    {
+     "tool": "shell",
+     "type": "session.tool.input.started"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.input.ended"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.called"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.progress"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.success"
+    }
+   ],
+   "a.txt": "gamma",
+   "new.txt": true,
+   "outside_made": false
+  },
+  {
+   "variant": "read through a link there to a folder outside",
+   "tool": "read",
+   "before_first_ask": [
+    {
+     "type": "session.tool.input.started",
+     "tool": "read",
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.input.ended",
+     "tool": null,
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.called",
+     "tool": null,
+     "input_keys": [
+      "path"
+     ]
+    }
+   ],
+   "asks": [
+    {
+     "action": "external_directory",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/dir/*"
+     ],
+     "save": [
+      "<work>/App Data/chat-tmp/t/dir/*"
+     ],
+     "metadata_keys": [],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "tool_states": [
+    {
+     "tool": "read",
+     "type": "session.tool.input.started"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.input.ended"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.called"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.success"
+    }
+   ],
+   "a.txt": "gamma",
+   "new.txt": true,
+   "outside_made": false
+  },
+  {
+   "variant": "write through a link there to a folder outside",
+   "tool": "write",
+   "before_first_ask": [
+    {
+     "type": "session.tool.input.started",
+     "tool": "write",
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.input.ended",
+     "tool": null,
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.called",
+     "tool": null,
+     "input_keys": [
+      "content",
+      "path"
+     ]
+    }
+   ],
+   "asks": [
+    {
+     "action": "external_directory",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/dir/*"
+     ],
+     "save": [
+      "<work>/App Data/chat-tmp/t/dir/*"
+     ],
+     "metadata_keys": [],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    },
+    {
+     "action": "edit",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/dir/made.txt"
+     ],
+     "save": [
+      "*"
+     ],
+     "metadata_keys": [
+      "files"
+     ],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "tool_states": [
+    {
+     "tool": "write",
+     "type": "session.tool.input.started"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.input.ended"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.called"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.success"
+    }
+   ],
+   "a.txt": "gamma",
+   "new.txt": true,
+   "outside_made": true
+  }
+ ]
+}

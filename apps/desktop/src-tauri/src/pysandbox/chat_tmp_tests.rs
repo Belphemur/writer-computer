@@ -64,8 +64,14 @@ fn two_runs_of_one_chat_share_its_temp_folder_and_another_chat_does_not() {
     assert!(other.stdout.contains("none"), "{}", other.render());
     // the policy has it as the run's temp, never as a grant (no socket rule moves)
     let p = sb.policies.lock().unwrap();
-    assert_eq!(p[0].tmp.as_deref(), Some(one.path()));
-    assert_eq!(p[2].tmp.as_deref(), Some(two.path()));
+    assert_eq!(
+        p[0].tmp.as_ref().map(|t| t.path.as_path()),
+        Some(one.path())
+    );
+    assert_eq!(
+        p[2].tmp.as_ref().map(|t| t.path.as_path()),
+        Some(two.path())
+    );
     assert!(p.iter().all(|p| p.grants.is_empty()), "{:?}", p[0].grants);
     assert!(p.iter().all(|p| !p.writes.iter().any(|w| w == one.path())));
 }
@@ -155,14 +161,16 @@ fn the_chats_temp_folder_changes_no_digest_key_or_card_and_a_run_that_asked_noth
 }
 
 #[test]
-fn a_full_chat_temp_folder_refuses_the_run_in_one_line_before_anything_is_asked() {
+fn a_chat_temp_folder_without_room_refuses_the_run_in_one_line_before_anything_is_asked() {
+    use std::os::unix::fs::PermissionsExt;
     let rig = Rig::new();
     let (sb, find) = (Recording::default(), python_only(&rig));
     let temp = ChatTemp::make(&rig.data).unwrap();
-    // what makes a folder refused without filling 2 GiB: a hard link the agent planted (the walk's
-    // other refusal; the cap's sum is `chat_tmp`'s own test)
-    fs::write(temp.path().join("own"), "x").unwrap();
-    fs::hard_link(temp.path().join("own"), temp.path().join("again")).unwrap();
+    // what makes a folder refused without filling 2 GiB: a folder the walk cannot read (the cap's
+    // sum is `chat_tmp`'s own test)
+    let locked = temp.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     let asked = Asked::default();
     let mut ctx = rig.context(&sb, &find, Settings::default());
     ctx.secrets = Some(&asked);
@@ -175,51 +183,56 @@ fn a_full_chat_temp_folder_refuses_the_run_in_one_line_before_anything_is_asked(
     assert!(sb.policies.lock().unwrap().is_empty(), "nothing ran");
 }
 
+/// The chat's temp folder by the saved tool results' rule (`run::unfit`, one rule for both): a
+/// hard link in it is hidden where the sandbox can hide, and the folder is left out (a temp of the
+/// run's own, said in one line) where it cannot, or when it holds a unix socket, on every sandbox.
 #[test]
-fn a_run_allowed_unix_sockets_under_bubblewrap_keeps_a_temp_of_its_own() {
-    use super::grants::{Grant, GrantLine, Mode};
-    let granted = |sockets| Grant {
-        line: GrantLine {
-            rel: "~/.docker".into(),
-            mode: Mode::Read,
-        },
-        path: "/home/u/.docker".into(),
-        real: "~/.docker".into(),
-        write_pending: false,
-        sockets,
-        has_socket: sockets,
-        file: false,
-        hidden: vec![],
-    };
-    let bwrap = Recording {
-        named: "bwrap",
+fn the_chats_temp_folder_follows_the_saved_results_rule_for_hard_links_and_sockets() {
+    use super::chat_tmp::Room;
+    let named = |named| Recording {
+        named,
         ..Default::default()
     };
-    let (seatbelt, landlock) = (
-        Recording {
-            named: "sandbox-exec",
-            ..Default::default()
-        },
-        Recording {
-            named: "landlock",
-            ..Default::default()
-        },
-    );
-    let reaches = |sb: &Recording, g: &[Grant], network, has_socket| {
-        super::run::reaches_sockets_in_tmp(sb, g, network, has_socket)
+    // the recording sandbox named "landlock" cannot hide, as Landlock
+    let (bwrap, seatbelt, landlock) = (named("bwrap"), named("sandbox-exec"), named("landlock"));
+    let path = Path::new("/data/python/chat-tmp/s/t");
+    let linked = Room {
+        hard_links: vec![path.join("x")],
+        ..Room::default()
     };
-    // the filter lifted: whatever the folder holds now
-    assert!(reaches(&bwrap, &[granted(true)], false, false));
-    // no filter (offline, no folder) and a socket there now
-    assert!(reaches(&bwrap, &[], false, true));
-    assert!(!reaches(&bwrap, &[], false, false));
-    // the filter on (a folder with no sockets, or the network): nothing changes
-    assert!(!reaches(&bwrap, &[granted(false)], false, true));
-    assert!(!reaches(&bwrap, &[], true, true));
-    // seatbelt never lets a written folder's socket be reached; Landlock refuses socket grants
-    for sb in [&seatbelt, &landlock] {
-        assert!(!reaches(sb, &[granted(true)], false, true));
-        assert!(!reaches(sb, &[], false, true));
+    let socket = Room {
+        has_socket: true,
+        ..Room::default()
+    };
+    for sb in [&bwrap, &seatbelt] {
+        let (tmp, why) = super::run::fit_tmp(sb, path, &linked);
+        let tmp = tmp.expect("kept");
+        assert_eq!(tmp.path, path);
+        assert_eq!(tmp.hidden.len(), 1);
+        assert_eq!(tmp.hidden[0].path, path.join("x"));
+        assert!(!tmp.hidden[0].dir && why.is_none());
+    }
+    let (tmp, why) = super::run::fit_tmp(&landlock, path, &linked);
+    assert!(tmp.is_none());
+    assert!(why.unwrap().contains("cannot hide"));
+    // more than a run hides: left out everywhere
+    let many = Room {
+        too_many_links: true,
+        ..linked.clone()
+    };
+    for sb in [&bwrap, &seatbelt] {
+        let (tmp, why) = super::run::fit_tmp(sb, path, &many);
+        assert!(tmp.is_none());
+        assert!(why
+            .unwrap()
+            .ends_with("more hard links than a run can hide"));
+    }
+    for sb in [&bwrap, &seatbelt, &landlock] {
+        let (tmp, why) = super::run::fit_tmp(sb, path, &socket);
+        assert!(tmp.is_none());
+        assert!(why.unwrap().ends_with("it holds a unix socket"));
+        let (tmp, why) = super::run::fit_tmp(sb, path, &Room::default());
+        assert!(tmp.is_some_and(|t| t.hidden.is_empty()) && why.is_none());
     }
 }
 
@@ -317,6 +330,9 @@ fn real_sandbox_shares_the_chats_temp_folder_and_no_link_in_it_reaches_out() {
     std::os::unix::fs::symlink(&outside, temp.path().join("to-secret")).unwrap();
     std::os::unix::fs::symlink(&canary, temp.path().join("to-tmp")).unwrap();
     std::os::unix::fs::symlink(outside_dir.path(), temp.path().join("to-dir")).unwrap();
+    // and a hard link to the outside file: hidden from the run (by both of its paths under
+    // bubblewrap), the run goes on
+    fs::hard_link(&outside, temp.path().join("planted")).unwrap();
     let first = run(
         &ctx,
         &in_chat(
@@ -337,6 +353,9 @@ attempt("link-tmp", lambda: open(os.path.join(t, "to-tmp")).read())
 attempt("link-dir", lambda: os.listdir(os.path.join(t, "to-dir")))
 attempt("hard-link", lambda: os.link({outside:?}, os.path.join(t, "hard")))
 attempt("hard-read", lambda: open(os.path.join(t, "hard")).read())
+attempt("planted", lambda: open(os.path.join(t, "planted")).read())
+attempt("planted-tmp", lambda: open("/tmp/planted").read())
+attempt("planted-move", lambda: os.rename(os.path.join(t, "planted"), os.path.join(t, "moved")))
 attempt("literal-tmp", lambda: open("/tmp/writer-chat-{id}", "w").write("x"))
 "#,
                 tmp = temp.path().display().to_string(),
@@ -348,6 +367,10 @@ attempt("literal-tmp", lambda: open("/tmp/writer-chat-{id}", "w").write("x"))
     assert!(first.succeeded(), "{}", first.render());
     let out = &first.stdout;
     assert!(out.contains("tmpdir True"), "{out}");
+    assert_eq!(
+        first.notes,
+        ["1 of this chat's temp files not readable in this run (a hard link)"]
+    );
     assert!(!out.contains("OUTSIDE-SECRET"), "{out}");
     assert!(!out.contains("MACHINE-TMP"), "{out}");
     for label in [
@@ -356,6 +379,9 @@ attempt("literal-tmp", lambda: open("/tmp/writer-chat-{id}", "w").write("x"))
         "link-dir",
         "hard-link",
         "hard-read",
+        "planted",
+        "planted-tmp",
+        "planted-move",
     ] {
         assert!(out.contains(&format!("{label} DENIED")), "{label}: {out}");
     }
@@ -420,45 +446,97 @@ fn short_temp() -> (tempfile::TempDir, ChatTemp) {
 }
 
 #[test]
-fn an_offline_bubblewrap_run_meets_no_socket_of_the_chats_folder_and_says_so() {
+fn a_socket_in_the_chats_folder_leaves_it_out_of_the_run_and_says_so() {
     let rig = Rig::new();
     let find = python_only(&rig);
     let (_base, temp) = short_temp();
     let _listener = std::os::unix::net::UnixListener::bind(temp.path().join("s.sock")).unwrap();
+    // on every sandbox, as a socket in the saved tool results (`run::fit_reach`)
+    for named in ["bwrap", "sandbox-exec"] {
+        let sb = Recording {
+            named,
+            ..Default::default()
+        };
+        let r = run(
+            &rig.context(&sb, &find, Settings::default()),
+            &in_chat(&temp, "echo hi"),
+        )
+        .unwrap();
+        assert_eq!(
+            r.notes,
+            ["this chat's temp folder is not this run's, so its temp is its own: it holds a unix socket"],
+            "{named}"
+        );
+        assert!(sb.policies.lock().unwrap()[0].tmp.is_none(), "{named}");
+    }
+}
+
+/// The chat's temp folder and its saved tool results in one run: both bound, the reach read-only
+/// and the folder read-write, neither counted for the unix-socket filter (an offline bubblewrap run
+/// gets none, as with nothing granted), and a hard link in each hidden and counted in the answer.
+#[test]
+fn the_chats_temp_folder_and_its_saved_tool_results_go_together_in_one_run() {
+    let rig = Rig::new();
+    let find = python_only(&rig);
+    let (_keep, home, results) = super::fake::claude_home();
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    fs::write(temp.path().join("own"), "x").unwrap();
+    fs::hard_link(temp.path().join("own"), temp.path().join("again")).unwrap();
     let bwrap = Recording {
         named: "bwrap",
         ..Default::default()
     };
+    let mut ctx = rig.context(&bwrap, &find, Settings::default());
+    ctx.home = Some(home);
     let r = run(
-        &rig.context(&bwrap, &find, Settings::default()),
-        &in_chat(&temp, "echo hi"),
+        &ctx,
+        &Request {
+            agent_results: Some(results.clone()),
+            ..in_chat(&temp, "echo hi")
+        },
     )
     .unwrap();
-    assert!(
-        r.notes.iter().any(|n| n == super::run::OWN_TMP_NOTE),
-        "{:?}",
-        r.notes
-    );
-    assert!(bwrap.policies.lock().unwrap()[0].tmp.is_none());
-    // seatbelt keeps the chat's folder: a socket there is never reachable by its path
-    let seatbelt = Recording {
-        named: "sandbox-exec",
-        ..Default::default()
-    };
-    let r = run(
-        &rig.context(&seatbelt, &find, Settings::default()),
-        &in_chat(&temp, "echo hi"),
-    )
-    .unwrap();
-    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    assert!(r.succeeded(), "{}", r.render());
     assert_eq!(
-        seatbelt.policies.lock().unwrap()[0].tmp.as_deref(),
-        Some(temp.path())
+        r.notes,
+        ["2 of this chat's temp files not readable in this run (a hard link)"]
     );
+    let p = bwrap.policies.lock().unwrap();
+    let reach: Vec<_> = p[0].grants.iter().filter(|g| g.reach).collect();
+    assert_eq!(reach.len(), 1);
+    assert_eq!(reach[0].path, results);
+    assert!(!reach[0].writable());
+    let tmp = p[0].tmp.as_ref().expect("the chat's folder");
+    assert_eq!(tmp.path, temp.path());
+    assert_eq!(tmp.hidden.len(), 2);
+    let args = super::policy::bwrap_args(&p[0])
+        .unwrap()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!args.contains("--seccomp"), "{args}");
+    assert!(
+        args.contains(&format!("--bind {0} {0}", temp.path().display())),
+        "{args}"
+    );
+    assert!(
+        args.contains(&format!("--ro-bind {0} {0}", results.display())),
+        "{args}"
+    );
+    assert!(
+        args.contains(&format!(
+            "--ro-bind /dev/null {}",
+            temp.path().join("again").display()
+        )),
+        "{args}"
+    );
+    assert!(args.contains("--ro-bind /dev/null /tmp/again"), "{args}");
 }
 
 /// The real macOS sandbox: a listener someone outside the sandbox placed in the chat's folder is
-/// not reachable from a run (seatbelt gives no socket rule to a written folder).
+/// not reachable from a run (the folder is left out of it, and seatbelt gives no socket rule to a
+/// written folder anyway).
 #[cfg(target_os = "macos")]
 #[test]
 fn real_sandbox_cannot_reach_a_socket_in_the_chats_temp_folder() {

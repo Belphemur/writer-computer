@@ -142,6 +142,10 @@ pub struct Grant {
     /// What is inside the folder and hidden from the run: files that hold keys, and login-token
     /// folders reached through a parent (see [`Hidden`]). Empty for a file.
     pub hidden: Vec<Hidden>,
+    /// The chat's saved tool results ([`Resolver::results_reach`]): bound read-only with no
+    /// approval and never counted for the unix-socket filter (a reach that held a socket at the
+    /// look is left out). Every grant of a line is `false`.
+    pub reach: bool,
 }
 
 /// One thing inside a granted folder the run does not see: a macOS deny rule, a bubblewrap
@@ -744,19 +748,18 @@ impl Reading {
 
     /// The chat's saved tool results are the run's fixed read-only reach (decided 2026-12-16):
     /// never a grant, so never on a card, a ticket, a key or an allowance. `lines` without those
-    /// that name that folder or a file in it (the reach covers them). Lines already passed
-    /// [`parse_line_with`] with this reading: a ` rw` one was refused there.
-    pub fn outside_reach(&self, lines: Vec<GrantLine>) -> Vec<GrantLine> {
+    /// that name that folder or a file in it (the reach covers them), and whether any did
+    /// (`Request::reach_named`). Lines already passed [`parse_line_with`] with this reading: a
+    /// ` rw` one was refused there.
+    pub fn outside_reach(&self, lines: Vec<GrantLine>) -> (Vec<GrantLine>, bool) {
         let Some((_, r)) = &self.results else {
-            return lines;
+            return (lines, false);
         };
-        lines
-            .into_iter()
-            .filter(|l| {
-                l.root() != Root::Home
-                    || !components_of(l.rel.trim_start_matches('~')).is_ok_and(|c| starts(&c, r))
-            })
-            .collect()
+        let (named, kept): (Vec<GrantLine>, Vec<GrantLine>) = lines.into_iter().partition(|l| {
+            l.root() == Root::Home
+                && components_of(l.rel.trim_start_matches('~')).is_ok_and(|c| starts(&c, r))
+        });
+        (kept, !named.is_empty())
     }
 
     /// `exact` (home-relative components in their own spelling) is the results folder or in it,
@@ -1094,14 +1097,20 @@ fn is_socket(_: &std::fs::FileType) -> bool {
 }
 
 /// A regular file with more than one name (a hard link); one that cannot be looked at counts.
-#[cfg(unix)]
 fn is_hard_linked(entry: &std::fs::DirEntry) -> bool {
+    entry.metadata().map_or(true, |m| has_other_names(&m))
+}
+
+/// Does this file have more than one name (a hard link)? The one test, also the chat's temp
+/// folder's (`chat_tmp::check_room`).
+#[cfg(unix)]
+pub(super) fn has_other_names(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    !entry.metadata().is_ok_and(|m| m.nlink() <= 1)
+    meta.nlink() > 1
 }
 
 #[cfg(not(unix))]
-fn is_hard_linked(_: &std::fs::DirEntry) -> bool {
+pub(super) fn has_other_names(_: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -1315,6 +1324,7 @@ impl Resolver {
             has_socket,
             file,
             hidden,
+            reach: false,
         })
     }
 
@@ -1368,6 +1378,7 @@ impl Resolver {
             has_socket: false,
             file,
             hidden: Vec::new(),
+            reach: false,
         })
     }
 
@@ -1533,6 +1544,7 @@ impl Resolver {
             // never approved, so never allowed sockets, whatever the user chose for the folder
             .map(|g| Grant {
                 sockets: false,
+                reach: true,
                 ..g
             }),
         )
@@ -2274,11 +2286,19 @@ mod tests {
             line_with("Reports/ rw", &reading),
         ];
         assert_eq!(
-            texts(&reading.outside_reach(lines.clone())),
+            texts(&reading.outside_reach(lines.clone()).0),
             ["Reports/ rw", "~/.aws"]
         );
         // with no results folder handed in, nothing is taken out
-        assert_eq!(Reading::default().outside_reach(lines.clone()), lines);
+        assert!(
+            reading.outside_reach(lines.clone()).1,
+            "it says a line named them"
+        );
+        assert!(!reading.outside_reach(lines[2..].to_vec()).1);
+        assert_eq!(
+            Reading::default().outside_reach(lines.clone()),
+            (lines, false)
+        );
         for bad in [dir.clone(), format!("{dir}/T/tool-results")] {
             assert_eq!(
                 parse_line_with(&bad, &reading).unwrap_err(),

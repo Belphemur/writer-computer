@@ -118,26 +118,43 @@ pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
         })
 }
 
-/// Could a run reach a unix socket in the chat's temp folder? Only under bubblewrap, with its
-/// unix-socket filter off: lifted (a folder the user allowed sockets for: one could be placed there
-/// at any time), or never on (an offline run with no folder, `policy::needs_unix_socket_filter`)
-/// while the folder holds a socket now (`has_socket`, the room walk's look). Seatbelt never lets a
-/// socket be reached by a written folder's path, Landlock refuses every socket of a script, and a
-/// filter that is on refuses them all. Such a run keeps a temp of its own (ADR 2026-12-17, 2: no
-/// unix socket in it for a run that may not use one). `grants` is every folder the policy binds.
-pub(super) fn reaches_sockets_in_tmp(
+/// The chat's temp folder as this run can have it, by [`fit_reach`]'s rule ([`unfit`]): one that
+/// holds a hard link (hidden, `chat_tmp::Room::hard_links`) where the sandbox cannot hide, or a
+/// unix socket at the look, is not this run's (nor one with more hard links than a run hides), and the run keeps a temp of its own; the second
+/// value is the line the answer says. Like the reach, it is never counted for the unix-socket
+/// filter (it is no grant), and a socket placed there after the look is the same known limit.
+pub(super) fn fit_tmp(
     sandbox: &dyn Sandbox,
-    grants: &[Grant],
-    network: bool,
-    has_socket: bool,
-) -> bool {
-    sandbox.name() == "bwrap"
-        && (grants.iter().any(|g| g.sockets) || (has_socket && grants.is_empty() && !network))
+    path: &Path,
+    room: &super::chat_tmp::Room,
+) -> (Option<super::policy::Tmp>, Option<String>) {
+    let why = match unfit(sandbox, !room.hard_links.is_empty(), room.has_socket) {
+        _ if room.too_many_links => "it holds more hard links than a run can hide",
+        Some(Unfit::CannotHide) => {
+            "it holds a hard link this machine's sandbox cannot hide (install bubblewrap)"
+        }
+        Some(Unfit::Socket) => "it holds a unix socket",
+        None => {
+            let hidden = room
+                .hard_links
+                .iter()
+                .map(|path| grants::Hidden {
+                    path: path.clone(),
+                    dir: false,
+                    token: false,
+                })
+                .collect();
+            let path = path.to_path_buf();
+            return (Some(super::policy::Tmp { path, hidden }), None);
+        }
+    };
+    (
+        None,
+        Some(format!(
+            "this chat's temp folder is not this run's, so its temp is its own: {why}"
+        )),
+    )
 }
-
-/// The line a run of a chat that kept a temp of its own says (see [`reaches_sockets_in_tmp`]).
-pub const OWN_TMP_NOTE: &str =
-    "This run could reach a unix socket in the chat's temp folder, so its temp is its own";
 
 /// Did a failed run look for a path in the home folder it was not granted? Its stderr says a path
 /// is missing or denied and names the user's home folder, or the run's own `HOME` followed by a
@@ -263,25 +280,43 @@ fn resolve_grants(
 }
 
 /// The reach as this run can have it: it never refuses a run, so what the sandbox cannot honour for
-/// it leaves it out, and the second value says why (in the answer). Landlock cannot hide what it
-/// holds that has keys; a socket in it beside a folder allowed sockets is a mix Linux cannot make
-/// safe for the run (`grants::check_socket_mix`), so it is left out on every system, never the
-/// user's grant.
-pub(super) fn fit_reach(
-    sandbox: &dyn Sandbox,
-    grants: &[Grant],
-    reach: Grant,
-) -> (Option<Grant>, Option<String>) {
-    let why = if !reach.hidden.is_empty() && sandbox.name() == "landlock" {
-        Some("this machine's sandbox cannot hide the keys they may hold (install bubblewrap)")
-    } else if reach.has_socket && grants.iter().any(|g| g.sockets) {
-        Some("they hold a socket and another folder of this run is allowed sockets")
-    } else {
-        None
+/// it leaves it out, and the second value says why (in the answer). A sandbox that cannot hide
+/// ([`Sandbox::can_hide`]) cannot keep what it holds that has keys from the script; a socket in it
+/// at the look could be connected to, and the reach must not turn on the unix-socket filter for a
+/// run that asks nothing, so it is left out wherever it is (a socket made there after the look is
+/// the known limit).
+pub(super) fn fit_reach(sandbox: &dyn Sandbox, reach: Grant) -> (Option<Grant>, Option<String>) {
+    let why = match unfit(sandbox, !reach.hidden.is_empty(), reach.has_socket) {
+        Some(Unfit::CannotHide) => {
+            Some("this machine's sandbox cannot hide the keys they may hold (install bubblewrap)")
+        }
+        Some(Unfit::Socket) => Some("they hold a unix socket"),
+        None => None,
     };
     match why {
         Some(why) => (None, Some(why.to_string())),
         None => (Some(reach), None),
+    }
+}
+
+/// Why the sandbox cannot honour a folder the app hands a run that asked nothing of it (the chat's
+/// saved tool results, [`fit_reach`]; its temp folder, [`fit_tmp`]): the one rule for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unfit {
+    /// It has entries to hide and this sandbox cannot hide ([`Sandbox::can_hide`]).
+    CannotHide,
+    /// It held a unix socket at the look, on every sandbox: it must not turn on the unix-socket
+    /// filter for a run that asked nothing, nor be connected to.
+    Socket,
+}
+
+pub(super) fn unfit(sandbox: &dyn Sandbox, hides: bool, has_socket: bool) -> Option<Unfit> {
+    if hides && !sandbox.can_hide() {
+        Some(Unfit::CannotHide)
+    } else if has_socket {
+        Some(Unfit::Socket)
+    } else {
+        None
     }
 }
 
@@ -413,6 +448,7 @@ fn mount_grant(m: &stage::Mount) -> Grant {
         has_socket: false,
         file: m.file,
         hidden: m.hidden.clone(),
+        reach: false,
     }
 }
 
@@ -862,14 +898,18 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // the chat's saved tool results, read-only and asked of no one: one this run cannot read is
     // said in the answer, never a refused run
     let (reach, reach_refused) = match reach {
-        Some(Ok(g)) => fit_reach(ctx.sandbox, &grants, g),
+        Some(Ok(g)) => fit_reach(ctx.sandbox, g),
         Some(Err(why)) => (None, Some(why)),
+        // nothing saved yet: silent, unless a line named it (that input is missing)
+        None if req.reach_named => (None, Some("nothing is saved there yet".to_string())),
         None => (None, None),
     };
     let mut folders = grants::folders(&grants);
-    // a run that can send data out (the network, a secret) and reads the whole vault says so on its
-    // card and in its approval key (ADR 2026-12-11, 6): an approval given without it never covers it
-    if layered && (ctx.settings.network || !req.secrets.is_empty()) {
+    // a run that can send data out (the network, a secret) says what it reads on its card: the whole
+    // vault in its approval key too (ADR 2026-12-11, 6: an approval given without it never covers
+    // it), the chat's saved tool results as one row in nothing approved (decided 2026-12-17)
+    let sends_out = ctx.settings.network || !req.secrets.is_empty();
+    if layered && sends_out {
         folders.push(grants::whole_vault_folder());
         folders.sort_by_key(grants::Folder::key);
     }
@@ -1017,8 +1057,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // the chat's temp folder has room, before anyone is asked: a full one refuses the run, in one
     // line, and nothing runs (ADR 2026-12-17, 1). Not part of the digest or of any approval
     let room = match &req.chat_tmp {
-        Some(tmp) => super::chat_tmp::check_room(tmp).map_err(Error::BadFile)?,
-        None => Default::default(),
+        Some(tmp) => Some(super::chat_tmp::check_room(tmp).map_err(Error::BadFile)?),
+        None => None,
     };
     // A run that names secrets is decided here, on what the app observed: after staging (so the
     // files' contents are in the digest) and before anything executes or installs. The values
@@ -1056,7 +1096,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 requirements: &requirements,
                 files: &staged,
                 timeout_secs: req.timeout.as_secs(),
-                reads_results: reach.is_some() && ctx.settings.network,
+                reads_results: reach.is_some() && sends_out,
             })
             .map_err(Error::Denied)?;
         (values, approver.read_only(), approver.sockets())
@@ -1128,10 +1168,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         }
         // bound read-only like a grant, never approved as one
         again.extend(reach.iter().cloned());
-        // the chat's temp folder, unless this run could reach a socket placed in it
-        let own_tmp = req.chat_tmp.is_some()
-            && reaches_sockets_in_tmp(ctx.sandbox, &again, ctx.settings.network, room.has_socket);
-        let chat_tmp = req.chat_tmp.clone().filter(|_| !own_tmp);
+        // the chat's temp folder, as this run can have it
+        let (chat_tmp, tmp_refused) = match (&req.chat_tmp, &room) {
+            (Some(path), Some(room)) => fit_tmp(ctx.sandbox, path, room),
+            _ => (None, None),
+        };
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
         // the vault's write rows are staged and copied back, never bound; what it reads is mounted
@@ -1257,7 +1298,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // else its folder's `tmp/` (mode 0700, deleted with the run folder); the machine's temp
         // folders are in no rule
         let tmpdir = match &chat_tmp {
-            Some(tmp) => tmp.clone(),
+            Some(tmp) => tmp.path.clone(),
             None if binds_tmp => PathBuf::from("/tmp"),
             None => work.tmp(),
         };
@@ -1465,8 +1506,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             root,
             notes: {
                 let mut notes = Vec::new();
-                if own_tmp {
-                    notes.push(OWN_TMP_NOTE.to_string());
+                if let Some(line) = &tmp_refused {
+                    notes.push(line.clone());
+                }
+                // what the chat's temp folder hides is counted, never named
+                if let Some(n) = chat_tmp.as_ref().map(|t| t.hidden.len()).filter(|n| *n > 0) {
+                    notes.push(format!(
+                        "{n} of this chat's temp files not readable in this run (a hard link)"
+                    ));
                 }
                 if degraded.is_none() && !ignored.is_empty() {
                     notes.push(scrub.text(&super::writeback::ignored_note(&ignored)));

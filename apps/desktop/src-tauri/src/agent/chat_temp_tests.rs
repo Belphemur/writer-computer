@@ -40,6 +40,12 @@ fn the_folder_is_made_before_the_launch_names_it_and_survives_every_restart_of_t
     let argv = argvs(&h);
     let add_dir = format!("--add-dir {}", temp.display());
     assert!(argv[0].contains(&add_dir), "{}", argv[0]);
+    // its file tools are allowed there with no question (the backend's own rules, K4)
+    let rules = super::super::claude_adapter::ClaudeAdapter::temp_rules(&temp);
+    assert_eq!(rules.len(), 2);
+    for rule in rules {
+        assert!(argv[0].contains(&rule), "{rule}: {}", argv[0]);
+    }
     // the Writer block says where it is, in the one sentence
     assert!(
         argv[0].contains(&format!("This chat's temp folder is `{}`", temp.display())),
@@ -154,7 +160,9 @@ fn a_chat_with_no_app_data_has_no_folder_and_its_launch_names_none() {
     h.turn_finished(CHAT);
     let argv = &argvs(&h)[0];
     assert!(
-        !argv.contains("--add-dir") && !argv.contains("temp folder is"),
+        !argv.contains("--add-dir")
+            && !argv.contains("temp folder is")
+            && !argv.contains("--allowedTools"),
         "{argv}"
     );
 }

@@ -20,6 +20,7 @@ vi.mock("@/lib/tauri", () => ({ resolveWikiLinkTarget: h.resolve, openExternalUr
 import { AssistantText } from "@features/agent/web/components/assistant-text";
 import { vaultLinkHandlers } from "@features/agent/web/components/agent-links";
 import { MessageText } from "@features/agent/web/components/message-text";
+import { SubagentReport } from "@features/agent/web/components/subagent-card";
 import type { TextBlock } from "@features/agent/web/lib/transcript";
 import { consumePendingAnchor } from "@/lib/pending-anchor";
 import { dispatchMouse } from "@tests/helpers/events";
@@ -61,6 +62,27 @@ describe("middle-click on agent pane links", () => {
     act(() => root.render(<AssistantText block={block("See [[Plan]].")} />));
     const a = container.querySelector("a")!;
     expect(mouse(a, "mousedown", 1).defaultPrevented).toBe(true); // no autoscroll
+    mouse(a, "auxclick", 1);
+    await flush();
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: true });
+    mouse(a, "click", 0);
+    await flush();
+    expect(h.navigate).toHaveBeenLastCalledWith("/v/Notes/Plan.md");
+  });
+
+  it("a sub-agent report's links go through the same link activation", async () => {
+    act(() =>
+      root.render(
+        <SubagentReport
+          text="See [[Plan]]."
+          owner={{}}
+          cut={false}
+          dataAttr="data-r"
+          className=""
+        />,
+      ),
+    );
+    const a = container.querySelector("[data-r] a")!;
     mouse(a, "auxclick", 1);
     await flush();
     expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: true });

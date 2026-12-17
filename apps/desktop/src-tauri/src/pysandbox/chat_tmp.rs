@@ -24,6 +24,10 @@ pub const CAP_BYTES: u64 = 2 << 30;
 /// whichever comes first, so a run never waits on a huge tree.
 pub const MAX_ENTRIES: usize = 100_000;
 
+/// The most hard links a run hides in the folder: each is a rule or two of the sandbox's command
+/// line, so past this many the folder is left out of the run (`run::fit_tmp`), never a refusal.
+pub const MAX_HIDDEN: usize = 64;
+
 /// What the agent is told about the folder, in one sentence: a literal, so a `concat!` text (the
 /// `files=` parameter) can carry it. The Writer block, `files=` and the `writer-python` and
 /// `writer-skills` skills say it with these words ([`SENTENCE`]; a test ties each to it).
@@ -123,18 +127,24 @@ pub fn holds(temp: &Path, path: &Path) -> bool {
 
 /// Is there room in the chat's temp folder `dir` for a run? One walk, no link followed, bounded by
 /// [`CAP_BYTES`] and [`MAX_ENTRIES`]: it stops as soon as either is passed. The `Err` is the one
-/// line the run is refused with. A file with more than one name (a hard link) is refused too: a
-/// path-based sandbox would let a run read it by its name here whatever it is elsewhere. What it
-/// found that the sandbox must know is the answer ([`Room`]).
+/// line the run is refused with. What it found that the sandbox must know is the answer
+/// ([`Room`]): a file with more than one name (a hard link) is hidden from the run, as in the
+/// chat's saved tool results (`grants::Resolver::hidden_in`), since a path-based sandbox would let
+/// a run read it by its name here whatever it is elsewhere.
 pub fn check_room(dir: &Path) -> Result<Room, String> {
     check_room_within(dir, CAP_BYTES, MAX_ENTRIES)
 }
 
 /// What [`check_room`] saw that changes how a run gets the folder.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Room {
     /// A unix socket is in it (as the walk saw it: one made since is not).
     pub has_socket: bool,
+    /// Its regular files with more than one name, by the walk's path: hidden from the run. At
+    /// most [`MAX_HIDDEN`]; past it the walk goes on and only [`Room::too_many_links`] is said.
+    pub hard_links: Vec<PathBuf>,
+    /// More than [`MAX_HIDDEN`] hard links are there.
+    pub too_many_links: bool,
 }
 
 /// [`check_room`] with its bounds given (tests use small ones).
@@ -170,11 +180,12 @@ fn check_room_within(dir: &Path, cap: u64, max_entries: usize) -> Result<Room, S
                 continue;
             }
             room.has_socket |= is_socket(&meta);
-            if meta.is_file() && links(&meta) > 1 {
-                return Err(format!(
-                    "this chat's temp folder holds a hard link (a file with more than one name), which Writer does not hand to a script: delete it from {}",
-                    dir.display()
-                ));
+            if meta.is_file() && super::grants::has_other_names(&meta) {
+                if room.hard_links.len() < MAX_HIDDEN {
+                    room.hard_links.push(e.path());
+                } else {
+                    room.too_many_links = true;
+                }
             }
             bytes = bytes.saturating_add(used(&meta));
             if bytes > cap {
@@ -206,17 +217,6 @@ fn used(meta: &fs::Metadata) -> u64 {
 #[cfg(not(unix))]
 fn used(meta: &fs::Metadata) -> u64 {
     meta.len()
-}
-
-#[cfg(unix)]
-fn links(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.nlink()
-}
-
-#[cfg(not(unix))]
-fn links(_: &fs::Metadata) -> u64 {
-    1
 }
 
 #[cfg(test)]
@@ -377,7 +377,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_room_check_refuses_a_hard_link_and_follows_no_link() {
+    fn the_room_check_names_a_hard_link_and_follows_no_link() {
         let (_d, data) = data();
         let outside = tempfile::tempdir().unwrap();
         let temp = ChatTemp::make(&data).unwrap();
@@ -386,10 +386,22 @@ mod tests {
         for i in 0..10 {
             fs::write(outside.path().join(i.to_string()), vec![0u8; 4096]).unwrap();
         }
-        assert!(check_room(temp.path()).is_ok());
+        assert_eq!(check_room(temp.path()).unwrap(), Room::default());
         fs::write(temp.path().join("own"), "x").unwrap();
+        fs::write(temp.path().join("single"), "x").unwrap();
         fs::hard_link(temp.path().join("own"), temp.path().join("second")).unwrap();
-        let why = check_room(temp.path()).unwrap_err();
-        assert!(why.contains("hard link"), "{why}");
+        let mut linked = check_room(temp.path()).unwrap().hard_links;
+        linked.sort();
+        assert_eq!(
+            linked,
+            [temp.path().join("own"), temp.path().join("second")]
+        );
+        // a bounded list: past it, only that there are too many
+        for i in 0..MAX_HIDDEN {
+            fs::hard_link(temp.path().join("own"), temp.path().join(format!("l{i}"))).unwrap();
+        }
+        let room = check_room(temp.path()).unwrap();
+        assert_eq!(room.hard_links.len(), MAX_HIDDEN);
+        assert!(room.too_many_links);
     }
 }

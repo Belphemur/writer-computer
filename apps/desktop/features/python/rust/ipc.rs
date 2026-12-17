@@ -415,7 +415,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     // the chat's saved tool results are the run's fixed read-only reach (decided 2026-12-16): a
     // line that names them asks nothing and is no grant (a skill's script above got it as named,
     // and its rules refuse it)
-    let grants = reading.outside_reach(grants);
+    let (grants, reach_named) = reading.outside_reach(grants);
     let request = crate::pysandbox::Request {
         staged_skill: Vec::new(),
         staged_entry: None,
@@ -433,6 +433,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         secrets: names,
         ignored_vault_lines,
         agent_results,
+        reach_named,
         // the chat's temp folder, from the chat that asked (ADR 2026-12-17)
         chat_tmp: chat.temp_dir(),
         staged_root: None,

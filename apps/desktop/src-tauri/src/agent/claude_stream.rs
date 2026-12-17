@@ -1318,6 +1318,9 @@ pub struct ClaudeSpawn<'a> {
     pub append_system_prompt: Option<&'a str>,
     /// Extra directories the CLI may read (absolute, inside the vault).
     pub add_dirs: &'a [String],
+    /// The chat's temp folder (ADR 2026-12-17), also in `add_dirs`: its file tools are allowed in
+    /// it with no question (`ClaudeAdapter::temp_rules`). `None` where the chat has none.
+    pub temp_dir: Option<&'a Path>,
     /// The `--agents` JSON, `None` when orchestration is off.
     pub agents: Option<&'a str>,
     /// The memory folder (`agent.memory` = `vault`, built by `memory::prepare_dir`), `None`
@@ -1499,8 +1502,20 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
             }
         }
     }
-    // the user's own rules only: Writer's tools are approved by its hook, never by the argv
-    let allowed = &spawn.settings.allowed_tools;
+    // the user's own rules, then the file tools in the chat's temp folder; Writer's own tools are
+    // approved by its hook, never by the argv
+    let allowed: Vec<String> = spawn
+        .settings
+        .allowed_tools
+        .iter()
+        .cloned()
+        .chain(
+            spawn
+                .temp_dir
+                .map(ClaudeAdapter::temp_rules)
+                .unwrap_or_default(),
+        )
+        .collect();
     // The user's own deny rules, then the shell commands a Writer tool replaces
     // (`McpWiring::shell_denied`, ADR 2026-12-01): `Bash(<pattern>)`, the CLI's rule syntax, which
     // checks each part of a compound command.
@@ -1523,7 +1538,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
                 .map(|n| ClaudeAdapter::deny_skill(n)),
         )
         .collect();
-    for (flag, rules) in [("--allowedTools", allowed), ("--disallowedTools", &denied)] {
+    for (flag, rules) in [("--allowedTools", &allowed), ("--disallowedTools", &denied)] {
         if rules.is_empty() {
             continue;
         }
@@ -1838,7 +1853,8 @@ mod tests {
 
     /// A resume call's run (the CLI starts the task of the ended run again for it; the steps still
     /// name the first launch call as their parent): it is the resume call's own, `running` before
-    /// its first step, its steps are its children, and its report is its result.
+    /// its first step, its steps are its children, and it ends once, with the report its hand-back
+    /// carried when `reported` (the completion signal after it adds nothing).
     fn assert_resumed_run(
         events: &[AgentEvent],
         first: &str,
@@ -1854,13 +1870,10 @@ mod tests {
                 .map(|(_, s, r)| (s, r.is_some()))
                 .collect()
         };
-        // the first run ended once and says nothing more
-        let mut ended = vec![(Running, false), (Completed, false)];
-        if reported {
-            ended.push((Completed, true));
-        }
-        assert_eq!(of(first).len(), if reported { 3 } else { 2 });
-        // the resumed one: running, ended, then its own report
+        // each run ends once, with its hand-back's report, and says nothing more
+        let ended = vec![(Running, false), (Completed, reported)];
+        assert_eq!(of(first), ended);
+        // the resumed one: running, then ended with its own report
         assert_eq!(of(resume), ended);
         // who it is comes first
         let pos = |f: &dyn Fn(&AgentEvent) -> bool| events.iter().position(f).unwrap();
@@ -1946,7 +1959,7 @@ mod tests {
             &["toolu_05", "toolu_06"],
             true,
         );
-        // the report is the sub-agent's own, from the notification
+        // the report is the sub-agent's own, from its hand-back (the notification carries the same)
         let report = events.iter().rev().find_map(|e| match e {
             AgentEvent::SubagentStatus {
                 tool_call_id,
@@ -3421,6 +3434,7 @@ mod tests {
                 settings: &s,
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp: None,
@@ -3475,6 +3489,7 @@ mod tests {
             settings: &s,
             append_system_prompt: None,
             add_dirs: &[],
+            temp_dir: None,
             agents: None,
             memory_dir: None,
             mcp: None,
@@ -3510,6 +3525,7 @@ mod tests {
             settings: &s,
             append_system_prompt: None,
             add_dirs: &[],
+            temp_dir: None,
             agents: None,
             memory_dir: None,
             mcp: None,
@@ -3540,6 +3556,7 @@ mod tests {
                 settings: &s,
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp: None,
@@ -3551,6 +3568,63 @@ mod tests {
             let at = args.iter().position(|a| a == "--thinking-display");
             assert_eq!(at.map(|i| args[i + 1].as_str()), on.then_some("summarized"));
         }
+    }
+
+    /// The chat's temp folder (ADR 2026-12-17): its read and edit rules after the user's own, on
+    /// that folder and nothing wider; a chat with no folder gets none, and no `--allowedTools` at
+    /// all when the user has no rule either.
+    #[test]
+    fn the_chats_temp_folder_is_allowed_to_the_file_tools_and_nothing_wider() {
+        let temp = Path::new("/Users/u/Library/Application Support/w/python/chat-tmp/s/t");
+        let dirs = vec![temp.to_str().unwrap().to_string()];
+        let argv = |s: &AgentSettings, temp_dir: Option<&Path>| {
+            build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: s,
+                append_system_prompt: None,
+                add_dirs: &dirs,
+                temp_dir,
+                agents: None,
+                memory_dir: None,
+                mcp: None,
+                skills: &[],
+                denied_skills: &[],
+                gated: false,
+            })
+            .unwrap()
+        };
+        let allowed = |args: &[String]| -> Vec<String> {
+            let Some(at) = args.iter().position(|a| a == "--allowedTools") else {
+                return Vec::new();
+            };
+            args[at + 1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .cloned()
+                .collect()
+        };
+        let mut s = settings();
+        let with = argv(&s, Some(temp));
+        let d = temp.display();
+        assert_eq!(
+            allowed(&with),
+            [format!("Read(/{d}/**)"), format!("Edit(/{d}/**)")]
+        );
+        assert_eq!(with.iter().filter(|a| *a == "--allowedTools").count(), 1);
+        // every rule names that folder, never a parent or another tool
+        assert!(allowed(&with)
+            .iter()
+            .all(|r| r.ends_with(&format!("(/{d}/**)"))));
+        assert!(!argv(&s, None).iter().any(|a| a == "--allowedTools"));
+        // after the user's own rules, which stay as they are
+        s.allowed_tools = vec!["Bash(git status)".into()];
+        assert_eq!(allowed(&argv(&s, Some(temp)))[0], "Bash(git status)");
+        assert_eq!(allowed(&argv(&s, Some(temp))).len(), 3);
+        assert_eq!(allowed(&argv(&s, None)), ["Bash(git status)"]);
+        // a folder the rule would read as a pattern gets none, and the launch still goes
+        assert!(!argv(&settings(), Some(Path::new("/a/[b]")))
+            .iter()
+            .any(|a| a == "--allowedTools"));
     }
 
     #[test]
@@ -3567,6 +3641,7 @@ mod tests {
             settings: &s,
             append_system_prompt: Some("Project rules"),
             add_dirs: &dirs,
+            temp_dir: None,
             agents: None,
             memory_dir: None,
             mcp: None,
@@ -3595,6 +3670,7 @@ mod tests {
                 settings: &s,
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp: None,
@@ -3682,6 +3758,7 @@ mod tests {
                 settings: &s,
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents,
                 memory_dir: None,
                 mcp: None,
@@ -3726,6 +3803,7 @@ mod tests {
             settings: &s,
             append_system_prompt: None,
             add_dirs: &[],
+            temp_dir: None,
             agents: None,
             memory_dir: None,
             mcp: Some(&wiring),
@@ -3768,6 +3846,7 @@ mod tests {
                 settings: &s,
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp,
@@ -3829,6 +3908,7 @@ mod tests {
                 settings: &s,
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp: Some(&wiring),
@@ -3960,6 +4040,7 @@ mod tests {
                 settings: &settings(),
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp: Some(&wired),
@@ -4013,6 +4094,7 @@ mod tests {
                 settings: s,
                 append_system_prompt: None,
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir: None,
                 mcp: wired.as_ref(),
@@ -4091,6 +4173,7 @@ mod tests {
                 settings: &s,
                 append_system_prompt: Some("block"),
                 add_dirs: &[],
+                temp_dir: None,
                 agents: None,
                 memory_dir,
                 mcp: None,

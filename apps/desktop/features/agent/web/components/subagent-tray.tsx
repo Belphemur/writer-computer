@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Alert02Icon,
   ArrowDown01Icon,
@@ -17,9 +17,14 @@ import {
   statusMark,
   type SessionChangesView,
 } from "@features/agent/web/lib/session-changes";
-import { formatDuration, segmentBlocks } from "@features/agent/web/lib/timeline";
+import { formatDuration } from "@features/agent/web/lib/timeline";
 import { shortModelName } from "@features/agent/web/lib/model-label";
 import {
+  listedParts,
+  listedRows,
+  partsEmpty,
+  shownSummary,
+  reportCut,
   subagentActivity,
   subagentCounts,
   subagentElapsed,
@@ -37,9 +42,10 @@ import { Ico } from "./agent-icon";
 import { Spinner } from "@/components/spinner";
 import { vaultLinkHandlers } from "./agent-links";
 import { useNow } from "@features/agent/web/hooks/use-now";
+import { useCopySelection } from "@features/agent/web/hooks/use-copy-selection";
 import { Counts, OriginMarker } from "./change-parts";
 import { roleIcon } from "./role-icons";
-import { SegmentList, STATE_TEXT } from "./subagent-card";
+import { RunPartsList, STATE_TEXT, SubagentReport } from "./subagent-card";
 
 /** From this many runs on, the tray folds into one summary line. */
 const FOLD_AT = 3;
@@ -62,6 +68,27 @@ function StateGlyph({ state }: { state: SubagentState }) {
   return <Ico icon={Cancel01Icon} size={12} className="text-text-icon-muted" />;
 }
 
+/** Lines of a report while clamped in an open tray line: its fade and toggle fit in the line's
+ *  capped box (`max-h-48`) without scrolling it. */
+const TRAY_REPORT_LINES = 5;
+
+/** An open tray line's box, capped with its own scroll; a selection in it copies its Markdown
+ *  (the report's source), as in the transcript. */
+function TrayBody({ id, children }: { id: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useCopySelection(ref);
+  return (
+    <div
+      ref={ref}
+      id={id}
+      data-agent-tray-body
+      className="mx-1.5 mb-1 max-h-48 space-y-1 overflow-y-auto rounded-md border border-[var(--line-subtler)] px-2 py-1.5"
+    >
+      {children}
+    </div>
+  );
+}
+
 /** One compact line of a run: who, what, model, time and tool count, its latest activity faded
  *  beneath; a click (or Enter) opens its live activity in place, capped, with its own scroll. */
 function TrayLine({
@@ -80,7 +107,11 @@ function TrayLine({
   const label = subagentLabel(run);
   const task = subagentTask(run) || label;
   const elapsed = subagentElapsed(run, now);
-  const tools = subagentCounts(run.children).toolCalls;
+  // an ended run's report, first in its open line (none while it works); the rows and the count
+  // are the transcript card's ([`listedParts`])
+  const report = shownSummary(run);
+  const parts = listedParts(run);
+  const tools = subagentCounts(listedRows(parts)).toolCalls;
   const model = subagentModel(run);
   const waiting = running && subagentWaiting(run);
   const activity = waiting ? "Waiting for permission" : running ? subagentActivity(run) : "";
@@ -131,17 +162,25 @@ function TrayLine({
         )}
       </button>
       {open && (
-        <div
-          id={bodyId}
-          data-agent-tray-body
-          className="mx-1.5 mb-1 max-h-48 space-y-1 overflow-y-auto rounded-md border border-[var(--line-subtler)] px-2 py-1.5"
-        >
-          {run.children.length > 0 ? (
-            <SegmentList segments={segmentBlocks(run.children)} running={running} />
-          ) : (
+        <TrayBody id={bodyId}>
+          {report && (
+            <SubagentReport
+              text={report}
+              owner={run.meta ?? run.launch}
+              cut={reportCut(run.meta?.summary)}
+              lines={TRAY_REPORT_LINES}
+              dataAttr="data-agent-tray-report"
+              className="pb-1"
+            />
+          )}
+          {/* the card's list: a hand-back is hidden only where its report shows, an earlier
+              run's at its divider */}
+          {!partsEmpty(parts) ? (
+            <RunPartsList parts={parts} running={running} />
+          ) : report ? null : (
             <p className="text-[12px] text-text-muted">{running ? "Starting…" : "No activity."}</p>
           )}
-        </div>
+        </TrayBody>
       )}
     </li>
   );

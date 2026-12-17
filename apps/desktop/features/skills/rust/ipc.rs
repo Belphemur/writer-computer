@@ -941,6 +941,7 @@ async fn execute(
         ignored_vault_lines: approved.ignored_vault_lines.clone(),
         // a skill declares its folders; the chat's saved tool results are `run_python`'s only
         agent_results: None,
+        reach_named: false,
         // the same temp folder as the chat's `run_python` (ADR 2026-12-17, 2), from the chat that
         // asked; none for a run of no chat
         chat_tmp: chat.as_ref().and_then(|c| c.temp_dir()),

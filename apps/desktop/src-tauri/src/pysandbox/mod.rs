@@ -228,6 +228,10 @@ pub struct Request {
     /// read-only (`grants::Reading`). Filled by the app from the chat that asked, never from a
     /// caller's arguments; `None` for a run of no chat and for a skill's run.
     pub agent_results: Option<std::path::PathBuf>,
+    /// A `files=` line named `agent_results` or a file in it (`grants::Reading::outside_reach`
+    /// took it out): a run whose reach is not bound then says so, even when the folder is not
+    /// there yet; a run that named nothing stays silent when nothing is saved.
+    pub reach_named: bool,
     /// The chat's temp folder (`ChatHandle::temp_dir`, ADR 2026-12-17): the run's `TMPDIR`, read
     /// and write, shared with the chat's other runs and its agent. Filled by the app from the chat
     /// that asked, never from a caller's arguments; in no approval, digest or key. `None` (the run
@@ -281,6 +285,7 @@ impl Request {
             staged_root: Some(StagedRoot { files, caps }),
             // a script on a private copy of a skill reads nothing of the home folder
             agent_results: None,
+            reach_named: false,
             // and shares no chat's temp folder: its temp is its own (ADR 2026-12-17)
             chat_tmp: None,
         }

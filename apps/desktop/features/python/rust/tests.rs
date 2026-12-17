@@ -903,20 +903,9 @@ mod secrets {
             )
         };
         let folder = format!("~/{results}");
-        // a chat whose agent saved none (a backend with no saved results): never granted, no card,
-        // and a run that names nothing says nothing of them
+        // a chat whose agent saved none: never granted, no card
         let e = go(folder.clone()).unwrap_err();
         assert!(e.message.contains("is never granted"), "{}", e.message);
-        let out = call(
-            &h,
-            ipc::RUN_ONLINE,
-            json!({"code": "echo hi", "online": false, "chat": "chat-1"}),
-        )
-        .unwrap();
-        assert!(
-            !out["text"].as_str().unwrap().contains("saved tool results"),
-            "{out}"
-        );
         *h.chat.results.lock().unwrap() = Some(results.to_string());
         for files in [
             folder.clone(),
@@ -954,6 +943,70 @@ mod secrets {
         .unwrap_err();
         assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
         assert_eq!(h.chat.reads.lock().unwrap().as_slice(), [false, true]);
+    }
+
+    /// A `files=` line that names a saved result of this chat before its folder exists (or a file
+    /// under it that is not there) is no grant and asks nothing, and the run says the saved
+    /// results are not readable; a run that names nothing says nothing when nothing is saved.
+    #[test]
+    fn a_named_saved_result_under_a_missing_folder_runs_and_says_it_is_not_readable() {
+        let (h, _home) = host_with_home();
+        *h.chat.results.lock().unwrap() = Some(".claude/projects/-h-V/S/tool-results".into());
+        let run = |files: &str| {
+            call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": "echo hi", "files": files, "online": false, "chat": "chat-1"}),
+            )
+            .unwrap()
+        };
+        let out = run("~/.claude/projects/-h-V/S/tool-results/x.txt");
+        assert_eq!(out["ok"], true, "{out}");
+        let text = out["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "saved tool results are not readable in this run: nothing is saved there yet"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("x.txt"), "{text}");
+        let out = run("");
+        assert!(
+            !out["text"].as_str().unwrap().contains("saved tool results"),
+            "{out}"
+        );
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
+    }
+
+    /// A backend that saves no tool results (OpenCode: `BackendOps::saved_results` is `None`, so
+    /// `ChatHandle::agent_results` is): no reach, no note, no card for a run that asks nothing,
+    /// and Claude Code's folder stays never granted.
+    #[test]
+    fn a_backend_with_no_saved_results_gives_no_reach_no_note_and_no_card() {
+        let (h, home) = host_with_home();
+        let home = home.path().canonicalize().unwrap();
+        let results = ".claude/projects/-h-V/S/tool-results";
+        std::fs::create_dir_all(home.join(results)).unwrap();
+        assert!(h.chat.results.lock().unwrap().is_none());
+        let out = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "online": false, "chat": "chat-1"}),
+        )
+        .unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(
+            !out["text"].as_str().unwrap().contains("saved tool results"),
+            "{out}"
+        );
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "files": format!("~/{results}"), "online": false, "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("is never granted"), "{}", e.message);
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
     }
 
     /// A line the shell's own check refuses goes to the app all the same when the call is a chat's
@@ -3128,6 +3181,7 @@ fn an_inline_only_script_needs_the_install_allowance() {
         secrets: Vec::new(),
         ignored_vault_lines: Vec::new(),
         agent_results: None,
+        reach_named: false,
         staged_root: None,
         chat_tmp: None,
     };

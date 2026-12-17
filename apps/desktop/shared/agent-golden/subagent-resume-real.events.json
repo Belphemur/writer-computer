@@ -178,12 +178,6 @@
     "type": "subagent-status",
     "toolCallId": "toolu_01",
     "status": "completed",
-    "report": null
-  },
-  {
-    "type": "subagent-status",
-    "toolCallId": "toolu_01",
-    "status": "completed",
     "report": "The file /vault/a.txt exists and was read without error. Its content is one line:\n\none"
   },
   {
@@ -333,12 +327,6 @@
     "isError": false,
     "outcome": "ok",
     "truncated": false
-  },
-  {
-    "type": "subagent-status",
-    "toolCallId": "toolu_05",
-    "status": "completed",
-    "report": null
   },
   {
     "type": "subagent-status",

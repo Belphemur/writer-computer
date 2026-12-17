@@ -145,6 +145,30 @@ impl ClaudeAdapter {
     pub fn deny_skill(name: &str) -> String {
         format!("Skill({name})")
     }
+
+    /// The `--allowedTools` rules that let the file tools work in the chat's temp folder `dir`
+    /// with no question (ADR 2026-12-17): Claude's rule of its read tools and the one of its edit
+    /// tools (a `Read(..)` rule covers Read, Grep and Glob, an `Edit(..)` rule every tool that
+    /// writes a file), named by role from the tool table, on the absolute `//<dir>/**`. Recorded
+    /// with the real CLI (`fixtures/k-k04-chat-temp-rules.json`): a path with a space works, a link
+    /// in the folder that leads out is still asked, plan mode still asks. None for a path the rule
+    /// would read as a pattern (or not absolute, or not text): the folder is then asked like any.
+    pub fn temp_rules(dir: &std::path::Path) -> Vec<String> {
+        let Some(dir) = dir.to_str().filter(|d| {
+            d.starts_with('/')
+                && !d.ends_with('/')
+                && !d
+                    .chars()
+                    .any(|c| c.is_control() || "*?[]{}()\\!#,".contains(c))
+        }) else {
+            return Vec::new();
+        };
+        [Role::Read, Role::Replace]
+            .into_iter()
+            .filter_map(|role| table().name_of(role))
+            .map(|tool| format!("{tool}(/{dir}/**)"))
+            .collect()
+    }
 }
 
 impl RoleAdapter for ClaudeAdapter {
@@ -269,6 +293,38 @@ mod tests {
             "the probe no longer shows what the decision rests on"
         );
         assert_eq!(ClaudeAdapter::deny_skill("proj-skill"), "Skill(proj-skill)");
+    }
+
+    /// The temp folder's rules: the read and edit families on `//<dir>/**`, a space kept (K4),
+    /// and none for a path the rule syntax would read otherwise.
+    #[test]
+    fn the_temp_folders_rules_name_the_read_and_edit_families_on_that_folder_only() {
+        use std::path::Path;
+        let dir = "/Users/u/Library/Application Support/w/python/chat-tmp/s/t";
+        assert_eq!(
+            ClaudeAdapter::temp_rules(Path::new(dir)),
+            [format!("Read(/{dir}/**)"), format!("Edit(/{dir}/**)")]
+        );
+        for bad in [
+            "relative/t",
+            "/a/b*c",
+            "/a/b?c",
+            "/a/[b]",
+            "/a/{b}",
+            "/a/b)c",
+            "/a/b(c",
+            "/a/b\\c",
+            "/a/!b",
+            "/a/#b",
+            "/a/b,c",
+            "/a/b\nc",
+            "/a/b/",
+        ] {
+            assert!(
+                ClaudeAdapter::temp_rules(Path::new(bad)).is_empty(),
+                "{bad}"
+            );
+        }
         // the adapter never hands a name it refuses, and refuses only natives that are off
         let mut off = crate::agent::skills::test_native("proj-skill");
         off.enabled = false;

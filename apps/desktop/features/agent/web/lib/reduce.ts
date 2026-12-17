@@ -20,7 +20,7 @@ import type {
 } from "./events";
 import { contextTokensOf } from "./context-usage";
 import { foldSessionChanges } from "./session-changes";
-import { splitRuns } from "./subagents";
+import { keptReport, splitRuns } from "./subagents";
 import { writerCommandOf } from "./tool-kinds";
 import type {
   Block,
@@ -617,13 +617,14 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         // to it), and the run starts again, remembering the one before it.
         if (event.status === "running" && base.status !== null && base.status !== "running")
           return resumeSubagent(turn, event.toolCallId, base, now);
+        const report = event.report ? keptReport(event.report) : event.report;
         if (base.status !== null && base.status !== "running")
-          return event.report && !base.summary ? { ...base, summary: event.report } : base;
+          return report && !base.summary ? { ...base, summary: report } : base;
         const status: SubagentRunStatus = event.status;
         return {
           ...base,
           status,
-          summary: event.report ?? base.summary,
+          summary: report ?? base.summary,
           startedAt: base.startedAt ?? now,
           endedAt: status === "running" ? null : now,
         };
