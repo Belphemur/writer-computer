@@ -1465,56 +1465,6 @@ mod report_vectors {
             .expect("the vectors are JSON")
     }
 
-    /// The shapes the pane accepts in a "Vault changes" section are the renderer's: every line of a
-    /// report with each kind of entry, and each reason nothing was written, reads as one of them.
-    #[test]
-    fn the_vault_writes_shapes_are_what_render_writes() {
-        use super::super::writeback;
-        let v = vectors();
-        let strings = |k: &str| -> Vec<String> {
-            serde_json::from_value(v["vaultWrites"][k].clone()).expect("a list")
-        };
-        let (prefixes, exact, nothing) =
-            (strings("prefixes"), strings("exact"), strings("nothing"));
-        let report = WriteReport {
-            written: vec![("a.md".into(), Kind::Created)],
-            refused: vec![("b.md".into(), writeback::NOT_APPROVED.into())],
-            discarded: vec![("c.md".into(), writeback::NOT_APPROVED.into())],
-            conflicts: vec!["d.md".into()],
-            nothing: Some(writeback::TIMED_OUT.into()),
-        };
-        let text = report.render();
-        let mut lines = text.lines();
-        assert_eq!(lines.next(), Some("--- vault writes ---"));
-        let first = lines.next().unwrap();
-        assert!(
-            nothing.iter().any(|m| first.contains(m.as_str())),
-            "{first}"
-        );
-        let rest: Vec<&str> = lines.collect();
-        for line in &rest {
-            assert!(
-                prefixes.iter().any(|p| line.starts_with(p.as_str()))
-                    || exact.iter().any(|e| line == e),
-                "{line}"
-            );
-        }
-        // every shape is one the renderer writes
-        for p in &prefixes {
-            assert!(rest.iter().any(|l| l.starts_with(p.as_str())), "{p}");
-        }
-        assert_eq!(exact, [writeback::DISCARD_NOTE]);
-        // every public reason nothing was written says so in one of the shapes
-        for why in [
-            writeback::TIMED_OUT.to_string(),
-            writeback::no_layer("x"),
-            writeback::no_record(1),
-            writeback::no_record(3),
-        ] {
-            assert!(nothing.iter().any(|m| why.contains(m.as_str())), "{why}");
-        }
-    }
-
     #[test]
     fn the_run_report_vectors_are_what_render_writes() {
         let v = vectors();

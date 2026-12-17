@@ -13,6 +13,7 @@ import {
   type WriterCall,
 } from "@features/agent/web/lib/writer-call";
 import { CodeText } from "@/components/diff/code-text";
+import { agentToolCardsVersion } from "@/lib/features/agent-tool-cards";
 import { CodeBlock } from "./code-block";
 import { noteLinkHandlers, vaultLinkHandlers } from "./agent-links";
 
@@ -52,29 +53,41 @@ function Items({ items, label }: { items: readonly string[]; label: string }) {
   );
 }
 
-type FieldProps = { value: unknown; param: WriterParam; label: string };
+/** `elsewhere`: the call names another vault (`vault=`), so a path is no link into this one. */
+type FieldProps = { value: unknown; param: WriterParam; label: string; elsewhere: boolean };
+
+/** A vault path or a note as a link into this vault (link activation), or as text when the call
+ *  runs in another vault. */
+function Link({
+  value,
+  elsewhere,
+  handlers,
+}: {
+  value: string;
+  elsewhere: boolean;
+  handlers: typeof vaultLinkHandlers | typeof noteLinkHandlers;
+}) {
+  if (elsewhere) return <span className="break-all">{value}</span>;
+  return (
+    <button
+      type="button"
+      className="text-left break-all text-[var(--link-color)] hover:underline"
+      {...handlers(value)}
+    >
+      {value}
+    </button>
+  );
+}
 
 /** How each kind of value reads: the one table (`ParamSpec::show` in the registry). */
 const FIELD: Record<WriterShow, (p: FieldProps) => ReactNode> = {
   text: ({ value, label }) => <Text value={asText(value)} label={label} />,
   query: ({ value, label }) => <Text value={asText(value)} label={label} />,
-  path: ({ value }) => (
-    <button
-      type="button"
-      className="text-left break-all text-[var(--link-color)] hover:underline"
-      {...vaultLinkHandlers(asText(value))}
-    >
-      {asText(value)}
-    </button>
+  path: ({ value, elsewhere }) => (
+    <Link value={asText(value)} elsewhere={elsewhere} handlers={vaultLinkHandlers} />
   ),
-  note: ({ value }) => (
-    <button
-      type="button"
-      className="text-left break-all text-[var(--link-color)] hover:underline"
-      {...noteLinkHandlers(asText(value))}
-    >
-      {asText(value)}
-    </button>
+  note: ({ value, elsewhere }) => (
+    <Link value={asText(value)} elsewhere={elsewhere} handlers={noteLinkHandlers} />
   ),
   code: ({ value, param, label }) => (
     <CodeText
@@ -137,7 +150,12 @@ function Arguments({ call }: { call: WriterCall }) {
           <div key={p.name} data-writer-arg={p.name} className="contents">
             <dt className="text-text-muted">{p.name}</dt>
             <dd className="min-w-0 text-text-secondary">
-              <Field value={call.args[p.name]} param={p} label={p.name} />
+              <Field
+                value={call.args[p.name]}
+                param={p}
+                label={p.name}
+                elsewhere={call.vault !== undefined}
+              />
             </dd>
           </div>
         );
@@ -176,7 +194,6 @@ function RunSections({ report }: { report: RunReport }) {
       <Section title="Output" text={report.output} />
       <Section title="Errors" text={report.errors} />
       <Section title="Notes" text={report.extra} />
-      <Section title="Vault changes" text={report.vaultChanges} />
     </div>
   );
 }
@@ -185,10 +202,12 @@ function Result({ block, call }: { block: ToolBlock; call: WriterCall }) {
   const failed = block.status === "error" || block.status === "rejected";
   const command = call.spec.name;
   const isRun = !failed && call.spec.report === true;
-  // the transcript re-renders on every streamed event: read a result once per text
+  // the transcript re-renders on every streamed event: read a result once per text, and again
+  // once a feature's marker is switched on or off
+  const cards = agentToolCardsVersion();
   const shown = useMemo(
     () => (block.output === null ? null : shownResult(block.output, command)),
-    [block.output, command],
+    [block.output, command, cards],
   );
   const report = useMemo(
     () => (shown && isRun ? parseRunReport(shown.text) : null),

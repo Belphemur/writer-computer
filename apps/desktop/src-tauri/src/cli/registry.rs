@@ -111,6 +111,8 @@ pub struct Row {
     pub title: Option<&'static [&'static str]>,
     /// The result is a run's report (`pysandbox::Report::render`): the row shows its sections.
     pub report: bool,
+    /// How the generic permission card speaks of the tool, when not by rule ([`RowFacts::card`]).
+    pub card: Option<Kind>,
 }
 
 /// Every fact of a [`Row`] by rule.
@@ -121,6 +123,7 @@ pub const RULE: Row = Row {
     noun: None,
     title: None,
     report: false,
+    card: None,
 };
 
 /// A row with its kind and words; the title parameters by rule unless [`Row::titled`] sets them.
@@ -164,6 +167,14 @@ impl Row {
             ..self
         }
     }
+
+    /// The generic permission card speaks of the tool as `kind`, not by rule.
+    pub const fn carded(self, kind: Kind) -> Row {
+        Row {
+            card: Some(kind),
+            ..self
+        }
+    }
 }
 
 /// A [`Row`] with every fact given (by the command or by rule).
@@ -177,6 +188,11 @@ pub struct RowFacts {
     pub report: bool,
     /// The call opens one file (a sub-agent card counts it as a file read): a read.
     pub reads_file: bool,
+    /// How the generic permission card speaks of the tool (its summary verb, its "Type:" line and
+    /// the keys its argument is taken from, `writer_commands::CARD_ARGS`): by rule a write is
+    /// `other` and any other call its kind, so the card reads as it did before the registry
+    /// described the rows (ADR 2026-12-16: cards unchanged).
+    pub card: Kind,
 }
 
 pub struct CommandSpec {
@@ -326,7 +342,8 @@ impl CommandSpec {
     /// already declares: the kind an edit for a write and `other` for anything else (a read or a
     /// search says so: it is what lets a tool run without a prompt, `agent::tool_table`), the
     /// words "Ran <command>", the noun of its kind ("note" for a read, "search" for a search, else
-    /// "command"), and the title its first required parameter, else its path parameters.
+    /// "command"), and the title its first required parameter that is no script or JSON, else its
+    /// path parameters.
     pub fn row(&self) -> RowFacts {
         let r = self.row;
         let kind = r
@@ -334,7 +351,9 @@ impl CommandSpec {
             .unwrap_or(if self.writes { Kind::Edit } else { Kind::Other });
         let visible = || self.params.iter().filter(|p| !p.hidden);
         let title = r.title.map(<[_]>::to_vec).unwrap_or_else(|| {
-            match visible().find(|p| p.required && !matches!(p.show(), Show::Code(_))) {
+            // a script or a JSON spec is a blob, never a title
+            match visible().find(|p| p.required && !matches!(p.show(), Show::Code(_) | Show::Json))
+            {
                 Some(p) => vec![p.name],
                 None => visible()
                     .filter(|p| matches!(p.show(), Show::Path | Show::Note))
@@ -361,6 +380,9 @@ impl CommandSpec {
             title,
             report: r.report,
             reads_file: kind == Kind::Read,
+            card: r
+                .card
+                .unwrap_or(if self.writes { Kind::Other } else { kind }),
         }
     }
 }
@@ -808,7 +830,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     )
     },
     CommandSpec {
-        row: row(Kind::Edit, "Title of", "Title of").titled(&["file", "path", "set"]),
+        // one command reads or sets by its arguments: neutral words and kind, true for both forms
+        row: row(Kind::Other, "Title of", "Title of").titled(&["file", "path", "set"]),
         ..cmd!(
         "title",
         "Content",

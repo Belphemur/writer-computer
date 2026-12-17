@@ -5,7 +5,7 @@
 //! the web side only renders what the tool event carries (`ToolCallInput.writer_command`).
 //!
 //! Only a BARE call is one: a single segment (no `&&`, `;`, `|`, `&`, no expansion or redirection,
-//! no `VAR=value` before it, no backslash escape outside quotes) whose program is exactly `writer`
+//! no `VAR=value` before it, no backslash escape or `~` expansion outside quotes) whose program is exactly `writer`
 //! or the launcher's exact path, whose words the CLI's own parser and checks accept for that
 //! command (`args::parse`, `args::validate`: no unknown parameter or flag), with one heredoc for
 //! the command's standard-input parameter (`key=-`, the form `agent::tool_route` tells the agent to
@@ -50,7 +50,7 @@ fn heredoc(text: &str) -> Option<(String, String)> {
     let (first, rest) = text.split_once('\n')?;
     let at = first.find("<<")?;
     // the operator follows a space, so `"a<<b"` is no heredoc
-    if !first[..at].ends_with(char::is_whitespace) {
+    if !first[..at].ends_with(BLANK) {
         return None;
     }
     // only a SINGLE-QUOTED tag: the shell then expands nothing in the body, so the script the row
@@ -83,7 +83,10 @@ fn heredoc(text: &str) -> Option<(String, String)> {
     if lines.any(|l| !l.is_empty()) {
         return None;
     }
-    Some((first[..at].trim_end().to_string(), body.join("\n")))
+    Some((
+        first[..at].trim_end_matches(BLANK).to_string(),
+        body.join("\n"),
+    ))
 }
 
 /// The Writer command a call of `tool` with `input` runs, when `tool` is the backend's shell (its
@@ -98,30 +101,41 @@ pub fn tag(
     if !tools.is_shell(tool) {
         return None;
     }
-    let command = tools.primary_arg(tool, input)?;
+    // the command line is the first of the table's primary keys that holds one, as everywhere
+    let (key, command) = tools.primary_keys(tool).iter().find_map(|k| {
+        input
+            .get(k.as_str())
+            .and_then(serde_json::Value::as_str)
+            .map(|v| (k.as_str(), v))
+    })?;
     // an input the table does not call inert changes how the line runs (in the background, outside
     // the sandbox, in another folder, which picks another vault): the call is not the command alone
-    let known = |key: &str| {
-        input.get(key).and_then(serde_json::Value::as_str) == Some(command)
-            || tools.inert_keys(tool).iter().any(|k| k == key)
-    };
+    let known = |k: &str| k == key || tools.inert_keys(tool).iter().any(|i| i == k);
     if !input.as_object()?.keys().all(|k| known(k)) {
         return None;
     }
     classify(command, launcher)
 }
 
-/// Is there a backslash outside quotes? The shell reads it as an escape, which the row would have
-/// to undo: such a line is not one Writer tells the agent to type, so it is no bare call.
-fn escapes_outside_quotes(head: &str) -> bool {
+/// Would the shell change a word before the command sees it, outside quotes? A backslash is an
+/// escape, and a `~` that starts a word, or follows a word's first `=` or a `:` in it, is a home
+/// directory (bash expands `path=~/x` in an argument as in an assignment): the row would show
+/// `~/x` while the command got another path. Such a line is not one Writer tells the agent to
+/// type, so it is no bare call; a quoted `~` stays a `~`.
+fn rewritten_outside_quotes(head: &str) -> bool {
     let mut quote: Option<char> = None;
+    let mut prev: Option<char> = None;
     for c in head.chars() {
         match (quote, c) {
             (None, '\\') => return true,
+            (None, '~') if prev.is_none_or(|p| BLANK.contains(&p) || p == '=' || p == ':') => {
+                return true
+            }
             (None, '\'' | '"') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
             _ => {}
         }
+        prev = Some(c);
     }
     false
 }
@@ -144,7 +158,7 @@ pub fn classify(command_text: &str, launcher: Option<&Path>) -> Option<WriterShe
     }
     let head = head.trim_matches(BLANK);
     // a terminator the scanner reads as ending a segment: the call is not alone on its line
-    if head.ends_with(['&', ';', '|']) || escapes_outside_quotes(head) {
+    if head.ends_with(['&', ';', '|']) || rewritten_outside_quotes(head) {
         return None;
     }
     let mut segments = bash_rules::scan(head)?;
@@ -335,6 +349,30 @@ mod tests {
         assert!(one(r#"writer search query="a\nb""#).is_some());
     }
 
+    /// Bash expands a `~` that starts a word, or follows a word's first `=` or a `:`, to the home
+    /// folder (`path=~/x` too): the row would show `~/x` while the command got another path, so
+    /// such a call is a plain shell call. A quoted `~`, or one inside a word, stays a `~`.
+    #[test]
+    fn an_unquoted_tilde_the_shell_expands_is_a_plain_shell_call() {
+        for text in [
+            "writer read path=~/x",
+            "writer read path=~",
+            "writer read path=a:~/x",
+            "writer search query=x ~",
+            "~/bin/writer search query=x",
+        ] {
+            assert!(one(text).is_none(), "{text}");
+        }
+        for text in [
+            "writer read path='~/x'",
+            "writer read path=\"~/x\"",
+            "writer read path=a~b",
+            "writer read path='a:~/x'",
+        ] {
+            assert!(one(text).is_some(), "{text}");
+        }
+    }
+
     /// The recogniser is the inverse of what Writer tells the agent to type: every command's shell
     /// forms (`tool_route::shell_form`), filled with sample values, read back as that command with
     /// those values (a standard-input parameter as its heredoc).
@@ -385,6 +423,11 @@ mod tests {
         assert!(one("writer search query=x\r").is_none());
         assert!(one("\u{a0}writer search query=x").is_none());
         assert!(one("writer\tsearch query=x").is_some());
+        // before the heredoc operator too: the blank the operator follows is a space or a tab
+        assert!(one("writer run_python code=- <<'EOF'\nx\nEOF").is_some());
+        assert!(one("writer run_python code=-\t<<'EOF'\nx\nEOF").is_some());
+        assert!(one("writer run_python code=-\u{a0}<<'EOF'\nx\nEOF").is_none());
+        assert!(one("writer run_python code=- \u{a0}<<'EOF'\nx\nEOF").is_none());
     }
 
     /// The delimiter line is the tag exactly, as the shell reads it: one with a blank around it
@@ -429,6 +472,9 @@ mod tests {
             call(serde_json::json!({"command": line, "dangerouslyDisableSandbox": true})).is_none()
         );
         assert!(call(serde_json::json!({"command": line, "workdir": "/other"})).is_none());
+        // a key is the command's only when it is the table's primary key, not when its value
+        // happens to be the same text
+        assert!(call(serde_json::json!({"command": line, "workdir": line})).is_none());
     }
 
     /// The tagging point asks only the backend's shell tool, by its table's role.

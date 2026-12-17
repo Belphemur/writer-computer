@@ -44,9 +44,12 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        // its permission card has always read as a search's (the old name classes took `base_*`
+        // for searches); kept so the card is unchanged (ADR 2026-12-16)
         row: row(Kind::Edit, "Created a note in", "Creating a note in")
             .titled(&["file", "path", "view", "name"])
-            .counted("note", "notes"),
+            .counted("note", "notes")
+            .carded(Kind::Search),
         ..cmd!(
             "base:create",
             "Bases",

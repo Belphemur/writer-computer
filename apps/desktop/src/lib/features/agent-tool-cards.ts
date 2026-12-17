@@ -80,6 +80,12 @@ export type OwnedAgentToolCard = AgentToolCardContribution & { owner: string };
 
 export const agentToolCardContributions = new OwnedRegistry<OwnedAgentToolCard>();
 
+// how many times the cards changed (a feature switched on or off): what a cache of something read
+// from them keys on, so a switch is never answered from before it
+let version = 0;
+agentToolCardContributions.subscribe(() => version++);
+export const agentToolCardsVersion = (): number => version;
+
 const contributionFor = (command: string): OwnedAgentToolCard | undefined =>
   agentToolCardContributions.list().find((c) => c.commands.includes(command));
 

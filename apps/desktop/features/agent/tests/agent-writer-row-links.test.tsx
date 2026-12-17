@@ -95,4 +95,36 @@ describe("the links of a Writer row's fields", () => {
     expect(h.resolve).toHaveBeenLastCalledWith("Plan", "/v/Today.md");
     expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: true });
   });
+
+  it("with another vault named, a path or note field is text, not a link into this vault", async () => {
+    act(() =>
+      root.render(
+        <ChatIdContext.Provider value="chat-1">
+          <ToolRow
+            block={{
+              ...block,
+              tool: "Bash",
+              input: { command: "writer vault=Work property:set name=status value=done" },
+              writerCommand: {
+                command: "property:set",
+                input: { name: "status", value: "done", path: "Projects/Plan.md", file: "Plan" },
+                streamed: [],
+                vault: "Work",
+              },
+            }}
+          />
+        </ChatIdContext.Provider>,
+      ),
+    );
+    for (const name of ["path", "file"]) {
+      const dd = container.querySelector(`[data-writer-arg="${name}"] dd`)!;
+      expect(dd.querySelector("button"), name).toBeNull();
+      dispatchMouse(dd.firstElementChild as HTMLElement, "auxclick", { button: 1 });
+      dispatchMouse(dd.firstElementChild as HTMLElement, "click", { button: 0 });
+    }
+    await flush();
+    expect(h.newTab).not.toHaveBeenCalled();
+    expect(h.navigate).not.toHaveBeenCalled();
+    expect(h.resolve).not.toHaveBeenCalled();
+  });
 });

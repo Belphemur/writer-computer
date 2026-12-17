@@ -15,6 +15,17 @@ use serde_json::{json, Map, Value};
 /// Where the generated table lives, from `src-tauri/`.
 pub const PATH: &str = "../shared/agent-tools/writer-commands.json";
 
+/// The keys the generic permission card takes a Writer tool's argument from, by its card kind
+/// ([`super::registry::RowFacts::card`]); a kind not listed uses the backend table's fallback keys.
+pub const CARD_ARGS: &[(&str, &[&str])] = &[
+    (
+        "search",
+        &["query", "file", "path", "name", "tag", "format"],
+    ),
+    ("read", &["file", "path"]),
+    ("execute", &["files", "dependencies"]),
+];
+
 /// The table of `commands`, as the web reads it.
 pub fn table_of<'a>(commands: impl Iterator<Item = &'a CommandSpec>) -> Value {
     let mut out = Map::new();
@@ -24,6 +35,7 @@ pub fn table_of<'a>(commands: impl Iterator<Item = &'a CommandSpec>) -> Value {
     json!({
         "$comment": "Generated from the command registry (src-tauri/src/cli/registry.rs, CommandSpec::row and ParamSpec::show) by src-tauri/src/cli/writer_commands.rs: do not edit. WRITER_UPDATE_TOOLS=1 cargo test writer_commands rewrites it; a test fails while it is stale. Read by features/agent/web/lib/tool-kinds.ts: how a call of each Writer command reads in the agent pane, on every backend and route.",
         "server": mcp::SERVER_NAME,
+        "cardArgs": CARD_ARGS.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>(),
         "commands": out,
     })
 }
@@ -39,6 +51,7 @@ fn entry(c: &CommandSpec) -> Value {
     e.insert("present".into(), json!(row.present));
     e.insert("noun".into(), json!([row.noun.0, row.noun.1]));
     e.insert("title".into(), json!(row.title));
+    e.insert("card".into(), json!(row.card));
     if row.report {
         e.insert("report".into(), json!(true));
     }

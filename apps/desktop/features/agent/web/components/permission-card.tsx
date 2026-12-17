@@ -9,9 +9,9 @@ import {
   KIND_LABEL,
   type PermissionChoice,
   permissionChoices,
+  permissionKind,
   permissionSummary,
   ruleChips,
-  toolKind,
   toolRole,
 } from "@features/agent/web/lib/tool-kinds";
 import { Ico } from "./agent-icon";
@@ -49,7 +49,7 @@ export function PermissionCard({
   const choices = permissionChoices(request.suggestions, chips.length > 0 ? ticked : undefined);
   const projectChoice =
     alwaysChoice(request.suggestions, chips.length > 0 ? ticked : undefined) ?? choices[0];
-  const kind = toolKind(request);
+  const { kind } = permissionKind(request);
   const preview = kind === "edit" ? editPreview(request.tool, request.input) : null;
 
   const allow = () => void decideAgentPermission(request.requestId, "allow");

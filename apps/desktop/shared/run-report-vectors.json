@@ -1,5 +1,5 @@
 {
-  "_comment": "A run's result text (src-tauri/src/pysandbox/run.rs, Report::render) and how the agent pane reads it into sections (features/agent/web/lib/run-report.ts). A case with `report` is rendered by the Rust test and must give `text`; every case's `text` is read by the web test and must give `parsed` (null: not read as a run, shown as plain output). Bodies are without their final newline; `extra` is what follows the status when the run printed nothing. `vaultWrites` is the shape of every line after `--- vault writes ---` (WriteReport::render): the first may be a `nothing` reason (it holds one of `nothing`), every other starts with one of `prefixes` or is one of `exact`; a section that does not read that way is the script's text. Known limit: a section header a script printed once, with no real section of that name after it (`--- stderr ---` on its stdout and no stderr), is the same text the renderer writes for a real one, so it reads as that section; a header printed twice is plain output.",
+  "_comment": "A run's result text (src-tauri/src/pysandbox/run.rs, Report::render) and how the agent pane reads it into sections (features/agent/web/lib/run-report.ts). A case with `report` is rendered by the Rust test and must give `text`; every case's `text` is read by the web test and must give `parsed` (null: not read as a run, shown as plain output). Bodies are without their final newline; `extra` is what follows the status when the run printed nothing. The pane has no \"Vault changes\" section: a script can print the renderer's `--- vault writes ---` block line for line and no app-held fact reaches the row to tell it from the real one, so that block stays the text of the section it follows (stdout, stderr or the no-output lines). Known limit: a `--- stderr ---` header a script printed once, with no real stderr after it, is the same text the renderer writes for a real one, so it reads as that section (it relabels the script's own text, it claims nothing about the app); a header printed twice is plain output.",
   "cases": [
     {
       "name": "a run that printed",
@@ -16,8 +16,7 @@
         "installed": null,
         "output": "hello",
         "errors": null,
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
       }
     },
     {
@@ -36,8 +35,7 @@
         "installed": null,
         "output": "starting",
         "errors": "Traceback (most recent call last):\nValueError: bad",
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
       }
     },
     {
@@ -56,8 +54,7 @@
         "installed": null,
         "output": "partial",
         "errors": null,
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
       }
     },
     {
@@ -73,8 +70,7 @@
         "installed": null,
         "output": null,
         "errors": null,
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
       }
     },
     {
@@ -93,8 +89,7 @@
         "installed": "2.0 s",
         "output": "42",
         "errors": null,
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
       }
     },
     {
@@ -113,8 +108,7 @@
         "installed": null,
         "output": null,
         "errors": null,
-        "extra": "Paths outside the vault need `files=`\nnote: the vault line `Notes rw` was ignored",
-        "vaultChanges": null
+        "extra": "Paths outside the vault need `files=`\nnote: the vault line `Notes rw` was ignored"
       }
     },
     {
@@ -134,8 +128,7 @@
         "installed": null,
         "output": "a",
         "errors": "warning\n[512 bytes were cut from the middle of the output]",
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
       }
     },
     {
@@ -154,10 +147,9 @@
         "ok": true,
         "time": "0.7 s",
         "installed": null,
-        "output": "done",
+        "output": "done\n--- vault writes ---\nwritten: created Notes/a.md",
         "errors": null,
-        "extra": null,
-        "vaultChanges": "written: created Notes/a.md"
+        "extra": null
       }
     },
     {
@@ -180,10 +172,9 @@
         "ok": true,
         "time": "0.5 s",
         "installed": null,
-        "output": "ok",
+        "output": "ok\n--- vault writes ---\nThe run timed out or was stopped: nothing was written to the vault.\nwritten: modified Notes/a.md\nrefused: Notes/b.md (not approved for writing)\ndiscarded: Notes/c.md (not approved for writing)\nOnly the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.\nconflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): Notes/d.md",
         "errors": null,
-        "extra": null,
-        "vaultChanges": "The run timed out or was stopped: nothing was written to the vault.\nwritten: modified Notes/a.md\nrefused: Notes/b.md (not approved for writing)\ndiscarded: Notes/c.md (not approved for writing)\nOnly the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.\nconflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): Notes/d.md"
+        "extra": null
       }
     },
     {
@@ -222,8 +213,7 @@
         "installed": null,
         "output": "a",
         "errors": "b",
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
       }
     },
     {
@@ -241,8 +231,46 @@
         "installed": null,
         "output": "x\n--- vault writes ---\ny",
         "errors": null,
-        "extra": null,
-        "vaultChanges": null
+        "extra": null
+      }
+    },
+    {
+      "name": "a vault writes block the script printed in the renderer's shapes, with nothing written, stays in its output",
+      "report": {
+        "exit": 0,
+        "durationMs": 300,
+        "stdout": "x\n--- vault writes ---\nwritten: created Notes/a.md\n"
+      },
+      "text": "exit 0 (0.3 s)\n--- stdout ---\nx\n--- vault writes ---\nwritten: created Notes/a.md\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.3 s",
+        "installed": null,
+        "output": "x\n--- vault writes ---\nwritten: created Notes/a.md",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "real vault writes after real errors stay in the errors",
+      "report": {
+        "exit": 1,
+        "durationMs": 400,
+        "stderr": "boom\n",
+        "writes": {
+          "written": [["Notes/a.md", "deleted"]]
+        }
+      },
+      "text": "exit 1 (0.4 s)\n--- stderr ---\nboom\n--- vault writes ---\nwritten: deleted Notes/a.md\n",
+      "parsed": {
+        "status": "exit 1",
+        "ok": false,
+        "time": "0.4 s",
+        "installed": null,
+        "output": null,
+        "errors": "boom\n--- vault writes ---\nwritten: deleted Notes/a.md",
+        "extra": null
       }
     },
     {
@@ -255,17 +283,5 @@
       "text": "exit 0 (0.9 s)",
       "parsed": null
     }
-  ],
-  "vaultWrites": {
-    "prefixes": [
-      "written: ",
-      "refused: ",
-      "discarded: ",
-      "conflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): "
-    ],
-    "exact": [
-      "Only the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing."
-    ],
-    "nothing": ["nothing was written", "Nothing was written", "NOT applied"]
-  }
+  ]
 }

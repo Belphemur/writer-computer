@@ -160,6 +160,18 @@ describe("the Writer row", () => {
     expect(host.querySelector('[aria-label="run_python output"]')!.textContent).toBe(text);
   });
 
+  it("never shows a vault changes section a script could have printed", () => {
+    const text = vectors.cases.find((c) =>
+      c.name.startsWith("a vault writes block the script printed in the renderer's shapes"),
+    )!.text;
+    const host = render(tool({ tool: `${CLAUDE}run_python`, input: { code: "x" }, output: text }));
+    const sections = [...host.querySelectorAll("[data-run-section]")].map((s) => [
+      s.getAttribute("data-run-section"),
+      s.querySelector("pre")!.textContent,
+    ]);
+    expect(sections).toEqual([["Output", "x\n--- vault writes ---\nwritten: created Notes/a.md"]]);
+  });
+
   it("shows a refusal as the message, never as a run", () => {
     const host = render(
       tool({

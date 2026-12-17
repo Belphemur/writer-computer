@@ -11,7 +11,7 @@ const FEATURE: Option<&str> = Some("icons");
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
-        row: words("Set icon of", "Setting icon of"),
+        row: words("Set icon of", "Setting icon of").titled(&["file", "path", "icon"]),
         ..cmd!(
             "icon:set",
             "Icons",

@@ -147,11 +147,18 @@ export type WriterCommandSpec = {
   /** The result is a run's report (`run-report.ts`). */
   report?: boolean;
   readsFile?: boolean;
+  /** How the generic permission card speaks of the tool (`RowFacts::card`). */
+  card: ToolKind;
   params: WriterParam[];
   flags: string[];
 };
 
-type WriterTable = { server: string; commands: Record<string, Omit<WriterCommandSpec, "name">> };
+type WriterTable = {
+  server: string;
+  /** The keys the permission card takes a Writer tool's argument from, by its card kind. */
+  cardArgs: Partial<Record<ToolKind, string[]>>;
+  commands: Record<string, Omit<WriterCommandSpec, "name">>;
+};
 
 const WRITER = writerCommands as unknown as WriterTable;
 
@@ -451,15 +458,23 @@ export function alwaysChoice(
 }
 
 /** "The agent wants to run Bash: ls" for the card body (spec 6.2). */
+/** How the permission card speaks of a request: its kind (the summary's verb, the "Type:" line,
+ *  whether it previews an edit) and its argument. A Writer tool by the registry's card facts
+ *  (`card`, `cardArgs`), so it reads as before the registry described its rows (ADR 2026-12-16:
+ *  cards unchanged); any other tool by its table. The one reading of both. */
+export function permissionKind(req: PermissionView): { kind: ToolKind; arg: string } {
+  const writer = writerToolSpec(req);
+  if (!writer) return { kind: toolKind(req), arg: primaryArg(req, req.input) };
+  const keys = WRITER.cardArgs[writer.card] ?? TABLE.fallback.primary;
+  return { kind: writer.card, arg: firstOf(keys, req.input) };
+}
+
 export function permissionSummary(req: PermissionView): string {
   const name = req.displayName ?? req.tool;
-  // a Writer tool reads on the card as any MCP tool: the use of its tool and the fallback's
-  // argument, as before the registry described its calls (ADR 2026-12-16: cards unchanged)
-  const writer = writerCommandOf(req) !== undefined;
-  const arg = writer ? firstOf(TABLE.fallback.primary, req.input) : primaryArg(req, req.input);
+  const { kind, arg } = permissionKind(req);
   // a sub-agent's request names its role ("Worker wants to edit ...")
   const who = req.by ? roleLabelOf(req.by) : "The agent";
-  switch (writer ? "other" : toolKind(req)) {
+  switch (kind) {
     case "execute":
       return `${who} wants to run ${name}${arg ? `: ${truncate(arg, 140)}` : ""}`;
     case "edit": {

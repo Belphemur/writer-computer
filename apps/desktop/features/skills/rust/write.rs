@@ -287,7 +287,7 @@ pub const CODE_REFUSED: &str = "skill_update takes no code while Writer's Python
 /// The refusal of both while the sandbox is on but not running in the app.
 pub const NOT_NOW_REFUSED: &str = "Writer's Python sandbox is not running now (it failed, Writer is in safe mode, or it is starting), so skill_update cannot change part of a skill: send the whole texts in body and files";
 
-fn place_text(p: &Place) -> String {
+pub(super) fn place_text(p: &Place) -> String {
     match p {
         Place::Vault => "vault".into(),
         Place::Project(path) => path.clone(),

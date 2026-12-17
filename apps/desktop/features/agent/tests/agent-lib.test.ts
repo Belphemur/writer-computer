@@ -13,11 +13,14 @@ import {
   type Goldens,
 } from "@features/agent/web/lib/mock-client";
 import {
+  KIND_LABEL,
   permissionChoices,
+  permissionKind,
   permissionSummary,
   primaryArg,
   toolKind,
   toolLabel,
+  type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
 import { agentSettingsFrom } from "@features/agent/web/lib/agent-settings";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
@@ -92,13 +95,19 @@ describe("tool kinds", () => {
     expect(
       permissionSummary({ ...base, tool: "mcp__writer__delete", input: { path: "Plan.md" } }),
     ).toBe("The agent wants to use mcp__writer__delete: Plan.md");
+    // a shell request stays a command run, a bare `writer` line too
+    const shell = { ...base, tool: "Bash", input: { command: "writer search query=x" } };
+    expect(permissionKind(shell).kind).toBe("execute");
+    expect(permissionSummary(shell)).toBe("The agent wants to run Bash: writer search query=x");
   });
 
   // ADR 2026-12-16: the permission card reads exactly as before the registry described Writer's
-  // calls. The old hand-written classes (`writer-mcp.json`, deleted) are frozen here as the
-  // reference: every Writer tool they did not name read as the fallback, and still does.
-  it("words a Writer tool's permission as before the registry described it", () => {
-    const OLD_CLASSES: [RegExp, string, string[]][] = [
+  // calls. The old hand-written classes (`writer-mcp.json`, deleted) and the old card's reading of
+  // them are frozen here as the reference: for every Writer tool and every input of one key (so a
+  // key the card used to pick is never hidden by another), the summary and the "Type:" line match.
+  it("words a Writer tool's permission and its type as before the registry described it", () => {
+    const FALLBACK = ["description", "query", "path", "file_path", "command", "url"];
+    const OLD_CLASSES: [RegExp, ToolKind, string[]][] = [
       [
         /^(search|search_context|files|folders|tags?|tasks|graph_.+|bases?(_.+)?|dql|properties|property_read)$/,
         "search",
@@ -107,8 +116,17 @@ describe("tool kinds", () => {
       [/^(read|file|folder|outline|wordcount|active|status|vaults?)$/, "read", ["file", "path"]],
       [/^run_python$/, "execute", ["files", "dependencies"]],
     ];
-    const FALLBACK = ["description", "query", "path", "file_path", "command", "url"];
-    const input = { path: "p.md", name: "n", file: "f", query: "q", description: "d" };
+    const old = (tool: string, input: Record<string, string>) => {
+      const [, kind, keys] = OLD_CLASSES.find(([re]) => re.test(tool)) ?? [
+        null,
+        "other" as ToolKind,
+        FALLBACK,
+      ];
+      const arg = keys.map((k) => input[k]).find(Boolean);
+      const name = `mcp__writer__${tool}`;
+      const verb = kind === "execute" ? "run" : "use";
+      return { summary: `The agent wants to ${verb} ${name}${arg ? `: ${arg}` : ""}`, kind };
+    };
     const base = {
       requestId: "r",
       toolCallId: null,
@@ -116,32 +134,24 @@ describe("tool kinds", () => {
       description: null,
       decisionReason: null,
       suggestions: [],
-      input,
     };
     const tools = Object.values(writerCommands.commands).flatMap((c) =>
-      "tool" in c && c.tool ? [{ tool: c.tool, kind: c.kind }] : [],
+      "tool" in c && c.tool ? [c.tool] : [],
     );
     expect(tools.length).toBeGreaterThan(50);
-    const fallbackArg = FALLBACK.map((k) => (input as Record<string, string>)[k]).find(Boolean);
-    for (const { tool, kind } of tools) {
-      const name = `mcp__writer__${tool}`;
-      const now = permissionSummary({ ...base, tool: name });
-      const cls = OLD_CLASSES.find(([re]) => re.test(tool));
-      const asFallback = `The agent wants to use ${name}: ${fallbackArg}`;
-      if (!cls) {
-        expect(now, tool).toBe(asFallback);
-        continue;
+    const keys = new Set([...FALLBACK, ...OLD_CLASSES.flatMap(([, , k]) => k), "content", "x"]);
+    const inputs = [{}, ...[...keys].map((k) => ({ [k]: `v-${k}` }))];
+    let checked = 0;
+    for (const tool of tools) {
+      for (const input of inputs) {
+        const req = { ...base, tool: `mcp__writer__${tool}`, input };
+        const want = old(tool, input);
+        expect(permissionSummary(req), `${tool} ${JSON.stringify(input)}`).toBe(want.summary);
+        expect(KIND_LABEL[permissionKind(req).kind], tool).toBe(KIND_LABEL[want.kind]);
+        checked++;
       }
-      // a tool the old classes named never raises this card: reads and searches run without a
-      // prompt (Rust pins that set, `writer_commands_the_read_tools_are_the_ones_they_were`) and
-      // run_python is approved by Writer's own card; base_create (a write the old regex took for a
-      // search) is the one that asks, and now reads as every other write
-      if (tool === "base_create") {
-        expect(now).toBe(asFallback);
-        continue;
-      }
-      expect(kind === "search" || kind === "read" || tool === "run_python", tool).toBe(true);
     }
+    expect(checked).toBeGreaterThan(500);
   });
 });
 
