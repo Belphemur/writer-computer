@@ -7,15 +7,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Runs the program as it is and remembers every policy it was asked to enforce.
+/// Runs the program as it is and remembers every policy it was asked to enforce. `named`: the
+/// sandbox it stands for (`landlock`), else `recording`.
 #[derive(Default)]
 struct Recording {
     policies: Mutex<Vec<Policy>>,
+    named: &'static str,
 }
 
 impl Sandbox for Recording {
     fn name(&self) -> &'static str {
-        "recording"
+        if self.named.is_empty() {
+            "recording"
+        } else {
+            self.named
+        }
     }
     fn check(&self) -> Result<(), String> {
         Ok(())
@@ -224,6 +230,257 @@ mod fake {
             .unwrap()
             .render()
             .contains("(no output)"));
+    }
+
+    /// Claude Code's folder in a fake home: this session's saved results, its transcript, another
+    /// session's results and a settings file beside them.
+    fn claude_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        let dir = home.join(".claude/projects/-h-V");
+        let results = dir.join("S/tool-results");
+        fs::create_dir_all(&results).unwrap();
+        fs::write(results.join("x.txt"), "saved result").unwrap();
+        fs::write(dir.join("S.jsonl"), "transcript").unwrap();
+        fs::create_dir_all(dir.join("T/tool-results")).unwrap();
+        (home_dir, home, results)
+    }
+
+    /// Decided 2026-12-16: the chat's saved tool results are bound read-only with no line naming
+    /// them and no approval (no approver is asked: none is there to ask); a run the app handed none
+    /// has none.
+    #[test]
+    fn a_chats_saved_tool_results_are_bound_read_only_with_no_grant_and_no_approval() {
+        let rig = Rig::new();
+        let (_keep, home, results) = claude_home();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        let with = Request {
+            agent_results: Some(results.clone()),
+            ..request("echo hi")
+        };
+        let r = run(&ctx, &with).unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+        run(&ctx, &request("echo hi")).unwrap();
+        let p = sb.policies.lock().unwrap();
+        let bound: Vec<_> = p[0]
+            .grants
+            .iter()
+            .filter(|g| g.root() == grants::Root::Home)
+            .collect();
+        assert_eq!(bound.len(), 1, "{bound:?}");
+        assert_eq!(bound[0].path, results);
+        assert!(!bound[0].writable() && !bound[0].sockets && !bound[0].file);
+        assert!(
+            p[1].grants.iter().all(|g| g.root() != grants::Root::Home),
+            "no chat, no reach"
+        );
+        drop(p);
+        // not there yet: nothing bound, nothing said
+        let gone = Request {
+            agent_results: Some(results.parent().unwrap().join("missing")),
+            ..request("echo hi")
+        };
+        let r = run(&ctx, &gone).unwrap();
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+        assert!(sb.policies.lock().unwrap()[2]
+            .grants
+            .iter()
+            .all(|g| g.root() != grants::Root::Home));
+        // no home folder known: the run goes on without them and says so
+        ctx.home = None;
+        let r = run(&ctx, &with).unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.contains("saved tool results are not readable")),
+            "{:?}",
+            r.notes
+        );
+    }
+
+    /// What the reach holds that the run must not see: on a sandbox that can hide it, counted in
+    /// the answer, never named; on Landlock, which cannot, the reach is left out and the run goes on
+    /// and says why.
+    #[test]
+    fn what_the_reach_hides_is_counted_and_a_sandbox_that_cannot_hide_leaves_it_out() {
+        let rig = Rig::new();
+        let (_keep, home, results) = claude_home();
+        fs::write(results.join("x-password.txt"), "secret").unwrap();
+        let req = Request {
+            agent_results: Some(results.clone()),
+            ..request("echo hi")
+        };
+        for named in ["", "landlock"] {
+            let sb = Recording {
+                named,
+                ..Default::default()
+            };
+            let find = python_only(&rig);
+            let mut ctx = rig.context(&sb, &find, Settings::default());
+            ctx.home = Some(home.clone());
+            let r = run(&ctx, &req).unwrap();
+            assert!(r.succeeded(), "{named}: {}", r.render());
+            let bound = sb.policies.lock().unwrap()[0]
+                .grants
+                .iter()
+                .any(|g| g.path == results);
+            let text = r.render();
+            assert!(!text.contains("x-password"), "{text}");
+            if named == "landlock" {
+                assert!(!bound);
+                assert!(
+                    text.contains("saved tool results are not readable"),
+                    "{text}"
+                );
+            } else {
+                assert!(bound);
+                assert!(
+                    text.contains("1 of this chat's saved tool results not readable"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// A socket in the reach beside a folder the user allowed sockets for: the reach is left out,
+    /// never the user's grant, and the run is not refused for it.
+    #[test]
+    fn a_socket_in_the_reach_beside_a_folder_allowed_sockets_leaves_the_reach_out() {
+        let g = |sockets: bool, has_socket: bool| grants::Grant {
+            line: grants::parse_line("~/a").unwrap(),
+            path: PathBuf::from("/h/a"),
+            real: "~/a".into(),
+            write_pending: false,
+            sockets,
+            has_socket,
+            file: false,
+            hidden: Vec::new(),
+        };
+        let sb = Recording::default();
+        let (kept, why) = crate::pysandbox::run::fit_reach(&sb, &[g(true, true)], g(false, true));
+        assert!(kept.is_none() && why.unwrap().contains("socket"));
+        let (kept, why) = crate::pysandbox::run::fit_reach(&sb, &[g(false, false)], g(false, true));
+        assert!(kept.is_some() && why.is_none());
+    }
+
+    /// The reach is looked at again before the run starts: a change between the looks stops it.
+    #[test]
+    fn a_reach_that_changes_between_the_looks_stops_the_run() {
+        struct Swaps(PathBuf);
+        impl Approver for Swaps {
+            fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+                // a secret-named file appears after the first look
+                fs::write(self.0.join(".env"), "K=V").unwrap();
+                Ok(SecretPairs::default())
+            }
+        }
+        let rig = Rig::new();
+        let (_keep, home, results) = claude_home();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home);
+        let swaps = Swaps(results.clone());
+        ctx.secrets = Some(&swaps);
+        ctx.ask = true;
+        let e = run(
+            &ctx,
+            &Request {
+                agent_results: Some(results),
+                ..request("echo hi")
+            },
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("saved tool results changed as the run began"),
+            "{e}"
+        );
+        assert!(sb.policies.lock().unwrap().is_empty(), "nothing ran");
+    }
+
+    /// The card's row (decided 2026-12-17): an online run with the reach says so to the approver;
+    /// the same run offline, or with no reach, does not, and the digest is the same either way.
+    #[test]
+    fn an_online_run_with_the_reach_tells_the_card_and_the_digest_does_not_change() {
+        #[derive(Default)]
+        struct Asked(Mutex<Vec<(bool, String)>>);
+        impl Approver for Asked {
+            fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((call.reads_results, call.digest.to_string()));
+                Ok(SecretPairs::default())
+            }
+        }
+        let rig = Rig::new();
+        let (_keep, home, results) = claude_home();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let asked = Asked::default();
+        for (online, reach) in [(true, true), (true, false), (false, true)] {
+            let mut ctx = rig.context(
+                &sb,
+                &find,
+                Settings {
+                    binary: None,
+                    network: online,
+                },
+            );
+            ctx.home = Some(home.clone());
+            ctx.secrets = Some(&asked);
+            ctx.ask = true;
+            let req = Request {
+                agent_results: reach.then(|| results.clone()),
+                ..request("echo hi")
+            };
+            run(&ctx, &req).unwrap();
+        }
+        let asked = asked.0.lock().unwrap();
+        assert_eq!(
+            asked.iter().map(|a| a.0).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(asked[0].1, asked[1].1, "the reach is in no digest");
+    }
+
+    /// A results folder that is a link (to another session's folder here) is not bound: the run
+    /// goes on and says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_results_folder_reached_through_a_link_is_not_bound_and_the_run_says_so() {
+        let rig = Rig::new();
+        let (_keep, home, results) = claude_home();
+        let linked = results.parent().unwrap().parent().unwrap().join("L");
+        fs::create_dir_all(&linked).unwrap();
+        let other = results
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("T/tool-results");
+        std::os::unix::fs::symlink(&other, linked.join("tool-results")).unwrap();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home);
+        let req = Request {
+            agent_results: Some(linked.join("tool-results")),
+            ..request("echo hi")
+        };
+        let r = run(&ctx, &req).unwrap();
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.contains("saved tool results are not readable")),
+            "{:?}",
+            r.notes
+        );
+        assert!(sb.policies.lock().unwrap()[0]
+            .grants
+            .iter()
+            .all(|g| g.root() != grants::Root::Home));
     }
 
     /// A vault past the project walk's bounds refuses every Python run, a plain `run_python`
@@ -3731,8 +3988,9 @@ attempt("neighbour", lambda: open({neighbour:?}).read())
         assert!(out.contains("neighbour DENIED"), "{out}");
     }
 
-    /// The chat's saved tool results, handed in by the app, are read in the real sandbox: the
-    /// granted folder only, read-only, and none of Claude Code's other files beside it.
+    /// The chat's saved tool results, handed in by the app, are read in the real sandbox with no
+    /// line naming them (decided 2026-12-16): that folder only, read-only, and none of Claude
+    /// Code's other files beside it; a run the app handed none does not read them.
     #[test]
     fn real_sandbox_reads_the_chats_saved_tool_results_and_nothing_else_of_claude_codes_folder() {
         let rig = Rig::new();
@@ -3746,6 +4004,15 @@ attempt("neighbour", lambda: open({neighbour:?}).read())
         fs::create_dir_all(dir.join("T/tool-results")).unwrap();
         fs::write(dir.join("T/tool-results/y.txt"), "another session").unwrap();
         fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        // links in the folder lead nowhere the run may read
+        std::os::unix::fs::symlink(home.join(".claude/settings.json"), results.join("settings"))
+            .unwrap();
+        std::os::unix::fs::symlink(dir.join("T/tool-results/y.txt"), results.join("other"))
+            .unwrap();
+        // a secret-named file, and a hard link to a file outside, are hidden
+        fs::write(results.join("db-password.txt"), "hunter2").unwrap();
+        fs::write(home.join("outside.txt"), "outside").unwrap();
+        fs::hard_link(home.join("outside.txt"), results.join("hard.txt")).unwrap();
         let code = format!(
             r#"
 def attempt(label, f):
@@ -3754,12 +4021,20 @@ def attempt(label, f):
     except Exception as e:
         print(label, "DENIED")
 attempt("result", lambda: open({x:?}).read())
+attempt("link-settings", lambda: open({ls:?}).read())
+attempt("link-other", lambda: open({lo:?}).read())
+attempt("secret-named", lambda: open({sn:?}).read())
+attempt("hard-link", lambda: open({hl:?}).read())
 attempt("write", lambda: open({x:?}, "a").write("x"))
 attempt("transcript", lambda: open({t:?}).read())
 attempt("other-session", lambda: open({o:?}).read())
 attempt("settings", lambda: open({s:?}).read())
 "#,
             x = results.join("x.txt").display().to_string(),
+            ls = results.join("settings").display().to_string(),
+            lo = results.join("other").display().to_string(),
+            sn = results.join("db-password.txt").display().to_string(),
+            hl = results.join("hard.txt").display().to_string(),
             t = dir.join("S.jsonl").display().to_string(),
             o = dir.join("T/tool-results/y.txt").display().to_string(),
             s = home.join(".claude/settings.json").display().to_string(),
@@ -3785,7 +4060,6 @@ attempt("settings", lambda: open({s:?}).read())
             staged_skill: Vec::new(),
             staged_entry: None,
             skill_view: None,
-            grants: vec![line.clone()],
             agent_results: Some(results.clone()),
             ..request(&code)
         };
@@ -3797,10 +4071,28 @@ attempt("settings", lambda: open({s:?}).read())
             r.render()
         );
         assert!(out.contains("write DENIED"), "{out}");
+        assert!(out.contains("link-settings DENIED"), "{out}");
+        assert!(out.contains("link-other DENIED"), "{out}");
+        assert!(out.contains("secret-named DENIED"), "{out}");
+        assert!(out.contains("hard-link DENIED"), "{out}");
+        assert!(
+            !out.contains("hunter2") && !out.contains("ALLOWED outside"),
+            "{out}"
+        );
         assert!(out.contains("transcript DENIED"), "{out}");
         assert!(out.contains("other-session DENIED"), "{out}");
         assert!(out.contains("settings DENIED"), "{out}");
-        // the same line from a run the app handed nothing (no chat) is refused before it starts
+        // a run the app handed nothing (no chat) does not read them
+        let none = run(
+            &ctx,
+            &Request {
+                agent_results: None,
+                ..req.clone()
+            },
+        )
+        .unwrap();
+        assert!(none.stdout.contains("result DENIED"), "{}", none.render());
+        // and the line that names them is refused before it starts
         let refused = run(
             &ctx,
             &Request {

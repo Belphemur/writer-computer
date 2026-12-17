@@ -114,6 +114,9 @@ pub struct RunCall<'a> {
     /// The files staged for the script (paths relative to the vault).
     pub files: &'a [String],
     pub timeout_secs: u64,
+    /// The run reads the chat's saved tool results and can send data out: the card says so in one
+    /// row, outside `digest` and `folders` (decided 2026-12-17).
+    pub reads_results: bool,
 }
 
 /// `(NAME, value)` pairs; a redacted `Debug`, so no log line or error can carry a value.

@@ -3671,12 +3671,14 @@ impl Session {
         now: Instant,
     ) -> Result<Approval, String> {
         self.approve_run_as(
-            route, names, folders, online, digest, input, tool_call, now, false,
+            route, names, folders, online, digest, input, tool_call, now, false, false,
         )
     }
 
     /// [`Session::approve_run_call`] for the call that owns the approval it waited for (`owner`:
     /// its second pass or its continuation): only it may spend a ticket a waiting call took.
+    /// `reads_results`: the run also reads this chat's saved tool results (decided 2026-12-17): a
+    /// card shows it as one fixed row, never part of what is approved or remembered.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn approve_run_as(
         &self,
@@ -3689,6 +3691,7 @@ impl Session {
         tool_call: Option<String>,
         now: Instant,
         owner: bool,
+        reads_results: bool,
     ) -> Result<Approval, String> {
         // a chat that is not live is refused before any approval is looked at: a remembered
         // "Always allow" never lets a dead session's call through
@@ -3777,6 +3780,11 @@ impl Session {
             via_shell: route == crate::ipc::ToolRoute::Shell,
         });
         log::info!(target: "agent", "agent: asked the user to approve a run with {} secret(s)", names.len());
+        // the saved results row is shown, never kept with the request: no answer remembers it
+        let mut shown = shown;
+        if reads_results {
+            shown.push(grants::saved_results_folder());
+        }
         self.log.push(AgentEvent::SecretRunRequest {
             request_id: request_id.clone(),
             secrets: names.to_vec(),

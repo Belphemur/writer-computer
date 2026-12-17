@@ -34,7 +34,8 @@
 //!
 //! What only the caller knows is handed in ([`Reading`], never looked up here): the home folder, so
 //! a path in it written absolute is read as its `~/` form, and the one folder under a denied one a
-//! chat's run may read, read-only: its agent's saved tool results.
+//! chat's run reads, read-only and with no card: its agent's saved tool results, the run's fixed
+//! reach ([`Resolver::results_reach`]), never a grant.
 //!
 //! Tauri-free. Nothing here logs: a path is never in a log line, only counts and modes.
 
@@ -331,6 +332,10 @@ pub struct VaultCopy {
     pub whole_vault_text: String,
     /// What the native dialog says (`reach the whole vault`).
     pub whole_vault_dialog: String,
+    /// The row a card shows when an online run also reads the chat's saved tool results (decided
+    /// 2026-12-17), and its words: information only, never part of what is approved.
+    pub saved_results_row: String,
+    pub saved_results_text: String,
     /// The rule for the vault lines (` rw`), one sentence for the answer, the hint and the tool text.
     pub vault_line_rule: String,
 }
@@ -352,6 +357,12 @@ pub fn whole_vault_folder() -> Folder {
 
 pub fn is_whole_vault(f: &Folder) -> bool {
     f.folder == vault_copy().whole_vault_row
+}
+
+/// The row a card shows when an online run also reads the chat's saved tool results (decided
+/// 2026-12-17): shown only, never in a digest, a ticket, an allowance or a key.
+pub fn saved_results_folder() -> Folder {
+    Folder::from_key(&vault_copy().saved_results_row)
 }
 
 /// The rows of `grants`, sorted by key, one per folder.
@@ -731,9 +742,21 @@ impl Reading {
         self
     }
 
-    /// The results folder as the app handed it in, when there is one.
-    fn results_folder(&self) -> Option<&Path> {
-        self.results.as_ref().map(|(p, _)| p.as_path())
+    /// The chat's saved tool results are the run's fixed read-only reach (decided 2026-12-16):
+    /// never a grant, so never on a card, a ticket, a key or an allowance. `lines` without those
+    /// that name that folder or a file in it (the reach covers them). Lines already passed
+    /// [`parse_line_with`] with this reading: a ` rw` one was refused there.
+    pub fn outside_reach(&self, lines: Vec<GrantLine>) -> Vec<GrantLine> {
+        let Some((_, r)) = &self.results else {
+            return lines;
+        };
+        lines
+            .into_iter()
+            .filter(|l| {
+                l.root() != Root::Home
+                    || !components_of(l.rel.trim_start_matches('~')).is_ok_and(|c| starts(&c, r))
+            })
+            .collect()
     }
 
     /// `exact` (home-relative components in their own spelling) is the results folder or in it,
@@ -1070,6 +1093,18 @@ fn is_socket(_: &std::fs::FileType) -> bool {
     false
 }
 
+/// A regular file with more than one name (a hard link); one that cannot be looked at counts.
+#[cfg(unix)]
+fn is_hard_linked(entry: &std::fs::DirEntry) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    !entry.metadata().is_ok_and(|m| m.nlink() <= 1)
+}
+
+#[cfg(not(unix))]
+fn is_hard_linked(_: &std::fs::DirEntry) -> bool {
+    false
+}
+
 /// Turns declared grants into real folders, with the rules that depend on where things are.
 pub struct Resolver {
     /// The home folder, canonical.
@@ -1172,6 +1207,12 @@ impl Resolver {
 
     /// The folder of `line` as it is on disk now.
     pub fn resolve(&self, line: &GrantLine) -> Result<Grant, String> {
+        self.resolve_with(line, false)
+    }
+
+    /// [`Resolver::resolve`]; `hard_links` also hides a file inside with more than one link
+    /// ([`Resolver::hidden_in`]).
+    fn resolve_with(&self, line: &GrantLine, hard_links: bool) -> Result<Grant, String> {
         // the lexical rules again: a line may not have come through `parse_line`
         let checked = check_line(line, &self.reading)?;
         match checked.root() {
@@ -1212,11 +1253,7 @@ impl Resolver {
         let named_comps = comps_of_path(Path::new(rest));
         let excused = deny_hit(&named_comps);
         if let Some(why) = excused {
-            let inside = self
-                .reading
-                .results_folder()
-                .and_then(|r| r.canonicalize().ok())
-                .is_some_and(|c| real.starts_with(c));
+            let inside = self.results_expected().is_some_and(|c| real.starts_with(c));
             if !inside {
                 return Err(never_granted(&checked.rel, why));
             }
@@ -1266,7 +1303,7 @@ impl Resolver {
         let (hidden, has_socket) = if file {
             (Vec::new(), false)
         } else {
-            self.hidden_in(&real, &under_comps, HIDE_DEPTH, HIDE_ENTRIES)
+            self.hidden_in(&real, &under_comps, HIDE_DEPTH, HIDE_ENTRIES, hard_links)
                 .map_err(|why| format!("{}: {why}", checked.rel))?
         };
         Ok(Grant {
@@ -1339,13 +1376,16 @@ impl Resolver {
     /// folders reached through this folder. Links are not followed. The same walk says whether a
     /// unix socket file is inside. The walk must finish: one that is cut short (more than `entries`
     /// entries, deeper than `depth`) or meets a folder it cannot read is the error, so a grant is
-    /// never given on a look that missed a corner.
+    /// never given on a look that missed a corner. With `hard_links`, a regular file with more than
+    /// one link is hidden too: it may be another file's content, a sandbox rule on a path cannot
+    /// tell (a link made after this look is not seen).
     fn hidden_in(
         &self,
         dir: &Path,
         under: &[String],
         depth_limit: usize,
         entry_limit: usize,
+        hard_links: bool,
     ) -> Result<(Vec<Hidden>, bool), String> {
         let mut out = Vec::new();
         let mut has_socket = false;
@@ -1389,7 +1429,8 @@ impl Resolver {
                     has_socket = true;
                 } else if !kind.is_symlink() || path.is_file() {
                     let named = crate::code_files::is_secret_name(&name.to_string_lossy());
-                    if named || credential_files().iter().any(|c| starts(&here, c)) {
+                    let linked = hard_links && kind.is_file() && is_hard_linked(&entry);
+                    if named || linked || credential_files().iter().any(|c| starts(&here, c)) {
                         out.push(Hidden {
                             path,
                             dir: false,
@@ -1445,6 +1486,56 @@ impl Resolver {
             }
         }
         Ok((tokens, has_socket))
+    }
+
+    /// Where the chat's saved tool results really are, the one rule for a link on their way: one
+    /// may stand only at the denied folder above them (`~/.claude` kept in a dotfiles folder), as
+    /// [`Resolver::resolve`] follows it, never at or below the project folder. `None`: none was
+    /// handed in, or that folder is not there.
+    fn results_expected(&self) -> Option<PathBuf> {
+        let (_, comps) = self.reading.results.as_ref()?;
+        let above = denied()
+            .iter()
+            .filter(|d| starts(&folded(comps), d))
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        let root = self
+            .home
+            .join(comps[..above].join("/"))
+            .canonicalize()
+            .ok()?;
+        Some(root.join(comps[above..].join("/")))
+    }
+
+    /// The chat's saved tool results as they are on disk now, bound read-only with no card
+    /// ([`Reading::outside_reach`]): `None` when the caller handed none or it does not exist yet.
+    /// The folder bound is where [`Resolver::results_expected`] says, and every rule of `resolve`
+    /// applies, with a hard-linked file hidden too. `Err` says why it is not readable in this run.
+    pub fn results_reach(&self) -> Option<Result<Grant, String>> {
+        let (_, comps) = self.reading.results.as_ref()?;
+        self.home.join(comps.join("/")).symlink_metadata().ok()?;
+        let rel = format!("~/{}", comps.join("/"));
+        let not_plain = format!("{rel} is not a plain folder");
+        Some(
+            self.resolve_with(
+                &GrantLine {
+                    rel,
+                    mode: Mode::Read,
+                },
+                true,
+            )
+            .and_then(|g| {
+                (!g.file && self.results_expected().as_ref() == Some(&g.path))
+                    .then_some(g)
+                    .ok_or(not_plain)
+            })
+            // never approved, so never allowed sockets, whatever the user chose for the folder
+            .map(|g| Grant {
+                sockets: false,
+                ..g
+            }),
+        )
     }
 
     /// Every line, resolved; the first refusal is the error.
@@ -2048,7 +2139,22 @@ mod tests {
         let r = resolver(&h).reading(reading.clone());
         assert_eq!(
             r.resolve(&line_with(&linked, &reading)).unwrap_err(),
-            format!("{linked} leads into a folder Writer never shares with a script")
+            format!("{linked} {NEVER}")
+        );
+        // and one that is a link to a plain folder of the home folder (`resolve` called directly
+        // for the reach's line): never where Claude Code's folder says, refused
+        fs::create_dir_all(h.home.join(&dir[2..]).join("W")).unwrap();
+        std::os::unix::fs::symlink(
+            h.home.join("plain"),
+            h.home.join(&dir[2..]).join("W/tool-results"),
+        )
+        .unwrap();
+        let linked = format!("{dir}/W/tool-results");
+        let reading = reading_for(&h, &linked);
+        let r = resolver(&h).reading(reading.clone());
+        assert_eq!(
+            r.resolve(&line_with(&linked, &reading)).unwrap_err(),
+            format!("{linked} {NEVER}")
         );
     }
 
@@ -2076,6 +2182,109 @@ mod tests {
             r.resolve(&line_with(&through, &reading)).unwrap_err(),
             format!("{through} {NEVER}")
         );
+    }
+
+    /// The reach (decided 2026-12-16): the folder the app named, read-only, with its key files
+    /// hidden; through a linked `~/.claude` as `resolve` allows, never through a link below it;
+    /// nothing when none was handed or it is not there.
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_results_reach_is_the_named_folder_and_no_link_below_claudes_folder_moves_it() {
+        let h = home();
+        fs::create_dir_all(h.home.join("dotfiles/claude")).unwrap();
+        std::os::unix::fs::symlink(h.home.join("dotfiles/claude"), h.home.join(".claude")).unwrap();
+        let dir = claude_code_folder(&h, "-h-V");
+        let results = format!("{dir}/S/tool-results");
+        fs::write(h.home.join(&results[2..]).join(".env"), "K=V").unwrap();
+        // a hard link to a file outside: hidden by the reach's look, a grant's look keeps it
+        fs::write(h.home.join("plain/outside.txt"), "outside").unwrap();
+        fs::hard_link(
+            h.home.join("plain/outside.txt"),
+            h.home.join(&results[2..]).join("hl.txt"),
+        )
+        .unwrap();
+        let g = resolver(&h)
+            .reading(reading_for(&h, &results))
+            .results_reach()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            g.path,
+            h.home.join("dotfiles/claude/projects/-h-V/S/tool-results")
+        );
+        assert!(!g.writable() && !g.file && !g.sockets);
+        let names: Vec<_> = g
+            .hidden
+            .iter()
+            .map(|x| x.path.file_name().unwrap())
+            .collect();
+        assert_eq!(names, [".env", "hl.txt"], "{:?}", g.hidden);
+        let reading = reading_for(&h, &results);
+        let granted = resolver(&h)
+            .reading(reading.clone())
+            .resolve(&line_with(&results, &reading))
+            .unwrap();
+        assert_eq!(granted.hidden.len(), 1, "{:?}", granted.hidden);
+        // none handed, or not there yet: no reach
+        assert!(resolver(&h).results_reach().is_none());
+        let missing = format!("{dir}/N/tool-results");
+        assert!(resolver(&h)
+            .reading(reading_for(&h, &missing))
+            .results_reach()
+            .is_none());
+        // a link below `~/.claude`: to another session's folder, to a plain folder, to `~/.ssh`
+        let at = h.home.join(&dir[2..]);
+        for (name, target) in [
+            ("U", at.join("T/tool-results")),
+            ("W", h.home.join("plain")),
+            ("X", h.home.join(".ssh")),
+        ] {
+            fs::create_dir_all(at.join(name)).unwrap();
+            std::os::unix::fs::symlink(&target, at.join(name).join("tool-results")).unwrap();
+            let linked = format!("{dir}/{name}/tool-results");
+            let e = resolver(&h)
+                .reading(reading_for(&h, &linked))
+                .results_reach()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e, format!("{linked} {NEVER}"));
+        }
+        std::os::unix::fs::symlink(h.home.join("plain"), at.join("Y")).unwrap();
+        let linked = format!("{dir}/Y/tool-results");
+        fs::create_dir_all(h.home.join("plain/tool-results")).unwrap();
+        assert!(resolver(&h)
+            .reading(reading_for(&h, &linked))
+            .results_reach()
+            .unwrap()
+            .is_err());
+    }
+
+    /// A line that names the saved results folder or a file in it is no grant once the reach covers
+    /// it; every other line stays, another session's folder and the project folder never pass.
+    #[test]
+    fn a_line_in_the_saved_results_is_left_to_the_reach_and_nothing_else_is() {
+        let h = home();
+        let dir = claude_code_folder(&h, "-h-V");
+        let results = format!("{dir}/S/tool-results");
+        let reading = reading_for(&h, &results);
+        let lines = vec![
+            line_with(&results, &reading),
+            line_with(&format!("{results}/x.txt"), &reading),
+            line_with("~/.aws", &reading),
+            line_with("Reports/ rw", &reading),
+        ];
+        assert_eq!(
+            texts(&reading.outside_reach(lines.clone())),
+            ["Reports/ rw", "~/.aws"]
+        );
+        // with no results folder handed in, nothing is taken out
+        assert_eq!(Reading::default().outside_reach(lines.clone()), lines);
+        for bad in [dir.clone(), format!("{dir}/T/tool-results")] {
+            assert_eq!(
+                parse_line_with(&bad, &reading).unwrap_err(),
+                format!("{bad} {NEVER}")
+            );
+        }
     }
 
     /// An absolute path in the home folder is its `~/` form, for every home path; outside it, or
@@ -2257,12 +2466,12 @@ mod tests {
         }
         let under = comps_of_path(Path::new("big"));
         // within the limits it finishes
-        assert!(r.hidden_in(&big, &under, 6, 100).is_ok());
+        assert!(r.hidden_in(&big, &under, 6, 100, false).is_ok());
         // too wide
-        let e = r.hidden_in(&big, &under, 6, 3).unwrap_err();
+        let e = r.hidden_in(&big, &under, 6, 3, false).unwrap_err();
         assert!(e.contains("narrower folder"), "{e}");
         // too deep: a folder below the depth limit is not looked into
-        let e = r.hidden_in(&big, &under, 1, 100).unwrap_err();
+        let e = r.hidden_in(&big, &under, 1, 100, false).unwrap_err();
         assert!(e.contains("narrower folder"), "{e}");
         // the real limits are what `resolve` uses: a wide enough folder is refused by name
         let wide = h.home.join("wide");

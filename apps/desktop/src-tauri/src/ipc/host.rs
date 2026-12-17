@@ -124,6 +124,9 @@ pub struct RunApproval<'a> {
     /// The call owns the approval it waited for (its second pass, or its continuation after the
     /// wait): only an owner may spend a ticket that a waiting call took.
     pub owner: bool,
+    /// The run also reads the chat's saved tool results (decided 2026-12-17): one fixed row on the
+    /// card, never part of the key, the digest, a ticket or an allowance.
+    pub reads_results: bool,
 }
 
 /// What the app decided about an online run.

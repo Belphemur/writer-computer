@@ -6835,6 +6835,7 @@ fn approve_owned(
         None,
         Instant::now(),
         true,
+        false,
     )
 }
 
@@ -6990,6 +6991,7 @@ fn an_approval_a_waiting_call_took_is_held_for_it_and_a_retry_opens_no_second_ca
             None,
             Instant::now(),
             true,
+            false,
         )
     };
     assert!(matches!(owned(&session), Ok(Approval::Granted { .. })));
@@ -9595,4 +9597,75 @@ fn a_wired_claude_chats_transport_has_no_agent_level() {
     let (h, t) = gated_chat("normal", &["ok-turn"]);
     h.wait_until("the process is up", || !h.lines("pids.log").is_empty());
     assert_eq!(t.agent_levels(), 0);
+}
+
+/// Decided 2026-12-17: an online run that also reads the chat's saved tool results shows one fixed
+/// row on its card, and the row is in nothing approved: the same key (a ticket for the run without
+/// it covers the run with it), an allowance that never holds it and covers both.
+#[test]
+fn the_saved_results_row_is_shown_on_the_card_and_never_approved() {
+    use crate::ipc::{Approval, ToolRoute::Agent};
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = idle_session(&mut h);
+    let rows = folder_rows(&["~/data"]);
+    let ask = |digest: &str, reads: bool| {
+        session
+            .approve_run_as(
+                Agent,
+                &[],
+                &rows,
+                true,
+                digest,
+                observed(),
+                None,
+                Instant::now(),
+                false,
+                reads,
+            )
+            .unwrap()
+    };
+    let open = |h: &mut Harness| match h.next(CHAT, "secret-run-request", |e| {
+        matches!(e, AgentEvent::SecretRunRequest { .. })
+    }) {
+        AgentEvent::SecretRunRequest {
+            request_id,
+            folders,
+            ..
+        } => (request_id, folders),
+        _ => unreachable!(),
+    };
+    let row = crate::pysandbox::grants::saved_results_folder();
+    assert!(matches!(ask("d1", true), Approval::Waiting(_)));
+    let (id, shown) = open(&mut h);
+    assert!(shown.contains(&row), "{shown:?}");
+    // Allow once: the ticket is the run's key, with or without the row
+    h.sessions
+        .answer_secret_run("w", CHAT, &id, SecretRunAnswer::Once, &[])
+        .unwrap();
+    h.turn_finished(CHAT);
+    assert!(matches!(ask("d1", false), Approval::Granted { .. }));
+    // without the reach, no row
+    assert!(matches!(ask("d2", false), Approval::Waiting(_)));
+    let (id, shown) = open(&mut h);
+    assert!(!shown.contains(&row), "{shown:?}");
+    // Allow for this chat: the allowance never holds the row and covers the run with the reach
+    h.sessions
+        .answer_secret_run("w", CHAT, &id, SecretRunAnswer::ForChat, &[])
+        .unwrap();
+    h.turn_finished(CHAT);
+    assert!(!port
+        .chat_asked_grants
+        .lock()
+        .last()
+        .unwrap()
+        .0
+        .iter()
+        .any(|f| f.contains(&row.folder)));
+    assert!(matches!(ask("d3", true), Approval::Granted { .. }));
+    assert!(session.allowances()[0]
+        .folders
+        .iter()
+        .all(|f| f.folder != row.folder));
 }

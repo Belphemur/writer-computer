@@ -5,7 +5,9 @@ import {
   MODE_WORDS,
   VAULT_WRITES_ALLOWS,
   VAULT_WRITES_TITLE,
+  SAVED_RESULTS_TEXT,
   WHOLE_VAULT_TEXT,
+  isSavedResultsRow,
   isVaultRow,
   isWholeVaultRow,
   vaultPath,
@@ -135,6 +137,9 @@ function ModePicker({ row, modes }: { row: FolderRow; modes: FolderModes }) {
   );
 }
 
+/** A fixed row of a card with no choice (the whole vault, the chat's saved tool results). */
+const FIXED_ROW = "mb-2 rounded-md border border-[var(--link-color)] p-2 text-[13px] font-semibold";
+
 /**
  * The folders of the home folder a run is granted (ADR 2026-12-04), one row each with its mode
  * ("declared → real" when the name asked for was a link to another folder), and the sentence that
@@ -151,16 +156,21 @@ export function FolderGrants({
   modes?: FolderModes;
 }) {
   const whole = folders.some(isWholeVaultRow);
+  const results = folders.some(isSavedResultsRow);
   const vault = folders.filter(isVaultRow);
-  const home = folders.filter((r) => !isVaultRow(r) && !isWholeVaultRow(r));
+  const home = folders.filter(
+    (r) => !isVaultRow(r) && !isWholeVaultRow(r) && !isSavedResultsRow(r),
+  );
   return (
     <>
       {whole && (
-        <p
-          data-whole-vault
-          className="mb-2 rounded-md border border-[var(--link-color)] p-2 text-[13px] font-semibold"
-        >
+        <p data-whole-vault className={FIXED_ROW}>
           {WHOLE_VAULT_TEXT}
+        </p>
+      )}
+      {results && (
+        <p data-saved-results className={FIXED_ROW}>
+          {SAVED_RESULTS_TEXT}
         </p>
       )}
       <VaultWrites rows={vault} modes={modes} />

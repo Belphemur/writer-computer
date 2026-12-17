@@ -290,6 +290,7 @@ impl crate::ipc::ChatHandle for SessionChat {
             run.tool_call.clone(),
             std::time::Instant::now(),
             run.owner,
+            run.reads_results,
         )
     }
 

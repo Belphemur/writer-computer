@@ -364,6 +364,8 @@ mod secrets {
         folders: Mutex<Vec<(Vec<String>, bool)>>,
         /// Where the chat's agent saved its tool results (`ChatHandle::agent_results`), home-relative.
         results: Mutex<Option<String>>,
+        /// `RunApproval::reads_results` of each approval asked (the card's fixed row).
+        reads: Mutex<Vec<bool>>,
     }
 
     impl FakeChat {
@@ -384,6 +386,7 @@ mod secrets {
                 held: Default::default(),
                 folders: Mutex::default(),
                 results: Mutex::default(),
+                reads: Mutex::default(),
             }
         }
 
@@ -432,6 +435,7 @@ mod secrets {
                 .lock()
                 .unwrap()
                 .push((crate::pysandbox::grants::keys(run.folders), run.online));
+            self.reads.lock().unwrap().push(run.reads_results);
             if *self.held.lock().unwrap() && !run.owner {
                 return Ok(crate::ipc::Approval::Held);
             }
@@ -877,47 +881,79 @@ mod secrets {
     }
 
     /// The chat's saved tool results are the one folder of Claude Code's a run of that chat may
-    /// read: asked on the card like any folder (its `~/` or its absolute form), refused for a chat
-    /// that has none and for every other folder beside them.
+    /// read, with no card (decided 2026-12-16): read without naming them, or named (its `~/` or its
+    /// absolute form, the folder or a file in it) and still no card, an offline run as a folder line
+    /// makes it; refused for a chat that has none and for every other folder beside them, and never
+    /// for writing.
     #[test]
-    fn a_chats_saved_tool_results_reach_the_card_and_nothing_else_of_claude_codes_folder_does() {
+    fn a_chats_saved_tool_results_are_read_with_no_card_and_nothing_else_of_claude_codes_folder_is()
+    {
         let (h, home) = host_with_home();
         let home = home.path().canonicalize().unwrap();
         let results = ".claude/projects/-h-V/S/tool-results";
         std::fs::create_dir_all(home.join(results)).unwrap();
-        std::fs::write(home.join(results).join("x.txt"), "r").unwrap();
+        std::fs::write(home.join(results).join("x.txt"), "saved").unwrap();
         std::fs::write(home.join(".claude/projects/-h-V/S.jsonl"), "t").unwrap();
-        let ask = |files: String| {
+        let x = home.join(results).join("x.txt");
+        let go = |files: String| {
             call(
                 &h,
                 ipc::RUN_ONLINE,
-                json!({"code": "echo hi", "files": files, "online": false, "chat": "chat-1"}),
+                json!({"code": format!("cat {}", x.display()), "files": files, "chat": "chat-1"}),
             )
-            .unwrap_err()
         };
         let folder = format!("~/{results}");
-        // a chat whose agent saved none: never granted, no card
-        let e = ask(folder.clone());
+        // a chat whose agent saved none (a backend with no saved results): never granted, no card,
+        // and a run that names nothing says nothing of them
+        let e = go(folder.clone()).unwrap_err();
         assert!(e.message.contains("is never granted"), "{}", e.message);
-        assert!(h.chat.folders.lock().unwrap().is_empty());
-        *h.chat.results.lock().unwrap() = Some(results.to_string());
-        for files in [folder.clone(), home.join(results).display().to_string()] {
-            assert_eq!(ask(files).message, crate::pysandbox::secrets::WAITING);
-        }
-        assert_eq!(
-            h.chat.folders.lock().unwrap().as_slice(),
-            [(vec![folder.clone()], false), (vec![folder.clone()], false)],
-            "its absolute form is the same folder and the same card"
+        let out = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "online": false, "chat": "chat-1"}),
+        )
+        .unwrap();
+        assert!(
+            !out["text"].as_str().unwrap().contains("saved tool results"),
+            "{out}"
         );
+        *h.chat.results.lock().unwrap() = Some(results.to_string());
+        for files in [
+            folder.clone(),
+            format!("{folder}/x.txt"),
+            home.join(results).display().to_string(),
+        ] {
+            let out = go(files.clone()).unwrap();
+            assert_eq!(out["ok"], true, "{files}: {out}");
+            assert!(out["text"].as_str().unwrap().contains("saved"), "{out}");
+        }
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
         for bad in [
             "~/.claude/projects/-h-V/S.jsonl".to_string(),
             "~/.claude/projects/-h-V".to_string(),
+            "~/.claude/projects/-h-V/T/tool-results".to_string(),
             format!("{folder} rw"),
         ] {
-            let e = ask(bad.clone());
+            let e = go(bad.clone()).unwrap_err();
             assert!(e.message.contains("never granted"), "{bad}: {}", e.message);
         }
-        assert_eq!(h.chat.folders.lock().unwrap().len(), 2, "no card for any");
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card for any");
+        // beside another folder, the card shows that folder alone
+        let e = go(format!("{folder}\n~/.kube")).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(
+            h.chat.folders.lock().unwrap().as_slice(),
+            [(vec!["~/.kube".to_string()], false)]
+        );
+        // offline: no row; online: the card's one fixed row (decided 2026-12-17)
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "online": true, "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(h.chat.reads.lock().unwrap().as_slice(), [false, true]);
     }
 
     /// A line the shell's own check refuses goes to the app all the same when the call is a chat's

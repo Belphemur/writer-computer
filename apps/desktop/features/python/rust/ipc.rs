@@ -308,6 +308,7 @@ impl Approver for AppApprover {
             route: self.route,
             tool_call: self.tool_call.clone(),
             owner: self.owner,
+            reads_results: call.reads_results,
         });
         if let Ok(Approval::Granted { read_only, sockets }) = &approval {
             *self.read_only.lock().unwrap_or_else(|p| p.into_inner()) = read_only.clone();
@@ -365,7 +366,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     // vault files and folders of the home folder, told apart and checked again here: the CLI's
     // check is not trusted. Read with what only the app knows: the home folder (an absolute path
     // in it is its `~/` form) and the folder where this chat's agent saved its tool results, the
-    // one denied folder its script may read
+    // one denied folder its script reads, read-only, with no card
     let home = crate::pysandbox::app_run::home_of(call.host.as_ref());
     let agent_results = home.as_deref().and_then(|h| chat.agent_results(h));
     let reading = crate::pysandbox::grants::Reading::new(home.as_deref(), agent_results.as_deref())
@@ -411,6 +412,10 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     if skills_only {
         return Ok(json!({ "found": false }));
     }
+    // the chat's saved tool results are the run's fixed read-only reach (decided 2026-12-16): a
+    // line that names them asks nothing and is no grant (a skill's script above got it as named,
+    // and its rules refuse it)
+    let grants = reading.outside_reach(grants);
     let request = crate::pysandbox::Request {
         staged_skill: Vec::new(),
         staged_entry: None,
