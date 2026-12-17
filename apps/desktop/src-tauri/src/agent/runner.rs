@@ -114,6 +114,9 @@ pub(crate) struct SessionInit {
     pub sink: Sink,
     /// The agent this chat runs on.
     pub backend: Arc<Backend>,
+    /// The chat's temp folder (ADR 2026-12-17), made before the first launch names it; the session
+    /// owns it from here. `None` where none could be made (the chat's runs keep their own temp).
+    pub temp: Option<crate::pysandbox::chat_tmp::ChatTemp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -713,6 +716,11 @@ pub struct Session {
     live: AtomicBool,
     /// The route memory's writes of this chat (`remember_route`).
     route_writes: Arc<RouteWrites>,
+    /// The chat's temp folder (ADR 2026-12-17). The session owns it because the session is what
+    /// lives as long as the chat is open in this app run: a restart of its process (a reload, the
+    /// idle end and the next message) keeps the session, and so the folder; every end of the chat
+    /// deletes it ([`Self::shutdown`], [`Self::finish_terminal`], the drop as a backstop).
+    temp: Option<crate::pysandbox::chat_tmp::ChatTemp>,
     inner: StateLock,
 }
 
@@ -813,6 +821,7 @@ impl Session {
             log,
             live: AtomicBool::new(false),
             route_writes: Arc::default(),
+            temp: init.temp,
             inner: StateLock::new(Inner {
                 launch: with_chat_rules(config, me.clone()),
                 agent_tiers: BTreeMap::new(),
@@ -927,6 +936,23 @@ impl Session {
         ops.session_id_ok(&id)
             .then(|| ops.saved_results(home, self.project_dir(), &id))
             .flatten()
+    }
+
+    /// The chat's temp folder (ADR 2026-12-17), the same path for the chat's whole life; `None`
+    /// once the chat has ended (the folder is gone) or when none could be made.
+    pub fn temp_dir(&self) -> Option<std::path::PathBuf> {
+        if self.is_terminal() {
+            return None;
+        }
+        self.temp.as_ref().map(|t| t.path().to_path_buf())
+    }
+
+    /// Deletes the chat's temp folder (`ChatTemp::delete`: once, no link followed). Every end of
+    /// the chat calls it.
+    fn delete_temp(&self) {
+        if let Some(t) = &self.temp {
+            t.delete();
+        }
     }
 
     /// Whether the calling thread holds a chat's state lock; `transport_tests` uses it to prove
@@ -2730,6 +2756,17 @@ impl Session {
         g.state = AgentSessionState::Ended;
         self.drop_pending(g);
         self.drop_open_cards(g);
+        // the chat has ended: so has its temp folder (its process is gone, or never was), deleted
+        // off the chat's lock; with no thread to do it (the host stopped) here, and the drop of
+        // the session is the backstop either way
+        let off_lock = self.me.upgrade().is_some_and(|me| {
+            self.spawner
+                .spawn("agent-temp-delete", move |_| me.delete_temp())
+                .is_ok()
+        });
+        if !off_lock {
+            self.delete_temp();
+        }
         self.points.emit(
             &api::CHAT_ENDED,
             &api::ChatEnded {
@@ -4363,20 +4400,26 @@ impl Session {
         }
     }
 
-    /// Window closed, vault switched, trust revoked, app exit: kill the group at once.
+    /// Window closed, vault switched, trust revoked, feature off, app exit: kill the group at once.
+    /// The chat's temp folder goes here too, off the chat's lock, whether or not the chat was
+    /// already closing: the exit of the process may never be seen when the app quits. Every caller
+    /// is a close step under the close budget (`close.rs`: the window's teardown, the exit hooks,
+    /// the feature's stop).
     pub(crate) fn shutdown(&self) {
-        let mut g = self.inner.lock();
-        if g.terminal {
-            return;
+        {
+            let mut g = self.inner.lock();
+            if !g.terminal {
+                g.terminal = true;
+                g.queue.clear();
+                if g.live_gen.is_some() {
+                    g.closing = Some(Closing::Shutdown);
+                    self.signal(&g, Close::Kill);
+                } else {
+                    self.finish_terminal(&mut g, SessionEndReason::VaultSwitched, None, None);
+                }
+            }
         }
-        g.terminal = true;
-        g.queue.clear();
-        if g.live_gen.is_some() {
-            g.closing = Some(Closing::Shutdown);
-            self.signal(&g, Close::Kill);
-        } else {
-            self.finish_terminal(&mut g, SessionEndReason::VaultSwitched, None, None);
-        }
+        self.delete_temp();
     }
 
     /// Idle for longer than the limit: end the process quietly (the next message resumes).

@@ -29,6 +29,7 @@
 
 pub mod app_run;
 mod boot;
+pub mod chat_tmp;
 mod deps;
 mod engine;
 mod envs;
@@ -48,6 +49,7 @@ pub(crate) mod testkit;
 mod toolchain;
 pub mod writeback;
 
+pub use boot::app_start;
 pub use deps::parse_list as file_list;
 pub use engine::{decide_layer, parse_timeout, settings_from_config, sweep_old_runs, Engine};
 pub use policy::{
@@ -226,6 +228,11 @@ pub struct Request {
     /// read-only (`grants::Reading`). Filled by the app from the chat that asked, never from a
     /// caller's arguments; `None` for a run of no chat and for a skill's run.
     pub agent_results: Option<std::path::PathBuf>,
+    /// The chat's temp folder (`ChatHandle::temp_dir`, ADR 2026-12-17): the run's `TMPDIR`, read
+    /// and write, shared with the chat's other runs and its agent. Filled by the app from the chat
+    /// that asked, never from a caller's arguments; in no approval, digest or key. `None` (the run
+    /// gets a temp of its own, deleted with it) for a run of no chat and a staged root.
+    pub chat_tmp: Option<std::path::PathBuf>,
     /// The run's root in place of the vault (ADR 2026-12-16, a `skill_update` with `code`): these
     /// files (relative path and bytes) are written, writable, where the vault would be, the script
     /// starts there, and the vault itself is never laid out, cloned, mounted or looked through.
@@ -274,6 +281,8 @@ impl Request {
             staged_root: Some(StagedRoot { files, caps }),
             // a script on a private copy of a skill reads nothing of the home folder
             agent_results: None,
+            // and shares no chat's temp folder: its temp is its own (ADR 2026-12-17)
+            chat_tmp: None,
         }
     }
 }

@@ -685,6 +685,7 @@ impl AgentSessions {
         backend: &Backend,
         p: &StartParams,
         cwd: &Path,
+        temp: Option<&Path>,
     ) -> Result<(LaunchConfig, Option<SpawnError>), String> {
         let req = &p.request;
         let mut settings = req.settings.clone();
@@ -712,11 +713,14 @@ impl AgentSessions {
         }
         // The chat's backend: its adapter names the tools, takes the MCP server and renders the
         // roles.
-        let add_dirs = if cwd != p.root {
-            vec![p.root.to_string_lossy().into_owned()]
-        } else {
-            Vec::new()
-        };
+        // The extra folders the backend works in: the vault above a project, and the chat's temp
+        // folder (ADR 2026-12-17), each backend told them its own way.
+        let add_dirs = (cwd != p.root)
+            .then_some(p.root.as_path())
+            .into_iter()
+            .chain(temp)
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
         // Writer's own MCP server (the search and vault tools), when the launcher exists and is a
         // path the backend can be given. Built first: what the features tell every agent about
         // their tools is only true while this server serves them, and a backend with its own tool
@@ -838,6 +842,8 @@ impl AgentSessions {
                 .any(|c| super::shell_gate::is_gated_pattern(c)),
             guidance.shell_patterns(),
         )
+        // the chat's temp folder is the chat's own to read, like the vault (ADR 2026-12-17, 3)
+        .with_temp(temp.map(Path::to_path_buf))
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
         .with_saved({
@@ -894,6 +900,7 @@ impl AgentSessions {
                 route,
                 route_note: route_note.as_deref(),
                 sources: &sources,
+                temp,
             })?;
             Ok(Rendering {
                 route,
@@ -937,6 +944,7 @@ impl AgentSessions {
                 agents,
                 cli_dir: p.cli_dir.clone(),
                 memory_dir,
+                temp_dir: temp.map(Path::to_path_buf),
                 mcp,
                 skills,
                 user_skills,
@@ -976,6 +984,7 @@ impl AgentSessions {
             agents: None,
             cli_dir: None,
             memory_dir: None,
+            temp_dir: None,
             mcp: None,
             skills: Vec::new(),
             user_skills: None,
@@ -997,6 +1006,7 @@ impl AgentSessions {
                 shared: Arc::downgrade(&self.shared),
                 sink,
                 backend,
+                temp: None,
             },
             config,
             make,
@@ -1059,13 +1069,33 @@ impl AgentSessions {
             }
         }
         let existing = existing.filter(|s| !s.is_terminal());
+        // the chat's temp folder (ADR 2026-12-17): the open chat's own, else a new one made now,
+        // before the launch that names it; the session owns it from `session_for` on
+        let made = match &existing {
+            Some(_) => None,
+            None => p
+                .cli_dir
+                .as_deref()
+                .and_then(route_memory::dir_of)
+                .and_then(|data| {
+                    crate::pysandbox::chat_tmp::ChatTemp::make(data)
+                        .inspect_err(|e| {
+                            log::warn!(target: "agent", "agent: no temp folder for a chat: {e}")
+                        })
+                        .ok()
+                }),
+        };
+        let temp = match &existing {
+            Some(s) => s.temp_dir(),
+            None => made.as_ref().map(|t| t.path().to_path_buf()),
+        };
 
-        let (config, missing) = match self.config_for(&backend, &p, &cwd) {
+        let (config, missing) = match self.config_for(&backend, &p, &cwd, temp.as_deref()) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!(target: "agent", "agent: could not prepare the project context");
                 // surface it on the chat; no process starts without its instructions
-                let session = self.session_for(&backend, &p, &cwd, existing, None)?;
+                let session = self.session_for(&backend, &p, &cwd, existing, None, made)?;
                 session.fail(&SpawnError::Invalid(format!(
                     "Could not prepare the project context: {e}"
                 )));
@@ -1075,7 +1105,7 @@ impl AgentSessions {
                 });
             }
         };
-        let session = self.session_for(&backend, &p, &cwd, existing, Some(config))?;
+        let session = self.session_for(&backend, &p, &cwd, existing, Some(config), made)?;
         if let Some(err) = missing {
             session.fail(&err);
         } else if let Err(err) = session.ensure_process() {
@@ -1094,6 +1124,7 @@ impl AgentSessions {
         cwd: &Path,
         existing: Option<Arc<Session>>,
         config: Option<LaunchConfig>,
+        temp: Option<crate::pysandbox::chat_tmp::ChatTemp>,
     ) -> Result<Arc<Session>, Rejected> {
         if let Some(s) = existing {
             if let Some(c) = config {
@@ -1111,6 +1142,7 @@ impl AgentSessions {
             agents: None,
             cli_dir: None,
             memory_dir: None,
+            temp_dir: None,
             mcp: None,
             skills: Vec::new(),
             user_skills: None,
@@ -1135,6 +1167,7 @@ impl AgentSessions {
                 shared: Arc::downgrade(&self.shared),
                 sink: Arc::clone(&p.sink),
                 backend: Arc::clone(backend),
+                temp,
             },
             config,
         )

@@ -82,6 +82,8 @@ pub struct SpawnContext<'a> {
     /// Where the project's sources resolve and the manifest built once for this spawn, shared by
     /// every route's rendering.
     pub sources: &'a SpawnSources<'a>,
+    /// The chat's temp folder (ADR 2026-12-17): the Writer block's temp line. `None`: no line.
+    pub temp: Option<&'a Path>,
 }
 
 /// Facts about a chat's CLI session, reported to the chat store.

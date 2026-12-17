@@ -279,6 +279,10 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.saved_results(home)
     }
 
+    fn temp_dir(&self) -> Option<PathBuf> {
+        self.0.temp_dir()
+    }
+
     fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<crate::ipc::Approval, String> {
         self.0.approve_run_as(
             run.route,

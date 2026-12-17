@@ -94,6 +94,51 @@ pub(crate) fn names_vault_prefix(stderr: &str) -> bool {
 /// Said after a failed run that looked for a path of the home folder it was not given.
 pub const PATHS_HINT: &str = "Paths outside the vault need `files=`";
 
+/// Said after a failed run that wrote to the machine's temp folder, which no script may use (where
+/// the sandbox cannot show the chat's temp folder at `/tmp`: macOS, Landlock).
+pub const TMP_HINT: &str =
+    "The machine's `/tmp` is closed to scripts: write temp files under `$TMPDIR` (in a chat, the chat's temp folder)";
+
+/// Did a failed run name the machine's temp folder (`/tmp`, `/private/tmp`, `/var/tmp`) as a path
+/// it could not use? Text only.
+pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
+    let said_so = [
+        "PermissionError",
+        "Operation not permitted",
+        "Permission denied",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m));
+    said_so
+        && ["/tmp", "/private/tmp", "/var/tmp"].iter().any(|t| {
+            ['\'', '"', ' ', '\n'].iter().any(|before| {
+                stderr.contains(&format!("{before}{t}/"))
+                    || stderr.contains(&format!("{before}{t}{before}"))
+            })
+        })
+}
+
+/// Could a run reach a unix socket in the chat's temp folder? Only under bubblewrap, with its
+/// unix-socket filter off: lifted (a folder the user allowed sockets for: one could be placed there
+/// at any time), or never on (an offline run with no folder, `policy::needs_unix_socket_filter`)
+/// while the folder holds a socket now (`has_socket`, the room walk's look). Seatbelt never lets a
+/// socket be reached by a written folder's path, Landlock refuses every socket of a script, and a
+/// filter that is on refuses them all. Such a run keeps a temp of its own (ADR 2026-12-17, 2: no
+/// unix socket in it for a run that may not use one). `grants` is every folder the policy binds.
+pub(super) fn reaches_sockets_in_tmp(
+    sandbox: &dyn Sandbox,
+    grants: &[Grant],
+    network: bool,
+    has_socket: bool,
+) -> bool {
+    sandbox.name() == "bwrap"
+        && (grants.iter().any(|g| g.sockets) || (has_socket && grants.is_empty() && !network))
+}
+
+/// The line a run of a chat that kept a temp of its own says (see [`reaches_sockets_in_tmp`]).
+pub const OWN_TMP_NOTE: &str =
+    "This run could reach a unix socket in the chat's temp folder, so its temp is its own";
+
 /// Did a failed run look for a path in the home folder it was not granted? Its stderr says a path
 /// is missing or denied and names the user's home folder, or the run's own `HOME` followed by a
 /// dot folder (`~/.aws` expanded), or a literal `~/`. Text only: nothing here reads a file.
@@ -414,6 +459,8 @@ fn home_vars_in(work: &Work, tmpdir: &Path) -> Vec<(String, String)> {
     vec![
         pair("HOME", lossy(&work.dir)),
         pair("TMPDIR", lossy(tmpdir)),
+        pair("TMP", lossy(tmpdir)),
+        pair("TEMP", lossy(tmpdir)),
         pair("XDG_CACHE_HOME", lossy(&work.dir.join("cache"))),
         pair("XDG_CONFIG_HOME", lossy(&work.dir.join("config"))),
         pair("MPLCONFIGDIR", lossy(&work.dir.join("mpl"))),
@@ -689,6 +736,7 @@ fn build_env(
         cwd: work.dir.clone(),
 
         overlays: Vec::new(),
+        tmp: None,
     };
     let path = ctx
         .env
@@ -773,6 +821,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             (!req.grants.is_empty(), "folders"),
             (!req.secrets.is_empty(), "secrets"),
             (req.agent_results.is_some(), "a chat's saved tool results"),
+            (req.chat_tmp.is_some(), "a chat's temp folder"),
             (req.staged_entry.is_some(), "a skill's folder"),
             (ctx.settings.network, "the network"),
         ];
@@ -965,6 +1014,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             ));
         }
     }
+    // the chat's temp folder has room, before anyone is asked: a full one refuses the run, in one
+    // line, and nothing runs (ADR 2026-12-17, 1). Not part of the digest or of any approval
+    let room = match &req.chat_tmp {
+        Some(tmp) => super::chat_tmp::check_room(tmp).map_err(Error::BadFile)?,
+        None => Default::default(),
+    };
     // A run that names secrets is decided here, on what the app observed: after staging (so the
     // files' contents are in the digest) and before anything executes or installs. The values
     // exist from this point only, and only in this function's `values`.
@@ -1073,6 +1128,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         }
         // bound read-only like a grant, never approved as one
         again.extend(reach.iter().cloned());
+        // the chat's temp folder, unless this run could reach a socket placed in it
+        let own_tmp = req.chat_tmp.is_some()
+            && reaches_sockets_in_tmp(ctx.sandbox, &again, ctx.settings.network, room.has_socket);
+        let chat_tmp = req.chat_tmp.clone().filter(|_| !own_tmp);
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
         // the vault's write rows are staged and copied back, never bound; what it reads is mounted
@@ -1168,6 +1227,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             // entries (`tmp/`, the home links) are in the folder above it
             cwd: work.vault(),
             overlays,
+            tmp: chat_tmp.clone(),
         };
         // `-I` also takes the script's folder off `sys.path` (safe-path), which would hide a
         // staged skill's siblings: a staged run keeps the same isolation as `-E -s` (no
@@ -1192,12 +1252,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             .wrap(&policy, &python, &args)
             .map_err(Error::NoSandbox)?;
         let mut env = narrow(&ctx.env);
-        // TMPDIR: the run's own `/tmp` under bubblewrap (a tmpfs of its own), else its folder's `tmp/`
-        // (mode 0700, deleted with the run folder); the machine's temp folders are in no rule
-        let tmpdir = if binds_tmp {
-            PathBuf::from("/tmp")
-        } else {
-            work.tmp()
+        // TMPDIR: the chat's temp folder by its real path, the same inside and outside the sandbox
+        // (ADR 2026-12-17); with none, the run's own `/tmp` under bubblewrap (a tmpfs of its own),
+        // else its folder's `tmp/` (mode 0700, deleted with the run folder); the machine's temp
+        // folders are in no rule
+        let tmpdir = match &chat_tmp {
+            Some(tmp) => tmp.clone(),
+            None if binds_tmp => PathBuf::from("/tmp"),
+            None => work.tmp(),
         };
         env.extend(home_vars_in(&work, &tmpdir));
         env.push(pair("MPLBACKEND", "Agg"));
@@ -1377,6 +1439,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         let hint = if staged_root.is_some() {
             // the hints name the vault and `files=`, which such a run has neither of
             None
+        } else if failed && !binds_tmp && missed_the_machine_tmp(&stderr) {
+            // before the home folder's: a script's own path is under the home folder too
+            Some(TMP_HINT)
         } else if grants.is_empty()
             && failed
             && missed_a_home_path(&stderr, ctx.home.as_deref(), &work.dir)
@@ -1400,6 +1465,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             root,
             notes: {
                 let mut notes = Vec::new();
+                if own_tmp {
+                    notes.push(OWN_TMP_NOTE.to_string());
+                }
                 if degraded.is_none() && !ignored.is_empty() {
                     notes.push(scrub.text(&super::writeback::ignored_note(&ignored)));
                 }

@@ -56,6 +56,10 @@ pub struct Policy {
     pub cwd: PathBuf,
     /// Copy-on-write layers of the vault (ADR 2026-12-10, 3b): bubblewrap only, empty elsewhere.
     pub overlays: Vec<Overlay>,
+    /// The chat's temp folder (ADR 2026-12-17), canonical: read and write like [`Policy::writes`]
+    /// on every sandbox, and bubblewrap also binds it at `/tmp` in place of the run's own tmpfs.
+    /// `None`: the run's temp is its own. Never a grant: it lifts or adds no socket rule.
+    pub tmp: Option<PathBuf>,
 }
 
 /// One vault folder shown to the script as a writable overlay: the real folder below, what the run
@@ -131,7 +135,13 @@ impl Policy {
             network: false,
             cwd,
             overlays: Vec::new(),
+            tmp: None,
         }
+    }
+
+    /// Every folder the run reads and writes: [`Policy::writes`] and the chat's temp folder.
+    pub fn writable(&self) -> impl Iterator<Item = &PathBuf> {
+        self.writes.iter().chain(self.tmp.iter())
     }
 
     /// The folders a [`Reads::Only`] policy adds to the system's.
@@ -272,8 +282,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
         Ok(format!("(subpath (param \"{key}\"))"))
     };
     let writes = policy
-        .writes
-        .iter()
+        .writable()
         .map(|p| param("W", p))
         .collect::<Result<Vec<_>, _>>()?;
     let mut p = String::from("(version 1)\n");
@@ -323,7 +332,8 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
                 .collect();
             let listed = roots.join(" ");
             p.push_str("(deny default)\n(import \"bsd.sb\")\n(allow process-fork)\n");
-            // the machine's shared temp folders are never the run's: its own is `<run folder>/tmp` (`TMPDIR`)
+            // the machine's shared temp folders are never the run's: its own is `<run folder>/tmp`,
+            // or the chat's temp folder (`TMPDIR`), allowed below with the writes
             p.push_str("(deny file-write* file-read* (subpath \"/private/tmp\") (subpath \"/tmp\") (subpath \"/private/var/tmp\"))\n");
             // `bsd.sb` allows metadata everywhere; take that back, then give it to the allowed paths
             p.push_str("(deny file-read-metadata)\n");
@@ -332,7 +342,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             let mut ancestors: Vec<PathBuf> = system_paths()
                 .map(PathBuf::from)
                 .chain(policy.reads_roots().cloned())
-                .chain(policy.writes.iter().cloned())
+                .chain(policy.writable().cloned())
                 .chain(policy.grants.iter().map(|g| g.path.clone()))
                 .flat_map(|path| {
                     path.ancestors()
@@ -619,12 +629,20 @@ fn bwrap_args_with(policy: &Policy, sized: bool) -> Result<Vec<OsString>, String
         }
     }
     push(&["--proc", "/proc", "--dev", "/dev"]);
-    // the run's own `/tmp`: a tmpfs of its own, in memory, gone with the sandbox (ADR 2026-12-10, 3)
-    if sized {
-        push(&["--size", &TMP_BYTES.to_string()]);
+    match &policy.tmp {
+        // the chat's temp folder at `/tmp` too, so a literal `/tmp/x` is the chat's (ADR
+        // 2026-12-17, 2); it is also bound at its own path with the writes below
+        Some(tmp) => push(&["--bind", text(tmp)?, "/tmp"]),
+        // the run's own `/tmp`: a tmpfs of its own, in memory, gone with the sandbox (ADR
+        // 2026-12-10, 3)
+        None => {
+            if sized {
+                push(&["--size", &TMP_BYTES.to_string()]);
+            }
+            push(&["--tmpfs", "/tmp"]);
+        }
     }
-    push(&["--tmpfs", "/tmp"]);
-    for w in &policy.writes {
+    for w in policy.writable() {
         let w = text(w)?;
         push(&["--bind", w, w]);
     }
@@ -835,8 +853,7 @@ impl Sandbox for Landlock {
             return Err("a single file as a grant needs bubblewrap on this machine (install it); name its folder".into());
         }
         for p in policy
-            .writes
-            .iter()
+            .writable()
             .chain(policy.grants.iter().map(|g| &g.path))
             .chain(std::iter::once(&policy.cwd))
         {
@@ -915,6 +932,7 @@ mod tests {
             cwd: "/data/runs/r1".into(),
 
             overlays: Vec::new(),
+            tmp: None,
         }
     }
 
@@ -986,6 +1004,7 @@ mod tests {
             cwd: "/cache".into(),
 
             overlays: Vec::new(),
+            tmp: None,
         };
         let (p, _) = sbpl(&install).unwrap();
         assert!(p.contains("(allow default)\n(deny file-write*)"));
@@ -1613,6 +1632,7 @@ mod tests {
                     ),
                 ],
             }],
+            tmp: None,
         };
         let joined = bwrap_args(&policy)
             .unwrap()
@@ -1657,6 +1677,7 @@ mod tests {
             network: false,
             cwd: PathBuf::from("/run/w"),
             overlays: vec![],
+            tmp: None,
         };
         let joined = |sized| {
             bwrap_args_with(&p, sized)
@@ -1668,5 +1689,89 @@ mod tests {
         };
         assert!(joined(true).contains(&format!("--size {} --tmpfs /tmp", TMP_BYTES)));
         assert!(!joined(false).contains("--size"));
+    }
+
+    /// A run of a chat (ADR 2026-12-17): its temp folder bound at its own path and at `/tmp` in
+    /// place of the tmpfs; a run of no chat keeps the tmpfs. No grant, so no unix-socket filter for
+    /// an offline run either way.
+    #[test]
+    fn bubblewrap_binds_the_chats_temp_folder_at_its_path_and_at_tmp_with_no_tmpfs() {
+        let chat = Policy {
+            tmp: Some("/data/python/chat-tmp/s/t".into()),
+            ..run_policy(false)
+        };
+        let joined = |p: &Policy| {
+            bwrap_args_with(p, true)
+                .unwrap()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let with = joined(&chat);
+        assert!(
+            with.contains("--bind /data/python/chat-tmp/s/t /tmp"),
+            "{with}"
+        );
+        assert!(
+            with.contains("--bind /data/python/chat-tmp/s/t /data/python/chat-tmp/s/t"),
+            "{with}"
+        );
+        assert!(!with.contains("--tmpfs /tmp"), "{with}");
+        assert!(!with.contains("--seccomp"), "{with}");
+        // the binds come before the root is made read-only
+        assert!(with.find("/tmp").unwrap() < with.find("--remount-ro /").unwrap());
+        let without = joined(&run_policy(false));
+        assert!(without.contains("--tmpfs /tmp") && !without.contains("chat-tmp"));
+        assert!(!without.contains("--seccomp"));
+    }
+
+    #[test]
+    fn the_macos_profile_writes_the_chats_temp_folder_and_still_denies_the_machines_tmp() {
+        let chat = Policy {
+            tmp: Some("/data/python/chat-tmp/s/t".into()),
+            ..run_policy(false)
+        };
+        let (p, params) = sbpl(&chat).unwrap();
+        let key = params
+            .iter()
+            .find(|(_, v)| v == "/data/python/chat-tmp/s/t")
+            .map(|(k, _)| k.clone())
+            .expect("the folder is a parameter");
+        assert!(key.starts_with('W'), "{key}");
+        assert!(
+            !p.contains("/data/python/chat-tmp"),
+            "a path in the profile"
+        );
+        assert!(p.contains("(deny file-write* file-read* (subpath \"/private/tmp\") (subpath \"/tmp\") (subpath \"/private/var/tmp\"))"));
+        assert!(
+            p.contains(&format!(
+                "(allow file-read* file-write* (subpath (param \"W0\")) (subpath (param \"{key}\")))"
+            )),
+            "{p}"
+        );
+        // no unix socket rule comes with it
+        assert!(!p.contains("network-outbound"), "{p}");
+        let (none, _) = sbpl(&run_policy(false)).unwrap();
+        assert!(!none.contains("W1"));
+    }
+
+    #[test]
+    fn landlock_writes_the_chats_temp_folder() {
+        let chat = Policy {
+            tmp: Some("/data/python/chat-tmp/s/t".into()),
+            ..run_policy(false)
+        };
+        let plan = super::super::landlock_sandbox::Plan::from_policy(&chat);
+        assert!(plan
+            .read_write
+            .iter()
+            .any(|p| p == Path::new("/data/python/chat-tmp/s/t")));
+        assert!(plan.deny_network);
+        let plan = super::super::landlock_sandbox::Plan::from_policy(&run_policy(false));
+        assert!(!plan
+            .read_write
+            .iter()
+            .any(|p| p.starts_with("/data/python/chat-tmp")));
     }
 }

@@ -180,6 +180,10 @@ pub struct LaunchConfig {
     pub cli_dir: Option<PathBuf>,
     /// The memory folder of this chat (`agent.memory` = `vault`), created already.
     pub memory_dir: Option<PathBuf>,
+    /// The chat's temp folder (ADR 2026-12-17), created already and also in `add_dirs`: a
+    /// backend whose own permission answers are Writer's (OpenCode) treats a file in it as the
+    /// chat's own. `None` where the chat has none.
+    pub temp_dir: Option<PathBuf>,
     /// Writer's own MCP server for the chat (`mcp_wiring`), `None` without a launcher.
     pub mcp: Option<McpWiring>,
     /// How the bundle of Writer's skills is handed to the backend (`SkillsAdapter::launch_bundle`):

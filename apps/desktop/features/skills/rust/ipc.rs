@@ -941,6 +941,9 @@ async fn execute(
         ignored_vault_lines: approved.ignored_vault_lines.clone(),
         // a skill declares its folders; the chat's saved tool results are `run_python`'s only
         agent_results: None,
+        // the same temp folder as the chat's `run_python` (ADR 2026-12-17, 2), from the chat that
+        // asked; none for a run of no chat
+        chat_tmp: chat.as_ref().and_then(|c| c.temp_dir()),
         staged_root: None,
     };
     // an approver for secrets (their values) and for the vault's changes (the chat's Changes

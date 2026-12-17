@@ -32,17 +32,9 @@ const SKILLS_FOLDER: &str = "skills";
 const MANIFEST_FILE: &str = ".claude-plugin/plugin.json";
 
 static LOCK: Mutex<()> = Mutex::new(());
-static RUN_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// This run's id: the process id and the start time, so no two runs share one.
+/// This run's id: the app start's (`pysandbox::app_start`, the one id of a start).
 fn run_id() -> &'static str {
-    RUN_ID.get_or_init(|| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("{:x}{:x}", std::process::id(), nanos & 0xffff_ffff)
-    })
+    crate::pysandbox::app_start()
 }
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

@@ -16,8 +16,9 @@
 //!   `$` (also inside double quotes, `$VAR`, `${X:=-delete}`, `$'..'`), `<`, `#`, `{`, `}` (brace
 //!   expansion: `sort a {-o,b}`), `*`, `?` and `[` (a glob can name a path no word does: `cat
 //!   .*/.*/x`) all ask; the same characters in single quotes are text (`'{a,b}'`, `'*.md'`);
-//! - no word reaches out of the vault: an absolute path (but the vault's own, and `/dev/null`),
-//!   `~` and a `..` component ask, also after `=` of an option and after a short option's letter;
+//! - no word reaches out of the vault: an absolute path (but the vault's own, the chat's temp
+//!   folder's with no link on the way (ADR 2026-12-17), and `/dev/null`), `~` and a `..` component
+//!   ask, also after `=` of an option and after a short option's letter;
 //! - `git` takes only the listed subcommands, no global option but the listed ones, and
 //!   `branch`/`tag`/`remote` only in their listing forms.
 //!
@@ -69,10 +70,17 @@ fn table() -> &'static Table {
 /// Whether `command` reads and changes nothing (see the module). `root` is the vault: an absolute
 /// path below it (no `..`) counts as inside.
 pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
+    is_read_only_within(command, root, None)
+}
+
+/// [`is_read_only`] where a path in the chat's temp folder `temp` counts as inside too (ADR
+/// 2026-12-17, 3), when no link is on its way there (`chat_tmp::holds`): the folder the chat's
+/// session holds, never a path pattern.
+pub fn is_read_only_within(command: &str, root: Option<&Path>, temp: Option<&Path>) -> bool {
     let Some(segments) = scan(command) else {
         return false;
     };
-    !segments.is_empty() && segments.iter().all(|g| segment_reads(g, root))
+    !segments.is_empty() && segments.iter().all(|g| segment_reads_within(g, root, temp))
 }
 
 /// Whether `command` reads a process's environment (`ps` with its environment flags or
@@ -402,6 +410,15 @@ pub(super) fn args_allowed(program: &str, args: &[String]) -> bool {
 }
 
 pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
+    segment_reads_within(segment, root, None)
+}
+
+/// [`segment_reads`] with the chat's temp folder inside too ([`is_read_only_within`]).
+pub(super) fn segment_reads_within(
+    segment: &Segment,
+    root: Option<&Path>,
+    temp: Option<&Path>,
+) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {
         return false;
@@ -416,7 +433,7 @@ pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
         return false;
     };
     let args = &words[1..];
-    args.iter().all(|w| stays_inside(w, root)) && rule_allows(rule, args)
+    args.iter().all(|w| stays_inside(w, root, temp)) && rule_allows(rule, args)
 }
 
 fn rule_allows(rule: &Rule, args: &[String]) -> bool {
@@ -521,7 +538,7 @@ fn flags_allowed(rule: &Rule, args: &[String]) -> bool {
 
 /// Whether a word stays where the agent works: it names no path outside the vault. Looked at
 /// whole, after the `=` of an option and after the letter of a short option (`-f/etc/hosts`).
-fn stays_inside(word: &str, root: Option<&Path>) -> bool {
+fn stays_inside(word: &str, root: Option<&Path>, temp: Option<&Path>) -> bool {
     let mut parts = vec![word];
     if let Some((_, value)) = word.split_once('=') {
         parts.push(value);
@@ -529,15 +546,17 @@ fn stays_inside(word: &str, root: Option<&Path>) -> bool {
     if word.starts_with('-') && !word.starts_with("--") && word.len() > 2 {
         parts.push(&word[word.char_indices().nth(2).map_or(word.len(), |(i, _)| i)..]);
     }
-    parts.into_iter().all(|p| path_inside(p, root))
+    parts.into_iter().all(|p| path_inside(p, root, temp))
 }
 
-fn path_inside(p: &str, root: Option<&Path>) -> bool {
+fn path_inside(p: &str, root: Option<&Path>, temp: Option<&Path>) -> bool {
     if p.split('/').any(|c| c == "..") || p.starts_with('~') {
         return false;
     }
     if p.starts_with('/') {
-        return p == "/dev/null" || root.is_some_and(|r| Path::new(p).starts_with(r));
+        return p == "/dev/null"
+            || root.is_some_and(|r| Path::new(p).starts_with(r))
+            || temp.is_some_and(|t| crate::pysandbox::chat_tmp::holds(t, Path::new(p)));
     }
     true
 }
@@ -1005,5 +1024,43 @@ mod tests {
                 assert!(!r.allow_short.is_empty(), "{name}");
             }
         }
+    }
+
+    /// The chat's temp folder (ADR 2026-12-17) reads like the vault, by the folder the session
+    /// holds: a quoted path with a space in it too, never through a link planted in it, and no
+    /// write is allowed by it.
+    #[test]
+    fn a_read_in_the_chats_temp_folder_is_read_only_and_a_link_in_it_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let root = base.join("vault");
+        let temp = base.join("Application Support/python/chat-tmp/s/t");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(temp.join("pack")).unwrap();
+        std::fs::write(temp.join("pack/a.txt"), "a").unwrap();
+        let t = temp.display().to_string();
+        let yes = |c: &str| is_read_only_within(c, Some(&root), Some(&temp));
+        assert!(yes(&format!("cat '{t}/pack/a.txt'")));
+        assert!(yes(&format!("ls \"{t}\"")));
+        assert!(yes(&format!("head -5 '{t}/not-yet.txt'")));
+        // the same without the folder, or with another chat's: asks
+        assert!(!is_read_only(&format!("cat '{t}/pack/a.txt'"), Some(&root)));
+        let other = base.join("Application Support/python/chat-tmp/s/u");
+        assert!(!is_read_only_within(
+            &format!("cat '{t}/pack/a.txt'"),
+            Some(&root),
+            Some(&other)
+        ));
+        // a link planted in it leads anywhere: asks, also below it
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", temp.join("k")).unwrap();
+            assert!(!yes(&format!("cat '{t}/k/hosts'")));
+            assert!(!yes(&format!("ls '{t}/k'")));
+        }
+        // `..` out of it, and a write, ask
+        assert!(!yes(&format!("cat '{t}/../u/x'")));
+        assert!(!yes(&format!("sort -o '{t}/b' '{t}/pack/a.txt'")));
+        assert!(!yes(&format!("cat '{t}/pack/a.txt' > '{t}/b'")));
     }
 }

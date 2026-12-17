@@ -433,6 +433,8 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         secrets: names,
         ignored_vault_lines,
         agent_results,
+        // the chat's temp folder, from the chat that asked (ADR 2026-12-17)
+        chat_tmp: chat.temp_dir(),
         staged_root: None,
     };
     let count = request.secrets.len();

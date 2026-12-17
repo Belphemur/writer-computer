@@ -181,6 +181,12 @@ pub trait ChatHandle: Send + Sync {
     fn agent_results(&self, _home: &std::path::Path) -> Option<PathBuf> {
         None
     }
+    /// The chat's temp folder (ADR 2026-12-17), made and owned by the chat's session for its life
+    /// (`Session::temp_dir`): a run of this chat gets it as its `TMPDIR`. The default, for a chat
+    /// that has none, is `None` (the run's temp is its own).
+    fn temp_dir(&self) -> Option<PathBuf> {
+        None
+    }
     /// Writer's own approval of an online run that uses `run.names`: [`Approval::Granted`] when the
     /// values may be read now (an allowance covers them, or a one-shot ticket for this exact call
     /// was consumed); [`Approval::Waiting`] when a card is open (or was just opened) and the call

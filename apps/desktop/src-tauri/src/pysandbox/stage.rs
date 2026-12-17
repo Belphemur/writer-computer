@@ -207,7 +207,9 @@ pub fn link_skill_view(work: &Work, rel: &str) -> Result<bool, Error> {
     Ok(cfg!(unix))
 }
 
-fn make_private(dir: &Path) -> Result<(), Error> {
+/// The one folder maker of a run's and a chat's folders: a new folder (never an existing one, never
+/// through a link at its own name: `create_dir` makes it or fails), owner-only.
+pub(super) fn make_private(dir: &Path) -> Result<(), Error> {
     fs::create_dir(dir).map_err(Error::from)?;
     #[cfg(unix)]
     {
@@ -245,22 +247,78 @@ fn boot_name(boot: Option<&str>) -> String {
 /// boot's, or the layout before this one) is deleted, so a crash or a restart never leaves a
 /// script's files, or the vault data of an overlay's upper layer, behind.
 pub fn sweep_old_boots(base: &Path, boot: Option<&str>) {
-    let keep = boot_name(boot);
     for kind in ["runs", "layers"] {
-        let Ok(entries) = fs::read_dir(base.join(kind)) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            if e.file_name().to_string_lossy() != keep {
-                let p = e.path();
-                let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    fs::remove_dir_all(p)
-                } else {
-                    fs::remove_file(p)
-                };
-            }
+        sweep_kind(base, kind, boot);
+    }
+}
+
+/// Every entry of `<base>/<kind>` but the one named for `keep` ([`boot_dir`]'s name) is deleted
+/// ([`remove_tree`]): the one sweep of a kind's earlier folders, for the boot's (`runs`, `layers`)
+/// and an app start's (a chat's temp folders, `chat_tmp`).
+pub(super) fn sweep_kind(base: &Path, kind: &str, keep: Option<&str>) {
+    let keep = boot_name(keep);
+    let Ok(entries) = fs::read_dir(base.join(kind)) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy() != keep {
+            remove_tree(&e.path());
         }
     }
+}
+
+/// Deletes `path` and everything under it, never through a link: a link is removed, never what it
+/// leads to (`remove_dir_all` does not follow one, and `path` itself is not followed either). A
+/// folder a script made unreadable (`chmod 000`) is opened up for its owner first, by its own name
+/// with no link followed, so a script cannot keep its files past the folder's life. Errors are not
+/// interesting: what is left is swept at the next start.
+pub(super) fn remove_tree(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        return;
+    }
+    open_up(path, 0);
+    let _ = fs::remove_dir_all(path);
+}
+
+/// The deepest a folder is opened up for [`remove_tree`]: a deeper tree is left to the next sweep.
+const OPEN_UP_DEPTH: usize = 64;
+
+/// Gives the owner `rwx` on `dir` and on every folder below it, by name with no link followed
+/// (`fchmodat` with `AT_SYMLINK_NOFOLLOW`: a link swapped in is refused, never followed).
+fn open_up(dir: &Path, depth: usize) {
+    if depth > OPEN_UP_DEPTH || !owner_rwx(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            open_up(&e.path(), depth + 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn owner_rwx(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated path we own; the call reads it and changes one mode.
+    unsafe { libc::fchmodat(libc::AT_FDCWD, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) == 0 }
+}
+
+#[cfg(not(unix))]
+fn owner_rwx(_: &Path) -> bool {
+    false
 }
 
 /// Removes the entries of `runs` that `only` names and that are older than `max_age`: what a run that was killed

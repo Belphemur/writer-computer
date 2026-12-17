@@ -176,6 +176,8 @@ pub struct GateCtx<'a> {
     pub denied: Vec<String>,
     /// The text of a skill's script, to name the `--with` packages its header does not declare.
     pub script_text: Option<&'a ScriptText<'a>>,
+    /// The chat's temp folder (ADR 2026-12-17), canonical: a read in it counts as one in the vault.
+    pub temp: Option<PathBuf>,
 }
 
 /// The Writer tool a refusal points at.
@@ -391,6 +393,8 @@ pub struct ShellGate {
     saved: Option<SavedRules>,
     /// The user's "For this chat" rules (kept in memory by the chat, gone with it).
     chat: Option<ChatRules>,
+    /// The chat's temp folder (ADR 2026-12-17), the one its session holds.
+    temp: Option<PathBuf>,
 }
 
 /// Reads the saved shell rules of the chat's project, at each call.
@@ -445,7 +449,15 @@ impl ShellGate {
             denied,
             saved: None,
             chat: None,
+            temp: None,
         }
+    }
+
+    /// The chat's temp folder: a command that only reads in it is answered like one that reads
+    /// in the vault (ADR 2026-12-17, 3). No write is allowed by it.
+    pub fn with_temp(mut self, temp: Option<PathBuf>) -> Self {
+        self.temp = temp;
+        self
     }
 
     /// The saved "Always allow" rules this gate honours, read at each ask. They come after the
@@ -580,6 +592,7 @@ impl ShellGate {
             network_on: data.network_on,
             denied: self.denied.clone(),
             script_text: Some(&read),
+            temp: self.temp.clone(),
         };
         decide(command, &ctx)
     }
@@ -1331,7 +1344,11 @@ fn home_pinned(command: &str, ctx: &GateCtx) -> bool {
             && !seg.word_live[1];
         launcher
             || literal_cd
-            || super::shell_readonly::segment_reads(seg, Some(ctx.root.as_path()))
+            || super::shell_readonly::segment_reads_within(
+                seg,
+                Some(ctx.root.as_path()),
+                ctx.temp.as_deref(),
+            )
     })
 }
 
@@ -2676,8 +2693,9 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
                 // moving the shell changes nothing outside it, unless the target is computed
                 !seg.word_live.iter().any(|l| *l)
             } else {
-                segment_text(seg, command)
-                    .is_none_or(|t| shell_readonly::is_read_only(t, Some(&ctx.root)))
+                segment_text(seg, command).is_none_or(|t| {
+                    shell_readonly::is_read_only_within(t, Some(&ctx.root), ctx.temp.as_deref())
+                })
             } && writes_files(seg, command) == Rest::Allow;
             if runs || asks || !readonly {
                 rest = Rest::Ask;
@@ -2719,7 +2737,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             program,
         );
     }
-    if !asks && shell_readonly::is_read_only(command, Some(&ctx.root)) {
+    if !asks && shell_readonly::is_read_only_within(command, Some(&ctx.root), ctx.temp.as_deref()) {
         return Verdict::new(Decision::Allow, "readonly", program);
     }
     Verdict::new(Decision::Ask, "ask", program)
@@ -3068,6 +3086,7 @@ mod tests {
             python: case.python.unwrap_or(v.ctx.python),
             denied: v.ctx.denied.clone(),
             script_text: Some(&read),
+            temp: None,
         };
         decide(&case.input, &ctx)
     }

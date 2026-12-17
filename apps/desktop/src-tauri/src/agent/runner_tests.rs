@@ -8658,6 +8658,7 @@ impl ProjectPort for BlockPort {
                 route: ctx.route,
                 route_note: ctx.route_note,
                 guidance: ctx.guidance,
+                temp: ctx.temp.and_then(Path::to_str),
             },
         )))
     }
@@ -9669,3 +9670,6 @@ fn the_saved_results_row_is_shown_on_the_card_and_never_approved() {
         .iter()
         .all(|f| f.folder != row.folder));
 }
+
+#[path = "chat_temp_tests.rs"]
+mod chat_temp;

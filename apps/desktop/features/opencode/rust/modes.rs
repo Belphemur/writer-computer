@@ -110,6 +110,26 @@ pub fn writes_only_memory(edit_action: &str, ask: &Ask<'_>) -> bool {
         && ask.resources.iter().all(|r| in_memory(ask, memory, r))
 }
 
+/// The chat's own writes to its temp folder (`ask.temp`, ADR 2026-12-17): the permission is `edit`
+/// and every resource is a file inside the folder with no link on its way there
+/// (`chat_tmp::holds`); a relative resource is the session directory's, so it is in the vault, not
+/// here. No pattern.
+pub fn writes_only_temp(edit_action: &str, ask: &Ask<'_>) -> bool {
+    let Some(temp) = ask.temp else {
+        return false;
+    };
+    ask.action == edit_action
+        && !ask.resources.is_empty()
+        && ask.resources.iter().all(|r| {
+            let path = Path::new(r);
+            !r.contains(['*', '?', '[', '{', '\0'])
+                && path.is_absolute()
+                && path != temp
+                && !r.split('/').any(|c| c == "..")
+                && crate::pysandbox::chat_tmp::holds(temp, path)
+        })
+}
+
 fn in_memory(ask: &Ask<'_>, memory: &Path, resource: &str) -> bool {
     vault_file(ask, resource).is_some_and(|abs| abs != memory && abs.starts_with(memory))
 }
@@ -272,7 +292,7 @@ impl ModePolicy {
         let command = ask
             .input
             .and_then(|input| self.table.primary_arg(shell, input));
-        let reads = |c: &str| shell_readonly::is_read_only(c, Some(ask.root));
+        let reads = |c: &str| shell_readonly::is_read_only_within(c, Some(ask.root), ask.temp);
         ask.mode != AgentPermissionMode::Plan
             && !ask.resources.is_empty()
             && ask.resources.iter().all(|c| reads(c))
@@ -344,14 +364,23 @@ impl ModePolicy {
         let Some(edit) = self.edit_action.as_deref() else {
             return false;
         };
-        match (effective(ask.mode), ask.from) {
-            (AgentPermissionMode::AcceptEdits, Asker::Own) => confined_edit(edit, ask),
-            (AgentPermissionMode::AcceptEdits, Asker::SubAgent(agent)) => {
-                may_write(agent) && confined_edit(edit, ask)
+        // the chat's temp folder is its own in every mode but Plan, like its memory folder (ADR
+        // 2026-12-17, 3): the chat's, or a role that may write
+        let own_temp = ask.mode != AgentPermissionMode::Plan
+            && match ask.from {
+                Asker::Own => true,
+                Asker::SubAgent(agent) => may_write(agent),
             }
-            (AgentPermissionMode::Manual, Asker::Own) => writes_only_memory(edit, ask),
-            _ => false,
-        }
+            && writes_only_temp(edit, ask);
+        own_temp
+            || match (effective(ask.mode), ask.from) {
+                (AgentPermissionMode::AcceptEdits, Asker::Own) => confined_edit(edit, ask),
+                (AgentPermissionMode::AcceptEdits, Asker::SubAgent(agent)) => {
+                    may_write(agent) && confined_edit(edit, ask)
+                }
+                (AgentPermissionMode::Manual, Asker::Own) => writes_only_memory(edit, ask),
+                _ => false,
+            }
     }
 
     /// In `auto`, everything else the chat (or a writing role) asks is answered `once`
@@ -674,6 +703,7 @@ mod tests {
             root,
             cwd,
             memory,
+            temp: None,
             via: None,
             input: None,
             args: None,
@@ -1937,5 +1967,99 @@ mod tests {
             skills_of("/data/agent-skills/writer-bbbbbbbb"),
             json!([vault, "/data/agent-skills/writer-bbbbbbbb/skills"])
         );
+    }
+
+    /// The chat's temp folder (ADR 2026-12-17) is the chat's own: an edit of a file in it is
+    /// answered in every mode but Plan, for the chat and a writing role, a read-only shell command
+    /// in it is answered, and a file beside it, a link planted in it or a read-only role asks.
+    #[test]
+    fn an_edit_or_a_read_in_the_chats_temp_folder_is_answered_and_nothing_beside_it() {
+        let p = ModePolicy::new(table());
+        let d = tempfile::tempdir().unwrap();
+        let temp = d.path().canonicalize().unwrap().join("chat-tmp/t");
+        std::fs::create_dir_all(&temp).unwrap();
+        let file = temp.join("pack.json").to_string_lossy().into_owned();
+        let edit = |mode, from, resource: &str| {
+            let r = [resource.to_string()];
+            let mut a = ask(
+                Path::new("/vault"),
+                from,
+                mode,
+                "edit",
+                &r,
+                Path::new("/vault"),
+                None,
+            );
+            a.temp = Some(&temp);
+            p.auto_allow(&a)
+        };
+        for mode in MODES {
+            assert_eq!(
+                edit(mode, Asker::Own, &file),
+                mode != AgentPermissionMode::Plan,
+                "{mode:?}"
+            );
+        }
+        let manual = AgentPermissionMode::Manual;
+        // beside it, the folder itself, a pattern, `..`: a card
+        let beside = d.path().join("chat-tmp/u/x").to_string_lossy().into_owned();
+        assert!(!edit(manual, Asker::Own, &beside));
+        assert!(!edit(manual, Asker::Own, &temp.to_string_lossy()));
+        assert!(!edit(
+            manual,
+            Asker::Own,
+            &format!("{}/*.json", temp.display())
+        ));
+        assert!(!edit(
+            manual,
+            Asker::Own,
+            &format!("{}/../u/x", temp.display())
+        ));
+        // a link planted in it
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", temp.join("k")).unwrap();
+            assert!(!edit(
+                manual,
+                Asker::Own,
+                &format!("{}/k/hosts", temp.display())
+            ));
+        }
+        // a role that may not write is never answered
+        assert!(!edit(
+            manual,
+            Asker::SubAgent(Some("writer-explorer")),
+            &file
+        ));
+        // with no folder, the same edit is a card
+        let r = [file.clone()];
+        let a = ask(
+            Path::new("/vault"),
+            Asker::Own,
+            manual,
+            "edit",
+            &r,
+            Path::new("/vault"),
+            None,
+        );
+        assert!(!p.auto_allow(&a));
+        // a shell command that only reads in it is answered
+        let shell = p.shell_action.clone().unwrap();
+        let command = format!("cat '{file}'");
+        let r = [command.clone()];
+        let input = json!({ "command": command });
+        let mut a = ask(
+            Path::new("/vault"),
+            Asker::Own,
+            manual,
+            &shell,
+            &r,
+            Path::new("/vault"),
+            None,
+        );
+        a.input = Some(&input);
+        assert!(!p.auto_allow(&a), "no folder: asks");
+        a.temp = Some(&temp);
+        assert!(p.auto_allow(&a));
     }
 }

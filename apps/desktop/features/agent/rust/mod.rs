@@ -224,6 +224,15 @@ impl<R: Runtime> Feature<R> for Agent {
         state
             .ports()
             .set_app_link(Arc::new(crate::commands::ipc::AppDispatch(app.clone())));
+        // a crash (or a quit whose close did not get to it) leaves chats' temp folders behind: the
+        // ones of an earlier app start go now, this start's stay (ADR 2026-12-17, 1)
+        if let Ok(data_dir) = app.path().app_data_dir() {
+            if let Err(e) = scope.spawner().spawn("agent-temp-sweep", move |_| {
+                crate::pysandbox::chat_tmp::sweep_earlier_starts(&data_dir)
+            }) {
+                log::warn!(target: "agent", "agent: no temp folder sweep: {e}");
+            }
+        }
         let sessions = scope.manage(state);
         // What the scope counts, stops and reports, without keeping the state alive past its stop.
         let weak = Arc::downgrade(&sessions);

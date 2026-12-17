@@ -199,6 +199,7 @@ fn request(code: &str) -> Request {
         ignored_vault_lines: Vec::new(),
         agent_results: None,
         staged_root: None,
+        chat_tmp: None,
     }
 }
 
@@ -2565,11 +2566,11 @@ mod real {
         crate::plugin_env::which(name).ok().flatten()
     }
 
-    fn sandbox() -> Option<Box<dyn Sandbox>> {
+    pub(super) fn sandbox() -> Option<Box<dyn Sandbox>> {
         host(crate::platform::Os::current(), &find).ok()
     }
 
-    fn python() -> Option<PathBuf> {
+    pub(super) fn python() -> Option<PathBuf> {
         find("python3")
     }
 
@@ -4471,3 +4472,7 @@ fn a_runtime_is_found_only_when_uv_python3_or_the_setting_names_one() {
 #[cfg(unix)]
 #[path = "staged_root_tests.rs"]
 mod staged_root;
+
+#[cfg(unix)]
+#[path = "chat_tmp_tests.rs"]
+mod chat_tmp_runs;
