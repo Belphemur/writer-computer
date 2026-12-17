@@ -32,6 +32,11 @@
 //! does not start until it is. The same for unix sockets inside a granted folder, which a run
 //! cannot open unless the user allowed them for that folder.
 //!
+//! What only the caller knows is handed in ([`Reading`], never looked up here): the home folder, so
+//! a path in it written absolute is read as its `~/` form, and the one folder under a denied one a
+//! chat's run reads, read-only and with no card: its agent's saved tool results, the run's fixed
+//! reach ([`Resolver::results_reach`]), never a grant.
+//!
 //! Tauri-free. Nothing here logs: a path is never in a log line, only counts and modes.
 
 use serde::{Deserialize, Serialize};
@@ -327,6 +332,10 @@ pub struct VaultCopy {
     pub whole_vault_text: String,
     /// What the native dialog says (`reach the whole vault`).
     pub whole_vault_dialog: String,
+    /// The row a card shows when an online run also reads the chat's saved tool results (decided
+    /// 2026-12-17), and its words: information only, never part of what is approved.
+    pub saved_results_row: String,
+    pub saved_results_text: String,
     /// The rule for the vault lines (` rw`), one sentence for the answer, the hint and the tool text.
     pub vault_line_rule: String,
 }
@@ -348,6 +357,12 @@ pub fn whole_vault_folder() -> Folder {
 
 pub fn is_whole_vault(f: &Folder) -> bool {
     f.folder == vault_copy().whole_vault_row
+}
+
+/// The row a card shows when an online run also reads the chat's saved tool results (decided
+/// 2026-12-17): shown only, never in a digest, a ticket, an allowance or a key.
+pub fn saved_results_folder() -> Folder {
+    Folder::from_key(&vault_copy().saved_results_row)
 }
 
 /// The rows of `grants`, sorted by key, one per folder.
@@ -677,6 +692,107 @@ fn deny_hit(comps: &[String]) -> Option<&'static str> {
     None
 }
 
+/// The refusal of a denied folder, by name: one text for the lexical and the on-disk check.
+fn never_granted(rel: &str, why: &str) -> String {
+    format!("{rel} is never granted: {why}")
+}
+
+/// What a caller knows when it reads a run's lines that the rules do not (handed in, never looked
+/// up here): the home folder, so a path in it written absolute (`/Users/u/.aws`) is read as its
+/// `~/` form, and the one folder under a denied one this run may read, read-only: the chat's
+/// agent's saved tool results (`ChatHandle::agent_results`, Claude Code's
+/// `~/.claude/projects/<key>/<session>/tool-results`). [`Reading::default`] knows neither: a
+/// skill's lines, a folder choice, a call with no chat.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reading {
+    home: Option<PathBuf>,
+    /// The results folder exactly as the app handed it in, and its home-relative components in
+    /// their own spelling (never folded: folding widens a refusal, never an exception); `None`
+    /// when there is none or it is not under `home`.
+    results: Option<(PathBuf, Vec<String>)>,
+    /// The vault's root (canonical): an absolute path in it stays a vault file, as it always was
+    /// (`vault_ops::confine` takes one), never a `~/` line.
+    vault: Option<PathBuf>,
+}
+
+impl Reading {
+    pub fn new(home: Option<&Path>, results: Option<&Path>) -> Reading {
+        let home = home.map(Path::to_path_buf);
+        let results = results.and_then(|r| {
+            let rest = r.strip_prefix(home.as_deref()?).ok()?;
+            let comps = rest
+                .components()
+                .map(|c| match c {
+                    std::path::Component::Normal(n) => n.to_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Option<Vec<String>>>()?;
+            (!comps.is_empty()).then(|| (r.to_path_buf(), comps))
+        });
+        Reading {
+            home,
+            results,
+            vault: None,
+        }
+    }
+
+    /// The run's vault (canonical root): an absolute path in it is a vault file, not a grant.
+    pub fn in_vault(mut self, vault: &Path) -> Reading {
+        self.vault = Some(vault.to_path_buf());
+        self
+    }
+
+    /// The chat's saved tool results are the run's fixed read-only reach (decided 2026-12-16):
+    /// never a grant, so never on a card, a ticket, a key or an allowance. `lines` without those
+    /// that name that folder or a file in it (the reach covers them). Lines already passed
+    /// [`parse_line_with`] with this reading: a ` rw` one was refused there.
+    pub fn outside_reach(&self, lines: Vec<GrantLine>) -> Vec<GrantLine> {
+        let Some((_, r)) = &self.results else {
+            return lines;
+        };
+        lines
+            .into_iter()
+            .filter(|l| {
+                l.root() != Root::Home
+                    || !components_of(l.rel.trim_start_matches('~')).is_ok_and(|c| starts(&c, r))
+            })
+            .collect()
+    }
+
+    /// `exact` (home-relative components in their own spelling) is the results folder or in it,
+    /// compared exactly, and every denied folder it hits (on the fold, `comps`) is above it: the
+    /// one exception to [`deny_hit`].
+    fn excuses(&self, exact: &[String], comps: &[String]) -> bool {
+        self.results.as_ref().is_some_and(|(_, r)| {
+            starts(exact, r) && {
+                let r = folded(r);
+                denied()
+                    .iter()
+                    .filter(|d| starts(comps, d) || starts(d, comps))
+                    .all(|d| starts(&r, d))
+            }
+        })
+    }
+
+    /// `path` (absolute) as its `~/` form when it is in the home folder and not in the vault: one
+    /// rule for every home path.
+    fn home_form(&self, path: &str) -> Option<String> {
+        // a path in the vault, by the one rule that confines a vault file (links followed, a
+        // missing tail kept), stays a vault file
+        if self.vault.as_deref().is_some_and(|v| {
+            crate::vault_ops::resolve_lenient(Path::new(path)).is_ok_and(|r| r.starts_with(v))
+        }) {
+            return None;
+        }
+        let rest = Path::new(path).strip_prefix(self.home.as_deref()?).ok()?;
+        Some(if rest.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rest.to_string_lossy())
+        })
+    }
+}
+
 /// Is `comps` (folded) a folder a run may write without asking: one of the table's, or under one.
 fn writable_hit(comps: &[String]) -> bool {
     writable_folders().iter().any(|w| starts(comps, w))
@@ -712,8 +828,17 @@ fn components_of(rest: &str) -> Result<Vec<String>, String> {
 /// Is `line` a grant (`~` or `~/...`) rather than a vault file? A vault file whose name starts
 /// with `~` and no slash (`~$draft.docx`) is a file.
 pub fn is_grant_line(line: &str) -> bool {
+    is_grant_line_with(line, &Reading::default())
+}
+
+/// [`is_grant_line`], where an absolute path in the home folder (`reading`) is a grant too.
+fn is_grant_line_with(line: &str, reading: &Reading) -> bool {
     let t = line.trim();
-    t == "~" || t.starts_with("~/") || t.starts_with("~ ") || ends_with_rw(t)
+    t == "~"
+        || t.starts_with("~/")
+        || t.starts_with("~ ")
+        || ends_with_rw(t)
+        || reading.home_form(split_mode(t).0).is_some()
 }
 
 /// A line that ends with whitespace and `rw`: a vault write grant (`Reports/ rw`), or a refused
@@ -737,9 +862,17 @@ fn split_mode(t: &str) -> (&str, Mode) {
 /// path is a vault write grant, which must say ` rw` (a vault file read-only is named in `files=`
 /// without it).
 pub fn parse_line(line: &str) -> Result<GrantLine, String> {
+    parse_line_with(line, &Reading::default())
+}
+
+/// [`parse_line`] with what the caller knows ([`Reading`]): an absolute path in the home folder is
+/// its `~/` form, and the chat's saved tool results may be read.
+pub fn parse_line_with(line: &str, reading: &Reading) -> Result<GrantLine, String> {
     let (path, mode) = split_mode(line.trim());
     if path.starts_with('~') {
-        parse_home(path, mode)
+        parse_home(path, mode, reading)
+    } else if let Some(home_path) = reading.home_form(path) {
+        parse_home(&home_path, mode, reading)
     } else if path.starts_with('/') {
         Err("only the vault and ~/ can be granted: a vault path is relative, like Reports/ rw; a run's /tmp is its own".into())
     } else if mode != Mode::ReadWrite {
@@ -753,9 +886,9 @@ pub fn parse_line(line: &str) -> Result<GrantLine, String> {
 
 /// [`parse_line`] for a line already in its internal form (`GrantLine::rel` and a mode): the one
 /// a resolver and a re-check use, where a vault line may have been narrowed to read-only.
-fn check_line(line: &GrantLine) -> Result<GrantLine, String> {
+fn check_line(line: &GrantLine, reading: &Reading) -> Result<GrantLine, String> {
     match line.root() {
-        Root::Home => parse_home(&line.rel, line.mode),
+        Root::Home => parse_home(&line.rel, line.mode, reading),
         Root::Vault => parse_vault(
             line.rel.strip_prefix(VAULT_PREFIX).unwrap_or(&line.rel),
             line.mode,
@@ -763,18 +896,26 @@ fn check_line(line: &GrantLine) -> Result<GrantLine, String> {
     }
 }
 
-fn parse_home(path: &str, mode: Mode) -> Result<GrantLine, String> {
+fn parse_home(path: &str, mode: Mode, reading: &Reading) -> Result<GrantLine, String> {
     let Some(rest) = path
         .strip_prefix('~')
         .filter(|r| r.is_empty() || r.starts_with('/'))
     else {
         return Err("a folder grant starts with ~/, like ~/.aws or ~/.aws/sso/cache rw".into());
     };
-    let comps = components_of(rest)?;
-    let rel = format!("~/{}", comps.join("/"));
-    let comps = folded(&comps);
+    let exact = components_of(rest)?;
+    let rel = format!("~/{}", exact.join("/"));
+    let comps = folded(&exact);
     if let Some(why) = deny_hit(&comps) {
-        return Err(format!("{rel} is never granted: {why}"));
+        if !reading.excuses(&exact, &comps) {
+            return Err(never_granted(&rel, why));
+        }
+        // the chat's saved tool results are read, never written, whatever is chosen later
+        if mode == Mode::ReadWrite {
+            return Err(format!(
+                "{rel} is never granted for writing: name it without rw"
+            ));
+        }
     }
     if credential_files().iter().any(|c| starts(&comps, c)) {
         return Err(format!(
@@ -830,9 +971,16 @@ fn parse_vault(path: &str, mode: Mode) -> Result<GrantLine, String> {
 /// The lines of `text`, parsed: sorted, a folder named twice once (read and write wins), at most
 /// [`max_grants`]. The first line that breaks a rule is the error.
 pub fn parse_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<GrantLine>, String> {
+    parse_lines_with(lines, &Reading::default())
+}
+
+fn parse_lines_with<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    reading: &Reading,
+) -> Result<Vec<GrantLine>, String> {
     let mut out: Vec<GrantLine> = Vec::new();
     for line in lines.into_iter().map(str::trim).filter(|l| !l.is_empty()) {
-        let parsed = parse_line(line)?;
+        let parsed = parse_line_with(line, reading)?;
         match out.iter_mut().find(|g| g.rel == parsed.rel) {
             Some(same) => same.mode = same.mode.max(parsed.mode),
             None => out.push(parsed),
@@ -879,14 +1027,22 @@ pub fn drop_vault_texts(lines: &[String], layered: bool) -> Vec<String> {
 /// A list parameter that holds vault files and grants (`files=`): the vault's lines as they were
 /// (the one list parser, `file_list`) and the grants, parsed.
 pub fn split_files(text: &str) -> Result<(Vec<String>, Vec<GrantLine>), String> {
+    split_files_with(text, &Reading::default())
+}
+
+/// [`split_files`] of a run's `files=` with what its caller knows ([`Reading`]).
+pub fn split_files_with(
+    text: &str,
+    reading: &Reading,
+) -> Result<(Vec<String>, Vec<GrantLine>), String> {
     let (grants, vault): (Vec<&str>, Vec<&str>) = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .partition(|l| is_grant_line(l));
+        .partition(|l| is_grant_line_with(l, reading));
     Ok((
         super::deps::parse_list(&vault.join("\n")),
-        parse_lines(grants)?,
+        parse_lines_with(grants, reading)?,
     ))
 }
 
@@ -895,6 +1051,13 @@ pub fn texts(lines: &[GrantLine]) -> Vec<String> {
     let mut v: Vec<String> = lines.iter().map(GrantLine::text).collect();
     v.sort();
     v
+}
+
+/// The components of `p` in their own spelling (an exact comparison).
+fn exact_of(p: &Path) -> Vec<String> {
+    p.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect()
 }
 
 fn comps_of_path(p: &Path) -> Vec<String> {
@@ -930,6 +1093,18 @@ fn is_socket(_: &std::fs::FileType) -> bool {
     false
 }
 
+/// A regular file with more than one name (a hard link); one that cannot be looked at counts.
+#[cfg(unix)]
+fn is_hard_linked(entry: &std::fs::DirEntry) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    !entry.metadata().is_ok_and(|m| m.nlink() <= 1)
+}
+
+#[cfg(not(unix))]
+fn is_hard_linked(_: &std::fs::DirEntry) -> bool {
+    false
+}
+
 /// Turns declared grants into real folders, with the rules that depend on where things are.
 pub struct Resolver {
     /// The home folder, canonical.
@@ -946,6 +1121,8 @@ pub struct Resolver {
     /// The skills a link reaches in the vault (`skill::LinkedSkills`), looked for at most once per
     /// resolver, by the first vault line that needs them, whatever the number of lines.
     linked: std::cell::OnceCell<Result<super::skill::LinkedSkills, String>>,
+    /// What the caller knows of the run ([`Reading`]): the chat's saved tool results.
+    reading: Reading,
 }
 
 impl Resolver {
@@ -977,7 +1154,14 @@ impl Resolver {
             writable: chosen(&choices.writable),
             sockets: chosen(&choices.sockets),
             linked: std::cell::OnceCell::new(),
+            reading: Reading::default(),
         })
+    }
+
+    /// Lines are read with what the caller knows ([`Reading`]), the lexical rules and these again.
+    pub fn reading(mut self, reading: Reading) -> Resolver {
+        self.reading = reading;
+        self
     }
 
     fn in_writers_folders(&self, path: &Path) -> bool {
@@ -1023,8 +1207,14 @@ impl Resolver {
 
     /// The folder of `line` as it is on disk now.
     pub fn resolve(&self, line: &GrantLine) -> Result<Grant, String> {
+        self.resolve_with(line, false)
+    }
+
+    /// [`Resolver::resolve`]; `hard_links` also hides a file inside with more than one link
+    /// ([`Resolver::hidden_in`]).
+    fn resolve_with(&self, line: &GrantLine, hard_links: bool) -> Result<Grant, String> {
         // the lexical rules again: a line may not have come through `parse_line`
-        let checked = check_line(line)?;
+        let checked = check_line(line, &self.reading)?;
         match checked.root() {
             Root::Home => {}
             Root::Vault => return self.resolve_vault(checked),
@@ -1058,6 +1248,16 @@ impl Resolver {
             ));
         }
         let under_comps = comps_of_path(under);
+        // named in the chat's saved tool results (the lexical rules excused a denied folder only
+        // for it): through a link the real path must stay in that folder as it is on disk
+        let named_comps = comps_of_path(Path::new(rest));
+        let excused = deny_hit(&named_comps);
+        if let Some(why) = excused {
+            let inside = self.results_expected().is_some_and(|c| real.starts_with(c));
+            if !inside {
+                return Err(never_granted(&checked.rel, why));
+            }
+        }
         if credential_files().iter().any(|c| starts(&under_comps, c))
             || (file
                 && real
@@ -1079,7 +1279,10 @@ impl Resolver {
                 checked.rel
             ));
         }
-        if deny_hit(&under_comps).is_some() {
+        // only a line named in the results folder leads into it, never `~/link` to it
+        if deny_hit(&under_comps).is_some()
+            && !(excused.is_some() && self.reading.excuses(&exact_of(under), &under_comps))
+        {
             return Err(format!(
                 "{} leads into a folder Writer never shares with a script",
                 checked.rel
@@ -1100,7 +1303,7 @@ impl Resolver {
         let (hidden, has_socket) = if file {
             (Vec::new(), false)
         } else {
-            self.hidden_in(&real, &under_comps, HIDE_DEPTH, HIDE_ENTRIES)
+            self.hidden_in(&real, &under_comps, HIDE_DEPTH, HIDE_ENTRIES, hard_links)
                 .map_err(|why| format!("{}: {why}", checked.rel))?
         };
         Ok(Grant {
@@ -1173,13 +1376,16 @@ impl Resolver {
     /// folders reached through this folder. Links are not followed. The same walk says whether a
     /// unix socket file is inside. The walk must finish: one that is cut short (more than `entries`
     /// entries, deeper than `depth`) or meets a folder it cannot read is the error, so a grant is
-    /// never given on a look that missed a corner.
+    /// never given on a look that missed a corner. With `hard_links`, a regular file with more than
+    /// one link is hidden too: it may be another file's content, a sandbox rule on a path cannot
+    /// tell (a link made after this look is not seen).
     fn hidden_in(
         &self,
         dir: &Path,
         under: &[String],
         depth_limit: usize,
         entry_limit: usize,
+        hard_links: bool,
     ) -> Result<(Vec<Hidden>, bool), String> {
         let mut out = Vec::new();
         let mut has_socket = false;
@@ -1223,7 +1429,8 @@ impl Resolver {
                     has_socket = true;
                 } else if !kind.is_symlink() || path.is_file() {
                     let named = crate::code_files::is_secret_name(&name.to_string_lossy());
-                    if named || credential_files().iter().any(|c| starts(&here, c)) {
+                    let linked = hard_links && kind.is_file() && is_hard_linked(&entry);
+                    if named || linked || credential_files().iter().any(|c| starts(&here, c)) {
                         out.push(Hidden {
                             path,
                             dir: false,
@@ -1279,6 +1486,56 @@ impl Resolver {
             }
         }
         Ok((tokens, has_socket))
+    }
+
+    /// Where the chat's saved tool results really are, the one rule for a link on their way: one
+    /// may stand only at the denied folder above them (`~/.claude` kept in a dotfiles folder), as
+    /// [`Resolver::resolve`] follows it, never at or below the project folder. `None`: none was
+    /// handed in, or that folder is not there.
+    fn results_expected(&self) -> Option<PathBuf> {
+        let (_, comps) = self.reading.results.as_ref()?;
+        let above = denied()
+            .iter()
+            .filter(|d| starts(&folded(comps), d))
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        let root = self
+            .home
+            .join(comps[..above].join("/"))
+            .canonicalize()
+            .ok()?;
+        Some(root.join(comps[above..].join("/")))
+    }
+
+    /// The chat's saved tool results as they are on disk now, bound read-only with no card
+    /// ([`Reading::outside_reach`]): `None` when the caller handed none or it does not exist yet.
+    /// The folder bound is where [`Resolver::results_expected`] says, and every rule of `resolve`
+    /// applies, with a hard-linked file hidden too. `Err` says why it is not readable in this run.
+    pub fn results_reach(&self) -> Option<Result<Grant, String>> {
+        let (_, comps) = self.reading.results.as_ref()?;
+        self.home.join(comps.join("/")).symlink_metadata().ok()?;
+        let rel = format!("~/{}", comps.join("/"));
+        let not_plain = format!("{rel} is not a plain folder");
+        Some(
+            self.resolve_with(
+                &GrantLine {
+                    rel,
+                    mode: Mode::Read,
+                },
+                true,
+            )
+            .and_then(|g| {
+                (!g.file && self.results_expected().as_ref() == Some(&g.path))
+                    .then_some(g)
+                    .ok_or(not_plain)
+            })
+            // never approved, so never allowed sockets, whatever the user chose for the folder
+            .map(|g| Grant {
+                sockets: false,
+                ..g
+            }),
+        )
     }
 
     /// Every line, resolved; the first refusal is the error.
@@ -1740,6 +1997,355 @@ mod tests {
         assert!(r.resolve(&line("~/.aws/nope")).is_err());
     }
 
+    /// Claude Code's folder for a working folder `key` with a session `S` that saved a tool
+    /// result, its transcript, its memory, another session `T`'s results, and Claude Code's
+    /// settings beside it. Returns the folder (`~/.claude/projects/<key>`).
+    fn claude_code_folder(h: &Home, key: &str) -> String {
+        let dir = h.home.join(".claude/projects").join(key);
+        for d in ["S/tool-results", "T/tool-results", "memory"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        fs::write(dir.join("S/tool-results/x.txt"), "result").unwrap();
+        fs::write(dir.join("T/tool-results/y.txt"), "other").unwrap();
+        fs::write(dir.join("S.jsonl"), "transcript").unwrap();
+        fs::write(dir.join("memory/MEMORY.md"), "memory").unwrap();
+        for f in [
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude/.credentials.json",
+            ".claude.json",
+            ".claude.json.backup",
+        ] {
+            fs::write(h.home.join(f), "{}").unwrap();
+        }
+        format!("~/.claude/projects/{key}")
+    }
+
+    /// What the app hands a chat's run: the home folder and `~/<results>`, the chat's own saved
+    /// tool results.
+    fn reading_for(h: &Home, results: &str) -> Reading {
+        Reading::new(
+            Some(&h.home),
+            Some(&h.home.join(results.trim_start_matches("~/"))),
+        )
+    }
+
+    const NEVER: &str =
+        "is never granted: it holds keys or settings Writer never shares with a script";
+
+    /// The one exception to the deny list: the chat's own saved tool results, read-only, and
+    /// nothing else of Claude Code's folder: not the folder, its sessions, transcripts, memory,
+    /// another session's results or another working folder's (`~/V-work` shares the vault `V`'s key
+    /// prefix once the vault has a folder `work`: no walk, the folder handed in or nothing).
+    #[test]
+    fn only_the_chats_own_saved_tool_results_are_granted_and_only_read_only() {
+        let h = home();
+        fs::create_dir_all(h.vault.join("work")).unwrap();
+        let dir = claude_code_folder(&h, "-h-V");
+        let sibling = claude_code_folder(&h, "-h-V-work");
+        let results = format!("{dir}/S/tool-results");
+        let reading = reading_for(&h, &results);
+        let r = resolver(&h).reading(reading.clone());
+        let read = |l: &str| r.resolve(&parse_line_with(l, &reading)?);
+        let g = read(&results).unwrap();
+        assert!(!g.file && !g.writable(), "{results}");
+        let file = format!("{results}/x.txt");
+        let g = read(&file).unwrap();
+        assert!(g.file && !g.writable(), "{file}");
+        assert_eq!(g.path, h.home.join(&file[2..]));
+        // its absolute form is the same line
+        let abs = h.home.join(&file[2..]).display().to_string();
+        assert_eq!(
+            parse_line_with(&abs, &reading).unwrap(),
+            line_with(&file, &reading)
+        );
+        // never for writing, refused before the disk is looked at
+        for rw in [format!("{file} rw"), format!("{results} rw")] {
+            let rel = rw.trim_end_matches(" rw");
+            assert_eq!(
+                parse_line_with(&rw, &reading).unwrap_err(),
+                format!("{rel} is never granted for writing: name it without rw")
+            );
+            let mut asked = line_with(rel, &reading);
+            asked.mode = Mode::ReadWrite;
+            assert!(r.resolve(&asked).is_err(), "a line that skipped the parser");
+        }
+        for bad in [
+            dir.clone(),
+            format!("{dir}/S"),
+            format!("{dir}/S.jsonl"),
+            format!("{dir}/memory"),
+            format!("{dir}/T/tool-results"),
+            format!("{dir}/T/tool-results/y.txt"),
+            format!("{sibling}/S/tool-results"),
+            // exact, never on the fold: a spelling that folds onto the folder is another one
+            format!("{dir}/S/tool-re\u{17f}ults"),
+            format!("{}/S/tool-results", dir.replace("-h-V", "-H-V")),
+            "~/.claude".into(),
+            "~/.claude/projects".into(),
+            "~/.claude/settings.json".into(),
+            "~/.claude/settings.local.json".into(),
+            "~/.claude/.credentials.json".into(),
+            "~/.claude.json".into(),
+            "~/.claude.json.backup".into(),
+        ] {
+            assert_eq!(read(&bad).unwrap_err(), format!("{bad} {NEVER}"), "{bad}");
+        }
+        // no chat, no exception: a skill's line, a folder choice, a plain shell
+        assert_eq!(parse_line(&file).unwrap_err(), format!("{file} {NEVER}"));
+        assert!(resolver(&h).resolve(&line_with(&file, &reading)).is_err());
+    }
+
+    fn line_with(l: &str, reading: &Reading) -> GrantLine {
+        parse_line_with(l, reading).unwrap()
+    }
+
+    /// A link never widens the results folder: one in it to Claude Code's settings or to another
+    /// session, a results folder that is itself a link to `~/.ssh`, and a link from elsewhere in the
+    /// home folder into it are all refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_never_leads_out_of_or_into_the_chats_saved_tool_results() {
+        let h = home();
+        let dir = claude_code_folder(&h, "-h-V");
+        let results = format!("{dir}/S/tool-results");
+        let at = h.home.join(&results[2..]);
+        std::os::unix::fs::symlink(h.home.join(".claude/settings.json"), at.join("settings"))
+            .unwrap();
+        std::os::unix::fs::symlink(h.home.join(&dir[2..]).join("T"), at.join("other")).unwrap();
+        std::os::unix::fs::symlink(&at, h.home.join("plain/results")).unwrap();
+        let reading = reading_for(&h, &results);
+        let r = resolver(&h).reading(reading.clone());
+        for through in [format!("{results}/settings"), format!("{results}/other")] {
+            assert_eq!(
+                r.resolve(&line_with(&through, &reading)).unwrap_err(),
+                format!("{through} {NEVER}")
+            );
+        }
+        assert_eq!(
+            r.resolve(&line_with("~/plain/results", &reading))
+                .unwrap_err(),
+            "~/plain/results leads into a folder Writer never shares with a script"
+        );
+        // a results folder that is a link to `~/.ssh`
+        fs::create_dir_all(h.home.join(&dir[2..]).join("U")).unwrap();
+        std::os::unix::fs::symlink(
+            h.home.join(".ssh"),
+            h.home.join(&dir[2..]).join("U/tool-results"),
+        )
+        .unwrap();
+        let linked = format!("{dir}/U/tool-results");
+        let reading = reading_for(&h, &linked);
+        let r = resolver(&h).reading(reading.clone());
+        assert_eq!(
+            r.resolve(&line_with(&linked, &reading)).unwrap_err(),
+            format!("{linked} {NEVER}")
+        );
+        // and one that is a link to a plain folder of the home folder (`resolve` called directly
+        // for the reach's line): never where Claude Code's folder says, refused
+        fs::create_dir_all(h.home.join(&dir[2..]).join("W")).unwrap();
+        std::os::unix::fs::symlink(
+            h.home.join("plain"),
+            h.home.join(&dir[2..]).join("W/tool-results"),
+        )
+        .unwrap();
+        let linked = format!("{dir}/W/tool-results");
+        let reading = reading_for(&h, &linked);
+        let r = resolver(&h).reading(reading.clone());
+        assert_eq!(
+            r.resolve(&line_with(&linked, &reading)).unwrap_err(),
+            format!("{linked} {NEVER}")
+        );
+    }
+
+    /// `~/.claude` a link to a dotfiles folder: the chat's results are still granted through it, and
+    /// a link in them to the real settings is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_claude_folder_still_grants_only_the_chats_saved_tool_results() {
+        let h = home();
+        fs::create_dir_all(h.home.join("dotfiles/claude")).unwrap();
+        std::os::unix::fs::symlink(h.home.join("dotfiles/claude"), h.home.join(".claude")).unwrap();
+        let dir = claude_code_folder(&h, "-h-V");
+        let results = format!("{dir}/S/tool-results");
+        let real_settings = h.home.join("dotfiles/claude/settings.json");
+        std::os::unix::fs::symlink(&real_settings, h.home.join(&results[2..]).join("settings"))
+            .unwrap();
+        let reading = reading_for(&h, &results);
+        let r = resolver(&h).reading(reading.clone());
+        let g = r
+            .resolve(&line_with(&format!("{results}/x.txt"), &reading))
+            .unwrap();
+        assert!(g.path.starts_with(h.home.join("dotfiles/claude")) && !g.writable());
+        let through = format!("{results}/settings");
+        assert_eq!(
+            r.resolve(&line_with(&through, &reading)).unwrap_err(),
+            format!("{through} {NEVER}")
+        );
+    }
+
+    /// The reach (decided 2026-12-16): the folder the app named, read-only, with its key files
+    /// hidden; through a linked `~/.claude` as `resolve` allows, never through a link below it;
+    /// nothing when none was handed or it is not there.
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_results_reach_is_the_named_folder_and_no_link_below_claudes_folder_moves_it() {
+        let h = home();
+        fs::create_dir_all(h.home.join("dotfiles/claude")).unwrap();
+        std::os::unix::fs::symlink(h.home.join("dotfiles/claude"), h.home.join(".claude")).unwrap();
+        let dir = claude_code_folder(&h, "-h-V");
+        let results = format!("{dir}/S/tool-results");
+        fs::write(h.home.join(&results[2..]).join(".env"), "K=V").unwrap();
+        // a hard link to a file outside: hidden by the reach's look, a grant's look keeps it
+        fs::write(h.home.join("plain/outside.txt"), "outside").unwrap();
+        fs::hard_link(
+            h.home.join("plain/outside.txt"),
+            h.home.join(&results[2..]).join("hl.txt"),
+        )
+        .unwrap();
+        let g = resolver(&h)
+            .reading(reading_for(&h, &results))
+            .results_reach()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            g.path,
+            h.home.join("dotfiles/claude/projects/-h-V/S/tool-results")
+        );
+        assert!(!g.writable() && !g.file && !g.sockets);
+        let names: Vec<_> = g
+            .hidden
+            .iter()
+            .map(|x| x.path.file_name().unwrap())
+            .collect();
+        assert_eq!(names, [".env", "hl.txt"], "{:?}", g.hidden);
+        let reading = reading_for(&h, &results);
+        let granted = resolver(&h)
+            .reading(reading.clone())
+            .resolve(&line_with(&results, &reading))
+            .unwrap();
+        assert_eq!(granted.hidden.len(), 1, "{:?}", granted.hidden);
+        // none handed, or not there yet: no reach
+        assert!(resolver(&h).results_reach().is_none());
+        let missing = format!("{dir}/N/tool-results");
+        assert!(resolver(&h)
+            .reading(reading_for(&h, &missing))
+            .results_reach()
+            .is_none());
+        // a link below `~/.claude`: to another session's folder, to a plain folder, to `~/.ssh`
+        let at = h.home.join(&dir[2..]);
+        for (name, target) in [
+            ("U", at.join("T/tool-results")),
+            ("W", h.home.join("plain")),
+            ("X", h.home.join(".ssh")),
+        ] {
+            fs::create_dir_all(at.join(name)).unwrap();
+            std::os::unix::fs::symlink(&target, at.join(name).join("tool-results")).unwrap();
+            let linked = format!("{dir}/{name}/tool-results");
+            let e = resolver(&h)
+                .reading(reading_for(&h, &linked))
+                .results_reach()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e, format!("{linked} {NEVER}"));
+        }
+        std::os::unix::fs::symlink(h.home.join("plain"), at.join("Y")).unwrap();
+        let linked = format!("{dir}/Y/tool-results");
+        fs::create_dir_all(h.home.join("plain/tool-results")).unwrap();
+        assert!(resolver(&h)
+            .reading(reading_for(&h, &linked))
+            .results_reach()
+            .unwrap()
+            .is_err());
+    }
+
+    /// A line that names the saved results folder or a file in it is no grant once the reach covers
+    /// it; every other line stays, another session's folder and the project folder never pass.
+    #[test]
+    fn a_line_in_the_saved_results_is_left_to_the_reach_and_nothing_else_is() {
+        let h = home();
+        let dir = claude_code_folder(&h, "-h-V");
+        let results = format!("{dir}/S/tool-results");
+        let reading = reading_for(&h, &results);
+        let lines = vec![
+            line_with(&results, &reading),
+            line_with(&format!("{results}/x.txt"), &reading),
+            line_with("~/.aws", &reading),
+            line_with("Reports/ rw", &reading),
+        ];
+        assert_eq!(
+            texts(&reading.outside_reach(lines.clone())),
+            ["Reports/ rw", "~/.aws"]
+        );
+        // with no results folder handed in, nothing is taken out
+        assert_eq!(Reading::default().outside_reach(lines.clone()), lines);
+        for bad in [dir.clone(), format!("{dir}/T/tool-results")] {
+            assert_eq!(
+                parse_line_with(&bad, &reading).unwrap_err(),
+                format!("{bad} {NEVER}")
+            );
+        }
+    }
+
+    /// An absolute path in the home folder is its `~/` form, for every home path; outside it, or
+    /// with no home folder known, the refusal of today.
+    #[test]
+    fn an_absolute_path_in_the_home_folder_is_read_as_its_home_form() {
+        let h = home();
+        let reading = Reading::new(Some(&h.home), None);
+        let abs = |rel: &str| h.home.join(rel).display().to_string();
+        assert_eq!(
+            parse_line_with(&abs(".aws/config"), &reading).unwrap(),
+            parse_line("~/.aws/config").unwrap()
+        );
+        assert_eq!(
+            parse_line_with(&format!("{} rw", abs(".aws/sso/cache")), &reading).unwrap(),
+            parse_line("~/.aws/sso/cache rw").unwrap()
+        );
+        let (files, grants) =
+            split_files_with(&format!("Notes/a.csv\n{}", abs(".kube")), &reading).unwrap();
+        assert_eq!(files, ["Notes/a.csv"]);
+        assert_eq!(texts(&grants), ["~/.kube"]);
+        // the same rules as the `~/` form
+        assert_eq!(
+            parse_line_with(&abs(".ssh"), &reading).unwrap_err(),
+            parse_line("~/.ssh").unwrap_err()
+        );
+        assert!(parse_line_with(&h.home.display().to_string(), &reading).is_err());
+        assert!(parse_line_with(&abs("a/../.ssh"), &reading).is_err());
+        for refused in ["/etc/hosts", "/tmp/x rw"] {
+            assert!(parse_line_with(refused, &reading)
+                .unwrap_err()
+                .starts_with("only the vault and ~/ can be granted"));
+        }
+        assert!(
+            parse_line(&abs(".aws/config")).is_err(),
+            "no home folder known"
+        );
+        // a path in the vault stays a vault file, as it always was (`vault_ops::confine`)
+        let in_vault = Reading::new(Some(&h.home), None).in_vault(&h.vault);
+        let note = h.vault.join("Notes/a.csv").display().to_string();
+        let (files, grants) = split_files_with(&note, &in_vault).unwrap();
+        assert_eq!((files, grants), (vec![note.clone()], vec![]));
+        assert!(parse_line_with(&format!("{note} rw"), &in_vault)
+            .unwrap_err()
+            .starts_with("only the vault and ~/ can be granted"));
+    }
+
+    /// A vault reached through a link in the home folder: an absolute path through the link is in
+    /// the vault by the rule that confines a vault file (links followed), so it stays a vault file
+    /// and is never a `~/` grant.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_path_through_a_link_to_the_vault_stays_a_vault_file() {
+        let h = home();
+        std::os::unix::fs::symlink(&h.vault, h.home.join("VaultLink")).unwrap();
+        let reading = Reading::new(Some(&h.home), None).in_vault(&h.vault);
+        let note = h.home.join("VaultLink/Notes/a.csv").display().to_string();
+        let (files, grants) = split_files_with(&note, &reading).unwrap();
+        assert_eq!((files, grants), (vec![note], vec![]));
+    }
+
     #[test]
     fn a_credential_file_is_never_granted_and_is_hidden_inside_a_granted_folder() {
         // by the table's list, on any line
@@ -1860,12 +2466,12 @@ mod tests {
         }
         let under = comps_of_path(Path::new("big"));
         // within the limits it finishes
-        assert!(r.hidden_in(&big, &under, 6, 100).is_ok());
+        assert!(r.hidden_in(&big, &under, 6, 100, false).is_ok());
         // too wide
-        let e = r.hidden_in(&big, &under, 6, 3).unwrap_err();
+        let e = r.hidden_in(&big, &under, 6, 3, false).unwrap_err();
         assert!(e.contains("narrower folder"), "{e}");
         // too deep: a folder below the depth limit is not looked into
-        let e = r.hidden_in(&big, &under, 1, 100).unwrap_err();
+        let e = r.hidden_in(&big, &under, 1, 100, false).unwrap_err();
         assert!(e.contains("narrower folder"), "{e}");
         // the real limits are what `resolve` uses: a wide enough folder is refused by name
         let wide = h.home.join("wide");

@@ -362,6 +362,10 @@ mod secrets {
         held: Mutex<bool>,
         /// The folders and the network of each run approval asked (ADR 2026-12-04).
         folders: Mutex<Vec<(Vec<String>, bool)>>,
+        /// Where the chat's agent saved its tool results (`ChatHandle::agent_results`), home-relative.
+        results: Mutex<Option<String>>,
+        /// `RunApproval::reads_results` of each approval asked (the card's fixed row).
+        reads: Mutex<Vec<bool>>,
     }
 
     impl FakeChat {
@@ -381,6 +385,8 @@ mod secrets {
                 late: Default::default(),
                 held: Default::default(),
                 folders: Mutex::default(),
+                results: Mutex::default(),
+                reads: Mutex::default(),
             }
         }
 
@@ -410,6 +416,9 @@ mod secrets {
         fn root(&self) -> PathBuf {
             self.root.clone()
         }
+        fn agent_results(&self, home: &Path) -> Option<PathBuf> {
+            self.results.lock().unwrap().as_ref().map(|r| home.join(r))
+        }
         fn route_of_key(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
             (key == TEST_KEY).then_some(crate::ipc::ToolRoute::Agent)
         }
@@ -426,6 +435,7 @@ mod secrets {
                 .lock()
                 .unwrap()
                 .push((crate::pysandbox::grants::keys(run.folders), run.online));
+            self.reads.lock().unwrap().push(run.reads_results);
             if *self.held.lock().unwrap() && !run.owner {
                 return Ok(crate::ipc::Approval::Held);
             }
@@ -870,8 +880,157 @@ mod secrets {
         assert!(!marker.exists());
     }
 
+    /// The chat's saved tool results are the one folder of Claude Code's a run of that chat may
+    /// read, with no card (decided 2026-12-16): read without naming them, or named (its `~/` or its
+    /// absolute form, the folder or a file in it) and still no card, an offline run as a folder line
+    /// makes it; refused for a chat that has none and for every other folder beside them, and never
+    /// for writing.
     #[test]
-    fn the_shell_refuses_a_folder_that_may_not_be_granted_before_the_app_is_asked() {
+    fn a_chats_saved_tool_results_are_read_with_no_card_and_nothing_else_of_claude_codes_folder_is()
+    {
+        let (h, home) = host_with_home();
+        let home = home.path().canonicalize().unwrap();
+        let results = ".claude/projects/-h-V/S/tool-results";
+        std::fs::create_dir_all(home.join(results)).unwrap();
+        std::fs::write(home.join(results).join("x.txt"), "saved").unwrap();
+        std::fs::write(home.join(".claude/projects/-h-V/S.jsonl"), "t").unwrap();
+        let x = home.join(results).join("x.txt");
+        let go = |files: String| {
+            call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": format!("cat {}", x.display()), "files": files, "chat": "chat-1"}),
+            )
+        };
+        let folder = format!("~/{results}");
+        // a chat whose agent saved none (a backend with no saved results): never granted, no card,
+        // and a run that names nothing says nothing of them
+        let e = go(folder.clone()).unwrap_err();
+        assert!(e.message.contains("is never granted"), "{}", e.message);
+        let out = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "online": false, "chat": "chat-1"}),
+        )
+        .unwrap();
+        assert!(
+            !out["text"].as_str().unwrap().contains("saved tool results"),
+            "{out}"
+        );
+        *h.chat.results.lock().unwrap() = Some(results.to_string());
+        for files in [
+            folder.clone(),
+            format!("{folder}/x.txt"),
+            home.join(results).display().to_string(),
+        ] {
+            let out = go(files.clone()).unwrap();
+            assert_eq!(out["ok"], true, "{files}: {out}");
+            assert!(out["text"].as_str().unwrap().contains("saved"), "{out}");
+        }
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
+        for bad in [
+            "~/.claude/projects/-h-V/S.jsonl".to_string(),
+            "~/.claude/projects/-h-V".to_string(),
+            "~/.claude/projects/-h-V/T/tool-results".to_string(),
+            format!("{folder} rw"),
+        ] {
+            let e = go(bad.clone()).unwrap_err();
+            assert!(e.message.contains("never granted"), "{bad}: {}", e.message);
+        }
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card for any");
+        // beside another folder, the card shows that folder alone
+        let e = go(format!("{folder}\n~/.kube")).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(
+            h.chat.folders.lock().unwrap().as_slice(),
+            [(vec!["~/.kube".to_string()], false)]
+        );
+        // offline: no row; online: the card's one fixed row (decided 2026-12-17)
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "online": true, "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(h.chat.reads.lock().unwrap().as_slice(), [false, true]);
+    }
+
+    /// A line the shell's own check refuses goes to the app all the same when the call is a chat's
+    /// (only the app knows the chat's saved tool results), on the shell route and inside the app;
+    /// with no chat it is refused here and nothing is sent.
+    #[test]
+    fn a_chats_call_sends_a_line_the_shell_refuses_to_the_app_and_a_plain_shell_does_not() {
+        struct Link(std::sync::Mutex<Vec<String>>);
+        impl crate::cli::AppLink for Link {
+            fn call(
+                &self,
+                _: &Env,
+                cmd: &str,
+                _: Option<&Path>,
+                args: Map<String, Value>,
+            ) -> Result<Value, crate::ipc::client::ClientError> {
+                assert_eq!(cmd, ipc::RUN_ONLINE);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(args["files"].as_str().unwrap_or("").to_string());
+                Ok(json!({"ok": true, "text": "ran in the app"}))
+            }
+        }
+        let results = "files=~/.claude/projects/-h-V/S/tool-results";
+        let vault = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let go = |env: &Env| {
+            let argv = vec![
+                format!("vault={}", vault.path().display()),
+                "run_python".to_string(),
+                "code=print(1)".to_string(),
+                results.to_string(),
+            ];
+            execute_invocation(&crate::cli::args::parse(&argv).unwrap(), vault.path(), env)
+        };
+        let chat_call = || AgentCall {
+            chat: Some("chat-1".into()),
+            session: None,
+            call: None,
+            key: Some(TEST_KEY.into()),
+            native_chat_bound: false,
+        };
+        // the shell route of a chat, and the tool served inside the app
+        let shell = std::sync::Arc::new(Link(Default::default()));
+        let mut env = Env::for_tests(Some(data.path().to_path_buf()));
+        env.app = shell.clone();
+        env.mcp.set(chat_call()).unwrap();
+        let in_app = std::sync::Arc::new(Link(Default::default()));
+        let app_env = Env::for_chat(
+            data.path().to_path_buf(),
+            "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+            crate::features::scope::Spawner::refusing(),
+            in_app.clone(),
+        );
+        for (env, link) in [(&env, &shell), (&app_env, &in_app)] {
+            let out = go(env);
+            assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+            assert!(out.stdout.contains("ran in the app"), "{}", out.stdout);
+            assert_eq!(
+                link.0.lock().unwrap().as_slice(),
+                ["~/.claude/projects/-h-V/S/tool-results"]
+            );
+        }
+        // a plain shell: refused by the rules, nothing sent
+        let plain = std::sync::Arc::new(Link(Default::default()));
+        let mut env = Env::for_tests(Some(data.path().to_path_buf()));
+        env.app = plain.clone();
+        let out = go(&env);
+        assert_eq!(out.code, crate::cli::EXIT_USAGE, "{}", out.stderr);
+        assert!(out.stderr.contains("is never granted"), "{}", out.stderr);
+        assert!(plain.0.lock().unwrap().is_empty());
+    }
+
+    /// With no app to ask, a chat's line the rules refuse is refused by the shell's own check.
+    #[test]
+    fn the_shell_refuses_a_folder_that_may_not_be_granted_when_no_app_answers() {
         for bad in ["files=~/.ssh", "files=~/.aws rw\n~/.gnupg", "files=~"] {
             let out = run_cli(
                 &["run_python", "code=print(1)", bad],
@@ -2968,6 +3127,7 @@ fn an_inline_only_script_needs_the_install_allowance() {
         timeout,
         secrets: Vec::new(),
         ignored_vault_lines: Vec::new(),
+        agent_results: None,
         staged_root: None,
     };
     let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";

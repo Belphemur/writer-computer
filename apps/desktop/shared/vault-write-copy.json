@@ -7,5 +7,7 @@
   "wholeVaultRow": "vault-all:",
   "wholeVaultText": "Reads your whole vault",
   "wholeVaultDialog": "reach your whole vault (every note and file in it)",
+  "savedResultsRow": "agent-results:",
+  "savedResultsText": "Reads this chat's saved tool results",
   "vaultLineRule": "A vault ` rw` line is not needed where scripts get a copy-on-write copy of the vault: a script starts at the vault root, sees all of it, and its changes are applied after the run when Writer can record them for Undo"
 }

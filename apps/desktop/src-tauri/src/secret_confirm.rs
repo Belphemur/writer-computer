@@ -322,6 +322,12 @@ pub fn allow_folder(
 ) -> Result<(), String> {
     let line =
         crate::pysandbox::grants::parse_line(folder).map_err(|why| format!("EINVAL: {why}"))?;
+    // the write and socket lists are of the home folder: a vault line never lands on them
+    if line.root() != crate::pysandbox::grants::Root::Home {
+        return Err(format!(
+            "EINVAL: {folder} is not a folder of the home folder, like ~/.aws"
+        ));
+    }
     ask(confirm, folder_choice_message(choice, &line.rel))?;
     store.folder_choices_edit(|c| match choice {
         FolderChoice::Write => c.writable.push(line.rel.clone()),
@@ -707,6 +713,11 @@ mod tests {
             "~",
             "~/a/../.ssh",
             "~/.\u{17f}sh",
+            "Reports",
+            "Reports rw",
+            "vault:Reports/",
+            // the chat's saved tool results are read by its runs only, never a standing choice
+            "~/.claude/projects/-Users-u-V/0b5f4c1e-6e7b-4c1a-9d2e-3f4a5b6c7d8e/tool-results",
         ] {
             for choice in [FolderChoice::Write, FolderChoice::Sockets] {
                 assert!(allow_folder(&s, &yes, choice, bad).is_err(), "{bad}");

@@ -32,10 +32,7 @@ fn write(p: &Path, text: &str) {
 impl Fixture {
     /// Claude Code's own memory folder for `abs`, in the fake home.
     fn claude_memory(&self, abs: &Path) -> PathBuf {
-        self.home
-            .join(".claude/projects")
-            .join(claude_project_key(abs))
-            .join("memory")
+        claude_project_dir(&self.home, abs).join("memory")
     }
 }
 
@@ -127,6 +124,38 @@ fn claude_project_keys_replace_every_non_alphanumeric_character() {
     assert_eq!(
         claude_project_key(Path::new("/Users/a b/my_vault.v2/Projects/P")),
         "-Users-a-b-my-vault-v2-Projects-P"
+    );
+    // the folder of a reported chat's saved tool result (user name replaced)
+    assert_eq!(
+        claude_project_key(Path::new(
+            "/Users/u/Documents/Vault/PersonalVault/copilot/projects/Management/LUS"
+        )),
+        "-Users-u-Documents-Vault-PersonalVault-copilot-projects-Management-LUS"
+    );
+    // spaces, dots, underscores and characters outside ASCII (each one character) are dashes
+    assert_eq!(
+        claude_project_key(Path::new("/Users/Zoé/My Notes/.v_1/日記")),
+        "-Users-Zo--My-Notes--v-1---"
+    );
+}
+
+/// The one spelling of where Claude Code keeps a working folder's data, and of a session's saved
+/// tool results in it (the folder a chat's script may read).
+#[test]
+fn claude_codes_folders_are_built_from_the_home_the_working_folder_and_the_session() {
+    let (home, cwd) = (
+        Path::new("/Users/u"),
+        Path::new("/Users/u/Vault/Projects/P"),
+    );
+    assert_eq!(
+        claude_project_dir(home, cwd),
+        Path::new("/Users/u/.claude/projects/-Users-u-Vault-Projects-P")
+    );
+    assert_eq!(
+        claude_tool_results(home, cwd, "0b5f4c1e-6e7b-4c1a-9d2e-3f4a5b6c7d8e"),
+        Path::new(
+            "/Users/u/.claude/projects/-Users-u-Vault-Projects-P/0b5f4c1e-6e7b-4c1a-9d2e-3f4a5b6c7d8e/tool-results"
+        )
     );
 }
 
@@ -221,10 +250,7 @@ fn import_copies_only_the_matching_keys_and_never_overwrites() {
         "project index",
     );
     write(&f.claude_memory(other).join("MEMORY.md"), "not ours");
-    let key_dir = f
-        .home
-        .join(".claude/projects")
-        .join(claude_project_key(&f.root));
+    let key_dir = claude_project_dir(&f.home, &f.root);
     write(&key_dir.join("session.jsonl"), "transcript");
     write(&key_dir.join("memory/sub/nested.md"), "nested");
     write(&f.home.join(".claude/CLAUDE.md"), "secret instructions");

@@ -124,6 +124,9 @@ pub struct RunApproval<'a> {
     /// The call owns the approval it waited for (its second pass, or its continuation after the
     /// wait): only an owner may spend a ticket that a waiting call took.
     pub owner: bool,
+    /// The run also reads the chat's saved tool results (decided 2026-12-17): one fixed row on the
+    /// card, never part of the key, the digest, a ticket or an allowance.
+    pub reads_results: bool,
 }
 
 /// What the app decided about an online run.
@@ -172,6 +175,12 @@ pub trait ChatHandle: Send + Sync {
     fn project(&self) -> PathBuf;
     /// The vault the chat belongs to (canonical): a request for another vault is refused.
     fn root(&self) -> PathBuf;
+    /// The folder where the chat's agent saved its large tool results for its current session,
+    /// under `home` (`Session::saved_results`): a script of this chat may read it
+    /// (`pysandbox::grants::Reading`). The default, for a chat whose agent saves none, is `None`.
+    fn agent_results(&self, _home: &std::path::Path) -> Option<PathBuf> {
+        None
+    }
     /// Writer's own approval of an online run that uses `run.names`: [`Approval::Granted`] when the
     /// values may be read now (an allowance covers them, or a one-shot ticket for this exact call
     /// was consumed); [`Approval::Waiting`] when a card is open (or was just opened) and the call
