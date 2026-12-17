@@ -412,6 +412,9 @@ mod secrets {
         /// way a Stop between the call and its late pass does).
         begun: std::sync::atomic::AtomicUsize,
         stopped_from: Mutex<Option<usize>>,
+        /// The Stop comes as the run ends (its lease is given back): after the engine's readback,
+        /// before the caller has the report.
+        stop_as_it_ends: std::sync::atomic::AtomicBool,
     }
 
     impl FakeChat {
@@ -437,6 +440,7 @@ mod secrets {
                 no_place: Mutex::default(),
                 begun: Default::default(),
                 stopped_from: Mutex::default(),
+                stop_as_it_ends: Default::default(),
             }
         }
 
@@ -538,7 +542,17 @@ mod secrets {
                     token.cancel();
                 }
             }
-            Ok(token.map(|t| crate::ipc::RunLease::new(t, || {})))
+            let stop = self
+                .stop_as_it_ends
+                .load(std::sync::atomic::Ordering::SeqCst);
+            Ok(token.map(|t| {
+                let fire = t.clone();
+                crate::ipc::RunLease::new(t, move || {
+                    if stop {
+                        fire.cancel();
+                    }
+                })
+            }))
         }
     }
 
@@ -806,6 +820,44 @@ mod secrets {
             std::fs::read_to_string(results.path().join("result.txt")).unwrap(),
             "saved"
         );
+    }
+
+    /// A staged-root run (`skill_update`'s `code`) whose Stop fired during its readback has a good
+    /// report, but the caller would apply it: it is stopped, never handed back.
+    #[test]
+    fn a_staged_root_run_stopped_during_its_readback_is_refused_not_handed_back() {
+        let (h, _) = host();
+        let run_with = |stop: bool| {
+            let c = FakeChat::of(h.vault.clone());
+            *c.run_token.lock().unwrap() = Some(Default::default());
+            c.stop_as_it_ends
+                .store(stop, std::sync::atomic::Ordering::SeqCst);
+            let host: Arc<dyn Host> = h.clone();
+            tauri::async_runtime::block_on(crate::pysandbox::app_run::run_in_app(
+                &host,
+                crate::pysandbox::app_run::AppRun {
+                    vault: h.vault.clone(),
+                    request: crate::pysandbox::Request::on_staged_root(
+                        "echo hi".into(),
+                        vec![("SKILL.md".into(), b"x".to_vec())],
+                        crate::skills_store::SCRIPT_READ_BACK,
+                        Duration::from_secs(30),
+                    ),
+                    network: false,
+                    approver: None,
+                    ask: false,
+                    chat: Some(Arc::new(c) as Arc<dyn ChatHandle>),
+                },
+            ))
+        };
+        let report = run_with(false).unwrap();
+        assert!(
+            report.succeeded() && report.root.is_some(),
+            "{}",
+            report.render()
+        );
+        let e = run_with(true).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::app_run::RUN_STOPPED);
     }
 
     /// A run whose chat already stopped or ended is refused before anything is staged or spawned,

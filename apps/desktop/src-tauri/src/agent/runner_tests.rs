@@ -9812,6 +9812,32 @@ fn a_chat_has_at_most_four_runs_in_flight_and_a_finished_run_frees_its_place() {
     assert_eq!(counts, [1, 2, 3, 4, 3, 4, 3, 2, 1, 0]);
 }
 
+/// The chat ends while runs are in flight: they give their places back after the log closed, so
+/// the session says "none" itself, before it says the chat ended, and nothing after.
+#[test]
+fn a_chat_that_ends_with_runs_in_flight_tells_the_pane_none_before_it_ends() {
+    let chat = fresh_chat();
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    let (a, b) = (s.begin_run().unwrap(), s.begin_run().unwrap());
+    h.sessions.close("w", &chat).unwrap();
+    let runs = |h: &mut Harness| match h.next(&chat, "runs-in-flight", |e| {
+        matches!(e, AgentEvent::RunsInFlight { .. })
+    }) {
+        AgentEvent::RunsInFlight { count } => count,
+        _ => unreachable!(),
+    };
+    assert_eq!([runs(&mut h), runs(&mut h), runs(&mut h)], [1, 2, 0]);
+    h.next(&chat, "session-ended", |e| {
+        matches!(e, AgentEvent::SessionEnded { .. })
+    });
+    // the runs end after: no count is announced for them any more
+    assert!(a.token.is_cancelled() && b.token.is_cancelled());
+    drop((a, b));
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 0);
+}
+
 /// The chat's end gives no place to a run that begins after it.
 #[test]
 fn a_run_that_begins_after_the_chats_end_is_stopped_before_it_starts() {

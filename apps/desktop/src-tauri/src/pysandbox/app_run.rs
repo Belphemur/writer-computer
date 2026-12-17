@@ -342,7 +342,11 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
     // answered: nothing to stop
     stop.0 = None;
     let ran = ran.map_err(|_| IpcError::new(ErrorCode::Internal, "the run did not finish"))?;
-    if ran.is_err() && token.is_cancelled() {
+    // a run its token stopped is stopped, also one whose report came back fine because the Stop
+    // fired during the readback of a staged root: that result is the caller's to apply, and a
+    // stopped run writes nothing (a run that applied its own writes already did, before this)
+    let result_is_the_callers = ran.as_ref().is_ok_and(|report| report.root.is_some());
+    if token.is_cancelled() && (ran.is_err() || result_is_the_callers) {
         return Err(IpcError::new(ErrorCode::Unavailable, RUN_STOPPED));
     }
     ran.map_err(|e| match e {

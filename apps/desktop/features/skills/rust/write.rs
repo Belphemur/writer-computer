@@ -895,6 +895,20 @@ pub fn vault_dir_of(s: &DiskSkill) -> Option<&str> {
     run_allow::opens_data(&s.dir).then_some(s.dir.as_str())
 }
 
+/// What the skill declares, read from the exact `SKILL.md` bytes that run: refused when they do
+/// not validate (a file that turned invalid after the listing, a timeout out of range), never
+/// run on the defaults an invalid value falls back to.
+fn declared_in(name: &str, md: &str) -> Result<crate::skills_spec::Parsed, String> {
+    let report = crate::skills_spec::check(name, md, true);
+    if report.has_errors() {
+        return Err(format!(
+            "{name} is not valid any more, so it did not run: {}",
+            report.error_text()
+        ));
+    }
+    Ok(report.parsed.unwrap_or_default())
+}
+
 /// A `skill_run`: approved to run, or waiting for the user. The skill must be on and valid, the
 /// script a Python file inside its folder.
 pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecision, String> {
@@ -967,9 +981,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     let (online, timeout) = match covered.first() {
         Some((rel, bytes)) if rel == "SKILL.md" => {
             let md = std::str::from_utf8(bytes).map_err(|_| "SKILL.md is not UTF-8 text")?;
-            let parsed = crate::skills_spec::check(&skill.name, md, true)
-                .parsed
-                .unwrap_or_default();
+            let parsed = declared_in(&skill.name, md)?;
             if parsed.secrets() != skill.secrets || parsed.folders() != skill.folders {
                 return Err(format!(
                     "{} changed while it was being read: call again",
@@ -981,9 +993,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         // unreachable: a covered read that got this far starts with SKILL.md
         _ => {
             let md = std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string())?;
-            let parsed = crate::skills_spec::check(&skill.name, &md, true)
-                .parsed
-                .unwrap_or_default();
+            let parsed = declared_in(&skill.name, &md)?;
             (parsed.online(), parsed.timeout())
         }
     };
@@ -2627,6 +2637,22 @@ mod tests {
             .err()
             .expect("refused");
         assert!(e.contains("no skill named over is on and valid"), "{e}");
+    }
+
+    /// The declarations a run takes are read from the exact bytes that run and refused when those do
+    /// not validate: a file that turned invalid after the listing (here the timeout over the most)
+    /// never runs on the 30 s an invalid value falls back to.
+    #[test]
+    fn the_bytes_that_run_are_refused_when_they_no_longer_validate() {
+        let md = |t: &str| {
+            format!("---\nname: late\ndescription: x\nmetadata:\n  writer-timeout: \"{t}\"\n---\nbody\n")
+        };
+        let ok = declared_in("late", &md("600")).unwrap();
+        assert_eq!(ok.timeout().as_secs(), 600);
+        let over = (crate::pysandbox::MAX_TIMEOUT_SECS + 1).to_string();
+        let e = declared_in("late", &md(&over)).unwrap_err();
+        assert!(e.contains("late") && e.contains("did not run"), "{e}");
+        assert!(declared_in("late", "no front matter").is_err());
     }
 
     /// A run time set through the reviewed path needs no second ask: after an approved

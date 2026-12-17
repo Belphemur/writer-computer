@@ -219,6 +219,23 @@ describe("AgentPane", () => {
     expect($("[data-agent-footer]")!.textContent).toMatch(/Stopped/);
   });
 
+  it("an idle chat with a run going: the Stop button shows, but Esc stops nothing", async () => {
+    await openPane();
+    const id = get().activeChatId!;
+    act(() => get().ingest(id, [{ type: "runs-in-flight", count: 1 }], 1));
+    await flush(10);
+    expect(chat().state).toBe("idle");
+    const cancel = vi.spyOn(mock, "cancel");
+    expect(button("Stop")).toBeDefined();
+    key($("[data-agent-composer]")!, "Escape");
+    await flush(10);
+    expect(cancel).not.toHaveBeenCalled();
+    // the button still stops the run
+    await act(async () => button("Stop").click());
+    await flush(10);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   describe("Cmd+Enter: send now", () => {
     async function running() {
       await openPane();

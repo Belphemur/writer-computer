@@ -470,7 +470,8 @@ export function Composer({
         closeMenu();
       } else if (hasQueued) {
         void removeQueuedMessage(chatId);
-      } else if (stoppable && chat.state !== "cancelling") {
+      } else if (busy && chat.state !== "cancelling") {
+        // a turn only: Escape also hands focus back to the editor, so it never ends a late run
         void stopAgent();
       } else {
         view.current?.contentDOM.blur();

@@ -2744,6 +2744,8 @@ impl Session {
         g.state = AgentSessionState::Ended;
         // however the chat ended: a run it asked for has nowhere to answer
         self.stop_runs();
+        // the runs give their places back after the log closes: the pane hears "none" now
+        self.live_runs.end();
         self.drop_pending(g);
         self.drop_open_cards(g);
         self.points.emit(
