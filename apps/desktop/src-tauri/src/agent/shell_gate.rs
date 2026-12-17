@@ -281,12 +281,11 @@ impl Decision {
 }
 
 /// What the gate decided for one codemode script (`execute` input `code`): run it as
-/// written, refuse it with the reason the agent reads, or run `code` instead (the python
-/// rewrites, substituted into the script's literal shell commands).
+/// written, or run `code` instead (deterministic literal rewrites, substituted into the
+/// script's literal shell commands; every shell call is judged again at runtime).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodemodeDecision {
     Allow,
-    Deny { reason: String },
     Rewrite { code: String },
 }
 
@@ -295,9 +294,6 @@ impl CodemodeDecision {
     pub fn to_json(&self) -> String {
         let v = match self {
             CodemodeDecision::Allow => serde_json::json!({"kind": "allow"}),
-            CodemodeDecision::Deny { reason } => {
-                serde_json::json!({"kind": "deny", "reason": reason})
-            }
             CodemodeDecision::Rewrite { code } => {
                 serde_json::json!({"kind": "rewrite", "code": code})
             }
@@ -520,55 +516,41 @@ impl ShellGate {
         }
     }
 
-    /// Decides a whole codemode script (`execute` input) before it runs, through the same
-    /// one decision as a direct shell call: each literal `tools.shell({command: ...})` the
-    /// script makes is judged on its command text — a rewrite replaces that literal with
-    /// the rewritten shell line (which the script's own shell call then runs, reaching
-    /// `run_python` by the shell route), a refusal refuses the script with the gate's
-    /// reason. Allow/ask literals are left as written (the permission flow decides them,
-    /// in the transport, on the inner call). A shell call built dynamically (a variable, a
-    /// concatenation, a template interpolation) cannot be read: left alone unless the
-    /// script names Python or curl, in which case the script is refused with the way out
-    /// named. A `shell` reached other than as `tools.shell` (a destructured alias) is not
-    /// seen here — the residual the direct gate has for unreadable lines, documented.
+    /// Applies deterministic literal rewrites to a codemode script (`execute` input) before
+    /// it runs: each literal `tools.shell({command: ...})` whose command the one shell
+    /// decision rewrites (`writer run_python ...`, a skill's `writer skill_run ...`) has
+    /// that literal substituted. Allow, ask and deny literals are left as written, and a shell
+    /// call built dynamically (a variable, a concatenation, a template interpolation) is
+    /// never refused here: every inner shell call reaches the runtime shell gate and the
+    /// permission flow, which decide the actual command. A `shell` reached other than as
+    /// `tools.shell` (a destructured alias) is not seen here; the runtime hook sees it.
     pub fn codemode_decide(&self, code: &str) -> CodemodeDecision {
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         for site in codemode_shell_sites(code) {
-            match site {
-                ShellSite::Literal { start, end, text } => match self.decide(&text) {
-                    Decision::Deny { reason, .. } => return CodemodeDecision::Deny { reason },
-                    Decision::Rewrite { command, .. } => {
-                        edits.push((
-                            start,
-                            end,
-                            serde_json::to_string(&command).expect("a shell command serializes"),
-                        ));
-                    }
-                    _ => {}
-                },
-                ShellSite::Dynamic => {
-                    if names_curl(code) || (self.python && names_python(code)) {
-                        return CodemodeDecision::Deny {
-                            reason: "Writer could not read this shell command inside the script (it is built dynamically); call the shell tool directly, or use run_python for Python".into(),
-                        };
-                    }
-                }
+            if let Decision::Rewrite { command, .. } = self.decide(&site.text) {
+                edits.push((
+                    site.start,
+                    site.end,
+                    serde_json::to_string(&command).expect("a shell command serializes"),
+                ));
             }
         }
         // nested shell calls can attribute one literal to two calls: identical spans are
-        // one edit, partly overlapping spans are not a script Writer will rewrite
-        edits.sort_by_key(|(start, _, _)| *start);
-        edits.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-        if edits.windows(2).any(|w| w[1].0 < w[0].1) {
-            return CodemodeDecision::Deny {
-                reason: "Writer could not read this shell command inside the script (nested shell calls); call the shell tool directly, or use run_python for Python".into(),
-            };
+        // one edit; partly overlapping spans are skipped and left to the runtime gate
+        edits.sort_by_key(|(start, end, _)| (*start, *end));
+        edits.dedup();
+        let mut kept: Vec<(usize, usize, String)> = Vec::new();
+        for edit in edits {
+            if kept.last().is_some_and(|last| edit.0 < last.1) {
+                continue;
+            }
+            kept.push(edit);
         }
-        if edits.is_empty() {
+        if kept.is_empty() {
             return CodemodeDecision::Allow;
         }
         let mut out = code.to_string();
-        for (start, end, replacement) in edits.into_iter().rev() {
+        for (start, end, replacement) in kept.into_iter().rev() {
             out.replace_range(start..end, &replacement);
         }
         CodemodeDecision::Rewrite { code: out }
@@ -785,14 +767,6 @@ fn names_python(text: &str) -> bool {
     false
 }
 
-/// Whether `text` names `curl` as a word (the dynamic-shell guard's other signal).
-fn names_curl(text: &str) -> bool {
-    text.split(|c: char| {
-        c.is_whitespace() || "'\"`$(){}<>|&;=,:".contains(c) || c == '\\' || c == '!'
-    })
-    .any(|t| basename(t) == "curl")
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JsCtx {
     Code,
@@ -803,21 +777,19 @@ enum JsCtx {
     BlockComment,
 }
 
-/// One `tools.shell(...)` call found in a script, in code position (never inside a string
-/// the script itself carries): its literal `command` with the span including its quotes, or
-/// `Dynamic` when the command is built at run time.
-enum ShellSite {
-    Literal {
-        start: usize,
-        end: usize,
-        text: String,
-    },
-    Dynamic,
+/// One literal `tools.shell(...)` call found in a script, in code position (never inside a
+/// string the script itself carries): its `command` string with the span including its
+/// quotes. Dynamic commands are not sites.
+struct ShellSite {
+    start: usize,
+    end: usize,
+    text: String,
 }
 
-/// The `tools.shell(...)` calls of a codemode script, by a small scan that knows JS strings
-/// and template interpolations well enough to tell code from data and to find each call's
-/// closing paren. A call whose parens do not balance is dynamic.
+/// The literal `tools.shell(...)` calls of a codemode script, by a small scan that knows JS
+/// strings and template interpolations well enough to tell code from data and to find each
+/// call's closing paren. A call whose parens do not balance, whose command is built, or whose
+/// argument is not `command: <literal>` (or a positional literal) is skipped.
 fn codemode_shell_sites(code: &str) -> Vec<ShellSite> {
     let chars: Vec<(usize, char)> = code.char_indices().collect();
     let mut sites = Vec::new();
@@ -847,9 +819,10 @@ fn codemode_shell_sites(code: &str) -> Vec<ShellSite> {
                         j += 1;
                     }
                     if j < chars.len() && chars[j].1 == '(' {
-                        match matching_paren(&chars, j) {
-                            Some(close) => sites.push(shell_site(code, &chars, j, close)),
-                            None => sites.push(ShellSite::Dynamic),
+                        if let Some(close) = matching_paren(&chars, j) {
+                            if let Some(site) = shell_site(code, &chars, j, close) {
+                                sites.push(site);
+                            }
                         }
                     }
                 }
@@ -991,8 +964,8 @@ fn matching_paren(chars: &[(usize, char)], open: usize) -> Option<usize> {
 }
 
 /// The one shell call whose argument spans `chars[open..=close]`: its literal `command`
-/// (a positional string counts), or `Dynamic` when the command is built at run time.
-fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) -> ShellSite {
+/// (a positional string counts), or `None` when the command is built at run time.
+fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) -> Option<ShellSite> {
     let literal = |at: usize| {
         match parse_js_literal(code, chars, at) {
             // the literal must end the command value: what follows it inside the argument
@@ -1003,12 +976,12 @@ fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) ->
                     j += 1;
                 }
                 if j < close && !matches!(chars[j].1, ',' | '}' | ')') {
-                    ShellSite::Dynamic
+                    None
                 } else {
-                    ShellSite::Literal { start, end, text }
+                    Some(ShellSite { start, end, text })
                 }
             }
-            None => ShellSite::Dynamic,
+            None => None,
         }
     };
     let mut i = open + 1;
@@ -1067,7 +1040,7 @@ fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) ->
                             if j < close && matches!(chars[j].1, '\'' | '"' | '`') {
                                 return literal(j);
                             }
-                            return ShellSite::Dynamic;
+                            return None;
                         }
                     }
                     match c {
@@ -1112,7 +1085,7 @@ fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) ->
         }
         i += 1;
     }
-    ShellSite::Dynamic
+    None
 }
 
 /// The JS string literal starting at `chars[start]` (a quote): its span including the
@@ -2004,7 +1977,12 @@ fn segment_part(
         };
     }
     if OPAQUE_WRAPPERS.contains(&base) {
-        return opaque_part(seg, p, whole, ctx);
+        // `find` is only opaque when its arguments can run or write something (`-exec`,
+        // `-delete`, ...): a plain listing is judged by the read-only rule instead, so listing a
+        // skill's folder is not refused as an unreadable wrapper just for naming the folder.
+        if !(base == "find" && shell_readonly::args_allowed(base, &words[p + 1..])) {
+            return opaque_part(seg, p, whole, ctx);
+        }
     }
     if ctx.python && is_pip(program) {
         return Part::Deny(Decision::deny(DECLARE_PACKAGES, Some(Redirect::RunPython)));
@@ -2810,12 +2788,12 @@ mod tests {
         assert_ne!(g.answer_ask(typed, &[]), Asked::Once);
     }
 
-    /// A codemode script is gated whole (2026-12-07): a literal python shell call inside it
-    /// is rewritten to Writer's line, a refused literal (pip) refuses the script, a dynamic
-    /// python command the script cannot be read for is refused with the way out, a dynamic
-    /// ordinary command and an ordinary writing literal are left to the permission flow.
+    /// A codemode script's pre-gate is rewrite-only (2026-12-16): a literal python shell
+    /// call inside it is rewritten to Writer's line; denied literals (pip), dynamic python
+    /// or curl commands, dynamic ordinary commands and writing literals are left untouched
+    /// for the runtime shell gate and permission flow to judge on the actual inner call.
     #[test]
-    fn a_codemode_script_is_gated_whole_through_the_same_decision() {
+    fn a_codemode_script_pre_gate_rewrites_literals_and_never_refuses() {
         let g = gate_with(&[], &[]);
         match g.codemode_decide(
             "const r = await tools.shell({command: \"python3 -c 'print(1)'\"}); return r;",
@@ -2826,53 +2804,59 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(
+        // a denied literal is not refused whole-script: it reaches the runtime gate as written
+        assert_eq!(
             g.codemode_decide("await tools.shell({command: 'pip install requests'})"),
-            CodemodeDecision::Deny { .. }
-        ));
-        assert!(matches!(
+            CodemodeDecision::Allow
+        );
+        // dynamically built python and curl commands are left to the runtime shell gate
+        assert_eq!(
             g.codemode_decide("const c = 'python3 -c x'; await tools.shell({command: c});"),
-            CodemodeDecision::Deny { .. }
-        ));
-        assert!(matches!(
+            CodemodeDecision::Allow
+        );
+        assert_eq!(
+            g.codemode_decide("const ip = '1.2.3.4'; await tools.shell({command: `curl -s --resolve komga.dogehub.cloud:443:${ip} https://x`});"),
+            CodemodeDecision::Allow
+        );
+        assert_eq!(
             g.codemode_decide("await tools.shell({command: `ls ${dir}`});"),
             CodemodeDecision::Allow
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
             g.codemode_decide("await tools.shell({command: 'rm x'});"),
             CodemodeDecision::Allow
-        ));
+        );
         // a shell call inside a string the script carries is data, not a call
-        assert!(matches!(
+        assert_eq!(
             g.codemode_decide("const s = \"tools.shell({command: 'python3 -c x'})\";"),
             CodemodeDecision::Allow
-        ));
+        );
     }
 
     /// The script scanner's edges (2026-12-07 review): comments are not code, a
     /// concatenated command is dynamic, a line continuation vanishes, nested shell calls
-    /// dedupe to one edit, and the dynamic guard stands down when Python routing is off.
+    /// dedupe to one edit, and the dynamic guard is gone (nothing is refused whole-script).
     #[test]
     fn a_codemode_script_scan_handles_comments_concatenation_continuations_and_nesting() {
         let g = gate_with(&[], &[]);
         // an apostrophe in a comment does not start a string over the real call
-        assert!(matches!(
+        assert_eq!(
             g.codemode_decide("// don't\nawait tools.shell({command: \"pip install requests\"});"),
-            CodemodeDecision::Deny { .. }
-        ));
+            CodemodeDecision::Allow
+        );
         assert!(matches!(
             g.codemode_decide(
                 "/* don't */ await tools.shell({command: \"python3 -c 'print(1)'\"});"
             ),
             CodemodeDecision::Rewrite { .. }
         ));
-        // a concatenated command is built, not read
-        assert!(matches!(
+        // a concatenated command is built, not read: left to the runtime shell gate
+        assert_eq!(
             g.codemode_decide(
                 "await tools.shell({command: \"python3 -c 'print(1)'\" + \" example\"});"
             ),
-            CodemodeDecision::Deny { .. }
-        ));
+            CodemodeDecision::Allow
+        );
         // a JS line continuation inside the literal joins the digits, adds no newline
         match g.codemode_decide("await tools.shell({command: \"python3 -c 'print(1\\\n2)'\"});") {
             CodemodeDecision::Rewrite { code } => {
@@ -2898,10 +2882,10 @@ mod tests {
             false,
             Vec::new(),
         );
-        assert!(matches!(
+        assert_eq!(
             off.codemode_decide("const c = 'python3 -c x'; await tools.shell({command: c});"),
             CodemodeDecision::Allow
-        ));
+        );
     }
 
     #[test]

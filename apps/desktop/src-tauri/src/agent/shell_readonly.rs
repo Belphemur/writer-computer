@@ -389,6 +389,18 @@ fn ps_env_arg(a: &str, prev: &str) -> bool {
     short_letters(a).is_some_and(|l| l.contains('E'))
 }
 
+/// Whether `program` is one of the listed readers and its separate `args` contain none of the
+/// arguments the list denies (`find -delete`, `find -exec`, ...). Shared with the shell gate so
+/// an opaque wrapper is read through when it is only a plain read-only form of the program
+/// (`find` in a skill's folder, without `-exec`). False when the program is not listed or has
+/// subcommands (only top-level flags are judged here).
+pub(super) fn args_allowed(program: &str, args: &[String]) -> bool {
+    table()
+        .programs
+        .get(program)
+        .is_some_and(|rule| rule.subcommands.is_empty() && rule_allows(rule, args))
+}
+
 pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {

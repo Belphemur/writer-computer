@@ -122,10 +122,10 @@ export default {
   setup(ctx) {
     ctx.tool.hook("execute.before", async (event) => {
       if (event.tool === CODEMODE_TOOL && typeof event.input?.code === "string") {
-        // a codemode script is gated as a whole before it runs: python in a shell call inside
-        // it is rewritten to Writer's run_python, a refused command refuses the script
+        // a codemode script's pre-gate only applies deterministic literal rewrites: python in
+        // a literal shell call is rewritten to Writer's run_python; every inner shell call is
+        // judged at runtime by the shell hook below on the actual command
         const decision = await codemodeGate(event.input.code, await sessionDirectory(ctx, event.sessionID));
-        if (decision.kind === "deny") throw new Error(decision.reason);
         if (decision.kind === "rewrite") event.input.code = decision.code;
         return;
       }

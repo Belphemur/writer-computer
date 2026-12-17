@@ -262,6 +262,28 @@
       }
     },
     {
+      "name": "skill: find in a skill folder without exec is read-only",
+      "input": "find .agents/skills/x -maxdepth 2 -type f",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "skill: find with exec in a skill folder stays refused as opaque",
+      "input": "find .agents/skills/x -exec cat {} \\;",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command); run the command directly with plain arguments"
+      }
+    },
+    {
+      "name": "find: a writing find asks",
+      "input": "find . -delete",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
       "name": "python: -c",
       "input": "python3 -c 'print(1)'",
       "expect": {
