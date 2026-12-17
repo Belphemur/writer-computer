@@ -32,9 +32,9 @@ const SKILLS_FOLDER: &str = "skills";
 const MANIFEST_FILE: &str = ".claude-plugin/plugin.json";
 
 static LOCK: Mutex<()> = Mutex::new(());
-/// This run's id: the app start's (`pysandbox::app_start`, the one id of a start).
+/// This run's id: the app start's (`app_start::id`, the one id of a start).
 fn run_id() -> &'static str {
-    crate::pysandbox::app_start()
+    crate::app_start::id()
 }
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

@@ -1060,7 +1060,7 @@ impl StdioTransport {
             settings: &settings,
             append_system_prompt: launch.system_prompt.as_deref(),
             add_dirs: &launch.add_dirs,
-            temp_dir: launch.temp_dir.as_deref(),
+            temp_dir: launch.temp_dir.as_ref(),
             agents: launch.agents.as_deref(),
             memory_dir: launch.memory_dir.as_deref(),
             mcp: launch.mcp.as_ref(),

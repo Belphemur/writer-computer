@@ -118,6 +118,15 @@ pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
         })
 }
 
+/// Held by a run of a chat: when it ends, clears the chat's temp folder if the chat ended meanwhile.
+struct Reap(super::chat_tmp::TempRoot);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        self.0.reap();
+    }
+}
+
 /// The chat's temp folder as this run can have it, by [`fit_reach`]'s rule ([`unfit`]): one that
 /// holds a hard link (hidden, `chat_tmp::Room::hard_links`) where the sandbox cannot hide, or a
 /// unix socket at the look, is not this run's (nor one with more hard links than a run hides), and the run keeps a temp of its own; the second
@@ -948,9 +957,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             }
         }
     }
-    let base = ctx.data_dir.join("python");
-    fs::create_dir_all(&base).map_err(Error::from)?;
-    let base = base.canonicalize().map_err(Error::from)?;
+    let base = stage::python_base(&ctx.data_dir)?;
     let runs = stage::boot_dir(&base, "runs", ctx.boot.as_deref())?;
     let layers = stage::boot_dir(&base, "layers", ctx.boot.as_deref())?;
     stage::sweep(&runs, Duration::from_secs(3600), |_| true);
@@ -1056,10 +1063,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     }
     // the chat's temp folder has room, before anyone is asked: a full one refuses the run, in one
     // line, and nothing runs (ADR 2026-12-17, 1). Not part of the digest or of any approval
-    let room = match &req.chat_tmp {
-        Some(tmp) => Some(super::chat_tmp::check_room(tmp).map_err(Error::BadFile)?),
-        None => None,
-    };
+    // (the chat may end while the run goes: whatever way this function ends, the last run of an
+    // ended chat clears the folder it may have made again, `TempRoot::reap`)
+    let _reap = req.chat_tmp.clone().map(Reap);
+    if let Some(tmp) = &req.chat_tmp {
+        tmp.check_room().map_err(Error::BadFile)?;
+    }
     // A run that names secrets is decided here, on what the app observed: after staging (so the
     // files' contents are in the digest) and before anything executes or installs. The values
     // exist from this point only, and only in this function's `values`.
@@ -1096,7 +1105,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 requirements: &requirements,
                 files: &staged,
                 timeout_secs: req.timeout.as_secs(),
-                reads_results: reach.is_some() && sends_out,
+                info: grants::InfoRows {
+                    saved_results: reach.is_some() && sends_out,
+                    // (a card that opens only because the run sends data out, as the saved results'
+                    // row says it: the folder is no reason for a card)
+                    chat_temp: req.chat_tmp.is_some() && sends_out,
+                },
             })
             .map_err(Error::Denied)?;
         (values, approver.read_only(), approver.sockets())
@@ -1169,9 +1183,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // bound read-only like a grant, never approved as one
         again.extend(reach.iter().cloned());
         // the chat's temp folder, as this run can have it
-        let (chat_tmp, tmp_refused) = match (&req.chat_tmp, &room) {
-            (Some(path), Some(room)) => fit_tmp(ctx.sandbox, path, room),
-            _ => (None, None),
+        // (looked at again: the folder may have changed while the card was open or the packages
+        // installed, as the saved-results folder is, `reach_again`)
+        let (chat_tmp, tmp_refused) = match &req.chat_tmp {
+            Some(tmp) => {
+                let room = tmp.check_room().map_err(Error::BadFile)?;
+                fit_tmp(ctx.sandbox, tmp.path(), &room)
+            }
+            None => (None, None),
         };
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
@@ -1320,6 +1339,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         }
 
         let started = Instant::now();
+        // (a margin: a file changed just before the script began is looked at too)
+        let began_at = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(std::time::UNIX_EPOCH);
         let done = exec(
             ctx.spawner,
             wrapped,
@@ -1492,6 +1515,16 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             // a script written for the old `vault/<path>` layout
             (failed && names_vault_prefix(&stderr)).then_some(VAULT_PREFIX_HINT)
         };
+        // a value the run was given, written to the chat's temp folder where its other runs and
+        // its agent read it with no card of its own: the file goes (ADR 2026-12-17, "secrets")
+        let secret_files = match (&req.chat_tmp, chat_tmp.is_some(), scrub.is_empty()) {
+            (Some(tmp), true, false) => {
+                tmp.remove_files_with_secrets(began_at, scrub.scan_overlap(), &|bytes| {
+                    scrub.contains(bytes)
+                })
+            }
+            _ => Default::default(),
+        };
         Ok(Report {
             exit: done.output.code,
             timed_out: done.timed_out,
@@ -1508,6 +1541,18 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 let mut notes = Vec::new();
                 if let Some(line) = &tmp_refused {
                     notes.push(line.clone());
+                }
+                if secret_files.removed > 0 {
+                    notes.push(format!(
+                        "{} file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
+                        secret_files.removed
+                    ));
+                }
+                if secret_files.incomplete {
+                    notes.push(
+                        "this chat's temp folder could not be fully checked for the secret: close the chat to clear it"
+                            .into(),
+                    );
                 }
                 // what the chat's temp folder hides is counted, never named
                 if let Some(n) = chat_tmp.as_ref().map(|t| t.hidden.len()).filter(|n| *n > 0) {

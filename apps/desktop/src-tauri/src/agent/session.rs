@@ -685,7 +685,7 @@ impl AgentSessions {
         backend: &Backend,
         p: &StartParams,
         cwd: &Path,
-        temp: Option<&Path>,
+        temp: Option<&crate::pysandbox::chat_tmp::TempRoot>,
     ) -> Result<(LaunchConfig, Option<SpawnError>), String> {
         let req = &p.request;
         let mut settings = req.settings.clone();
@@ -718,7 +718,7 @@ impl AgentSessions {
         let add_dirs = (cwd != p.root)
             .then_some(p.root.as_path())
             .into_iter()
-            .chain(temp)
+            .chain(temp.map(|t| t.path()))
             .map(|d| d.to_string_lossy().into_owned())
             .collect();
         // Writer's own MCP server (the search and vault tools), when the launcher exists and is a
@@ -843,7 +843,7 @@ impl AgentSessions {
             guidance.shell_patterns(),
         )
         // the chat's temp folder is the chat's own to read, like the vault (ADR 2026-12-17, 3)
-        .with_temp(temp.map(Path::to_path_buf))
+        .with_temp(temp.cloned())
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
         .with_saved({
@@ -900,7 +900,7 @@ impl AgentSessions {
                 route,
                 route_note: route_note.as_deref(),
                 sources: &sources,
-                temp,
+                temp: temp.map(|t| t.path()),
             })?;
             Ok(Rendering {
                 route,
@@ -944,7 +944,7 @@ impl AgentSessions {
                 agents,
                 cli_dir: p.cli_dir.clone(),
                 memory_dir,
-                temp_dir: temp.map(Path::to_path_buf),
+                temp_dir: temp.cloned(),
                 mcp,
                 skills,
                 user_skills,
@@ -1086,11 +1086,11 @@ impl AgentSessions {
                 }),
         };
         let temp = match &existing {
-            Some(s) => s.temp_dir(),
-            None => made.as_ref().map(|t| t.path().to_path_buf()),
+            Some(s) => s.temp_root(),
+            None => made.as_ref().map(|t| t.root().clone()),
         };
 
-        let (config, missing) = match self.config_for(&backend, &p, &cwd, temp.as_deref()) {
+        let (config, missing) = match self.config_for(&backend, &p, &cwd, temp.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!(target: "agent", "agent: could not prepare the project context");

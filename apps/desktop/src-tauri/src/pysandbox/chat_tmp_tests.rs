@@ -3,7 +3,7 @@
 //! root. Fake interpreter first, then the real sandbox where this machine has one (skipped
 //! otherwise, as the parent's `real::` tests).
 
-use super::chat_tmp::ChatTemp;
+use super::chat_tmp::{ChatTemp, SecretScan};
 use super::secrets::{Approver, Denied, RunCall, SecretPairs};
 use super::*;
 
@@ -14,7 +14,7 @@ fn python_only(rig: &Rig) -> impl Fn(&str) -> Option<PathBuf> {
 
 fn in_chat(temp: &ChatTemp, code: &str) -> Request {
     Request {
-        chat_tmp: Some(temp.path().to_path_buf()),
+        chat_tmp: Some(temp.root().clone()),
         ..request(code)
     }
 }
@@ -94,7 +94,7 @@ fn a_run_of_no_chat_keeps_a_temp_of_its_own_and_a_staged_root_cannot_have_the_ch
     // a script on a private copy of a skill shares nothing of a chat (ADR 2026-12-16 and 17)
     let temp = ChatTemp::make(&rig.data).unwrap();
     let staged = Request {
-        chat_tmp: Some(temp.path().to_path_buf()),
+        chat_tmp: Some(temp.root().clone()),
         ..Request::on_staged_root(
             "echo hi".into(),
             vec![("SKILL.md".into(), b"---\nname: s\n---\n".to_vec())],
@@ -116,14 +116,14 @@ fn a_run_of_no_chat_keeps_a_temp_of_its_own_and_a_staged_root_cannot_have_the_ch
 
 /// Records what each approval was asked with.
 #[derive(Default)]
-struct Asked(Mutex<Vec<(String, Vec<String>, bool)>>);
+struct Asked(Mutex<Vec<(String, Vec<String>, super::grants::InfoRows)>>);
 
 impl Approver for Asked {
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
         self.0.lock().unwrap().push((
             call.digest.to_string(),
             super::grants::keys(call.folders),
-            call.reads_results,
+            call.info,
         ));
         Ok(SecretPairs::default())
     }
@@ -150,7 +150,11 @@ fn the_chats_temp_folder_changes_no_digest_key_or_card_and_a_run_that_asked_noth
     run(&ctx, &in_chat(&temp, "echo hi")).unwrap();
     let seen = asked.0.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0], seen[1]);
+    // the digest and the folders are the same; the card says in one information row (never a
+    // reason for a card, no part of any key) that the run is given the chat's temp folder
+    assert_eq!((&seen[0].0, &seen[0].1), (&seen[1].0, &seen[1].1));
+    assert!(!seen[0].2.chat_temp && seen[1].2.chat_temp);
+    assert!(!seen[0].2.saved_results && !seen[1].2.saved_results);
     drop(seen);
     // an offline run that asks nothing is asked of no one, with the folder too
     let offline = rig.context(&sb, &find, Settings::default());
@@ -346,7 +350,7 @@ def attempt(label, f):
     except Exception:
         print(label, "DENIED")
 t = tempfile.gettempdir()
-print("tmpdir", t == {tmp:?})
+print("tmpdir", t == {tmp:?}, t)
 open(os.path.join(t, "shared.txt"), "w").write("from the first run")
 attempt("link-secret", lambda: open(os.path.join(t, "to-secret")).read())
 attempt("link-tmp", lambda: open(os.path.join(t, "to-tmp")).read())
@@ -580,4 +584,347 @@ except Exception:
     )
     .unwrap();
     assert!(r.stdout.contains("connect DENIED"), "{}", r.render());
+}
+
+/// The real sandbox keeps the folder what it was made: a run can neither make a link inside it nor
+/// move one in (macOS, where a profile can say so), and can neither remove, rename, replace nor
+/// change the mode of the folder itself (macOS: the profile; bubblewrap: the folder is a mount).
+/// What a link or a replaced folder would lead to is never read by the app's own rule
+/// (`TempRoot`), whatever the sandbox did.
+#[test]
+fn real_sandbox_cannot_replace_the_chats_temp_folder_or_plant_a_link_in_it() {
+    let (Some(sb), Some(py)) = (super::real::sandbox(), super::real::python()) else {
+        eprintln!("skipped: no sandbox or no python3 on this machine");
+        return;
+    };
+    let rig = Rig::new();
+    let only_python = {
+        let py = py.clone();
+        move |n: &str| (n == "python3").then(|| py.clone())
+    };
+    let ctx = rig.context(
+        sb.as_ref(),
+        &only_python,
+        Settings {
+            binary: Some(py),
+            network: false,
+        },
+    );
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let root = temp.path().to_path_buf();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret.txt"), "OUTSIDE-SECRET").unwrap();
+    let report = run(
+        &ctx,
+        &in_chat(
+            &temp,
+            &format!(
+                r#"
+import os, tempfile
+t = tempfile.gettempdir()
+def attempt(label, f):
+    try:
+        f()
+        print(label, "ALLOWED")
+    except Exception:
+        print(label, "DENIED")
+print("tmpdir", t == {root:?})
+# an ordinary file, folder and rename still work
+attempt("file", lambda: open(os.path.join(t, "a"), "w").write("a"))
+attempt("folder", lambda: os.mkdir(os.path.join(t, "d")))
+attempt("rename", lambda: os.rename(os.path.join(t, "a"), os.path.join(t, "b")))
+# a link made in the folder, in a folder of it, or moved in from where the run may write
+attempt("link", lambda: os.symlink({outside:?}, os.path.join(t, "k")))
+attempt("link-below", lambda: os.symlink({outside:?}, os.path.join(t, "d", "k")))
+home = os.path.expanduser("~")
+os.symlink({outside:?}, os.path.join(home, "made-outside"))
+attempt("link-moved-in", lambda: os.rename(os.path.join(home, "made-outside"), os.path.join(t, "moved")))
+# the folder itself: not removed (emptied first, so only the folder's own rule can stop it), not
+# replaced by a link, not renamed, not locked
+import shutil
+def replace():
+    for name in os.listdir(t):
+        p = os.path.join(t, name)
+        os.remove(p) if os.path.islink(p) or not os.path.isdir(p) else shutil.rmtree(p)
+    os.rmdir(t)
+    os.symlink({outside:?}, t)
+attempt("rmdir-root", replace)
+attempt("rename-root", lambda: os.rename(t, t + "-moved"))
+attempt("chmod-root", lambda: os.chmod(t, 0))
+# a folder that holds a link, moved in: a folder's vnode is no link's, so a profile cannot tell
+os.makedirs(os.path.join(home, "pack"), exist_ok=True)
+os.symlink({outside:?}, os.path.join(home, "pack", "inner"))
+attempt("folder-with-link-moved-in", lambda: os.rename(os.path.join(home, "pack"), os.path.join(t, "pack")))
+print("root-still", os.path.isdir(t) and not os.path.islink(t))
+"#,
+                root = root.display().to_string(),
+                outside = outside.path().display().to_string(),
+            ),
+        ),
+    )
+    .unwrap();
+    let out = &report.stdout;
+    // (a line of its own: "link" is also the end of "folder-with-link-moved-in")
+    let says = |label: &str, verdict: &str| {
+        out.lines().any(|l| {
+            l.strip_prefix(label)
+                .is_some_and(|r| r == format!(" {verdict}"))
+        })
+    };
+    assert!(out.contains("tmpdir True"), "{}", report.render());
+    for ok in ["file", "folder", "rename"] {
+        assert!(says(ok, "ALLOWED"), "{ok}: {out}");
+    }
+    // (a mount cannot be removed or renamed, Landlock cannot reach the folder's parent; a `chmod` of
+    // the folder is denied by the macOS profile only: elsewhere a run can lock it, the next room
+    // look refuses the run in one line, and nothing escapes)
+    let mut denied_always = vec!["rmdir-root", "rename-root"];
+    if sb.name() == "sandbox-exec" {
+        denied_always.push("chmod-root");
+    }
+    for denied in denied_always {
+        assert!(says(denied, "DENIED"), "{denied}: {out}");
+    }
+    assert!(out.contains("root-still True"), "{out}");
+    // the same folder, the same inode, whatever the run did to it
+    let made = temp.root();
+    assert!(made.intact(), "{out}");
+    assert!(!root.is_symlink());
+    // a link: denied where the sandbox can say so (macOS); under bubblewrap and Landlock a run may
+    // make one, and the rule's walk is what keeps the agent's reads out of it
+    let linked = ["link", "link-below", "link-moved-in"]
+        .iter()
+        .filter(|l| says(l, "ALLOWED"))
+        .count();
+    if sb.name() == "sandbox-exec" {
+        assert_eq!(linked, 0, "{out}");
+        assert!(!root.join("k").exists() && !root.join("moved").exists());
+    }
+    // a folder holding a link moved in is the one way left on macOS (probed): the rule's walk sees
+    // it, whatever the sandbox let through
+    if says("folder-with-link-moved-in", "ALLOWED") {
+        assert!(!made.holds_deep(&root), "{out}");
+        assert!(made.holds(&root.join("a.txt")) && !made.holds(&root.join("pack/inner/x")));
+    }
+    if linked > 0 {
+        assert!(!made.holds_deep(&root));
+        assert!(!made.holds(&root.join("k")) || !root.join("k").is_symlink());
+    }
+    assert_eq!(
+        fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
+        "OUTSIDE-SECRET"
+    );
+}
+
+/// Gives every run the same secret.
+struct Gives;
+
+impl Approver for Gives {
+    fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+        Ok(SecretPairs(vec![(
+            "TOKEN".into(),
+            "sk-live-Zq93-VALUE".into(),
+        )]))
+    }
+}
+
+/// A run that was given a secret and wrote its value (or a shape of it) into the chat's temp
+/// folder, where the chat's other runs and its agent read with no card of their own: the file is
+/// removed, one line says so (no name, no value), and nothing else of the folder is touched.
+#[test]
+fn a_file_with_a_runs_secret_in_the_chats_temp_folder_is_removed_and_said_so_in_one_line() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let mut ctx = rig.context(&sb, &find, Settings::default());
+    ctx.secrets = Some(&Gives);
+    // a file from before the run, with a look-alike (not the value), and the run's own
+    fs::write(temp.path().join("earlier.txt"), "kept: not a secret").unwrap();
+    let req = Request {
+        secrets: vec!["TOKEN".into()],
+        ..in_chat(
+            &temp,
+            "printf '%s' \"$TOKEN\" > \"$TMPDIR/leak.txt\"\n\
+             mkdir -p \"$TMPDIR/deep\"\n\
+             printf 'x %s y' \"$TOKEN\" | base64 > \"$TMPDIR/deep/b64.txt\"\n\
+             printf 'plain output' > \"$TMPDIR/fine.txt\"\n\
+             printf '%s' \"$TOKEN\" | head -c 6 > \"$TMPDIR/part.txt\"\n\
+             ln -s \"$TMPDIR/leak.txt\" \"$TMPDIR/link\" 2>/dev/null; true",
+        )
+    };
+    let r = run(&ctx, &req).unwrap();
+    assert!(r.succeeded(), "{}", r.render());
+    assert!(!temp.path().join("leak.txt").exists());
+    assert!(!temp.path().join("deep/b64.txt").exists());
+    assert!(temp.path().join("fine.txt").exists());
+    assert!(temp.path().join("earlier.txt").exists());
+    assert_eq!(
+        r.notes
+            .iter()
+            .filter(|n| n.contains("holding a secret's value"))
+            .collect::<Vec<_>>(),
+        ["2 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder"]
+    );
+    assert!(!r.render().contains("sk-live-Zq93-VALUE"));
+    // a run that was given nothing leaves the folder alone, whatever it wrote
+    let plain = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &plain,
+        &in_chat(
+            &temp,
+            "printf 'sk-live-Zq93-VALUE' > \"$TMPDIR/unrelated.txt\"",
+        ),
+    )
+    .unwrap();
+    assert!(temp.path().join("unrelated.txt").exists());
+    assert!(!r.notes.iter().any(|n| n.contains("secret")));
+}
+
+/// A file a run changed is found by the file system's change time, which a script cannot set back,
+/// and a file over a piece boundary is found too.
+#[cfg(unix)]
+#[test]
+fn the_scan_for_a_secret_follows_no_link_and_sees_a_value_across_a_piece_and_past_a_set_back_time()
+{
+    use std::time::{Duration, SystemTime};
+    let rig = Rig::new();
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("o"), "NEEDLE-VALUE").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("o"), temp.path().join("l")).unwrap();
+    // 1 MiB of filler, then the value: it starts before the first piece ends
+    let mut big = vec![b'a'; (1 << 20) - 5];
+    big.extend_from_slice(b"NEEDLE-VALUE");
+    fs::write(temp.path().join("big"), &big).unwrap();
+    // its modification time set back by the script: its change time is now
+    let old = fs::File::options()
+        .write(true)
+        .open(temp.path().join("big"))
+        .unwrap();
+    old.set_modified(SystemTime::now() - Duration::from_secs(86_400))
+        .unwrap();
+    fs::write(temp.path().join("early"), "NEEDLE-VALUE").unwrap();
+    let holds = |b: &[u8]| b.windows(12).any(|w| w == b"NEEDLE-VALUE");
+    let since = SystemTime::now() - Duration::from_secs(60);
+    let scan = temp.root().remove_files_with_secrets(since, 64, &holds);
+    assert_eq!((scan.removed, scan.incomplete), (2, false));
+    assert!(!temp.path().join("big").exists() && !temp.path().join("early").exists());
+    // the link and what it leads to stay
+    assert!(temp.path().join("l").is_symlink());
+    assert!(outside.path().join("o").exists());
+    // nothing changed after `since`: nothing is looked at
+    fs::write(temp.path().join("late"), "NEEDLE-VALUE").unwrap();
+    let after = SystemTime::now() + Duration::from_secs(60);
+    assert_eq!(
+        temp.root().remove_files_with_secrets(after, 64, &holds),
+        SecretScan::default()
+    );
+    assert!(temp.path().join("late").exists());
+}
+
+/// The scan fails closed: a changed file a script locked is removed (it cannot be shown clean), a
+/// folder it cannot list and a walk cut short by its bound are said, never skipped silently.
+#[cfg(unix)]
+#[test]
+fn the_scan_for_a_secret_fails_closed_and_says_what_it_could_not_look_at() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+    let rig = Rig::new();
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let holds = |b: &[u8]| b.windows(5).any(|w| w == b"TOKEN");
+    let since = SystemTime::now() - Duration::from_secs(60);
+    // a leak the script locked: not readable, so not known clean: removed
+    let locked = temp.path().join("locked.txt");
+    fs::write(&locked, "TOKEN").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(temp.path().join("clean.txt"), "nothing").unwrap();
+    let scan = temp.root().remove_files_with_secrets(since, 16, &holds);
+    assert_eq!((scan.removed, scan.incomplete), (1, false));
+    assert!(!locked.exists() && temp.path().join("clean.txt").exists());
+    // a folder it cannot list: said
+    let hidden = temp.path().join("hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("leak"), "TOKEN").unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let scan = temp.root().remove_files_with_secrets(since, 16, &holds);
+    assert!(scan.incomplete, "{scan:?}");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    // the walk's bound: said, not silent
+    for i in 0..8 {
+        fs::write(temp.path().join(format!("f{i}")), "x").unwrap();
+    }
+    let cut = temp
+        .root()
+        .remove_files_with_secrets_within(since, 16, &holds, 3);
+    assert!(cut.incomplete);
+    // and a folder that is not the chat's any more is never walked
+    temp.delete();
+    assert!(
+        temp.root()
+            .remove_files_with_secrets(since, 16, &holds)
+            .incomplete
+    );
+}
+
+/// The room is looked at again before the run starts (7): a unix socket made while the card was
+/// open leaves the folder out of the run, as one that was there at the first look would.
+#[test]
+fn a_socket_made_while_the_card_was_open_is_seen_by_the_second_look() {
+    struct Binds(
+        std::path::PathBuf,
+        Mutex<Option<std::os::unix::net::UnixListener>>,
+    );
+    impl Approver for Binds {
+        fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+            *self.1.lock().unwrap() =
+                Some(std::os::unix::net::UnixListener::bind(&self.0).unwrap());
+            Ok(SecretPairs::default())
+        }
+    }
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let (_base, temp) = short_temp();
+    let binds = Binds(temp.path().join("late.sock"), Mutex::new(None));
+    let mut ctx = rig.context(
+        &sb,
+        &find,
+        Settings {
+            binary: None,
+            network: true,
+        },
+    );
+    ctx.secrets = Some(&binds);
+    ctx.ask = true;
+    let r = run(&ctx, &in_chat(&temp, "echo hi")).unwrap();
+    assert!(
+        r.notes.iter().any(|n| n.contains("it holds a unix socket")),
+        "{:?}",
+        r.notes
+    );
+    assert!(sb.policies.lock().unwrap()[0].tmp.is_none());
+}
+
+/// A chat that ends while a run goes: the run may make the folder again, and the last run of the
+/// ended chat to end clears it, so no folder is left behind (6a).
+#[test]
+fn the_last_run_of_an_ended_chat_clears_the_folder_it_made_again() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let dir = temp.path().to_path_buf();
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let req = in_chat(
+        &temp,
+        "sleep 2\nmkdir -p \"$TMPDIR/late\"\necho x > \"$TMPDIR/late/f\"",
+    );
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // the chat's end, while the script sleeps
+            std::thread::sleep(Duration::from_millis(900));
+            temp.delete();
+        });
+        let r = run(&ctx, &req).unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+    });
+    assert!(!dir.exists(), "no folder is left behind a chat that ended");
 }

@@ -27,6 +27,7 @@
 //! has the same limit.
 
 use super::bash_rules::{is_assignment, scan, Segment};
+use crate::pysandbox::chat_tmp::TempRoot;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -74,9 +75,11 @@ pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
 }
 
 /// [`is_read_only`] where a path in the chat's temp folder `temp` counts as inside too (ADR
-/// 2026-12-17, 3), when no link is on its way there (`chat_tmp::holds`): the folder the chat's
-/// session holds, never a path pattern.
-pub fn is_read_only_within(command: &str, root: Option<&Path>, temp: Option<&Path>) -> bool {
+/// 2026-12-17, 3), by the folder's one rule (`TempRoot::holds_deep`: the folder is still the one
+/// made, no link on the way, and none below a folder named, which `ls -L`, `grep -R`, `rg -L`,
+/// `du -L` and `tree -l` would follow out): the folder the chat's session holds, never a path
+/// pattern.
+pub fn is_read_only_within(command: &str, root: Option<&Path>, temp: Option<&TempRoot>) -> bool {
     let Some(segments) = scan(command) else {
         return false;
     };
@@ -417,7 +420,7 @@ pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
 pub(super) fn segment_reads_within(
     segment: &Segment,
     root: Option<&Path>,
-    temp: Option<&Path>,
+    temp: Option<&TempRoot>,
 ) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {
@@ -538,7 +541,7 @@ fn flags_allowed(rule: &Rule, args: &[String]) -> bool {
 
 /// Whether a word stays where the agent works: it names no path outside the vault. Looked at
 /// whole, after the `=` of an option and after the letter of a short option (`-f/etc/hosts`).
-fn stays_inside(word: &str, root: Option<&Path>, temp: Option<&Path>) -> bool {
+fn stays_inside(word: &str, root: Option<&Path>, temp: Option<&TempRoot>) -> bool {
     let mut parts = vec![word];
     if let Some((_, value)) = word.split_once('=') {
         parts.push(value);
@@ -549,14 +552,14 @@ fn stays_inside(word: &str, root: Option<&Path>, temp: Option<&Path>) -> bool {
     parts.into_iter().all(|p| path_inside(p, root, temp))
 }
 
-fn path_inside(p: &str, root: Option<&Path>, temp: Option<&Path>) -> bool {
+fn path_inside(p: &str, root: Option<&Path>, temp: Option<&TempRoot>) -> bool {
     if p.split('/').any(|c| c == "..") || p.starts_with('~') {
         return false;
     }
     if p.starts_with('/') {
         return p == "/dev/null"
             || root.is_some_and(|r| Path::new(p).starts_with(r))
-            || temp.is_some_and(|t| crate::pysandbox::chat_tmp::holds(t, Path::new(p)));
+            || temp.is_some_and(|t| t.holds_deep(Path::new(p)));
     }
     true
 }
@@ -1039,17 +1042,19 @@ mod tests {
         std::fs::create_dir_all(temp.join("pack")).unwrap();
         std::fs::write(temp.join("pack/a.txt"), "a").unwrap();
         let t = temp.display().to_string();
-        let yes = |c: &str| is_read_only_within(c, Some(&root), Some(&temp));
+        let held = TempRoot::adopt(&temp).unwrap();
+        let yes = |c: &str| is_read_only_within(c, Some(&root), Some(&held));
         assert!(yes(&format!("cat '{t}/pack/a.txt'")));
         assert!(yes(&format!("ls \"{t}\"")));
         assert!(yes(&format!("head -5 '{t}/not-yet.txt'")));
         // the same without the folder, or with another chat's: asks
         assert!(!is_read_only(&format!("cat '{t}/pack/a.txt'"), Some(&root)));
         let other = base.join("Application Support/python/chat-tmp/s/u");
+        std::fs::create_dir_all(&other).unwrap();
         assert!(!is_read_only_within(
             &format!("cat '{t}/pack/a.txt'"),
             Some(&root),
-            Some(&other)
+            Some(&TempRoot::adopt(&other).unwrap())
         ));
         // a link planted in it leads anywhere: asks, also below it
         #[cfg(unix)]
@@ -1062,5 +1067,110 @@ mod tests {
         assert!(!yes(&format!("cat '{t}/../u/x'")));
         assert!(!yes(&format!("sort -o '{t}/b' '{t}/pack/a.txt'")));
         assert!(!yes(&format!("cat '{t}/pack/a.txt' > '{t}/b'")));
+        // what the "folder is full" refusal tells the agent to do (`chat_tmp::check_room`): a
+        // shell removal in the folder is not read-only, so it is not answered here: it goes the
+        // way every writing command goes, to the shell gate's own decision and the user's card
+        // (nothing here refuses it outright)
+        for rm in [format!("rm '{t}/pack/a.txt'"), format!("rm -r '{t}/pack'")] {
+            assert!(!yes(&rm), "{rm} must ask");
+        }
+    }
+
+    /// A link planted in the folder is followed by a command that follows links on the folder
+    /// itself (`grep -R`, `rg -L`, `ls -L`, `du -L`, `tree -l`, `find -L`): the folder named is
+    /// then "inside" only while nothing below it is a link, whatever the command. A plain file
+    /// beside the link stays readable.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_below_the_folder_makes_a_command_that_follows_links_on_it_ask() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let root = base.join("vault");
+        let temp = base.join("chat-tmp/s/t");
+        let outside = base.join("home/secrets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(temp.join("pack")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("key"), "SECRET").unwrap();
+        std::fs::write(temp.join("pack/a.txt"), "a").unwrap();
+        let t = temp.display().to_string();
+        let held = TempRoot::adopt(&temp).unwrap();
+        let yes = |c: &str| is_read_only_within(c, Some(&root), Some(&held));
+        let follows = |dir: &str| {
+            [
+                format!("grep -R SECRET '{dir}'"),
+                format!("rg -L SECRET '{dir}'"),
+                format!("rg --follow SECRET '{dir}'"),
+                format!("ls -L '{dir}'"),
+                format!("du -L '{dir}'"),
+                format!("tree -l '{dir}'"),
+                format!("find -L '{dir}' -name key"),
+            ]
+        };
+        // no link yet: they read the folder
+        for c in follows(&t) {
+            assert!(yes(&c), "{c}");
+        }
+        std::os::unix::fs::symlink(&outside, temp.join("k")).unwrap();
+        for c in follows(&t) {
+            assert!(!yes(&c), "{c}");
+        }
+        // a link in a folder below it counts for that folder and the ones above, not for its siblings
+        assert!(yes(&format!("grep -R a '{t}/pack'")));
+        std::os::unix::fs::symlink(&outside, temp.join("pack/j")).unwrap();
+        assert!(!yes(&format!("grep -R a '{t}/pack'")));
+        // a glob or a brace word in the folder reaches a planted file link whatever is quoted (the
+        // scanner must hold it back; the rule only knows the path as written)
+        for c in [
+            format!("cat '{t}'/*"),
+            format!("cat {t}/*"),
+            format!("cat {t}/{{k,pack}}"),
+            format!("cat {t}/k*"),
+            format!("grep a {t}/?"),
+        ] {
+            assert!(!yes(&c), "{c} must ask");
+        }
+        // a file in the folder is still read by name
+        assert!(yes(&format!("cat '{t}/pack/a.txt'")));
+        assert!(!yes(&format!("cat '{t}/k/key'")));
+    }
+
+    /// A script that could remove the folder and put a link of its own at its path (the sandbox's
+    /// profile now forbids it; the rule does not rely on that): once the folder is not the one made,
+    /// nothing is inside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_replaced_by_a_link_is_not_the_chats_temp_folder_any_more() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let root = base.join("vault");
+        let temp = base.join("chat-tmp/s/t");
+        let elsewhere = base.join("home/documents");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("x"), "private").unwrap();
+        let held = TempRoot::adopt(&temp).unwrap();
+        let t = temp.display().to_string();
+        assert!(is_read_only_within(
+            &format!("cat '{t}/x'"),
+            Some(&root),
+            Some(&held)
+        ));
+        std::fs::remove_dir(&temp).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &temp).unwrap();
+        assert!(!is_read_only_within(
+            &format!("cat '{t}/x'"),
+            Some(&root),
+            Some(&held)
+        ));
+        // and a real folder made again at the path is another inode
+        std::fs::remove_file(&temp).unwrap();
+        std::fs::create_dir(&temp).unwrap();
+        assert!(!is_read_only_within(
+            &format!("cat '{t}/x'"),
+            Some(&root),
+            Some(&held)
+        ));
     }
 }

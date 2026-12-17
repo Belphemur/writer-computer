@@ -1320,7 +1320,7 @@ pub struct ClaudeSpawn<'a> {
     pub add_dirs: &'a [String],
     /// The chat's temp folder (ADR 2026-12-17), also in `add_dirs`: its file tools are allowed in
     /// it with no question (`ClaudeAdapter::temp_rules`). `None` where the chat has none.
-    pub temp_dir: Option<&'a Path>,
+    pub temp_dir: Option<&'a crate::pysandbox::chat_tmp::TempRoot>,
     /// The `--agents` JSON, `None` when orchestration is off.
     pub agents: Option<&'a str>,
     /// The memory folder (`agent.memory` = `vault`, built by `memory::prepare_dir`), `None`
@@ -3575,9 +3575,13 @@ mod tests {
     /// all when the user has no rule either.
     #[test]
     fn the_chats_temp_folder_is_allowed_to_the_file_tools_and_nothing_wider() {
-        let temp = Path::new("/Users/u/Library/Application Support/w/python/chat-tmp/s/t");
+        let made = tempfile::tempdir().unwrap();
+        let temp = made.path().canonicalize().unwrap().join("chat-tmp/s/t");
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap();
+        let temp = temp.as_path();
         let dirs = vec![temp.to_str().unwrap().to_string()];
-        let argv = |s: &AgentSettings, temp_dir: Option<&Path>| {
+        let argv = |s: &AgentSettings, temp_dir: Option<&crate::pysandbox::chat_tmp::TempRoot>| {
             build_args(&ClaudeSpawn {
                 session: SessionRef::New(UUID.into()),
                 settings: s,
@@ -3604,7 +3608,7 @@ mod tests {
                 .collect()
         };
         let mut s = settings();
-        let with = argv(&s, Some(temp));
+        let with = argv(&s, Some(&root));
         let d = temp.display();
         assert_eq!(
             allowed(&with),
@@ -3618,13 +3622,18 @@ mod tests {
         assert!(!argv(&s, None).iter().any(|a| a == "--allowedTools"));
         // after the user's own rules, which stay as they are
         s.allowed_tools = vec!["Bash(git status)".into()];
-        assert_eq!(allowed(&argv(&s, Some(temp)))[0], "Bash(git status)");
-        assert_eq!(allowed(&argv(&s, Some(temp))).len(), 3);
+        assert_eq!(allowed(&argv(&s, Some(&root)))[0], "Bash(git status)");
+        assert_eq!(allowed(&argv(&s, Some(&root))).len(), 3);
         assert_eq!(allowed(&argv(&s, None)), ["Bash(git status)"]);
         // a folder the rule would read as a pattern gets none, and the launch still goes
-        assert!(!argv(&settings(), Some(Path::new("/a/[b]")))
-            .iter()
-            .any(|a| a == "--allowedTools"));
+        let odd = made.path().canonicalize().unwrap().join("[b]");
+        std::fs::create_dir_all(&odd).unwrap();
+        assert!(!argv(
+            &settings(),
+            Some(&crate::pysandbox::chat_tmp::TempRoot::adopt(&odd).unwrap())
+        )
+        .iter()
+        .any(|a| a == "--allowedTools"));
     }
 
     #[test]

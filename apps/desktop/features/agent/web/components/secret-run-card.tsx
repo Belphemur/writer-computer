@@ -39,7 +39,7 @@ export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; wa
   const modes = useFolderModes(run.folders);
 
   const withSecrets = run.secrets.length > 0;
-  // the saved results row is shown, never approved: it changes no button
+  // the information rows (saved results, temp folder) are shown, never approved: no button changes
   const withFolders = approvedRows(run.folders).length > 0;
   // allowed once or for this chat: what names a secret or a folder is never allowed project-wide
   const guarded = withSecrets || withFolders;

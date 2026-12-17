@@ -1,5 +1,6 @@
 pub mod agent;
 mod app_menu;
+pub mod app_start;
 pub mod archive;
 pub mod attachments;
 pub mod bases;
@@ -694,6 +695,19 @@ pub fn run() {
                 // the key files an earlier version kept for its chats go (no listing, link-safe)
                 if let Err(e) = agent::mcp_wiring::remove_run_dir(&dir) {
                     log::warn!("agent: the old run folder could not be removed: {e}");
+                }
+                // a crash (or a quit whose close did not get to it) leaves chats' temp folders
+                // behind: the ones of an earlier app start go now, this start's stay (ADR
+                // 2026-12-17, 1). Core's start, not the agent's: safe mode starts no feature
+                // and must clear them too
+                {
+                    let dir = dir.clone();
+                    if let Err(e) = std::thread::Builder::new()
+                        .name("chat-temp-sweep".into())
+                        .spawn(move || pysandbox::chat_tmp::sweep_earlier_starts(&dir))
+                    {
+                        log::warn!("chat temp folders: no sweep: {e}");
+                    }
                 }
                 app.manage(features::SkillsBundleHome(dir));
             }

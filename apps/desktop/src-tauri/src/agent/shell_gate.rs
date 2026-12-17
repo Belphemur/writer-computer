@@ -177,7 +177,7 @@ pub struct GateCtx<'a> {
     /// The text of a skill's script, to name the `--with` packages its header does not declare.
     pub script_text: Option<&'a ScriptText<'a>>,
     /// The chat's temp folder (ADR 2026-12-17), canonical: a read in it counts as one in the vault.
-    pub temp: Option<PathBuf>,
+    pub temp: Option<crate::pysandbox::chat_tmp::TempRoot>,
 }
 
 /// The Writer tool a refusal points at.
@@ -394,7 +394,7 @@ pub struct ShellGate {
     /// The user's "For this chat" rules (kept in memory by the chat, gone with it).
     chat: Option<ChatRules>,
     /// The chat's temp folder (ADR 2026-12-17), the one its session holds.
-    temp: Option<PathBuf>,
+    temp: Option<crate::pysandbox::chat_tmp::TempRoot>,
 }
 
 /// Reads the saved shell rules of the chat's project, at each call.
@@ -455,7 +455,7 @@ impl ShellGate {
 
     /// The chat's temp folder: a command that only reads in it is answered like one that reads
     /// in the vault (ADR 2026-12-17, 3). No write is allowed by it.
-    pub fn with_temp(mut self, temp: Option<PathBuf>) -> Self {
+    pub fn with_temp(mut self, temp: Option<crate::pysandbox::chat_tmp::TempRoot>) -> Self {
         self.temp = temp;
         self
     }
@@ -1347,7 +1347,7 @@ fn home_pinned(command: &str, ctx: &GateCtx) -> bool {
             || super::shell_readonly::segment_reads_within(
                 seg,
                 Some(ctx.root.as_path()),
-                ctx.temp.as_deref(),
+                ctx.temp.as_ref(),
             )
     })
 }
@@ -2694,7 +2694,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
                 !seg.word_live.iter().any(|l| *l)
             } else {
                 segment_text(seg, command).is_none_or(|t| {
-                    shell_readonly::is_read_only_within(t, Some(&ctx.root), ctx.temp.as_deref())
+                    shell_readonly::is_read_only_within(t, Some(&ctx.root), ctx.temp.as_ref())
                 })
             } && writes_files(seg, command) == Rest::Allow;
             if runs || asks || !readonly {
@@ -2737,7 +2737,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             program,
         );
     }
-    if !asks && shell_readonly::is_read_only_within(command, Some(&ctx.root), ctx.temp.as_deref()) {
+    if !asks && shell_readonly::is_read_only_within(command, Some(&ctx.root), ctx.temp.as_ref()) {
         return Verdict::new(Decision::Allow, "readonly", program);
     }
     Verdict::new(Decision::Ask, "ask", program)

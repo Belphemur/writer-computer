@@ -430,7 +430,7 @@ mod fake {
                 self.0
                     .lock()
                     .unwrap()
-                    .push((call.reads_results, call.digest.to_string()));
+                    .push((call.info.saved_results, call.digest.to_string()));
                 Ok(SecretPairs::default())
             }
         }

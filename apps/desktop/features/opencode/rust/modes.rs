@@ -47,6 +47,7 @@ use crate::agent::shell_readonly;
 use crate::agent::tool_table::{is_plan_tool, Kind, Role, ToolTable};
 use crate::agent::transport::LaunchConfig;
 use crate::cli::mcp::{self, ToolSpec};
+use crate::pysandbox::chat_tmp::is_plain_path;
 use crate::vault_ops;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -111,50 +112,60 @@ pub fn writes_only_memory(edit_action: &str, ask: &Ask<'_>) -> bool {
 }
 
 /// The chat's own writes to its temp folder (`ask.temp`, ADR 2026-12-17): the permission is `edit`
-/// and every resource is a file inside the folder with no link on its way there
-/// (`chat_tmp::holds`); a relative resource is the session directory's, so it is in the vault, not
-/// here. No pattern.
+/// and every resource is a file inside the folder, by the folder's one rule (`TempRoot::holds`:
+/// still the folder that was made, no link on its way there); a relative resource is the session
+/// directory's, so it is in the vault, not here. No pattern.
 pub fn writes_only_temp(edit_action: &str, ask: &Ask<'_>) -> bool {
     let Some(temp) = ask.temp else {
         return false;
     };
     ask.action == edit_action
         && !ask.resources.is_empty()
-        && ask.resources.iter().all(|r| {
-            let path = Path::new(r);
-            !r.contains(['*', '?', '[', '{', '\0'])
-                && path.is_absolute()
-                && path != temp
-                && !r.split('/').any(|c| c == "..")
-                && crate::pysandbox::chat_tmp::holds(temp, path)
-        })
+        && ask
+            .resources
+            .iter()
+            .all(|r| is_plain_path(r) && Path::new(r) != temp.path() && temp.holds(Path::new(r)))
 }
 
 /// The permission OpenCode asks before a file tool works on a folder outside the session's
 /// directory, its resource that folder followed by `/*` (recorded with 2.5.1,
 /// `fixtures/global-c11-outside-session-folder.json`: before the `edit` of a `write` or an `edit`,
 /// and alone for a `read`; never for a shell command). The path is the call's own, links not
-/// resolved: a call through a link in the folder asks for `<link>/*`.
+/// resolved: a call through a link in the folder asks for `<link>/*`. NOT recorded with the
+/// contract's own 2.4.0: an ask of another action or shape there falls to the normal path (a card).
 pub const EXTERNAL_DIRECTORY: &str = "external_directory";
 
-/// An [`EXTERNAL_DIRECTORY`] ask for the chat's temp folder only (ADR 2026-12-17): every resource
-/// is the folder or a folder in it, with no link on its way there (`chat_tmp::holds`), then `/*`
-/// and no other pattern. The tool's own ask that follows (an edit) is decided by its own rule.
-pub fn reaches_only_temp(ask: &Ask<'_>) -> bool {
-    let Some(temp) = ask.temp else {
-        return false;
-    };
-    ask.action == EXTERNAL_DIRECTORY
-        && !ask.resources.is_empty()
-        && ask.resources.iter().all(|r| {
-            r.strip_suffix("/*").is_some_and(|dir| {
-                let path = Path::new(dir);
-                !dir.contains(['*', '?', '[', '{', '\0'])
-                    && path.is_absolute()
-                    && !dir.split('/').any(|c| c == "..")
-                    && crate::pysandbox::chat_tmp::holds(temp, path)
+impl ModePolicy {
+    /// An [`EXTERNAL_DIRECTORY`] ask for the chat's temp folder only (ADR 2026-12-17): every
+    /// resource is the folder or a folder in it, then `/*` and no other pattern, and what the call
+    /// reaches there holds no link: the ask names the folder, not the file, so a link to a file
+    /// placed directly in it (`<temp>/k` to somewhere else) asks for the same `<temp>/*` as a
+    /// plain file does, and the server follows it. So it is answered only when the call's own
+    /// path is known (its tool's primary argument, in the folder the ask names) and passes the
+    /// one rule (`TempRoot::holds_deep`), or when the whole folder it names holds no link. The tool's
+    /// own ask that follows (an edit) is decided by its own rule.
+    pub fn reaches_only_temp(&self, ask: &Ask<'_>) -> bool {
+        let Some(temp) = ask.temp else {
+            return false;
+        };
+        let called = ask
+            .via
+            .zip(ask.input)
+            .and_then(|(tool, input)| self.table.primary_arg(tool, input))
+            .filter(|p| is_plain_path(p))
+            .map(Path::new);
+        ask.action == EXTERNAL_DIRECTORY
+            && !ask.resources.is_empty()
+            && ask.resources.iter().all(|r| {
+                r.strip_suffix("/*").is_some_and(|dir| {
+                    let folder = Path::new(dir);
+                    is_plain_path(dir)
+                        && temp.holds(folder)
+                        && (called.is_some_and(|c| c.starts_with(folder) && temp.holds_deep(c))
+                            || temp.holds_deep(folder))
+                })
             })
-        })
+    }
 }
 
 fn in_memory(ask: &Ask<'_>, memory: &Path, resource: &str) -> bool {
@@ -521,7 +532,7 @@ impl Policy for ModePolicy {
             return false;
         }
         self.reads_only(ask)
-            || reaches_only_temp(ask)
+            || self.reaches_only_temp(ask)
             || self.writer_tool_call(ask)
             || self.codemode_call(ask)
             || self.edit_allowed(ask)
@@ -2006,6 +2017,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let temp = d.path().canonicalize().unwrap().join("chat-tmp/t");
         std::fs::create_dir_all(&temp).unwrap();
+        let held = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap();
         let file = temp.join("pack.json").to_string_lossy().into_owned();
         let edit = |mode, from, resource: &str| {
             let r = [resource.to_string()];
@@ -2018,7 +2030,7 @@ mod tests {
                 Path::new("/vault"),
                 None,
             );
-            a.temp = Some(&temp);
+            a.temp = Some(&held);
             p.auto_allow(&a)
         };
         for mode in MODES {
@@ -2087,13 +2099,14 @@ mod tests {
         );
         a.input = Some(&input);
         assert!(!p.auto_allow(&a), "no folder: asks");
-        a.temp = Some(&temp);
+        a.temp = Some(&held);
         assert!(p.auto_allow(&a));
     }
 
     /// What a real server asks for the chat's temp folder (C11, `fixtures/global-c11-...`, 2.5.1):
-    /// each recorded ask, on the same layout, is answered `once` with no card, except the two made
-    /// through the link the folder holds to a folder outside, which stay cards.
+    /// each recorded ask, on the same layout, is answered `once` with no card, except the ones made
+    /// through a link the folder holds, to a folder outside or to a file outside (the same
+    /// `<folder>/*` ask as a plain file's: only the call's own path tells), which stay cards.
     #[cfg(unix)]
     #[test]
     fn the_asks_a_real_server_sends_for_the_chats_temp_folder_are_answered_and_a_link_out_is_not() {
@@ -2102,9 +2115,17 @@ mod tests {
         let work = d.path().canonicalize().unwrap();
         let temp = work.join("App Data/chat-tmp/t");
         std::fs::create_dir_all(&temp).unwrap();
+        let held = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap();
         std::fs::create_dir_all(work.join("App Data/chat-tmp/outside")).unwrap();
         std::os::unix::fs::symlink(work.join("App Data/chat-tmp/outside"), temp.join("dir"))
             .unwrap();
+        // a link to a file, placed directly in the folder (the capture's `k`)
+        std::fs::write(work.join("App Data/chat-tmp/outside/secret.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(
+            work.join("App Data/chat-tmp/outside/secret.txt"),
+            temp.join("k"),
+        )
+        .unwrap();
         let fixture: Value = serde_json::from_str(include_str!(
             "../fixtures/global-c11-outside-session-folder.json"
         ))
@@ -2123,8 +2144,22 @@ mod tests {
                             .replace("<work>", &work.to_string_lossy())
                     })
                     .collect();
-                let through_link = resources.iter().any(|r| r.contains("/t/dir/"));
-                let input = json!({ "command": resources[0] });
+                // the file link asks for the same `<temp>/*` as a plain file does: only the call's
+                // own path tells them apart
+                let file_link = v["variant"]
+                    .as_str()
+                    .unwrap()
+                    .contains("link there to a file");
+                let through_link = file_link || resources.iter().any(|r| r.contains("/t/dir/"));
+                // what the server's call carried: the file tool's own path (the fixture's `a.txt`
+                // in the folder the ask names, the file made or edited for an `edit` ask), or the
+                // shell command
+                let input = if action == EXTERNAL_DIRECTORY {
+                    let name = if file_link { "k" } else { "a.txt" };
+                    json!({ "path": format!("{}{name}", resources[0].trim_end_matches('*')) })
+                } else {
+                    json!({ "command": resources[0] })
+                };
                 let mut ask = ask(
                     Path::new("/vault"),
                     Asker::Own,
@@ -2134,8 +2169,9 @@ mod tests {
                     Path::new("/vault"),
                     None,
                 );
-                ask.temp = Some(&temp);
+                ask.temp = Some(&held);
                 ask.input = Some(&input);
+                ask.via = (action == EXTERNAL_DIRECTORY).then(|| v["tool"].as_str().unwrap());
                 assert_eq!(
                     p.auto_allow(&ask),
                     !through_link,
@@ -2148,7 +2184,23 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 9, "the capture's asks");
+        assert_eq!(seen, 10, "the capture's asks");
+        // an ask of an action this policy does not know (2.4.0 is not recorded for this ask: what
+        // it sends instead falls to the normal path), for the folder itself, is a card
+        for action in ["external_directory_v2", "directory", "read"] {
+            let r = [format!("{}/*", temp.display())];
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                AgentPermissionMode::Manual,
+                action,
+                &r,
+                Path::new("/vault"),
+                None,
+            );
+            a.temp = Some(&held);
+            assert!(!p.auto_allow(&a), "{action}");
+        }
         // the folder ask is for that folder only: beside it, or a pattern inside it, is a card
         let beside = [format!("{}/*", work.join("App Data/chat-tmp/u").display())];
         let pattern = [format!("{}/*.txt", temp.display())];
@@ -2163,8 +2215,123 @@ mod tests {
                 Path::new("/vault"),
                 None,
             );
-            a.temp = Some(&temp);
+            a.temp = Some(&held);
             assert!(!p.auto_allow(&a), "{r:?}");
         }
+    }
+    /// A link planted in the chat's temp folder by a script (a no-card run): what the server asks
+    /// for the folder as a whole (`<temp>/*`) is the same for a plain file and for a link placed
+    /// in the folder, and the server follows it. So it is answered only when the call's own path
+    /// is known and clean, or the whole folder holds no link; a read-only shell command that
+    /// follows links on the folder asks too; and a folder replaced by a link is nothing's.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_in_the_chats_temp_folder_is_not_followed_without_a_card() {
+        let p = ModePolicy::new(table());
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let temp = base.join("chat-tmp/t");
+        let outside = base.join("home");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "SECRET").unwrap();
+        std::fs::write(temp.join("a.txt"), "a").unwrap();
+        let held = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap();
+        let manual = AgentPermissionMode::Manual;
+        let folder = [format!("{}/*", temp.display())];
+        let reach = |path: Option<String>| {
+            let input = path.map(|p| json!({ "path": p }));
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                manual,
+                EXTERNAL_DIRECTORY,
+                &folder,
+                Path::new("/vault"),
+                None,
+            );
+            a.temp = Some(&held);
+            a.via = input.as_ref().map(|_| "read");
+            a.input = input.as_ref();
+            p.auto_allow(&a)
+        };
+        let file = |n: &str| Some(temp.join(n).display().to_string());
+        // a clean folder: answered, with or without the call's path
+        assert!(reach(None));
+        assert!(reach(file("a.txt")));
+        // a link to a file directly in the folder, and to a folder
+        std::os::unix::fs::symlink(outside.join("secret.txt"), temp.join("k")).unwrap();
+        std::os::unix::fs::symlink(&outside, temp.join("d")).unwrap();
+        assert!(!reach(None), "the folder holds a link: the ask is a card");
+        assert!(!reach(file("k")), "the call reads the link");
+        assert!(!reach(file("d/secret.txt")));
+        // the call's own path is clean: that file only, however the folder is
+        assert!(reach(file("a.txt")));
+        // a path outside the folder the ask names does not vouch for it
+        assert!(!reach(Some(
+            outside.join("secret.txt").display().to_string()
+        )));
+        // a read-only shell command that follows links on the folder
+        let shell = p.shell_action.clone().unwrap();
+        let shell_asks = |command: String| {
+            let r = [command.clone()];
+            let input = json!({ "command": command });
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                manual,
+                &shell,
+                &r,
+                Path::new("/vault"),
+                None,
+            );
+            a.input = Some(&input);
+            a.temp = Some(&held);
+            p.auto_allow(&a)
+        };
+        let t = temp.display();
+        for c in [
+            format!("grep -R SECRET '{t}'"),
+            format!("rg -L SECRET '{t}'"),
+            format!("ls -L '{t}'"),
+        ] {
+            assert!(!shell_asks(c.clone()), "{c}");
+        }
+        assert!(shell_asks(format!("cat '{t}/a.txt'")));
+        // a glob or a brace word reaches the planted file link as well
+        for c in [
+            format!("cat '{t}'/*"),
+            format!("cat {t}/*"),
+            format!("cat {t}/{{k,a.txt}}"),
+        ] {
+            assert!(!shell_asks(c.clone()), "{c}");
+        }
+        std::fs::remove_file(temp.join("k")).unwrap();
+        std::fs::remove_file(temp.join("d")).unwrap();
+        for c in [
+            format!("grep -R a '{t}'"),
+            format!("rg -L a '{t}'"),
+            format!("ls -L '{t}'"),
+        ] {
+            assert!(shell_asks(c.clone()), "{c} reads a folder with no link");
+        }
+        // the folder removed and a link put at its path: nothing is in it, for any ask
+        std::fs::remove_dir_all(&temp).unwrap();
+        std::os::unix::fs::symlink(&outside, &temp).unwrap();
+        assert!(!reach(None));
+        assert!(!reach(file("secret.txt")));
+        assert!(!shell_asks(format!("cat '{t}/secret.txt'")));
+        let edit = [format!("{t}/secret.txt")];
+        let mut a = ask(
+            Path::new("/vault"),
+            Asker::Own,
+            manual,
+            "edit",
+            &edit,
+            Path::new("/vault"),
+            None,
+        );
+        a.temp = Some(&held);
+        assert!(!p.auto_allow(&a), "an edit through the replaced folder");
     }
 }

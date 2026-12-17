@@ -466,6 +466,24 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             writes.join(" ")
         ));
     }
+    // The chat's temp folder itself (ADR 2026-12-17): a run may write in it, never remove, rename,
+    // replace or change the mode of the folder (it could put a link of its own at its path, and
+    // everything that reads the folder as the chat's own would follow it), and never make a
+    // symbolic link inside it, where one would lead anywhere (the shell gate and OpenCode read
+    // the folder with no card). Where the sandbox cannot say so (bubblewrap binds the folder, so
+    // it cannot be removed or renamed; Landlock has no such rule), the walk of the one rule
+    // (`chat_tmp::TempRoot::holds_deep`) is the guard.
+    if let Some(t) = &policy.tmp {
+        let root = param("T", &t.path)?.replacen("subpath", "literal", 1);
+        hiding.push_str(&format!("(deny file-write* {root})\n"));
+        let below = param("T", &t.path)?;
+        // (`require-all`: the filters of one rule are alternatives, and a bare `vnode-type` beside
+        // a path would deny every new file; probed on macOS: a file, a folder and a rename still
+        // work, a symlink made or moved in does not)
+        hiding.push_str(&format!(
+            "(deny file-write-create (require-all (vnode-type SYMLINK) {below}))\n"
+        ));
+    }
     p.push_str(&hiding);
     Ok((p, params))
 }
@@ -1911,5 +1929,52 @@ mod tests {
         );
         let refused = Landlock.wrap(&chat, Path::new("/p"), &[]).unwrap_err();
         assert!(refused.contains("needs bubblewrap"), "{refused}");
+    }
+
+    /// The chat's temp folder keeps what it was (macOS's profile; ADR 2026-12-17): its own path is
+    /// write-denied by name, after the allowance that would win if it came later (no remove,
+    /// rename, replace or `chmod` of the folder, no making it again once gone), and a symbolic
+    /// link cannot be created under it. The link rule must be one `require-all`: the filters of a
+    /// rule are alternatives, and a bare `vnode-type` beside a path would deny every new file
+    /// there (probed with `sandbox-exec`). The profile text is checked here on every machine; a
+    /// real one is run by `chat_tmp_runs::real_sandbox_cannot_replace_the_chats_temp_folder...`.
+    #[test]
+    fn the_chats_temp_folder_is_write_denied_by_name_and_takes_no_link_on_macos() {
+        let chat = Policy {
+            tmp: chat_tmp(vec![]),
+            ..run_policy(false)
+        };
+        let (p, params) = sbpl(&chat).unwrap();
+        let keys: Vec<&String> = params
+            .iter()
+            .filter(|(_, v)| v == "/data/python/chat-tmp/s/t")
+            .map(|(k, _)| k)
+            .collect();
+        assert!(!keys.is_empty(), "{p}");
+        let allowed = p.rfind("(allow file-read* file-write*").expect(&p);
+        let own = keys
+            .iter()
+            .map(|k| format!("(deny file-write* (literal (param \"{k}\")))"))
+            .find_map(|r| p.find(&r))
+            .unwrap_or_else(|| panic!("{p}"));
+        assert!(own > allowed, "{p}");
+        let link = keys
+            .iter()
+            .map(|k| {
+                format!(
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) (subpath (param \"{k}\"))))"
+                )
+            })
+            .find_map(|r| p.find(&r))
+            .unwrap_or_else(|| panic!("{p}"));
+        assert!(link > allowed, "{p}");
+        // never the bare form
+        assert!(
+            !p.contains("(deny file-write-create (vnode-type SYMLINK) "),
+            "{p}"
+        );
+        // a run with no chat folder has none of it
+        let (plain, _) = sbpl(&run_policy(false)).unwrap();
+        assert!(!plain.contains("vnode-type"), "{plain}");
     }
 }

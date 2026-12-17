@@ -340,6 +340,11 @@ pub struct VaultCopy {
     /// 2026-12-17), and its words: information only, never part of what is approved.
     pub saved_results_row: String,
     pub saved_results_text: String,
+    /// The row of an online run that is also given the chat's temp folder (decided 2026-12-17, in
+    /// the manner of the saved-results row): information only, so a card says what the run shares
+    /// with the chat's other runs and its agent.
+    pub chat_temp_row: String,
+    pub chat_temp_text: String,
     /// The rule for the vault lines (` rw`), one sentence for the answer, the hint and the tool text.
     pub vault_line_rule: String,
 }
@@ -367,6 +372,37 @@ pub fn is_whole_vault(f: &Folder) -> bool {
 /// 2026-12-17): shown only, never in a digest, a ticket, an allowance or a key.
 pub fn saved_results_folder() -> Folder {
     Folder::from_key(&vault_copy().saved_results_row)
+}
+
+/// The row a card shows when an online run is also given the chat's temp folder (decided
+/// 2026-12-17, as the saved-results row): shown only, never in a digest, a ticket, an allowance or
+/// a key, and never a reason for a card by itself.
+pub fn chat_temp_folder() -> Folder {
+    Folder::from_key(&vault_copy().chat_temp_row)
+}
+
+/// The information rows of an approval card: what the run is also given that the card says in one
+/// line each and the approval never holds ([`saved_results_folder`], [`chat_temp_folder`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InfoRows {
+    /// The run reads the chat's saved tool results.
+    pub saved_results: bool,
+    /// The run's temp is the chat's temp folder.
+    pub chat_temp: bool,
+}
+
+impl InfoRows {
+    /// The rows, in the order a card shows them.
+    pub fn rows(self) -> Vec<Folder> {
+        let mut rows = Vec::new();
+        if self.saved_results {
+            rows.push(saved_results_folder());
+        }
+        if self.chat_temp {
+            rows.push(chat_temp_folder());
+        }
+        rows
+    }
 }
 
 /// The rows of `grants`, sorted by key, one per folder.
@@ -1087,12 +1123,12 @@ fn writers_own(home: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-fn is_socket(kind: &std::fs::FileType) -> bool {
+pub(super) fn is_socket(kind: &std::fs::FileType) -> bool {
     std::os::unix::fs::FileTypeExt::is_socket(kind)
 }
 
 #[cfg(not(unix))]
-fn is_socket(_: &std::fs::FileType) -> bool {
+pub(super) fn is_socket(_: &std::fs::FileType) -> bool {
     false
 }
 

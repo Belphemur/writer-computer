@@ -9,7 +9,13 @@ fn start_in_app(h: &Harness, chat: &str, label: &str) -> PathBuf {
     let mut p = h.params(chat, label, None);
     p.cli_dir = Some(h.cli_dir());
     h.sessions.start(p).unwrap();
-    h.sessions.get(label, chat).unwrap().temp_dir().unwrap()
+    h.sessions
+        .get(label, chat)
+        .unwrap()
+        .temp_root()
+        .unwrap()
+        .path()
+        .to_path_buf()
 }
 
 /// Every launch's argv, whole (the system block spans lines).
@@ -41,7 +47,9 @@ fn the_folder_is_made_before_the_launch_names_it_and_survives_every_restart_of_t
     let add_dir = format!("--add-dir {}", temp.display());
     assert!(argv[0].contains(&add_dir), "{}", argv[0]);
     // its file tools are allowed there with no question (the backend's own rules, K4)
-    let rules = super::super::claude_adapter::ClaudeAdapter::temp_rules(&temp);
+    let rules = super::super::claude_adapter::ClaudeAdapter::temp_rules(
+        &crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap(),
+    );
     assert_eq!(rules.len(), 2);
     for rule in rules {
         assert!(argv[0].contains(&rule), "{rule}: {}", argv[0]);
@@ -121,14 +129,15 @@ fn a_window_close_a_vault_switch_the_feature_off_and_quitting_delete_the_folders
     h.turn_finished(CHAT);
     // the window closes (or leaves its vault): its chats' folders go at once, not the other's
     h.sessions.kill_window("w");
-    assert!(!mine.exists(), "deleted in the close step itself");
+    // (from the close step on nothing is inside it; its files go off the calling thread)
+    h.wait_until("mine gone", || !mine.exists());
     assert!(theirs.exists());
     h.next(CHAT, "session-ended", ended);
     // the feature is switched off, or the app quits (`kill_all`): every folder goes
     let third = "8c4b63c4-1d9e-4f74-8e58-4b3e6aa2c333";
     let more = start_in_app(&h, third, "w");
     h.sessions.stop();
-    assert!(!theirs.exists() && !more.exists());
+    h.wait_until("all gone", || !theirs.exists() && !more.exists());
 }
 
 #[test]
@@ -136,10 +145,14 @@ fn a_chat_that_ended_hands_no_folder_and_dropping_the_session_deletes_it() {
     let h = Harness::new(&["ok-turn"], "normal");
     let temp = start_in_app(&h, CHAT, "w");
     let session = h.sessions.get("w", CHAT).unwrap();
+    let root = session.temp_root().unwrap();
+    assert!(root.intact());
     session.shutdown();
-    assert!(!temp.exists());
+    // the gates close with the call itself; the files are removed off its thread
+    assert!(root.ended() && !root.intact() && !root.holds(&temp.join("x")));
+    h.wait_until("gone", || !temp.exists());
     assert!(
-        session.temp_dir().is_none(),
+        session.temp_root().is_none(),
         "an ended chat hands no folder"
     );
     // a shutdown after a close that never saw its process exit still deletes (quitting at once)
@@ -148,14 +161,14 @@ fn a_chat_that_ended_hands_no_folder_and_dropping_the_session_deletes_it() {
     let s = h.sessions.get("w", other).unwrap();
     s.close();
     s.shutdown();
-    assert!(!temp.exists());
+    h.wait_until("gone", || !temp.exists());
 }
 
 #[test]
 fn a_chat_with_no_app_data_has_no_folder_and_its_launch_names_none() {
     let mut h = Harness::new(&["ok-turn"], "normal");
     h.start(CHAT);
-    assert!(h.sessions.get("w", CHAT).unwrap().temp_dir().is_none());
+    assert!(h.sessions.get("w", CHAT).unwrap().temp_root().is_none());
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
     let argv = &argvs(&h)[0];

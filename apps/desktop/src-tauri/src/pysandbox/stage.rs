@@ -224,6 +224,14 @@ pub(super) fn make_private(dir: &Path) -> Result<(), Error> {
 /// another boot are deleted by [`sweep_old_boots`] at startup only, so a boot id that changed under
 /// a live run can never remove its folder (ADR 2026-12-10, 3). `boot` is [`super::boot::id`]; where
 /// it is unknown the folder is `unknown` and only the age sweep ([`sweep`]) clears it.
+/// `<app data>/python`, made and canonical: the one base every run, layer and chat-temp folder is
+/// under.
+pub(super) fn python_base(data_dir: &Path) -> Result<PathBuf, Error> {
+    let base = data_dir.join("python");
+    fs::create_dir_all(&base).map_err(Error::from)?;
+    base.canonicalize().map_err(Error::from)
+}
+
 pub fn boot_dir(base: &Path, kind: &str, boot: Option<&str>) -> Result<PathBuf, Error> {
     let dir = base.join(kind).join(boot_name(boot));
     fs::create_dir_all(&dir).map_err(Error::from)?;

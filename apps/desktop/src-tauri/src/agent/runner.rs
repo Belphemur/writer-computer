@@ -940,18 +940,31 @@ impl Session {
 
     /// The chat's temp folder (ADR 2026-12-17), the same path for the chat's whole life; `None`
     /// once the chat has ended (the folder is gone) or when none could be made.
-    pub fn temp_dir(&self) -> Option<std::path::PathBuf> {
+    pub fn temp_root(&self) -> Option<crate::pysandbox::chat_tmp::TempRoot> {
         if self.is_terminal() {
             return None;
         }
-        self.temp.as_ref().map(|t| t.path().to_path_buf())
+        self.temp.as_ref().map(|t| t.root().clone())
     }
 
-    /// Deletes the chat's temp folder (`ChatTemp::delete`: once, no link followed). Every end of
-    /// the chat calls it.
+    /// Ends the chat's temp folder: from this call nothing is inside it for any gate
+    /// (`ChatTemp::end`), and its files are removed off the calling thread (`TempRoot::reap`, no
+    /// link followed; up to 2 GiB must not hold a vault switch or a window's close, the way
+    /// `finish_terminal` never waited on it). With no thread to do it (the host stopped), here.
+    /// Every end of the chat calls it; the drop of the session and the next start's sweep are the
+    /// backstops.
     fn delete_temp(&self) {
-        if let Some(t) = &self.temp {
-            t.delete();
+        let Some(temp) = &self.temp else { return };
+        if !temp.end() {
+            return;
+        }
+        let root = temp.root().clone();
+        if self
+            .spawner
+            .spawn("agent-temp-delete", move |_| root.reap())
+            .is_err()
+        {
+            temp.delete();
         }
     }
 
@@ -2756,17 +2769,9 @@ impl Session {
         g.state = AgentSessionState::Ended;
         self.drop_pending(g);
         self.drop_open_cards(g);
-        // the chat has ended: so has its temp folder (its process is gone, or never was), deleted
-        // off the chat's lock; with no thread to do it (the host stopped) here, and the drop of
-        // the session is the backstop either way
-        let off_lock = self.me.upgrade().is_some_and(|me| {
-            self.spawner
-                .spawn("agent-temp-delete", move |_| me.delete_temp())
-                .is_ok()
-        });
-        if !off_lock {
-            self.delete_temp();
-        }
+        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
+        // off the chat's lock
+        self.delete_temp();
         self.points.emit(
             &api::CHAT_ENDED,
             &api::ChatEnded {
@@ -3708,14 +3713,24 @@ impl Session {
         now: Instant,
     ) -> Result<Approval, String> {
         self.approve_run_as(
-            route, names, folders, online, digest, input, tool_call, now, false, false,
+            route,
+            names,
+            folders,
+            online,
+            digest,
+            input,
+            tool_call,
+            now,
+            false,
+            grants::InfoRows::default(),
         )
     }
 
     /// [`Session::approve_run_call`] for the call that owns the approval it waited for (`owner`:
     /// its second pass or its continuation): only it may spend a ticket a waiting call took.
-    /// `reads_results`: the run also reads this chat's saved tool results (decided 2026-12-17): a
-    /// card shows it as one fixed row, never part of what is approved or remembered.
+    /// `info`: what the run is also given (decided 2026-12-17: this chat's saved tool results, its
+    /// temp folder): a card shows each as one fixed row, never part of what is approved or
+    /// remembered.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn approve_run_as(
         &self,
@@ -3728,7 +3743,7 @@ impl Session {
         tool_call: Option<String>,
         now: Instant,
         owner: bool,
-        reads_results: bool,
+        info: grants::InfoRows,
     ) -> Result<Approval, String> {
         // a chat that is not live is refused before any approval is looked at: a remembered
         // "Always allow" never lets a dead session's call through
@@ -3817,11 +3832,9 @@ impl Session {
             via_shell: route == crate::ipc::ToolRoute::Shell,
         });
         log::info!(target: "agent", "agent: asked the user to approve a run with {} secret(s)", names.len());
-        // the saved results row is shown, never kept with the request: no answer remembers it
+        // the information rows are shown, never kept with the request: no answer remembers them
         let mut shown = shown;
-        if reads_results {
-            shown.push(grants::saved_results_folder());
-        }
+        shown.extend(info.rows());
         self.log.push(AgentEvent::SecretRunRequest {
             request_id: request_id.clone(),
             secrets: names.to_vec(),

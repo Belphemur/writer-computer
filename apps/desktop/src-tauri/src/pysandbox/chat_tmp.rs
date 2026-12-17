@@ -6,13 +6,14 @@
 //! app (`ChatHandle::temp_dir`), never by a call's arguments.
 //!
 //! `<app data>/python/chat-tmp/<app start>/<random>/`: the app start's folder
-//! ([`super::boot::app_start`]) so the next start sweeps every earlier one, a crash included; the
+//! ([`crate::app_start::id`]) so the next start sweeps every earlier one, a crash included; the
 //! random name says nothing of the chat. Nothing here logs a path or a file name.
 
-use super::{boot, stage, Error};
+use super::{stage, Error};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// The folder kind under `<app data>/python` ([`stage::boot_dir`]).
 const KIND: &str = "chat-tmp";
@@ -43,42 +44,57 @@ pub const SENTENCE: &str = temp_sentence!();
 
 /// One chat's temp folder. Dropping it deletes it ([`ChatTemp::delete`]).
 pub struct ChatTemp {
-    dir: PathBuf,
-    gone: AtomicBool,
+    root: TempRoot,
 }
 
 impl std::fmt::Debug for ChatTemp {
     /// Never the path: a debug line must not say where the folder is.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChatTemp")
-            .field("gone", &self.gone.load(Ordering::SeqCst))
+            .field("ended", &self.root.ended())
             .finish_non_exhaustive()
     }
 }
 
 impl ChatTemp {
     /// A new, empty folder for one chat under `data_dir` (the app data folder), owner-only
-    /// (`stage::make_private`), canonical (the sandbox matches real paths).
+    /// (`stage::make_private`), canonical (the sandbox matches real paths), its identity recorded.
     pub fn make(data_dir: &Path) -> Result<ChatTemp, Error> {
-        let start = stage::boot_dir(&base(data_dir)?, KIND, Some(boot::app_start()))?;
+        let start = stage::boot_dir(
+            &stage::python_base(data_dir)?,
+            KIND,
+            Some(crate::app_start::id()),
+        )?;
         let dir = start.join(uuid::Uuid::new_v4().simple().to_string());
         stage::make_private(&dir)?;
-        Ok(ChatTemp {
-            dir,
-            gone: AtomicBool::new(false),
-        })
+        let root = TempRoot::adopt(&dir).ok_or_else(|| {
+            Error::BadFile("a chat's temp folder could not be looked at after it was made".into())
+        })?;
+        Ok(ChatTemp { root })
     }
 
     pub fn path(&self) -> &Path {
-        &self.dir
+        &self.root.dir
     }
 
-    /// Deletes the folder and all it holds, once, never through a link (`stage::remove_tree`).
-    /// Every end of the chat calls it; a second call does nothing.
+    /// The folder as what every use asks its one rule of ([`TempRoot`]).
+    pub fn root(&self) -> &TempRoot {
+        &self.root
+    }
+
+    /// Deletes the folder and all it holds, never through a link (`stage::remove_tree`), and marks
+    /// the chat's end (what [`TempRoot::ended`] says to every run still holding the folder). Every
+    /// end of the chat calls it; a second call deletes again what a run made since.
     pub fn delete(&self) {
-        if !self.gone.swap(true, Ordering::SeqCst) {
-            stage::remove_tree(&self.dir);
-        }
+        self.end();
+        stage::remove_tree(&self.root.dir);
+    }
+
+    /// Marks the chat's end without removing anything yet: from here nothing is inside the folder
+    /// for any use ([`TempRoot::intact`]), so the files can be removed off the calling thread
+    /// ([`TempRoot::reap`]). `true` for the call that ended it, `false` when it had ended.
+    pub fn end(&self) -> bool {
+        !self.root.ended.swap(true, Ordering::SeqCst)
     }
 }
 
@@ -88,41 +104,289 @@ impl Drop for ChatTemp {
     }
 }
 
-fn base(data_dir: &Path) -> Result<PathBuf, Error> {
-    let base = data_dir.join("python");
-    fs::create_dir_all(&base).map_err(Error::from)?;
-    base.canonicalize().map_err(Error::from)
+/// A chat's temp folder as a use sees it: its path and the identity (device and inode) it had when
+/// made, and the one rule for what is inside it. Cheap to clone; every use that asks "is this in
+/// the chat's temp folder" asks here (the shell gate, both OpenCode answers, the room look), never
+/// by a path prefix of its own.
+///
+/// A script of the chat can write in the folder, so it can plant a link there that leads anywhere,
+/// and where the sandbox cannot forbid it, replace the folder itself with one. So a path is
+/// inside only when the folder is still that same real directory ([`TempRoot::intact`]) and no
+/// link is on the way ([`TempRoot::holds`]); a use that can follow links below the path (a
+/// recursive or link-following command, an ask for the folder as a whole) asks
+/// [`TempRoot::holds_deep`].
+#[derive(Clone)]
+pub struct TempRoot {
+    dir: PathBuf,
+    /// (device, inode) of the folder when made; `None` where the system has none (not unix).
+    id: Option<(u64, u64)>,
+    /// The chat ended ([`ChatTemp::delete`]): shared by every copy of this root.
+    ended: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for TempRoot {
+    /// Never the path.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempRoot").finish_non_exhaustive()
+    }
+}
+
+impl TempRoot {
+    /// The folder `dir` as it is now (absolute, canonical): `None` when it is not a real directory
+    /// (a link or a file). [`ChatTemp::make`] calls it on the folder it made; a test, on one it
+    /// made by hand.
+    pub fn adopt(dir: &Path) -> Option<TempRoot> {
+        let meta = fs::symlink_metadata(dir).ok()?;
+        (meta.is_dir() && dir.is_absolute()).then(|| TempRoot {
+            dir: dir.to_path_buf(),
+            id: identity(&meta),
+            ended: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Is the folder still the real directory that was made: not removed, not a link, not another
+    /// folder at the same path (a script that could remove it made one of its own or a link)?
+    pub fn intact(&self) -> bool {
+        !self.ended()
+            && fs::symlink_metadata(&self.dir)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && identity(&m) == self.id)
+    }
+
+    /// Is `path` (absolute, no `..`) in the folder: it [`intact`](Self::intact) and no link on the
+    /// way from it (each part that exists is looked at, not followed; the file itself included)?
+    /// A link a script planted may lead anywhere, so a path through one is not in the folder.
+    pub fn holds(&self, path: &Path) -> bool {
+        let Ok(rest) = path.strip_prefix(&self.dir) else {
+            return false;
+        };
+        if !self.intact() {
+            return false;
+        }
+        let mut at = self.dir.clone();
+        for part in rest.components() {
+            let std::path::Component::Normal(name) = part else {
+                return false;
+            };
+            at.push(name);
+            match fs::symlink_metadata(&at) {
+                Ok(m) if m.file_type().is_symlink() => return false,
+                Ok(_) => {}
+                // what does not exist yet leads nowhere
+                Err(_) => return true,
+            }
+        }
+        true
+    }
+
+    /// [`holds`](Self::holds) for a use that can follow links below `path`: when `path` is a
+    /// folder, the whole of it holds no link either. The walk is [`check_room`]'s, with its bounds:
+    /// past them, or a folder it cannot read, is "not inside".
+    pub fn holds_deep(&self, path: &Path) -> bool {
+        if !self.holds(path) {
+            return false;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() => {
+                check_room_within(path, CAP_BYTES, MAX_ENTRIES).is_ok_and(|room| !room.has_link)
+            }
+            _ => true,
+        }
+    }
+
+    /// Has the chat ended (its folder is deleted)? Nothing is inside a folder that is gone.
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// For a run that ends: when the chat ended while it ran, it may have made the folder again
+    /// (or left files in it): delete it once more, so the last run of a chat to end clears it.
+    pub fn reap(&self) {
+        if self.ended() {
+            stage::remove_tree(&self.dir);
+        }
+    }
+
+    /// After a run that was given a secret: removes every file of the folder that was made or
+    /// changed since `since` and holds a form of the secret (`holds`: the scrubber's own test, as
+    /// `writeback` asks of a vault file). The folder is shared with the chat's other runs and the
+    /// agent, so a value a script wrote there would be read by them without the card that gave it
+    /// to this run. Nothing is followed (a link is never opened), files are read in pieces that
+    /// overlap by `overlap` bytes, and the walk is bounded as the room look is; the change time is
+    /// the file system's own (a run cannot set it back). It fails closed: a changed file that
+    /// cannot be read is removed too (a script can lock its own file), and what could not be looked
+    /// at (a folder it cannot list, the walk's bound) is said ([`SecretScan::incomplete`]).
+    pub fn remove_files_with_secrets(
+        &self,
+        since: std::time::SystemTime,
+        overlap: usize,
+        holds: &dyn Fn(&[u8]) -> bool,
+    ) -> SecretScan {
+        self.remove_files_with_secrets_within(since, overlap, holds, MAX_ENTRIES)
+    }
+
+    /// [`Self::remove_files_with_secrets`] with its entry bound given (tests use a small one).
+    pub(super) fn remove_files_with_secrets_within(
+        &self,
+        since: std::time::SystemTime,
+        overlap: usize,
+        holds: &dyn Fn(&[u8]) -> bool,
+        max_entries: usize,
+    ) -> SecretScan {
+        let mut scan = SecretScan::default();
+        if !self.intact() {
+            scan.incomplete = true;
+            return scan;
+        }
+        let mut entries = 0usize;
+        let mut stack = vec![self.dir.clone()];
+        while let Some(at) = stack.pop() {
+            let Ok(listing) = fs::read_dir(&at) else {
+                scan.incomplete = true;
+                continue;
+            };
+            for e in listing {
+                let Ok(e) = e else {
+                    scan.incomplete = true;
+                    continue;
+                };
+                entries += 1;
+                if entries > max_entries {
+                    scan.incomplete = true;
+                    return scan;
+                }
+                let path = e.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    scan.incomplete = true;
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file()
+                    && changed_since(&meta, since)
+                    && !matches!(file_holds(&path, overlap, holds), Holds::No)
+                {
+                    if fs::remove_file(&path).is_ok() {
+                        scan.removed += 1;
+                    } else {
+                        scan.incomplete = true;
+                    }
+                }
+            }
+        }
+        scan
+    }
+
+    /// Is there room in the folder for a run? See [`check_room`]; the folder must be
+    /// [`intact`](Self::intact) first, else the run is refused with a line saying so.
+    pub fn check_room(&self) -> Result<Room, String> {
+        if !self.intact() {
+            return Err(REPLACED.into());
+        }
+        check_room(&self.dir)
+    }
+}
+
+/// The line a run is refused with when the folder is no longer the one made for the chat.
+pub const REPLACED: &str =
+    "this chat's temp folder is not the folder Writer made for it any more: close the chat to get a new one";
+
+/// A path a rule can name literally (never a pattern): absolute, no `..`, no control character and
+/// none of the glob characters (`*?[{`). The one test every answer about the folder makes of a path
+/// before it asks [`TempRoot::holds`] (OpenCode's answers; Claude's allow rules add the characters
+/// of their own syntax, `ClaudeAdapter::temp_rules`).
+pub fn is_plain_path(p: &str) -> bool {
+    p.starts_with('/')
+        && !p.split('/').any(|c| c == "..")
+        && !p.chars().any(|c| c.is_control() || "*?[{".contains(c))
+}
+
+/// What [`TempRoot::remove_files_with_secrets`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SecretScan {
+    /// Files removed (they held a secret's value, or could not be read to say they did not).
+    pub removed: usize,
+    /// Something could not be looked at or removed: the folder is not known to be clean.
+    pub incomplete: bool,
+}
+
+/// Was the file made or changed at or after `since`: its change time where the system has one
+/// (setting the modification time back changes it), else its modification time.
+#[cfg(unix)]
+fn changed_since(meta: &fs::Metadata, since: std::time::SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let changed = std::time::UNIX_EPOCH
+        + std::time::Duration::new(
+            meta.ctime().max(0) as u64,
+            meta.ctime_nsec().clamp(0, 999_999_999) as u32,
+        );
+    changed >= since
+}
+
+#[cfg(not(unix))]
+fn changed_since(meta: &fs::Metadata, since: std::time::SystemTime) -> bool {
+    meta.modified().map_or(true, |m| m >= since)
+}
+
+/// What a look into one file found.
+enum Holds {
+    Yes,
+    No,
+    /// It could not be opened or read: it is not known to be clean.
+    Unreadable,
+}
+
+/// Does the file hold what `holds` looks for, read in pieces of 1 MiB that overlap by `overlap`
+/// bytes? Opened without following a link.
+fn file_holds(path: &Path, overlap: usize, holds: &dyn Fn(&[u8]) -> bool) -> Holds {
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return Holds::Unreadable;
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    let mut piece = vec![0u8; 1 << 20];
+    loop {
+        let n = match file.read(&mut piece) {
+            Ok(0) => return Holds::No,
+            Err(_) => return Holds::Unreadable,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&piece[..n]);
+        if holds(&buf) {
+            return Holds::Yes;
+        }
+        let keep = buf.len().saturating_sub(overlap);
+        buf.drain(..keep);
+    }
+}
+
+#[cfg(unix)]
+fn identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 /// At a start of the agent: every chat temp folder of an earlier app start is deleted (a crash, or
 /// a quit whose close did not get to it). This start's are left alone.
 pub fn sweep_earlier_starts(data_dir: &Path) {
-    if let Ok(base) = base(data_dir) {
-        stage::sweep_kind(&base, KIND, Some(boot::app_start()));
+    if let Ok(base) = stage::python_base(data_dir) {
+        stage::sweep_kind(&base, KIND, Some(crate::app_start::id()));
     }
-}
-
-/// Is `path` (absolute, no `..`) in the chat's temp folder `temp`, with no link on its way from
-/// the folder (each part that exists is looked at, not followed)? A link a script planted there
-/// may lead anywhere, so a read through one is not a read of the folder.
-pub fn holds(temp: &Path, path: &Path) -> bool {
-    let Ok(rest) = path.strip_prefix(temp) else {
-        return false;
-    };
-    let mut at = temp.to_path_buf();
-    for part in rest.components() {
-        let std::path::Component::Normal(name) = part else {
-            return false;
-        };
-        at.push(name);
-        match fs::symlink_metadata(&at) {
-            Ok(m) if m.file_type().is_symlink() => return false,
-            Ok(_) => {}
-            // what does not exist yet leads nowhere
-            Err(_) => return true,
-        }
-    }
-    true
 }
 
 /// Is there room in the chat's temp folder `dir` for a run? One walk, no link followed, bounded by
@@ -145,13 +409,16 @@ pub struct Room {
     pub hard_links: Vec<PathBuf>,
     /// More than [`MAX_HIDDEN`] hard links are there.
     pub too_many_links: bool,
+    /// A symbolic link is in it, anywhere: what a use that follows links ([`TempRoot::holds_deep`])
+    /// must not meet.
+    pub has_link: bool,
 }
 
 /// [`check_room`] with its bounds given (tests use small ones).
 fn check_room_within(dir: &Path, cap: u64, max_entries: usize) -> Result<Room, String> {
     let full = || {
         format!(
-            "this chat's temp folder is full ({} GiB or {MAX_ENTRIES} entries at most): delete what is no longer needed from {}",
+            "this chat's temp folder is full ({} GiB or {MAX_ENTRIES} entries at most): remove files from {} with a shell command (it asks first), or close the chat to clear it",
             CAP_BYTES >> 30,
             dir.display()
         )
@@ -175,11 +442,12 @@ fn check_room_within(dir: &Path, cap: u64, max_entries: usize) -> Result<Room, S
             }
             // not followed: a link is an entry of its own, whatever it leads to
             let meta = fs::symlink_metadata(e.path()).map_err(|_| full())?;
+            room.has_link |= meta.file_type().is_symlink();
             if meta.is_dir() {
                 stack.push(e.path());
                 continue;
             }
-            room.has_socket |= is_socket(&meta);
+            room.has_socket |= super::grants::is_socket(&meta.file_type());
             if meta.is_file() && super::grants::has_other_names(&meta) {
                 if room.hard_links.len() < MAX_HIDDEN {
                     room.hard_links.push(e.path());
@@ -194,17 +462,6 @@ fn check_room_within(dir: &Path, cap: u64, max_entries: usize) -> Result<Room, S
         }
     }
     Ok(room)
-}
-
-#[cfg(unix)]
-fn is_socket(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    meta.file_type().is_socket()
-}
-
-#[cfg(not(unix))]
-fn is_socket(_: &fs::Metadata) -> bool {
-    false
 }
 
 /// The bytes a file takes on disk (a sparse file counts what it really uses).
@@ -238,7 +495,7 @@ mod tests {
         assert!(one.path().is_dir() && one.path().is_absolute());
         assert_eq!(
             one.path().parent().unwrap(),
-            data.join("python").join(KIND).join(boot::app_start())
+            data.join("python").join(KIND).join(crate::app_start::id())
         );
         // a random name: 32 hex characters, nothing of a chat's id (a uuid with dashes)
         let name = one
@@ -284,11 +541,109 @@ mod tests {
             fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
             "kept"
         );
-        // a second end of the chat does nothing (a folder made again at the path stays)
+        // a run that was still going made the folder again: the next end of the chat (or the
+        // last run's `reap`) takes it away, so no folder is left behind a chat that ended
+        let root = temp.root().clone();
+        assert!(root.ended());
         fs::create_dir(&dir).unwrap();
-        temp.delete();
+        fs::write(dir.join("late"), "x").unwrap();
+        root.reap();
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
         drop(temp);
-        assert!(dir.exists());
+        assert!(!dir.exists());
+    }
+
+    /// `reap` is for a chat that ended only: a run of a chat that goes on never clears its folder.
+    #[test]
+    fn a_run_ending_clears_the_folder_only_when_its_chat_ended() {
+        let (_d, data) = data();
+        let temp = ChatTemp::make(&data).unwrap();
+        fs::write(temp.path().join("a"), "a").unwrap();
+        temp.root().clone().reap();
+        assert!(temp.path().join("a").exists());
+        assert!(temp.root().intact());
+        temp.delete();
+        assert!(!temp.root().intact());
+        assert!(!temp.root().holds(&temp.path().join("a")));
+    }
+
+    /// The one rule: a path is inside only while the folder is the real directory that was made
+    /// and no link is on the way; a folder removed and replaced by a link (a script could, before
+    /// the sandbox forbade it) or by another directory at the same path is not it.
+    #[cfg(unix)]
+    #[test]
+    fn the_rule_is_false_for_a_root_that_is_a_link_or_another_inode() {
+        let (_d, data) = data();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("x"), "private").unwrap();
+        let temp = ChatTemp::make(&data).unwrap();
+        let root = temp.root().clone();
+        let at = |n: &str| root.path().join(n);
+        fs::write(at("a"), "a").unwrap();
+        assert!(root.intact());
+        assert!(root.holds(&at("a")) && root.holds(&at("not-yet")) && root.holds(root.path()));
+        assert!(root.holds_deep(root.path()) && root.holds_deep(&at("a")));
+        // beside it, `..` and relative never are
+        assert!(!root.holds(&root.path().parent().unwrap().join("other")));
+        assert!(!root.holds(&at("../x")) && !root.holds(Path::new("a")));
+        // a link on the way, the file itself included
+        std::os::unix::fs::symlink(elsewhere.path(), at("dir")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("x"), at("file")).unwrap();
+        assert!(!root.holds(&at("dir/x")) && !root.holds(&at("dir")));
+        assert!(!root.holds(&at("file")));
+        // the folder itself replaced by a link to another folder
+        let moved = root.path().with_file_name("moved");
+        fs::rename(root.path(), &moved).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path()).unwrap();
+        assert!(!root.intact());
+        assert!(!root.holds(&at("x")) && !root.holds_deep(&at("x")) && !root.holds(root.path()));
+        assert_eq!(root.check_room().unwrap_err(), REPLACED);
+        // and by another real directory at the same path: another inode
+        fs::remove_file(root.path()).unwrap();
+        fs::create_dir(root.path()).unwrap();
+        assert!(!root.intact() && !root.holds(&at("x")));
+        assert_eq!(root.check_room().unwrap_err(), REPLACED);
+        // put back, it is the same folder again
+        fs::remove_dir(root.path()).unwrap();
+        fs::rename(&moved, root.path()).unwrap();
+        assert!(root.intact() && root.holds(&at("a")));
+        assert!(
+            TempRoot::adopt(&at("dir")).is_none(),
+            "a link is not a folder to adopt"
+        );
+        assert!(TempRoot::adopt(&at("a")).is_none());
+    }
+
+    /// For a use that can follow links below a folder, the folder is inside only when nothing in
+    /// its tree is a link; over the walk's bounds it is not inside.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_holding_a_link_anywhere_is_not_inside_for_a_use_that_follows_links() {
+        let (_d, data) = data();
+        let outside = tempfile::tempdir().unwrap();
+        let temp = ChatTemp::make(&data).unwrap();
+        let root = temp.root();
+        fs::create_dir_all(root.path().join("a/b")).unwrap();
+        fs::create_dir_all(root.path().join("c")).unwrap();
+        assert!(root.holds_deep(root.path()));
+        std::os::unix::fs::symlink(outside.path(), root.path().join("a/b/l")).unwrap();
+        assert!(!root.holds_deep(root.path()));
+        assert!(!root.holds_deep(&root.path().join("a")));
+        // a sibling of the link's folder is clean, a file always is
+        assert!(root.holds_deep(&root.path().join("c")));
+        fs::write(root.path().join("f"), "x").unwrap();
+        assert!(root.holds_deep(&root.path().join("f")));
+        // a dangling link counts, and the room look says so
+        assert!(check_room(root.path()).unwrap().has_link);
+        assert!(!check_room(&root.path().join("c")).unwrap().has_link);
+        // past the walk's entry bound: not inside (the bounds, here small, are the room check's)
+        let many = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            fs::File::create(many.path().join(i.to_string())).unwrap();
+        }
+        assert!(check_room_within(many.path(), CAP_BYTES, 10).is_ok());
+        assert!(check_room_within(many.path(), CAP_BYTES, 3).is_err());
     }
 
     /// One wording: the skills that tell the agent about the folder carry [`SENTENCE`] verbatim
@@ -386,6 +741,14 @@ mod tests {
         for i in 0..10 {
             fs::write(outside.path().join(i.to_string()), vec![0u8; 4096]).unwrap();
         }
+        assert_eq!(
+            check_room(temp.path()).unwrap(),
+            Room {
+                has_link: true,
+                ..Room::default()
+            }
+        );
+        fs::remove_file(temp.path().join("out")).unwrap();
         assert_eq!(check_room(temp.path()).unwrap(), Room::default());
         fs::write(temp.path().join("own"), "x").unwrap();
         fs::write(temp.path().join("single"), "x").unwrap();

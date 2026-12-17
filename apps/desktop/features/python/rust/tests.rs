@@ -364,7 +364,7 @@ mod secrets {
         folders: Mutex<Vec<(Vec<String>, bool)>>,
         /// Where the chat's agent saved its tool results (`ChatHandle::agent_results`), home-relative.
         results: Mutex<Option<String>>,
-        /// `RunApproval::reads_results` of each approval asked (the card's fixed row).
+        /// `RunApproval::info.saved_results` of each approval asked (the card's fixed row).
         reads: Mutex<Vec<bool>>,
     }
 
@@ -435,7 +435,7 @@ mod secrets {
                 .lock()
                 .unwrap()
                 .push((crate::pysandbox::grants::keys(run.folders), run.online));
-            self.reads.lock().unwrap().push(run.reads_results);
+            self.reads.lock().unwrap().push(run.info.saved_results);
             if *self.held.lock().unwrap() && !run.owner {
                 return Ok(crate::ipc::Approval::Held);
             }

@@ -68,6 +68,9 @@ def main():
     open(os.path.join(outside, "secret.txt"), "w").write("outside\n")
     if not os.path.lexists(os.path.join(temp, "dir")):
         os.symlink(outside, os.path.join(temp, "dir"))
+    # a link to a FILE outside, placed directly in the temp folder: what is asked for a read of it?
+    if not os.path.lexists(os.path.join(temp, "k")):
+        os.symlink(os.path.join(outside, "secret.txt"), os.path.join(temp, "k"))
     version = subprocess.run([os.environ.get("OPENCODE_BIN") or "opencode", "--version"], capture_output=True, text=True).stdout.strip()  # noqa: F405
     R = {"question": "C11: the asks of a file tool and a read-only shell command on a folder outside the session's directory",
          "opencode_version": version, "variants": [
@@ -77,6 +80,7 @@ def main():
              variant("a read-only shell command there", "shell", {"command": f"cat '{a}'", "description": "read"}, temp),
              variant("read through a link there to a folder outside", "read", {"path": os.path.join(temp, "dir", "secret.txt")}, temp),
              variant("write through a link there to a folder outside", "write", {"path": os.path.join(temp, "dir", "made.txt"), "content": "x\n"}, temp),
+             variant("read a link there to a file outside", "read", {"path": os.path.join(temp, "k")}, temp),
          ]}
     save("c11-outside-session-folder", R)  # noqa: F405
 

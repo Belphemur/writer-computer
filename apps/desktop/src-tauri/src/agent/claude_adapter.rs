@@ -153,13 +153,13 @@ impl ClaudeAdapter {
     /// with the real CLI (`fixtures/k-k04-chat-temp-rules.json`): a path with a space works, a link
     /// in the folder that leads out is still asked, plan mode still asks. None for a path the rule
     /// would read as a pattern (or not absolute, or not text): the folder is then asked like any.
-    pub fn temp_rules(dir: &std::path::Path) -> Vec<String> {
-        let Some(dir) = dir.to_str().filter(|d| {
-            d.starts_with('/')
+    pub fn temp_rules(root: &crate::pysandbox::chat_tmp::TempRoot) -> Vec<String> {
+        let Some(dir) = root.path().to_str().filter(|d| {
+            // (and what a rule of the CLI's own syntax would read as more than a name)
+            root.intact()
+                && crate::pysandbox::chat_tmp::is_plain_path(d)
                 && !d.ends_with('/')
-                && !d
-                    .chars()
-                    .any(|c| c.is_control() || "*?[]{}()\\!#,".contains(c))
+                && !d.chars().any(|c| "]})(\\!#,".contains(c))
         }) else {
             return Vec::new();
         };
@@ -296,35 +296,36 @@ mod tests {
     }
 
     /// The temp folder's rules: the read and edit families on `//<dir>/**`, a space kept (K4),
-    /// and none for a path the rule syntax would read otherwise.
+    /// and none for a path the rule syntax would read otherwise, or for a folder that is no longer
+    /// the one made.
     #[test]
     fn the_temp_folders_rules_name_the_read_and_edit_families_on_that_folder_only() {
-        use std::path::Path;
-        let dir = "/Users/u/Library/Application Support/w/python/chat-tmp/s/t";
+        use crate::pysandbox::chat_tmp::TempRoot;
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let rules = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            ClaudeAdapter::temp_rules(&TempRoot::adopt(&dir).unwrap())
+        };
+        let dir = base.join("Application Support/t");
         assert_eq!(
-            ClaudeAdapter::temp_rules(Path::new(dir)),
-            [format!("Read(/{dir}/**)"), format!("Edit(/{dir}/**)")]
+            rules("Application Support/t"),
+            [
+                format!("Read(/{}/**)", dir.display()),
+                format!("Edit(/{}/**)", dir.display())
+            ]
         );
         for bad in [
-            "relative/t",
-            "/a/b*c",
-            "/a/b?c",
-            "/a/[b]",
-            "/a/{b}",
-            "/a/b)c",
-            "/a/b(c",
-            "/a/b\\c",
-            "/a/!b",
-            "/a/#b",
-            "/a/b,c",
-            "/a/b\nc",
-            "/a/b/",
+            "b*c", "b?c", "[b]", "{b}", "b)c", "b(c", "b\\c", "!b", "#b", "b,c", "b\nc",
         ] {
-            assert!(
-                ClaudeAdapter::temp_rules(Path::new(bad)).is_empty(),
-                "{bad}"
-            );
+            assert!(rules(bad).is_empty(), "{bad}");
         }
+        // replaced by a link since it was made: no rule
+        let made = TempRoot::adopt(&dir).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&base, &dir).unwrap();
+        assert!(ClaudeAdapter::temp_rules(&made).is_empty());
         // the adapter never hands a name it refuses, and refuses only natives that are off
         let mut off = crate::agent::skills::test_native("proj-skill");
         off.enabled = false;

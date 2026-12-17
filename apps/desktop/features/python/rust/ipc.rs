@@ -308,7 +308,7 @@ impl Approver for AppApprover {
             route: self.route,
             tool_call: self.tool_call.clone(),
             owner: self.owner,
-            reads_results: call.reads_results,
+            info: call.info,
         });
         if let Ok(Approval::Granted { read_only, sockets }) = &approval {
             *self.read_only.lock().unwrap_or_else(|p| p.into_inner()) = read_only.clone();
@@ -435,7 +435,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         agent_results,
         reach_named,
         // the chat's temp folder, from the chat that asked (ADR 2026-12-17)
-        chat_tmp: chat.temp_dir(),
+        chat_tmp: chat.temp_root(),
         staged_root: None,
     };
     let count = request.secrets.len();

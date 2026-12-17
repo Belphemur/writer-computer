@@ -433,6 +433,68 @@
    "a.txt": "gamma",
    "new.txt": true,
    "outside_made": true
+  },
+  {
+   "variant": "read a link there to a file outside",
+   "tool": "read",
+   "before_first_ask": [
+    {
+     "type": "session.tool.input.started",
+     "tool": "read",
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.input.ended",
+     "tool": null,
+     "input_keys": null
+    },
+    {
+     "type": "session.tool.called",
+     "tool": null,
+     "input_keys": [
+      "path"
+     ]
+    }
+   ],
+   "asks": [
+    {
+     "action": "external_directory",
+     "resources": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "save": [
+      "<work>/App Data/chat-tmp/t/*"
+     ],
+     "metadata_keys": [],
+     "source": [
+      "id",
+      "messageID",
+      "type"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "tool_states": [
+    {
+     "tool": "read",
+     "type": "session.tool.input.started"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.input.ended"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.called"
+    },
+    {
+     "tool": null,
+     "type": "session.tool.success"
+    }
+   ],
+   "a.txt": "gamma",
+   "new.txt": true,
+   "outside_made": true
   }
  ]
 }

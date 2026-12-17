@@ -944,7 +944,7 @@ async fn execute(
         reach_named: false,
         // the same temp folder as the chat's `run_python` (ADR 2026-12-17, 2), from the chat that
         // asked; none for a run of no chat
-        chat_tmp: chat.as_ref().and_then(|c| c.temp_dir()),
+        chat_tmp: chat.as_ref().and_then(|c| c.temp_root()),
         staged_root: None,
     };
     // an approver for secrets (their values) and for the vault's changes (the chat's Changes

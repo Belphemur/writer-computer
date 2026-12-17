@@ -3474,7 +3474,7 @@ fn the_chats_temp_folder_from_the_launch_is_written_without_a_card() {
     let temp = d.path().canonicalize().unwrap().join("chat-tmp/t");
     std::fs::create_dir_all(&temp).unwrap();
     let mut l = launch(AgentPermissionMode::Manual);
-    l.temp_dir = Some(temp.clone());
+    l.temp_dir = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp);
     l.add_dirs = vec![temp.to_string_lossy().into_owned()];
     r.t.start(&StartRequest {
         gen: 1,

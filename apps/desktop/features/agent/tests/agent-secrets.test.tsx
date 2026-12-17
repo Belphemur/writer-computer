@@ -376,6 +376,26 @@ describe("Writer's own approval of an online run", () => {
     ]);
   });
 
+  /** Decided 2026-12-17: the temp folder row is shown, never approved, and opens no card of its
+   *  own (a run with only that row keeps the buttons of a run with none). */
+  it("an online run given the chat's temp folder keeps Always allow and says so in one row", async () => {
+    const copy = (await import("@shared/vault-write-copy.json")).default;
+    const run = {
+      ...RUN,
+      secrets: [],
+      folders: [row(copy.chatTempRow)],
+      online: true,
+      input: { code: "print(1)", online: true },
+    };
+    await act(async () => root.render(<SecretRunCard run={run} />));
+    expect($("[data-chat-temp]")?.textContent).toBe(copy.chatTempText);
+    expect([...container.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Allow once",
+      "Always allow",
+      "Deny",
+    ]);
+  });
+
   /** ADR 2026-12-04: a run that reads folders of the home folder. */
   describe("folders of the home folder", () => {
     const rows3 = [row("~/.aws"), row("~/.aws/sso/cache", "readWrite")];
