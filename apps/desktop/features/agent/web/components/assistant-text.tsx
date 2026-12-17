@@ -11,10 +11,21 @@ import { useMarkdownHost } from "./markdown-host";
 const THROTTLE_MS = 120;
 /** Live blocks: last markdown pass per block id (spec 3.5: at most one pass per 120 ms). */
 const live = new Map<string, { at: number; len: number; blocks: string[] }>();
-/** A finished block's rendered parts, kept for as long as the block object lives: leaving a chat
- *  tab and coming back (or scrolling an old page out and in) renders no Markdown again. Only
- *  sanitised output. */
-const finished = new WeakMap<object, string[]>();
+/** A finished text's rendered parts, kept for as long as the object that holds it lives (a text
+ *  block, a sub-agent run's meta or resume): leaving a chat tab and coming back (or scrolling an
+ *  old page out and in) renders no Markdown again. Only sanitised output. */
+const finished = new WeakMap<object, { text: string; parts: string[] }>();
+
+/** The parts of a finished `text` held by `owner`, rendered once per owner (again only if the
+ *  owner's text changed). The one cache of finished agent Markdown. */
+export function renderFinishedParts(owner: object, text: string): string[] {
+  let entry = finished.get(owner);
+  if (!entry || entry.text !== text) {
+    entry = { text, parts: renderAgentMarkdownBlocks(text) };
+    finished.set(owner, entry);
+  }
+  return entry.parts;
+}
 
 /** Empties the live-pass table: tests only. */
 export const resetLiveBlocks = () => live.clear();
@@ -104,38 +115,53 @@ function withTail(html: string, tail: string, span: string): string {
 export function renderBlockParts(block: Pick<TextBlock, "id" | "text">, final: boolean): string[] {
   if (!final) return liveParts(block, Date.now());
   live.delete(block.id);
-  let parts = finished.get(block);
-  if (!parts) {
-    parts = renderAgentMarkdownBlocks(block.text);
-    finished.set(block, parts);
-  }
-  return parts;
+  return renderFinishedParts(block, block.text);
 }
 
 /** [`renderBlockParts`] as one string. */
 export const renderBlockHtml = (block: Pick<TextBlock, "id" | "text">, final: boolean): string =>
   renderBlockParts(block, final).join("");
 
-/** Finished blocks render once per block object (`finished`) and are memoised through `memo`. The
- *  host's children are kept by block while text streams (`syncBlocks`): only the last block's node
- *  is replaced at each pass, so a table or code block above it is never rebuilt. */
-export const AssistantText = memo(function AssistantText({ block }: { block: TextBlock }) {
-  const parts = useMemo(() => renderBlockParts(block, block.final), [block]);
+/** The host of rendered agent Markdown (the parts of `renderAgentMarkdownBlocks`, sanitised):
+ *  its children are kept by block (`syncBlocks`), and it gets what every rendered Markdown of
+ *  the transcript shares (`useMarkdownHost`: links, the source a selection copies, code copy
+ *  buttons). The one host of assistant text and of a sub-agent's report. */
+export function MarkdownParts({
+  parts,
+  source,
+  className,
+  attrs,
+}: {
+  parts: readonly string[];
+  source: string;
+  className: string;
+  attrs?: Record<string, string | boolean | undefined>;
+}) {
   const host = useRef<HTMLDivElement>(null);
   // before `useMarkdownHost`, which looks for the code blocks this puts in
   useLayoutEffect(() => {
     if (host.current) syncBlocks(host.current, parts);
   }, [parts]);
-  const buttons = useMarkdownHost(host, block.text, parts);
+  const buttons = useMarkdownHost(host, source, parts);
   return (
     <>
-      <div
-        ref={host}
-        data-agent-text
-        data-streaming={!block.final || undefined}
-        className="agent-markdown px-1 text-[14px] leading-relaxed text-text-primary"
-      />
+      <div ref={host} {...attrs} className={className} />
       {buttons}
     </>
+  );
+}
+
+/** Finished blocks render once per block object (`finished`) and are memoised through `memo`. The
+ *  host's children are kept by block while text streams (`syncBlocks`): only the last block's node
+ *  is replaced at each pass, so a table or code block above it is never rebuilt. */
+export const AssistantText = memo(function AssistantText({ block }: { block: TextBlock }) {
+  const parts = useMemo(() => renderBlockParts(block, block.final), [block]);
+  return (
+    <MarkdownParts
+      parts={parts}
+      source={block.text}
+      attrs={{ "data-agent-text": true, "data-streaming": !block.final || undefined }}
+      className="agent-markdown px-1 text-[14px] leading-relaxed text-text-primary"
+    />
   );
 });

@@ -87,7 +87,7 @@ describe("a sub-agent card", () => {
   it("shows the final answer as the summary and not twice inside", async () => {
     await mount(finished());
     const ex = card("toolu_ex");
-    expect($("[data-agent-subagent-summary]", ex)!.textContent).toBe(
+    expect($("[data-agent-subagent-summary]", ex)!.textContent!.trim()).toBe(
       "Found 2 notes: Plan.md and Pricing.md.",
     );
     act(() => headerOf(ex).click());

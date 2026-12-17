@@ -939,6 +939,71 @@ fn a_report_that_arrives_after_the_end_is_added_once() {
     assert!(s.map(&synthetic).tasks.is_empty());
 }
 
+/// The `(state, report)` of every `subagent-status` the pane gets.
+fn statuses(events: &[AgentEvent]) -> Vec<(SubagentRunStatus, Option<String>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::SubagentStatus { status, report, .. } => Some((*status, report.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A background run (the real capture `subagent`): its report, from the synthetic inbox item,
+/// reaches the pane as the `report` of its `subagent-status`, the one source the card reads.
+#[test]
+fn a_background_runs_report_reaches_the_pane_as_its_status_report() {
+    let r = run("subagent");
+    assert_eq!(
+        statuses(&r.events),
+        [
+            (SubagentRunStatus::Running, None),
+            (
+                SubagentRunStatus::Completed,
+                Some("The first heading in notes.md is **# Pets**.".into())
+            )
+        ]
+    );
+}
+
+/// A run whose launch call returns only once the child is done (the shape of a foreground run;
+/// NOT captured: opencode 2.4.0 returns every launch at once, in the background, so these events
+/// are hand-made): the report still comes from the synthetic inbox item, and the launch result
+/// after it adds nothing.
+#[test]
+fn a_run_whose_launch_returns_after_its_end_reaches_the_pane_with_its_report() {
+    let events = [
+        started("ses_p", "c1", "subagent"),
+        created("ses_c", Some("ses_p")),
+        launch_progress("ses_p", "c1", "ses_c"),
+        ev(
+            "experimental.job.updated",
+            json!({"info": {"kind": "subagent", "id": "ses_c", "sessionID": "ses_p", "childSessionID": "ses_c", "status": "completed"}}),
+        ),
+        ev(
+            "session.inbox.enqueued",
+            json!({"sessionID": "ses_p", "inboxID": "msg_s", "item": {"type": "synthetic", "delivery": "steer",
+                "payload": {"text": "<background-result kind=\"subagent\" state=\"completed\">\n## Found\n- one\n</background-result>",
+                            "metadata": {"source": "subagent", "childID": "ses_c", "state": "completed"}}}}),
+        ),
+        ev(
+            "session.tool.success",
+            json!({"sessionID": "ses_p", "assistantMessageID": "m1", "id": "c1",
+                "content": [{"type": "text", "text": "## Found\n- one"}]}),
+        ),
+    ];
+    let r = run_events(&events, "ses_p");
+    assert_eq!(
+        statuses(&r.events),
+        [
+            (SubagentRunStatus::Running, None),
+            (SubagentRunStatus::Completed, None),
+            (SubagentRunStatus::Completed, Some("## Found\n- one".into())),
+        ]
+    );
+}
+
 #[test]
 fn an_unreadable_event_is_a_content_free_protocol_error() {
     let mut s = MapState::new("ses_p");

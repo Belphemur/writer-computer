@@ -261,7 +261,7 @@ describe("the tray and the transcript read the same state", () => {
       ),
     );
     expect($$("[data-agent-subagent]")).toHaveLength(2);
-    expect($("[data-agent-subagent-summary]")!.textContent).toBe(
+    expect($("[data-agent-subagent-summary]")!.textContent!.trim()).toBe(
       "Found 2 notes: Plan.md and Pricing.md.",
     );
     expect(lines().map((l) => l.getAttribute("data-state"))).toEqual(["done", "done"]);
