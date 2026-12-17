@@ -16,6 +16,7 @@
 - Agent pane: opening a saved chat no longer drops an empty tab that is still waiting for its branch summary.
 - Agent projects: a folder, tag or property source now shows the agent its most recently changed files first, each with its date, and lists every kind of file the vault shows (bases, PDFs, drawings, images, code), not only notes. Tag and property sources now reach the chat itself, as the project's "Preview manifest" already showed them; a note source finds its note by exact name; files hidden by `.gitignore` are left out; a linked folder says it is not followed. The list is built once when the chat starts.
 - Agent pane: a question whose options have a preview no longer jumps under the pointer. The preview follows the option you pick (or move to with the keyboard), not the one the pointer is over, its box keeps one size, and a caption says which option it belongs to.
+- Agent pane: a sub-agent's final report now shows as a card at the top of its block, in the transcript and in the tray, with its Markdown rendered (headings, lists, code, links) instead of two lines of plain text. A long report is clamped with "Show all". The hand-back call that carried the report is no longer listed as a tool row or counted. Works for Claude and OpenCode chats; a saved chat keeps the report up to 16 384 characters.
 
 ## 0.16.0 - 2026-12-15
 

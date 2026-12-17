@@ -87,6 +87,7 @@ The implementer searches before writing and reuses what exists; each fact below 
 ### Non-goals
 
 - No change to the tray above the composer, to the start line, or to the lifecycle rules of the 2026-11-18 ADR.
+  - _Note 2026-12-17 (lead's decision in auto mode, for review):_ the tray is changed after all. The maintainer's screenshot was a tray line, and the request is to see the result directly. An open tray line's body starts with the same report component (`SubagentReport`, same clamp and "Show all"), above its rows, and its rows follow the same hand-back rule. A closed tray line is unchanged.
 - No change to what the main agent receives.
 - The card does not show a running sub-agent's partial text.
 - No export or "open in a tab" for a report.
@@ -135,3 +136,4 @@ The implementer searches before writing and reuses what exists; each fact below 
 
 - Accepted by the maintainer on 2026-12-16, with the engineering philosophy applied (section 5). Decided with them the same day: the card is clamped with "Show all"; the note keeps the whole report up to a cap; the hand-back row is hidden.
 - Related: ADR [`2026-11-18-track-sub-agent-lifecycle-…`](2026-11-18-track-sub-agent-lifecycle-from-the-clis-completion-signal-and-show-running-sub-agents-in-a-tray-above-the-composer.md) (lifecycle and the result card), ADR [`2026-11-23-add-opencode-as-an-agent-backend-…`](2026-11-23-add-opencode-as-an-agent-backend-driven-through-its-v2-server.md), spec `SPECs/native-agent-spec.md`.
+- 2026-12-17, from the review: where this record says the report is "the first that exists" among the hand-back, the completion signal and a foreground result, the rule as built is the first that arrives (normally the hand-back's; in every real capture the texts are identical). A delivered hand-back row is hidden only when the run has a report to show. The cap counts characters (code points), and a cut report ends with "…".

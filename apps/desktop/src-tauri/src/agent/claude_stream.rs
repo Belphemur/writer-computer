@@ -1838,7 +1838,8 @@ mod tests {
 
     /// A resume call's run (the CLI starts the task of the ended run again for it; the steps still
     /// name the first launch call as their parent): it is the resume call's own, `running` before
-    /// its first step, its steps are its children, and its report is its result.
+    /// its first step, its steps are its children, and it ends once, with the report its hand-back
+    /// carried when `reported` (the completion signal after it adds nothing).
     fn assert_resumed_run(
         events: &[AgentEvent],
         first: &str,
@@ -1854,13 +1855,10 @@ mod tests {
                 .map(|(_, s, r)| (s, r.is_some()))
                 .collect()
         };
-        // the first run ended once and says nothing more
-        let mut ended = vec![(Running, false), (Completed, false)];
-        if reported {
-            ended.push((Completed, true));
-        }
-        assert_eq!(of(first).len(), if reported { 3 } else { 2 });
-        // the resumed one: running, ended, then its own report
+        // each run ends once, with its hand-back's report, and says nothing more
+        let ended = vec![(Running, false), (Completed, reported)];
+        assert_eq!(of(first), ended);
+        // the resumed one: running, then ended with its own report
         assert_eq!(of(resume), ended);
         // who it is comes first
         let pos = |f: &dyn Fn(&AgentEvent) -> bool| events.iter().position(f).unwrap();
@@ -1946,7 +1944,7 @@ mod tests {
             &["toolu_05", "toolu_06"],
             true,
         );
-        // the report is the sub-agent's own, from the notification
+        // the report is the sub-agent's own, from its hand-back (the notification carries the same)
         let report = events.iter().rev().find_map(|e| match e {
             AgentEvent::SubagentStatus {
                 tool_call_id,

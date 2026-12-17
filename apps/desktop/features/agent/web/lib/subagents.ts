@@ -14,6 +14,7 @@
  */
 import { roleLabelOf, roleOf } from "./agent-roles";
 import {
+  isHandback,
   readsFile,
   toolKind,
   toolLabel,
@@ -96,11 +97,34 @@ export const subagentModel = (run: SubagentSegmentData): string | null =>
 export const subagentWaiting = (run: SubagentSegmentData): boolean =>
   run.children.some((b) => b.kind === "tool" && b.status === "waiting");
 
+/** A block the run's rows list and its counts count: every block but a hand-back call that
+ *  delivered while the run has a report to show in its place (`reported`: the card at the top of
+ *  the block, an earlier run's at its divider). A hand-back that failed, was rejected or still
+ *  runs delivered nothing yet, and one of a run with no report is its only trace: both listed.
+ *  The one rule of the rows (the card, the tray) and the counts. */
+export const isListed = (b: Block, reported: boolean): boolean =>
+  !(reported && b.kind === "tool" && b.status === "ok" && isHandback(b));
+
+/** The blocks of a run (or a part of one) that its rows list ([`isListed`]), given the `reports`
+ *  shown with them; less a text block that is one of those reports (the sub-agent's closing text
+ *  is its report: not shown twice). */
+export function listedBlocks(blocks: readonly Block[], reports: readonly string[]): Block[] {
+  const shown = new Set(reports.map((r) => r.trim()).filter(Boolean));
+  const reported = shown.size > 0;
+  return blocks.filter(
+    (b) => isListed(b, reported) && !(b.kind === "text" && shown.has(b.text.trim())),
+  );
+}
+
 export type SubagentCounts = { toolCalls: number; filesRead: number; edits: number };
 
-/** Tool calls the sub-agent made, distinct files it read, edit-kind calls. */
-export function subagentCounts(children: readonly Block[]): SubagentCounts {
-  const tools = children.filter((b): b is ToolBlock => b.kind === "tool");
+/** Tool calls the sub-agent made, distinct files it read, edit-kind calls; the listed ones only
+ *  ([`listedBlocks`], with the `reports` shown beside them). */
+export function subagentCounts(
+  children: readonly Block[],
+  reports: readonly string[] = [],
+): SubagentCounts {
+  const tools = listedBlocks(children, reports).filter((b): b is ToolBlock => b.kind === "tool");
   const read = new Set<string>();
   for (const t of tools) {
     if (!readsFile(t)) continue;
@@ -140,8 +164,38 @@ export function subagentTask(run: SubagentSegmentData): string {
   );
 }
 
-/** The run's final report: what the CLI's completion carried (or the foreground result), else
- *  what the chat note kept, else the sub-agent's own closing text. Never a launch's result text. */
+/** The longest report a run keeps (the latest run's and each earlier run's), in the chat note and
+ *  in the live chat alike, so a reopened chat reads like the live one. Counted in characters
+ *  (code points, `Array.from`), so a cut never splits an emoji. */
+export const MAX_SUBAGENT_SUMMARY_CHARS = 16 * 1024;
+
+/** The characters of a report past the cap, or null when it fits (a string no longer than the cap
+ *  in UTF-16 units fits without counting). The one measure of [`keptReport`] and [`reportCut`]. */
+const overCap = (report: string): string[] | null => {
+  if (report.length <= MAX_SUBAGENT_SUMMARY_CHARS) return null;
+  const chars = Array.from(report);
+  return chars.length > MAX_SUBAGENT_SUMMARY_CHARS ? chars : null;
+};
+
+/** A report as a run keeps it: whole up to [`MAX_SUBAGENT_SUMMARY_CHARS`] characters; a longer
+ *  one cut there and ended with "…", so a cut report is one character longer than any whole one
+ *  ([`reportCut`]). */
+export function keptReport(report: string): string {
+  const chars = overCap(report);
+  return chars ? `${chars.slice(0, MAX_SUBAGENT_SUMMARY_CHARS).join("")}…` : report;
+}
+
+/** Whether a kept report was cut ([`keptReport`]): it is over the cap, by the same measure. */
+export const reportCut = (report: string | undefined): boolean =>
+  report !== undefined && overCap(report) !== null;
+
+/** The cut mark's words, from the cap. */
+export const REPORT_CUT_TEXT = `Report cut at ${MAX_SUBAGENT_SUMMARY_CHARS / 1024} KiB`;
+
+/** The run's final report, the one reader of it: the `report` of its `subagent-status` (decided
+ *  in Rust: the hand-back's, else the completion signal's, else a foreground launch's result),
+ *  else what the chat note kept, else the sub-agent's own closing text. Never read from a tool
+ *  row. */
 export function subagentSummary(run: SubagentSegmentData): string {
   if (run.meta?.summary?.trim()) return run.meta.summary.trim();
   for (let i = run.children.length - 1; i >= 0; i--) {

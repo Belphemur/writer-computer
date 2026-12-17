@@ -1,4 +1,4 @@
-import { Fragment, useId, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNow } from "@features/agent/web/hooks/use-now";
 import { scrollIntoScroller } from "@/lib/scroll-into";
 import {
@@ -8,9 +8,11 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { segmentBlocks, formatDuration, type Segment } from "@features/agent/web/lib/timeline";
-import { setMarkdownSource } from "@features/agent/web/lib/selection-markdown";
 import { shortModelName } from "@features/agent/web/lib/model-label";
 import {
+  listedBlocks,
+  REPORT_CUT_TEXT,
+  reportCut,
   subagentCounts,
   subagentElapsed,
   subagentIcon,
@@ -24,10 +26,11 @@ import {
   type SubagentSegmentData,
   type SubagentState,
 } from "@features/agent/web/lib/subagents";
+import type { SubagentResume } from "@features/agent/web/lib/transcript";
 import { readChatTurns } from "@features/agent/web/hooks/use-agent";
 import { Ico } from "./agent-icon";
 import { mountTurn } from "./transcript-window-registry";
-import { AssistantText } from "./assistant-text";
+import { AssistantText, MarkdownParts, renderFinishedParts } from "./assistant-text";
 import { roleIcon } from "./role-icons";
 import { QuestionCard } from "./question-card";
 import { TimelineGroup } from "./timeline-group";
@@ -114,33 +117,105 @@ function SubagentRun({ run }: { run: SubagentSegmentData }) {
   );
 }
 
-/** A sub-agent's report: Markdown shown as written, a selection of it copies its own text. The one
- *  rendering of a run's report, its summary and an earlier run's alike. */
-function ReportText({
+/** The line height of a report (`leading-relaxed`), for its clamp in lines. */
+const REPORT_LINE_EM = 1.625;
+
+/** The fade at the foot of a clamped report (a mask, so it needs no background colour). */
+const CLAMP_FADE = "linear-gradient(to bottom, black calc(100% - 2.5em), transparent)";
+
+/**
+ * A sub-agent's report (spec "Sub-agent tray", ADR 2026-12-16 "Show a sub-agent's report as a
+ * rendered card ..."): its Markdown rendered by the transcript's one renderer and host (the path
+ * of `AssistantText`; a selection copies the source), clamped to about 12 lines by a max height
+ * with a fade (never a scroller of its own) and a "Show all" / "Show less" toggle of its own, and
+ * the cut mark when the run kept only the cap of it. The one rendering of a run's report: the
+ * card at the top of the block, an earlier run's at its divider and the tray line's.
+ */
+export function SubagentReport({
   text,
+  owner,
+  cut,
+  lines = 12,
   dataAttr,
   className,
   id,
 }: {
   text: string;
+  /** The object that holds the report (the run's meta, a resume): its rendering is cached by it,
+   *  as `AssistantText`'s is by its block (`renderFinishedParts`). */
+  owner: object;
+  /** The run kept only the first `MAX_SUBAGENT_SUMMARY_CHARS` of it. */
+  cut: boolean;
+  /** How many lines show while clamped. */
+  lines?: number;
   dataAttr: string;
   className: string;
   id?: string;
 }) {
-  const el = useRef<HTMLParagraphElement>(null);
+  const parts = useMemo(() => renderFinishedParts(owner, text), [owner, text]);
+  const clip = useRef<HTMLDivElement>(null);
+  const [all, setAll] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  // measured while clamped: the report is taller than the clamp box (it reflows with the pane)
   useLayoutEffect(() => {
-    if (el.current) setMarkdownSource(el.current, text);
-  }, [text]);
+    const box = clip.current;
+    const host = box?.firstElementChild;
+    if (all || !box || !(host instanceof HTMLElement)) return;
+    const measure = () => setOverflows(host.offsetHeight > box.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [parts, all]);
+  const clamped = overflows && !all;
   return (
-    <p ref={el} id={id} {...{ [dataAttr]: "" }} className={className}>
-      {text}
-    </p>
+    <div id={id} data-agent-subagent-report className={className}>
+      <div
+        ref={clip}
+        data-agent-report-clip
+        data-clamped={clamped || undefined}
+        className={all ? "" : "overflow-clip text-[13px] leading-relaxed"}
+        style={
+          all
+            ? undefined
+            : {
+                maxHeight: `${lines * REPORT_LINE_EM}em`,
+                ...(clamped ? { maskImage: CLAMP_FADE, WebkitMaskImage: CLAMP_FADE } : {}),
+              }
+        }
+      >
+        <MarkdownParts
+          parts={parts}
+          source={text}
+          attrs={{ [dataAttr]: "" }}
+          className="agent-markdown text-[13px] leading-relaxed text-text-secondary"
+        />
+      </div>
+      {(cut || overflows) && (
+        <div className="flex items-center gap-2 pt-0.5 text-[11px] text-text-muted">
+          {overflows && (
+            <button
+              type="button"
+              data-agent-report-toggle
+              aria-expanded={all}
+              onClick={() => setAll(!all)}
+              className="rounded-md hover:text-text-primary"
+            >
+              {all ? "Show less" : "Show all"}
+            </button>
+          )}
+          {cut && <span data-agent-report-cut>{REPORT_CUT_TEXT}</span>}
+        </div>
+      )}
+    </div>
   );
 }
 
 /** Where a run was resumed (the orchestrator sent it a message): a quiet line in its call list. The
  *  report of the run before stays readable here. */
-function ResumedDivider({ report }: { report?: string }) {
+function ResumedDivider({ resume }: { resume: SubagentResume }) {
+  const report = resume.report;
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   return (
@@ -164,11 +239,13 @@ function ResumedDivider({ report }: { report?: string }) {
         <span aria-hidden className="h-px flex-1 bg-[var(--line-subtler)]" />
       </div>
       {report && open && (
-        <ReportText
+        <SubagentReport
           id={bodyId}
           text={report}
+          owner={resume}
+          cut={reportCut(report)}
           dataAttr="data-agent-subagent-earlier-report"
-          className="px-1 text-[12.5px] whitespace-pre-wrap text-text-secondary"
+          className="px-1"
         />
       )}
     </div>
@@ -189,21 +266,22 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
   // a running card (a resumed run) shows its live, summed time
   const now = useNow(running);
   const elapsed = subagentElapsed(run, now);
-  const counts = subagentCounts(run.children);
   const label = subagentLabel(run);
   const task = subagentTask(run);
   // the report of the latest run; while it works again the earlier ones are at their dividers
   const summary = running ? "" : subagentSummary(run);
   const model = subagentModel(run);
-  // the sub-agent's closing text is the summary: not shown twice
-  // and so is an earlier run's report: it is readable at its divider
-  const shown = new Set([summary, ...(run.meta?.resumes ?? []).map((r) => r.report?.trim() ?? "")]);
-  shown.delete("");
-  const parts = runParts({
-    ...run,
-    children: run.children.filter((b) => !(b.kind === "text" && shown.has(b.text.trim()))),
-  });
-  const empty = parts.every((p) => p.blocks.length === 0);
+  // the reports shown with the rows: the summary and each earlier run's at its divider
+  const shown = [summary, ...(run.meta?.resumes ?? []).map((r) => r.report ?? "")];
+  const counts = subagentCounts(run.children, shown);
+  // cut at the restarts first (`resumes[].at` counts every block), then each part's listed rows
+  const parts = runParts(run).map((part) => ({
+    ...part,
+    blocks: listedBlocks(part.blocks, shown),
+  }));
+  // nothing to open onto: no rows and no divider (a run that only handed back says nothing more
+  // under its report; one with no report says so)
+  const empty = parts.every((p) => p.blocks.length === 0 && !p.resume);
   return (
     <section
       data-agent-subagent={run.id}
@@ -268,21 +346,25 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
           {plural(counts.edits, "edit", "edits")}
         </span>
       </button>
+      {/* the report: the first thing under the header, open or closed */}
       {summary && (
-        <ReportText
+        <SubagentReport
           text={summary}
+          owner={run.meta ?? run.launch}
+          cut={reportCut(run.meta?.summary)}
           dataAttr="data-agent-subagent-summary"
-          className={`px-2 pb-1.5 text-[12.5px] whitespace-pre-wrap text-text-secondary ${open ? "" : "line-clamp-2"}`}
+          className="px-2 pb-1.5"
         />
       )}
-      {open && (
+      {/* a run that did nothing but hand its report back has nothing more to open onto */}
+      {open && !(empty && summary) && (
         <div id={bodyId} className="space-y-1 border-t border-[var(--line-subtler)] px-2 py-1.5">
           {empty ? (
             <p className="text-[12px] text-text-muted">No activity recorded.</p>
           ) : (
             parts.map((part, i) => (
               <Fragment key={i}>
-                {part.resume && <ResumedDivider report={part.resume.report} />}
+                {part.resume && <ResumedDivider resume={part.resume} />}
                 <SegmentList segments={segmentBlocks(part.blocks)} running={false} />
               </Fragment>
             ))
