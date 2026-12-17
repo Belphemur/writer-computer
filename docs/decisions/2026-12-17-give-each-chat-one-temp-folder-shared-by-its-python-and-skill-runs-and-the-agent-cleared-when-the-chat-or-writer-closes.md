@@ -64,7 +64,7 @@ This supersedes point 3 of ADR 2026-12-10 for a run that belongs to a chat. A ru
 
 ### 3. For the agent
 
-- The backend is launched with the folder as an extra working folder, through its descriptor: Claude `--add-dir` (the existing `Spawn.add_dirs`), OpenCode its equivalent. The agent's own file tools and shell read and write it without a prompt. Shared code names no backend.
+- The backend is launched with the folder as an extra working folder, through its descriptor: Claude `--add-dir` (the existing `add_dirs`, built in `agent/session.rs` for a project folder today). OpenCode has no `add_dirs` reader today: its backend allows the folder through its own configuration (the permission rules it writes in `features/opencode/rust/config.rs` / `modes.rs`, checked against `contract/openapi-2.4.0.json`), so its file tools and shell reach the folder without a prompt; if the 2.4.0 server offers no way to do that without a prompt, the engineer stops and reports it instead of weakening another rule. The agent's own file tools and shell read and write it without a prompt. Shared code names no backend.
 - Writer's own gates treat it as the chat's: the shell rules do not ask for a path inside it.
 - The agent is told once, in the chat's Writer block: the path, that it is shared with `run_python` and `skill_run` as their temp, and that it is deleted when the chat closes, so anything to keep goes into the vault. The `files=` and skill texts say the same in one sentence (one wording, the bundle version bumped).
 
@@ -103,9 +103,9 @@ No second temp scheme: the per-run temp stays the same code with a different fol
 
 - **Affected paths**
   - `apps/desktop/src-tauri/src/pysandbox/`: a new module for the chat temp folder (make, delete, sweep, measure); `stage.rs` (`sweep_old_boots`); `mod.rs` (`Request` carries the folder, `None` for no chat, the validator and a staged root); `run.rs` (temp variables, the size check, the `/tmp` hint beside `PATHS_HINT`); `policy.rs` (seatbelt and bubblewrap entries; the tmpfs only when there is no chat folder).
-  - `apps/desktop/src-tauri/src/agent/runner.rs` (the session owns the folder: made at start, kept across process restarts, deleted in `close` / `shutdown`), `backend.rs` and `transport.rs` (the extra folder at launch), `ipc/host.rs` (`ChatHandle`), `writer_prompt.rs` (the sentence), `close.rs` only if a new step is needed.
+  - `apps/desktop/src-tauri/src/agent/session.rs` (where a chat's launch is assembled and `add_dirs` is built) and `runner.rs` (`Session::close` / `shutdown`): the folder's owner is the object that lives as long as the chat is open in this app run, not the process; the engineer names it in the report. `backend.rs` and `transport.rs` (the extra folder at launch), `ipc/host.rs` (`ChatHandle`), `writer_prompt.rs` (the sentence), `close.rs` only if a new step is needed.
   - `apps/desktop/features/opencode/rust/` (its launch takes the extra folder), `features/python/rust/{ipc,cli}.rs` and `features/skills/rust/ipc.rs` (pass the folder for a chat's call), the `writer-python` and `writer-skills` skills, `managed_skills/bundle.rs` (version).
-  - Shell rules: where Writer's shell gate decides a path is the chat's own.
+  - Shell rules: `agent/shell_readonly.rs` (and the Code Mode pre-gate) treat a path inside the chat's temp folder as the chat's own, by the folder the session holds, never by a path pattern.
   - Specs: `SPECs/agent-python-sandbox-spec.md` ("a /tmp per run" becomes this), `SPECs/native-agent-spec.md`, `SPECs/opencode-backend-spec.md`, `SPECs/agent-skills-spec.md`. A dated note in ADR 2026-12-10 pointing here.
 - **Patterns to follow:** `stage::boot_dir` and the sweeps; the way `agent_results` travels from the chat to the request; `Spawn.add_dirs`; the close path's budget; one sentence constant for agent texts.
 - **Patterns to avoid:** the folder from a call's arguments; the chat id in a path; a backend name in shared code; a second sweep or delete routine; logging file names; deleting through a link (delete the folder Writer made, no follow).
