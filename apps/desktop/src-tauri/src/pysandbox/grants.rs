@@ -142,6 +142,10 @@ pub struct Grant {
     /// What is inside the folder and hidden from the run: files that hold keys, and login-token
     /// folders reached through a parent (see [`Hidden`]). Empty for a file.
     pub hidden: Vec<Hidden>,
+    /// The chat's saved tool results ([`Resolver::results_reach`]): bound read-only with no
+    /// approval and never counted for the unix-socket filter (a reach that held a socket at the
+    /// look is left out). Every grant of a line is `false`.
+    pub reach: bool,
 }
 
 /// One thing inside a granted folder the run does not see: a macOS deny rule, a bubblewrap
@@ -1315,6 +1319,7 @@ impl Resolver {
             has_socket,
             file,
             hidden,
+            reach: false,
         })
     }
 
@@ -1368,6 +1373,7 @@ impl Resolver {
             has_socket: false,
             file,
             hidden: Vec::new(),
+            reach: false,
         })
     }
 
@@ -1533,6 +1539,7 @@ impl Resolver {
             // never approved, so never allowed sockets, whatever the user chose for the folder
             .map(|g| Grant {
                 sockets: false,
+                reach: true,
                 ..g
             }),
         )

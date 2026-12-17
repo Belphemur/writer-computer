@@ -218,19 +218,16 @@ fn resolve_grants(
 }
 
 /// The reach as this run can have it: it never refuses a run, so what the sandbox cannot honour for
-/// it leaves it out, and the second value says why (in the answer). Landlock cannot hide what it
-/// holds that has keys; a socket in it beside a folder allowed sockets is a mix Linux cannot make
-/// safe for the run (`grants::check_socket_mix`), so it is left out on every system, never the
-/// user's grant.
-pub(super) fn fit_reach(
-    sandbox: &dyn Sandbox,
-    grants: &[Grant],
-    reach: Grant,
-) -> (Option<Grant>, Option<String>) {
-    let why = if !reach.hidden.is_empty() && sandbox.name() == "landlock" {
+/// it leaves it out, and the second value says why (in the answer). A sandbox that cannot hide
+/// ([`Sandbox::can_hide`]) cannot keep what it holds that has keys from the script; a socket in it
+/// at the look could be connected to, and the reach must not turn on the unix-socket filter for a
+/// run that asks nothing, so it is left out wherever it is (a socket made there after the look is
+/// the known limit).
+pub(super) fn fit_reach(sandbox: &dyn Sandbox, reach: Grant) -> (Option<Grant>, Option<String>) {
+    let why = if !reach.hidden.is_empty() && !sandbox.can_hide() {
         Some("this machine's sandbox cannot hide the keys they may hold (install bubblewrap)")
-    } else if reach.has_socket && grants.iter().any(|g| g.sockets) {
-        Some("they hold a socket and another folder of this run is allowed sockets")
+    } else if reach.has_socket {
+        Some("they hold a unix socket")
     } else {
         None
     };
@@ -368,6 +365,7 @@ fn mount_grant(m: &stage::Mount) -> Grant {
         has_socket: false,
         file: m.file,
         hidden: m.hidden.clone(),
+        reach: false,
     }
 }
 
@@ -813,14 +811,16 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // the chat's saved tool results, read-only and asked of no one: one this run cannot read is
     // said in the answer, never a refused run
     let (reach, reach_refused) = match reach {
-        Some(Ok(g)) => fit_reach(ctx.sandbox, &grants, g),
+        Some(Ok(g)) => fit_reach(ctx.sandbox, g),
         Some(Err(why)) => (None, Some(why)),
         None => (None, None),
     };
     let mut folders = grants::folders(&grants);
-    // a run that can send data out (the network, a secret) and reads the whole vault says so on its
-    // card and in its approval key (ADR 2026-12-11, 6): an approval given without it never covers it
-    if layered && (ctx.settings.network || !req.secrets.is_empty()) {
+    // a run that can send data out (the network, a secret) says what it reads on its card: the whole
+    // vault in its approval key too (ADR 2026-12-11, 6: an approval given without it never covers
+    // it), the chat's saved tool results as one row in nothing approved (decided 2026-12-17)
+    let sends_out = ctx.settings.network || !req.secrets.is_empty();
+    if layered && sends_out {
         folders.push(grants::whole_vault_folder());
         folders.sort_by_key(grants::Folder::key);
     }
@@ -1001,7 +1001,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 requirements: &requirements,
                 files: &staged,
                 timeout_secs: req.timeout.as_secs(),
-                reads_results: reach.is_some() && ctx.settings.network,
+                reads_results: reach.is_some() && sends_out,
             })
             .map_err(Error::Denied)?;
         (values, approver.read_only(), approver.sockets())
