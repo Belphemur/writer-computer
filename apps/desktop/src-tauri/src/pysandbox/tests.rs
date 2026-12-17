@@ -192,6 +192,7 @@ fn request(code: &str) -> Request {
         secrets: vec![],
         ignored_vault_lines: Vec::new(),
         staged_root: None,
+        timeout_raise: None,
     }
 }
 
@@ -1984,7 +1985,10 @@ mod fake {
         )
         .unwrap();
         assert!(r.timed_out && !r.succeeded());
-        assert!(r.render().starts_with("timed out after 1 s"));
+        assert!(r
+            .render()
+            .starts_with("timed out after 1 s and was stopped"));
+        assert!(r.render().contains("timeout="), "{}", r.render());
         // no vault grant was asked for: no "vault writes" line, however the run ended
         assert!(r.writes.is_none() && !r.render().contains("vault writes"));
         assert!(t.elapsed() < Duration::from_secs(15));

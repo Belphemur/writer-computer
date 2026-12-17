@@ -290,9 +290,17 @@ pub(crate) const CODE: ParamSpec = reqs(
     "the script: a whole program, print what you need to see",
 );
 /// How long such a program may run (`pysandbox::parse_timeout`, the one parser of it).
+/// The numbers are the constants' own (`pysandbox::DEFAULT_TIMEOUT_SECS`, `MAX_TIMEOUT_SECS`).
 pub(crate) const TIMEOUT: ParamSpec = p(
     "timeout",
-    "seconds the script may run, default 30, at most 300",
+    concat!(
+        "seconds the script may run, default ",
+        crate::default_timeout_secs!(),
+        ", at most ",
+        crate::max_timeout_secs!(),
+        ". ",
+        "From the shell, a run that would outlast the shell command's own time limit goes on in Writer and its output comes in a message; with no Writer app to take it, the run is cut at that limit."
+    ),
 );
 pub(crate) const FILE: ParamSpec = p(
     "file",

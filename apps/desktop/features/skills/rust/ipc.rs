@@ -283,7 +283,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     // the change the call asks for, resolved once (a script runs once): every pass below and the
     // late continuation plan this same update, and the plan's digest of the disk catches a change
     // made meanwhile
-    let asked = match asked_of(&call, &handle.id(), &budget).await? {
+    let asked = match asked_of(&call, handle.as_ref(), &budget).await? {
         Ok(asked) => asked,
         Err(said_instead) => return Ok(said_instead),
     };
@@ -337,7 +337,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
                     if wrote.is_err() {
                         review::global().spend(&review_id);
                     }
-                    late_write_text(&tool, &name, wrote)
+                    Some(late_write_text(&tool, &name, wrote))
                 },
             );
             Ok(json!({ "outcome": first }))
@@ -360,9 +360,11 @@ struct Asked {
 /// the call's answer when there is nothing to review (a script that failed or changed nothing).
 async fn asked_of(
     call: &Call,
-    chat: &str,
+    handle: &dyn ChatHandle,
     budget: &crate::ipc::Budget,
 ) -> Result<Result<Arc<Asked>, Value>, IpcError> {
+    let chat_id = handle.id();
+    let chat = chat_id.as_str();
     let args = args_of(call, &write_arg_names())?;
     let tool = args
         .get("tool")
@@ -418,7 +420,7 @@ async fn asked_of(
                     return Ok(Ok(earlier));
                 }
             }
-            run_update_script(call, root, update, code, timeout, key).await
+            run_update_script(call, handle.run_token(), root, update, code, timeout, key).await
         }
     }
 }
@@ -478,8 +480,10 @@ fn earlier_script(key: &str, root: &Path, chat: &str) -> Option<Arc<Asked>> {
 /// or unreadable skill runs nothing), its files staged as the run's root, the script run by
 /// `run_python`'s run with nothing else (offline, no secrets, no folders, no vault), and what it
 /// left turned into the update (`skills_script`). A run that fails or times out answers its report.
+#[allow(clippy::too_many_arguments)] // the call's flat context, one line each
 async fn run_update_script(
     call: &Call,
+    runs: Option<crate::features::scope::CancelToken>,
     root: PathBuf,
     update: crate::skills_store::Update,
     code: String,
@@ -512,6 +516,8 @@ async fn run_update_script(
             network: false,
             approver: None,
             ask: false,
+            // stopped with the chat that asked
+            chat: runs,
         },
     )
     .await?;
@@ -623,7 +629,8 @@ fn write(
 /// A script that is not approved opens a review the call WAITS on (ADR 2026-12-02, addendum D8):
 /// approved during the wait, the run happens in this same call and its report is the answer.
 async fn run(call: Call) -> Result<Value, IpcError> {
-    call.only_args(&["chat", "skill", "script", "args", "place", "files"])?;
+    // the tool's declared parameters and the chat: a run's time is its skill's, never the call's
+    call.only_args(&[&["chat"][..], super::cli::RUN_KEYS].concat())?;
     let run = RunArgs::parse(&call.args).map_err(refused)?;
     let root = call.vault()?.root.clone();
     let host = call.host.clone();
@@ -689,6 +696,7 @@ pub(crate) async fn run_checked(
                             RunDecision::Approved(approved) => {
                                 if !leaves_room(
                                     budget.left(),
+                                    approved.timeout,
                                     false,
                                     app_run::may_install(&approved.code, ""),
                                 ) {
@@ -748,6 +756,7 @@ pub(crate) async fn run_checked(
                 if !via_card
                     && !leaves_room(
                         budget.left(),
+                        approved.timeout,
                         may_ask_keep(&approved),
                         app_run::may_install(&approved.code, ""),
                     )
@@ -784,14 +793,12 @@ pub(crate) async fn run_checked(
     outcome
 }
 
-/// How long a skill's run may take: the one timeout its request is given and its room is judged on.
-const SKILL_RUN_TIMEOUT: Duration = Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS);
-
 /// Can an approved run go inside what its call has `left` (`None`: no limit): the run's worst
-/// case, with the install allowance when its script may install dependencies (`has_deps`), plus
-/// the floor of a "Keep these changes?" card when it may ask one (`may_ask`).
-fn leaves_room(left: Option<Duration>, may_ask: bool, has_deps: bool) -> bool {
-    let need = app_run::worst_case(SKILL_RUN_TIMEOUT, has_deps)
+/// case for its `timeout` (the skill's, `Approved::timeout`, the one its request is given), with
+/// the install allowance when its script may install dependencies (`has_deps`), plus the floor of
+/// a "Keep these changes?" card when it may ask one (`may_ask`).
+fn leaves_room(left: Option<Duration>, timeout: Duration, may_ask: bool, has_deps: bool) -> bool {
+    let need = app_run::worst_case(timeout, has_deps)
         + if may_ask {
             super::keep::KEEP_FLOOR
         } else {
@@ -845,7 +852,7 @@ async fn late_run_text(
     // the call waited on a card and spends its ticket; `false`: a run its remembered approval
     // covers, decided again as any call is (no card forced)
     owner: bool,
-) -> String {
+) -> Option<String> {
     let skill = run.skill.clone();
     let ran = match decide_run(host.clone(), app, root.clone(), project.clone(), run, handle.clone(), owner).await {
         // nobody waits on this call: the card waits its own bound
@@ -853,18 +860,23 @@ async fn late_run_text(
             execute(&host, root, project, *approved, Some(handle), None).await
         }
         Ok(RunDecision::Review(_)) => {
-            return format!(
+            return Some(format!(
                 "The user approved the run of `{skill}` but it changed and needs a new review: call skill_run again."
-            )
+            ))
         }
         Err(e) => Err(e),
     };
     late_ran_text(&skill, ran)
 }
 
-/// What the agent hears about a late run of `skill`, wherever it was decided.
-fn late_ran_text(skill: &str, ran: Result<Value, IpcError>) -> String {
-    match ran.map(|v| reply_of(&v)) {
+/// What the agent hears about a late run of `skill`, wherever it was decided: nothing for a run
+/// that was stopped (a Stop, the chat's end: Stop stops everything, the maintainer's decision of
+/// 2026-12-17).
+fn late_ran_text(skill: &str, ran: Result<Value, IpcError>) -> Option<String> {
+    if ran.as_ref().is_err_and(app_run::was_stopped) {
+        return None;
+    }
+    Some(match ran.map(|v| reply_of(&v)) {
         Ok(Ok(reply)) => {
             let (ok, text) = reply.rendered();
             format!(
@@ -880,7 +892,7 @@ fn late_ran_text(skill: &str, ran: Result<Value, IpcError>) -> String {
             "The user approved the run of `{skill}` but it did not run: {}",
             e.message
         ),
-    }
+    })
 }
 
 /// What the agent hears when the user approved a skill write after its call had answered "still
@@ -935,11 +947,14 @@ async fn execute(
         allowed: Default::default(),
         args: approved.args.clone(),
         staged_digest: Some(approved.staged.clone()),
-        timeout: SKILL_RUN_TIMEOUT,
+        // the skill's own `metadata.writer-timeout`, read from the SKILL.md bytes it was approved by
+        timeout: approved.timeout,
         secrets: approved.secrets.clone(),
         // the skill's vault lines that were ignored, only to say so in the answer
         ignored_vault_lines: approved.ignored_vault_lines.clone(),
         staged_root: None,
+        // a skill's time is its own, raised by its own parameter
+        timeout_raise: Some(format!("skill_update {}=", super::write::RUN_TIMEOUT)),
     };
     // an approver for secrets (their values) and for the vault's changes (the chat's Changes
     // record): always, where a script has a copy-on-write vault (ADR 2026-12-11), else only for a
@@ -949,6 +964,8 @@ async fn execute(
             crate::pysandbox::grants::root_of(&f.folder) == crate::pysandbox::grants::Root::Vault
                 && f.mode == crate::pysandbox::grants::Mode::ReadWrite
         });
+    // stopped with the chat that asked; a run of no chat keeps going to its own end
+    let runs = chat.as_ref().and_then(|c| c.run_token());
     let approver: Option<Box<dyn Approver + Send>> =
         (!approved.secrets.is_empty() || writes).then(|| {
             Box::new(SkillApprover {
@@ -967,6 +984,7 @@ async fn execute(
             network: approved.online,
             approver,
             ask: false,
+            chat: runs,
         },
     )
     .await?;
@@ -1487,6 +1505,39 @@ pub(crate) mod tests {
                 origin: crate::ipc::peer::testkit::agent_peer().into(),
             };
             std::thread::spawn(move || tauri::async_runtime::block_on((cmd.run)(call)))
+        }
+
+        /// `skills:run` takes the tool's declared parameters and nothing else: a `timeout` is
+        /// refused like any unknown argument, before anything is read or run (a skill's run time
+        /// is its `metadata.writer-timeout`, a reviewed property of the skill).
+        #[test]
+        fn a_run_refuses_a_timeout_like_any_unknown_argument() {
+            let (_d, h, _skill) = script_host(true);
+            let cmd = COMMANDS.iter().find(|c| c.name == "skills:run").unwrap();
+            for (extra, refused) in [("timeout", true), ("nonsense", true)] {
+                let args = json!({
+                    "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY,
+                    "skill": "tool", "script": "scripts/run.py", extra: "120",
+                });
+                let call = Call {
+                    host: h.clone(),
+                    vault: Some(crate::ipc::registry::Vault {
+                        root: h.wait.vault.clone(),
+                        open: true,
+                    }),
+                    args: args.as_object().unwrap().clone(),
+                    command: cmd,
+                    origin: crate::ipc::peer::testkit::agent_peer().into(),
+                };
+                let e = tauri::async_runtime::block_on((cmd.run)(call)).unwrap_err();
+                assert_eq!(
+                    refused,
+                    e.message == format!("unknown argument {extra}"),
+                    "{}",
+                    e.message
+                );
+            }
+            assert!(!crate::features::skills::cli::RUN_KEYS.contains(&"timeout"));
         }
 
         /// [`update_call`] through a copy of `skills:write` whose deadline is `limit`, under that
@@ -2117,24 +2168,48 @@ pub(crate) mod tests {
 
         // ---- "Keep these changes?", asked in the run's own call ------------------------------
 
+        /// The default run time, as a skill without `metadata.writer-timeout` has it.
+        const T: Duration = Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS);
+
         /// A run that may ask needs the card's floor on top of its own worst case: with less left
         /// it takes the late path (it runs after the call, the agent hears it).
         #[test]
         fn a_run_that_may_ask_to_keep_its_data_needs_room_for_the_card() {
-            let run = app_run::worst_case(SKILL_RUN_TIMEOUT, false);
+            let run = app_run::worst_case(T, false);
             let floor = crate::features::skills::keep::KEEP_FLOOR;
-            assert!(leaves_room(None, true, false));
-            assert!(leaves_room(Some(run), false, false));
-            assert!(!leaves_room(Some(run), true, false));
-            assert!(leaves_room(Some(run + floor), true, false));
+            assert!(leaves_room(None, T, true, false));
+            assert!(leaves_room(Some(run), T, false, false));
+            assert!(!leaves_room(Some(run), T, true, false));
+            assert!(leaves_room(Some(run + floor), T, true, false));
             assert!(!leaves_room(
                 Some(run + floor - Duration::from_millis(1)),
+                T,
                 true,
                 false
             ));
             // the shell route's whole budget leaves room at the start
             let shell = crate::ipc::Budget::start(Some(crate::ipc::card_wait::SHELL_TOOL_LIMIT));
-            assert!(leaves_room(shell.left(), true, false));
+            assert!(leaves_room(shell.left(), T, true, false));
+        }
+
+        /// The room is judged on the skill's own run time: a skill that declares the most never fits
+        /// in the shell route's limit (it runs after the call, the agent hears it), and fits a
+        /// route with no limit; one second short of its worst case is not enough.
+        #[test]
+        fn the_room_is_judged_on_the_skills_own_timeout() {
+            let long = Duration::from_secs(crate::pysandbox::MAX_TIMEOUT_SECS);
+            let shell = crate::ipc::Budget::start(Some(crate::ipc::card_wait::SHELL_TOOL_LIMIT));
+            assert!(leaves_room(shell.left(), T, false, false));
+            assert!(!leaves_room(shell.left(), long, false, false));
+            assert!(leaves_room(None, long, true, true));
+            let need = app_run::worst_case(long, true);
+            assert!(leaves_room(Some(need), long, false, true));
+            assert!(!leaves_room(
+                Some(need - Duration::from_secs(1)),
+                long,
+                false,
+                true
+            ));
         }
 
         #[test]
@@ -2148,16 +2223,17 @@ pub(crate) mod tests {
                 ""
             ));
             let install = crate::pysandbox::Limits::default().install_timeout;
-            let run = app_run::worst_case(SKILL_RUN_TIMEOUT, false);
-            assert_eq!(app_run::worst_case(SKILL_RUN_TIMEOUT, true), run + install);
-            assert!(leaves_room(Some(run + install), false, true));
+            let run = app_run::worst_case(T, false);
+            assert_eq!(app_run::worst_case(T, true), run + install);
+            assert!(leaves_room(Some(run + install), T, false, true));
             assert!(!leaves_room(
                 Some(run + install - Duration::from_millis(1)),
+                T,
                 false,
                 true
             ));
             // without dependencies the same time is enough
-            assert!(leaves_room(Some(run), false, false));
+            assert!(leaves_room(Some(run), T, false, false));
         }
 
         fn keep_ask(h: &WaitHost, granted: bool) -> crate::features::skills::keep::DataAsk {
@@ -2641,6 +2717,33 @@ pub(crate) mod tests {
             assert_eq!(o.status, Status::Written);
         }
 
+        /// A continuation with nothing to tell (a late run that was stopped) queues no note.
+        #[test]
+        fn a_late_continuation_with_nothing_to_tell_queues_no_note() {
+            let (_d, h) = fixture(30);
+            let handle: Arc<dyn ChatHandle> = h.chat.clone();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let d = Arc::clone(&done);
+            tauri::async_runtime::block_on(async {
+                crate::ipc::finish_later(
+                    &handle,
+                    None,
+                    || {},
+                    move || async move {
+                        d.store(true, std::sync::atomic::Ordering::SeqCst);
+                        None
+                    },
+                );
+            });
+            let start = Instant::now();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(h.chat.late.lock().unwrap().is_empty());
+        }
+
         /// A review nobody answers: the continuation tells the agent it expired and writes nothing.
         #[test]
         fn a_review_that_expires_unanswered_is_told_and_writes_nothing() {
@@ -2656,7 +2759,7 @@ pub(crate) mod tests {
                     || {},
                     move || async move {
                         r.store(true, std::sync::atomic::Ordering::SeqCst);
-                        String::new()
+                        Some(String::new())
                     },
                 );
             });
@@ -2786,6 +2889,7 @@ pub(crate) mod tests {
                 secrets: secrets.iter().map(|s| s.to_string()).collect(),
                 folders: Vec::new(),
                 online,
+                timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
                 ignored_vault_lines: Vec::new(),
                 data_writes: false,
                 keep: None,
@@ -2888,6 +2992,58 @@ pub(crate) mod tests {
                 panic!("a run");
             };
             assert!(ok && text.contains("late"), "{text}");
+        }
+
+        /// A late run that was stopped (a Stop, the chat's end) tells the chat nothing: Stop stops
+        /// everything (the maintainer's decision, 2026-12-17). Any other failure is told.
+        #[test]
+        fn a_stopped_late_run_tells_the_chat_nothing() {
+            let stopped = Err(IpcError::new(
+                crate::ipc::ErrorCode::Unavailable,
+                app_run::RUN_STOPPED,
+            ));
+            assert_eq!(late_ran_text("s", stopped), None);
+            let other = Err(IpcError::new(
+                crate::ipc::ErrorCode::Unavailable,
+                "no sandbox",
+            ));
+            assert!(late_ran_text("s", other)
+                .unwrap()
+                .contains("did not run: no sandbox"));
+        }
+
+        /// The run is given its skill's own time (`Approved::timeout`, from
+        /// `metadata.writer-timeout`), and when it runs out the answer names that limit and how
+        /// to raise it (`skill_update run_timeout=`), never a `timeout=` on the call.
+        #[test]
+        fn a_run_gets_its_skills_timeout_and_a_timed_out_one_says_how_to_raise_it() {
+            let h = host(false, true);
+            let host: Arc<dyn Host> = h.clone();
+            let root = h.vault.clone();
+            let v = tauri::async_runtime::block_on(execute(
+                &host,
+                root,
+                PathBuf::from("/vault"),
+                {
+                    let mut a = approved("sleep 10; echo late", &[], false);
+                    a.staged = digest_of(&h, &[]);
+                    a.timeout = Duration::from_secs(1);
+                    a
+                },
+                None,
+                None,
+            ))
+            .unwrap();
+            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+                panic!("a run");
+            };
+            assert!(!ok, "{text}");
+            assert!(
+                text.starts_with("timed out after 1 s and was stopped"),
+                "{text}"
+            );
+            assert!(text.contains("skill_update run_timeout="), "{text}");
+            assert!(!text.contains("late"), "{text}");
         }
 
         #[test]

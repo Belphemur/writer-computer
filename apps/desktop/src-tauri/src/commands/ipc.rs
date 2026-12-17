@@ -323,6 +323,10 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.note_late(text);
     }
 
+    fn run_token(&self) -> Option<crate::features::scope::CancelToken> {
+        Some(self.0.run_token())
+    }
+
     fn count_secret_prompt(&self) -> Result<(), String> {
         self.0.take_entry_prompt()
     }

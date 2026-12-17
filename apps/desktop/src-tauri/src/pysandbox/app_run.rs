@@ -12,10 +12,21 @@ use crate::ipc::{ErrorCode, Host, IpcError};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// How long a socket call that runs a script waits for it: its install (180 s) and its script (300 s
-/// at most), after the wait for the user's answer (`CARD_WAIT`, ADR 2026-12-02 addendum D8) that
-/// the call may have spent first. The one constant for `python:run_online` and `skills:run`.
-pub const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a socket call that runs a script waits for it: the wait for the user's answer
+/// (`CARD_WAIT`, ADR 2026-12-02 addendum D8) the call may have spent first, its install
+/// ([`super::INSTALL_TIMEOUT`]) and its script (at most [`super::MAX_TIMEOUT_SECS`]), then a second
+/// card's wait a skill's run may ask after it ("Keep these changes?", capped at `CARD_WAIT`) and
+/// [`RUN_WAIT_ROOM`] for the answer. The one constant for `python:run_online` and `skills:run`; the
+/// socket's server, the CLI's client and the in-app link all wait this (`IpcCommand::timeout`).
+pub const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(
+    2 * crate::ipc::CARD_WAIT.as_secs()
+        + super::INSTALL_TIMEOUT.as_secs()
+        + super::MAX_TIMEOUT_SECS
+        + RUN_WAIT_ROOM.as_secs(),
+);
+
+/// What [`RUN_WAIT`] leaves past its parts: staging, the copy-back and the answer.
+const RUN_WAIT_ROOM: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The longest a run can take once it starts: its script's timeout and, with dependencies, the
 /// install before it. What a call that waited on a card checks against its route's remaining time
@@ -238,6 +249,37 @@ pub struct AppRun {
     /// The approver decides this run though it names no secret (an agent's online run). Explicit:
     /// the engine never infers it from the approver or the network.
     pub ask: bool,
+    /// The token of the chat that asked for the run (`ChatHandle::run_token`): fired when that
+    /// chat ends, which stops the run; a run whose chat already ended is refused. `None`: a run
+    /// of no chat, stopped with its call or the Python feature.
+    pub chat: Option<crate::features::scope::CancelToken>,
+}
+
+/// Fires the run's own token when the future that awaits the run is dropped before the run
+/// answered (its caller went away: a shell tool's limit, a Stop, a closed connection): the run is
+/// killed the way its timeout kills it and writes nothing. A late run (`ipc::finish_later`) is
+/// awaited by its own task, so it keeps going.
+struct StopOnDrop(Option<crate::features::scope::CancelToken>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
+}
+
+/// Said when a run's chat has ended before it started: nothing runs.
+pub const CHAT_ENDED_REFUSAL: &str = "the chat ended: nothing was run";
+
+/// A run its token stopped (a Stop, the chat's end, the feature's stop) before it ended by itself:
+/// nothing of it was written to the vault. A late run that ends so tells the chat nothing
+/// ([`was_stopped`]): Stop stops everything (the maintainer's decision, 2026-12-17).
+pub const RUN_STOPPED: &str = "the run was stopped: nothing of it was written to the vault";
+
+/// Was this the error of a run its token stopped ([`RUN_STOPPED`])?
+pub fn was_stopped(e: &IpcError) -> bool {
+    e.message == RUN_STOPPED
 }
 
 /// Runs `run` off the async threads, owned by the Python feature's scope, and answers its report.
@@ -253,8 +295,18 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
             return Err(IpcError::new(ErrorCode::Unavailable, why));
         }
     }
+    // the run's own token: fired by the scope's stop, the chat's end, or this future's drop
+    let token = match run.chat.as_ref() {
+        Some(chat) if chat.is_cancelled() => {
+            return Err(IpcError::new(ErrorCode::Unavailable, CHAT_ENDED_REFUSAL))
+        }
+        Some(chat) => crate::features::scope::CancelToken::child_of(&[spawner.token(), chat]),
+        None => spawner.token().child(),
+    };
+    let spawner = spawner.with_token(token.clone());
+    let mut stop = StopOnDrop(Some(token.clone()));
     let host = Arc::clone(host);
-    tokio::task::spawn_blocking(move || {
+    let ran = tokio::task::spawn_blocking(move || {
         // the user's folder choices, read here (the keyring) and never taken from the call
         let mut request = run.request;
         request.allowed = host.folder_choices();
@@ -267,9 +319,14 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
             &spawner,
         )
     })
-    .await
-    .map_err(|_| IpcError::new(ErrorCode::Internal, "the run did not finish"))?
-    .map_err(|e| match e {
+    .await;
+    // answered: nothing to stop
+    stop.0 = None;
+    let ran = ran.map_err(|_| IpcError::new(ErrorCode::Internal, "the run did not finish"))?;
+    if ran.is_err() && token.is_cancelled() {
+        return Err(IpcError::new(ErrorCode::Unavailable, RUN_STOPPED));
+    }
+    ran.map_err(|e| match e {
         super::Error::Denied(Denied::Refused(m)) => IpcError::invalid_args(m),
         other => IpcError::new(ErrorCode::Unavailable, other.to_string()),
     })
@@ -357,5 +414,21 @@ mod online_tests {
         assert!(online_blocked_note(false)
             .unwrap()
             .contains("Settings > Agent"));
+    }
+}
+
+#[cfg(test)]
+mod run_wait_tests {
+    use super::*;
+
+    /// The one wait of a run's socket call outlasts its worst case at the most: the approval card,
+    /// the install and the longest script, then the "Keep these changes?" card, with room left.
+    #[test]
+    fn the_run_wait_outlasts_the_longest_run_and_its_two_cards() {
+        let longest = worst_case(
+            std::time::Duration::from_secs(super::super::MAX_TIMEOUT_SECS),
+            true,
+        );
+        assert!(RUN_WAIT > 2 * crate::ipc::CARD_WAIT + longest);
     }
 }

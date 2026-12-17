@@ -236,6 +236,7 @@ impl CheckDraft {
                 .filter(|l| !l.is_empty())
                 .collect(),
             online: false,
+            timeout: None,
             agent_made: false,
         }
     }
@@ -984,6 +985,8 @@ mod tests {
             online_blocked: None,
             user_written: false,
             writes_data: false,
+            timeout_secs: None,
+            was_timeout_secs: None,
             run: None,
             script: None,
         };
@@ -1080,6 +1083,8 @@ mod tests {
             online_blocked: None,
             user_written: false,
             writes_data: false,
+            timeout_secs: None,
+            was_timeout_secs: None,
             run: None,
             script: None,
         };
@@ -1134,6 +1139,8 @@ mod tests {
                 online_blocked: None,
                 user_written: false,
                 writes_data: false,
+                timeout_secs: None,
+                was_timeout_secs: None,
                 run: None,
                 script: None,
             };
@@ -1203,6 +1210,8 @@ mod tests {
                 online_blocked: None,
                 user_written: false,
                 writes_data: false,
+                timeout_secs: None,
+                was_timeout_secs: None,
                 run: None,
                 script: None,
             };
@@ -1289,6 +1298,8 @@ mod tests {
             online_blocked: None,
             user_written: false,
             writes_data: false,
+            timeout_secs: None,
+            was_timeout_secs: None,
             run: None,
             script: None,
         };

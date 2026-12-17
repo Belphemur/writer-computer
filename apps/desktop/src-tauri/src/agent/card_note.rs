@@ -183,7 +183,7 @@ impl CardNote {
             CardNote::Keep { name, kept: false } => format!(
                 "The user chose not to keep the data changes of `{name}`; don't run it again for that."
             ),
-            CardNote::RunLost => "Your call ended after the user approved its run; the run may have gone on and its output was lost. Check before running it again.".into(),
+            CardNote::RunLost => "Your call ended after the user approved its run, so the run was stopped with it and wrote nothing to the vault.".into(),
             CardNote::Secrets {
                 added,
                 not_added,
@@ -264,7 +264,7 @@ mod tests {
         );
         assert_eq!(
             CardNote::RunLost.text(),
-            "Your call ended after the user approved its run; the run may have gone on and its output was lost. Check before running it again."
+            "Your call ended after the user approved its run, so the run was stopped with it and wrote nothing to the vault."
         );
         let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let secrets = |added: &[&str], not_added: &[&str], muted| {

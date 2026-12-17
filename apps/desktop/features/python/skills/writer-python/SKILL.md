@@ -21,7 +21,7 @@ writer run_python code='print(sum(range(10)))'
 
   No other absolute path is accepted, `/tmp` included: a script's temp folder is its own for that run, reached as `$TMPDIR` or `tempfile.gettempdir()` (never write the literal path `/tmp`: on some machines only `TMPDIR` is open). Nothing in it survives the run and the next run does not see it: keep anything that must last in the vault, never the machine's shared `/tmp`; it is limited to 256 MiB where the machine can limit it.
 
-- `timeout`: seconds, default 30, at most 300. The script is killed when it runs out.
+- `timeout`: seconds, default 30, at most 1800 (30 minutes). The script is killed when it runs out, and the answer says the limit it had: a long script needs a larger `timeout`.
 - `online`: `true` gives the script the network (below). Naming `secrets` implies it.
 - `secrets`: names of stored secrets for the run (see Secrets below).
 
@@ -77,4 +77,4 @@ A run without `online` or `secrets` has no network, so no key is of use to it. I
 
 ## When the tool is missing
 
-If `run_python` is not offered as a tool (Writer's server is not connected: an agent program too old for it, a start that failed, or a policy; Writer says so in the chat), run the same call in the shell, which Writer started for this chat: `writer run_python code=- <<'EOF' … EOF`, with `dependencies=`, `files=` and `timeout=` as `key=value`. For the network add the flag: `writer run_python online code=- <<'EOF' … EOF`. For the other tools: `writer list_secrets`, `writer ask_user_for_secret secrets=- <<'EOF' … EOF` (a JSON list of `name` and `reason`, or `name=… reason=…` for one). A call that names `secrets` still runs inside the Writer app and only its output comes back. While the tools are offered, use them: the `writer` command for `list_secrets` and `ask_user_for_secret` refuses and says so.
+If `run_python` is not offered as a tool (Writer's server is not connected: an agent program too old for it, a start that failed, or a policy; Writer says so in the chat), run the same call in the shell, which Writer started for this chat: `writer run_python code=- <<'EOF' … EOF`, with `dependencies=`, `files=` and `timeout=` as `key=value`. From the shell, a run that would outlast the shell command's own time limit goes on in Writer and its output comes in a message; with no Writer app to take it, the run is cut at that limit. For the network add the flag: `writer run_python online code=- <<'EOF' … EOF`. For the other tools: `writer list_secrets`, `writer ask_user_for_secret secrets=- <<'EOF' … EOF` (a JSON list of `name` and `reason`, or `name=… reason=…` for one). A call that names `secrets` still runs inside the Writer app and only its output comes back. While the tools are offered, use them: the `writer` command for `list_secrets` and `ask_user_for_secret` refuses and says so.

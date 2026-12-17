@@ -255,7 +255,20 @@ struct AppApprover {
     read_only: std::sync::Mutex<Vec<String>>,
     /// The folders that had sockets allowed when the user approved ([`Approver::sockets`]).
     sockets: std::sync::Mutex<Vec<String>>,
+    /// The run would not finish inside the time its call has left: a grant with no card is
+    /// handed to [`Self::carried`] and the pass ends, so the run goes on after the call
+    /// (`run_online`'s late path) instead of being cut by the route.
+    defer: bool,
+    /// A grant one pass took and the next pass runs on, without asking again (it was not spent
+    /// twice: a ticket is taken once).
+    carried: Carried,
 }
+
+/// The grant a deferred pass took (`read_only`, `sockets`), for the pass that runs it.
+type Carried = Arc<std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>>;
+
+/// What a first pass answers when it deferred its granted run to the late path.
+const DEFERRED: &str = "deferred to after the call";
 
 impl Approver for AppApprover {
     fn read_only(&self) -> Vec<String> {
@@ -299,16 +312,29 @@ impl Approver for AppApprover {
             "timeout": call.timeout_secs,
             "secrets": call.names.join("\n"),
         });
-        let approval = self.chat.approve_run(&RunApproval {
-            names: call.names,
-            folders: call.folders,
-            online: call.online,
-            digest: call.digest,
-            input,
-            route: self.route,
-            tool_call: self.tool_call.clone(),
-            owner: self.owner,
-        });
+        let carried = self
+            .carried
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let approval = match carried {
+            Some((read_only, sockets)) => Ok(Approval::Granted { read_only, sockets }),
+            None => self.chat.approve_run(&RunApproval {
+                names: call.names,
+                folders: call.folders,
+                online: call.online,
+                digest: call.digest,
+                input,
+                route: self.route,
+                tool_call: self.tool_call.clone(),
+                owner: self.owner,
+            }),
+        };
+        if let (true, Ok(Approval::Granted { read_only, sockets })) = (self.defer, &approval) {
+            *self.carried.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((read_only.clone(), sockets.clone()));
+            return Err(Denied::Refused(DEFERRED.into()));
+        }
         if let Ok(Approval::Granted { read_only, sockets }) = &approval {
             *self.read_only.lock().unwrap_or_else(|p| p.into_inner()) = read_only.clone();
             *self.sockets.lock().unwrap_or_else(|p| p.into_inner()) = sockets.clone();
@@ -354,7 +380,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     // no secret is fine: an online run is the app's to approve with or without one
     let names = engine::parse_names(call.str_arg("secrets")?.unwrap_or(""))
         .map_err(IpcError::invalid_args)?;
-    let timeout = crate::pysandbox::parse_timeout(call.str_arg("timeout")?)
+    let timeout = crate::pysandbox::parse_timeout("timeout=", call.str_arg("timeout")?)
         .map_err(IpcError::invalid_args)?;
     let crate::ipc::Routed {
         chat,
@@ -422,9 +448,14 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         secrets: names,
         ignored_vault_lines,
         staged_root: None,
+        timeout_raise: None,
     };
     let count = request.secrets.len();
     let deadline = tokio::time::Instant::now() + chat.card_wait();
+    // a run that would not finish inside the time this call has left goes on after it, with or
+    // without a card first (a shell command is cut at its limit, and the run with it)
+    let too_long = !budget.covers(run_worst_case(&request));
+    let carried: Carried = Carried::default();
     let pass = {
         let (host, vault, request, chat, tool_call) = (
             call.host.clone(),
@@ -433,7 +464,8 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
             chat.clone(),
             tool_call.clone(),
         );
-        move |owner: bool| {
+        let carried = Arc::clone(&carried);
+        move |owner: bool, defer: bool| {
             run_pass(
                 host.clone(),
                 vault.clone(),
@@ -443,9 +475,20 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
                 route,
                 tool_call.clone(),
                 owner,
+                defer,
+                Arc::clone(&carried),
             )
         }
     };
+    let asks = network || !request.secrets.is_empty() || !request.grants.is_empty();
+    if too_long && !asks {
+        // nothing to ask: the whole run goes on after the call
+        finish_later(&chat, None, || {}, {
+            let pass = pass.clone();
+            move || late_text(move || pass(false, false))
+        });
+        return Ok(answer(true, LATE_ANSWER));
+    }
     // held from the user's approval to the answer: a caller that goes away in between leaves a run
     // that cannot be stopped and an output that has nowhere to go, and the chat is told once
     let mut late: Option<LateRun> = None;
@@ -453,7 +496,15 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         // two passes at most: the first may park on the card, the second runs what was approved. A
         // second park (the files changed between the passes, so it is another call) is not waited for
         for attempt in 0..2 {
-            let (result, waiter) = pass(attempt == 1).await;
+            let (result, waiter) = pass(attempt == 1, attempt == 0 && too_long).await;
+            // granted with no card, but too long for this call: it runs after it, on that grant
+            if matches!(&result, Err(e) if e.message == DEFERRED) {
+                finish_later(&chat, None, || {}, {
+                    let pass = pass.clone();
+                    move || late_text(move || pass(false, false))
+                });
+                return Ok(answer(true, LATE_ANSWER));
+            }
             // a call that waited holds this approval and runs it: this one is told so
             if matches!(&result, Err(e) if e.message == CARD_HELD_TEXT) {
                 return Ok(answer(true, CARD_HELD_TEXT));
@@ -471,7 +522,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
                     if !budget.covers(run_worst_case(&request)) {
                         finish_later(&chat, None, || {}, {
                             let pass = pass.clone();
-                            move || late_text(pass)
+                            move || late_text(move || pass(true, false))
                         });
                         return Ok(answer(
                             true,
@@ -496,7 +547,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
                         }
                     }, {
                         let pass = pass.clone();
-                        move || late_text(pass)
+                        move || late_text(move || pass(true, false))
                     });
                     return Err(IpcError::new(ErrorCode::Unavailable, e.message.clone()));
                 }
@@ -511,6 +562,9 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     outcome
 }
 
+/// What a call answers whose run goes on after it.
+const LATE_ANSWER: &str = "This run would not finish inside the time this call has left, so it runs now in Writer and you get its output in a message: do not call again.";
+
 /// One pass of the run over the chat's card: the report (or the park) and the waiter a card the
 /// run opened left behind.
 #[allow(clippy::too_many_arguments)]
@@ -523,6 +577,8 @@ async fn run_pass(
     route: crate::ipc::ToolRoute,
     tool_call: Option<String>,
     owner: bool,
+    defer: bool,
+    carried: Carried,
 ) -> (
     Result<crate::pysandbox::Report, IpcError>,
     Option<CardWaiter>,
@@ -532,6 +588,8 @@ async fn run_pass(
     // of the home folder (or, on the fallback, a vault write); an offline run in the vault alone
     // is the app's run with no card, so its changes reach the chat's Changes record
     let ask = network || !request.secrets.is_empty() || !request.grants.is_empty();
+    // stopped with the chat that asked (its close, its window, its vault)
+    let runs = chat.run_token();
     // the run is the app's own (`app_run`): owned by the Python feature's scope, the same refusals
     // as the tool, and the approver asks the chat's card
     let result = app_run::run_in_app(
@@ -550,7 +608,10 @@ async fn run_pass(
                 parked: Arc::clone(&parked),
                 read_only: Default::default(),
                 sockets: Default::default(),
+                defer,
+                carried,
             })),
+            chat: runs,
         },
     )
     .await;
@@ -560,9 +621,9 @@ async fn run_pass(
 
 /// What the agent hears of a run the user approved after the call answered "still waiting": the
 /// pass again (the ticket is in place), and its output.
-async fn late_text<F, Fut>(pass: F) -> String
+async fn late_text<F, Fut>(pass: F) -> Option<String>
 where
-    F: Fn(bool) -> Fut + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<
             Output = (
                 Result<crate::pysandbox::Report, IpcError>,
@@ -570,8 +631,10 @@ where
             ),
         > + Send,
 {
-    // the continuation owns the approval it waited for
-    match pass(true).await {
+    // the pass is the caller's: one that owns the approval it waited for, or one on a carried grant
+    Some(match pass().await {
+        // Stop stops everything (the maintainer's decision, 2026-12-17): a stopped run says nothing
+        (Err(e), _) if app_run::was_stopped(&e) => return None,
         (Ok(report), _) => format!(
             "The user approved the run of run_python; it {}. Output:\n{}",
             if report.succeeded() {
@@ -585,7 +648,7 @@ where
             "The user approved the run of run_python but it did not run: {}",
             e.message
         ),
-    }
+    })
 }
 
 /// Asks the point whether the call is a skill's script; `None` when nothing answers (the Skills

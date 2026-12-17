@@ -55,6 +55,8 @@ pub struct Report {
     pub exit: Option<i32>,
     pub timed_out: bool,
     pub timeout: Duration,
+    /// How a longer run is asked for (`Request::timeout_raise`): said when it timed out.
+    pub timeout_raise: Option<String>,
     pub duration: Duration,
     pub stdout: String,
     pub stderr: String,
@@ -120,6 +122,23 @@ fn missed_a_home_path(stderr: &str, home: Option<&Path>, run_home: &Path) -> boo
 }
 
 impl Report {
+    /// How a run that ran out of time ended: the limit that applied and how to give a longer one,
+    /// up to [`super::MAX_TIMEOUT_SECS`] (`Request::timeout_raise`, `timeout=` unless the caller
+    /// says), or that it already had the most.
+    fn timed_out_line(&self) -> String {
+        let secs = self.timeout.as_secs();
+        let max = super::MAX_TIMEOUT_SECS;
+        let raise = if secs >= max {
+            format!("{max} s is the most a run may take")
+        } else {
+            format!(
+                "a script that needs longer gets it from {} (at most {max} s)",
+                self.timeout_raise.as_deref().unwrap_or("timeout=")
+            )
+        };
+        format!("timed out after {secs} s and was stopped: {raise}")
+    }
+
     pub fn succeeded(&self) -> bool {
         self.exit == Some(0) && !self.timed_out
     }
@@ -127,10 +146,7 @@ impl Report {
     /// The text the agent reads: how it ended, then stdout and stderr when they have anything.
     pub fn render(&self) -> String {
         let how = if self.timed_out {
-            format!(
-                "timed out after {} s and was stopped",
-                self.timeout.as_secs()
-            )
+            self.timed_out_line()
         } else {
             match self.exit {
                 Some(code) => format!("exit {code}"),
@@ -1324,6 +1340,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             exit: done.output.code,
             timed_out: done.timed_out,
             timeout: req.timeout,
+            timeout_raise: req.timeout_raise.clone(),
             duration,
             stdout,
             stderr,
@@ -1381,5 +1398,57 @@ mod applies_tests {
         assert!(applies(false, Some(3), true));
         assert!(!applies(true, Some(0), false));
         assert!(!applies(false, None, false));
+    }
+}
+
+#[cfg(test)]
+mod timed_out_tests {
+    use super::Report;
+    use std::time::Duration;
+
+    fn timed_out(secs: u64, raise: Option<&str>) -> String {
+        Report {
+            exit: None,
+            timed_out: true,
+            timeout: Duration::from_secs(secs),
+            timeout_raise: raise.map(str::to_string),
+            duration: Duration::from_secs(secs),
+            stdout: String::new(),
+            stderr: String::new(),
+            cut: 0,
+            installed: None,
+            hint: None,
+            writes: None,
+            notes: Vec::new(),
+            root: None,
+        }
+        .render()
+    }
+
+    /// The answer of a run that ran out of time names the limit that applied and how to give a
+    /// longer one, with the most from the one constant: the caller's own way (`timeout_raise`), else
+    /// `timeout=`; at the most, it says so and offers nothing. It names no tool of a feature itself.
+    #[test]
+    fn a_timed_out_run_names_its_limit_and_how_to_raise_it() {
+        let max = crate::pysandbox::MAX_TIMEOUT_SECS;
+        let call = timed_out(30, None);
+        assert!(
+            call.starts_with("timed out after 30 s and was stopped"),
+            "{call}"
+        );
+        assert!(
+            call.contains("from timeout= (at most") && call.contains(&format!("{max} s")),
+            "{call}"
+        );
+        let other = timed_out(30, Some("other_tool limit="));
+        assert!(other.contains("from other_tool limit= (at most"), "{other}");
+        for raise in [None, Some("x=")] {
+            let most = timed_out(max, raise);
+            assert!(
+                most.contains(&format!("{max} s is the most a run may take")),
+                "{most}"
+            );
+            assert!(!most.contains("gets it from"), "{most}");
+        }
     }
 }

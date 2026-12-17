@@ -208,6 +208,13 @@ pub trait ChatHandle: Send + Sync {
     /// card disappears, a later answer is refused as unknown and no note is queued. The default
     /// does nothing.
     fn expire_run_card(&self, _request_id: &str) {}
+    /// The chat's token for the runs it asks for, fired when the chat ends (closed, its window
+    /// closed, its vault left): a run of the chat is made a child of it (`app_run::run_in_app`), so
+    /// it is killed then, and refused once it has fired. `None`: a chat with no such end (a test
+    /// double); its runs end with their call or the Python feature.
+    fn run_token(&self) -> Option<crate::features::scope::CancelToken> {
+        None
+    }
     /// How long a call waits on a card of this chat: [`super::CARD_WAIT`]; a test host shortens it.
     fn card_wait(&self) -> std::time::Duration {
         super::CARD_WAIT

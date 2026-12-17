@@ -113,6 +113,19 @@ fn network_of(args: &Map<String, Value>) -> Result<Option<bool>, String> {
     }
 }
 
+/// `run_timeout=`: how long each run of the skill's scripts may take, in seconds, read by the one
+/// parser of a run's timeout (`pysandbox::parse_timeout`); absent leaves it as it is.
+fn run_timeout_of(args: &Map<String, Value>) -> Result<Option<u64>, String> {
+    match text(args, RUN_TIMEOUT)?.filter(|t| !t.trim().is_empty()) {
+        None => Ok(None),
+        Some(t) => crate::pysandbox::parse_timeout(RUN_TIMEOUT, Some(t)).map(|d| Some(d.as_secs())),
+    }
+}
+
+/// The parameter of `skill_create` and `skill_update` that sets a skill's
+/// `metadata.writer-timeout` (`timeout` is `skill_update`'s `code` script's own, `run_python`'s).
+pub const RUN_TIMEOUT: &str = "run_timeout";
+
 /// A write the agent asked for.
 #[derive(Debug, Clone)]
 pub enum Write {
@@ -131,6 +144,8 @@ impl Write {
         let paths = text(args, "paths")?.map(crate::pysandbox::file_list);
         // the network it asks for (`online`), or takes away (`offline`): the user decides on the card
         let network = network_of(args)?;
+        // how long the skill's runs may take: shown on the card, written as asked
+        let timeout = run_timeout_of(args)?;
         match tool {
             "skill_create" => Ok(Write::Create(Draft {
                 place,
@@ -141,6 +156,7 @@ impl Write {
                 secrets: secrets.unwrap_or_default(),
                 paths: paths.unwrap_or_default(),
                 online: network == Some(true),
+                timeout,
                 agent_made: true,
             })),
             "skill_update" => Ok(Write::Update(Update {
@@ -152,6 +168,7 @@ impl Write {
                 secrets,
                 paths,
                 network,
+                timeout,
                 skill_md: None,
                 carried: None,
                 based_on: Default::default(),
@@ -219,7 +236,7 @@ pub fn producer_of(tool: &str, args: &Map<String, Value>) -> Result<Producer, St
             }
             Ok(Producer::Code {
                 code: code.to_string(),
-                timeout: crate::pysandbox::parse_timeout(timeout)?,
+                timeout: crate::pysandbox::parse_timeout("timeout=", timeout)?,
             })
         }
         (None, _) if timeout.is_some() => Err("timeout goes with code".into()),
@@ -307,6 +324,16 @@ fn preview_of(
     };
     let mut files = vec![file("SKILL.md", &plan.skill_md)];
     files.extend(plan.files.iter().map(|(path, text)| file(path, text)));
+    // a create says a run time that is not the default; an update says it only when it changes,
+    // with the time before it (as `was_online`)
+    let secs = |t: std::time::Duration| u32::try_from(t.as_secs()).unwrap_or(u32::MAX);
+    let (timeout_secs, was_timeout_secs) = match plan.update {
+        false => (shown_timeout(plan.timeout), None),
+        true if plan.timeout != plan.was_timeout => {
+            (Some(secs(plan.timeout)), Some(secs(plan.was_timeout)))
+        }
+        true => (None, None),
+    };
     Preview {
         kind: if plan.update { "update" } else { "create" }.into(),
         tool: w.tool().into(),
@@ -327,8 +354,16 @@ fn preview_of(
         user_written: plan.user_written,
         run: None,
         writes_data: false,
+        timeout_secs,
+        was_timeout_secs,
         script: None,
     }
+}
+
+/// A skill's run time as a card shows it: `None` for the default, which the card does not say.
+fn shown_timeout(t: std::time::Duration) -> Option<u32> {
+    (t.as_secs() != crate::pysandbox::DEFAULT_TIMEOUT_SECS)
+        .then(|| u32::try_from(t.as_secs()).unwrap_or(u32::MAX))
 }
 
 /// Why a skill that uses the network can't run online now (the card says it in a line), `None`
@@ -673,6 +708,10 @@ pub struct Approved {
     pub sockets: Vec<String>,
     /// The skill declares `metadata.writer-network: online`.
     pub online: bool,
+    /// How long the run may take: the skill's `metadata.writer-timeout` (the default when absent),
+    /// read from the very SKILL.md bytes that were hashed. Not in the run's digest: it is part of
+    /// SKILL.md, which the content hash and the card already cover.
+    pub timeout: std::time::Duration,
     /// The vault ` rw` lines of the skill that count for nothing where scripts get a copy-on-write
     /// vault: told in the answer, never a grant or part of any approval.
     #[serde(default)]
@@ -925,7 +964,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     // what the skill declares (secrets, folders, network) is read from the very SKILL.md bytes that
     // were hashed, never from a second read: the listing the skill came from must say the same, or
     // the file changed meanwhile and the call is refused
-    let online = match covered.first() {
+    let (online, timeout) = match covered.first() {
         Some((rel, bytes)) if rel == "SKILL.md" => {
             let md = std::str::from_utf8(bytes).map_err(|_| "SKILL.md is not UTF-8 text")?;
             let parsed = crate::skills_spec::check(&skill.name, md, true)
@@ -937,12 +976,15 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
                     skill.name
                 ));
             }
-            parsed.online()
+            (parsed.online(), parsed.timeout())
         }
         // unreachable: a covered read that got this far starts with SKILL.md
         _ => {
             let md = std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string())?;
-            skills_run::skill_declares_online(&skill.name, &md)
+            let parsed = crate::skills_spec::check(&skill.name, &md, true)
+                .parsed
+                .unwrap_or_default();
+            (parsed.online(), parsed.timeout())
         }
     };
     // ADR 2026-12-11, 6: a vault ` rw` line of the skill counts for nothing where scripts get a
@@ -1078,6 +1120,8 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             user_written: false,
             run: Some(trust::RunCard::new(reason, Some(&content))),
             writes_data: trust::says_data_writes(env.data_writes, &skill.dir),
+            timeout_secs: shown_timeout(timeout),
+            was_timeout_secs: None,
             script: None,
         };
         // what an approval records: for a skill without secrets, the trust of the files this card
@@ -1134,6 +1178,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         folders: crate::pysandbox::grants::with_read_only(&folders, &choice.read_only),
         sockets: choice.sockets,
         online,
+        timeout,
         ignored_vault_lines,
         data_writes,
         keep,
@@ -2473,6 +2518,222 @@ mod tests {
         assert!(approved(&f, Agent, other));
     }
 
+    // ---- a skill's run time (`metadata.writer-timeout`, decided with the maintainer 2026-12-17) --
+
+    /// A run is given its skill's declared time, and the default without one; a run_timeout
+    /// edited by hand is a changed `SKILL.md` like any other (the content hash covers it): the
+    /// next run asks once, as for any edit, and then runs with the new time. A run never takes a
+    /// timeout of its own: the parameter is not `skill_run`'s.
+    #[test]
+    fn a_run_gets_its_skills_declared_timeout_and_a_hand_edit_of_it_asks_once() {
+        use super::super::trust::CardReason;
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "plain", "", "print('hi')\n");
+        skill_with_script(
+            &f,
+            "long",
+            "metadata:\n  writer-timeout: \"600\"\n",
+            "print('hi')\n",
+        );
+        for (name, secs) in [
+            ("plain", crate::pysandbox::DEFAULT_TIMEOUT_SECS),
+            ("long", 600),
+        ] {
+            let (p, _) = card_of(&f, decision(&f, Agent, run_args(name)));
+            // the card says a run time only when it is not the default
+            assert_eq!(
+                p.timeout_secs,
+                (secs != 30).then_some(secs as u32),
+                "{name}"
+            );
+            approve(&f, &review_outcome(decision(&f, Agent, run_args(name))));
+            let a = approved_of(decision(&f, Agent, run_args(name)));
+            assert_eq!(a.timeout.as_secs(), secs, "{name}");
+        }
+        // the skill's file edited by hand: only its time changes; asked once, then the new time
+        let md = f.root.join(".agents/skills/long/SKILL.md");
+        let text = fs::read_to_string(&md)
+            .unwrap()
+            .replace("\"600\"", "\"900\"");
+        fs::write(&md, text).unwrap();
+        let (p, card) = card_of(&f, decision(&f, Agent, run_args("long")));
+        assert_eq!(card.reason, CardReason::Changed);
+        assert_eq!(p.timeout_secs, Some(900));
+        approve(&f, &review_outcome(decision(&f, Agent, run_args("long"))));
+        assert_eq!(
+            approved_of(decision(&f, Agent, run_args("long")))
+                .timeout
+                .as_secs(),
+            900
+        );
+        // the call cannot carry one
+        let mut with = json!({"skill": "long", "script": "scripts/run.py"});
+        with["timeout"] = json!("1");
+        assert!(!super::super::cli::RUN_KEYS.contains(&"timeout"));
+        assert_eq!(
+            approved_of(decision(
+                &f,
+                Agent,
+                RunArgs::parse(with.as_object().unwrap()).unwrap()
+            ))
+            .timeout
+            .as_secs(),
+            900,
+            "a run's time is its skill's"
+        );
+    }
+
+    /// A skill with secrets is never trusted silently: after its run time is raised (here in
+    /// automatic mode, where the write itself may skip its card), its next run asks again, because
+    /// its `SKILL.md` changed; that card says the new time.
+    #[test]
+    fn a_guarded_skill_asks_again_after_its_run_time_is_raised() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        let create = Write::parse("skill_create", &create_args("keyed", "API_KEY")).unwrap();
+        let o = handle_write(&f.env(false), &f.root, create.clone()).unwrap();
+        answer_net(&f, &o, false);
+        handle_write(&f.env(false), &f.root, create).unwrap();
+        if let RunDecision::Review(o) = decision(&f, Agent, run_args("keyed")) {
+            approve(&f, &o);
+        }
+        let mut a = json!({"name": "keyed"});
+        a[RUN_TIMEOUT] = json!("600");
+        let raise = Write::parse("skill_update", a.as_object().unwrap()).unwrap();
+        let o = handle_write(&f.env(true), &f.root, raise.clone()).unwrap();
+        if o.status == Status::Review {
+            answer_net(&f, &o, false);
+            handle_write(&f.env(true), &f.root, raise).unwrap();
+        }
+        assert_eq!(skill_of(&f, "keyed").timeout().as_secs(), 600);
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("keyed")));
+        assert_eq!(p.timeout_secs, Some(600));
+    }
+
+    /// A time over the most, written by hand, is a validation finding: the skill is not valid, so
+    /// the run is refused by name, never clamped.
+    #[test]
+    fn a_hand_written_timeout_over_the_most_refuses_the_run_by_name() {
+        let f = Fixture::new();
+        let over = crate::pysandbox::MAX_TIMEOUT_SECS + 1;
+        skill_with_script(
+            &f,
+            "over",
+            &format!("metadata:\n  writer-timeout: \"{over}\"\n"),
+            "print('hi')\n",
+        );
+        let e = handle_run(&f.env(false), &f.root, run_args("over"))
+            .err()
+            .expect("refused");
+        assert!(e.contains("no skill named over is on and valid"), "{e}");
+    }
+
+    /// A run time set through the reviewed path needs no second ask: after an approved
+    /// `skill_update run_timeout=600` of a skill whose runs were approved, the next run goes with no
+    /// card and gets 600 s (a remembered approval never asks again). In automatic mode an
+    /// agent-made skill's run time is written with no write card, like its description; its next
+    /// run then asks once because its files changed, and that card says the time.
+    #[test]
+    fn a_run_time_set_through_the_review_needs_no_second_ask() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        let create = Write::parse("skill_create", &create_args("timed", "")).unwrap();
+        let o = handle_write(&f.env(false), &f.root, create.clone()).unwrap();
+        answer_net(&f, &o, false);
+        handle_write(&f.env(false), &f.root, create).unwrap();
+        let first = decision(&f, Agent, run_args("timed"));
+        if let RunDecision::Review(o) = first {
+            approve(&f, &o);
+        }
+        assert_eq!(
+            approved_of(decision(&f, Agent, run_args("timed")))
+                .timeout
+                .as_secs(),
+            30
+        );
+        let update = |secs: &str| {
+            let mut a = json!({"name": "timed"});
+            a[RUN_TIMEOUT] = json!(secs);
+            Write::parse("skill_update", a.as_object().unwrap()).unwrap()
+        };
+        let o = handle_write(&f.env(false), &f.root, update("600")).unwrap();
+        assert_eq!(o.status, Status::Review);
+        answer_net(&f, &o, false);
+        handle_write(&f.env(false), &f.root, update("600")).unwrap();
+        let a = approved_of(decision(&f, Agent, run_args("timed")));
+        assert_eq!(a.timeout.as_secs(), 600, "no card, the new time");
+        // automatic mode: written with no card, and the next run's card says the time
+        let o = handle_write(&f.env(true), &f.root, update("900")).unwrap();
+        assert_eq!(o.status, Status::Written);
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("timed")));
+        assert_eq!(p.timeout_secs, Some(900));
+    }
+
+    /// `skill_create` and `skill_update` take `run_timeout`: the card shows it and the approved
+    /// write puts it in the front matter (the default as no key); an update without it keeps it;
+    /// the one parser refuses 0, over the most and text.
+    #[test]
+    fn create_and_update_write_the_skills_timeout_and_show_it_on_the_card() {
+        let f = Fixture::new();
+        let mut a = create_args("timed", "");
+        a.insert(RUN_TIMEOUT.into(), json!("600"));
+        let w = Write::parse("skill_create", &a).unwrap();
+        let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
+        assert_eq!(o.status, Status::Review);
+        assert_eq!(shown(&f, &o).timeout_secs, Some(600));
+        answer_net(&f, &o, false);
+        assert_eq!(
+            handle_write(&f.env(false), &f.root, w).unwrap().status,
+            Status::Written
+        );
+        assert_eq!(skill_of(&f, "timed").timeout().as_secs(), 600);
+        let update = |t: Option<&str>| {
+            let mut a = json!({"name": "timed", "description": "Does it better. Use when asked."});
+            if let Some(t) = t {
+                a[RUN_TIMEOUT] = json!(t);
+            }
+            Write::parse("skill_update", a.as_object().unwrap()).unwrap()
+        };
+        let run = |w: Write| {
+            let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
+            assert_eq!(o.status, Status::Review);
+            let card = shown(&f, &o);
+            answer_net(&f, &o, false);
+            assert_eq!(
+                handle_write(&f.env(false), &f.root, w).unwrap().status,
+                Status::Written
+            );
+            card
+        };
+        // absent: kept, and an update that leaves it says nothing of it
+        let card = run(update(None));
+        assert_eq!((card.timeout_secs, card.was_timeout_secs), (None, None));
+        assert_eq!(skill_of(&f, "timed").timeout().as_secs(), 600);
+        // changed: shown with the time before it, and written
+        let card = run(update(Some("1800")));
+        assert_eq!(
+            (card.timeout_secs, card.was_timeout_secs),
+            (Some(1800), Some(600))
+        );
+        assert_eq!(skill_of(&f, "timed").timeout().as_secs(), 1800);
+        // back to the default: the card says the change, the file has no key
+        let card = run(update(Some("30")));
+        assert_eq!(
+            (card.timeout_secs, card.was_timeout_secs),
+            (Some(30), Some(1800))
+        );
+        let md = fs::read_to_string(f.root.join(".agents/skills/timed/SKILL.md")).unwrap();
+        assert!(!md.contains("writer-timeout"), "{md}");
+        let max = crate::pysandbox::MAX_TIMEOUT_SECS;
+        for bad in ["0".to_string(), (max + 1).to_string(), "ten".into()] {
+            let mut a = create_args("bad", "");
+            a.insert(RUN_TIMEOUT.into(), json!(bad));
+            let e = Write::parse("skill_create", &a).unwrap_err();
+            assert!(e.contains(&max.to_string()), "{e}");
+        }
+    }
+
     // ---- "Ask when it writes" (ADR 2026-12-12 addendum, decided with the maintainer) ----------
 
     fn approved_of(d: RunDecision) -> Approved {
@@ -3347,6 +3608,7 @@ mod tests {
                 secrets: None,
                 paths: None,
                 network: None,
+                timeout: None,
                 skill_md: None,
                 carried: None,
                 based_on: Default::default(),

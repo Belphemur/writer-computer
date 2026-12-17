@@ -9564,3 +9564,164 @@ fn a_wired_claude_chats_transport_has_no_agent_level() {
     h.wait_until("the process is up", || !h.lines("pids.log").is_empty());
     assert_eq!(t.agent_levels(), 0);
 }
+
+// ---- a chat's Python runs end with the chat (2026-12-17) -------------------------------------
+
+/// A fresh chat id for one test (ids are UUIDs; no test shares one).
+fn fresh_chat() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("7a1f0c2e-3b4d-4e5f-8a6b-{:012x}", 0x7c8d_0000_0000_u64 + n)
+}
+
+/// Closing a chat fires its run token at once (its runs are children of it); an idle end of its
+/// process and a reload do not.
+#[test]
+fn closing_a_chat_fires_its_run_token_and_an_idle_end_or_a_reload_does_not() {
+    let chat = fresh_chat();
+    let mut t = test_timing();
+    t.idle_after = Duration::from_millis(300);
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], "normal", t);
+    h.start(&chat);
+    h.send(&chat, "x");
+    h.turn_finished(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    let runs = s.run_token();
+    let _ = h.sessions.reload("w", &chat);
+    assert!(!runs.is_cancelled(), "a reload is not the chat's end");
+    h.wait_until("idle kill", || h.sessions.live_count("w") == 0);
+    assert!(!runs.is_cancelled(), "an idle end is not the chat's end");
+    h.sessions.close("w", &chat).unwrap();
+    assert!(runs.is_cancelled(), "fired by the close itself");
+}
+
+/// The window closing (or leaving its vault) ends its chats: their run tokens fire inside the
+/// close path.
+#[test]
+fn a_window_that_closes_fires_its_chats_run_tokens() {
+    let chat = fresh_chat();
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let runs = h.sessions.get("w", &chat).unwrap().run_token();
+    let stopped = Instant::now();
+    h.sessions.kill_window("w");
+    assert!(runs.is_cancelled());
+    assert!(stopped.elapsed() < crate::close::STEP_LIMIT);
+}
+
+/// End to end: a real process run as a run of a chat (a child of the chat's token, as
+/// `app_run::run_in_app` makes it) is killed by the chat's close, through the run's own wait.
+#[test]
+fn closing_a_chat_kills_its_running_process() {
+    let chat = fresh_chat();
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let runs = h.sessions.get("w", &chat).unwrap().run_token();
+    let token = crate::features::scope::CancelToken::child_of(&[&runs]);
+    let spawner = crate::features::scope::Spawner::detached().with_token(token);
+    let run = std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        crate::process_run::run_to_end(
+            &spawner,
+            cmd,
+            &crate::process_run::RunOptions::new(Duration::from_secs(60)).kill_group_on_exit(),
+            crate::process_run::Keep::Ends,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let stopped = Instant::now();
+    h.sessions.close("w", &chat).unwrap();
+    let ended = run.join().unwrap();
+    assert!(matches!(
+        ended,
+        Err(crate::process_run::RunError::Cancelled)
+    ));
+    assert!(
+        stopped.elapsed() < crate::close::STEP_LIMIT,
+        "{:?}",
+        stopped.elapsed()
+    );
+}
+
+/// A late run's answer (its call had answered, the run went on in the app) after the chat's
+/// process was ended as idle: the note restarts the chat and is delivered with `--resume`. A chat
+/// that was closed takes no note.
+#[test]
+fn a_late_note_after_an_idle_end_restarts_the_chat_and_a_closed_chat_takes_none() {
+    let chat = fresh_chat();
+    let mut t = test_timing();
+    t.idle_after = Duration::from_millis(300);
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], "normal", t);
+    h.start(&chat);
+    h.send(&chat, "x");
+    h.turn_finished(&chat);
+    h.wait_until("idle kill", || h.sessions.live_count("w") == 0);
+    let s = h.sessions.get("w", &chat).unwrap();
+    assert!(s.note_late("The run of `long` finished: done".into()));
+    assert_eq!(h.turn_finished(&chat), TurnFinishReason::Completed);
+    let argv = h.lines("argv.log");
+    assert_eq!(argv.len(), 2);
+    assert!(argv[1].contains(&format!("--resume {chat}")));
+    assert!(h
+        .lines("stdin.log")
+        .iter()
+        .any(|l| l.contains("[Writer] The run of `long` finished")));
+    h.sessions.close("w", &chat).unwrap();
+    assert!(!s.note_late("too late".into()));
+}
+
+/// A real process run as a run of a chat: a child of the token the chat's runs watch, as
+/// `app_run::run_in_app` makes it, waited on the way a run waits (its kill is the timeout's).
+fn run_watching(
+    token: &crate::features::scope::CancelToken,
+    script: &str,
+) -> std::thread::JoinHandle<Result<crate::process_run::Finished, crate::process_run::RunError>> {
+    let spawner = crate::features::scope::Spawner::detached()
+        .with_token(crate::features::scope::CancelToken::child_of(&[token]));
+    let script = script.to_string();
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script]);
+        crate::process_run::run_to_end(
+            &spawner,
+            cmd,
+            &crate::process_run::RunOptions::new(Duration::from_secs(60)).kill_group_on_exit(),
+            crate::process_run::Keep::Ends,
+        )
+    })
+}
+
+/// Stop stops everything (the maintainer's decision, 2026-12-17): every run in flight for the
+/// chat (the turn's own and a late run of an earlier call) is killed, and the chat goes on: the
+/// next turn completes and a run started after the Stop finishes normally.
+#[test]
+fn stop_kills_the_chats_runs_in_flight_and_the_next_run_goes_on() {
+    let chat = fresh_chat();
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    h.start(&chat);
+    h.send(&chat, "x");
+    h.turn_finished(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    let before = s.run_token();
+    let late = run_watching(&before, "sleep 30");
+    std::thread::sleep(Duration::from_millis(200));
+    let stopped = Instant::now();
+    h.sessions.cancel("w", &chat).unwrap();
+    assert!(matches!(
+        late.join().unwrap(),
+        Err(crate::process_run::RunError::Cancelled)
+    ));
+    assert!(stopped.elapsed() < crate::close::STEP_LIMIT);
+    // the chat goes on: a new token, a run on it ends by itself, the next turn completes
+    let after = s.run_token();
+    assert!(before.is_cancelled() && !after.is_cancelled());
+    let next = run_watching(&after, "sleep 0.2; echo next");
+    let next = next.join().unwrap().unwrap();
+    assert_eq!(next.output.code, Some(0));
+    h.send(&chat, "again");
+    assert_eq!(h.turn_finished(&chat), TurnFinishReason::Completed);
+    // the chat's end still reaches the token of its runs after a Stop
+    h.sessions.close("w", &chat).unwrap();
+    assert!(s.run_token().is_cancelled());
+}

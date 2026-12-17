@@ -95,7 +95,8 @@ pub fn finish_later<Fut>(
     on_expire: impl FnOnce() + Send + 'static,
     work: impl FnOnce() -> Fut + Send + 'static,
 ) where
-    Fut: std::future::Future<Output = String> + Send + 'static,
+    // `None`: nothing to tell (a run the user stopped)
+    Fut: std::future::Future<Output = Option<String>> + Send + 'static,
 {
     let chat = std::sync::Arc::clone(chat);
     tokio::spawn(async move {
@@ -103,16 +104,18 @@ pub fn finish_later<Fut>(
             None => work().await,
             Some((w, open_for)) => match w.wait(open_for).await {
                 Waited::Answered(CardAnswer::Approved) => work().await,
-                Waited::Answered(CardAnswer::Said { text, .. }) => text,
+                Waited::Answered(CardAnswer::Said { text, .. }) => Some(text),
                 // the card expired unanswered: the agent is told nothing was done
                 // (`on_expire` closes the card itself when nothing else expires it)
                 Waited::StillWaiting => {
                     on_expire();
-                    CARD_EXPIRED_TEXT.to_string()
+                    Some(CARD_EXPIRED_TEXT.to_string())
                 }
             },
         };
-        chat.note_late(text);
+        if let Some(text) = text {
+            chat.note_late(text);
+        }
     });
 }
 

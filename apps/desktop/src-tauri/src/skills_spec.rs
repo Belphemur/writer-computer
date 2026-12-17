@@ -25,6 +25,11 @@ pub const SECRETS_KEY: &str = "writer-secrets";
 /// 2026-12-04), one per line: `~/.aws` or `~/.aws/sso/cache rw`. The grammar and the rules are
 /// `pysandbox::grants`, the one validator.
 pub const FILES_KEY: &str = "writer-files";
+/// The metadata key that says how long each run of a skill's scripts may take, in whole seconds
+/// (`"600"`): the one parser and bounds are `pysandbox::parse_timeout`'s (1 to
+/// `pysandbox::MAX_TIMEOUT_SECS`); absent is `pysandbox::DEFAULT_TIMEOUT_SECS`. A reviewed
+/// property of the skill: `skill_run` takes no timeout of its own.
+pub const TIMEOUT_KEY: &str = "writer-timeout";
 /// The metadata key (and its value) that marks a skill the agent wrote.
 pub const CREATED_BY_KEY: &str = "writer-created-by";
 pub const CREATED_BY_AGENT: &str = "agent";
@@ -102,6 +107,15 @@ impl Parsed {
         crate::skills_run::declares_online(&self.metadata)
     }
 
+    /// How long each run of its scripts may take (`metadata.writer-timeout`): the default when
+    /// absent, and when the value breaks the rule (which [`check`] reports, and the skill is then
+    /// not loaded, so no run ever reads that default).
+    pub fn timeout(&self) -> std::time::Duration {
+        timeout_of(&self.metadata).unwrap_or(std::time::Duration::from_secs(
+            crate::pysandbox::DEFAULT_TIMEOUT_SECS,
+        ))
+    }
+
     /// The agent wrote it (`metadata.writer-created-by: agent`).
     pub fn created_by_agent(&self) -> bool {
         self.metadata.get(CREATED_BY_KEY).map(String::as_str) == Some(CREATED_BY_AGENT)
@@ -121,6 +135,20 @@ fn files_of(
             .unwrap_or("")
             .lines(),
     )
+}
+
+/// `metadata.writer-timeout` read by the one parser of a run's timeout (absent: the default).
+fn timeout_of(metadata: &BTreeMap<String, String>) -> Result<std::time::Duration, String> {
+    crate::pysandbox::parse_timeout(TIMEOUT_KEY, metadata.get(TIMEOUT_KEY).map(String::as_str))
+}
+
+/// The value Writer writes for a run's timeout of `secs`: empty (the key is absent) for the default.
+pub fn timeout_value(secs: u64) -> String {
+    if secs == crate::pysandbox::DEFAULT_TIMEOUT_SECS {
+        String::new()
+    } else {
+        secs.to_string()
+    }
 }
 
 /// Names separated by whitespace, each once, in order.
@@ -475,6 +503,14 @@ pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
         }
         Ok(_) => {}
     }
+    // how long a run may take: refused here, never clamped, so a run never gets other than declared
+    if let Err(why) = timeout_of(&metadata) {
+        findings.push(Finding::error(
+            "timeout",
+            Some("metadata"),
+            format!("{why}."),
+        ));
+    }
     if !has_scripts && !findings.iter().any(Finding::is_error) {
         findings.push(Finding {
             severity: Severity::Hint,
@@ -508,18 +544,24 @@ fn quoted(s: &str) -> String {
 
 /// The metadata of a skill Writer writes: `base` (what the file already had, for an update) with
 /// the keys Writer owns set from `secrets`, `folders` (lines of `metadata.writer-files`), `online`
-/// (`metadata.writer-network`) and `created_by_agent`.
+/// (`metadata.writer-network`), `timeout` (seconds, `metadata.writer-timeout`; `None` or the
+/// default: absent) and `created_by_agent`.
 pub fn metadata_with(
     base: &BTreeMap<String, String>,
     secrets: &[String],
     folders: &[String],
     online: bool,
+    timeout: Option<u64>,
     created_by_agent: bool,
 ) -> BTreeMap<String, String> {
     let mut meta = base.clone();
     meta.remove(SECRETS_KEY);
     meta.remove(FILES_KEY);
     meta.remove(NETWORK_KEY);
+    meta.remove(TIMEOUT_KEY);
+    if let Some(v) = timeout.map(timeout_value).filter(|v| !v.is_empty()) {
+        meta.insert(TIMEOUT_KEY.into(), v);
+    }
     if online {
         meta.insert(NETWORK_KEY.into(), ONLINE.into());
     }
@@ -573,10 +615,16 @@ pub fn patch_text(
     secrets: Option<&[String]>,
     folders: Option<&[String]>,
     online: Option<bool>,
+    timeout: Option<u64>,
 ) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
-    if description.is_some() || secrets.is_some() || folders.is_some() || online.is_some() {
+    if description.is_some()
+        || secrets.is_some()
+        || folders.is_some()
+        || online.is_some()
+        || timeout.is_some()
+    {
         one_boundary(old)?;
     }
     let mut text = old.to_string();
@@ -593,6 +641,10 @@ pub fn patch_text(
     if let Some(on) = online {
         // offline is the absence of the key
         text = patch_metadata(&text, NETWORK_KEY, if on { ONLINE } else { "" })?;
+    }
+    if let Some(secs) = timeout {
+        // the default is the absence of the key
+        text = patch_metadata(&text, TIMEOUT_KEY, &timeout_value(secs))?;
     }
     if let Some(b) = body {
         // the closing fence line stays as it is, the body is what follows it
@@ -690,7 +742,15 @@ mod tests {
             let text = format!(
                 "---\nname: tool\ndescription: Use when testing.\n{line}\nx: 1\n---\nBody\n"
             );
-            match patch_text(&text, None, None, Some(&["A_KEY".to_string()]), None, None) {
+            match patch_text(
+                &text,
+                None,
+                None,
+                Some(&["A_KEY".to_string()]),
+                None,
+                None,
+                None,
+            ) {
                 Ok(out) => {
                     let parsed = check("tool", &out, false).parsed.expect("it parses");
                     assert_eq!(parsed.secrets(), ["A_KEY"], "{out}");
@@ -736,6 +796,63 @@ mod tests {
         }
     }
 
+    /// `metadata.writer-timeout`: absent is the default; the bounds are the one parser's, read
+    /// from the constant (the most is accepted, one more is a finding); the default is written as
+    /// no key, any other value as its number, and both read back as what was asked.
+    #[test]
+    fn a_skills_timeout_is_checked_by_the_one_parser_and_written_back_as_asked() {
+        use crate::pysandbox::{DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS};
+        let md = |v: &str| {
+            format!("---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"{v}\"\n---\n\nBody.\n")
+        };
+        let plain = "---\nname: x\ndescription: Does a thing. Use when asked.\n---\n\nBody.\n";
+        let parsed = check("x", plain, true).parsed.unwrap();
+        assert_eq!(parsed.timeout().as_secs(), DEFAULT_TIMEOUT_SECS);
+        let max = check("x", &md(&MAX_TIMEOUT_SECS.to_string()), true);
+        assert!(!max.has_errors(), "{:?}", max.findings);
+        assert_eq!(max.parsed.unwrap().timeout().as_secs(), MAX_TIMEOUT_SECS);
+        for bad in [(MAX_TIMEOUT_SECS + 1).to_string(), "0".into(), "ten".into()] {
+            let r = check("x", &md(&bad), true);
+            let f = r.findings.iter().find(|f| f.code == "timeout").expect(&bad);
+            assert!(
+                f.message.contains(&MAX_TIMEOUT_SECS.to_string()),
+                "{}",
+                f.message
+            );
+        }
+        for secs in [DEFAULT_TIMEOUT_SECS, 600] {
+            let meta = metadata_with(&BTreeMap::new(), &[], &[], false, Some(secs), false);
+            assert_eq!(meta.contains_key(TIMEOUT_KEY), secs != DEFAULT_TIMEOUT_SECS);
+            let t = render("x", "Does a thing. Use when asked.", &meta, "Body.");
+            assert_eq!(
+                check("x", &t, true).parsed.unwrap().timeout().as_secs(),
+                secs
+            );
+            let patched = patch_text(plain, None, None, None, None, None, Some(secs)).unwrap();
+            assert_eq!(patched.contains(TIMEOUT_KEY), secs != DEFAULT_TIMEOUT_SECS);
+            assert_eq!(
+                check("x", &patched, true)
+                    .parsed
+                    .unwrap()
+                    .timeout()
+                    .as_secs(),
+                secs
+            );
+        }
+        // back to the default takes the key away
+        let back = patch_text(
+            &md("600"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(DEFAULT_TIMEOUT_SECS),
+        )
+        .unwrap();
+        assert!(!back.contains(TIMEOUT_KEY), "{back}");
+    }
+
     #[test]
     fn render_reads_back_clean() {
         let meta = metadata_with(
@@ -743,6 +860,7 @@ mod tests {
             &["JIRA_TOKEN".into(), "JIRA_SITE".into()],
             &[],
             false,
+            None,
             true,
         );
         let t = render(
@@ -764,7 +882,7 @@ mod tests {
     fn an_update_keeps_the_other_metadata_and_the_agent_mark() {
         let t = "---\nname: a\ndescription: d\nmetadata:\n  author: me\n  writer-created-by: agent\n---\n\nbody\n";
         let p = check("a", t, true).parsed.unwrap();
-        let meta = metadata_with(&p.metadata, &["X_KEY".to_string()], &[], false, false);
+        let meta = metadata_with(&p.metadata, &["X_KEY".to_string()], &[], false, None, false);
         let out = render("a", "d", &meta, &p.body);
         let again = check("a", &out, true);
         assert!(again.findings.is_empty(), "{:?} in {out}", again.findings);
