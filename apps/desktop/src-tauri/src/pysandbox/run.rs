@@ -55,6 +55,8 @@ pub struct Report {
     pub exit: Option<i32>,
     pub timed_out: bool,
     pub timeout: Duration,
+    /// How a longer run is asked for (`Request::timeout_raise`): said when it timed out.
+    pub timeout_raise: Option<String>,
     pub duration: Duration,
     pub stdout: String,
     pub stderr: String,
@@ -182,6 +184,23 @@ fn missed_a_home_path(stderr: &str, home: Option<&Path>, run_home: &Path) -> boo
 }
 
 impl Report {
+    /// How a run that ran out of time ended: the limit that applied and how to give a longer one,
+    /// up to [`super::MAX_TIMEOUT_SECS`] (`Request::timeout_raise`, `timeout=` unless the caller
+    /// says), or that it already had the most.
+    fn timed_out_line(&self) -> String {
+        let secs = self.timeout.as_secs();
+        let max = super::MAX_TIMEOUT_SECS;
+        let raise = if secs >= max {
+            format!("{max} s is the most a run may take")
+        } else {
+            format!(
+                "a script that needs longer gets it from {} (at most {max} s)",
+                self.timeout_raise.as_deref().unwrap_or("timeout=")
+            )
+        };
+        format!("timed out after {secs} s and was stopped: {raise}")
+    }
+
     pub fn succeeded(&self) -> bool {
         self.exit == Some(0) && !self.timed_out
     }
@@ -189,10 +208,7 @@ impl Report {
     /// The text the agent reads: how it ended, then stdout and stderr when they have anything.
     pub fn render(&self) -> String {
         let how = if self.timed_out {
-            format!(
-                "timed out after {} s and was stopped",
-                self.timeout.as_secs()
-            )
+            self.timed_out_line()
         } else {
             match self.exit {
                 Some(code) => format!("exit {code}"),
@@ -1180,14 +1196,6 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             }
             None => (None, None),
         };
-        // from here until the run's end (every way out of this block) the folder may change under
-        // anyone who checked it: the rule says "not inside" meanwhile, and the last run of an
-        // ended chat clears what it made (`TempRoot::begin_run`)
-        let _in_flight = req
-            .chat_tmp
-            .as_ref()
-            .filter(|_| chat_tmp.is_some())
-            .map(|t| t.begin_run());
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
         // the vault's write rows are staged and copied back, never bound; what it reads is mounted
@@ -1406,7 +1414,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             Some(super::writeback::WriteReport::nothing(
                 super::writeback::no_layer(cause),
             ))
-        } else if ended_by_itself(&done, binds_tmp) {
+        } else if ended_by_itself(&done, binds_tmp) && !ctx.spawner.token().is_cancelled() {
+            // (a run whose token fired after its script exited, a Stop or a caller that went away,
+            // applies nothing either: it takes the branch below)
             // with no Changes record for Undo (a plain terminal, an agent Writer did not start, a
             // skill run with no chat) a layered run sees the vault but applies nothing (ADR
             // 2026-12-11, 6); the fallback never gets this far without an approver (above)
@@ -1419,6 +1429,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
                 let answer = if !part.running().still_there(&ctx.vault_root) {
                     super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
+                } else if ctx.spawner.token().is_cancelled() {
+                    super::secrets::KeepData::Discarded(super::writeback::RUN_STOPPED.into())
                 } else {
                     let changes = super::skill::data_changes(part);
                     ctx.secrets.map_or(
@@ -1441,11 +1453,25 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     part.changes.apply.clear();
                 }
             }
+            // the token looked at once more, after the keep card (it may have waited minutes) and
+            // right before the copy-back: a run that was stopped meanwhile writes nothing
+            let stopped = ctx.spawner.token().is_cancelled();
+            if stopped {
+                if let Some(part) = skill_part.as_mut().filter(|p| !p.changes.apply.is_empty()) {
+                    let paths: Vec<String> =
+                        part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
+                    skill_data_note = Some(super::writeback::data_not_kept_note(
+                        &paths,
+                        super::writeback::RUN_STOPPED,
+                    ));
+                    part.changes.apply.clear();
+                }
+            }
             let (report, at_view) = active.finish(
                 &ctx.vault_root,
                 &work,
                 &write_grants,
-                apply,
+                apply && !stopped,
                 &|paths| {
                     ctx.secrets
                         .map(|a| a.before_vault_writes(paths))
@@ -1525,6 +1551,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             exit: done.output.code,
             timed_out: done.timed_out,
             timeout: req.timeout,
+            timeout_raise: req.timeout_raise.clone(),
             duration,
             stdout,
             stderr,
@@ -1614,5 +1641,155 @@ mod applies_tests {
         assert!(applies(false, Some(3), true));
         assert!(!applies(true, Some(0), false));
         assert!(!applies(false, None, false));
+    }
+}
+
+#[cfg(test)]
+mod timed_out_tests {
+    use super::Report;
+    use std::time::Duration;
+
+    fn timed_out(secs: u64, raise: Option<&str>) -> String {
+        Report {
+            exit: None,
+            timed_out: true,
+            timeout: Duration::from_secs(secs),
+            timeout_raise: raise.map(str::to_string),
+            duration: Duration::from_secs(secs),
+            stdout: String::new(),
+            stderr: String::new(),
+            cut: 0,
+            installed: None,
+            hint: None,
+            writes: None,
+            notes: Vec::new(),
+            root: None,
+        }
+        .render()
+    }
+
+    /// The answer of a run that ran out of time names the limit that applied and how to give a
+    /// longer one, with the most from the one constant: the caller's own way (`timeout_raise`), else
+    /// `timeout=`; at the most, it says so and offers nothing. It names no tool of a feature itself.
+    #[test]
+    fn a_timed_out_run_names_its_limit_and_how_to_raise_it() {
+        let max = crate::pysandbox::MAX_TIMEOUT_SECS;
+        let call = timed_out(30, None);
+        assert!(
+            call.starts_with("timed out after 30 s and was stopped"),
+            "{call}"
+        );
+        assert!(
+            call.contains("from timeout= (at most") && call.contains(&format!("{max} s")),
+            "{call}"
+        );
+        let other = timed_out(30, Some("other_tool limit="));
+        assert!(other.contains("from other_tool limit= (at most"), "{other}");
+        for raise in [None, Some("x=")] {
+            let most = timed_out(max, raise);
+            assert!(
+                most.contains(&format!("{max} s is the most a run may take")),
+                "{most}"
+            );
+            assert!(!most.contains("gets it from"), "{most}");
+        }
+    }
+}
+
+/// The run's result text is one shape with two readers: this renderer and the agent pane's
+/// sections (`features/agent/web/lib/run-report.ts`), pinned by `shared/run-report-vectors.json`.
+#[cfg(test)]
+mod report_vectors {
+    use super::super::writeback::{Kind, WriteReport};
+    use super::Report;
+    use serde::Deserialize;
+    use std::time::Duration;
+
+    #[derive(Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Writes {
+        written: Vec<(String, String)>,
+        refused: Vec<(String, String)>,
+        discarded: Vec<(String, String)>,
+        conflicts: Vec<String>,
+        nothing: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Given {
+        exit: Option<i32>,
+        timed_out: bool,
+        timeout_s: u64,
+        timeout_raise: Option<String>,
+        duration_ms: u64,
+        installed_ms: Option<u64>,
+        stdout: String,
+        stderr: String,
+        cut: u64,
+        hint: Option<String>,
+        notes: Vec<String>,
+        writes: Option<Writes>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        report: Option<Given>,
+        text: String,
+    }
+
+    fn report_of(g: Given) -> Report {
+        Report {
+            exit: g.exit,
+            timed_out: g.timed_out,
+            timeout: Duration::from_secs(g.timeout_s),
+            timeout_raise: g.timeout_raise,
+            duration: Duration::from_millis(g.duration_ms),
+            stdout: g.stdout,
+            stderr: g.stderr,
+            cut: g.cut,
+            installed: g.installed_ms.map(Duration::from_millis),
+            hint: g.hint.map(|h| &*Box::leak(h.into_boxed_str())),
+            writes: g.writes.map(|w| WriteReport {
+                written: w
+                    .written
+                    .into_iter()
+                    .map(|(path, kind)| {
+                        let kind = match kind.as_str() {
+                            "created" => Kind::Created,
+                            "modified" => Kind::Modified,
+                            _ => Kind::Deleted,
+                        };
+                        (path, kind)
+                    })
+                    .collect(),
+                refused: w.refused,
+                discarded: w.discarded,
+                conflicts: w.conflicts,
+                nothing: w.nothing,
+            }),
+            notes: g.notes,
+            root: None,
+        }
+    }
+
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../shared/run-report-vectors.json"))
+            .expect("the vectors are JSON")
+    }
+
+    #[test]
+    fn the_run_report_vectors_are_what_render_writes() {
+        let v = vectors();
+        let cases: Vec<Case> = serde_json::from_value(v["cases"].clone()).expect("cases");
+        let mut rendered = 0;
+        for c in cases {
+            if let Some(given) = c.report {
+                assert_eq!(report_of(given).render(), c.text, "{}", c.name);
+                rendered += 1;
+            }
+        }
+        assert!(rendered >= 8, "{rendered}");
     }
 }

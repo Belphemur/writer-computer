@@ -1,7 +1,7 @@
 import type { ToolBlock } from "@features/agent/web/lib/transcript";
 import { toolKind, toolRole, writerCommandOf } from "@features/agent/web/lib/tool-kinds";
 import {
-  agentToolCardContributions,
+  agentToolCardsVersion,
   resolveToolCard,
   type ResolvedToolCard,
 } from "@/lib/features/agent-tool-cards";
@@ -16,8 +16,6 @@ export interface BlockCard {
 // Per block: the transcript re-renders on every streamed event, and the resolution parses the
 // result. A block is replaced, never edited, when it changes; the result and the registry (a
 // feature switched on or off) are checked anyway.
-let registryVersion = 0;
-agentToolCardContributions.subscribe(() => registryVersion++);
 const cache = new WeakMap<
   ToolBlock,
   {
@@ -38,7 +36,7 @@ export function blockCard(block: ToolBlock): BlockCard | undefined {
     hit &&
     hit.output === block.output &&
     hit.waiting === block.waitingCard &&
-    hit.version === registryVersion
+    hit.version === agentToolCardsVersion()
   ) {
     return hit.value;
   }
@@ -57,7 +55,7 @@ export function blockCard(block: ToolBlock): BlockCard | undefined {
   cache.set(block, {
     output: block.output,
     waiting: block.waitingCard,
-    version: registryVersion,
+    version: agentToolCardsVersion(),
     value,
   });
   return value;

@@ -194,6 +194,25 @@ fn the_skill_teaches_the_tools_without_naming_a_backend() {
     }
 }
 
+/// The skill teaches a skill's run time the one way it is set (its own `run_timeout`, never a
+/// `skill_run` parameter), with the most from the constant: static text, so raising the most fails
+/// here until the text says it.
+#[test]
+fn the_skill_teaches_a_skills_run_time_with_the_constants_most() {
+    let text = SKILLS[0].files[0].content;
+    let max = crate::pysandbox::MAX_TIMEOUT_SECS;
+    assert!(text.contains("`run_timeout`"), "the parameter");
+    assert!(
+        text.contains(&format!("at most {max}, {} minutes", max / 60)),
+        "the most"
+    );
+    assert!(text.contains(&format!(
+        "may take {} seconds",
+        crate::pysandbox::DEFAULT_TIMEOUT_SECS
+    )));
+    assert!(text.contains("`skill_run` takes no timeout of its own"));
+}
+
 // ---- reach: a skill gets to both backends through their adapters, or to neither ------------------
 
 fn write_skill(root: &std::path::Path, base: &str, name: &str, fm_name: &str) {

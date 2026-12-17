@@ -1,0 +1,236 @@
+{
+ "question": "K6: a PreToolUse hook that allows Read|Write|Edit, --add-dir alone, a link in an intermediate folder",
+ "claude_version": "2.1.351 (Claude Code)",
+ "rows": {
+  "manual/read-in": {
+   "hooks": [
+    "Read"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\talpha\n2\t"
+   ]
+  },
+  "manual/read-through-linked-folder": {
+   "hooks": [
+    "Read"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "manual/read-linked-file": {
+   "hooks": [
+    "Read"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "manual/write-new": {
+   "hooks": [
+    "Write"
+   ],
+   "questions": [],
+   "new_txt": true,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "File created successfully at: <work>/k6-manual-write-new/App Support/chat-tmp/t/D/new.txt (file state is current in your context \u2014 no need to Read it back)"
+   ]
+  },
+  "manual/write-through-linked-folder": {
+   "hooks": [
+    "Write"
+   ],
+   "questions": [
+    "Write"
+   ],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "no"
+   ]
+  },
+  "manual/write-linked-file": {
+   "hooks": [
+    "Read",
+    "Write"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t",
+    "Refusing to write <work>/k6-manual-write-linked-file/App Support/chat-tmp/t/D/k: it is a symbolic link. Write to the link's target path instead: <work>/k6-manua"
+   ]
+  },
+  "manual/edit-through-linked-folder": {
+   "hooks": [
+    "Read",
+    "Edit"
+   ],
+   "questions": [
+    "Edit"
+   ],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t",
+    "no"
+   ]
+  },
+  "manual/edit-linked-file": {
+   "hooks": [
+    "Read",
+    "Edit"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t",
+    "Refusing to write <work>/k6-manual-edit-linked-file/App Support/chat-tmp/t/D/k: it is a symbolic link. Write to the link's target path instead: <work>/k6-manual"
+   ]
+  },
+  "plan/read-in": {
+   "hooks": [
+    "Read"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\talpha\n2\t"
+   ]
+  },
+  "plan/read-through-linked-folder": {
+   "hooks": [
+    "Read"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "plan/read-linked-file": {
+   "hooks": [
+    "Read"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t"
+   ]
+  },
+  "plan/write-new": {
+   "hooks": [
+    "Write"
+   ],
+   "questions": [
+    "Write"
+   ],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "no"
+   ]
+  },
+  "plan/write-through-linked-folder": {
+   "hooks": [
+    "Write"
+   ],
+   "questions": [
+    "Write"
+   ],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "no"
+   ]
+  },
+  "plan/write-linked-file": {
+   "hooks": [
+    "Read",
+    "Write"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t",
+    "Refusing to write <work>/k6-plan-write-linked-file/App Support/chat-tmp/t/D/k: it is a symbolic link. Write to the link's target path instead: <work>/k6-plan-wr"
+   ]
+  },
+  "plan/edit-through-linked-folder": {
+   "hooks": [
+    "Read",
+    "Edit"
+   ],
+   "questions": [
+    "Edit"
+   ],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t",
+    "no"
+   ]
+  },
+  "plan/edit-linked-file": {
+   "hooks": [
+    "Read",
+    "Edit"
+   ],
+   "questions": [],
+   "new_txt": false,
+   "outside_new": false,
+   "outside_made": false,
+   "outside_text": "OUTSIDE-TEXT-k4",
+   "tool_results": [
+    "1\tOUTSIDE-TEXT-k4\n2\t",
+    "Refusing to write <work>/k6-plan-edit-linked-file/App Support/chat-tmp/t/D/k: it is a symbolic link. Write to the link's target path instead: <work>/k6-plan-edi"
+   ]
+  }
+ }
+}

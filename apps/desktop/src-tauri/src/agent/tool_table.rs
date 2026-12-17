@@ -4,7 +4,8 @@
 //! by `features/agent/web/lib/tool-kinds.ts`. Tauri-free and pure.
 //!
 //! Only what Rust reads is parsed here (kinds, roles, argument names, the MCP prefix); the label
-//! words and the MCP classes of the same file are the web's (`tool-kinds.ts`).
+//! words of the same file are the web's (`tool-kinds.ts`). Writer's own commands are described by
+//! the CLI registry (`cli::registry::Row`), not here.
 //!
 //! Shared code asks this table what a tool is (`is_shell`, `is_edit`, `launch_args`, the edit's
 //! argument names) and never spells a backend's tool name: a boundary test
@@ -14,19 +15,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-/// The web's kinds, the one vocabulary of every backend (`tool-kinds.ts`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Execute,
-    Edit,
-    Read,
-    Search,
-    Fetch,
-    Agent,
-    Advise,
-    Other,
-}
+pub use crate::tool_kind::Kind;
 
 /// What shared code needs of a tool beyond its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -80,6 +69,11 @@ pub struct Args {
     pub agent_type: Option<String>,
     /// A launch's "run in the background" flag.
     pub background: Option<String>,
+    /// Input keys that change nothing about what a call runs (a shell call's `description`, its
+    /// `timeout`): a shell call that sets any other key beside its command is not read as a bare
+    /// `writer` call (`agent::shell_writer::tag`).
+    #[serde(default)]
+    pub inert: Vec<String>,
     /// A hand-back's report (the text the sub-agent delivers).
     pub report: Option<String>,
 }
@@ -212,6 +206,13 @@ impl ToolTable {
         self.role(tool) == Some(Role::Handback)
     }
 
+    /// The input keys of `tool` that change nothing about what it runs ([`Args::inert`]).
+    pub fn inert_keys(&self, tool: &str) -> &[String] {
+        self.row(tool)
+            .and_then(|r| r.args.as_ref())
+            .map_or(&[], |a| a.inert.as_slice())
+    }
+
     /// The value of the tool's primary argument in `input`: the first of its `primary` keys that
     /// holds a string (the command of a shell, the path of a read).
     pub fn primary_arg<'a>(&self, tool: &str, input: &'a Value) -> Option<&'a str> {
@@ -283,48 +284,12 @@ impl ToolTable {
     }
 }
 
-/// What a Writer MCP command (`search`, `read`, `files`...) is, by the one list of classes every
-/// backend shares (`shared/agent-tools/writer-mcp.json`, the web reads it too): its kind, or
-/// `None` for a command no class names (a write, an app control: the fallback kind).
-pub fn writer_mcp_kind(command: &str) -> Option<Kind> {
-    #[derive(Deserialize)]
-    struct Class {
-        #[serde(rename = "match")]
-        pattern: String,
-        kind: Kind,
-    }
-    #[derive(Deserialize)]
-    struct File {
-        classes: Vec<Class>,
-    }
-    static CLASSES: std::sync::OnceLock<Vec<(regex_lite::Regex, Kind)>> =
-        std::sync::OnceLock::new();
-    let classes = CLASSES.get_or_init(|| {
-        let file: File =
-            serde_json::from_str(include_str!("../../../shared/agent-tools/writer-mcp.json"))
-                .expect("writer-mcp.json is valid");
-        file.classes
-            .into_iter()
-            .map(|c| {
-                (
-                    regex_lite::Regex::new(&c.pattern).expect("a class pattern is a regex"),
-                    c.kind,
-                )
-            })
-            .collect()
-    });
-    classes
-        .iter()
-        .find(|(re, _)| re.is_match(command))
-        .map(|(_, k)| *k)
-}
-
 /// Whether a command of Writer's MCP server only reads: the registry does not mark it as writing
-/// AND its class in `writer-mcp.json` is read or search. The one predicate of every rule that
+/// AND its kind there (`CommandSpec::row`) is read or search. The one predicate of every rule that
 /// lets Writer's tools run without a prompt (an agent's allows, Plan's), so none of them can
 /// drift from the others.
 pub fn is_writer_read_tool(tool: &crate::cli::mcp::ToolSpec) -> bool {
-    !tool.writes && matches!(writer_mcp_kind(&tool.name), Some(Kind::Read | Kind::Search))
+    !tool.writes && matches!(tool.kind, Kind::Read | Kind::Search)
 }
 
 /// Whether Plan mode allows a tool of Writer's server: a read ([`is_writer_read_tool`]) or a read
@@ -343,15 +308,6 @@ mod tests {
     const MINI: &str = r#"{
         "tools":[{"name":"sh","kind":"execute","role":"shell"},
                  {"name":"ed","kind":"edit","role":"replace","args":{"primary":["path"],"old":"o"}}]}"#;
-
-    /// The web builds Writer's prefix from the file's `server`; it is the server's real name.
-    #[test]
-    fn the_shared_writer_server_name_is_the_registry_servers() {
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../shared/agent-tools/writer-mcp.json"))
-                .unwrap();
-        assert_eq!(v["server"], crate::cli::mcp::SERVER_NAME);
-    }
 
     #[test]
     fn the_primary_argument_is_the_first_primary_key_holding_a_string() {

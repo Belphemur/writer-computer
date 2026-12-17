@@ -1114,6 +1114,33 @@ describe("the agent's cards", () => {
     expect(text).toContain("The agent never sees these values");
   });
 
+  it("a skill's run time shows on its card only when it is not the default", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({ ...preview, timeoutSecs: 600 });
+    await mount(card(review()));
+    expect(container.querySelector("[data-skill-card-timeout]")!.textContent).toBe(
+      "Runs up to 10 min",
+    );
+    ipc.skillsReviewGet.mockResolvedValue({ ...preview, timeoutSecs: 90 });
+    await remount(card(review({ reviewId: "review-2" })));
+    expect(container.querySelector("[data-skill-card-timeout]")!.textContent).toBe(
+      "Runs up to 90 s",
+    );
+    // an update that changes it says the time before it
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      kind: "update",
+      timeoutSecs: 1800,
+      wasTimeoutSecs: 30,
+    });
+    await remount(card(review({ reviewId: "review-4" })));
+    expect(container.querySelector("[data-skill-card-timeout]")!.textContent).toBe(
+      "Runs up to 30 min, was 30 s",
+    );
+    ipc.skillsReviewGet.mockResolvedValue(preview);
+    await remount(card(review({ reviewId: "review-3" })));
+    expect(container.querySelector("[data-skill-card-timeout]")).toBeNull();
+  });
+
   it("asks for the stored names of the card's own chat: a secret granted only to another project shows Save…", async () => {
     // the app answers per project: JIRA_SITE is granted for chat P's project only
     ipc.skillsSecretNames.mockImplementation(async (chat: string | null) =>

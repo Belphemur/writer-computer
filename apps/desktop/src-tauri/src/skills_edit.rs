@@ -120,7 +120,8 @@ fn apply_to_skill_md(text: &str, edits: &[(usize, &Edit)]) -> Result<String, Str
         now = apply_one(&now, *n, e, room).map_err(|why| {
             if !e.old.is_empty() && !now.contains(e.old.as_str()) && front.contains(e.old.as_str()) {
                 format!(
-                    "edit {n} (SKILL.md): `old` is in the front matter, which edits do not change: use the description, secrets, paths or network parameter"
+                    "edit {n} (SKILL.md): `old` is in the front matter, which edits do not change: use the {} parameter",
+                    skills_store::front_matter_params_text()
                 )
             } else {
                 why

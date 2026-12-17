@@ -219,6 +219,23 @@ describe("AgentPane", () => {
     expect($("[data-agent-footer]")!.textContent).toMatch(/Stopped/);
   });
 
+  it("an idle chat with a run going: the Stop button shows, but Esc stops nothing", async () => {
+    await openPane();
+    const id = get().activeChatId!;
+    act(() => get().ingest(id, [{ type: "runs-in-flight", count: 1 }], 1));
+    await flush(10);
+    expect(chat().state).toBe("idle");
+    const cancel = vi.spyOn(mock, "cancel");
+    expect(button("Stop")).toBeDefined();
+    key($("[data-agent-composer]")!, "Escape");
+    await flush(10);
+    expect(cancel).not.toHaveBeenCalled();
+    // the button still stops the run
+    await act(async () => button("Stop").click());
+    await flush(10);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   describe("Cmd+Enter: send now", () => {
     async function running() {
       await openPane();
@@ -506,6 +523,28 @@ describe("PermissionCard", () => {
     expect(button("Allow once")).toBeDefined();
     expect(button("Always allow")).toBeDefined();
     expect(button("Deny")).toBeDefined();
+  });
+
+  // ADR 2026-12-16: a Writer tool's card reads as before the registry described its rows
+  it("a Writer tool's card reads as it did: its use, its argument and its type", async () => {
+    const writer = (tool: string, input: Record<string, string>) => ({
+      ...REQ,
+      tool: `mcp__writer__${tool}`,
+      displayName: null,
+      input,
+      suggestions: [],
+    });
+    await mount(writer("delete", { path: "Plan.md" }));
+    let card = $("[data-agent-permission]")!;
+    expect(card.textContent).toContain("The agent wants to use mcp__writer__delete: Plan.md");
+    expect(card.textContent).toContain("Type: Other");
+    expect($("[data-agent-permission-shell-warning]")).toBeNull();
+    await mount(writer("base_create", { file: "Tasks.base", content: "x" }));
+    card = $("[data-agent-permission]")!;
+    expect(card.textContent).toContain(
+      "The agent wants to use mcp__writer__base_create: Tasks.base",
+    );
+    expect(card.textContent).toContain("Type: Search");
   });
 
   it("a shell request says what approving it means; the backend adds its own sentence", async () => {

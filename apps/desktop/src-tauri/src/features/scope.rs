@@ -50,32 +50,67 @@ pub const JOIN_WAIT: Duration = crate::close::STEP_LIMIT;
 // ---------- cancellation ----------
 
 /// A one-way flag with an interruptible sleep: the scope fires it on stop, long-running scope
-/// code checks it or sleeps on it instead of on the clock.
+/// code checks it or sleeps on it instead of on the clock. A child ([`CancelToken::child`],
+/// [`CancelToken::child_of`]) is also fired by the tokens it came from: one run of a scope can be
+/// stopped alone (its call went away), with its chat, or with the scope.
 #[derive(Clone, Default)]
-pub struct CancelToken(Arc<(Mutex<bool>, Condvar)>);
+pub struct CancelToken {
+    flag: Arc<(Mutex<bool>, Condvar)>,
+    parents: Vec<CancelToken>,
+}
 
 impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
-        *self.0 .0.lock()
+        *self.flag.0.lock() || self.parents_cancelled()
+    }
+
+    fn parents_cancelled(&self) -> bool {
+        self.parents.iter().any(CancelToken::is_cancelled)
     }
 
     pub fn cancel(&self) {
-        *self.0 .0.lock() = true;
-        self.0 .1.notify_all();
+        *self.flag.0.lock() = true;
+        self.flag.1.notify_all();
     }
 
-    /// Sleeps for `d`; `false` when the token fired first (the caller should return).
+    /// A token fired by [`Self::cancel`] on itself or on this one (and this one's parents).
+    pub fn child(&self) -> CancelToken {
+        Self::child_of(&[self])
+    }
+
+    /// A token fired by [`Self::cancel`] on itself or on any of `parents` (and theirs).
+    pub fn child_of(parents: &[&CancelToken]) -> CancelToken {
+        CancelToken {
+            flag: Arc::default(),
+            parents: parents.iter().map(|p| (*p).clone()).collect(),
+        }
+    }
+
+    /// Sleeps for `d`; `false` when the token fired first (the caller should return). A child
+    /// wakes on its own flag at once and looks at its parents every [`PARENT_LOOK`].
     pub fn sleep(&self, d: Duration) -> bool {
         let deadline = Instant::now() + d;
-        let mut cancelled = self.0 .0.lock();
-        while !*cancelled {
-            if self.0 .1.wait_until(&mut cancelled, deadline).timed_out() {
-                return !*cancelled;
+        let mut cancelled = self.flag.0.lock();
+        loop {
+            if *cancelled || self.parents_cancelled() {
+                return false;
+            }
+            let until = if self.parents.is_empty() {
+                deadline
+            } else {
+                deadline.min(Instant::now() + PARENT_LOOK)
+            };
+            if self.flag.1.wait_until(&mut cancelled, until).timed_out()
+                && Instant::now() >= deadline
+            {
+                return !*cancelled && !self.parents_cancelled();
             }
         }
-        false
     }
 }
+
+/// How often a child token's sleep looks at its parents.
+const PARENT_LOOK: Duration = Duration::from_millis(50);
 
 // ---------- the census ----------
 
@@ -154,6 +189,17 @@ impl Spawner {
 
     pub fn token(&self) -> &CancelToken {
         &self.token
+    }
+
+    /// The same spawner whose token is `token` (a [`CancelToken::child`] of this one's, so the
+    /// scope's stop still fires it): what one run that can be stopped alone is given. Its threads
+    /// and processes stay the scope's.
+    pub fn with_token(&self, token: CancelToken) -> Spawner {
+        Spawner {
+            spawn: Arc::clone(&self.spawn),
+            process: Arc::clone(&self.process),
+            token,
+        }
     }
 
     /// An interruptible sleep (`false`: the scope stopped, do not go on).
@@ -700,6 +746,31 @@ pub fn verify_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child token fires with its parent (a run stops with its scope) and alone (a run stops
+    /// with its chat); firing it leaves the parent and its siblings alone, and its sleep wakes on
+    /// either.
+    #[test]
+    fn a_child_token_fires_with_its_parent_or_alone() {
+        let parent = CancelToken::default();
+        let (a, b) = (parent.child(), parent.child());
+        a.cancel();
+        assert!(a.is_cancelled() && !b.is_cancelled() && !parent.is_cancelled());
+        assert!(!a.sleep(Duration::from_secs(5)));
+        let started = Instant::now();
+        let c = parent.child().child();
+        let p = parent.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            p.cancel();
+        });
+        assert!(!c.sleep(Duration::from_secs(5)), "woken by its grandparent");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(b.is_cancelled() && c.is_cancelled());
+        assert!(CancelToken::default()
+            .child()
+            .sleep(Duration::from_millis(60)));
+    }
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::channel;
     use tauri::test::mock_app;

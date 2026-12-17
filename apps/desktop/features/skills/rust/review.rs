@@ -183,6 +183,14 @@ pub struct Preview {
     /// An update a script made (`skill_update`'s `code`, ADR 2026-12-16): its source, which the card
     /// offers behind a disclosure under "Made by a script". `None` for any other card.
     pub script: Option<String>,
+    /// How long each run of the skill's scripts may take (`metadata.writer-timeout`) when it is not
+    /// the default: a write that leaves it so, or the run itself. The card says it in one line.
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    /// An update that changes the run time: the time before it, which the card says next to the new
+    /// one (`timeout_secs`); on an update that leaves it, neither is set.
+    #[serde(default)]
+    pub was_timeout_secs: Option<u32>,
 }
 
 /// The order a card was opened in, from its id (`review-<n>-…`): ids sort as text, not by it.
@@ -765,6 +773,8 @@ mod tests {
             online_blocked: None,
             user_written: false,
             writes_data: false,
+            timeout_secs: None,
+            was_timeout_secs: None,
             run: None,
             script: None,
         }

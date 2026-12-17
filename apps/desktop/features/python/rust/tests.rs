@@ -101,13 +101,51 @@ fn the_settings_default_to_no_online_runs_and_an_automatic_tool() {
 #[test]
 fn the_timeout_is_a_whole_number_of_seconds_in_range() {
     use std::time::Duration;
-    let t = crate::pysandbox::parse_timeout;
+    fn t(v: Option<&str>) -> Result<std::time::Duration, String> {
+        crate::pysandbox::parse_timeout("timeout=", v)
+    }
+    let max = crate::pysandbox::MAX_TIMEOUT_SECS;
+    assert_eq!(
+        max,
+        30 * 60,
+        "the maintainer's most: 30 minutes (2026-12-17)"
+    );
     assert_eq!(t(None).unwrap(), Duration::from_secs(30));
     assert_eq!(t(Some(" 5 ")).unwrap(), Duration::from_secs(5));
-    assert_eq!(t(Some("300")).unwrap(), Duration::from_secs(300));
-    for bad in ["0", "301", "-1", "1.5", "soon", ""] {
-        assert!(t(Some(bad)).is_err(), "{bad:?}");
+    // digits only once trimmed: leading zeros read as the number, a sign or a unit is refused
+    assert_eq!(t(Some("0600")).unwrap(), Duration::from_secs(600));
+    for bad in ["+600", "10m", "99999999999999999999999"] {
+        assert!(t(Some(bad)).is_err(), "{bad}");
     }
+    assert_eq!(t(Some(&max.to_string())).unwrap(), Duration::from_secs(max));
+    let over = (max + 1).to_string();
+    for bad in ["0", over.as_str(), "-1", "1.5", "soon", ""] {
+        let e = t(Some(bad)).unwrap_err();
+        assert!(e.contains(&max.to_string()), "{bad:?}: {e}");
+    }
+    // the skill text says the same numbers (it is static text: a raised most fails here)
+    let skill = SKILLS[0].files[0].content;
+    assert!(
+        skill.contains(&format!(
+            "default {}, at most {max} ({} minutes)",
+            crate::pysandbox::DEFAULT_TIMEOUT_SECS,
+            max / 60
+        )),
+        "writer-python's SKILL.md names the most"
+    );
+    // the shell route's truth, one sentence, the same in the parameter and the skill
+    let shell = "From the shell, a run that would outlast the shell command's own time limit goes on in Writer and its output comes in a message; with no Writer app to take it, the run is cut at that limit.";
+    assert!(crate::cli::registry::TIMEOUT.desc.contains(shell));
+    assert!(skill.contains(shell));
+    // the tool's parameter says the constants' numbers, from the one literal of each
+    let desc = crate::cli::registry::TIMEOUT.desc;
+    assert!(
+        desc.contains(&format!(
+            "default {}, at most {max}",
+            crate::pysandbox::DEFAULT_TIMEOUT_SECS
+        )),
+        "{desc}"
+    );
 }
 
 #[test]
@@ -366,6 +404,17 @@ mod secrets {
         results: Mutex<Option<String>>,
         /// `RunApproval::info.saved_results` of each approval asked (the card's fixed row).
         reads: Mutex<Vec<bool>>,
+        /// What `begin_run` gives a run: the chat's token (`None`: the chat has none, as a chat
+        /// of no session), and the refusal when the chat has no place left.
+        run_token: Mutex<Option<crate::features::scope::CancelToken>>,
+        no_place: Mutex<Option<String>>,
+        /// The runs begun so far, and from which of them a Stop has already fired the token (the
+        /// way a Stop between the call and its late pass does).
+        begun: std::sync::atomic::AtomicUsize,
+        stopped_from: Mutex<Option<usize>>,
+        /// The Stop comes as the run ends (its lease is given back): after the engine's readback,
+        /// before the caller has the report.
+        stop_as_it_ends: std::sync::atomic::AtomicBool,
     }
 
     impl FakeChat {
@@ -387,6 +436,11 @@ mod secrets {
                 folders: Mutex::default(),
                 results: Mutex::default(),
                 reads: Mutex::default(),
+                run_token: Mutex::default(),
+                no_place: Mutex::default(),
+                begun: Default::default(),
+                stopped_from: Mutex::default(),
+                stop_as_it_ends: Default::default(),
             }
         }
 
@@ -476,6 +530,29 @@ mod secrets {
         }
         fn note_late(&self, text: String) {
             self.late.lock().unwrap().push(text);
+        }
+        fn begin_run(&self) -> Result<Option<crate::ipc::RunLease>, String> {
+            if let Some(why) = self.no_place.lock().unwrap().clone() {
+                return Err(why);
+            }
+            let n = self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let token = self.run_token.lock().unwrap().clone();
+            if let (Some(token), Some(from)) = (&token, *self.stopped_from.lock().unwrap()) {
+                if n >= from {
+                    token.cancel();
+                }
+            }
+            let stop = self
+                .stop_as_it_ends
+                .load(std::sync::atomic::Ordering::SeqCst);
+            Ok(token.map(|t| {
+                let fire = t.clone();
+                crate::ipc::RunLease::new(t, move || {
+                    if stop {
+                        fire.cancel();
+                    }
+                })
+            }))
         }
     }
 
@@ -579,6 +656,289 @@ mod secrets {
     fn host() -> (Arc<FakeHost>, Keychain) {
         let kc = Keychain::default();
         (host_over(&kc, true), kc)
+    }
+
+    // ---- a run stops with its chat, its call or a Stop (2026-12-17) -----------------------------
+
+    /// An offline in-app run of `code` whose chat's token is `chat` (`None`: a run of no chat), as
+    /// `run_online` and `skills:run` make it: the future, not yet awaited.
+    fn chat_run(
+        h: &Arc<FakeHost>,
+        chat: Option<crate::features::scope::CancelToken>,
+        code: &str,
+    ) -> BoxFuture<'static, Result<crate::pysandbox::Report, IpcError>> {
+        chat_run_reading(h, chat, code, None)
+    }
+
+    /// `chat_run` with the chat's saved tool results as the run's no-card reach.
+    fn chat_run_reading(
+        h: &Arc<FakeHost>,
+        chat: Option<crate::features::scope::CancelToken>,
+        code: &str,
+        agent_results: Option<PathBuf>,
+    ) -> BoxFuture<'static, Result<crate::pysandbox::Report, IpcError>> {
+        let host: Arc<dyn Host> = h.clone();
+        let chat = chat.map(|token| {
+            let c = FakeChat::of(h.vault.clone());
+            *c.run_token.lock().unwrap() = Some(token);
+            Arc::new(c) as Arc<dyn ChatHandle>
+        });
+        let run = crate::pysandbox::app_run::AppRun {
+            vault: h.vault.clone(),
+            request: crate::pysandbox::Request {
+                staged_skill: Vec::new(),
+                staged_entry: None,
+                skill_view: None,
+                code: code.into(),
+                dependencies: String::new(),
+                files: Vec::new(),
+                args: Vec::new(),
+                staged_digest: None,
+                approved_folders: None,
+                approved_sockets: None,
+                allowed: Default::default(),
+                grants: Vec::new(),
+                timeout: std::time::Duration::from_secs(60),
+                secrets: Vec::new(),
+                ignored_vault_lines: Vec::new(),
+                staged_root: None,
+                timeout_raise: None,
+                agent_results,
+                reach_named: false,
+                chat_tmp: None,
+            },
+            network: false,
+            approver: None,
+            ask: false,
+            chat,
+        };
+        Box::pin(async move { crate::pysandbox::app_run::run_in_app(&host, run).await })
+    }
+
+    /// Every file named `name` under `dir`, at any depth.
+    fn found(dir: &Path, name: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    todo.push(p);
+                } else if e.file_name() == name {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Waits until the run's script has written `name` in its run folder: it is in flight.
+    fn in_flight(h: &Arc<FakeHost>, name: &str) {
+        let t = std::time::Instant::now();
+        while found(&h.engine.data_dir, name).is_empty() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !found(&h.engine.data_dir, name).is_empty(),
+            "the run started"
+        );
+    }
+    use std::time::Duration;
+
+    /// The chat's token fires (its end, or a Stop): its run is killed at once (the way its timeout
+    /// kills it), answers [`app_run::RUN_STOPPED`], leaves nothing in the vault or the run folders;
+    /// another chat's run and a run of no chat go on to their own end.
+    #[test]
+    fn a_chats_run_stops_when_its_token_fires_and_no_other_run_does() {
+        let (h, _) = host();
+        let (a_chat, b_chat) = (
+            crate::features::scope::CancelToken::default(),
+            crate::features::scope::CancelToken::default(),
+        );
+        let a = tauri::async_runtime::spawn(chat_run(
+            &h,
+            Some(a_chat.clone()),
+            "echo started > made-by-a.txt; sleep 30; echo late",
+        ));
+        let b =
+            tauri::async_runtime::spawn(chat_run(&h, Some(b_chat.clone()), "sleep 1; echo b-done"));
+        let none = tauri::async_runtime::spawn(chat_run(&h, None, "sleep 1; echo none-done"));
+        in_flight(&h, "made-by-a.txt");
+        let stopped = std::time::Instant::now();
+        a_chat.cancel();
+        let a = tauri::async_runtime::block_on(a).unwrap();
+        assert!(
+            stopped.elapsed() < crate::close::STEP_LIMIT,
+            "{:?}",
+            stopped.elapsed()
+        );
+        assert_eq!(
+            a.unwrap_err().message,
+            crate::pysandbox::app_run::RUN_STOPPED
+        );
+        let b = tauri::async_runtime::block_on(b).unwrap().unwrap();
+        assert!(
+            b.succeeded() && b.stdout.contains("b-done"),
+            "{}",
+            b.render()
+        );
+        assert!(!b_chat.is_cancelled());
+        let none = tauri::async_runtime::block_on(none).unwrap().unwrap();
+        assert!(none.succeeded() && none.stdout.contains("none-done"));
+        assert!(found(&h.vault, "made-by-a.txt").is_empty());
+        assert!(found(&h.engine.data_dir, "made-by-a.txt").is_empty());
+    }
+
+    /// A run that reads the chat's saved tool results (PR #82's reach) and is stopped by the chat's
+    /// token leaves nothing behind: no vault write, its results untouched, no run folder left.
+    #[test]
+    fn a_stopped_run_with_the_saved_results_reach_leaves_nothing_behind() {
+        let (h, _) = host();
+        let results = tempfile::tempdir().unwrap();
+        std::fs::write(results.path().join("result.txt"), "saved").unwrap();
+        let chat = crate::features::scope::CancelToken::default();
+        let run = tauri::async_runtime::spawn(chat_run_reading(
+            &h,
+            Some(chat.clone()),
+            "echo started > made-by-reach.txt; sleep 30",
+            Some(results.path().to_path_buf()),
+        ));
+        in_flight(&h, "made-by-reach.txt");
+        chat.cancel();
+        let out = tauri::async_runtime::block_on(run).unwrap();
+        assert_eq!(
+            out.unwrap_err().message,
+            crate::pysandbox::app_run::RUN_STOPPED
+        );
+        assert!(found(&h.vault, "made-by-reach.txt").is_empty());
+        assert!(found(&h.engine.data_dir, "made-by-reach.txt").is_empty());
+        let left: Vec<_> = std::fs::read_dir(results.path())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(results.path().join("result.txt")).unwrap(),
+            "saved"
+        );
+    }
+
+    /// A staged-root run (`skill_update`'s `code`) whose Stop fired during its readback has a good
+    /// report, but the caller would apply it: it is stopped, never handed back.
+    #[test]
+    fn a_staged_root_run_stopped_during_its_readback_is_refused_not_handed_back() {
+        let (h, _) = host();
+        let run_with = |stop: bool| {
+            let c = FakeChat::of(h.vault.clone());
+            *c.run_token.lock().unwrap() = Some(Default::default());
+            c.stop_as_it_ends
+                .store(stop, std::sync::atomic::Ordering::SeqCst);
+            let host: Arc<dyn Host> = h.clone();
+            tauri::async_runtime::block_on(crate::pysandbox::app_run::run_in_app(
+                &host,
+                crate::pysandbox::app_run::AppRun {
+                    vault: h.vault.clone(),
+                    request: crate::pysandbox::Request::on_staged_root(
+                        "echo hi".into(),
+                        vec![("SKILL.md".into(), b"x".to_vec())],
+                        crate::skills_store::SCRIPT_READ_BACK,
+                        Duration::from_secs(30),
+                    ),
+                    network: false,
+                    approver: None,
+                    ask: false,
+                    chat: Some(Arc::new(c) as Arc<dyn ChatHandle>),
+                },
+            ))
+        };
+        let report = run_with(false).unwrap();
+        assert!(
+            report.succeeded() && report.root.is_some(),
+            "{}",
+            report.render()
+        );
+        let e = run_with(true).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::app_run::RUN_STOPPED);
+    }
+
+    /// A run whose chat already stopped or ended is refused before anything is staged or spawned,
+    /// and told so as a stop: a late pass says nothing for it.
+    #[test]
+    fn a_run_of_a_chat_that_stopped_is_refused_before_it_starts_and_counts_as_stopped() {
+        let (h, _) = host();
+        let ended = crate::features::scope::CancelToken::default();
+        ended.cancel();
+        let e = tauri::async_runtime::block_on(chat_run(&h, Some(ended), "echo x > ran.txt"))
+            .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::app_run::STOPPED_BEFORE_START);
+        assert!(crate::pysandbox::app_run::was_stopped(&e));
+        assert!(found(&h.engine.data_dir, "ran.txt").is_empty());
+        assert!(found(&h.vault, "ran.txt").is_empty());
+    }
+
+    /// The future that awaits a run is dropped (its caller went away: a shell tool's limit, a Stop
+    /// that drops the in-band call, a closed connection): the run is killed within the step limit
+    /// and leaves nothing. A run awaited by its own task (the late path) outlives its call.
+    #[test]
+    fn a_dropped_call_kills_its_run_and_a_late_run_outlives_its_call() {
+        let (h, _) = host();
+        let dropped = tauri::async_runtime::spawn(chat_run(
+            &h,
+            None,
+            "echo started > dropped.txt; sleep 30; echo late",
+        ));
+        in_flight(&h, "dropped.txt");
+        let stopped = std::time::Instant::now();
+        dropped.abort();
+        let t = std::time::Instant::now();
+        while !found(&h.engine.data_dir, "dropped.txt").is_empty()
+            && t.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            found(&h.engine.data_dir, "dropped.txt").is_empty(),
+            "its run folder is gone"
+        );
+        assert!(
+            stopped.elapsed() < crate::close::STEP_LIMIT,
+            "{:?}",
+            stopped.elapsed()
+        );
+        assert!(found(&h.vault, "dropped.txt").is_empty());
+        // the late path: a task of its own whose handle the call drops at once
+        let marker = h.engine.data_dir.join("late-done");
+        let late = tauri::async_runtime::spawn(chat_run(
+            &h,
+            None,
+            &format!("sleep 1; echo done > {}", marker.display()),
+        ));
+        drop(late);
+        let t = std::time::Instant::now();
+        while !marker.exists() && t.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(marker.exists(), "the late run went on after its call");
+    }
+
+    /// The feature's own stop (it is switched off, the app quits) still stops a chat's run: the
+    /// run's token is a child of the scope's too.
+    #[test]
+    fn the_features_stop_still_stops_a_chats_run() {
+        let (h, _) = host();
+        let chat = crate::features::scope::CancelToken::default();
+        let a = tauri::async_runtime::spawn(chat_run(
+            &h,
+            Some(chat.clone()),
+            "echo started > off.txt; sleep 30; echo late",
+        ));
+        in_flight(&h, "off.txt");
+        let stopped = std::time::Instant::now();
+        h.scope.shutdown(Duration::ZERO);
+        let a = tauri::async_runtime::block_on(a).unwrap();
+        assert!(stopped.elapsed() < crate::close::STEP_LIMIT);
+        assert!(a.is_err() || !a.unwrap().succeeded());
+        assert!(!chat.is_cancelled(), "the chat goes on");
     }
 
     fn call_in(
@@ -1745,13 +2105,139 @@ mod secrets {
         let said = out["text"].as_str().unwrap();
         assert!(said.contains("you get its output in a message"), "{out}");
         assert!(!said.contains("call run_python again"), "{out}");
+        // the user did approve this one, and the call says so; the later note claims nothing
+        assert!(said.starts_with("The user approved this run"), "{out}");
         let told = until_told(&h, 1);
         assert!(
             told[0].contains("succeeded") && told[0].contains("done-late"),
             "{told:?}"
         );
+        assert!(!told[0].contains("approved"), "{told:?}");
         assert!(marker.exists(), "it ran, once");
         assert_eq!(h.chat.late.lock().unwrap().len(), 1);
+    }
+
+    /// A run approved with no card (an allowance) that the route's time cannot cover is not run
+    /// inline, where the route would cut it: it goes on after the call on the grant it took (asked
+    /// once, never twice) and the agent hears its output as a note.
+    #[test]
+    fn a_run_approved_with_no_card_that_the_routes_time_cannot_cover_runs_after_the_call() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        *h.chat.route_limit.lock().unwrap() = Some(std::time::Duration::from_secs(10));
+        let out = call(&h, ipc::RUN_ONLINE, run_args("echo done-after")).unwrap();
+        let said = out["text"].as_str().unwrap();
+        assert!(said.contains("you get its output in a message"), "{out}");
+        // nobody approved this one (a remembered grant covered it): no sentence says someone did
+        assert!(!said.contains("approved"), "{out}");
+        let told = until_told(&h, 1);
+        assert!(
+            told[0].contains("succeeded") && told[0].contains("done-after"),
+            "{told:?}"
+        );
+        assert!(!told[0].contains("approved"), "{told:?}");
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 1, "asked once");
+        // a run that fits the route's time runs in the call
+        *h.chat.route_limit.lock().unwrap() = None;
+        let out = call(&h, ipc::RUN_ONLINE, run_args("echo inline")).unwrap();
+        assert!(out["text"].as_str().unwrap().contains("inline"), "{out}");
+    }
+
+    /// A late run whose token fired before it began (a Stop between the call and its pass) is a
+    /// stopped run: the agent hears nothing, where it used to be told "the chat ended".
+    #[test]
+    fn a_late_run_stopped_before_it_starts_tells_the_agent_nothing() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        *h.chat.route_limit.lock().unwrap() = Some(std::time::Duration::from_secs(10));
+        // the call's own pass (it asks nothing and defers) runs; the Stop comes before the late one
+        *h.chat.run_token.lock().unwrap() = Some(Default::default());
+        *h.chat.stopped_from.lock().unwrap() = Some(1);
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        let out = call(&h, ipc::RUN_ONLINE, run_args(&code)).unwrap();
+        assert!(out["text"]
+            .as_str()
+            .unwrap()
+            .contains("you get its output in a message"));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(
+            h.chat.late.lock().unwrap().is_empty(),
+            "a stop says nothing"
+        );
+        assert!(!marker.exists(), "nothing ran");
+    }
+
+    /// A chat with no place left for a run (4 are going) refuses the call by name, before its
+    /// approval is asked and before anything is staged: no card, no question, nothing runs.
+    #[test]
+    fn a_call_the_chat_has_no_place_for_is_refused_by_name_with_no_card() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        let sentence = "4 runs are already going in this chat; wait for one to finish";
+        *h.chat.no_place.lock().unwrap() = Some(sentence.into());
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        let e = call(&h, ipc::RUN_ONLINE, run_args(&code)).unwrap_err();
+        assert_eq!(e.message, sentence);
+        assert!(!marker.exists());
+        assert_eq!(h.chat.cards.lock().unwrap().len(), 0, "no card");
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 0, "nothing asked");
+        // a place came back: the same call runs
+        *h.chat.no_place.lock().unwrap() = None;
+        let out = call(&h, ipc::RUN_ONLINE, run_args("echo went")).unwrap();
+        assert!(out["text"].as_str().unwrap().contains("went"), "{out}");
+    }
+
+    /// A grant a deferred pass carried is for the call it was taken for: another call (its digest
+    /// differs) is asked as any call is.
+    #[test]
+    fn a_carried_grant_is_spent_only_by_the_call_it_was_taken_for() {
+        use crate::pysandbox::secrets::{Approver, RunCall};
+        let (h, _) = host();
+        let host: Arc<dyn Host> = h.clone();
+        let chat: Arc<dyn ChatHandle> = h.chat.clone();
+        let approver = |digest: &str| {
+            let carried: ipc::Carried = Default::default();
+            *carried.lock().unwrap() = Some(ipc::CarriedGrant {
+                digest: digest.into(),
+                read_only: vec![],
+                sockets: vec![],
+            });
+            ipc::AppApprover {
+                host: host.clone(),
+                chat: chat.clone(),
+                route: crate::ipc::ToolRoute::Agent,
+                tool_call: None,
+                parked: Default::default(),
+                owner: false,
+                read_only: Default::default(),
+                sockets: Default::default(),
+                defer: false,
+                carried,
+            }
+        };
+        let call_of = |digest: &'static str| RunCall {
+            names: &[],
+            folders: &[],
+            online: true,
+            digest,
+            code: "print(1)",
+            requirements: &[],
+            files: &[],
+            timeout_secs: 30,
+            info: Default::default(),
+        };
+        // the call the grant was taken for runs on it, asking nothing
+        assert!(approver("d1").approve(&call_of("d1")).is_ok());
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 0);
+        // another call is asked (the chat here answers with a card to wait on)
+        let _ = approver("d1").approve(&call_of("d2"));
+        assert_eq!(
+            h.chat.runs.lock().unwrap().len(),
+            1,
+            "asked, as any call is"
+        );
     }
 
     /// The wait ran out with the card open: the call says it is still waiting and not to call
@@ -3184,6 +3670,7 @@ fn an_inline_only_script_needs_the_install_allowance() {
         reach_named: false,
         staged_root: None,
         chat_tmp: None,
+        timeout_raise: None,
     };
     let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";
     assert_eq!(ipc::run_worst_case(&req(inline, "")), timeout + install);

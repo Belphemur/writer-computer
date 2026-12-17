@@ -88,7 +88,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            install_timeout: Duration::from_secs(180),
+            install_timeout: INSTALL_TIMEOUT,
             max_out: 64 * 1024,
             memory: 4 << 30,
             file: 256 << 20,
@@ -162,9 +162,27 @@ pub fn sandbox_found(find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
         })
 }
 
-/// The default and the most a script may run, in seconds (the tool's `timeout=`).
-pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
-pub const MAX_TIMEOUT_SECS: u64 = 300;
+/// The default and the most a script may run, in seconds (`run_python`'s `timeout=`, a skill's
+/// `metadata.writer-timeout`). Each number is written once, in its macro, so a text built at
+/// compile time (`concat!`, a tool's parameter) says the same as the constant; every wait that
+/// must outlast a run derives from [`MAX_TIMEOUT_SECS`] (`app_run::RUN_WAIT`, `skills:write`).
+macro_rules! default_timeout_secs {
+    () => {
+        30
+    };
+}
+macro_rules! max_timeout_secs {
+    () => {
+        1800
+    };
+}
+// crate-internal: used as `crate::pysandbox::default_timeout_secs!()`
+pub(crate) use {default_timeout_secs, max_timeout_secs};
+pub const DEFAULT_TIMEOUT_SECS: u64 = default_timeout_secs!();
+pub const MAX_TIMEOUT_SECS: u64 = max_timeout_secs!();
+/// The most the install phase may take ([`Limits::install_timeout`]): a constant so the waits
+/// that must outlast a run can be static.
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// One call of the tool.
 #[derive(Debug, Clone)]
@@ -244,6 +262,10 @@ pub struct Request {
     /// [`Report::root`]. Such a run has nothing else: no `files`, grants, secrets, dependencies or
     /// staged skill (refused otherwise, before anything is made). `None` for every other run.
     pub staged_root: Option<StagedRoot>,
+    /// How a longer run is asked for, said when this one times out: what the caller's own tool
+    /// takes (`skill_update run_timeout=` for a skill's script). `None`: `run_python`'s
+    /// `timeout=`.
+    pub timeout_raise: Option<String>,
 }
 
 /// A run's root in place of the vault ([`Request::staged_root`]).
@@ -283,6 +305,7 @@ impl Request {
             secrets: Vec::new(),
             ignored_vault_lines: Vec::new(),
             staged_root: Some(StagedRoot { files, caps }),
+            timeout_raise: None,
             // a script on a private copy of a skill reads nothing of the home folder
             agent_results: None,
             reach_named: false,

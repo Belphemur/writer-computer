@@ -153,6 +153,20 @@ function ReviewFiles({ preview }: { preview: Preview }) {
   );
 }
 
+/** Seconds as the card says them: whole minutes as minutes. */
+function duration(secs: number): string {
+  return secs >= 60 && secs % 60 === 0 ? `${secs / 60} min` : `${secs} s`;
+}
+
+/**
+ * A skill's run time (`metadata.writer-timeout`) as its card says it, with the time before it
+ * when an update changes it.
+ */
+export function runTimeLabel(secs: number, was?: number | null): string {
+  const now = `Runs up to ${duration(secs)}`;
+  return was == null ? now : `${now}, was ${duration(was)}`;
+}
+
 export function SkillToolCard({
   result,
   chatId,
@@ -602,6 +616,14 @@ function PendingReview({
         {run && preview.online && (
           <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
             Uses the network
+          </span>
+        )}
+        {preview.timeoutSecs != null && (
+          <span
+            data-skill-card-timeout
+            className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]"
+          >
+            {runTimeLabel(preview.timeoutSecs, preview.wasTimeoutSecs)}
           </span>
         )}
         {preview.userWritten && (

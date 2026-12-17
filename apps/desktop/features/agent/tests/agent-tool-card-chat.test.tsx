@@ -2,7 +2,7 @@
 // (the Skills review binds its approval to it); outside a chat it is told none.
 // @vitest-environment jsdom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { agentToolCardContributions } from "@/lib/features/agent-tool-cards";
 import { ChatIdContext } from "@features/agent/web/lib/chat-id-context";
@@ -14,7 +14,10 @@ import type { ToolBlock } from "@features/agent/web/lib/transcript";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const seen: (string | null)[] = [];
+const roots: Root[] = [];
 afterEach(() => {
+  // a mounted row hears the cards change (`useAgentToolCardsVersion`): unmount it first
+  for (const r of roots.splice(0)) act(() => r.unmount());
   agentToolCardContributions.remove("test.card");
   seen.length = 0;
 });
@@ -45,8 +48,10 @@ function render(chatId: string | null) {
     },
   });
   const host = document.createElement("div");
+  const root = createRoot(host);
+  roots.push(root);
   act(() =>
-    createRoot(host).render(
+    root.render(
       <ChatIdContext.Provider value={chatId}>
         <ToolRow block={block()} />
       </ChatIdContext.Provider>,

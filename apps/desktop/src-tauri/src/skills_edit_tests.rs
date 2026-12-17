@@ -104,6 +104,7 @@ fn update() -> Update {
         secrets: None,
         paths: None,
         network: None,
+        timeout: None,
         skill_md: None,
         carried: None,
         based_on: Default::default(),
@@ -152,6 +153,14 @@ fn an_old_only_in_the_front_matter_names_the_parameters() {
         e.contains("front matter") && e.contains("description"),
         "{e}"
     );
+    // the list is the one table the guard's hints come from: every parameter, the run time too
+    assert!(
+        e.ends_with("use the description, secrets, paths, network or run_timeout parameter"),
+        "{e}"
+    );
+    for (_, param) in crate::skills_store::FRONT_MATTER_PARAMS {
+        assert!(e.contains(param), "{param}: {e}");
+    }
 }
 
 #[test]
@@ -329,4 +338,27 @@ fn a_save_after_the_plan_is_not_replaced_by_the_write() {
         "print('the user')\n"
     );
     assert_eq!(fs::read_to_string(v.dir.join("SKILL.md")).unwrap(), SKILL);
+}
+
+/// A skill's run time is a guarded key: a script's whole `SKILL.md` that changes
+/// `metadata.writer-timeout` is refused with the parameter to use (`run_timeout`), like the
+/// network; exact edits never reach the front matter.
+#[test]
+fn a_script_cannot_change_the_skills_run_time() {
+    let v = vault();
+    let text =
+        "---\nname: tool\ndescription: d\nmetadata:\n  writer-created-by: agent\n---\nBody\n";
+    fs::write(v.dir.join("SKILL.md"), text).unwrap();
+    let by_script = Update {
+        skill_md: Some(text.replace(
+            "  writer-created-by: agent\n",
+            "  writer-created-by: agent\n  writer-timeout: \"600\"\n",
+        )),
+        ..update()
+    };
+    let e = plan_update(&v.root, &by_script).unwrap_err().to_string();
+    assert!(
+        e.contains("metadata.writer-timeout") && e.contains("run_timeout"),
+        "{e}"
+    );
 }

@@ -721,6 +721,16 @@ pub struct Session {
     /// idle end and the next message) keeps the session, and so the folder; every end of the chat
     /// deletes it ([`Self::shutdown`], [`Self::finish_terminal`], the drop as a backstop).
     temp: Option<crate::pysandbox::chat_tmp::ChatTemp>,
+    /// Fired when the chat ends, never before (an idle end of its process or a reload is not its
+    /// end): every token in [`Self::runs`] is its child.
+    ended: CancelToken,
+    /// What the chat's Python runs in flight watch (`ChatHandle::run_token`): a child of
+    /// [`Self::ended`], fired and renewed by a Stop (the maintainer's decision, 2026-12-17: Stop
+    /// stops everything, the turn's runs and any late run still going), so the chat keeps working
+    /// and its next run gets the new one.
+    runs: Mutex<CancelToken>,
+    /// The runs in flight, counted and limited (`live_runs`): their places are leases.
+    live_runs: Arc<super::live_runs::LiveRuns>,
     inner: StateLock,
 }
 
@@ -803,6 +813,7 @@ impl Session {
         let log =
             EventLog::new(init.chat_id.clone(), init.sink, &spawner).map_err(|e| e.to_string())?;
         let tools = init.backend.tools();
+        let ended = CancelToken::default();
         let session = Arc::new_cyclic(|me| Session {
             me: me.clone(),
             chat_id: init.chat_id,
@@ -818,10 +829,13 @@ impl Session {
             changes: Arc::clone(&shared.changes),
             points: shared.points.clone(),
             timing: shared.timing,
+            live_runs: super::live_runs::LiveRuns::new(Arc::clone(&log)),
             log,
             live: AtomicBool::new(false),
             route_writes: Arc::default(),
             temp: init.temp,
+            runs: Mutex::new(ended.child()),
+            ended,
             inner: StateLock::new(Inner {
                 launch: with_chat_rules(config, me.clone()),
                 agent_tiers: BTreeMap::new(),
@@ -1753,9 +1767,7 @@ impl Session {
             *writer_command = g
                 .tool_names
                 .get(tool_call_id)
-                .filter(|t| tools.is_shell(t))
-                .and_then(|t| tools.primary_arg(t, input))
-                .and_then(|text| super::shell_writer::classify(text, launcher.as_deref()));
+                .and_then(|t| super::shell_writer::tag(tools, t, input, launcher.as_deref()));
         }
         // the line that tells the person the shell is the route, pushed right after `init`'s own
         let mut route_notice: Option<AgentEvent> = None;
@@ -2767,6 +2779,10 @@ impl Session {
         g.turn_active = false;
         g.queue.clear();
         g.state = AgentSessionState::Ended;
+        // however the chat ended: a run it asked for has nowhere to answer
+        self.stop_runs();
+        // the runs give their places back after the log closes: the pane hears "none" now
+        self.live_runs.end();
         self.drop_pending(g);
         self.drop_open_cards(g);
         // the chat has ended: so has its temp folder (its process is gone, or never was), removed
@@ -3382,6 +3398,8 @@ impl Session {
     }
 
     pub(crate) fn cancel(self: &Arc<Self>) {
+        // Stop stops everything: the runs of this turn and any late run still going
+        self.stop_turn_runs();
         let mut g = self.inner.lock();
         // Stop answers every call that waits on a card; the cards stay as they are
         self.release_waits(&mut g, crate::ipc::STOPPED_TEXT);
@@ -4387,12 +4405,59 @@ impl Session {
         !g.terminal && self.is_busy(&g)
     }
 
+    /// The chat ended: the Python runs it asked for that are still in flight are stopped (their
+    /// token's parent fires; it only fires, so it is inside any close budget, and the run's own
+    /// wait kills it). An idle end of the process or a reload is not an end of the chat and never
+    /// comes here.
+    fn stop_runs(&self) {
+        self.ended.cancel();
+    }
+
+    /// A Stop: every run of the chat in flight is stopped (the token they watch fires) and the
+    /// next run gets a new one, so the chat goes on.
+    fn stop_turn_runs(&self) {
+        let mut runs = self.runs.lock();
+        runs.cancel();
+        *runs = self.ended.child();
+    }
+
+    /// The token the chat's runs in flight watch: fired by a Stop ([`Self::stop_turn_runs`]) or the
+    /// chat's end ([`Self::stop_runs`]). A run gets it with its place ([`Self::begin_run`]).
+    #[cfg(test)]
+    pub(crate) fn run_token(&self) -> CancelToken {
+        self.runs.lock().clone()
+    }
+
+    /// A place for one more run, with the token it watches, or the refusal when the chat has
+    /// [`super::live_runs::MAX_RUNS_IN_FLIGHT`] going. The token is read under the lock a Stop
+    /// renews it under, so a run never holds one a Stop fired before it began and still starts.
+    /// The place is given back when the lease drops.
+    pub(crate) fn begin_run(&self) -> Result<crate::ipc::RunLease, String> {
+        let token = self.runs.lock();
+        let release = self.live_runs.take()?;
+        // the chat's temp folder counts the same fact, derived from this lease and from nothing
+        // else: it says "a run may be writing here" from before the run starts until its process
+        // really ended (a late run, a Stop and a dropped call included), and its last end clears
+        // an ended chat's folder
+        let in_flight = self.temp.as_ref().map(|t| t.root().begin_run());
+        Ok(crate::ipc::RunLease::new(token.clone(), move || {
+            drop(in_flight);
+            release();
+        }))
+    }
+
+    /// The runs in flight now, for a resync (same reason as [`Self::allowances`]).
+    pub(crate) fn runs_in_flight(&self) -> usize {
+        self.live_runs.count()
+    }
+
     fn close_locked(self: &Arc<Self>, mut g: StateGuard<'_>) {
         if g.terminal {
             return;
         }
         g.terminal = true;
         g.queue.clear();
+        self.stop_runs();
         if let Some(gen) = g.live_gen {
             g.closing = Some(Closing::Closed);
             self.transport.close(Close::Graceful);
@@ -4424,6 +4489,7 @@ impl Session {
             if !g.terminal {
                 g.terminal = true;
                 g.queue.clear();
+                self.stop_runs();
                 if g.live_gen.is_some() {
                     g.closing = Some(Closing::Shutdown);
                     self.signal(&g, Close::Kill);

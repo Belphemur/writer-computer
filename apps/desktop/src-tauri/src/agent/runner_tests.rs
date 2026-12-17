@@ -9600,6 +9600,260 @@ fn a_wired_claude_chats_transport_has_no_agent_level() {
     assert_eq!(t.agent_levels(), 0);
 }
 
+// ---- a chat's Python runs end with the chat (2026-12-17) -------------------------------------
+
+/// A fresh chat id for one test (ids are UUIDs; no test shares one).
+fn fresh_chat() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("7a1f0c2e-3b4d-4e5f-8a6b-{:012x}", 0x7c8d_0000_0000_u64 + n)
+}
+
+/// Closing a chat fires its run token at once (its runs are children of it); an idle end of its
+/// process and a reload do not.
+#[test]
+fn closing_a_chat_fires_its_run_token_and_an_idle_end_or_a_reload_does_not() {
+    let chat = fresh_chat();
+    let mut t = test_timing();
+    t.idle_after = Duration::from_millis(300);
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], "normal", t);
+    h.start(&chat);
+    h.send(&chat, "x");
+    h.turn_finished(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    let runs = s.run_token();
+    let _ = h.sessions.reload("w", &chat);
+    assert!(!runs.is_cancelled(), "a reload is not the chat's end");
+    h.wait_until("idle kill", || h.sessions.live_count("w") == 0);
+    assert!(!runs.is_cancelled(), "an idle end is not the chat's end");
+    h.sessions.close("w", &chat).unwrap();
+    assert!(runs.is_cancelled(), "fired by the close itself");
+}
+
+/// The window closing (or leaving its vault) ends its chats: their run tokens fire inside the
+/// close path.
+#[test]
+fn a_window_that_closes_fires_its_chats_run_tokens() {
+    let chat = fresh_chat();
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let runs = h.sessions.get("w", &chat).unwrap().run_token();
+    let stopped = Instant::now();
+    h.sessions.kill_window("w");
+    assert!(runs.is_cancelled());
+    assert!(stopped.elapsed() < crate::close::STEP_LIMIT);
+}
+
+/// End to end: a real process run as a run of a chat (a child of the chat's token, as
+/// `app_run::run_in_app` makes it) is killed by the chat's close, through the run's own wait.
+#[test]
+fn closing_a_chat_kills_its_running_process() {
+    let chat = fresh_chat();
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let runs = h.sessions.get("w", &chat).unwrap().run_token();
+    let token = crate::features::scope::CancelToken::child_of(&[&runs]);
+    let spawner = crate::features::scope::Spawner::detached().with_token(token);
+    let run = std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        crate::process_run::run_to_end(
+            &spawner,
+            cmd,
+            &crate::process_run::RunOptions::new(Duration::from_secs(60)).kill_group_on_exit(),
+            crate::process_run::Keep::Ends,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let stopped = Instant::now();
+    h.sessions.close("w", &chat).unwrap();
+    let ended = run.join().unwrap();
+    assert!(matches!(
+        ended,
+        Err(crate::process_run::RunError::Cancelled)
+    ));
+    assert!(
+        stopped.elapsed() < crate::close::STEP_LIMIT,
+        "{:?}",
+        stopped.elapsed()
+    );
+}
+
+/// A late run's answer (its call had answered, the run went on in the app) after the chat's
+/// process was ended as idle: the note restarts the chat and is delivered with `--resume`. A chat
+/// that was closed takes no note.
+#[test]
+fn a_late_note_after_an_idle_end_restarts_the_chat_and_a_closed_chat_takes_none() {
+    let chat = fresh_chat();
+    let mut t = test_timing();
+    t.idle_after = Duration::from_millis(300);
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], "normal", t);
+    h.start(&chat);
+    h.send(&chat, "x");
+    h.turn_finished(&chat);
+    h.wait_until("idle kill", || h.sessions.live_count("w") == 0);
+    let s = h.sessions.get("w", &chat).unwrap();
+    assert!(s.note_late("The run of `long` finished: done".into()));
+    assert_eq!(h.turn_finished(&chat), TurnFinishReason::Completed);
+    let argv = h.lines("argv.log");
+    assert_eq!(argv.len(), 2);
+    assert!(argv[1].contains(&format!("--resume {chat}")));
+    assert!(h
+        .lines("stdin.log")
+        .iter()
+        .any(|l| l.contains("[Writer] The run of `long` finished")));
+    h.sessions.close("w", &chat).unwrap();
+    assert!(!s.note_late("too late".into()));
+}
+
+/// A real process run as a run of a chat: a child of the token the chat's runs watch, as
+/// `app_run::run_in_app` makes it, waited on the way a run waits (its kill is the timeout's).
+fn run_watching(
+    token: &crate::features::scope::CancelToken,
+    script: &str,
+) -> std::thread::JoinHandle<Result<crate::process_run::Finished, crate::process_run::RunError>> {
+    let spawner = crate::features::scope::Spawner::detached()
+        .with_token(crate::features::scope::CancelToken::child_of(&[token]));
+    let script = script.to_string();
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script]);
+        crate::process_run::run_to_end(
+            &spawner,
+            cmd,
+            &crate::process_run::RunOptions::new(Duration::from_secs(60)).kill_group_on_exit(),
+            crate::process_run::Keep::Ends,
+        )
+    })
+}
+
+/// Stop stops everything (the maintainer's decision, 2026-12-17): every run in flight for the
+/// chat (the turn's own and a late run of an earlier call) is killed, and the chat goes on: the
+/// next turn completes and a run started after the Stop finishes normally.
+#[test]
+fn stop_kills_the_chats_runs_in_flight_and_the_next_run_goes_on() {
+    let chat = fresh_chat();
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    h.start(&chat);
+    h.send(&chat, "x");
+    h.turn_finished(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    let before = s.run_token();
+    let late = run_watching(&before, "sleep 30");
+    std::thread::sleep(Duration::from_millis(200));
+    let stopped = Instant::now();
+    h.sessions.cancel("w", &chat).unwrap();
+    assert!(matches!(
+        late.join().unwrap(),
+        Err(crate::process_run::RunError::Cancelled)
+    ));
+    assert!(stopped.elapsed() < crate::close::STEP_LIMIT);
+    // the chat goes on: a new token, a run on it ends by itself, the next turn completes
+    let after = s.run_token();
+    assert!(before.is_cancelled() && !after.is_cancelled());
+    let next = run_watching(&after, "sleep 0.2; echo next");
+    let next = next.join().unwrap().unwrap();
+    assert_eq!(next.output.code, Some(0));
+    h.send(&chat, "again");
+    assert_eq!(h.turn_finished(&chat), TurnFinishReason::Completed);
+    // the chat's end still reaches the token of its runs after a Stop
+    h.sessions.close("w", &chat).unwrap();
+    assert!(s.run_token().is_cancelled());
+}
+
+/// The runs of a chat in flight are counted and limited (decided 2026-12-17: 4 at a time, python
+/// and skill runs together): the fifth is refused by name while the others go on, no card asked;
+/// a place comes back when its run ends however it ended (answered, failed, stopped, dropped); the
+/// pane is told each count (`runs-in-flight`) and a resync reads it.
+#[test]
+fn a_chat_has_at_most_four_runs_in_flight_and_a_finished_run_frees_its_place() {
+    use super::live_runs::MAX_RUNS_IN_FLIGHT;
+    let chat = fresh_chat();
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    assert_eq!(MAX_RUNS_IN_FLIGHT, 4);
+    let mut leases: Vec<_> = (0..MAX_RUNS_IN_FLIGHT)
+        .map(|_| s.begin_run().expect("a place"))
+        .collect();
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 4);
+    // the fifth is refused in words the agent can act on, while the four go on
+    let refused = s.begin_run().err().expect("no fifth place");
+    assert_eq!(
+        refused,
+        "4 runs are already going in this chat; wait for one to finish"
+    );
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 4);
+    // a Stop fires every token but a place is given back only when the run itself ends
+    h.sessions.cancel("w", &chat).unwrap();
+    assert!(leases.iter().all(|l| l.token.is_cancelled()));
+    assert!(s.begin_run().is_err());
+    // a run that ends (answered, failed, stopped or dropped alike: the lease drops) frees its place
+    drop(leases.pop());
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 3);
+    let again = s.begin_run().expect("its place came back");
+    assert!(
+        !again.token.is_cancelled(),
+        "after a Stop a run has a fresh token"
+    );
+    drop(leases);
+    drop(again);
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 0);
+    // the pane heard every count, in order
+    let counts: Vec<u32> = std::iter::from_fn(|| {
+        match h.next(&chat, "runs-in-flight", |e| {
+            matches!(e, AgentEvent::RunsInFlight { .. })
+        }) {
+            AgentEvent::RunsInFlight { count } => Some(count),
+            _ => None,
+        }
+    })
+    .take(10)
+    .collect();
+    assert_eq!(counts, [1, 2, 3, 4, 3, 4, 3, 2, 1, 0]);
+}
+
+/// The chat ends while runs are in flight: they give their places back after the log closed, so
+/// the session says "none" itself, before it says the chat ended, and nothing after.
+#[test]
+fn a_chat_that_ends_with_runs_in_flight_tells_the_pane_none_before_it_ends() {
+    let chat = fresh_chat();
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    let (a, b) = (s.begin_run().unwrap(), s.begin_run().unwrap());
+    h.sessions.close("w", &chat).unwrap();
+    let runs = |h: &mut Harness| match h.next(&chat, "runs-in-flight", |e| {
+        matches!(e, AgentEvent::RunsInFlight { .. })
+    }) {
+        AgentEvent::RunsInFlight { count } => count,
+        _ => unreachable!(),
+    };
+    assert_eq!([runs(&mut h), runs(&mut h), runs(&mut h)], [1, 2, 0]);
+    h.next(&chat, "session-ended", |e| {
+        matches!(e, AgentEvent::SessionEnded { .. })
+    });
+    // the runs end after: no count is announced for them any more
+    assert!(a.token.is_cancelled() && b.token.is_cancelled());
+    drop((a, b));
+    assert_eq!(h.sessions.runs_in_flight("w", &chat), 0);
+}
+
+/// The chat's end gives no place to a run that begins after it.
+#[test]
+fn a_run_that_begins_after_the_chats_end_is_stopped_before_it_starts() {
+    let chat = fresh_chat();
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.start(&chat);
+    let s = h.sessions.get("w", &chat).unwrap();
+    h.sessions.close("w", &chat).unwrap();
+    let lease = s.begin_run().expect("a place is counted all the same");
+    assert!(lease.token.is_cancelled());
+}
+
+/// Decided 2026-12-17: an online run that also reads the chat's saved tool results shows one fixed
+/// row on its card, and the row is in nothing approved: the same key (a ticket for the run without
+/// it covers the run with it), an allowance that never holds it and covers both.
 /// Decided 2026-12-17: an online run that also reads the chat's saved tool results, or that is
 /// given the chat's temp folder, shows one fixed row each on its card, and the rows are in nothing
 /// approved: the same key (a ticket for the run without them covers the run with them), an

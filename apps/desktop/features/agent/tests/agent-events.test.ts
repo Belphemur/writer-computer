@@ -66,6 +66,7 @@ describe("agent event contract", () => {
       "secret-run-request", // the runner opens it when an online run asks for secrets
       "secret-resolved", // the runner closes it when the card is answered
       "chat-secret-allowances", // the runner lists the chat's "Allow for this chat" (D7)
+      "runs-in-flight", // the session counts the runs of the chat that are in flight
       "secret-run-covered", // the runner notes a run an allowance covered (D7)
       "card-waiting", // the runner says a running call waits on a card (D8)
       "retrying", // a retry is not in the goldens (synthetic mapper tests cover it)
@@ -145,6 +146,8 @@ describe("agent event contract", () => {
           return e.outcome;
         case "chat-secret-allowances":
           return e.allowances.map((a) => a.id).join(",");
+        case "runs-in-flight":
+          return String(e.count);
         case "secret-run-covered":
           return e.secrets.join(",");
         case "card-waiting":

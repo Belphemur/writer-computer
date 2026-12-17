@@ -151,7 +151,10 @@ impl ClaudeAdapter {
     /// tools (a `Read(..)` rule covers Read, Grep and Glob, an `Edit(..)` rule every tool that
     /// writes a file), named by role from the tool table, on the absolute `//<dir>/**`. Recorded
     /// with the real CLI (`fixtures/k-k04-chat-temp-rules.json`): a path with a space works, a link
-    /// in the folder that leads out is still asked, plan mode still asks. None for a path the rule
+    /// in the folder, or in a folder inside it (`k-k05-...`), that leads out is resolved by the CLI at
+    /// each call and still asked, plan mode still asks. The rules are fixed at launch: they cannot
+    /// follow the folder's run-in-flight state (a swap between the CLI's check and its write is not
+    /// covered; a `PreToolUse` hook on the write tools would, `k-k06-...`, see the spec). None for a path the rule
     /// would read as a pattern (or not absolute, or not text): the folder is then asked like any.
     pub fn temp_rules(root: &crate::pysandbox::chat_tmp::TempRoot) -> Vec<String> {
         let Some(dir) = root.path().to_str().filter(|d| {

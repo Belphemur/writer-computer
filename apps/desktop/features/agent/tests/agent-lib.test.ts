@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vite-plus/test";
+import writerCommands from "@shared/agent-tools/writer-commands.json";
 import { contextRefLabel, estimateTokens } from "@features/agent/web/lib/context-text";
 import { createEventPump } from "@features/agent/web/lib/client";
 import type { AgentEvent, AgentEventEnvelope } from "@features/agent/web/lib/events";
@@ -12,12 +13,20 @@ import {
   type Goldens,
 } from "@features/agent/web/lib/mock-client";
 import {
+  KIND_LABEL,
+  overChars,
   permissionChoices,
+  permissionKind,
   permissionSummary,
   primaryArg,
   toolKind,
   toolLabel,
+  truncate,
+  writerCommandSpec,
+  type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
+import { capWriterArgs } from "@features/agent/web/lib/chat-note";
+import { keptReport, MAX_SUBAGENT_SUMMARY_CHARS } from "@features/agent/web/lib/subagents";
 import { agentSettingsFrom } from "@features/agent/web/lib/agent-settings";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 
@@ -31,8 +40,9 @@ describe("tool kinds", () => {
     expect(toolKind("mcp__writer__search")).toBe("search");
     expect(toolKind("mcp__writer__graph_backlinks")).toBe("search");
     expect(toolKind("mcp__writer__read")).toBe("read");
-    // a write tool and another server's tool take the generic row
-    expect(toolKind("mcp__writer__create")).toBe("other");
+    // a write is an edit by the registry's kind (ADR 2026-12-16), another server's tool the generic row
+    expect(toolKind("mcp__writer__create")).toBe("edit");
+    expect(toolKind("mcp__other__create")).toBe("other");
     expect(toolLabel("mcp__writer__search", { query: "pricing" }, false)).toBe("Searched pricing");
     expect(toolLabel("mcp__writer__read", { file: "a/note.md" }, true)).toBe("Reading note.md");
     // rows of old chats keep their rendering
@@ -85,6 +95,103 @@ describe("tool kinds", () => {
     expect(permissionSummary({ ...base, tool: "WebFetch", input: { url: "https://x.test" } })).toBe(
       "The agent wants to use WebFetch: https://x.test",
     );
+    // a Writer write has the registry's kind `edit`, but the card still says the use of its tool
+    // (ADR 2026-12-16: approval cards unchanged), never "edit" for a delete
+    expect(
+      permissionSummary({ ...base, tool: "mcp__writer__delete", input: { path: "Plan.md" } }),
+    ).toBe("The agent wants to use mcp__writer__delete: Plan.md");
+    // a shell request stays a command run, a bare `writer` line too
+    const shell = { ...base, tool: "Bash", input: { command: "writer search query=x" } };
+    expect(permissionKind(shell).kind).toBe("execute");
+    expect(permissionSummary(shell)).toBe("The agent wants to run Bash: writer search query=x");
+  });
+
+  // ADR 2026-12-16: the permission card reads exactly as before the registry described Writer's
+  // calls. The old hand-written classes (`writer-mcp.json`, deleted) and the old card's reading of
+  // them are frozen here as the reference: for every Writer tool and every input of one key (so a
+  // key the card used to pick is never hidden by another), the summary and the "Type:" line match.
+  it("words a Writer tool's permission and its type as before the registry described it", () => {
+    const FALLBACK = ["description", "query", "path", "file_path", "command", "url"];
+    const OLD_CLASSES: [RegExp, ToolKind, string[]][] = [
+      [
+        /^(search|search_context|files|folders|tags?|tasks|graph_.+|bases?(_.+)?|dql|properties|property_read)$/,
+        "search",
+        ["query", "file", "path", "name", "tag", "format"],
+      ],
+      [/^(read|file|folder|outline|wordcount|active|status|vaults?)$/, "read", ["file", "path"]],
+      [/^run_python$/, "execute", ["files", "dependencies"]],
+    ];
+    const old = (tool: string, input: Record<string, string>) => {
+      const [, kind, keys] = OLD_CLASSES.find(([re]) => re.test(tool)) ?? [
+        null,
+        "other" as ToolKind,
+        FALLBACK,
+      ];
+      const arg = keys.map((k) => input[k]).find(Boolean);
+      const name = `mcp__writer__${tool}`;
+      const verb = kind === "execute" ? "run" : "use";
+      return { summary: `The agent wants to ${verb} ${name}${arg ? `: ${arg}` : ""}`, kind };
+    };
+    const base = {
+      requestId: "r",
+      toolCallId: null,
+      displayName: null,
+      description: null,
+      decisionReason: null,
+      suggestions: [],
+    };
+    const tools = Object.values(writerCommands.commands).flatMap((c) =>
+      "tool" in c && c.tool ? [c.tool] : [],
+    );
+    expect(tools.length).toBeGreaterThan(50);
+    const keys = new Set([...FALLBACK, ...OLD_CLASSES.flatMap(([, , k]) => k), "content", "x"]);
+    const inputs = [{}, ...[...keys].map((k) => ({ [k]: `v-${k}` }))];
+    let checked = 0;
+    for (const tool of tools) {
+      for (const input of inputs) {
+        const req = { ...base, tool: `mcp__writer__${tool}`, input };
+        const want = old(tool, input);
+        expect(permissionSummary(req), `${tool} ${JSON.stringify(input)}`).toBe(want.summary);
+        expect(KIND_LABEL[permissionKind(req).kind], tool).toBe(KIND_LABEL[want.kind]);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(500);
+  });
+});
+
+describe("the one cut", () => {
+  it("cuts by code point, never inside an emoji, a label, a note's Writer argument and a report alike", () => {
+    const text = "ab😀😀😀";
+    expect(truncate(text, 10)).toBe(text);
+    // 5 code points (7 UTF-16 units) over a cap of 4: 3 kept and the mark
+    expect(truncate(text, 4)).toBe("ab😀…");
+    expect(truncate("😀".repeat(30), 20)).toBe(`${"😀".repeat(19)}…`);
+    expect(Array.from(truncate("😀".repeat(30), 20)).length).toBe(20);
+    expect(overChars("😀😀", 2)).toBeNull();
+    const note = capWriterArgs({ code: "😀".repeat(5000) }, writerCommandSpec("run_python")) as {
+      code: string;
+    };
+    expect(note.code.endsWith("😀…")).toBe(true);
+    expect(keptReport("😀".repeat(MAX_SUBAGENT_SUMMARY_CHARS + 1))).toBe(
+      `${"😀".repeat(MAX_SUBAGENT_SUMMARY_CHARS)}…`,
+    );
+  });
+});
+
+describe("a Writer call's arguments in the note", () => {
+  const read = writerCommandSpec("read");
+  it("keeps arguments that fit whole, a long path included", () => {
+    const input = { path: `${"d/".repeat(100)}a.md` };
+    expect(capWriterArgs(input, read)).toEqual(input);
+  });
+  it("never cuts a value the row links: the others are cut, else no fields at all", () => {
+    const path = `${"d/".repeat(100)}a.md`;
+    const capped = capWriterArgs({ path, x: "y".repeat(400) }, read) as Record<string, string>;
+    expect(capped.path).toBe(path);
+    expect(capped.x!.endsWith("…")).toBe(true);
+    // a path that alone is over the budget: the input as capped text, no field to link
+    expect(typeof capWriterArgs({ path: "d/".repeat(400) }, read)).toBe("string");
   });
 });
 
@@ -244,6 +351,7 @@ describe("event pump", () => {
       events: [],
       allowances,
       cardWaits,
+      runsInFlight: 2,
     }));
     const onResync = vi.fn();
     const p = createEventPump({
@@ -255,7 +363,7 @@ describe("event pump", () => {
     p.push(env("c", 1));
     p.push(env("c", 4)); // a gap: the ring may have dropped the event that announced the allowance
     await vi.waitFor(() =>
-      expect(onResync).toHaveBeenCalledWith("c", "idle", allowances, cardWaits),
+      expect(onResync).toHaveBeenCalledWith("c", "idle", allowances, cardWaits, 2),
     );
   });
 

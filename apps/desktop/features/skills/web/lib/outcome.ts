@@ -35,19 +35,43 @@ function isOutcome(v: unknown): v is Outcome {
   );
 }
 
-/** The outcome in a tool's result text: the last marker line, or `null`. */
-export function parseOutcome(text: string): Outcome | null {
-  const line = text
-    .split("\n")
-    .reverse()
-    .find((l) => l.startsWith(MARKER));
-  if (!line) return null;
+/** The outcome a marker line holds, or `null` when it holds none. */
+function outcomeOfLine(line: string): Outcome | null {
+  if (!line.startsWith(MARKER)) return null;
   try {
     const v: unknown = JSON.parse(line.slice(MARKER.length));
     return isOutcome(v) ? v : null;
   } catch {
     return null;
   }
+}
+
+/** The index of the marker line among `lines`: the last line that starts like one, when it holds
+ *  an outcome (`rust/outcome.rs` reads it the same way); `-1` otherwise. The one position rule. */
+export function outcomeLineOf(lines: readonly string[]): number {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i]!.startsWith(MARKER)) return outcomeOfLine(lines[i]!) ? i : -1;
+  }
+  return -1;
+}
+
+/** The outcome in a tool's result text: the last marker line, or `null`. */
+export function parseOutcome(text: string): Outcome | null {
+  const lines = text.split("\n");
+  const at = outcomeLineOf(lines);
+  return at < 0 ? null : outcomeOfLine(lines[at]!);
+}
+
+/** What the marker line adds to a Writer row's footer: where the skill is, the files and the
+ *  secrets by name (never a value: the marker holds none). */
+export function outcomeFacts(line: string): { label: string; value: string }[] {
+  const o = outcomeOfLine(line);
+  if (!o) return [];
+  return [
+    { label: "Place", value: o.place },
+    ...(o.files?.length ? [{ label: "Files", value: o.files.join(", ") }] : []),
+    ...(o.secrets?.length ? [{ label: "Secrets", value: o.secrets.join(", ") }] : []),
+  ];
 }
 
 /** The scope `skillsSetEnabled` takes for a skill of this place. */

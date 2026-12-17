@@ -9,7 +9,9 @@ use super::excalidraw_md::{self as md, Format, State};
 use super::lint;
 use crate::cli::args::Args;
 use crate::cli::cmd_app;
-use crate::cli::registry::{cmd, p, pj, req, reqj, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH};
+use crate::cli::registry::{
+    cmd, p, pj, req, reqj, words, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH,
+};
 use crate::cli::{CliError, Ctx, Target};
 use crate::vault_ops;
 use serde_json::{json, Map};
@@ -31,6 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
         asks_when: &["overwrite"],
+        row: words("Created drawing", "Creating drawing").previews("check", "Checked drawing", "Checking drawing"),
         ..cmd!(
             "excalidraw:create",
             GROUP,
@@ -51,6 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Added to drawing", "Adding to drawing").previews("check", "Checked drawing", "Checking drawing"),
         ..cmd!(
             "excalidraw:add",
             GROUP,
@@ -65,6 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Updated drawing", "Updating drawing").previews("check", "Checked drawing", "Checking drawing"),
         ..cmd!(
             "excalidraw:update",
             GROUP,
@@ -79,6 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Read drawing", "Reading drawing"),
         ..cmd!(
             "excalidraw:read",
             GROUP,
@@ -93,6 +99,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Checked drawing", "Checking drawing"),
         ..cmd!(
             "excalidraw:lint",
             GROUP,
@@ -107,6 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Exported drawing", "Exporting drawing"),
         ..cmd!(
             "excalidraw:export",
             GROUP,
@@ -121,6 +129,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Previewed drawing", "Previewing drawing"),
         ..cmd!(
             "excalidraw:preview",
             GROUP,

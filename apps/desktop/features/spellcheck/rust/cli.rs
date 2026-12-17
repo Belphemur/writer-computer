@@ -5,7 +5,7 @@
 
 use crate::cli::args::Args;
 use crate::cli::format::json_pretty;
-use crate::cli::registry::{cmd, p, CommandSpec, FILE, NO_FLAGS, PATH};
+use crate::cli::registry::{cmd, p, words, CommandSpec, FILE, NO_FLAGS, PATH};
 use crate::cli::{CliError, Ctx};
 use crate::config;
 use crate::spellcheck::checker::{Finding, Kind};
@@ -20,6 +20,7 @@ const FEATURE: Option<&str> = Some("spellcheck");
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec {
     feature: FEATURE,
+    row: words("Checked spelling of", "Checking spelling of"),
     ..cmd!(
         "check",
         "Spelling",

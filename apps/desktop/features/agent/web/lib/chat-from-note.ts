@@ -6,12 +6,32 @@
 import type { ChatNoteDoc, ChatNoteMessage, ChatNoteResume } from "./chat-note";
 import { selectionRefs, summaryRefs } from "./chat-note";
 import { chatFileRef } from "./chat-files";
-import type { ChatSummary } from "./events";
+import type { ChatSummary, WriterShellCall } from "./events";
 import { chatIdIsSession, DEFAULT_BACKEND_ID } from "./backends";
 import { createChat } from "./reduce";
 import type { Chat, SubagentMeta, ToolBlock, Turn, UserMessage } from "./transcript";
 import { restoreSessionChanges } from "./session-changes";
 import { isLaunchCall } from "./subagents";
+
+/** The Writer command a noted shell call ran, when the note holds one in the shape written; its
+ *  arguments when they were kept whole (a capped input is a string: no fields then). */
+function writerCommandOf(w: unknown): { writerCommand: WriterShellCall } | Record<string, never> {
+  const rec = w && typeof w === "object" ? (w as Record<string, unknown>) : null;
+  if (!rec || typeof rec.command !== "string") return {};
+  const input =
+    rec.input && typeof rec.input === "object" && !Array.isArray(rec.input)
+      ? Object.fromEntries(
+          Object.entries(rec.input as Record<string, unknown>).filter(
+            (e): e is [string, string] => typeof e[1] === "string",
+          ),
+        )
+      : {};
+  const streamed = Array.isArray(rec.streamed)
+    ? rec.streamed.filter((s): s is string => typeof s === "string")
+    : [];
+  const vault = typeof rec.vault === "string" && rec.vault ? { vault: rec.vault } : {};
+  return { writerCommand: { command: rec.command, input, streamed, ...vault } };
+}
 
 function toolBlocks(m: ChatNoteMessage): ToolBlock[] {
   return (m.tools ?? []).map((t) => ({
@@ -29,6 +49,7 @@ function toolBlocks(m: ChatNoteMessage): ToolBlock[] {
     permission: null,
     // the note is a file a person can edit: only the shape written is read
     ...(t.foreign === true ? { foreign: true as const } : {}),
+    ...writerCommandOf(t.writerCommand),
     ...(t.ask
       ? {
           question: {

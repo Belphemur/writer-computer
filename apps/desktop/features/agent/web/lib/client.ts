@@ -106,6 +106,7 @@ export type PumpOptions = {
     state: AgentSessionState,
     allowances: ChatAllowance[],
     cardWaits: CardWaitRow[],
+    runsInFlight: number,
   ) => void;
   onResyncError?: (chatId: ChatId, error: unknown) => void;
   /** Defaults to `requestAnimationFrame`, falling back to a 16 ms timeout. */
@@ -176,7 +177,7 @@ export function createEventPump(opts: PumpOptions): EventPump {
       .then((snap) => {
         for (const env of [...snap.events].sort((a, b) => a.seq - b.seq))
           if (env.seq > c.last) accept(id, c, env);
-        opts.onResync?.(id, snap.state, snap.allowances, snap.cardWaits);
+        opts.onResync?.(id, snap.state, snap.allowances, snap.cardWaits, snap.runsInFlight);
       })
       .catch((error: unknown) => opts.onResyncError?.(id, error))
       .finally(() => {

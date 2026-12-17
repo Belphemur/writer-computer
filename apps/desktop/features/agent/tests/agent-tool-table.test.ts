@@ -99,7 +99,9 @@ describe("the Claude tool table", () => {
     expect(toolKind(`${p}graph_backlinks`)).toBe("search");
     expect(toolKind(`${p}outline`)).toBe("read");
     expect(readsFile(`${p}read`)).toBe(true);
-    expect(toolKind(`${p}create`)).toBe("other");
+    // the registry's kind for every command (`writer-commands.json`): a write is an edit
+    expect(toolKind(`${p}create`)).toBe("edit");
+    expect(toolKind(`${p}no_such_command`)).toBe("other");
     expect(toolKind("mcp__other__search")).toBe("other");
   });
 

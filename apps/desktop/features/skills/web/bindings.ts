@@ -556,6 +556,16 @@ export type Preview = {
 	 *  offers behind a disclosure under "Made by a script". `None` for any other card.
 	 */
 	script?: string | null,
+	/**
+	 *  How long each run of the skill's scripts may take (`metadata.writer-timeout`) when it is not
+	 *  the default: a write that leaves it so, or the run itself. The card says it in one line.
+	 */
+	timeoutSecs?: number | null,
+	/**
+	 *  An update that changes the run time: the time before it, which the card says next to the new
+	 *  one (`timeout_secs`); on an update that leaves it, neither is set.
+	 */
+	wasTimeoutSecs?: number | null,
 };
 
 /**  The user's answer on a card. */

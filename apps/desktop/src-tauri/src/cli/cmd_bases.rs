@@ -3,7 +3,7 @@
 
 use super::args::Args;
 use super::format::{list_lines, render, Table};
-use super::registry::CommandSpec;
+use super::registry::{self, CommandSpec};
 use super::{CliError, Ctx, Target};
 use crate::bases::context::SystemClock;
 use crate::bases::document::Document;
@@ -23,12 +23,17 @@ pub fn bases(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
     Ok(list_lines(page.rows.into_iter().map(|r| r.path)))
 }
 
+/// A base's `file=`: `Tasks` is `Tasks.base` (`ParamSpec::suffixes` of the Bases commands' `file`,
+/// so the row links the base the command read).
+pub(crate) const BASE_SUFFIXES: &[&str] = &[".base"];
+
 /// `file=Name` also finds `Name.base` (a wikilink to a non-markdown file
 /// carries its extension).
 fn base_target(ctx: &Ctx, args: &Args) -> Result<Target, CliError> {
     if let Some(name) = args.get("file") {
-        if !name.to_ascii_lowercase().ends_with(".base") {
-            if let Some(rel) = ctx.index()?.resolve_link("", &format!("{name}.base"))? {
+        let base = registry::with_suffix(name, BASE_SUFFIXES);
+        if base != name {
+            if let Some(rel) = ctx.index()?.resolve_link("", &base)? {
                 let c = ctx.confine(&rel)?;
                 return Ok(Target {
                     rel: c.rel,

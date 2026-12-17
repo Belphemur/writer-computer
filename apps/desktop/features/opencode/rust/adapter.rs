@@ -413,4 +413,53 @@ mod tests {
     fn restart_on_config_change_is_a_location_reload() {
         assert!(OpencodeAdapter.restart_on_config_change());
     }
+
+    /// OpenCode's shell call of a Writer command is the same Writer call as Claude's (ADR
+    /// 2026-12-16): the one tagging point reads OpenCode's shell tool by its table, with and
+    /// without the standard-input heredoc, and leaves a compound or unknown command a shell row.
+    #[test]
+    fn a_bare_writer_call_in_opencodes_shell_is_a_writer_call() {
+        use crate::agent::shell_writer::tag;
+        let t = table();
+        let shell = t
+            .name_of(crate::agent::tool_table::Role::Shell)
+            .expect("a shell tool");
+        let call = |line: &str| tag(t, shell, &serde_json::json!({ "command": line }), None);
+        let run = call("writer skill_run skill=jira script=scripts/jira.py").expect("a call");
+        assert_eq!(run.command, "skill_run");
+        assert_eq!(run.input["skill"], "jira");
+        let py = call("writer run_python code=- <<'EOF'\nprint(1)\nEOF").expect("a call");
+        assert_eq!(py.input["code"], "print(1)");
+        assert_eq!(py.streamed, ["code"]);
+        for line in [
+            "writer search query=x | head",
+            "writer search query=x && rm -rf ~",
+            "writer search query=x > out.txt",
+            "writer search query=$HOME",
+            "writer search query=x; writer read file=a",
+            "writer nosuch x=1",
+        ] {
+            assert_eq!(call(line), None, "{line}");
+        }
+        // a working folder of its own picks another vault for `writer`: not the command alone
+        let elsewhere =
+            serde_json::json!({ "command": "writer search query=x", "workdir": "/other" });
+        assert_eq!(tag(t, shell, &elsewhere, None), None);
+        let described =
+            serde_json::json!({ "command": "writer search query=x", "description": "find" });
+        assert!(tag(t, shell, &described, None).is_some());
+        // the call's other tools are never asked
+        let read = t
+            .name_of(crate::agent::tool_table::Role::Read)
+            .expect("a read tool");
+        assert_eq!(
+            tag(
+                t,
+                read,
+                &serde_json::json!({ "command": "writer search query=x" }),
+                None
+            ),
+            None
+        );
+    }
 }

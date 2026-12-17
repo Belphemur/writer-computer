@@ -111,6 +111,8 @@ pub fn preview(ask: &DataAsk, changes: &[DataChange]) -> Preview {
             only: ask.keep.as_ref().map(|k| k.origin),
         }),
         writes_data: true,
+        timeout_secs: None,
+        was_timeout_secs: None,
         script: None,
     }
 }

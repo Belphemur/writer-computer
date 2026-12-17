@@ -494,25 +494,67 @@ mod tests {
         );
     }
 
-    /// A grandchild that left the group (`setsid`) and whose parent is gone (a daemon, the child of
-    /// launchd) is a process of the run all the same: gone when the run ends, whether or not it
+    /// A script that starts a daemon which left the group (`setsid`), whose parent is gone (the
+    /// child of launchd), and which keeps writing `log`; then `tail`.
+    #[cfg(target_os = "macos")]
+    fn with_daemon(log: &std::path::Path, tail: &str) -> String {
+        format!(
+            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ while (1) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nsleep 0.3\n{tail}",
+            log = log.display()
+        )
+    }
+
+    /// The daemon is a process of the run all the same: gone when the run ends, whether or not it
     /// kept its environment is the one thing a sweep cannot see.
+    #[cfg(target_os = "macos")]
+    fn assert_daemon_gone(log: &std::path::Path) {
+        let size = || std::fs::metadata(log).map_or(0, |m| m.len());
+        let at_end = size();
+        assert!(at_end > 0, "the daemon never wrote");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(size(), at_end, "the daemon went on writing after the run");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_setsid_grandchild_that_keeps_writing_is_gone_when_the_run_ends() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
-        let script = format!(
-            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ while (1) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nsleep 0.3\necho hi",
-            log = log.display()
-        );
-        let f = finished(&script, 20_000, Keep::Ends, 64, true);
+        let f = finished(&with_daemon(&log, "echo hi"), 20_000, Keep::Ends, 64, true);
         assert_eq!(f.output.stdout, "hi\n");
-        let size = || std::fs::metadata(&log).map_or(0, |m| m.len());
-        let at_end = size();
-        assert!(at_end > 0, "the daemon never wrote");
-        std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(size(), at_end, "the daemon went on writing after the run");
+        assert_daemon_gone(&log);
+    }
+
+    /// The other ways a run ends: the timeout, and a Stop (the chat's token, which a dropped
+    /// call and the chat's close fire too).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setsid_grandchild_is_gone_when_the_run_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let f = finished(&with_daemon(&log, "sleep 30"), 1_000, Keep::Ends, 64, true);
+        assert!(f.timed_out);
+        assert_daemon_gone(&log);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setsid_grandchild_is_gone_when_the_run_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let token = crate::features::scope::CancelToken::default();
+        let stopper = token.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            stopper.cancel();
+        });
+        let mut o = opts(20_000);
+        o.kill_group_on_exit = true;
+        let spawner = Spawner::detached().with_token(token);
+        let r = run_to_end(&spawner, sh(&with_daemon(&log, "sleep 30")), &o, Keep::Ends);
+        t.join().unwrap();
+        assert_eq!(r.unwrap_err(), RunError::Cancelled);
+        assert_daemon_gone(&log);
     }
 
     #[test]

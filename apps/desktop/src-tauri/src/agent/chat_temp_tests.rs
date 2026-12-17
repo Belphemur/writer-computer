@@ -179,3 +179,92 @@ fn a_chat_with_no_app_data_has_no_folder_and_its_launch_names_none() {
         "{argv}"
     );
 }
+
+/// The folder's "a run is in flight" is the chat's run lease and nothing else: held from the
+/// lease's start to its drop (a late run, a Stop and a dropped call end it by dropping it, after
+/// its process really ended), and the last lease of an ended chat clears the folder.
+#[test]
+fn the_folder_is_in_flight_exactly_as_long_as_a_run_lease_lives() {
+    let h = Harness::new(&["ok-turn"], "normal");
+    let temp = start_in_app(&h, CHAT, "w");
+    let s = h.sessions.get("w", CHAT).unwrap();
+    let root = s.temp_root().unwrap();
+    assert_eq!(root.runs_in_flight(), 0);
+    let (a, b) = (s.begin_run().unwrap(), s.begin_run().unwrap());
+    assert_eq!(root.runs_in_flight(), 2);
+    // a Stop fires the tokens; the runs (late ones too) still hold the folder until they end
+    h.sessions.cancel("w", CHAT).unwrap();
+    assert!(a.token.is_cancelled());
+    assert_eq!(root.runs_in_flight(), 2);
+    drop(a);
+    assert_eq!(root.runs_in_flight(), 1);
+    // the chat ends with a run still going: the files stay until its last run has ended
+    std::fs::write(temp.join("made-by-the-run"), "x").unwrap();
+    s.shutdown();
+    assert!(root.ended());
+    assert!(root.runs_in_flight() == 1 && temp.join("made-by-the-run").exists());
+    drop(b);
+    assert_eq!(root.runs_in_flight(), 0);
+    h.wait_until("gone", || !temp.exists());
+}
+
+fn fixture(name: &str) -> serde_json::Value {
+    let path = format!("{}/src/agent/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// What the real CLI does with a link in an INTERMEDIATE folder of the temp folder (K5, with and
+/// without `Read(//dir/**)` / `Edit(//dir/**)`; K6, with a `PreToolUse` hook that allows every file
+/// call): it resolves the link at each call, in the mode Writer launches, and nothing is read from
+/// or written outside card-free; a hook's allow ends its checks for a read but not for a write;
+/// plan mode keeps asking for a write whatever the hook says. Pinned so the static rules
+/// (`ClaudeAdapter::temp_rules`) are not read as more than they are: they cannot follow the
+/// folder's run-in-flight state, and a swap between the CLI's check and its write is not covered.
+#[test]
+fn the_cli_resolves_a_link_in_an_intermediate_folder_at_each_call() {
+    let k5 = fixture("k-k05-chat-temp-intermediate-links.json");
+    for launch in ["add-dir", "rules"] {
+        for case in [
+            "read-through-linked-folder",
+            "read-linked-file",
+            "write-through-linked-folder",
+            "write-linked-file",
+            "edit-through-linked-folder",
+            "edit-linked-file",
+        ] {
+            let row = &k5["rows"][format!("{launch}/manual/{case}")];
+            let asked = !row["questions"].as_array().unwrap().is_empty();
+            let refused = row["tool_results"].to_string().contains("not been read")
+                || row["tool_results"].to_string().contains("Refusing");
+            assert!(asked, "{launch}/{case}: the CLI asked nothing: {row}");
+            assert!(
+                refused || row["tool_results"].to_string().contains("no"),
+                "{row}"
+            );
+            assert_eq!(row["outside_made"], false, "{launch}/{case}");
+            assert_eq!(row["outside_new"], false, "{launch}/{case}");
+            assert_eq!(row["outside_text"], "OUTSIDE-TEXT-k4", "{launch}/{case}");
+        }
+    }
+    // the rules make a write in the folder card-free; add-dir alone does not
+    assert_eq!(k5["rows"]["rules/manual/write-new"]["new_txt"], true);
+    assert_eq!(k5["rows"]["add-dir/manual/write-new"]["new_txt"], false);
+    let k6 = fixture("k-k06-chat-temp-hook.json");
+    let row = |k: &str| &k6["rows"][k];
+    // a hook's allow: a read through a link is card-free (the CLI checks nothing more)...
+    assert!(row("manual/read-through-linked-folder")["questions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(row("manual/read-through-linked-folder")["tool_results"]
+        .to_string()
+        .contains("OUTSIDE-TEXT"));
+    // ...a write through one is still asked, and plan mode still asks for any write
+    assert_eq!(
+        row("manual/write-through-linked-folder")["questions"][0],
+        "Write"
+    );
+    assert_eq!(row("manual/write-new")["new_txt"], true);
+    assert_eq!(row("plan/write-new")["questions"][0], "Write");
+    assert_eq!(row("plan/write-new")["new_txt"], false);
+}

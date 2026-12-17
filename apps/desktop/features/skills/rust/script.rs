@@ -1005,7 +1005,7 @@ pub(crate) mod tests {
         }
         let told = until_told(&chat, 1);
         assert!(
-            told[0].contains("hello") && told[0].contains("approved"),
+            told[0].contains("hello") && told[0].contains("succeeded"),
             "{told:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(100));

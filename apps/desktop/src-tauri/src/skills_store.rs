@@ -95,6 +95,9 @@ pub struct Draft {
     /// It asks to use the network (`metadata.writer-network: online`): the user's choice on the
     /// card is what is written.
     pub online: bool,
+    /// How long each run of its scripts may take, in seconds (`metadata.writer-timeout`), as the
+    /// call asked: `None` (or the default) writes no key. Shown on the card.
+    pub timeout: Option<u64>,
     /// The agent wrote it: the file says so (`metadata.writer-created-by`).
     pub agent_made: bool,
 }
@@ -112,6 +115,9 @@ pub struct Update {
     pub paths: Option<Vec<String>>,
     /// `Some(true)` asks for the network, `Some(false)` takes it away; left as it is when `None`.
     pub network: Option<bool>,
+    /// The new `metadata.writer-timeout` in seconds (the default takes the key away); left as it
+    /// is when `None`.
+    pub timeout: Option<u64>,
     /// A producer's whole new `SKILL.md` (a script's result, or exact edits of its body: ADR
     /// 2026-12-16), the text the fields above then patch. The keys the tool's own parameters own
     /// ([`guarded_change`]) must be as on disk, or the plan is refused. `None`: the file
@@ -147,6 +153,11 @@ pub struct Plan {
     pub online: bool,
     /// An update: the skill declared the network before it. `false` for a create.
     pub was_online: bool,
+    /// How long each run of the written skill's scripts may take (`metadata.writer-timeout`, the
+    /// default when absent), read once with the validation.
+    pub timeout: std::time::Duration,
+    /// An update: the skill's run time before it (the default for a create), for the card.
+    pub was_timeout: std::time::Duration,
     /// The existing skill was written by the user (an update to it always asks).
     pub user_written: bool,
     /// An update whose producer (a script) changed `SKILL.md`'s front matter itself: whatever key
@@ -198,9 +209,16 @@ impl Plan {
         lines: Option<Vec<String>>,
         online: Option<bool>,
     ) -> Result<Plan, StoreError> {
-        self.skill_md =
-            skills_spec::patch_text(&self.skill_md, None, None, None, lines.as_deref(), online)
-                .map_err(StoreError::Invalid)?;
+        self.skill_md = skills_spec::patch_text(
+            &self.skill_md,
+            None,
+            None,
+            None,
+            lines.as_deref(),
+            online,
+            None,
+        )
+        .map_err(StoreError::Invalid)?;
         let report = skills_spec::check(&self.name, &self.skill_md, true);
         if report.has_errors() {
             return Err(StoreError::Findings(report.findings));
@@ -451,6 +469,7 @@ struct Built<'a> {
     files: BTreeMap<String, String>,
     has_scripts: bool,
     was_online: bool,
+    was_timeout: std::time::Duration,
     user_written: bool,
     front_matter_by_producer: bool,
     based_on: BTreeMap<String, String>,
@@ -469,6 +488,10 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         .map(|p| p.folders())
         .unwrap_or_default();
     let online = report.parsed.as_ref().is_some_and(|p| p.online());
+    let timeout = report.parsed.as_ref().map_or(
+        std::time::Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
+        skills_spec::Parsed::timeout,
+    );
     // the card's secrets are the written text's, read once with its validation: never a list the
     // call gave on its own, which the text may say otherwise
     let secrets = report
@@ -487,6 +510,8 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         folders,
         online,
         was_online: b.was_online,
+        timeout,
+        was_timeout: b.was_timeout,
         user_written: b.user_written,
         front_matter_by_producer: b.front_matter_by_producer,
         based_on: b.based_on,
@@ -512,6 +537,7 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
         &d.secrets,
         &d.paths,
         d.online,
+        d.timeout,
         d.agent_made,
     );
     let text = skills_spec::render(&d.name, &d.description, &meta, &d.body);
@@ -527,6 +553,7 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
         files: d.files.clone(),
         has_scripts,
         was_online: false,
+        was_timeout: std::time::Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
         user_written: false,
         front_matter_by_producer: false,
         based_on: BTreeMap::new(),
@@ -651,6 +678,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         u.secrets.as_deref(),
         u.paths.as_deref(),
         u.network,
+        u.timeout,
     )
     .map_err(StoreError::Invalid)?;
     let has_scripts =
@@ -668,6 +696,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         files: u.files.clone(),
         has_scripts,
         was_online: parsed.online(),
+        was_timeout: parsed.timeout(),
         user_written: !agent_made,
         front_matter_by_producer,
         based_on: u.based_on.clone(),
@@ -685,15 +714,46 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
     })
 }
 
+/// The front-matter facts a call changes only through their own parameter, each the `metadata.`
+/// key and the parameter that sets it: the one table behind [`guarded_change`]'s hint and the
+/// edit's error naming where to go (`skills_edit`). The description is a parameter too, and the
+/// only one no key guards.
+pub const FRONT_MATTER_PARAMS: &[(&str, &str)] = &[
+    (skills_spec::SECRETS_KEY, "secrets"),
+    (skills_spec::FILES_KEY, "paths"),
+    (crate::skills_run::NETWORK_KEY, "network"),
+    (skills_spec::TIMEOUT_KEY, "run_timeout"),
+];
+
+/// The parameters that change the front matter, as a sentence part: `description, secrets, paths,
+/// network or run_timeout`.
+pub fn front_matter_params_text() -> String {
+    let names: Vec<&str> = std::iter::once("description")
+        .chain(FRONT_MATTER_PARAMS.iter().map(|(_, param)| *param))
+        .collect();
+    let (last, rest) = names.split_last().expect("at least one");
+    format!("{} or {last}", rest.join(", "))
+}
+
+/// "use the X parameter" for a guarded `metadata.` key.
+fn use_param(key: &str) -> String {
+    let param = FRONT_MATTER_PARAMS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or("matching", |(_, p)| p);
+    format!("use the {param} parameter")
+}
+
 /// Why a producer's whole text `new` cannot replace the skill parsed as `old` (ADR 2026-12-16,
-/// 2.5): the name is the folder's, the secrets, folders and network are the user's choices on a
+/// 2.5): the name is the folder's, the secrets, folders, network and run time are set through
+/// their own parameters, the first three the user's choices on a
 /// card, and the agent mark is Writer's (it decides whether automatic mode may skip the card), so
 /// no text of a script changes any of them. Both sides are the validator's own parse
 /// ([`skills_spec::check`]), the one reading every consumer has, so a key spelled another way (a
 /// top-level `metadata.writer-secrets`) is no decoy. `None` when it may.
 fn guarded_change(folder: &str, old: &skills_spec::Parsed, new: &str) -> Option<String> {
     use crate::skills_run::NETWORK_KEY;
-    use skills_spec::{CREATED_BY_KEY, FILES_KEY, SECRETS_KEY};
+    use skills_spec::{CREATED_BY_KEY, FILES_KEY, SECRETS_KEY, TIMEOUT_KEY};
     let Some(new) = skills_spec::check(folder, new, true).parsed else {
         return Some("SKILL.md's front matter no longer parses: keep it valid YAML".into());
     };
@@ -702,27 +762,32 @@ fn guarded_change(folder: &str, old: &skills_spec::Parsed, new: &str) -> Option<
         (
             old.name == new.name,
             "name",
-            "the skill's name cannot change",
+            "the skill's name cannot change".to_string(),
         ),
         (
             old.secrets() == new.secrets(),
             SECRETS_KEY,
-            "use the secrets parameter",
+            use_param(SECRETS_KEY),
         ),
         (
             meta(old, FILES_KEY) == meta(&new, FILES_KEY),
             FILES_KEY,
-            "use the paths parameter",
+            use_param(FILES_KEY),
         ),
         (
             meta(old, NETWORK_KEY) == meta(&new, NETWORK_KEY),
             NETWORK_KEY,
-            "use the network parameter",
+            use_param(NETWORK_KEY),
+        ),
+        (
+            meta(old, TIMEOUT_KEY) == meta(&new, TIMEOUT_KEY),
+            TIMEOUT_KEY,
+            use_param(TIMEOUT_KEY),
         ),
         (
             old.created_by_agent() == new.created_by_agent(),
             CREATED_BY_KEY,
-            "Writer sets it",
+            "Writer sets it".to_string(),
         ),
     ];
     guarded
@@ -1121,6 +1186,7 @@ mod tests {
             secrets: vec!["JIRA_TOKEN".into()],
             paths: vec![],
             online: false,
+            timeout: None,
             agent_made: true,
         }
     }
@@ -1191,6 +1257,7 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
@@ -1407,6 +1474,7 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
@@ -1461,6 +1529,7 @@ mod tests {
                 secrets: None,
                 paths: None,
                 network: None,
+                timeout: None,
                 skill_md: None,
                 carried: None,
                 based_on: Default::default(),
@@ -1487,6 +1556,7 @@ mod tests {
             secrets: Some(vec!["API_KEY".into()]),
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
@@ -1514,6 +1584,7 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
@@ -1525,6 +1596,7 @@ mod tests {
             secrets: Some(vec![]),
             paths: None,
             network: None,
+            timeout: None,
             files: BTreeMap::new(),
             ..only_file
         };
@@ -1551,6 +1623,7 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
@@ -1657,6 +1730,7 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
@@ -1711,6 +1785,7 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
@@ -1838,6 +1913,7 @@ mod tests {
             secrets: Some(vec!["X_KEY".into()]),
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),

@@ -937,8 +937,11 @@ fn the_last_run_of_an_ended_chat_clears_the_folder_it_made_again() {
             std::thread::sleep(Duration::from_millis(900));
             temp.delete();
         });
+        // the chat's run lease (`Session::begin_run`) holds the folder for the run
+        let lease = temp.root().begin_run();
         let r = run(&ctx, &req).unwrap();
         assert!(r.succeeded(), "{}", r.render());
+        drop(lease);
     });
     assert!(!dir.exists(), "no folder is left behind a chat that ended");
 }

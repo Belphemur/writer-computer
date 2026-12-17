@@ -170,7 +170,8 @@ impl TempRoot {
     /// meanwhile gets its card as it did before the folder: what a run can do to the folder, a
     /// link moved in or a file swapped, may happen between a check and its use. The guard also
     /// clears the folder when it drops and the chat ended meanwhile ([`reap`](Self::reap)). The
-    /// one count a chat's other owner of "runs in flight" can read ([`runs_in_flight`](Self::runs_in_flight)).
+    /// one place that calls it is the chat's own run lease (`Session::begin_run`, which owns the
+    /// count of runs in flight): this count is derived from it, never kept apart.
     pub fn begin_run(&self) -> RunGuard {
         self.live.fetch_add(1, Ordering::SeqCst);
         RunGuard(self.clone())

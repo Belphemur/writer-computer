@@ -1747,6 +1747,7 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            timeout: None,
             skill_md: None,
             carried: None,
             based_on: Default::default(),
