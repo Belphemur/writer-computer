@@ -53,6 +53,9 @@ pub struct Cadence {
     /// Chats with a turn running in the vault, with when it started: a set, so a start or a finish
     /// seen twice (or a finish never seen) cannot leave a count stuck.
     running: std::collections::HashMap<String, (u64, Instant)>,
+    /// The latest turn each chat finished, and when that finish arrived: a start hook that began
+    /// before it (and overran) must not mark a finished turn as running.
+    finished: std::collections::HashMap<String, (u64, Instant)>,
     /// Turns dropped for running longer than [`TURN_CAP`] (their finish never came).
     expired: usize,
     ended: Vec<AgentTurn>,
@@ -78,10 +81,20 @@ impl Cadence {
         self.dirty = true;
     }
 
-    /// Turn number `turn` of `chat` started (again: one entry per chat). A start that arrives
-    /// after a newer turn's (a hook that overran its limit) leaves the newer one's mark.
-    pub fn turn_started(&mut self, chat: &str, turn: u64, now: Instant) {
+    /// Turn number `turn` of `chat` started (again: one entry per chat); `began` is when its start
+    /// hook began. A start that arrives after a newer turn's (a hook that overran its limit)
+    /// leaves the newer one's mark, and one that arrives after its own turn finished (the hook
+    /// began before that finish) marks nothing: a later session's turn of the same number began
+    /// after the finish and is kept.
+    pub fn turn_started(&mut self, chat: &str, turn: u64, began: Instant, now: Instant) {
         if self.running.get(chat).is_some_and(|(t, _)| *t > turn) {
+            return;
+        }
+        if self
+            .finished
+            .get(chat)
+            .is_some_and(|(t, at)| *t >= turn && began <= *at)
+        {
             return;
         }
         self.running.insert(chat.to_string(), (turn, now));
@@ -90,10 +103,16 @@ impl Cadence {
     /// Turn number `turn` of `chat` is over (a chat not known to be running changes nothing but
     /// the queue). A finish that arrives after a newer turn started leaves that turn's mark.
     /// `commit` is its commit when it changed files and agent commits are on.
-    pub fn turn_ended(&mut self, chat: &str, turn: u64, commit: Option<AgentTurn>) {
+    pub fn turn_ended(&mut self, chat: &str, turn: u64, now: Instant, commit: Option<AgentTurn>) {
         if self.running.get(chat).is_some_and(|(t, _)| *t <= turn) {
             self.running.remove(chat);
         }
+        // a late start can only be one that began within the cap: older records are dropped
+        self.finished
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < TURN_CAP);
+        let latest = self.finished.get(chat).map_or(0, |(t, _)| *t);
+        self.finished
+            .insert(chat.to_string(), (turn.max(latest), now));
         self.ended.extend(commit);
     }
 

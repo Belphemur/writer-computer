@@ -950,7 +950,8 @@ pub(super) fn turn_started_within<R: Runtime>(
         .canonicalize()
         .unwrap_or_else(|_| args.root.clone());
     let key = (root.clone(), args.chat_id.clone());
-    let deadline = Instant::now() + budget;
+    let hook_began = Instant::now();
+    let deadline = hook_began + budget;
     // the start this one replaces (never a newer turn's, when this hook came late)
     {
         let mut starts = v.turn_starts.lock();
@@ -1001,7 +1002,7 @@ pub(super) fn turn_started_within<R: Runtime>(
         v.with(&label, |vault| {
             vault
                 .cadence
-                .turn_started(&args.chat_id, args.turn, Instant::now())
+                .turn_started(&args.chat_id, args.turn, hook_began, Instant::now())
         });
     }
     if let (true, Some(label)) = (vouchable && !v.stopped(), first_label) {
@@ -1103,7 +1104,9 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
             files: touched(&args.files),
         });
         v.with(&label, |vault| {
-            vault.cadence.turn_ended(&args.chat_id, args.turn, commit)
+            vault
+                .cadence
+                .turn_ended(&args.chat_id, args.turn, Instant::now(), commit)
         });
     }
 }

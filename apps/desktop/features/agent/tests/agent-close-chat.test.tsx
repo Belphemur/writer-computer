@@ -70,6 +70,17 @@ describe("requestCloseChat", () => {
     expect(h.closeAgentChat.mock.calls).toEqual([["c1"]]);
   });
 
+  it("a repeat that finds the chat idle meanwhile waits out the open dialog", async () => {
+    const open = dialogs();
+    const first = requestCloseChat("c1", true);
+    // the turn finished while the question was up: the repeat sees an idle chat
+    await requestCloseChat("c1", false);
+    expect(h.closeAgentChat).not.toHaveBeenCalled();
+    open[0]!(false);
+    await first;
+    expect(h.closeAgentChat).not.toHaveBeenCalled();
+  });
+
   it("an idle chat closes at once with no dialog", async () => {
     dialogs();
     await requestCloseChat("c1", false);

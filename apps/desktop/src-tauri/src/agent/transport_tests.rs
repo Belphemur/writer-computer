@@ -2110,3 +2110,82 @@ fn a_finish_names_the_turn_the_start_announced() {
         ]
     );
 }
+
+/// Records the turn number every `agent.turn-started` / `agent.turn-finished` of `chat_id` names.
+fn record_turn_numbers(
+    sessions: &AgentSessions,
+    chat_id: &str,
+) -> Arc<Mutex<Vec<(&'static str, u64)>>> {
+    use super::api;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (s, c) = (Arc::clone(&seen), chat_id.to_string());
+    sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "n-started", move |t| {
+            if t.chat_id == c {
+                s.lock().push(("started", t.turn));
+            }
+        });
+    let (s, c) = (Arc::clone(&seen), chat_id.to_string());
+    sessions
+        .points()
+        .extend_raw(&api::TURN_FINISHED, "n-finished", move |t| {
+            if t.chat_id == c {
+                s.lock().push(("finished", t.turn));
+            }
+        });
+    seen
+}
+
+/// A turn that ends while the next message waits in the queue names its own number: the queued
+/// message starts turn 2 inside the same step, and that must not be the turn the finish names.
+#[test]
+fn a_finish_names_its_turn_when_a_queued_message_starts_the_next() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+    a.send(Outgoing::text("first")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    a.send(Outgoing::text("second")).unwrap();
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("the queued message starts turn 2", || sent(&fa).len() == 2);
+    wait_for("the finish", || seen.lock().len() >= 2);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
+}
+
+/// A chat closed while its first `turn-started` hook runs: the send ends, and the finish names
+/// the announced turn (1), not the chat's sequence before it (0).
+#[test]
+fn a_send_refused_for_a_closed_chat_finishes_the_turn_it_announced_by_number() {
+    let w = Window::new(2.0);
+    let (a, _fa) = w.idle_chat(1);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("hello")));
+    entered.recv().unwrap();
+    a.close();
+    release.send(()).unwrap();
+    assert!(sending.join().unwrap().is_err(), "a closed chat refuses");
+    wait_for("the finish", || seen.lock().len() >= 2);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
+}
+
+/// Stop lands after the process died under a turn and before the respawn queues the replay: the
+/// stopped message is not sent again, and one a Stop did not touch is.
+#[test]
+fn a_stop_between_an_exit_and_its_respawn_voids_the_replay() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let stops_at_exit = 0;
+    a.cancel();
+    a.respawn(vec![Outgoing::text("stopped")], None, false, stops_at_exit);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(sent(&fa).is_empty(), "the stopped message went out again");
+
+    let (b, fb) = w.chat(2);
+    b.respawn(vec![Outgoing::text("kept")], None, false, 0);
+    wait_for("the replay is written", || {
+        sent(&fb) == ["kept".to_string()]
+    });
+}

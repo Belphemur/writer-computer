@@ -1486,6 +1486,7 @@ impl Session {
         let mut closed: Option<ClosedTurn> = None;
         // a turn ended on this line (the model of its usage report, if any): `agent.turn-finished`
         let mut turn_over: Option<Vec<String>> = None;
+        let mut finished_turn = 0;
         // an edit call ended: the session's counts may have changed
         let mut edit_ended = false;
         // an answer to a card came while the turn ran: the agent hears it now that the turn ended
@@ -1659,6 +1660,9 @@ impl Session {
                                 }
                             }
                             turn_over = Some(models);
+                            // the turn that ends is named now: `apply` below may flush the next
+                            // queued message, which advances the sequence
+                            finished_turn = g.turn_seq.max(g.owed_turn);
                             // a run that never got its end signal ends with the last turn
                             extra.extend(ended);
                             self.changes.commands_ended(&self.chat_id, Instant::now());
@@ -1712,7 +1716,7 @@ impl Session {
             }
         }
         if let Some(models) = turn_over {
-            self.emit_turn_finished(finished_summary.as_ref(), models);
+            self.emit_turn_finished_for(finished_turn, finished_summary.as_ref(), models);
         }
         if edit_ended || ended_turn {
             self.push_session_changes();
@@ -2423,6 +2427,8 @@ impl Session {
             session_unknown,
         } = ended;
         let mut respawn: Option<(Vec<Outgoing>, Option<String>)> = None;
+        // the chat's Stops when the process ended: a Stop after it voids what the respawn replays
+        let stops_at_exit;
         let mut closed: Option<ClosedTurn> = None;
         let mut user_reload = false;
         // an announced turn whose message was dropped with the queue: it is finished below
@@ -2434,6 +2440,7 @@ impl Session {
                 return;
             }
             had_turn = g.turn_active || g.background_open;
+            stops_at_exit = g.stops;
             // no command of this chat runs once its process is gone
             self.changes.commands_ended(&self.chat_id, Instant::now());
             // a sub-agent is a child of the process: its card ends with it (stopped, not running)
@@ -2610,16 +2617,18 @@ impl Session {
         if let Some((replay, replaced_from)) = respawn {
             let me = Arc::clone(self);
             self.spawn_helper("agent-respawn", move |_| {
-                me.respawn(replay, replaced_from, user_reload)
+                me.respawn(replay, replaced_from, user_reload, stops_at_exit)
             });
         }
     }
 
-    fn respawn(
+    /// (`pub(super)`: the transport tests drive the gap between an exit and this start.)
+    pub(super) fn respawn(
         self: &Arc<Self>,
         replay: Vec<Outgoing>,
         replaced_from: Option<String>,
         user_reload: bool,
+        stops_at_exit: u64,
     ) {
         if let Some(old) = replaced_from {
             let new = self.session_id();
@@ -2633,8 +2642,14 @@ impl Session {
         // "Reload session" says why it could not start
         let mut for_message = {
             let mut g = self.inner.lock();
-            for out in replay.into_iter().rev() {
-                g.queue.push_front(out);
+            if g.stops != stops_at_exit {
+                // Stop came between the exit and this start: what it stopped is not sent again,
+                // and its claimed secret notes go back to the chat
+                Self::give_back_notes(&mut g, replay);
+            } else {
+                for out in replay.into_iter().rev() {
+                    g.queue.push_front(out);
+                }
             }
             !g.queue.is_empty()
         };
@@ -3057,7 +3072,9 @@ impl Session {
                 self.trace(format_args!("send: refused, the chat has ended"));
                 if starts_turn {
                     drop(g);
-                    self.emit_turn_finished(None, Vec::new());
+                    // by number: `owed_turn` is only set below, so the chat's own would name an
+                    // older turn than the one announced
+                    self.emit_turn_finished_for(turn, None, Vec::new());
                     return Err(SpawnError::Ended);
                 }
                 return Err(SpawnError::Ended);

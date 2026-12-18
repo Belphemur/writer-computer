@@ -583,17 +583,20 @@ impl AgentSessions {
     }
 
     pub fn get(&self, label: &str, chat_id: &str) -> Result<Arc<Session>, Rejected> {
-        let s = self
-            .shared
-            .sessions
-            .lock()
-            .get(chat_id)
-            .cloned()
-            .ok_or_else(|| Rejected("no such chat: start it first".into()))?;
+        self.find(label, chat_id)?
+            .ok_or_else(|| Rejected("no such chat: start it first".into()))
+    }
+
+    /// The chat's session if it has one, from one look at the map (a session that ends meanwhile
+    /// cannot turn "none" into an error); another window's chat is an error.
+    fn find(&self, label: &str, chat_id: &str) -> Result<Option<Arc<Session>>, Rejected> {
+        let Some(s) = self.shared.sessions.lock().get(chat_id).cloned() else {
+            return Ok(None);
+        };
         if s.label != label {
             return Err(Rejected("this chat belongs to another window".into()));
         }
-        Ok(s)
+        Ok(Some(s))
     }
 
     /// A chat's session by its id alone: for the requests that come from the chat's own MCP
@@ -1369,10 +1372,7 @@ impl AgentSessions {
     /// A chat with no session yet (its send is still before the start) has no turn to stop:
     /// `Ok(false)`, as `close` answers; another window's chat stays an error.
     pub fn cancel(&self, label: &str, chat_id: &str) -> Result<bool, Rejected> {
-        if !self.shared.sessions.lock().contains_key(chat_id) {
-            return Ok(false);
-        }
-        Ok(self.get(label, chat_id)?.cancel())
+        Ok(self.find(label, chat_id)?.is_some_and(|s| s.cancel()))
     }
 
     #[allow(clippy::too_many_arguments)] // the IPC command's flat arguments, one line each

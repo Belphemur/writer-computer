@@ -680,16 +680,36 @@ function isUntouchedChat(chat: Chat, draft: Draft | undefined): boolean {
 const openingChats = new Map<ChatId, Promise<void>>();
 /** A chat's Stops so far: a send that began before one never goes out after it (`deliver`). */
 const stopEpoch = new Map<ChatId, number>();
-/** The message of a send that the backend has not taken yet, by chat: a chat closed meanwhile is
- *  saved without it (`closeChat`). */
-const unsent = new Map<ChatId, string>();
+/** The messages of the sends the backend has not taken yet, by chat (a Cmd+Enter can start a second
+ *  steer while the first still resolves its references). No save of the note carries them
+ *  (`scheduleSave`), so a chat closed meanwhile is on disk without them, and the one that settles
+ *  (`settleUnsent`) schedules the save that adds its own. */
+const unsent = new Map<ChatId, Set<string>>();
+
+function markUnsent(chatId: ChatId, messageId: string) {
+  const ids = unsent.get(chatId) ?? new Set<string>();
+  ids.add(messageId);
+  unsent.set(chatId, ids);
+}
+
+function settleUnsent(chatId: ChatId, messageId: string) {
+  const ids = unsent.get(chatId);
+  if (!ids?.delete(messageId)) return;
+  if (ids.size === 0) unsent.delete(chatId);
+}
 const OPEN_SOURCE = "agent-open";
 const shortId = (id: string) => id.slice(0, 8);
 
 /** Stop found nothing to stop at the backend: "Stopping…" ends at once. A turn that got no event
  *  from the backend was never taken (the optimistic one of a send that was lost): it shows as not
  *  sent, so the user can send again. A turn that did get events stays as it is. */
-function settleStopWithNothing(s: AgentState, chatId: ChatId): Partial<AgentState> {
+function settleStopWithNothing(
+  s: AgentState,
+  chatId: ChatId,
+  /** The send of the turn has not reached the backend (`unsent`): without it, a turn with no
+   *  block yet is a delivered one that has not answered, never "Not sent". */
+  sendPending = true,
+): Partial<AgentState> {
   const chat = s.chats[chatId];
   if (
     !chat ||
@@ -697,7 +717,7 @@ function settleStopWithNothing(s: AgentState, chatId: ChatId): Partial<AgentStat
   )
     return s;
   const last = chat.turns[chat.turns.length - 1];
-  if (last?.status === "running" && last.blocks.length === 0)
+  if (sendPending && last?.status === "running" && last.blocks.length === 0)
     return withChat(s, chatId, failSend(chat, "Not sent", "unknown", Date.now()));
   return withChat(s, chatId, {
     ...chat,
@@ -883,8 +903,11 @@ function scheduleSave(chatId: ChatId) {
     const { chats, notes, chatModels } = useAgentStore.getState();
     const chat = chats[chatId];
     const note = notes[chatId];
-    if (!chat || !note || note.messages.length === 0) return null;
-    return buildNote(chat, note, Date.now(), chatModels[chatId]?.model);
+    if (!chat || !note) return null;
+    // a message the backend has not taken is never written: a reopened chat must not show it
+    const sent = [...(unsent.get(chatId) ?? [])].reduce(unrecordSend, note);
+    if (sent.messages.length === 0) return null;
+    return buildNote(chat, sent, Date.now(), chatModels[chatId]?.model);
   });
 }
 
@@ -1162,10 +1185,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
           resuming: { ...s.resuming, [chatId]: !live && resumeSessionId !== null },
         };
       });
-    if (!opts.queue) {
-      unsent.set(chatId, messageId);
-      scheduleSave(chatId);
-    }
+    // (no save yet: the note is written once the backend has the message, `scheduleSave`)
+    if (!opts.queue) markUnsent(chatId, messageId);
     // one line per await: a send that never reaches the backend is told from the log alone
     const began = performance.now();
     const epoch = stopEpoch.get(chatId) ?? 0;
@@ -1180,8 +1201,15 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!now) return;
       if (opts.queue) revertLine(chatId, messageId);
       // the steer card was shown as sent: it says it was not, as when the backend refuses it
-      if (opts.steer)
+      if (opts.steer) {
         get().ingest(chatId, [{ type: "steer-undelivered", messageId } as AgentEvent], now.lastSeq);
+        // and the note forgets it, folded into the history or still waiting for the turn's end
+        set((s) =>
+          s.notes[chatId]
+            ? { notes: { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) } }
+            : s,
+        );
+      }
     };
     const lap = (what: string) =>
       logger.log(
@@ -1261,6 +1289,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       else if (opts.queue) await client.queue(message);
       else await client.send(message);
       lap("backend took the message");
+      settleUnsent(chatId, messageId);
+      scheduleSave(chatId);
       if (tabsBlock !== null && sendText.includes(tabsBlock))
         lastOpenTabsSent.set(chatId, tabsBlock);
     } catch (e) {
@@ -1282,7 +1312,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
           : s,
       );
     } finally {
-      if (unsent.get(chatId) === messageId) unsent.delete(chatId);
+      settleUnsent(chatId, messageId);
+      // a send that failed or was stopped keeps its message in the note (the pane shows it)
+      if (get().chats[chatId]) scheduleSave(chatId);
     }
   }
 
@@ -1578,16 +1610,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!chat) return;
       releaseBranchLoad(chatId);
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
-      // a message the backend never took is not in the saved note: reopened, it must not look sent
-      const notTaken = unsent.get(chatId);
-      if (notTaken) {
-        unsent.delete(chatId);
-        set((s) =>
-          s.notes[chatId]
-            ? { notes: { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, notTaken) } }
-            : s,
-        );
-      }
       // (a chat that sent a message has a backend session even when no event ever came back)
       if (hasChatStarted(chat))
         void ensureRuntime()
@@ -1595,7 +1617,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
           .catch(() => {});
       runtime?.pump.forget(chatId);
       useCardAnswers.getState().forgetChat(chatId);
+      // (what the backend never took is left out of this write: `unsent`, `scheduleSave`)
       void persistence.saver().flush(chatId);
+      unsent.delete(chatId);
       set((s) => {
         const order = s.order.filter((id) => id !== chatId);
         const { [chatId]: _c, ...chats } = s.chats;
@@ -1791,6 +1815,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // an idle chat whose run goes on has no turn to mark as cancelling: the cancel alone stops
       // the run, and the session's count says when it is gone
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+      // read now: the send this Stop voids ends by itself at its next await, long before the
+      // cancel answers, and a turn whose send already went out is not "Not sent"
+      const sendPending = unsent.has(chatId);
       if (isBusy(chat)) set((s) => withChat(s, chatId, markCancelling(s.chats[chatId]!)));
       try {
         const { client } = await ensureRuntime();
@@ -1807,7 +1834,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
         set((s) => {
           if (!s.chats[chatId]) return s;
           // a turn the backend never took is "Not sent", whatever the stop answered
-          const settled = settleStopWithNothing(s, chatId);
+          // (a delivered one whose cancel failed keeps running, Stop and the error shown)
+          const settled = settleStopWithNothing(s, chatId, sendPending);
           const after = (settled.chats ?? s.chats)[chatId]!;
           if (after.state === "error") return settled;
           // the state the settle left (a turn with events is still running: Stop stays available)
@@ -2115,6 +2143,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (chatRestore.root !== root || useWorkspaceStore.getState().root !== root) return;
       if (restored.length > 0) {
         set((s) => {
+          // a chat the user opened while the notes loaded is theirs (its own read fills it in)
+          const installed = restored.filter((r) => !s.chats[r.chat.chatId]);
+          if (installed.length === 0) return s;
           const chats = { ...s.chats };
           const notes = { ...s.notes };
           const chatModels = { ...s.chatModels };
@@ -2128,7 +2159,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
             }
             return !empty;
           });
-          for (const r of restored) {
+          for (const r of installed) {
             chats[r.chat.chatId] = r.chat;
             notes[r.chat.chatId] = r.note;
             if (r.model)
@@ -2137,12 +2168,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
                 effort: settingsEffortFor(r.chat.backendId),
               };
           }
-          const order = [...restored.map((r) => r.chat.chatId), ...keep];
+          const order = [...installed.map((r) => r.chat.chatId), ...keep];
           const current = s.activeChatId && keep.includes(s.activeChatId) ? s.activeChatId : null;
           const wanted =
-            saved?.activeChatId && restored.some((r) => r.chat.chatId === saved.activeChatId)
+            saved?.activeChatId && installed.some((r) => r.chat.chatId === saved.activeChatId)
               ? saved.activeChatId
-              : restored[restored.length - 1]!.chat.chatId;
+              : installed[installed.length - 1]!.chat.chatId;
           return { chats, notes, chatModels, order, activeChatId: current ?? wanted };
         });
       }
@@ -2402,8 +2433,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
         OPEN_SOURCE,
         `open ${id}: failed after ${Math.round(performance.now() - began)}ms (${why.kind})`,
       );
-      if (get().chats[chatId]?.opening) get().closeChat(chatId);
-      set({ historyError: `Could not open this chat: ${why.message}` });
+      // the tab is the user's wait: while they still look at it, the error shows in the list
+      // they came from (the chat view has no place for it); once they left or closed it, the
+      // failure is only logged
+      const s = get();
+      const waiting = s.chats[chatId]?.opening && s.activeChatId === chatId && s.view === "chat";
+      if (s.chats[chatId]?.opening) s.closeChat(chatId);
+      if (waiting)
+        set({ view: "history", historyError: `Could not open this chat: ${why.message}` });
     }
   }
 

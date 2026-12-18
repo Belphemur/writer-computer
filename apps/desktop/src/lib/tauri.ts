@@ -628,9 +628,16 @@ function onePerKey<T>(key: string, open: () => Promise<T>, repeat: T): Promise<T
   return asking;
 }
 
+/** Is a native dialog for `key` open now? For a caller whose action has a branch that opens none
+ *  (an idle close) and must still wait out the one that is open. */
+export function isDialogOpen(key: string): boolean {
+  return pendingDialogs.has(key);
+}
+
 /** Native yes/no confirmation. Resolves to whether the user accepted. `key` names the subject
  *  (`close-chat:<id>`, `delete-secret:<name>`): name the whole subject the answer depends on. While
- *  one is open, the same key opens no second and the repeat answers `false`. */
+ *  one is open, the same key opens no second and the repeat answers `null` ("nobody was asked":
+ *  not a no, and the caller does nothing). */
 export function confirmAction(
   message: string,
   title: string,
