@@ -88,6 +88,19 @@ fn created_at_is_the_property_and_updated_at_the_file_time_while_stamping_is_not
 }
 
 #[test]
+fn a_file_that_is_not_eligible_keeps_its_own_times_whatever_it_says() {
+    let v = V::new();
+    let text =
+        "---\ncreated_at: 2020-01-01T00:00:00Z\nupdated_at: 2020-01-02T00:00:00Z\n---\nBody\n";
+    v.write("Arch.excalidraw.md", text);
+    v.write("a.md", text);
+    let index = v.index(Some(Zone::UTC));
+    let (ctime, mtime, created, updated, hash) = row(&index, "Arch.excalidraw.md");
+    assert_eq!((created, updated, hash), (ctime, mtime, None));
+    assert_eq!(row(&index, "a.md").2, utc("2020-01-01T00:00:00Z"));
+}
+
+#[test]
 fn without_a_property_the_file_times_stand() {
     let v = V::new();
     v.write("plain.md", "# No front matter\n");

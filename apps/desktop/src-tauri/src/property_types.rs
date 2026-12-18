@@ -673,29 +673,43 @@ pub fn fits_value(name: &str, ty: PropertyType, vtype: &str) -> bool {
 /// name no note uses yet, each with its effective type.
 pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> {
     let table = TypeTable::load(root);
-    let mut merged: BTreeMap<String, (String, i64, BTreeMap<String, i64>)> = BTreeMap::new();
+    // normalized name -> (first-seen spelling, count, observed types of each spelling)
+    type Spellings = BTreeMap<String, BTreeMap<String, i64>>;
+    let mut merged: BTreeMap<String, (String, i64, Spellings)> = BTreeMap::new();
     for c in counts {
         let e = merged
             .entry(normalize(&c.key))
-            .or_insert_with(|| (c.key.clone(), 0, BTreeMap::new()));
+            .or_insert_with(|| (c.key.clone(), 0, Spellings::new()));
         e.1 += c.count;
+        let seen = e.2.entry(c.key).or_default();
         for (t, n) in c.types {
-            *e.2.entry(t).or_insert(0) += n;
+            *seen.entry(t).or_insert(0) += n;
         }
     }
     for name in table.names() {
         merged
             .entry(name.clone())
-            .or_insert_with(|| (name.clone(), 0, BTreeMap::new()));
+            .or_insert_with(|| (name.clone(), 0, Spellings::new()));
     }
     merged
-        .into_iter()
-        .map(|(norm, (key, count, types))| {
-            let (ty, source) = table.resolve(&norm, &types);
-            let mismatched = types
+        .into_values()
+        .map(|(key, count, spellings)| {
+            let mut types: BTreeMap<String, i64> = BTreeMap::new();
+            for (t, n) in spellings.values().flatten() {
+                *types.entry(t.clone()).or_insert(0) += n;
+            }
+            // the stamp keys match by their exact spelling: `Updated_At` is an ordinary property
+            let name = spellings
+                .keys()
+                .find(|k| crate::note_stamp::is_stamp_key(k))
+                .unwrap_or(&key)
+                .clone();
+            let (ty, source) = table.resolve(&name, &types);
+            let mismatched = spellings
                 .iter()
-                .filter(|(t, _)| !fits_value(&norm, ty, t))
-                .map(|(_, n)| n)
+                .flat_map(|(spelling, seen)| seen.iter().map(move |(t, n)| (spelling, t, n)))
+                .filter(|(spelling, t, _)| !fits_value(spelling, ty, t))
+                .map(|(_, _, n)| n)
                 .sum();
             let multi = holds_lists(&types);
             PropertyTypeInfo {
@@ -706,9 +720,9 @@ pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> 
                 source,
                 mismatched,
                 obsidian_type: ty.obsidian_name(multi),
-                values: table.values(&norm).to_vec(),
-                icons: table.icons(&norm),
-                pinned: table.pinned(&norm),
+                values: table.values(&name).to_vec(),
+                icons: table.icons(&name),
+                pinned: table.pinned(&name),
             }
         })
         .collect()
@@ -2184,6 +2198,41 @@ mod tests {
         }
         assert!(fits_value("updated_at", PropertyType::Datetime, "date"));
         assert_eq!(recorded_type(v.path(), "Updated_At"), None);
+    }
+
+    #[test]
+    fn a_case_variant_with_a_legacy_date_is_a_mismatch_in_the_report() {
+        let v = tempfile::tempdir().unwrap();
+        let of = |counts: Vec<PropertyCount>, key: &str| {
+            report(v.path(), counts)
+                .into_iter()
+                .find(|i| i.key == key)
+                .unwrap()
+        };
+        let variant = of(vec![count("Updated_At", &[("date", 2)])], "Updated_At");
+        assert_eq!((variant.ty, variant.mismatched), (PropertyType::Date, 0));
+        // typed datetime by a record, the variant's date-only value is a mismatch
+        write(
+            v.path(),
+            ".writer/property-types.json",
+            r#"{"types":{"updated_at":"datetime"}}"#,
+        );
+        let variant = of(vec![count("Updated_At", &[("date", 2)])], "Updated_At");
+        assert_eq!(
+            (variant.ty, variant.mismatched),
+            (PropertyType::Datetime, 2)
+        );
+        let exact = of(vec![count("updated_at", &[("date", 2)])], "updated_at");
+        assert_eq!((exact.ty, exact.mismatched), (PropertyType::Datetime, 0));
+        // both spellings in one entry: the exception covers the exact one only
+        let both = of(
+            vec![
+                count("Updated_At", &[("date", 2)]),
+                count("updated_at", &[("date", 3)]),
+            ],
+            "Updated_At",
+        );
+        assert_eq!((both.ty, both.mismatched), (PropertyType::Datetime, 2));
     }
 
     #[test]

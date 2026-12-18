@@ -134,6 +134,10 @@ pub fn index_updated_at(facts: &Facts, mtime: i64, writer_keeps_it: bool) -> i64
 
 /// The [`Facts`] of the note at `rel_path` with text `text`.
 pub fn facts(rel_path: &str, text: &str, zone: Option<Zone>) -> Facts {
+    // a file that is not eligible carries no stamp: the index uses its own times
+    if !eligible(rel_path) {
+        return Facts::default();
+    }
     let Ok(props) = patch::read_properties(text) else {
         return Facts::default();
     };
@@ -145,10 +149,7 @@ pub fn facts(rel_path: &str, text: &str, zone: Option<Zone>) -> Facts {
     Facts {
         created_at: instant(CREATED_AT),
         updated_at: instant(UPDATED_AT),
-        stamp_hash: eligible(rel_path)
-            .then(|| stamp_text(text, has_key))
-            .flatten()
-            .map(|t| content_hash(t.as_bytes())),
+        stamp_hash: stamp_text(text, has_key).map(|t| content_hash(t.as_bytes())),
     }
 }
 
@@ -499,7 +500,8 @@ mod tests {
         let text = note("2026-12-01T10:00:00Z", "2026-12-18T19:42:07Z");
         let drawing = facts("Arch.excalidraw.md", &text, Some(Zone::UTC));
         assert_eq!(drawing.stamp_hash, None);
-        assert!(drawing.updated_at.is_some());
+        // no stamp, no instant: the index keeps the file's own times
+        assert_eq!(drawing, Facts::default());
         assert_eq!(
             facts(".claude/agents/a.md", &text, Some(Zone::UTC)).stamp_hash,
             None
