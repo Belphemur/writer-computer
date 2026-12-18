@@ -60,12 +60,19 @@ pub trait Processes: Send + Sync {
     fn children(&self, _pid: u32) -> Look<Vec<u32>> {
         Look::Failed
     }
-    /// The kernel's handle of each pipe end `pid` holds.
-    fn pipe_ends(&self, _pid: u32) -> Look<Vec<u64>> {
+    /// Each pipe end `pid` holds: its descriptor number there and the kernel's handle of the end.
+    fn pipe_ends(&self, _pid: u32) -> Look<Vec<(i32, u64)>> {
         Look::Failed
     }
     /// The kernel's handle of the other end of the pipe at this process's own descriptor `fd`.
     fn pipe_peer(&self, _fd: i32) -> Option<u64> {
+        None
+    }
+    /// A copy of our descriptor `fd` that keeps its pipe open as long as it is kept: the number
+    /// [`Processes::pipe_peer`] gave is only that pipe's while the pipe exists (the kernel hands a
+    /// closed pipe's number to the next pipe made by anyone). `None`: no copy, so the number is
+    /// not to be trusted.
+    fn hold_pipe(&self, _fd: i32) -> Option<Box<dyn std::any::Any + Send>> {
         None
     }
     /// Does the environment (or arguments) of `pid` hold `needle` (`NAME=value`)? A process whose
@@ -441,7 +448,7 @@ impl Processes for SystemProcesses {
     }
 
     #[cfg(target_os = "macos")]
-    fn pipe_ends(&self, pid: u32) -> Look<Vec<u64>> {
+    fn pipe_ends(&self, pid: u32) -> Look<Vec<(i32, u64)>> {
         let size = std::mem::size_of::<libc::proc_fdinfo>();
         let mut fds = vec![0u8; size * 1024];
         // SAFETY: the buffer is `fds.len()` bytes long
@@ -468,7 +475,7 @@ impl Processes for SystemProcesses {
                 unsafe { std::ptr::read_unaligned(fds.as_ptr().add(i * size).cast()) };
             if info.proc_fdtype == libc::PROX_FDTYPE_PIPE as u32 {
                 if let Some((handle, _)) = pipe_handles(pid as i32, info.proc_fd) {
-                    ends.push(handle);
+                    ends.push((info.proc_fd, handle));
                 }
             }
         }
@@ -478,6 +485,18 @@ impl Processes for SystemProcesses {
     #[cfg(target_os = "macos")]
     fn pipe_peer(&self, fd: i32) -> Option<u64> {
         pipe_handles(std::process::id() as i32, fd).map(|(_, peer)| peer)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hold_pipe(&self, fd: i32) -> Option<Box<dyn std::any::Any + Send>> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: duplicating a descriptor has no preconditions
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        // SAFETY: `copy` is a new descriptor nothing else owns
+        (copy >= 0).then(|| {
+            Box::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(copy) })
+                as Box<dyn std::any::Any + Send>
+        })
     }
 
     #[cfg(target_os = "macos")]

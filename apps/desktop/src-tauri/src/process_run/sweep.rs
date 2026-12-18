@@ -12,9 +12,12 @@
 //!   that left work undone makes the end uncertain;
 //! - **the mark**: the run's environment carries `RUN_SWEEP_ID=<random>`, which the whole tree
 //!   inherits; a process of this user whose environment (not its arguments) holds it is the run's;
-//! - **the pipe**: a process that still holds the write end of the run's stdout or stderr pipe is
-//!   the run's too (found in the kernel's table of open files, so a new session or a cleared
-//!   environment does not hide it).
+//! - **the pipe**: a process that still holds the write end of the run's stdout or stderr pipe as
+//!   its own stdout or stderr is the run's too (found in the kernel's table of open files, so a
+//!   new session or a cleared environment does not hide it). Not on a higher descriptor (a fork
+//!   that raced the pipe's close-on-exec holds it there by chance), and the sweep keeps its own
+//!   copies of the pipes' read ends open until it is over, because the kernel gives a closed
+//!   pipe's number to the next pipe anyone makes.
 //!
 //! At the end every such process is looked at again, killed and the table looked at again, until
 //! two looks in a row find none and none could not be made. What it can miss: a daemon that
@@ -40,6 +43,12 @@ const SWEEP_LIMIT: Duration = Duration::from_secs(3);
 /// the end's full table walk.
 const POLL_LOOKUPS: usize = 256;
 
+/// The pipe signal counts only a process that holds the run's pipe as its stdout or stderr. macOS
+/// has no atomic close-on-exec pipe: a process forked by another thread between our `pipe()` and
+/// its `fcntl` (another run, a test, any spawn) holds the write end on a higher descriptor for
+/// good, and is no one's of this run to kill.
+const STDERR_FD: i32 = 2;
+
 /// How many clean looks in a row end a sweep: one look can have missed a process that was
 /// between two states, a second one a little later says it is stable.
 const CLEAN_PASSES: usize = 2;
@@ -59,6 +68,11 @@ pub struct Sweep {
     leader: Option<(u32, u64)>,
     /// The write ends of the run's output pipes, as the kernel numbers them.
     writers: Vec<u64>,
+    /// Our own copies of the read ends, kept open until the sweep is over: the kernel gives the
+    /// number of a pipe that is closed to the next pipe anyone makes, so once nothing of ours held
+    /// the run's pipes, `writers` would name some other process's new pipe and the sweep would
+    /// kill whoever held it.
+    _held: Vec<Box<dyn std::any::Any + Send>>,
     done: bool,
     unswept: Option<Unswept>,
     /// Where the next poll goes on among the processes seen.
@@ -91,13 +105,22 @@ impl Sweep {
             Look::Found(i) => Some((leader, i.start)),
             _ => None,
         };
+        let mut writers = Vec::new();
+        let mut held = Vec::new();
+        for fd in outputs {
+            if let Some(peer) = procs.pipe_peer(*fd) {
+                // (a pipe that cannot be held is not trusted: its number may name another's)
+                if let Some(copy) = procs.hold_pipe(*fd) {
+                    writers.push(peer);
+                    held.push(copy);
+                }
+            }
+        }
         Sweep {
             uid: procs.uid(),
             me: std::process::id(),
-            writers: outputs
-                .iter()
-                .filter_map(|fd| procs.pipe_peer(*fd))
-                .collect(),
+            writers,
+            _held: held,
             procs,
             mark,
             seen: HashMap::new(),
@@ -250,7 +273,11 @@ impl Sweep {
             let mut is_run = false;
             if !self.writers.is_empty() {
                 match procs.pipe_ends(*pid) {
-                    Look::Found(ends) => is_run = ends.iter().any(|h| self.writers.contains(h)),
+                    Look::Found(ends) => {
+                        is_run = ends
+                            .iter()
+                            .any(|(fd, h)| *fd <= STDERR_FD && self.writers.contains(h));
+                    }
                     Look::Gone => {}
                     Look::Failed => uncertain = true,
                 }
@@ -355,6 +382,8 @@ mod tests {
         ppid: u32,
         start: u64,
         pipes: Vec<u64>,
+        /// The run's pipe write end held on a descriptor above stderr (a leak of another fork).
+        leaked: Vec<u64>,
         env: Vec<String>,
         immortal: bool,
     }
@@ -429,14 +458,23 @@ mod tests {
                     .collect(),
             )
         }
-        fn pipe_ends(&self, pid: u32) -> Look<Vec<u64>> {
+        fn pipe_ends(&self, pid: u32) -> Look<Vec<(i32, u64)>> {
             match self.procs.lock().unwrap().get(&pid) {
-                Some(p) => Look::Found(p.pipes.clone()),
+                Some(p) => Look::Found(
+                    p.pipes
+                        .iter()
+                        .map(|h| (1, *h))
+                        .chain(p.leaked.iter().map(|h| (7, *h)))
+                        .collect(),
+                ),
                 None => Look::Gone,
             }
         }
         fn pipe_peer(&self, fd: i32) -> Option<u64> {
             Some(1000 + fd as u64)
+        }
+        fn hold_pipe(&self, _: i32) -> Option<Box<dyn std::any::Any + Send>> {
+            Some(Box::new(()))
         }
         fn has_env(&self, pid: u32, needle: &str) -> Look<bool> {
             if self
@@ -556,6 +594,76 @@ mod tests {
         assert!(s.finish());
         assert!(!t.alive(20), "the pipe holder is killed");
         assert!(t.alive(30), "a pipe that is not the run's is left");
+    }
+
+    /// A process that inherited the run's pipe end by chance (a fork that raced the pipe's
+    /// close-on-exec) holds it above stderr: it is not the run's, whatever it is, even an orphan.
+    #[test]
+    fn a_process_holding_the_runs_pipe_above_stderr_is_not_the_runs_and_is_left_alone() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        t.add(
+            20,
+            P {
+                ppid: 0,
+                start: 8,
+                leaked: vec![1005],
+                ..P::default()
+            },
+        );
+        t.add(
+            30,
+            P {
+                ppid: 0,
+                start: 9,
+                pipes: vec![1005],
+                ..P::default()
+            },
+        );
+        let mut s = sweep(&t, None);
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.finish());
+        assert!(t.alive(20), "a leaked descriptor is no identity");
+        assert!(!t.alive(30), "its stdout is");
+    }
+
+    /// The kernel hands a closed pipe's number to the next pipe: the sweep keeps the run's pipes
+    /// open, so no other process's pipe can carry the number it looks for.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_runs_pipe_numbers_are_not_reused_by_other_pipes_while_the_sweep_lives() {
+        use crate::ipc::peer::SystemProcesses;
+        let procs = SystemProcesses;
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` holds two ints
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut s = Sweep::new(Arc::new(SystemProcesses), "m".into(), 0, &[fds[0]], None);
+        // (nothing to sweep: do not scan the machine's table on drop)
+        s.done = true;
+        assert_eq!(s.writers.len(), 1);
+        let writer = s.writers[0];
+        // (the drain thread is done with its end, and so is the child)
+        // SAFETY: the two descriptors made above
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        for _ in 0..3000 {
+            let mut f = [0i32; 2];
+            // SAFETY: as above
+            assert_eq!(unsafe { libc::pipe(f.as_mut_ptr()) }, 0);
+            let seen = procs.pipe_peer(f[0]);
+            // SAFETY: as above
+            unsafe {
+                libc::close(f[0]);
+                libc::close(f[1]);
+            }
+            assert_ne!(
+                seen,
+                Some(writer),
+                "another pipe was given the run's number"
+            );
+        }
     }
 
     /// A pid reused by an unrelated process is not followed: its children are not adopted.
