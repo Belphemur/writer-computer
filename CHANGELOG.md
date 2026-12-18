@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Agent pane: a chat that is slow to start can now always be stopped and closed. Stop answers even when nothing has started yet (the message is marked "Not sent" and is never sent late), closing the chat during its start sends nothing, and a commit waiting on your signing key (for example a 1Password prompt) no longer holds every message back.
+- Agent pane: opening a saved chat shows its tab at once with "Loading…", and clicking it again while it loads no longer starts a second load or does nothing.
+- Dialogs: a confirmation or file picker opens once per subject. Clicking "Close chat" several times on a busy chat shows one dialog, and a repeated click never runs the action a second time.
 - Skills and Python: fixed a cleanup step that could stop unrelated programs on your Mac when a script or skill run ended (for example other apps' background processes that happened to open a pipe at that moment). It now ends only the run's own processes.
 - Agent (OpenCode): Writer now targets the latest OpenCode release, 2.5.1 today, and asks you to update an older one (Settings > Agent says "Not supported: update to 2.5.1 or newer"). A newer major version that Writer does not know yet says "Not supported yet" instead of telling you to update.
 - Skills and Python: every chat now has its own temp folder, shared by all its script and skill runs, so one run can read what an earlier one wrote (`TMPDIR`, and `/tmp` inside the Linux sandbox). A script that writes to the machine's `/tmp` is told to use it. The folder holds up to 2 GiB, is private to the chat, and is deleted when the chat or Writer closes. The agent's own reads and writes there ask first, as for any folder outside the vault. A file in it that holds a secret's value is removed after the run. On macOS, background processes a script leaves behind are now ended with its run where Writer can find them (best effort).

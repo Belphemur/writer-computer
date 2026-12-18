@@ -515,6 +515,12 @@ impl Repo {
         self.commit_gpgsign()
     }
 
+    /// Whether a commit here would run a signer: signing on, or not knowable (which a commit
+    /// refuses, so it counts as on).
+    pub fn signs_commits(&self) -> bool {
+        self.signing_on().unwrap_or(true)
+    }
+
     fn trusted(&self) -> bool {
         self.repo.git_dir_trust() == gix::sec::Trust::Full
     }

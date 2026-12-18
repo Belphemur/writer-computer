@@ -21,6 +21,48 @@ use std::time::Duration;
 /// The signer may wait for the user (a 1Password approval, a pinentry).
 pub const SIGN_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The repositories (by canonical root) a signer is running for now, with how many.
+static SIGNING: parking_lot::Mutex<Vec<(PathBuf, usize)>> = parking_lot::Mutex::new(Vec::new());
+
+fn canonical(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Is a signer running for the repository at `root` right now? It may wait for the user for up
+/// to [`SIGN_TIMEOUT`] while its commit holds the repository's write lock, so whoever needs the
+/// repository in a hurry (the start of an agent turn) skips it at once instead of waiting.
+pub fn in_progress(root: &Path) -> bool {
+    let root = canonical(root);
+    SIGNING.lock().iter().any(|(r, n)| *r == root && *n > 0)
+}
+
+/// Counts a signer as running for its repository until dropped.
+struct Running(PathBuf);
+
+impl Running {
+    fn enter(root: &Path) -> Running {
+        let root = canonical(root);
+        let mut all = SIGNING.lock();
+        match all.iter_mut().find(|(r, _)| *r == root) {
+            Some((_, n)) => *n += 1,
+            None => all.push((root.clone(), 1)),
+        }
+        Running(root)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut all = SIGNING.lock();
+        if let Some(i) = all.iter().position(|(r, _)| *r == self.0) {
+            all[i].1 -= 1;
+            if all[i].1 == 0 {
+                all.remove(i);
+            }
+        }
+    }
+}
+
 /// What the status and Settings > Git say about signing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Signing {
@@ -228,6 +270,7 @@ pub fn sign(
     if key_missing {
         return Err(SignError::new("A signing key is required"));
     }
+    let _running = Running::enter(root);
     match signer.format {
         Format::OpenPgp | Format::X509 => sign_gpg(exec, root, signer, payload),
         Format::Ssh => sign_ssh(exec, root, signer, payload),

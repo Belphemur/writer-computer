@@ -29,7 +29,8 @@ export const agentChatsService: AgentChatsService = {
       import("@features/agent/web/stores/agent-store"),
       import("./lib/chat-history-client"),
     ]);
-    const chat = await chatHistoryClient.byPath(path);
-    await useAgentStore.getState().openSavedChat(chat.chatId);
+    // the backend's index decides: the vault's chat list is never polled and can be stale
+    const { chatId } = await chatHistoryClient.byPath(path);
+    await useAgentStore.getState().openSavedChat(chatId);
   },
 };

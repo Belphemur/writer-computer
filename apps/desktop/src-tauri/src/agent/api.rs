@@ -28,6 +28,17 @@ use std::sync::Arc;
 /// The core's own backend; every other one comes through [`BACKENDS`].
 pub const BACKEND_CLAUDE: &str = "claude";
 
+/// What a contributor of [`TURN_STARTED`] may spend: it bounds its own waits (a lock, a commit) by
+/// this, the one budget of a feature hook ([`crate::close::FEATURE_BUDGET`]).
+pub const TURN_STARTED_BUDGET: std::time::Duration = crate::close::FEATURE_BUDGET;
+/// What the runner waits for the contributors in all (the budget and the grace of a feature hook,
+/// [`crate::close::FEATURE_GRACE`]); a contributor still running then is left to finish alone (the
+/// agent stops waiting; the contributor may still be running while the turn does) and the message
+/// is sent. A finish waits, bounded by the same limit, for a start still running.
+pub const TURN_STARTED_LIMIT: std::time::Duration = std::time::Duration::from_secs(
+    crate::close::FEATURE_BUDGET.as_secs() + crate::close::FEATURE_GRACE.as_secs(),
+);
+
 #[derive(Debug, Clone)]
 pub struct TurnStarted {
     /// The vault root (canonical).
@@ -61,6 +72,10 @@ pub struct FileChange {
 pub struct TurnFinished {
     pub root: PathBuf,
     pub chat_id: String,
+    /// The chat's turn sequence number of the turn that ended ([`TurnStarted::turn`]). A finish
+    /// can arrive late (after a Stop, behind a start hook that overran), when the chat already
+    /// runs a newer turn: a contributor drops only what it recorded for this turn or an older one.
+    pub turn: u64,
     /// The agent's id of the turn (`TurnChangesSummary.turn_id`): unique per app run, `None` for a
     /// turn that changed no file. A contributor that records its own work for the turn (the Git
     /// history's `Writer-Turn`) uses it, so a Changes card finds it again.
