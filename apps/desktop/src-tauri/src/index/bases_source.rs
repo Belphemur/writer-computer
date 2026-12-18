@@ -134,7 +134,7 @@ struct IndexRow {
 }
 
 fn typed_date(text: &str, zone: Zone) -> Option<Value> {
-    datetime::parse_date(text, zone).map(|(ms, has_time)| Value::date(ms, has_time))
+    datetime::place_date(text, zone).map(Value::placed)
 }
 
 impl IndexRow {

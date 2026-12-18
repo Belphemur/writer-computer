@@ -1,6 +1,8 @@
 //! The note timestamps in the index (`files.created_at`, `files.updated_at`, `files.stamp_hash`,
-//! ADR 2026-12-18): the property when it parses, else the file times; a zone-less legacy value in
-//! the zone in force when the file was indexed. Synthetic vaults in temp dirs.
+//! ADR 2026-12-18): `created_at` is the property when it parses, else the file's birth time;
+//! `updated_at` is the file's modified time until Writer keeps the property current
+//! (`note_stamp::STAMPING_LIVE`, `index_updated_at`); a zone-less legacy value is read in the zone
+//! in force when the file was indexed. Synthetic vaults in temp dirs.
 
 use super::*;
 use crate::local_time::fixtures::{NEW_YORK, PARIS};
@@ -68,7 +70,7 @@ fn utc(s: &str) -> i64 {
 }
 
 #[test]
-fn the_property_wins_and_the_file_times_stay_the_real_ones() {
+fn created_at_is_the_property_and_updated_at_the_file_time_while_stamping_is_not_live() {
     let v = V::new();
     v.write(
         "a.md",
@@ -77,9 +79,10 @@ fn the_property_wins_and_the_file_times_stay_the_real_ones() {
     let index = v.index(Some(Zone::UTC));
     let (ctime, mtime, created, updated, hash) = row(&index, "a.md");
     assert_eq!(created, utc("2026-12-01T10:00:00Z"));
-    assert_eq!(updated, utc("2026-12-18T19:42:07Z"));
-    // the file was written a moment ago: its real times are not the property's
-    assert_ne!(updated, mtime);
+    // the property says December 18th; the file was written a moment ago, and nothing keeps the
+    // property current yet: recents and ranking see the file
+    assert_eq!(updated, mtime);
+    assert_ne!(updated, utc("2026-12-18T19:42:07Z"));
     assert!(ctime > 0 && mtime > 0);
     assert!(hash.is_some());
 }
@@ -109,9 +112,9 @@ fn a_legacy_date_only_value_is_the_start_of_that_day_in_the_zone_of_the_scan() {
         "---\ncreated_at: 2026-12-01\nupdated_at: 2026-12-18\n---\nBody\n",
     );
     let paris = v.index(Some(PARIS));
-    let (_, _, created, updated, _) = row(&paris, "old.md");
+    let (_, mtime, created, updated, _) = row(&paris, "old.md");
     assert_eq!(created, utc("2026-11-30T23:00:00Z"));
-    assert_eq!(updated, utc("2026-12-17T23:00:00Z"));
+    assert_eq!(updated, mtime);
     drop(paris);
     // another zone: the value is read in the zone in force when the file is next indexed (a changed
     // file, a new parser version), never re-read by itself
@@ -120,25 +123,25 @@ fn a_legacy_date_only_value_is_the_start_of_that_day_in_the_zone_of_the_scan() {
         "---\ncreated_at: 2026-12-01\nupdated_at: 2026-12-18\n---\nBody!\n",
     );
     let index = v.index(Some(NEW_YORK));
-    let (_, _, created, updated, _) = row(&index, "old.md");
+    let (_, mtime, created, updated, _) = row(&index, "old.md");
     assert_eq!(created, utc("2026-12-01T05:00:00Z"));
-    assert_eq!(updated, utc("2026-12-18T05:00:00Z"));
+    assert_eq!(updated, mtime);
 }
 
 #[test]
 fn a_zone_less_value_with_no_readable_zone_uses_the_file_times_never_utc() {
     let v = V::new();
-    v.write("old.md", "---\nupdated_at: 2026-12-18\n---\nBody\n");
+    v.write("old.md", "---\ncreated_at: 2026-12-18\n---\nBody\n");
     v.write(
         "exact.md",
-        "---\nupdated_at: 2026-12-18T00:00:00Z\n---\nBody\n",
+        "---\ncreated_at: 2026-12-18T00:00:00Z\n---\nBody\n",
     );
     let index = v.index(None);
-    let (_, mtime, _, updated, _) = row(&index, "old.md");
-    assert_eq!(updated, mtime);
+    let (ctime, _, created, _, _) = row(&index, "old.md");
+    assert_eq!(created, ctime);
     // an exact value needs no zone
-    let (_, _, _, updated, _) = row(&index, "exact.md");
-    assert_eq!(updated, utc("2026-12-18T00:00:00Z"));
+    let (_, _, created, _, _) = row(&index, "exact.md");
+    assert_eq!(created, utc("2026-12-18T00:00:00Z"));
 }
 
 #[test]
@@ -162,12 +165,9 @@ fn a_file_time_change_alone_follows_the_file_for_a_note_without_the_property() {
     index.refresh_blocking().unwrap();
     let (_, mtime, _, updated, _) = row(&index, "plain.md");
     assert_eq!(updated, mtime, "a fallback follows the new file time");
-    let (_, _, _, updated, _) = row(&index, "stamped.md");
-    assert_eq!(
-        updated,
-        utc("2026-12-18T10:00:00Z"),
-        "a property is not moved by it"
-    );
+    // a stale property is not what recents order by while nothing keeps it current
+    let (_, mtime, _, updated, _) = row(&index, "stamped.md");
+    assert_eq!(updated, mtime);
 }
 
 #[test]
@@ -238,6 +238,6 @@ fn query_files_reports_both_instants() {
         .unwrap();
     let a = page.rows.iter().find(|r| r.path == "a.md").unwrap();
     assert_eq!(a.created_at, utc("2026-11-01T10:00:00Z"));
-    assert_eq!(a.updated_at, utc("2026-12-01T10:00:00Z"));
+    assert_eq!(a.updated_at, a.mtime);
     assert!(a.updated_at < a.mtime + 10 * 365 * DAY);
 }

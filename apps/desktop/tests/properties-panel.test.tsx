@@ -1622,6 +1622,7 @@ describe("Writer's own timestamps", () => {
   const FM = "title: Hi\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-18T19:42:07Z";
   const rowOf = (key: string) =>
     [...host.querySelectorAll("li")].find((li) => li.textContent?.includes(key)) as HTMLElement;
+  const nameInput = (key: string) => q(`input[aria-label="Property name ${key}"]`) as HTMLElement;
 
   it("shows both keys as read-only local dates: no editor, no rename, no remove", async () => {
     await mountAndLoad(FM);
@@ -1641,6 +1642,39 @@ describe("Writer's own timestamps", () => {
     // another property of the note keeps its editor
     expect(q('input[aria-label="Property name title"]')).not.toBeNull();
     expect(q('input[aria-label="title value"]')).not.toBeNull();
+  });
+
+  it("has no type control on an owned row, and keeps one on the other rows", async () => {
+    await mountAndLoad(FM);
+    expect(rowOf("updated_at").querySelector('button[aria-label*="Change type"]')).toBeNull();
+    expect(rowOf("created_at").querySelector('button[aria-label*="Change type"]')).toBeNull();
+    expect(
+      nameInput("title").closest("li")!.querySelector('button[aria-label*="Change type"]'),
+    ).not.toBeNull();
+  });
+
+  it("leaves an empty or garbled value an ordinary editable, removable row", async () => {
+    await mountAndLoad("created_at:\nupdated_at: yesterday\ntitle: Hi");
+    for (const key of ["created_at", "updated_at"]) {
+      const li = nameInput(key).closest("li")!;
+      expect(li.querySelector(`button[aria-label="Remove property ${key}"]`), key).not.toBeNull();
+    }
+    expect(q('input[aria-label="updated_at value"]')).not.toBeNull();
+  });
+
+  it("matches the two keys exactly: another case is an ordinary property", async () => {
+    await mountAndLoad("Updated_At: 2026-12-18T19:42:07Z\ntitle: Hi");
+    const li = nameInput("Updated_At").closest("li")!;
+    expect(li.querySelector('input[aria-label="Updated_At value"]')).not.toBeNull();
+    expect(li.querySelector('button[aria-label="Remove property Updated_At"]')).not.toBeNull();
+  });
+
+  it("reads a Z datetime of another key as a datetime row, editable", async () => {
+    await mountAndLoad("due: 2026-12-18T19:42:07Z");
+    const li = nameInput("due").closest("li")!;
+    expect(li.querySelector('button[aria-label="Remove property due"]')).not.toBeNull();
+    const parsed = parseProperties("due: 2026-12-18T19:42:07Z");
+    expect(parsed.ok && parsed.rows[0].kind).toBe("datetime");
   });
 
   it("raises no type mismatch for a legacy date-only value", async () => {

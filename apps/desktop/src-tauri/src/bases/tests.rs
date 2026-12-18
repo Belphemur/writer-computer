@@ -342,6 +342,75 @@ fn explicit_offset_in_date_strings_uses_the_clock_offset() {
     assert_eq!(e.disp("now().format(\"Z\")"), "+02:00");
 }
 
+#[test]
+fn the_two_instants_of_a_repeated_hour_stay_two_values() {
+    use crate::local_time::fixtures::PARIS;
+    // Paris, 2026-10-25: 03:00 +02:00 falls back to 02:00 +01:00, so 02:30 happens twice
+    let mut e = Env::new();
+    e.clock = FixedClock {
+        utc_ms: d("2026-10-25T12:00:00"),
+        zone: PARIS,
+    };
+    let later = e.ev("date(\"2026-10-25T01:30:00Z\")");
+    let earlier = e.ev("date(\"2026-10-25T00:30:00Z\")");
+    // printed with the offset each was written with, not the one a wall clock alone would read
+    assert_eq!(later.display_in(PARIS), "2026-10-25T02:30:00+01:00");
+    assert_eq!(earlier.display_in(PARIS), "2026-10-25T02:30:00+02:00");
+    assert_eq!(
+        later.to_json_in(PARIS)["value"],
+        "2026-10-25T02:30:00+01:00"
+    );
+    // number() and X / x are the instants
+    let ms_of = |src: &str| match e.ev(src) {
+        Value::Number(n) => n as i64,
+        v => panic!("{v:?}"),
+    };
+    let at = |h: i64, m: i64| {
+        crate::bases::datetime::days_from_civil(2026, 10, 25) * crate::bases::datetime::MS_PER_DAY
+            + h * 3_600_000
+            + m * 60_000
+    };
+    assert_eq!(ms_of("number(date(\"2026-10-25T01:30:00Z\"))"), at(1, 30));
+    assert_eq!(ms_of("number(date(\"2026-10-25T00:30:00Z\"))"), at(0, 30));
+    assert_eq!(
+        e.disp("date(\"2026-10-25T01:30:00Z\").format(\"x\")"),
+        at(1, 30).to_string()
+    );
+    assert_eq!(
+        e.disp("date(\"2026-10-25T01:30:00Z\").format(\"X Z\")"),
+        format!("{} +01:00", at(1, 30) / 1000)
+    );
+    // they are not equal, and they order by instant
+    assert_eq!(
+        e.ev("date(\"2026-10-25T01:30:00Z\") == date(\"2026-10-25T00:30:00Z\")")
+            .display(),
+        "false"
+    );
+    assert_eq!(
+        e.ev("date(\"2026-10-25T01:30:00Z\") > date(\"2026-10-25T00:30:00Z\")")
+            .display(),
+        "true"
+    );
+    assert_eq!(
+        compare_for_sort(&later, &earlier),
+        std::cmp::Ordering::Greater
+    );
+    assert_eq!(
+        e.disp("date(\"2026-10-25T01:30:00Z\") - date(\"2026-10-25T00:30:00Z\")"),
+        "1h"
+    );
+    // a zone-less time of that hour is the earlier instant (the zone's rule)
+    assert_eq!(
+        e.ev("date(\"2026-10-25T02:30:00\")").display_in(PARIS),
+        "2026-10-25T02:30:00+02:00"
+    );
+    // concatenation prints a date like toString(), the offset included
+    assert_eq!(
+        e.disp("\"at \" + date(\"2026-10-25T01:30:00Z\")"),
+        "at 2026-10-25T02:30:00+01:00"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // strings, numbers, lists, objects, regexp
 // ---------------------------------------------------------------------------

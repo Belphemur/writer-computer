@@ -246,18 +246,22 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                 {orderRows(rows, typeInfo).map((row) => {
                   const { type, mixed } = typeOf(row);
                   const fits = rowFitsType(row, type);
-                  // Writer's own timestamps: no rename, no remove, no editor
+                  // Writer's own timestamps (a key that holds a date): no type, no rename, no remove, no editor
                   const owned = isStampRow(row);
                   return (
                     <li key={row.key} className={ROW}>
                       <span className="-mr-2.5 flex self-center">
-                        <PropertyTypeControl
-                          name={row.key}
-                          type={type}
-                          fits={fits}
-                          mismatched={mixed}
-                          onChange={(t) => void changeType(row, t)}
-                        />
+                        {owned ? (
+                          <span aria-hidden="true" className="h-5 w-5 shrink-0" />
+                        ) : (
+                          <PropertyTypeControl
+                            name={row.key}
+                            type={type}
+                            fits={fits}
+                            mismatched={mixed}
+                            onChange={(t) => void changeType(row, t)}
+                          />
+                        )}
                       </span>
                       {owned ? (
                         <span

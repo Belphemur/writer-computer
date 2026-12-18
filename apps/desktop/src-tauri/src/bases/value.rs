@@ -50,7 +50,7 @@ impl ErrorValue {
 /// The ISO form of a date, with the offset of its time when a zone is given.
 fn iso(d: &DateValue, zone: Option<Zone>) -> String {
     match zone {
-        Some(z) => datetime::iso_string_in(d.ms, d.has_time, z),
+        Some(z) => datetime::iso_string_at(d.ms, d.utc_ms, d.has_time, z),
         None => datetime::iso_string(d.ms, d.has_time),
     }
 }
@@ -60,6 +60,34 @@ fn iso(d: &DateValue, zone: Option<Zone>) -> String {
 pub struct DateValue {
     pub ms: i64,
     pub has_time: bool,
+    /// The exact UTC instant when the value was written with an offset (`None` for a zone-less
+    /// one, which is read as the earlier instant of a repeated hour). It prints, converts
+    /// (`number()`, `X`) and orders by the instant, so the two instants of an hour that a
+    /// daylight-saving change repeats stay two values.
+    pub utc_ms: Option<i64>,
+}
+
+impl DateValue {
+    /// Same instant? Two dates with a known instant compare by it, anything else by the wall clock.
+    pub fn same_as(&self, o: &DateValue) -> bool {
+        match (self.utc_ms, o.utc_ms) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.ms == o.ms,
+        }
+    }
+
+    /// Order of two dates: by instant when both are known, else by the wall clock.
+    pub fn order(&self, o: &DateValue) -> Ordering {
+        match (self.utc_ms, o.utc_ms) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => self.ms.cmp(&o.ms),
+        }
+    }
+
+    /// The UTC instant: the exact one, else the wall clock read in `zone`.
+    pub fn instant_in(&self, zone: Zone) -> i64 {
+        self.utc_ms.unwrap_or_else(|| zone.utc_of_local_ms(self.ms))
+    }
 }
 
 /// A link. Equality (U18): both resolved => same file; otherwise same text.
@@ -204,7 +232,19 @@ impl Value {
         Value::Error(ErrorValue::new(kind, message))
     }
     pub fn date(ms: i64, has_time: bool) -> Value {
-        Value::Date(DateValue { ms, has_time })
+        Value::Date(DateValue {
+            ms,
+            has_time,
+            utc_ms: None,
+        })
+    }
+    /// A date placed by [`datetime::place_date`], its exact instant kept.
+    pub fn placed(p: datetime::Placed) -> Value {
+        Value::Date(DateValue {
+            ms: p.ms,
+            has_time: p.has_time,
+            utc_ms: p.utc_ms,
+        })
     }
 
     pub fn ty(&self) -> Ty {
@@ -318,7 +358,7 @@ impl Value {
             (Value::Html(a), Value::Html(b)) => a == b,
             (Value::Image(a), Value::Image(b)) => a == b,
             (Value::Icon(a), Value::Icon(b)) => a == b,
-            (Value::Date(a), Value::Date(b)) => a.ms == b.ms,
+            (Value::Date(a), Value::Date(b)) => a.same_as(b),
             (Value::Duration(a), Value::Duration(b)) => a == b,
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.equals(y))
@@ -348,7 +388,7 @@ impl Value {
             (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
             (Value::String(a), Value::String(b)) => Some(cmp_str(a, b)),
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-            (Value::Date(a), Value::Date(b)) => Some(a.ms.cmp(&b.ms)),
+            (Value::Date(a), Value::Date(b)) => Some(a.order(b)),
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp_total(b)),
             _ => None,
         }
@@ -369,8 +409,8 @@ impl Value {
             Json::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
             Json::String(s) => {
                 if sniff_dates && looks_like_iso_date(s) {
-                    if let Some((ms, has_time)) = datetime::parse_date(s, zone) {
-                        return Value::date(ms, has_time);
+                    if let Some(p) = datetime::place_date(s, zone) {
+                        return Value::placed(p);
                     }
                 }
                 Value::String(s.clone())
@@ -520,7 +560,7 @@ pub fn compare_for_sort(a: &Value, b: &Value) -> Ordering {
             // NaN sorts below every number, equal to itself
             x.is_nan().cmp(&y.is_nan()).reverse()
         }),
-        (Value::Date(x), Value::Date(y)) => x.ms.cmp(&y.ms),
+        (Value::Date(x), Value::Date(y)) => x.order(y),
         (Value::Duration(x), Value::Duration(y)) => x.cmp_total(y),
         (
             Value::String(x) | Value::Html(x) | Value::Image(x) | Value::Icon(x),

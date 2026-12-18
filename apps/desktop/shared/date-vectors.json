@@ -1,0 +1,472 @@
+{
+  "comment": "The one grammar of a stored date, shared by src-tauri/src/bases/datetime.rs (parse_date_parts, which the index's YAML typing and note_stamp::parse_stored use) and src/lib/stored-date.ts (parseStoredDate, which the properties panel, the pinned chips and Bases cells use); both test suites read this file. A valid value gives its wall-clock fields as written, whether a time was written, and the offset written with it in minutes east of UTC (null when none; Z is 0). An offset is at most +-14:00 with minutes 0 to 59. An invalid value is not a date.",
+  "vectors": [
+    {
+      "input": "2026-12-18",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": false
+    },
+    {
+      "input": " 2026-12-18 ",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": false
+    },
+    {
+      "input": "2024-02-29",
+      "valid": true,
+      "year": 2024,
+      "month": 2,
+      "day": 29,
+      "hasTime": false
+    },
+    {
+      "input": "2026-02-29",
+      "valid": false
+    },
+    {
+      "input": "2026-13-01",
+      "valid": false
+    },
+    {
+      "input": "2026-00-10",
+      "valid": false
+    },
+    {
+      "input": "2026-12-32",
+      "valid": false
+    },
+    {
+      "input": "2026-1-1",
+      "valid": false
+    },
+    {
+      "input": "26-12-18",
+      "valid": false
+    },
+    {
+      "input": "2026/12/18",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 0,
+      "millis": 0,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T19:42:07",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18 19:42:07",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18t19:42:07",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T00:00:00",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 0,
+      "minute": 0,
+      "second": 0,
+      "millis": 0,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T23:59:59",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 23,
+      "minute": 59,
+      "second": 59,
+      "millis": 0,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T19:42:07.5",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 500,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T19:42:07.250",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 250,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T19:42:07.123456",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 123,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T19:42:07,25",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 250,
+      "offsetMinutes": null
+    },
+    {
+      "input": "2026-12-18T19:42:07.",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42.5",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T24:00:00",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:60:00",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:60",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T7:42:00",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:4",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07Z",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 0
+    },
+    {
+      "input": "2026-12-18T19:42:07z",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 0
+    },
+    {
+      "input": "2026-12-18T19:42Z",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 0,
+      "millis": 0,
+      "offsetMinutes": 0
+    },
+    {
+      "input": "2026-12-18T19:42:07.250Z",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 250,
+      "offsetMinutes": 0
+    },
+    {
+      "input": "2026-12-18T19:42:07+00:00",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 0
+    },
+    {
+      "input": "2026-12-18T14:42:07-05:00",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 14,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": -300
+    },
+    {
+      "input": "2026-12-18T20:42:07+01:00",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 20,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 60
+    },
+    {
+      "input": "2026-12-18T19:42:07+05:30",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 330
+    },
+    {
+      "input": "2026-12-18T19:42:07+0530",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 330
+    },
+    {
+      "input": "2026-12-18T19:42:07+05",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 300
+    },
+    {
+      "input": "2026-12-18T19:42:07-00:30",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": -30
+    },
+    {
+      "input": "2026-12-18T19:42:07+14:00",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 840
+    },
+    {
+      "input": "2026-12-18T19:42:07-12:00",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": -720
+    },
+    {
+      "input": "2026-12-18T19:42:07+14:30",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+15:00",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+99:99",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+05:60",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+05:",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+5:30",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+05:3",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07+05:30:00",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07 Z",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07 +01:00",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18 19:42 Z",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07ZZ",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07Zx",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18T19:42:07 UTC",
+      "valid": false
+    },
+    {
+      "input": "",
+      "valid": false
+    },
+    {
+      "input": "yesterday",
+      "valid": false
+    },
+    {
+      "input": "12:30",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18 and more",
+      "valid": false
+    },
+    {
+      "input": "2026-12-18Z",
+      "valid": false
+    }
+  ]
+}

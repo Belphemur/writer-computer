@@ -176,17 +176,53 @@ pub fn start_of_day(ms: i64) -> i64 {
 /// An explicit offset is converted to the local time of `zone` (a bare `i32` is a constant offset in
 /// minutes), with the offset in force at that instant.
 pub fn parse_date(s: &str, zone: impl Into<Zone>) -> Option<(i64, bool)> {
+    place_date(s, zone).map(|p| (p.ms, p.has_time))
+}
+
+/// A date string placed on the wall clock of a zone: see [`place_date`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// Local-naive milliseconds.
+    pub ms: i64,
+    pub has_time: bool,
+    /// The exact UTC instant, kept when the string wrote an offset. The wall clock alone cannot
+    /// say which of the two instants of the hour a daylight-saving change repeats it names.
+    pub utc_ms: Option<i64>,
+}
+
+/// [`parse_date`] that also keeps the instant of a string written with an offset.
+pub fn place_date(s: &str, zone: impl Into<Zone>) -> Option<Placed> {
     let zone = zone.into();
     let p = parse_date_parts(s)?;
     Some(match p.offset_min {
         // wall-clock at the source offset -> UTC -> wall-clock in the zone, at that instant
-        Some(src) => (
-            zone.local_of_utc_ms(p.wall_ms - src as i64 * MS_PER_MINUTE),
-            true,
-        ),
-        None => (p.wall_ms, p.has_time),
+        Some(src) => {
+            let utc_ms = p.wall_ms - src as i64 * MS_PER_MINUTE;
+            Placed {
+                ms: zone.local_of_utc_ms(utc_ms),
+                has_time: true,
+                utc_ms: Some(utc_ms),
+            }
+        }
+        None => Placed {
+            ms: p.wall_ms,
+            has_time: p.has_time,
+            utc_ms: None,
+        },
     })
 }
+
+/// The offset (minutes east of UTC) a local time is shown with: the exact one when the instant is
+/// known (`utc_ms`), else the one [`Zone::offset_for_local_ms`] reads it with.
+pub fn offset_of(ms: i64, utc_ms: Option<i64>, zone: Zone) -> i32 {
+    match utc_ms {
+        Some(u) => ((ms - u) / MS_PER_MINUTE) as i32,
+        None => zone.offset_for_local_ms(ms),
+    }
+}
+
+/// The largest offset a written time may carry (`+14:00`, the farthest zone).
+pub const MAX_OFFSET_MIN: i32 = 14 * 60;
 
 /// A date string taken apart: the wall-clock fields as milliseconds (as if UTC), whether a time
 /// was written, and the offset it was written with, if any. The one grammar of a Bases date: the
@@ -268,15 +304,19 @@ pub fn parse_date_parts(s: &str) -> Option<DateParts> {
             sign @ (b'+' | b'-') => {
                 i += 1;
                 let h = num(b, &mut i, 2, 2)? as i32;
-                if i < b.len() && b[i] == b':' {
+                let colon = i < b.len() && b[i] == b':';
+                if colon {
                     i += 1;
                 }
-                let m = if i < b.len() {
+                let m = if colon || i < b.len() {
                     num(b, &mut i, 2, 2)? as i32
                 } else {
                     0
                 };
                 let total = h * 60 + m;
+                if m > 59 || total > MAX_OFFSET_MIN {
+                    return None;
+                }
                 if sign == b'-' {
                     -total
                 } else {
@@ -557,7 +597,12 @@ const TOKENS: &[&str] = &[
 /// Moment-style `format()`. Text inside `[...]` is literal; characters that
 /// are not tokens pass through. The offset in force at the date in `zone` feeds `Z`, `ZZ`, `X`, `x`.
 pub fn format_date(ms: i64, fmt: &str, zone: impl Into<Zone>) -> String {
-    let offset_min = zone.into().offset_for_local_ms(ms);
+    format_date_at(ms, None, fmt, zone)
+}
+
+/// [`format_date`] of a date whose exact instant may be known (see [`Placed::utc_ms`]).
+pub fn format_date_at(ms: i64, utc_ms: Option<i64>, fmt: &str, zone: impl Into<Zone>) -> String {
+    let offset_min = offset_of(ms, utc_ms, zone.into());
     let ms = ms.clamp(-MAX_ABS_MS, MAX_ABS_MS);
     let c = civil_from_ms(ms);
     let chars: Vec<char> = fmt.chars().collect();
@@ -672,9 +717,19 @@ pub fn iso_string(ms: i64, has_time: bool) -> String {
 /// The form a value is printed in: [`iso_string`], and with a time the offset in force at that
 /// local time in `zone` (`2026-12-18T14:42:07-05:00`). A date without a time has no offset.
 pub fn iso_string_in(ms: i64, has_time: bool, zone: impl Into<Zone>) -> String {
+    iso_string_at(ms, None, has_time, zone)
+}
+
+/// [`iso_string_in`] of a date whose exact instant may be known (see [`Placed::utc_ms`]).
+pub fn iso_string_at(
+    ms: i64,
+    utc_ms: Option<i64>,
+    has_time: bool,
+    zone: impl Into<Zone>,
+) -> String {
     let mut s = iso_string(ms, has_time);
     if has_time {
-        let off = zone.into().offset_for_local_ms(ms);
+        let off = offset_of(ms, utc_ms, zone.into());
         let a = off.abs();
         s.push_str(&format!(
             "{}{:02}:{:02}",
@@ -765,6 +820,52 @@ mod tests {
         assert!(parse_date("hello", 0).is_none());
         assert!(parse_date("2024-01-05T25:00", 0).is_none());
         assert!(parse_date("2024-01-05x", 0).is_none());
+    }
+
+    /// The one grammar, as `shared/date-vectors.json` pins it (the TypeScript side reads the same).
+    #[test]
+    fn the_shared_date_vectors() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/date-vectors.json")).unwrap();
+        let vectors = file["vectors"].as_array().unwrap();
+        assert!(vectors.len() > 40);
+        for v in vectors {
+            let input = v["input"].as_str().unwrap();
+            let got = parse_date_parts(input);
+            if !v["valid"].as_bool().unwrap() {
+                assert_eq!(got, None, "{input:?} is not a date");
+                continue;
+            }
+            let n = |k: &str| v[k].as_i64().unwrap_or(0);
+            let has_time = v["hasTime"].as_bool().unwrap();
+            let wall = days_from_civil(n("year"), n("month") as u32, n("day") as u32) * MS_PER_DAY
+                + n("hour") * MS_PER_HOUR
+                + n("minute") * MS_PER_MINUTE
+                + n("second") * MS_PER_SECOND
+                + n("millis");
+            let want = DateParts {
+                wall_ms: wall,
+                has_time,
+                offset_min: v["offsetMinutes"].as_i64().map(|m| m as i32),
+            };
+            assert_eq!(got, Some(want), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_written_offset_is_range_checked() {
+        for ok in ["+14:00", "-12:00", "+05:30", "+0000"] {
+            assert!(
+                parse_date(&format!("2026-12-18T10:00:00{ok}"), 0).is_some(),
+                "{ok}"
+            );
+        }
+        for bad in ["+14:30", "+15:00", "+99:99", "+05:60", "+05:", "+5:30"] {
+            assert!(
+                parse_date(&format!("2026-12-18T10:00:00{bad}"), 0).is_none(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

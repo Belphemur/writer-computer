@@ -184,6 +184,17 @@ describe("dates with a time (ADR 2026-12-18)", () => {
     expect(cellShownText({ type: "string", value: "x", display: "x" } as never)).toBe("x");
   });
 
+  it("shows the wall clock Rust printed, never converted again in the webview's zone", () => {
+    // 02:30 at +01:00 is the local time of that day in Paris; no other zone may move it
+    const cell = dated("2026-03-29T02:30:00+01:00", true);
+    for (const zone of [undefined, "UTC", "America/Los_Angeles", "Asia/Tokyo"])
+      expect(cellShownText(cell, new Date("2026-06-01T12:00:00Z"), zone)).toBe("Mar 29 02:30");
+    // a time inside a list is shown the same way
+    expect(itemText({ type: "date", value: "2026-03-29T02:30:00+01:00", hasTime: true })).toBe(
+      "Mar 29 02:30",
+    );
+  });
+
   it("copies the exact text the query printed, and a copied time pastes back", () => {
     const cell = dated("2026-12-18T14:42:07-05:00", true);
     expect(cellCopyText(cell)).toBe("2026-12-18T14:42:07-05:00");
@@ -197,7 +208,9 @@ describe("dates with a time (ADR 2026-12-18)", () => {
     expect(parseCellText("datetime", "2024-02-29 10:30")).toMatchObject({
       value: "2024-02-29T10:30",
     });
-    expect(parseCellText("datetime", "2024-02-29T10:30+25")).toMatchObject({ ok: true });
+    // an offset out of range is not a time
+    expect(parseCellText("datetime", "2024-02-29T10:30+25")).toMatchObject({ ok: false });
+    expect(parseCellText("datetime", "2024-02-29T10:30+14:00")).toMatchObject({ ok: true });
     expect(parseCellText("datetime", "2024-02-29T10:30 junk")).toMatchObject({ ok: false });
     expect(parseCellText("date", "2024-02-29T10:30Z")).toMatchObject({ ok: false });
   });

@@ -14,7 +14,9 @@
 //! Nothing here writes a note. The stamping itself (`stamp`, `write_note`) is a later phase of the
 //! ADR.
 
+use crate::agent::memory::VAULT_MEMORY_REL;
 use crate::bases::datetime::{self, DateParts};
+use crate::code_files;
 use crate::index::frontmatter::fm_span;
 use crate::index::note::content_hash;
 use crate::index::patch::{self, PatchError};
@@ -29,8 +31,28 @@ pub const KEYS: [&str; 2] = [CREATED_AT, UPDATED_AT];
 
 /// Folders at the vault root that hold no notes of the vault's own.
 const TOOL_FOLDERS: [&str; 5] = [".agents", ".claude", ".obsidian", ".git", ".writer"];
-/// The one place under a tool folder that holds notes: the agent's memory files.
-const MEMORY_FOLDER: &str = ".writer/memory/";
+
+/// Is `rel_path` an agent memory file, under `.writer/memory/` (`agent::memory::VAULT_MEMORY_REL`)?
+fn is_memory_file(rel_path: &str) -> bool {
+    rel_path
+        .strip_prefix(VAULT_MEMORY_REL)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Is `rel_path` a note of the vault's own chats folder (`.writer/chats/`, the chats that belong
+/// to no project; the shape rule is `code_files::is_chat_note_shape`)? A `.chats` folder of a
+/// tool folder is not one.
+fn is_vault_chat_note(rel_path: &str) -> bool {
+    code_files::is_chat_note_shape(rel_path)
+        && rel_path.rsplit_once('/').map(|(dir, _)| dir) == Some(code_files::VAULT_CHATS_DIR)
+}
+
+/// Does Writer keep `updated_at` current in the vaults it indexes? `false` until the phase that
+/// stamps edits is live (spec phases 3 and 4, the vault setting): before it the property says
+/// nothing of when a note was last saved in the app, so no reader may order by it
+/// ([`index_updated_at`]). Flipping it is the one change that makes recents and search ranking
+/// read the property.
+pub const STAMPING_LIVE: bool = false;
 
 /// Is `name` one of the two keys Writer owns?
 pub fn is_stamp_key(name: &str) -> bool {
@@ -49,7 +71,7 @@ fn has_suffix_ci(name: &str, suffix: &str) -> bool {
 /// included. Not: a file whose name ends in `.excalidraw.md` (tested by suffix, never by file
 /// kind, so it holds with the drawings feature off), any other extension (`.base` included), and
 /// anything under `.agents/`, `.claude/`, `.obsidian/`, `.git/` or `.writer/` at the vault root,
-/// other than `.writer/memory/`.
+/// other than `.writer/memory/` and the notes of `.writer/chats/`.
 pub fn eligible(rel_path: &str) -> bool {
     if !has_suffix_ci(rel_path, ".md") || has_suffix_ci(rel_path, ".excalidraw.md") {
         return false;
@@ -61,7 +83,7 @@ pub fn eligible(rel_path: &str) -> bool {
     }
     let first = rel_path.split('/').next().unwrap_or("");
     if rel_path.contains('/') && TOOL_FOLDERS.contains(&first) {
-        return rel_path.starts_with(MEMORY_FOLDER);
+        return is_memory_file(rel_path) || is_vault_chat_note(rel_path);
     }
     true
 }
@@ -97,6 +119,17 @@ pub struct Facts {
     /// [`stamp_hash`] of the text; `None` for a file that is not [`eligible`] or whose front
     /// matter cannot be parsed.
     pub stamp_hash: Option<i64>,
+}
+
+/// The `files.updated_at` of a note: what recents and search ranking order by. The property's
+/// instant only where Writer keeps it current in this vault (`writer_keeps_it`,
+/// [`STAMPING_LIVE`]), else the file's own modified time: an old value that nothing refreshes must
+/// never sink a note that was just edited. The raw instants stay in [`Facts`] for Bases.
+pub fn index_updated_at(facts: &Facts, mtime: i64, writer_keeps_it: bool) -> i64 {
+    match facts.updated_at {
+        Some(at) if writer_keeps_it => at,
+        _ => mtime,
+    }
 }
 
 /// The [`Facts`] of the note at `rel_path` with text `text`.
@@ -236,9 +269,46 @@ mod tests {
             ".writer/memory",
             ".writer/memory/",
             ".writer/memory/.md",
+            // the chats' pasted images, and a chats folder of another tool folder
+            ".writer/chats/assets/x.md",
+            ".writer/chats/x.txt",
+            ".claude/.chats/2026-12-18-1200-x-abcd1234.md",
         ] {
             assert!(!eligible(p), "{p} should not be eligible");
         }
+    }
+
+    #[test]
+    fn the_vaults_own_chat_notes_are_eligible() {
+        // chats without a project live in `.writer/chats/` (code_files::VAULT_CHATS_DIR)
+        assert!(eligible(".writer/chats/2026-12-18-1200-x-abcd1234.md"));
+        // a project's chats are under a visible folder and eligible by the general rule
+        assert!(eligible(
+            "Projects/Acme/.chats/2026-12-18-1200-x-abcd1234.md"
+        ));
+        assert!(!eligible(".writer/chats/assets/x.md"));
+    }
+
+    #[test]
+    fn the_memory_prefix_is_the_one_of_the_agent() {
+        let note = format!("{VAULT_MEMORY_REL}/user.md");
+        assert!(eligible(&note));
+        assert!(!eligible(&format!("{VAULT_MEMORY_REL}x/user.md")));
+    }
+
+    #[test]
+    fn updated_at_is_the_property_only_where_writer_keeps_it() {
+        let f = Facts {
+            updated_at: Some(1_000),
+            ..Facts::default()
+        };
+        // stamping is not live: the file time, whatever the property says
+        assert_eq!(index_updated_at(&f, 9_000, STAMPING_LIVE), 9_000);
+        assert_eq!(index_updated_at(&f, 9_000, false), 9_000);
+        // live: the property
+        assert_eq!(index_updated_at(&f, 9_000, true), 1_000);
+        // live but no property (or none that parses): still the file time
+        assert_eq!(index_updated_at(&Facts::default(), 9_000, true), 9_000);
     }
 
     #[test]

@@ -148,4 +148,4 @@ Decision: [ADR](../docs/decisions/2026-11-19-pin-properties-vault-wide-and-show-
 
 ## Amendment 2026-12-18 (note timestamps)
 
-`created_at` and `updated_at` are always `datetime`: they override any recorded or pinned type, and a legacy date-only value fits `datetime` for these two keys without a mismatch. Their rows are read-only in the panel; see [note-timestamps-spec](./note-timestamps-spec.md).
+`created_at` and `updated_at` are always `datetime`: they override any recorded or pinned type, and a legacy date-only value fits `datetime` for these two keys without a mismatch. Their rows are read-only in the panel; see [note-timestamps-spec](./note-timestamps-spec.md). The keys match exactly: `Updated_At` is an ordinary property. A `Z` or an offset datetime of any key is a `datetime` value in the index and the panel (one date grammar, `shared/date-vectors.json`). _Amended again 2026-12-18._

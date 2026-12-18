@@ -987,8 +987,8 @@ fn g_escape_html(_: &Interp, _: &Value, a: &[Value]) -> Res {
 fn g_date(i: &Interp, _: &Value, a: &[Value]) -> Res {
     match &a[0] {
         Value::Date(d) => ok(Value::Date(*d)),
-        Value::String(s) => match datetime::parse_date(s, i.zone()) {
-            Some((ms, has_time)) => ok(Value::date(ms, has_time)),
+        Value::String(s) => match datetime::place_date(s, i.zone()) {
+            Some(p) => ok(Value::placed(p)),
             None => Err(ErrorValue::runtime(format!(
                 "cannot parse \"{s}\" as a date"
             ))),
@@ -1162,7 +1162,7 @@ fn g_number(i: &Interp, _: &Value, a: &[Value]) -> Res {
     match &a[0] {
         Value::Number(n) => ok(Value::Number(*n)),
         Value::Bool(b) => ok(Value::Number(if *b { 1.0 } else { 0.0 })),
-        Value::Date(d) => ok(Value::Number(i.zone().utc_of_local_ms(d.ms) as f64)),
+        Value::Date(d) => ok(Value::Number(d.instant_in(i.zone()) as f64)),
         Value::String(s) => {
             let t = s.trim();
             match t.parse::<f64>() {
@@ -1445,8 +1445,9 @@ fn d_date(_: &Interp, r: &Value, _: &[Value]) -> Res {
 
 fn d_format(i: &Interp, r: &Value, a: &[Value]) -> Res {
     let d = recv_date(r, "format")?;
-    ok(Value::String(datetime::format_date(
+    ok(Value::String(datetime::format_date_at(
         d.ms,
+        d.utc_ms,
         arg_str(a, 0, "format")?,
         i.zone(),
     )))

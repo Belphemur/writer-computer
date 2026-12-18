@@ -16,6 +16,7 @@
 // read-only rows that show their source text. A property whose value is a block map is an
 // `object` row with `entries` (two levels, `frontmatter-nested.ts` edits them).
 import type { PropertyType } from "./property-types";
+import { parseStoredDate } from "./stored-date";
 import { isWikiLink } from "./wiki-links";
 import {
   isAlias,
@@ -87,10 +88,14 @@ export const EMPTY_OBJECT: EmptyObject = Object.freeze({});
 
 const PLACEHOLDER_RE = /\{\{.*?\}\}|<%.*?%>/;
 const URL_RE = /^https?:\/\/\S+$/;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?$/;
 const NUMBER_SOURCE_RE = /^-?\d+(?:\.\d+)?$/;
 const TAG_KEYS = new Set(["tags", "tag"]);
+
+/** `date` or `datetime` for a stored date (the one grammar, `parseStoredDate`), else `text`. */
+function dateKind(v: string): PropertyKind {
+  const d = parseStoredDate(v);
+  return d === null ? "text" : d.hasTime ? "datetime" : "date";
+}
 
 /** A top-level key that holds the note's tags (`tags`, `tag`, any case). */
 export function isTagKey(key: string): boolean {
@@ -249,15 +254,7 @@ function rowOf(text: string, pair: Pair, depth = 0): PropertyRow {
         return { ...row, kind: "multiline" };
       if (depth === 0 && TAG_KEYS.has(key.toLowerCase()) && v.trim() !== "")
         return { ...row, kind: "tagString", editable: true, items: splitTagString(v), value: v };
-      const kind: PropertyKind = isWikiLink(v)
-        ? "link"
-        : URL_RE.test(v)
-          ? "url"
-          : DATE_RE.test(v)
-            ? "date"
-            : DATETIME_RE.test(v)
-              ? "datetime"
-              : "text";
+      const kind: PropertyKind = isWikiLink(v) ? "link" : URL_RE.test(v) ? "url" : dateKind(v);
       return { ...row, kind, editable: true, value: v };
     }
     return row;

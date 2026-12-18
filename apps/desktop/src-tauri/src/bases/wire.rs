@@ -123,6 +123,7 @@ mod tests {
             Value::Date(DateValue {
                 ms: 86_400_000,
                 has_time: true,
+                utc_ms: None,
             }),
             Value::Duration(DurationValue {
                 months: 1,

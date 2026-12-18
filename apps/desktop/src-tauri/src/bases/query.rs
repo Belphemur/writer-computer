@@ -1069,9 +1069,15 @@ pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
                 Value::Number(max - min)
             } else {
                 let d = dates_of(values);
-                match (d.iter().map(|x| x.ms).min(), d.iter().map(|x| x.ms).max()) {
+                match (
+                    d.iter().min_by(|a, b| a.order(b)),
+                    d.iter().max_by(|a, b| a.order(b)),
+                ) {
                     (Some(a), Some(b)) => Value::Duration(
-                        super::datetime::DurationValue::from_millis(b.saturating_sub(a)),
+                        super::datetime::DurationValue::from_millis(match (a.utc_ms, b.utc_ms) {
+                            (Some(x), Some(y)) => y.saturating_sub(x),
+                            _ => b.ms.saturating_sub(a.ms),
+                        }),
                     ),
                     _ => Value::Null,
                 }
@@ -1080,9 +1086,9 @@ pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
         "Earliest" | "Latest" => {
             let d = dates_of(values);
             let pick = if name == "Earliest" {
-                d.iter().min_by_key(|x| x.ms)
+                d.iter().min_by(|a, b| a.order(b))
             } else {
-                d.iter().max_by_key(|x| x.ms)
+                d.iter().max_by(|a, b| a.order(b))
             };
             pick.map(|x| Value::Date(*x)).unwrap_or(Value::Null)
         }

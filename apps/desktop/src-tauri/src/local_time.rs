@@ -298,13 +298,33 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn the_system_zone_is_read_or_an_error() {
-        // the machine's TZ is not asserted: only that a zone is answered, never silently UTC-less
-        match Zone::system() {
-            Ok(Zone::System(_)) => {}
-            Ok(other) => panic!("not a system zone: {other:?}"),
-            Err(e) => assert!(e.to_string().contains("time zone")),
+    fn the_system_zone_is_the_machines_own_offset() {
+        // the machine's `TZ` is not fixed, so the zone is checked against what the machine itself
+        // answers (`date +%z`), and for the shape a zone must have
+        let zone = Zone::system().expect("a unix host has a local time zone");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let offset = zone.offset_at(now);
+        assert!((-14 * 60..=14 * 60).contains(&offset), "{offset}");
+        assert_eq!(zone, Zone::System(offset));
+        if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let text = text.trim();
+            if text.len() == 5 {
+                let sign = if text.starts_with('-') { -1 } else { 1 };
+                let h: i32 = text[1..3].parse().unwrap();
+                let m: i32 = text[3..5].parse().unwrap();
+                assert_eq!(offset, sign * (h * 60 + m), "date +%z said {text}");
+            }
         }
+        // a wall clock round-trips through the zone away from any change (a June noon)
+        let noon = crate::bases::datetime::days_from_civil(2026, 6, 15)
+            * crate::bases::datetime::MS_PER_DAY
+            + 12 * 3_600_000;
+        assert_eq!(zone.utc_of_local_ms(zone.local_of_utc_ms(noon)), noon);
     }
 }

@@ -706,7 +706,9 @@ fn stored_utc(ms: i64) -> String {
 }
 
 #[test]
-fn recency_reads_the_notes_updated_at_not_its_file_time() {
+fn recency_reads_the_file_time_while_writer_does_not_keep_updated_at() {
+    // nothing stamps an edit yet (`note_stamp::STAMPING_LIVE`): a stale property must not sink a
+    // note just saved, so ranking reads the file times
     let v = V::new();
     let note = |updated: &str| {
         format!("---\nupdated_at: {updated}\n---\n# Quarterly review\nThe quarterly numbers.\n")
@@ -718,7 +720,7 @@ fn recency_reads_the_notes_updated_at_not_its_file_time() {
     set_mtime(&v, "a.md", NOW_MS - DAY_MS);
     set_mtime(&v, "b.md", NOW_MS - 400 * DAY_MS);
     let index = v.index();
-    assert_eq!(paths(&ranked(&index, "quarterly", &[])), ["b.md", "a.md"]);
+    assert_eq!(paths(&ranked(&index, "quarterly", &[])), ["a.md", "b.md"]);
 }
 
 #[test]

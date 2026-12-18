@@ -19,7 +19,7 @@ pub fn schema_version() -> &'static str {
 }
 /// Bump whenever the parsing output changes (tag rules, link rules, property
 /// typing, counts) so stale rows are rebuilt instead of trusted.
-pub const PARSER_VERSION: &str = "7";
+pub const PARSER_VERSION: &str = "8";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -27,11 +27,12 @@ CREATE TABLE files(
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL, basename TEXT NOT NULL, ext TEXT NOT NULL, folder TEXT NOT NULL,
   size INTEGER NOT NULL, ctime INTEGER NOT NULL, mtime INTEGER NOT NULL,
-  -- the note timestamps (`note_stamp`, UTC epoch ms): the `created_at` / `updated_at` property when
-  -- it parses (a zone-less legacy value in the zone in force when the file was indexed), else the
-  -- file's birth time and mtime. `mtime` stays the real file time and drives the unchanged-file
-  -- skip. `stamp_hash` is the hash of an eligible note's text without those two keys (NULL for any
-  -- other file and for a note whose front matter cannot be parsed).
+  -- the note timestamps (`note_stamp`, UTC epoch ms): `created_at` is the property when it parses
+  -- (a zone-less legacy value in the zone in force when the file was indexed), else the file's birth
+  -- time; `updated_at` is the file's mtime until Writer keeps the property current
+  -- (`note_stamp::index_updated_at`), then the property. `mtime` stays the real file time and drives
+  -- the unchanged-file skip. `stamp_hash` is the hash of an eligible note's text without those two
+  -- keys (NULL for any other file and for a note whose front matter cannot be parsed).
   created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, stamp_hash INTEGER,
   fm_json TEXT, fm_error TEXT, body_hash INTEGER,
   words INTEGER, chars INTEGER,

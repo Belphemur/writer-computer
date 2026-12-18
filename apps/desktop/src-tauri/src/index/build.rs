@@ -225,7 +225,7 @@ fn process_file(
             ctime,
             mtime,
             created_at: facts.created_at.unwrap_or(ctime),
-            updated_at: facts.updated_at.unwrap_or(mtime),
+            updated_at: note_stamp::index_updated_at(&facts, mtime, note_stamp::STAMPING_LIVE),
             stamp_hash: facts.stamp_hash,
             existed: existing.is_some(),
             kind: kind_id,

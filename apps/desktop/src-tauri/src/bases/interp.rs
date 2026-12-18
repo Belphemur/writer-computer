@@ -590,7 +590,7 @@ impl<'a> Interp<'a> {
                 if let Value::Error(_) = b {
                     return b;
                 }
-                apply_binary(op, a, b)
+                apply_binary(op, a, b, self.zone())
             }
         }
     }
@@ -667,7 +667,7 @@ fn duration_arg(v: &Value) -> Result<DurationValue, Value> {
 }
 
 /// Arithmetic and comparison on two evaluated, non-error operands.
-pub fn apply_binary(op: BinaryOp, a: Value, b: Value) -> Value {
+pub fn apply_binary(op: BinaryOp, a: Value, b: Value, zone: Zone) -> Value {
     use BinaryOp::*;
     match op {
         Eq => Value::Bool(a.equals(&b)),
@@ -698,17 +698,20 @@ pub fn apply_binary(op: BinaryOp, a: Value, b: Value) -> Value {
             },
             (Value::Duration(x), Value::Duration(y)) => Value::Duration(x.add(y)),
             (Value::String(x), other) if concat_ok(other) => {
-                Value::String(format!("{x}{}", other.display()))
+                Value::String(format!("{x}{}", other.display_in(zone)))
             }
             (other, Value::String(y)) if concat_ok(other) => {
-                Value::String(format!("{}{y}", other.display()))
+                Value::String(format!("{}{y}", other.display_in(zone)))
             }
             _ => type_error(op, &a, &b),
         },
         Sub => match (&a, &b) {
             (Value::Number(x), Value::Number(y)) => Value::Number(x - y),
             (Value::Date(x), Value::Date(y)) => {
-                Value::Duration(DurationValue::from_millis(x.ms.saturating_sub(y.ms)))
+                Value::Duration(DurationValue::from_millis(match (x.utc_ms, y.utc_ms) {
+                    (Some(a), Some(b)) => a.saturating_sub(b),
+                    _ => x.ms.saturating_sub(y.ms),
+                }))
             }
             (Value::Date(d), Value::Duration(_) | Value::String(_)) => match duration_arg(&b) {
                 Ok(u) => shift_date(d, &u.neg()),

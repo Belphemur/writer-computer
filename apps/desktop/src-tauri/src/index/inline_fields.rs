@@ -599,8 +599,8 @@ pub fn to_value(v: &FieldValue, zone: Zone) -> Value {
         FieldValue::Bool(b) => Value::Bool(*b),
         FieldValue::Number(n) => Value::Number(*n),
         FieldValue::Text(s) | FieldValue::Link(s) | FieldValue::Tag(s) => Value::String(s.clone()),
-        FieldValue::Date(d) => match datetime::parse_date(d, zone) {
-            Some((ms, has_time)) => Value::date(ms, has_time),
+        FieldValue::Date(d) => match datetime::place_date(d, zone) {
+            Some(p) => Value::placed(p),
             None => Value::String(d.clone()),
         },
         FieldValue::Duration(d) => match datetime::parse_duration(d) {

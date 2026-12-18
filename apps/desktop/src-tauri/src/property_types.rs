@@ -476,10 +476,11 @@ impl TypeTable {
     /// `updated_at` (`note_stamp`) are `datetime` whatever a record says: they are UTC instants
     /// Writer keeps, never a date or text.
     pub fn recorded(&self, name: &str) -> Option<(PropertyType, TypeSource)> {
-        let key = normalize(name);
-        if crate::note_stamp::is_stamp_key(&key) {
+        // the keys match exactly: `Updated_At` is an ordinary property
+        if crate::note_stamp::is_stamp_key(name) {
             return Some((PropertyType::Datetime, TypeSource::Writer));
         }
+        let key = normalize(name);
         self.writer
             .get(&key)
             .map(|r| (r.ty, TypeSource::Writer))
@@ -665,7 +666,7 @@ pub fn fits_value(name: &str, ty: PropertyType, vtype: &str) -> bool {
     ty.fits(vtype)
         || (ty == PropertyType::Datetime
             && vtype == "date"
-            && crate::note_stamp::is_stamp_key(&normalize(name)))
+            && crate::note_stamp::is_stamp_key(name))
 }
 
 /// The vault's properties (from the index counts, merged case-insensitively) plus every recorded
@@ -2163,8 +2164,25 @@ mod tests {
         let other = info("modified_at");
         assert_eq!((other.ty, other.mismatched), (PropertyType::Datetime, 1));
         assert_eq!(
-            recorded_type(v.path(), "Updated_At"),
+            recorded_type(v.path(), "updated_at"),
             Some(PropertyType::Datetime)
         );
+    }
+
+    #[test]
+    fn a_case_variant_of_a_stamp_key_is_an_ordinary_property() {
+        let v = tempfile::tempdir().unwrap();
+        let t = TypeTable::load(v.path());
+        assert_eq!(
+            t.recorded("updated_at"),
+            Some((PropertyType::Datetime, TypeSource::Writer))
+        );
+        // the keys match exactly: nothing is recorded for another case
+        for name in ["Updated_At", "UPDATED_AT", "Created_At"] {
+            assert_eq!(t.recorded(name), None, "{name}");
+            assert!(!fits_value(name, PropertyType::Datetime, "date"), "{name}");
+        }
+        assert!(fits_value("updated_at", PropertyType::Datetime, "date"));
+        assert_eq!(recorded_type(v.path(), "Updated_At"), None);
     }
 }

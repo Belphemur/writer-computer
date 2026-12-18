@@ -341,8 +341,9 @@ impl NameCache {
         })
     }
 
-    /// Absolute paths of listed files, most recently updated first (`files.updated_at`: the note's
-    /// `updated_at` property, else its file time), ties by path.
+    /// Absolute paths of listed files, most recently updated first (`files.updated_at`: the file's
+    /// time, or the note's `updated_at` property once Writer keeps it, `note_stamp::index_updated_at`),
+    /// ties by path.
     pub fn recent(&self, offset: usize, limit: usize) -> Result<Vec<PathBuf>, IndexError> {
         self.sync()?;
         let g = self.inner.lock();
@@ -1304,21 +1305,19 @@ mod tests {
     }
 
     #[test]
-    fn recent_orders_by_the_notes_updated_at_property_before_its_file_time() {
+    fn recent_ignores_the_updated_at_property_while_writer_does_not_keep_it() {
+        // Nothing stamps an edit yet: an old `updated_at` must not sink a note just saved
+        // (`note_stamp::STAMPING_LIVE`)
         let h = harness(|r| {
-            // the file times say the opposite of the notes' own `updated_at`
-            write(r, "a.md", "---\nupdated_at: 2026-12-01T10:00:00Z\n---\na");
-            write(
-                r,
-                "b.md",
-                "---\nupdated_at: 2026-12-10T10:00:00+01:00\n---\nb",
-            );
+            // `a.md` carries a property from 30 days ago and was saved the latest
+            write(r, "a.md", "---\nupdated_at: 2026-11-18T10:00:00Z\n---\na");
+            write(r, "b.md", "---\nupdated_at: 2026-12-10T10:00:00Z\n---\nb");
             write(r, "c.md", "no front matter");
         });
         h.index.refresh_blocking().unwrap();
-        filetime_set(&h.index.root().join("a.md"), 4_000_000_000);
+        filetime_set(&h.index.root().join("a.md"), 2_000_000_000);
         filetime_set(&h.index.root().join("b.md"), 1_000_000);
-        filetime_set(&h.index.root().join("c.md"), 2_000_000);
+        filetime_set(&h.index.root().join("c.md"), 1_900_000_000);
         h.index.refresh_blocking().unwrap();
         let generation = h.cache.inner.lock().generation;
         h.cache
@@ -1343,8 +1342,8 @@ mod tests {
                     .into_owned()
             })
             .collect();
-        // b (2026-12-10), a (2026-12-01), then c by its file time (1970)
-        assert_eq!(order, ["b.md", "a.md", "c.md"]);
+        // by file time: a (2033), c (2030), b (1970); the properties order nothing
+        assert_eq!(order, ["a.md", "c.md", "b.md"]);
     }
 
     #[test]
