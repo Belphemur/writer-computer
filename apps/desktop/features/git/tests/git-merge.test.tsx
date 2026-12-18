@@ -263,6 +263,39 @@ describe("the page", () => {
     });
   });
 
+  it("offers no row for created_at or updated_at: the merge settles them and never sends them", async () => {
+    // what Rust sends for a note whose two stamp keys changed on both sides beside a real property
+    // conflict: the property only (SPECs/note-timestamps-spec.md, phase 2)
+    await mountPage(
+      view({
+        parts: [{ text: "body\n", conflict: null }],
+        properties: [
+          {
+            name: "status",
+            base: "status: draft\n",
+            mine: "status: review\n",
+            theirs: "status: done\n",
+          },
+        ],
+      }),
+    );
+    for (const key of ["created_at", "updated_at"]) {
+      expect($(`[data-git-merge-property='${key}']`)).toBeNull();
+    }
+    expect($$("[data-git-merge-property]").map((n) => n.dataset.gitMergeProperty)).toEqual([
+      "status",
+    ]);
+    expect($("[data-git-merge-left]")!.textContent).toBe("1 left");
+    await act(async () =>
+      $("[data-git-merge-property='status'] [data-git-merge-pick='mine']")!.click(),
+    );
+    await act(async () => saveButton().click());
+    // the picks name the one property: the keys are the merge's, not the user's
+    expect(ipc.conflictSave.mock.calls[0]![1]).toMatchObject({
+      picks: [{ name: "status", side: "mine" }],
+    });
+  });
+
   it("offers both names after a rename and sends the one kept", async () => {
     await mountPage(view({ path: "FromB.md", theirsPath: "FromA.md" }));
     await take("mine");

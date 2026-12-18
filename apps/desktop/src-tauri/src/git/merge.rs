@@ -14,10 +14,16 @@
 //! - **Binary**: no merge, [`Merged::BinaryCopy`]: theirs stays at the path, mine is kept beside it.
 //! - **Delete against edit**: the edit wins.
 //!
+//! - **The two stamp keys** (`created_at`, `updated_at`, ADR 2026-12-18): in a note that
+//!   [`note_stamp::eligible`] names, a change of either key on both sides is never a conflict and
+//!   never offered: [`Stamping`] settles it (the later `updated_at`, the earlier `created_at`).
+//!
 //! A conflict never produces text with markers: [`Conflict`] names the overlapping hunks and the
 //! conflicting properties, for the status and (phase 4) the merge view.
 
 use crate::index::{frontmatter, patch};
+use crate::local_time::Zone;
+use crate::note_stamp;
 use crate::text_diff::lines::{diff_lines, Edit};
 use std::collections::BTreeMap;
 
@@ -245,6 +251,73 @@ fn undecided(_: &str) -> Option<Side> {
     None
 }
 
+/// What settles the two stamp keys of a note: the zone a zone-less value is read in and the clock.
+/// Injected, so the merge stays pure; [`Stamping::for_path`] is the one place that reads the system.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamping {
+    /// The device's zone (`None` when the system's could not be read: a zone-less value then has
+    /// no instant, never a UTC one).
+    pub zone: Option<Zone>,
+    /// This device's clock, UTC epoch milliseconds.
+    pub now_ms: i64,
+}
+
+impl Stamping {
+    /// The system's zone and clock, for a note of the vault the stamp keys apply to; `None` for any
+    /// other file, whose keys are ordinary properties.
+    fn for_path(path: &str) -> Option<Stamping> {
+        note_stamp::eligible(path).then(|| Stamping {
+            zone: Zone::system().ok(),
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+        })
+    }
+
+    /// The instant a side's entry (`key: value` as written) stands for. `None` when the side has
+    /// no such entry, holds the key twice, the value is not a stored time
+    /// ([`note_stamp::parse_stored`], the one parser) or is more than a day ahead of this clock
+    /// (a broken clock's value, ADR section 2: it loses to the other side).
+    fn instant(&self, key: &str, entry: Option<&str>) -> Option<i64> {
+        let entry = with_newline(entry?.to_string());
+        let props = patch::read_properties(&format!("---\n{entry}---\n")).ok()?;
+        let value = props
+            .iter()
+            .find(|p| p.name == key)?
+            .value
+            .as_str()?
+            .to_string();
+        let at = note_stamp::parse_stored(&value, self.zone)?;
+        (at <= self.now_ms + crate::bases::datetime::MS_PER_DAY).then_some(at)
+    }
+
+    /// The side that holds the value of `key` after a merge in which both sides changed it (or one
+    /// removed what the other changed): both read, the later `updated_at` and the earlier
+    /// `created_at`; one read, that side; none, mine; equal, mine. `None` when `key` is not a stamp
+    /// key. Never moves `updated_at` backwards and never drops a value that reads.
+    fn side(&self, key: &str, mine: Option<&str>, theirs: Option<&str>) -> Option<Side> {
+        if !note_stamp::is_stamp_key(key) {
+            return None;
+        }
+        Some(match (self.instant(key, mine), self.instant(key, theirs)) {
+            (Some(m), Some(t)) => {
+                let theirs_wins = if key == note_stamp::UPDATED_AT {
+                    t > m
+                } else {
+                    t < m
+                };
+                if theirs_wins {
+                    Side::Theirs
+                } else {
+                    Side::Mine
+                }
+            }
+            (None, Some(_)) => Side::Theirs,
+            _ => Side::Mine,
+        })
+    }
+}
+
 /// Three-way choice of one entry: same on both sides or changed on one side settles it.
 fn pick<T: PartialEq>(base: Option<&T>, mine: Option<&T>, theirs: Option<&T>) -> Pick {
     if mine == theirs || theirs == base {
@@ -280,6 +353,7 @@ fn merge_properties(
     mine: &str,
     theirs: &str,
     picks: Picks<'_>,
+    stamping: Option<&Stamping>,
 ) -> Result<String, Vec<PropertyConflict>> {
     let spans = |t: &str| patch::entry_spans(t).ok();
     let (Some(sb), Some(sm), Some(st)) = (spans(base), spans(mine), spans(theirs)) else {
@@ -300,6 +374,18 @@ fn merge_properties(
         };
     };
     let (eb, em, et) = (entries(base, &sb), entries(mine, &sm), entries(theirs, &st));
+    // who settles a property both sides changed differently: the stamp rule for the two stamp keys
+    // (a side that holds the key twice has no value to read), else the user's pick
+    let settled = |key: &str, m: Option<&&str>, t: Option<&&str>| {
+        let once = |spans: &[(String, std::ops::Range<usize>)]| {
+            spans.iter().filter(|(k, _)| k == key).count() <= 1
+        };
+        let (m, t) = (m.filter(|_| once(&sm)), t.filter(|_| once(&st)));
+        stamping
+            .and_then(|s| s.side(key, m.copied(), t.copied()))
+            .or_else(|| picks(key))
+    };
+    let mut emitted = std::collections::BTreeSet::new();
     let mut conflicts = Vec::new();
     let mut out = String::new();
     let mut cursor = 0;
@@ -319,9 +405,10 @@ fn merge_properties(
                     out.push_str(&with_newline((*t).to_string()));
                 }
             }
-            Pick::Conflict => match picks(key) {
+            Pick::Conflict => match settled(key, m, t) {
                 Some(Side::Theirs) => {
-                    if let Some(t) = t {
+                    // a key mine holds twice gets theirs' entry once
+                    if let Some(t) = t.filter(|_| emitted.insert(key.as_str())) {
                         out.push_str(&with_newline((*t).to_string()));
                     }
                 }
@@ -350,7 +437,7 @@ fn merge_properties(
         match pick(b, None, t) {
             Pick::Mine => {}
             Pick::Theirs => added.push_str(&with_newline((*t.expect("changed")).to_string())),
-            Pick::Conflict => match picks(key) {
+            Pick::Conflict => match settled(key, None, t) {
                 Some(Side::Theirs) => {
                     if let Some(t) = t {
                         added.push_str(&with_newline((*t).to_string()));
@@ -405,6 +492,7 @@ fn merge_front(
     fm: &Option<Fm<'_>>,
     ft: &Option<Fm<'_>>,
     picks: Picks<'_>,
+    stamping: Option<&Stamping>,
 ) -> Result<String, Vec<PropertyConflict>> {
     // the skeleton (fences) comes from mine, else from theirs
     let (skeleton, m_in, t_in) = match (fm, ft) {
@@ -414,7 +502,7 @@ fn merge_front(
         (None, Some(t)) => (t, "", t.inner),
     };
     let b_in = fb.as_ref().map_or("", |f| f.inner);
-    let inner = merge_properties(b_in, m_in, t_in, picks)?;
+    let inner = merge_properties(b_in, m_in, t_in, picks, stamping)?;
     Ok(format!("{}{}{}", skeleton.open, inner, skeleton.close))
 }
 
@@ -423,14 +511,19 @@ fn body_of(text: &str, f: &Option<Fm<'_>>) -> String {
 }
 
 /// The merge of one Markdown note.
-fn merge_markdown(base: &str, mine: &str, theirs: &str) -> Result<String, Conflict> {
+fn merge_markdown(
+    base: &str,
+    mine: &str,
+    theirs: &str,
+    stamping: Option<&Stamping>,
+) -> Result<String, Conflict> {
     let (fb, fm, ft) = (split_note(base), split_note(mine), split_note(theirs));
     let body = merge_text(
         &body_of(base, &fb),
         &body_of(mine, &fm),
         &body_of(theirs, &ft),
     );
-    let front = merge_front(&fb, &fm, &ft, &undecided);
+    let front = merge_front(&fb, &fm, &ft, &undecided, stamping);
     match (front, body.clean()) {
         (Ok(front), Some(merged_body)) => Ok(format!("{front}{merged_body}")),
         (front, _) => Err(Conflict {
@@ -465,7 +558,7 @@ pub fn view_parts(path: &str, base: &str, mine: &str, theirs: &str) -> ViewParts
             &body_of(mine, &fm),
             &body_of(theirs, &ft),
         );
-        let properties = merge_front(&fb, &fm, &ft, &undecided)
+        let properties = merge_front(&fb, &fm, &ft, &undecided, Stamping::for_path(path).as_ref())
             .err()
             .unwrap_or_default();
         return ViewParts {
@@ -506,7 +599,11 @@ pub fn compose(
         return Ok(body.to_string());
     }
     let (fb, fm, ft) = (split_note(base), split_note(mine), split_note(theirs));
-    Ok(format!("{}{body}", merge_front(&fb, &fm, &ft, picks)?))
+    let stamping = Stamping::for_path(path);
+    Ok(format!(
+        "{}{body}",
+        merge_front(&fb, &fm, &ft, picks, stamping.as_ref())?
+    ))
 }
 
 // ---- JSON ---------------------------------------------------------------------------------------
@@ -595,6 +692,17 @@ pub fn merge_file(
     mine: Option<&[u8]>,
     theirs: Option<&[u8]>,
 ) -> Merged {
+    merge_file_stamping(path, base, mine, theirs, Stamping::for_path(path).as_ref())
+}
+
+/// [`merge_file`] with the stamp keys settled by `stamping` (`None`: they are ordinary properties).
+pub fn merge_file_stamping(
+    path: &str,
+    base: Option<&[u8]>,
+    mine: Option<&[u8]>,
+    theirs: Option<&[u8]>,
+    stamping: Option<&Stamping>,
+) -> Merged {
     let clean = |bytes: Option<&[u8]>, note| Merged::Clean {
         bytes: bytes.map(<[u8]>::to_vec),
         note,
@@ -627,7 +735,7 @@ pub fn merge_file(
         && super::ignore::has_block(m)
         && super::ignore::has_block(t);
     let text = if matches!(ext.as_str(), "md" | "markdown") {
-        merge_markdown(b, m, t)
+        merge_markdown(b, m, t, stamping)
     } else if attributes {
         merge_attributes(b, m, t)
     } else {

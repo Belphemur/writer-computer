@@ -250,6 +250,73 @@ fn a_conflicting_property_needs_a_choice_and_takes_that_side() {
     assert!(text.contains("tags: [a]"));
 }
 
+const STAMPED: &str = "---\nstatus: draft\ncreated_at: 2026-12-01T09:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\n# Title\n\none\ntwo\nthree\nfour\nfive\n";
+
+/// A note both devices stamped differently: neither key is a conflict, on any path.
+#[test]
+fn the_stamp_keys_are_settled_by_the_rule_and_never_offered_in_a_sync_or_the_view() {
+    need_git!();
+    let w = World::new();
+    let (a, b) = pair(&w, &[("Note.md", STAMPED)]);
+    let on = |text: &str, line: &str, created: &str, updated: &str| {
+        text.replace("three", line)
+            .replace("2026-12-01T09", created)
+            .replace("2026-12-10T09", updated)
+    };
+    // the same line on both sides: a body conflict, with both keys changed on both sides
+    a.write(
+        "Note.md",
+        &on(STAMPED, "three from A", "2026-11-25T09", "2026-12-14T09"),
+    );
+    a.commit();
+    a.ok();
+    b.write(
+        "Note.md",
+        &on(STAMPED, "three from B", "2026-11-20T09", "2026-12-12T09"),
+    );
+    b.commit();
+    let r = b.ok();
+    assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
+    assert!(r.conflicts[0].properties.is_empty(), "{:?}", r.conflicts);
+    let v = open(&b.root, "Note.md", None).unwrap();
+    assert!(v.properties.is_empty(), "{:?}", v.properties);
+    let body = body_of(&v, |c| c.mine.clone());
+    // no pick for either key: the later updated_at is A's, the earlier created_at is B's
+    saved(&b, &body, &[], None).unwrap();
+    let text = b.read("Note.md");
+    assert!(text.contains("updated_at: 2026-12-14T09:00:00Z"), "{text}");
+    assert!(text.contains("created_at: 2026-11-20T09:00:00Z"), "{text}");
+    assert!(text.contains("three from B"), "{text}");
+    assert_eq!(text.matches("updated_at").count(), 1, "{text}");
+}
+
+#[test]
+fn separate_edits_with_different_stamps_sync_without_a_conflict() {
+    need_git!();
+    let w = World::new();
+    let (a, b) = pair(&w, &[("Note.md", STAMPED)]);
+    a.write(
+        "Note.md",
+        &STAMPED
+            .replace("five", "FIVE")
+            .replace("2026-12-10T09", "2026-12-14T09"),
+    );
+    a.commit();
+    a.ok();
+    b.write(
+        "Note.md",
+        &STAMPED
+            .replace("one", "ONE")
+            .replace("2026-12-10T09", "2026-12-12T09"),
+    );
+    b.commit();
+    let r = b.ok();
+    assert!(r.conflicts.is_empty(), "{:?}", r.conflicts);
+    let text = b.read("Note.md");
+    assert!(text.contains("updated_at: 2026-12-14T09:00:00Z"), "{text}");
+    assert!(text.contains("ONE") && text.contains("FIVE"), "{text}");
+}
+
 #[test]
 fn cancel_is_nothing_the_file_stays_mine_conflicted_and_unpushed() {
     need_git!();
