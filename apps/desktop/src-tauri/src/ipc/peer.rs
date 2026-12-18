@@ -60,13 +60,17 @@ pub trait Processes: Send + Sync {
     fn children(&self, _pid: u32) -> Look<Vec<u32>> {
         Look::Failed
     }
-    /// The kernel's handle of each pipe end `pid` holds.
-    fn pipe_ends(&self, _pid: u32) -> Look<Vec<u64>> {
+    /// Each pipe end `pid` holds: its descriptor number there and the kernel's handle of the end.
+    fn pipe_ends(&self, _pid: u32) -> Look<Vec<(i32, u64)>> {
         Look::Failed
     }
-    /// The kernel's handle of the other end of the pipe at this process's own descriptor `fd`.
-    fn pipe_peer(&self, _fd: i32) -> Option<u64> {
-        None
+    /// Pins the pipe at this process's own descriptor `fd` and names its other end: the kernel's
+    /// handle of the write end, valid only while the [`Pin`] lives (the kernel hands a closed
+    /// pipe's number to the next pipe made by anyone), so a number never comes without its guard.
+    /// `Gone`: the write end is already closed (handle 0), no process holds it and there is nothing
+    /// to look for. `Failed`: it could not be pinned, so the pipe cannot be used as a signal.
+    fn pin_pipe(&self, _fd: i32) -> Look<Pin> {
+        Look::Failed
     }
     /// Does the environment (or arguments) of `pid` hold `needle` (`NAME=value`)? A process whose
     /// environment the system hides says no.
@@ -78,6 +82,22 @@ pub trait Processes: Send + Sync {
     /// The user this process runs as.
     fn uid(&self) -> u32 {
         u32::MAX
+    }
+}
+
+/// The kernel's handle of a pipe's write end together with a copy of our read end that keeps the
+/// pipe open: the handle names this pipe only while the copy is kept ([`Processes::pin_pipe`]).
+pub struct Pin {
+    pub peer: u64,
+    _guard: Box<dyn std::any::Any + Send>,
+}
+
+impl Pin {
+    pub fn new(peer: u64, guard: Box<dyn std::any::Any + Send>) -> Pin {
+        Pin {
+            peer,
+            _guard: guard,
+        }
     }
 }
 
@@ -441,7 +461,7 @@ impl Processes for SystemProcesses {
     }
 
     #[cfg(target_os = "macos")]
-    fn pipe_ends(&self, pid: u32) -> Look<Vec<u64>> {
+    fn pipe_ends(&self, pid: u32) -> Look<Vec<(i32, u64)>> {
         let size = std::mem::size_of::<libc::proc_fdinfo>();
         let mut fds = vec![0u8; size * 1024];
         // SAFETY: the buffer is `fds.len()` bytes long
@@ -468,7 +488,7 @@ impl Processes for SystemProcesses {
                 unsafe { std::ptr::read_unaligned(fds.as_ptr().add(i * size).cast()) };
             if info.proc_fdtype == libc::PROX_FDTYPE_PIPE as u32 {
                 if let Some((handle, _)) = pipe_handles(pid as i32, info.proc_fd) {
-                    ends.push(handle);
+                    ends.push((info.proc_fd, handle));
                 }
             }
         }
@@ -476,8 +496,21 @@ impl Processes for SystemProcesses {
     }
 
     #[cfg(target_os = "macos")]
-    fn pipe_peer(&self, fd: i32) -> Option<u64> {
-        pipe_handles(std::process::id() as i32, fd).map(|(_, peer)| peer)
+    fn pin_pipe(&self, fd: i32) -> Look<Pin> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: duplicating a descriptor has no preconditions
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return Look::Failed;
+        }
+        // SAFETY: `copy` is a new descriptor nothing else owns
+        let held = unsafe { std::os::fd::OwnedFd::from_raw_fd(copy) };
+        // (read through the copy: the handle is taken while the pipe is held)
+        match pipe_handles(std::process::id() as i32, copy) {
+            Some((_, 0)) => Look::Gone,
+            Some((_, peer)) => Look::Found(Pin::new(peer, Box::new(held))),
+            None => Look::Failed,
+        }
     }
 
     #[cfg(target_os = "macos")]
