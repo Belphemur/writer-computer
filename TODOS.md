@@ -2,6 +2,7 @@
 
 ## In Progress
 
+- Chat temp storage through Writer's tools (`temp_list`, `temp_read`, `temp_write`), no path for the agent: [ADR](docs/decisions/2026-12-18-give-the-agent-its-chats-temp-storage-through-writers-own-tools-never-as-a-path.md), proposed, waiting for the maintainer. Replaces the stopped lane `feat/chat-temp-card-free` (local, unmerged, delete on the maintainer's word). Review: the bounds, no delete tool, refusing a call with no chat (decided in auto mode)
 - Code Mode shell pre-gate ([ADR](docs/decisions/2026-12-16-make-code-modes-shell-pre-gate-rewrite-only-and-redirect-shell-python-at-runtime.md)): `writer codemode_gate` is rewrite-only (deterministic literal Python/skill-script substitutions, no whole-script refusal); every inner shell call is judged at runtime by `writer shell_gate` on the actual command, which rewrites Python to `writer run_python`. Implemented in `shell_gate.rs`, `cli/shell_gate.rs` and the OpenCode plugin with tests and merged; open: the real-window check (dynamic curl script runs, dynamic Python rewritten to `writer run_python`, literal Python rewritten ahead, `pip install` refused, plain `find` in a skill folder is allowed instead of refused as a wrapper).
 - Claude's Writer tools in-process ([ADR](docs/decisions/2026-12-15-serve-writers-tools-to-claude-in-process-over-the-chats-stream-json-channel.md)): phase 1 (the in-band server, tools run in the app, the shell route kept as fallback) landed (#70); phase 2 (Settings > Agent's server entry and `agent_writer_server_entry` removed, specs and the `writer-cli` skill's wording) landed (#73). Open: the real-window check of the ADR's Verification.
 - Footnotes ([ADR](docs/decisions/2026-12-07-render-obsidian-footnotes-in-the-editor-from-one-shared-footnote-syntax-module.md), [spec](SPECs/footnotes-spec.md)): phase 1 (parser, editor display and navigation, hover, Insert footnote, lint MD066) done; phase 2 next: the marked extension for plugin and agent-pane Markdown, the Obsidian API shim, and numbers inside table cells through a service the tables feature reads.
@@ -89,6 +90,7 @@
 
 ## Up Next
 
+- Shell gate in the vault (older than the temp work, found by its review): `sort --files0-from=list`, `md5sum -c list` and `strings @list` are allowed outright and read every file named in the list, anywhere. Give each program one allow-list of flags (an unlisted flag asks) in `shared/shell-readonly.json`; a word starting with `@` asks
 - End-of-run sweep, follow-ups of the adversarial review of PR #91 (`process_run.rs`, `process_run/sweep.rs`):
   - A process the sweep spares that holds the run's write end (a fork racing the spawn) keeps the pipe open: a `Keep::Ends` drain waits 5 s, then returns the stream empty with no note. Return what was read so far and say the output may be incomplete, or close the race with one spawn lock; test with a real holder on a descriptor above stderr
   - `ChildCell::kill` (`features/scope.rs`) checks `done`, which is stored after the reap: a scope stop in that gap signals a process group that is already free. Not practical on macOS, wider on Linux; lock the reap with `done` or check with WNOWAIT first
