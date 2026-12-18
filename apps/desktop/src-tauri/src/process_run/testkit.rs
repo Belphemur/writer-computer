@@ -17,8 +17,8 @@ pub(crate) fn counted() -> (Arc<dyn Fn() + Send + Sync>, Arc<AtomicUsize>) {
     )
 }
 
-/// The profile of a process that may read `pair`'s `readable` and not its `denied`: what
-/// `pysandbox/policy.rs` gives a run, as little as it takes to tell it.
+/// The smallest profile that makes a process a member of `pair`: everything allowed, and a literal
+/// denial of `denied` (not what `pysandbox/policy.rs` gives a run, which confines it as well).
 #[cfg(target_os = "macos")]
 pub(crate) fn deny_profile(pair: &super::SandboxPair) -> String {
     format!(

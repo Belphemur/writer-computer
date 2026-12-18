@@ -18,8 +18,10 @@ pub(crate) mod testkit;
 /// the run's sandbox may read `readable` and may not read `denied`, and nothing else on the
 /// machine answers that way (`sandbox_check`, `process_run/sandbox_check.rs`). They live in `dir`,
 /// which no phase of the run can write in (`pysandbox/policy.rs`). Only the sweep reads it. The
-/// answer follows the path, so a pair that was removed or replaced answers "denied" for every
-/// process: [`SandboxPair::intact`] says whether it is still what was made.
+/// answer follows the path, so a pair with a file removed or replaced answers "denied" for that
+/// path for every process (with the denied file missing, a process with no sandbox then reads like
+/// a member): [`SandboxPair::intact`] says whether it is still what was made, and the sweep asks
+/// it, and whether Writer's own process answers like a member, on every pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxPair {
     pub dir: std::path::PathBuf,

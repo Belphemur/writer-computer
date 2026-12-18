@@ -1030,11 +1030,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         ctx.limits.install_timeout,
         envs::is_leftover,
     );
-    let work = if ctx.sandbox.uses_pair() {
-        Work::create_with_pair(&runs)?
-    } else {
-        Work::create(&runs)?
-    };
+    let work = Work::create(&runs, ctx.sandbox.uses_pair())?;
     // a skill run stages its whole folder read-only and executes the staged entry itself (ADR
     // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit,
     // addendum 2026-12-15); a plain run writes its code alone, as before

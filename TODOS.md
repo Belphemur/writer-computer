@@ -89,6 +89,7 @@
 
 ## Up Next
 
+- Review (maintainer's decision, not merged by an agent): the macOS sweep finding a run's leftover processes by their sandbox, [ADR](docs/decisions/2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox.md) (proposed). It calls the private `sandbox_check`, and two ways it could have ended programs that are not the run's were found and closed before any merge (an exiting process, a missing denied file); the pull request stays a draft until you accept the record
 - Agent chat notes, the "not sent" mark (PR #89, pass 5): if Writer dies after the backend took a message but before the save that clears the mark, the reopened chat shows it as "Not sent" and the replay leaves it out although the agent got it. Closing this needs the backend to confirm delivery durably (same item as close/Stop returning the ids they dropped). Real-window checks: the "Not sent" banner and Retry on a reopened chat, a quit during a slow start, a chat reopened while its turn-start hook is slow
 - Bases: give `base_query` (the MCP tool and the `writer base:query` CLI, one shared command registry) `limit`, `columns` and `where`, so an agent can trim a result in the call. Today the tool takes only file, path, view and format, and agents fall back to the CLI piped through `jq`
 - Agent pane: switching to a long saved chat took 9.9 s to render in one recorded session (2026-12-18); measure the render (not the read, which PR #89 made immediate) and window or defer the message list

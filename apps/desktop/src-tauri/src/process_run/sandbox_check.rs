@@ -11,7 +11,10 @@
 //! Facts probed on macOS 27.2 (2026-12-18) that the answers rest on: a path that does not exist
 //! answers "denied" for every process, and so does a process that is gone (or a zombie); the answer
 //! follows the path, not the file; another app's sandbox denies both files of a pair; a process
-//! with no sandbox allows both.
+//! with no sandbox allows both, unless one of the two is missing: then it answers like a member
+//! (the reason for the controls in `sweep.rs` and for asking whether it is sandboxed at all:
+//! `sandbox_check(pid, NULL, 0)` answers 0 for a process with no sandbox, 1 for a sandboxed one
+//! and for one that is gone).
 
 use super::SandboxPair;
 use std::ffi::{c_char, c_int, CString};
@@ -60,10 +63,22 @@ pub fn may_read(pid: u32, path: &Path) -> Verdict {
     }
 }
 
-/// Does `pid` carry a run's sandbox: it may read the pair's readable file AND may not read the
-/// other? `None`: a call failed, so nothing is known.
+/// Is `pid` sandboxed at all (`sandbox_check` with no operation: 1 sandboxed, 0 not)? A process
+/// that is gone answers 1 too, so this is asked between two questions, never alone. `None`: the
+/// call says nothing.
+fn is_sandboxed(pid: u32) -> Option<bool> {
+    // SAFETY: no operation and no filter: the variadic part is empty.
+    match unsafe { sandbox_check(pid as libc::pid_t, std::ptr::null(), 0) } {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Does `pid` carry a run's sandbox: it is sandboxed, may read the pair's readable file AND may
+/// not read the other? `None`: a call failed, so nothing is known.
 pub fn is_member(pid: u32, pair: &SandboxPair) -> Option<bool> {
-    member_by(|path| may_read(pid, path), pair)
+    member_by(|path| may_read(pid, path), || is_sandboxed(pid), pair)
 }
 
 /// The rule over any way of asking. A process that is gone (or on its way out, or being replaced
@@ -71,8 +86,14 @@ pub fn is_member(pid: u32, pair: &SandboxPair) -> Option<bool> {
 /// and gone for the second reads exactly like a member (proved: about 1 in 400 short-lived
 /// processes with no sandbox at all did, which would end a stranger's process and call a run's
 /// check working). The readable file is asked again after the denied one, and only a process that
-/// still answers "allowed" is a member.
-fn member_by(mut ask: impl FnMut(&Path) -> Verdict, pair: &SandboxPair) -> Option<bool> {
+/// still answers "allowed" is a member. And the process must be sandboxed at all, asked between the
+/// two readable questions (an exiting process answers "sandboxed" too): a process with no sandbox
+/// answers like a member for a denied path that is missing, which is not its sandbox speaking.
+fn member_by(
+    mut ask: impl FnMut(&Path) -> Verdict,
+    mut sandboxed: impl FnMut() -> Option<bool>,
+    pair: &SandboxPair,
+) -> Option<bool> {
     match ask(&pair.readable) {
         Verdict::Error => return None,
         // (also what a process that is gone or another app's sandbox answers)
@@ -82,10 +103,14 @@ fn member_by(mut ask: impl FnMut(&Path) -> Verdict, pair: &SandboxPair) -> Optio
     match ask(&pair.denied) {
         Verdict::Error => None,
         Verdict::Allowed => Some(false),
-        Verdict::Denied => match ask(&pair.readable) {
-            Verdict::Error => None,
-            Verdict::Allowed => Some(true),
-            Verdict::Denied => Some(false),
+        Verdict::Denied => match sandboxed() {
+            None => None,
+            Some(false) => Some(false),
+            Some(true) => match ask(&pair.readable) {
+                Verdict::Error => None,
+                Verdict::Allowed => Some(true),
+                Verdict::Denied => Some(false),
+            },
         },
     }
 }
@@ -104,17 +129,20 @@ mod tests {
     fn a_process_that_vanishes_between_the_questions_is_no_member() {
         let dir = tempfile::tempdir().unwrap();
         let pair = SandboxPair::make(&dir.path().canonicalize().unwrap().join("pair")).unwrap();
-        let script = |answers: [Verdict; 3]| {
+        let script = |answers: [Verdict; 3], sandboxed: Option<bool>| {
             let mut left = answers.into_iter();
-            member_by(|_| left.next().unwrap(), &pair)
+            member_by(|_| left.next().unwrap(), || sandboxed, &pair)
         };
         use Verdict::*;
-        assert_eq!(script([Allowed, Denied, Denied]), Some(false));
-        assert_eq!(script([Allowed, Denied, Allowed]), Some(true));
-        assert_eq!(script([Allowed, Denied, Error]), None);
-        assert_eq!(script([Denied, Denied, Denied]), Some(false));
-        assert_eq!(script([Allowed, Allowed, Allowed]), Some(false));
-        assert_eq!(script([Error, Denied, Denied]), None);
+        assert_eq!(script([Allowed, Denied, Denied], Some(true)), Some(false));
+        assert_eq!(script([Allowed, Denied, Allowed], Some(true)), Some(true));
+        assert_eq!(script([Allowed, Denied, Error], Some(true)), None);
+        assert_eq!(script([Denied, Denied, Denied], Some(true)), Some(false));
+        assert_eq!(script([Allowed, Allowed, Allowed], Some(true)), Some(false));
+        assert_eq!(script([Error, Denied, Denied], Some(true)), None);
+        // no sandbox at all: a missing denied file made it look like a member
+        assert_eq!(script([Allowed, Denied, Allowed], Some(false)), Some(false));
+        assert_eq!(script([Allowed, Denied, Allowed], None), None);
     }
 
     /// Against the real kernel: processes with no sandbox at all, asked about again and again as
@@ -168,6 +196,8 @@ mod tests {
         assert_eq!(may_read(child.id(), &dir.join("missing")), Verdict::Denied);
         // no sandbox: both are readable, so it is not a member
         assert_eq!(is_member(std::process::id(), &pair), Some(false));
+        assert_eq!(is_sandboxed(child.id()), Some(true));
+        assert_eq!(is_sandboxed(std::process::id()), Some(false));
         child.kill().unwrap();
         child.wait().unwrap();
         // gone: denied, not an error, so never a member

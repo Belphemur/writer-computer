@@ -1,4 +1,4 @@
-//! The end of a run on macOS (ADR 2026-12-18, 3): the pair of files that tells a run's processes
+//! The end of a run on macOS (ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox): the pair of files that tells a run's processes
 //! from every other, against the real kernel. Every process a test kills is one it started
 //! itself, and the sweep kills only after the start-time and user recheck (`process_run::sweep`).
 //! Skipped where this machine has no `sandbox-exec` and `python3`.
@@ -210,7 +210,7 @@ fn real_sandbox_install_phase_daemon_is_found_and_the_phase_cannot_touch_the_pai
     real_or_skip!(sb, py);
     let _ = sb;
     let runs = tempfile::tempdir().unwrap();
-    let work = Work::create_with_pair(&runs.path().canonicalize().unwrap()).unwrap();
+    let work = Work::create(&runs.path().canonicalize().unwrap(), true).unwrap();
     let pair = work.pair.clone().unwrap();
     let log = work.dir.join("daemon.log");
     let script = format!(
@@ -334,8 +334,8 @@ fn real_sandbox_sweep_leaves_another_runs_process_and_an_unsandboxed_one_alone()
     let runs = tempfile::tempdir().unwrap();
     let runs_dir = runs.path().canonicalize().unwrap();
     let (mine, other) = (
-        Work::create_with_pair(&runs_dir).unwrap(),
-        Work::create_with_pair(&runs_dir).unwrap(),
+        Work::create(&runs_dir, true).unwrap(),
+        Work::create(&runs_dir, true).unwrap(),
     );
     // another run's process (its own pair), and one with no sandbox: both leave their shell
     let other_pid = orphan(
@@ -391,7 +391,7 @@ fn real_sandbox_a_first_process_with_no_sandbox_is_not_ended() {
     real_or_skip!(sb, py);
     let _ = (sb, py);
     let runs = tempfile::tempdir().unwrap();
-    let work = Work::create_with_pair(&runs.path().canonicalize().unwrap()).unwrap();
+    let work = Work::create(&runs.path().canonicalize().unwrap(), true).unwrap();
     let (opts, said) = sweep_options(&work);
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "sleep 0.5"])
@@ -414,7 +414,7 @@ fn real_sandbox_a_first_process_with_no_sandbox_is_not_ended() {
 fn the_pair_is_removed_with_the_run_folder() {
     let runs = tempfile::tempdir().unwrap();
     let runs = runs.path().canonicalize().unwrap();
-    let work = Work::create_with_pair(&runs).unwrap();
+    let work = Work::create(&runs, true).unwrap();
     let (dir, pair) = (work.dir.clone(), work.pair.clone().unwrap());
     assert!(pair.readable.is_file() && pair.denied.is_file());
     assert_eq!(pair.dir.parent(), dir.parent(), "beside the run's folder");
@@ -430,7 +430,7 @@ fn real_sandbox_a_pair_removed_under_a_live_run_is_not_ended() {
     real_or_skip!(sb, py);
     let _ = (sb, py);
     let runs = tempfile::tempdir().unwrap();
-    let work = Work::create_with_pair(&runs.path().canonicalize().unwrap()).unwrap();
+    let work = Work::create(&runs.path().canonicalize().unwrap(), true).unwrap();
     let pair = work.pair.clone().unwrap();
     let (opts, said) = sweep_options(&work);
     let cmd = under(&work, "/bin/sleep", &["1.5"]);
@@ -558,7 +558,7 @@ fn real_sandbox_build_env_ends_a_daemon_left_by_a_successful_install() {
     let find = |_: &str| None;
     let ctx = rig.context(sb.as_ref(), &find, Settings::default());
     let runs = tempfile::tempdir().unwrap();
-    let work = Work::create_with_pair(&runs.path().canonicalize().unwrap()).unwrap();
+    let work = Work::create(&runs.path().canonicalize().unwrap(), true).unwrap();
     let log = work.dir.join("daemon.log");
     let uv = rig.tools.path().join("uv");
     fs::write(&uv, format!("#!/usr/bin/perl\n{}\n", perl_daemon(&log))).unwrap();

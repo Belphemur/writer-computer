@@ -61,7 +61,7 @@ pub struct Policy {
     /// sandbox, and bubblewrap also binds it at `/tmp` in place of the run's own tmpfs. `None`: the
     /// run's temp is its own. Never a grant: it lifts or adds no socket rule.
     pub tmp: Option<Tmp>,
-    /// The run's pair of files for the macOS sweep (ADR 2026-12-18, 3): one the run may read, one
+    /// The run's pair of files for the macOS sweep (ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox): one the run may read, one
     /// it may not, in a folder no phase of the run can write, rename or delete in (the profile
     /// says so, the install phase's too). Bubblewrap and Landlock do not use it.
     pub pair: Option<SandboxPair>,
@@ -327,6 +327,11 @@ fn machine_tmp_deny() -> String {
 
 /// The SBPL profile of `policy` and its `-D` parameters. Later rules win in SBPL, so every
 /// allowance follows the denial it narrows.
+/// A rule `param` made for a folder (`subpath`), as the one file it names (`literal`).
+fn literal(rule: &str) -> String {
+    rule.replacen("subpath", "literal", 1)
+}
+
 fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
     let mut params = Vec::new();
     let mut param = |prefix: &str, path: &Path| -> Result<String, String> {
@@ -362,13 +367,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
                 .iter()
                 .map(|g| {
                     // one file is a literal, a folder a subpath
-                    param("G", &g.path).map(|rule| {
-                        if g.file {
-                            rule.replacen("subpath", "literal", 1)
-                        } else {
-                            rule
-                        }
-                    })
+                    param("G", &g.path).map(|rule| if g.file { literal(&rule) } else { rule })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let granted_writable: Vec<&String> = policy
@@ -411,7 +410,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             ancestors.dedup();
             let literals = ancestors
                 .iter()
-                .map(|a| param("A", a).map(|s| s.replacen("subpath", "literal", 1)))
+                .map(|a| param("A", a).map(|s| literal(&s)))
                 .collect::<Result<Vec<_>, _>>()?;
             // (the wildcard `file-read*` below does not bring metadata back after the denial)
             p.push_str(&format!(
@@ -450,15 +449,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             // credential files and login tokens inside a granted folder, whatever else allows them
             let hidden = hidden_of(policy)
                 .into_iter()
-                .map(|h| {
-                    param("H", &h.path).map(|rule| {
-                        if h.dir {
-                            rule
-                        } else {
-                            rule.replacen("subpath", "literal", 1)
-                        }
-                    })
-                })
+                .map(|h| param("H", &h.path).map(|rule| if h.dir { rule } else { literal(&rule) }))
                 .collect::<Result<Vec<_>, _>>()?;
             if !granted_writable.is_empty() {
                 p.push_str(&format!(
@@ -480,7 +471,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             // a rename of a folder above a hidden entry would move it out of the deny rule
             let guarded = hidden_parents(policy)
                 .iter()
-                .map(|d| param("P", d).map(|s| s.replacen("subpath", "literal", 1)))
+                .map(|d| param("P", d).map(|s| literal(&s)))
                 .collect::<Result<Vec<_>, _>>()?;
             if !guarded.is_empty() {
                 hiding.push_str(&format!("(deny file-write* {})\n", guarded.join(" ")));
@@ -503,7 +494,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             writes.join(" ")
         ));
     }
-    // The run's pair of files (ADR 2026-12-18, 3): it may read one and not the other, and nothing
+    // The run's pair of files (ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox): it may read one and not the other, and nothing
     // else on the machine answers that way, so the sweep can tell its processes. No phase may
     // write, rename or delete in the folder or rename or delete the folder (nor the folder above
     // it): the answer follows the path, so a run that could remove or relink the readable file
@@ -524,17 +515,17 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
         {
             return Err("a writable folder holds the run's own sandbox files".into());
         }
-        let readable = param("Q", &pair.readable)?.replacen("subpath", "literal", 1);
+        let readable = literal(&param("Q", &pair.readable)?);
         if matches!(policy.reads, Reads::Only(_)) {
             // (an install reads everything already)
             p.push_str(&format!("(allow file-read* {readable})\n"));
         }
         hiding.push_str(&format!("(deny file-write* {})\n", param("Q", &pair.dir)?));
         if let Some(parent) = pair.dir.parent() {
-            let parent = param("Q", parent)?.replacen("subpath", "literal", 1);
+            let parent = literal(&param("Q", parent)?);
             hiding.push_str(&format!("(deny file-write* {parent})\n"));
         }
-        let denied = param("Q", &pair.denied)?.replacen("subpath", "literal", 1);
+        let denied = literal(&param("Q", &pair.denied)?);
         hiding.push_str(&format!("(deny file-read* {denied})\n"));
     }
     // The chat's temp folder itself (ADR 2026-12-17): a run may write in it, never remove, rename,
@@ -544,7 +535,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
     // cannot say so (bubblewrap binds the folder, so it cannot be removed or renamed; Landlock has
     // no such rule), the identity check (`TempRoot::intact`) and the room look are the guard.
     if let Some(t) = &policy.tmp {
-        let root = param("T", &t.path)?.replacen("subpath", "literal", 1);
+        let root = literal(&param("T", &t.path)?);
         hiding.push_str(&format!("(deny file-write* {root})\n"));
         let below = param("T", &t.path)?;
         // (`require-all`: the filters of one rule are alternatives, and a bare `vnode-type` beside
@@ -1911,7 +1902,7 @@ mod tests {
         assert!(!without.contains("--seccomp"));
     }
 
-    /// ADR 2026-12-18, 3: both phases carry the pair: the run reads one file and a literal after
+    /// ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox: both phases carry the pair: the run reads one file and a literal after
     /// every allowance denies the other; the folder and its parent are write-denied, all as
     /// parameters.
     #[test]
