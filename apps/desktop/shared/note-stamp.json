@@ -1,4 +1,54 @@
 {
-  "comment": "The two front matter properties Writer owns on every note (SPECs/note-timestamps-spec.md). Shared by src-tauri/src/note_stamp.rs (KEYS) and src/lib/note-timestamps.ts (STAMP_KEYS); both tests read this file.",
-  "keys": ["created_at", "updated_at"]
+  "comment": "The two front matter properties Writer owns on every note (SPECs/note-timestamps-spec.md). Shared by src-tauri/src/note_stamp.rs (KEYS) and src/lib/note-timestamps.ts (STAMP_KEYS); both tests read this file. legacyDateFits pins the one rule that a stamp key's date without a time fits the Datetime type (a type mismatch is not raised for it) and no other key's does: Rust property_types::fits_value reads kind (the index value type), TS rowFitsType parses value; each case is a key, a value, its kind and whether it fits the datetime type.",
+  "keys": ["created_at", "updated_at"],
+  "legacyDateFits": [
+    {
+      "key": "updated_at",
+      "value": "2026-12-18",
+      "kind": "date",
+      "fits": true
+    },
+    {
+      "key": "created_at",
+      "value": "2026-12-01",
+      "kind": "date",
+      "fits": true
+    },
+    {
+      "key": "updated_at",
+      "value": "2026-12-18T19:42:07",
+      "kind": "datetime",
+      "fits": true
+    },
+    {
+      "key": "updated_at",
+      "value": "yesterday",
+      "kind": "text",
+      "fits": false
+    },
+    {
+      "key": "Updated_At",
+      "value": "2026-12-18",
+      "kind": "date",
+      "fits": false
+    },
+    {
+      "key": "UPDATED_AT",
+      "value": "2026-12-18",
+      "kind": "date",
+      "fits": false
+    },
+    {
+      "key": "due",
+      "value": "2026-12-18",
+      "kind": "date",
+      "fits": false
+    },
+    {
+      "key": "due",
+      "value": "2026-12-18T19:42:07",
+      "kind": "datetime",
+      "fits": true
+    }
+  ]
 }

@@ -14,7 +14,7 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const MAX_OFFSET_MINUTES = 14 * 60;
 
 const STORED =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?(Z|z|[+-]\d{2}(?::\d{2}|\d{2})?)?)?$/;
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?(?: ?(Z|z|[+-]\d{2}(?::\d{2}|\d{2})?))?)?$/;
 
 /** A stored date taken apart: the wall-clock fields as written, and the offset written with a
  *  time (`Z` is 0), `null` for a zone-less value or a date alone. */

@@ -295,6 +295,10 @@ pub fn parse_date_parts(s: &str) -> Option<DateParts> {
         + second as i64 * MS_PER_SECOND
         + milli as i64;
     let mut offset_min = None;
+    // One optional space before the zone (git's `--date=iso`, moment's `YYYY-MM-DD HH:mm Z`).
+    if i + 1 < b.len() && b[i] == b' ' && matches!(b[i + 1], b'Z' | b'z' | b'+' | b'-') {
+        i += 1;
+    }
     if i < b.len() {
         let src_offset = match b[i] {
             b'Z' | b'z' => {

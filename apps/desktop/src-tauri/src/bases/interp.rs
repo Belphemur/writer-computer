@@ -647,9 +647,30 @@ fn has_time_after(ms: i64, was_time: bool) -> bool {
     was_time || ms.rem_euclid(datetime::MS_PER_DAY) != 0
 }
 
-fn shift_date(d: &DateValue, dur: &DurationValue) -> Value {
-    match dur.add_to(d.ms) {
-        Some(ms) => Value::date(ms, has_time_after(ms, d.has_time)),
+/// `d` moved by `dur`. A zone-less date shifts on the wall clock. A date with an instant keeps
+/// it: the months move on the wall clock under the offset it was written with, the milliseconds
+/// on the instant.
+fn shift_date(d: &DateValue, dur: &DurationValue, zone: Zone) -> Value {
+    let Some(utc) = d.utc_ms else {
+        return match dur.add_to(d.ms) {
+            Some(ms) => Value::date(ms, has_time_after(ms, d.has_time)),
+            None => Value::err(ErrorKind::Runtime, "date out of range"),
+        };
+    };
+    let offset = d.ms - utc;
+    let months_only = DurationValue {
+        months: dur.months,
+        millis: 0,
+    };
+    let shifted = months_only
+        .add_to(d.ms)
+        .and_then(|wall| (wall - offset).checked_add(dur.millis));
+    match shifted {
+        Some(utc_ms) => Value::Date(DateValue {
+            ms: zone.local_of_utc_ms(utc_ms),
+            has_time: true,
+            utc_ms: Some(utc_ms),
+        }),
         None => Value::err(ErrorKind::Runtime, "date out of range"),
     }
 }
@@ -690,10 +711,10 @@ pub fn apply_binary(op: BinaryOp, a: Value, b: Value, zone: Zone) -> Value {
         Add => match (&a, &b) {
             (Value::Number(x), Value::Number(y)) => Value::Number(x + y),
             (Value::Date(d), Value::Duration(u)) | (Value::Duration(u), Value::Date(d)) => {
-                shift_date(d, u)
+                shift_date(d, u, zone)
             }
             (Value::Date(d), Value::String(_)) => match duration_arg(&b) {
-                Ok(u) => shift_date(d, &u),
+                Ok(u) => shift_date(d, &u, zone),
                 Err(e) => e,
             },
             (Value::Duration(x), Value::Duration(y)) => Value::Duration(x.add(y)),
@@ -708,13 +729,10 @@ pub fn apply_binary(op: BinaryOp, a: Value, b: Value, zone: Zone) -> Value {
         Sub => match (&a, &b) {
             (Value::Number(x), Value::Number(y)) => Value::Number(x - y),
             (Value::Date(x), Value::Date(y)) => {
-                Value::Duration(DurationValue::from_millis(match (x.utc_ms, y.utc_ms) {
-                    (Some(a), Some(b)) => a.saturating_sub(b),
-                    _ => x.ms.saturating_sub(y.ms),
-                }))
+                Value::Duration(DurationValue::from_millis(x.elapsed_since(y, zone)))
             }
             (Value::Date(d), Value::Duration(_) | Value::String(_)) => match duration_arg(&b) {
-                Ok(u) => shift_date(d, &u.neg()),
+                Ok(u) => shift_date(d, &u.neg(), zone),
                 Err(e) => e,
             },
             (Value::Duration(x), Value::Duration(y)) => Value::Duration(x.add(&y.neg())),

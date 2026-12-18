@@ -91,10 +91,18 @@ const URL_RE = /^https?:\/\/\S+$/;
 const NUMBER_SOURCE_RE = /^-?\d+(?:\.\d+)?$/;
 const TAG_KEYS = new Set(["tags", "tag"]);
 
-/** `date` or `datetime` for a stored date (the one grammar, `parseStoredDate`), else `text`. */
+/** What a `date` or `datetime-local` input holds without changing it: `YYYY-MM-DD` or
+ *  `YYYY-MM-DD(T| )HH:mm[:ss]`, no offset, no fraction, a year from 0001. Anything else a valid
+ *  stored date can say (`Z`, an offset, a `t`, `.000`) is a text row, so an edit never drops it. */
+const INPUT_HOLDS_RE = /^(\d{4})-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$/;
+
+/** `date` or `datetime` for a stored date (the one grammar, `parseStoredDate`) that its input can
+ *  hold, else `text`. */
 function dateKind(v: string): PropertyKind {
   const d = parseStoredDate(v);
-  return d === null ? "text" : d.hasTime ? "datetime" : "date";
+  const held = INPUT_HOLDS_RE.exec(v);
+  if (d === null || held === null || Number(held[1]) < 1) return "text";
+  return d.hasTime ? "datetime" : "date";
 }
 
 /** A top-level key that holds the note's tags (`tags`, `tag`, any case). */

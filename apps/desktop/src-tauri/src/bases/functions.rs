@@ -1144,7 +1144,11 @@ fn g_min(_: &Interp, _: &Value, a: &[Value]) -> Res {
 }
 
 fn g_now(i: &Interp, _: &Value, _: &[Value]) -> Res {
-    ok(Value::date(i.clock.now_local_ms(), true))
+    ok(Value::Date(super::value::DateValue {
+        ms: i.clock.now_local_ms(),
+        has_time: true,
+        utc_ms: Some(i.clock.now_utc_ms()),
+    }))
 }
 
 fn g_today(i: &Interp, _: &Value, _: &[Value]) -> Res {

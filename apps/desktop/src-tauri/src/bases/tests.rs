@@ -411,6 +411,56 @@ fn the_two_instants_of_a_repeated_hour_stay_two_values() {
     );
 }
 
+#[test]
+fn elapsed_time_is_one_rule_that_add_gives_back() {
+    use crate::local_time::fixtures::PARIS;
+    let mut e = Env::new();
+    e.clock = FixedClock {
+        utc_ms: d("2026-10-25T12:00:00"),
+        zone: PARIS,
+    };
+    let eq = |a: &str, b: &str| {
+        let src = format!("date(\"{a}\") + (date(\"{b}\") - date(\"{a}\")) == date(\"{b}\")");
+        (
+            e.disp(&src),
+            e.disp(&format!("date(\"{a}\") + (date(\"{b}\") - date(\"{a}\"))")),
+        )
+    };
+    // offset values on each side of the change, inside the repeated hour, and a zone-less pair (a zone-less value shifts on the wall clock)
+    for (a, b) in [
+        ("2026-10-24T20:00:00+02:00", "2026-10-25T05:00:00+01:00"),
+        ("2026-10-25T05:00:00+01:00", "2026-10-24T20:00:00+02:00"),
+        ("2026-10-25T00:30:00Z", "2026-10-25T01:30:00Z"),
+        ("2026-10-24T10:00:00", "2026-10-25T10:00:00"),
+    ] {
+        let (same, shifted) = eq(a, b);
+        assert_eq!(same, "true", "{a} -> {b}: {shifted}");
+    }
+    // the Range summary is the same rule
+    let two = [
+        e.ev("date(\"2026-10-24T20:00:00+02:00\")"),
+        e.ev("date(\"2026-10-25T05:00:00+01:00\")"),
+    ];
+    assert_eq!(
+        super::query::summarize_builtin("Range", &two, PARIS)
+            .unwrap()
+            .display(),
+        e.disp("date(\"2026-10-25T05:00:00+01:00\") - date(\"2026-10-24T20:00:00+02:00\")")
+    );
+    // now() keeps its instant: in the repeated hour it prints the offset of that instant
+    e.clock = FixedClock {
+        utc_ms: d("2026-10-25T01:30:00"),
+        zone: PARIS,
+    };
+    assert_eq!(e.ev("now()").display_in(PARIS), "2026-10-25T02:30:00+01:00");
+    // a shift by nothing keeps the offset the value was written with
+    assert_eq!(
+        e.ev("date(\"2026-10-25T01:30:00Z\") + \"0h\"")
+            .display_in(PARIS),
+        "2026-10-25T02:30:00+01:00"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // strings, numbers, lists, objects, regexp
 // ---------------------------------------------------------------------------
@@ -1639,7 +1689,7 @@ views:
 
 #[test]
 fn builtin_summary_semantics() {
-    use super::query::summarize_builtin as sb;
+    let sb = |name: &str, v: &[Value]| super::query::summarize_builtin(name, v, Zone::UTC);
     let v = |xs: &[f64]| xs.iter().map(|x| n(*x)).collect::<Vec<_>>();
     assert_eq!(sb("Sum", &v(&[1.0, 2.0, 3.5])).unwrap().display(), "6.5");
     assert_eq!(sb("Average", &v(&[1.0, 2.0])).unwrap().display(), "1.5");

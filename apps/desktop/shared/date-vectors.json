@@ -1,5 +1,5 @@
 {
-  "comment": "The one grammar of a stored date, shared by src-tauri/src/bases/datetime.rs (parse_date_parts, which the index's YAML typing and note_stamp::parse_stored use) and src/lib/stored-date.ts (parseStoredDate, which the properties panel, the pinned chips and Bases cells use); both test suites read this file. A valid value gives its wall-clock fields as written, whether a time was written, and the offset written with it in minutes east of UTC (null when none; Z is 0). An offset is at most +-14:00 with minutes 0 to 59. An invalid value is not a date.",
+  "comment": "The one grammar of a stored date, shared by src-tauri/src/bases/datetime.rs (parse_date_parts, which the index's YAML typing and note_stamp::parse_stored use) and src/lib/stored-date.ts (parseStoredDate, which the properties panel, the pinned chips and Bases cells use); both test suites read this file. A valid value gives its wall-clock fields as written, whether a time was written, and the offset written with it in minutes east of UTC (null when none; Z is 0). One optional space may come before the Z or the offset (git's --date=iso, moment's YYYY-MM-DD HH:mm Z). An offset is at most +-14:00 with minutes 0 to 59. An invalid value is not a date.",
   "vectors": [
     {
       "input": "2026-12-18",
@@ -426,14 +426,58 @@
     },
     {
       "input": "2026-12-18T19:42:07 Z",
-      "valid": false
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 0
     },
     {
       "input": "2026-12-18T19:42:07 +01:00",
-      "valid": false
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 7,
+      "millis": 0,
+      "offsetMinutes": 60
     },
     {
       "input": "2026-12-18 19:42 Z",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 19,
+      "minute": 42,
+      "second": 0,
+      "millis": 0,
+      "offsetMinutes": 0
+    },
+    {
+      "input": "2026-12-18 10:30:00 +0100",
+      "valid": true,
+      "year": 2026,
+      "month": 12,
+      "day": 18,
+      "hasTime": true,
+      "hour": 10,
+      "minute": 30,
+      "second": 0,
+      "millis": 0,
+      "offsetMinutes": 60
+    },
+    {
+      "input": "2026-12-18T19:42:07  Z",
       "valid": false
     },
     {

@@ -1669,12 +1669,36 @@ describe("Writer's own timestamps", () => {
     expect(li.querySelector('button[aria-label="Remove property Updated_At"]')).not.toBeNull();
   });
 
-  it("reads a Z datetime of another key as a datetime row, editable", async () => {
+  it("shows a Z datetime of another key as a text row with the full text, and an edit keeps the Z", async () => {
     await mountAndLoad("due: 2026-12-18T19:42:07Z");
     const li = nameInput("due").closest("li")!;
     expect(li.querySelector('button[aria-label="Remove property due"]')).not.toBeNull();
-    const parsed = parseProperties("due: 2026-12-18T19:42:07Z");
-    expect(parsed.ok && parsed.rows[0].kind).toBe("datetime");
+    const input = li.querySelector<HTMLInputElement>('input[aria-label="due value"]')!;
+    expect(input.type).toBe("text");
+    expect(input.value).toBe("2026-12-18T19:42:07Z");
+    await type(input, "2026-12-19T19:42:07Z");
+    expect(stored()).toContain("2026-12-19T19:42:07Z");
+  });
+
+  it("types a datetime its input cannot hold as text and one it can as a datetime", () => {
+    const kind = (v: string) => {
+      const parsed = parseProperties(`due: ${v}`);
+      return parsed.ok ? parsed.rows[0].kind : "unparsed";
+    };
+    for (const v of [
+      "2026-12-18T19:42:07Z",
+      "2026-12-18T20:42:07+01:00",
+      "2026-12-18 10:30:00 +0100",
+      "2026-12-18t19:42:07",
+      "2026-12-18T19:42:07.000",
+      "2026-12-18T19:42:07,5",
+      "0000-01-01",
+    ]) {
+      expect(kind(`'${v}'`), v).toBe("text");
+    }
+    expect(kind("2026-12-18T19:42:07")).toBe("datetime");
+    expect(kind("'2026-12-18 19:42'")).toBe("datetime");
+    expect(kind("2026-12-18")).toBe("date");
   });
 
   it("raises no type mismatch for a legacy date-only value", async () => {

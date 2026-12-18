@@ -1033,7 +1033,7 @@ fn dates_of(values: &[Value]) -> Vec<super::value::DateValue> {
 }
 
 /// Compute summary `name` over a column's values.
-pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
+pub fn summarize_builtin(name: &str, values: &[Value], zone: Zone) -> Option<Value> {
     let name = canonical_builtin(name)?;
     let nums = numbers_of(values);
     let num = |f: fn(&[f64]) -> f64| -> Value {
@@ -1074,10 +1074,7 @@ pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
                     d.iter().max_by(|a, b| a.order(b)),
                 ) {
                     (Some(a), Some(b)) => Value::Duration(
-                        super::datetime::DurationValue::from_millis(match (a.utc_ms, b.utc_ms) {
-                            (Some(x), Some(y)) => y.saturating_sub(x),
-                            _ => b.ms.saturating_sub(a.ms),
-                        }),
+                        super::datetime::DurationValue::from_millis(b.elapsed_since(a, zone)),
                     ),
                     _ => Value::Null,
                 }
@@ -1121,7 +1118,7 @@ pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
 }
 
 fn summarize(name: &str, values: &[Value], customs: &CustomSummaries, clock: &dyn Clock) -> Value {
-    if let Some(v) = summarize_builtin(name, values) {
+    if let Some(v) = summarize_builtin(name, values, clock.zone()) {
         return v;
     }
     let Some((_, def)) = customs.defs.iter().find(|(n, _)| n == name) else {

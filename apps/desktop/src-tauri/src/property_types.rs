@@ -2185,4 +2185,21 @@ mod tests {
         assert!(fits_value("updated_at", PropertyType::Datetime, "date"));
         assert_eq!(recorded_type(v.path(), "Updated_At"), None);
     }
+
+    #[test]
+    fn the_legacy_date_rule_is_the_shared_vectors() {
+        // `tests/property-types.test.ts` reads the same file for `rowFitsType`
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../shared/note-stamp.json")).unwrap();
+        let cases = shared["legacyDateFits"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let (key, kind) = (c["key"].as_str().unwrap(), c["kind"].as_str().unwrap());
+            assert_eq!(
+                fits_value(key, PropertyType::Datetime, kind),
+                c["fits"].as_bool().unwrap(),
+                "{key} {kind}"
+            );
+        }
+    }
 }

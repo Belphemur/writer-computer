@@ -84,6 +84,18 @@ impl DateValue {
         }
     }
 
+    /// Milliseconds from `o` to `self`: the one elapsed-time rule (`-`, the Range summary). By
+    /// instant in `zone` as soon as either side carries one; two zone-less values are wall-clock
+    /// readings and keep the wall difference, which is what `+` shifts them by (so
+    /// `a + (b - a) == b` on both sides of a daylight-saving change).
+    pub fn elapsed_since(&self, o: &DateValue, zone: Zone) -> i64 {
+        if self.utc_ms.is_none() && o.utc_ms.is_none() {
+            self.ms.saturating_sub(o.ms)
+        } else {
+            self.instant_in(zone).saturating_sub(o.instant_in(zone))
+        }
+    }
+
     /// The UTC instant: the exact one, else the wall clock read in `zone`.
     pub fn instant_in(&self, zone: Zone) -> i64 {
         self.utc_ms.unwrap_or_else(|| zone.utc_of_local_ms(self.ms))
