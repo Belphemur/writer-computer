@@ -136,6 +136,13 @@ export type OpencodeStatus = {
 	/**  The oldest version Writer supports. */
 	minVersion: string,
 	/**
+	 *  Writer refuses to start a chat on a version outside the range (the card says so, it is not
+	 *  advice).
+	 */
+	minEnforced: boolean,
+	/**  Why the version is refused (`None`: supported or unknown), decided by `server::version_issue`. */
+	versionIssue?: VersionIssue | null,
+	/**
 	 *  Whether the user's own OpenCode config is loaded in this window's server (`None`: no server
 	 *  is up, so nothing is known yet).
 	 */
@@ -168,6 +175,13 @@ export type SavedRules = {
 	/**  `rules` are the vault's project's (they can be removed); `false`: every project's. */
 	projectScoped: boolean,
 };
+
+/**  Why a version is refused. The reason is Rust's: the web shows it and compares nothing. */
+export type VersionIssue = 
+/**  Older than `MIN_VERSION` (a pre-release of exactly the minimum is older), or not a version. */
+"tooOld" | 
+/**  Of a newer major than the contract: it may have changed it, so it waits for a refresh. */
+"newerMajor";
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

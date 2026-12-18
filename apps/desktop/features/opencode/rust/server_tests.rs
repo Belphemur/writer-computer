@@ -257,7 +257,7 @@ fn the_wrapper_hides_the_servers_settings_from_the_commands_it_runs() {
 #[test]
 fn a_start_writes_the_wrapper_executable_and_hands_it_to_the_server_as_its_shell() {
     use std::os::unix::fs::PermissionsExt;
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.ensure_started().unwrap();
     let wrapper = h.dir.path().join("opencode/writer-shell");
     assert_eq!(std::fs::read_to_string(&wrapper).unwrap(), shell_wrapper());
@@ -279,7 +279,7 @@ fn a_start_writes_the_wrapper_executable_and_hands_it_to_the_server_as_its_shell
 /// and a start that replaces the process replaces the key.
 #[test]
 fn the_plugins_key_is_a_private_file_and_in_no_environment() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server
         .apply_config(
             r#"{"mcp":{"servers":{"writer":{"type":"local","command":["/b/writer","mcp"],"environment":{"WRITER_VAULT":"/v"}}}}}"#,
@@ -324,7 +324,7 @@ fn the_plugins_key_is_a_private_file_and_in_no_environment() {
 /// key is not that chat's" (a chat reopened after Writer restarted).
 #[test]
 fn a_new_start_with_an_unchanged_plugin_replaces_the_key_in_the_folder() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server
         .apply_config(
             r#"{"mcp":{"servers":{"writer":{"type":"local","command":["/b/writer","mcp"],"environment":{"WRITER_VAULT":"/v"}}}}}"#,
@@ -351,7 +351,7 @@ fn a_new_start_with_an_unchanged_plugin_replaces_the_key_in_the_folder() {
 
 #[test]
 fn a_wrapper_path_that_is_not_writers_own_is_never_written() {
-    let mut h = harness("2.4.0");
+    let mut h = harness(api::MIN_VERSION);
     let other = h.dir.path().join("somebodys-shell");
     let spawner = Spawner::detached();
     let io = Io::start(&spawner).unwrap();
@@ -371,7 +371,7 @@ fn a_wrapper_path_that_is_not_writers_own_is_never_written() {
 #[test]
 fn the_config_is_written_private_once_and_a_change_reloads_a_running_server_once() {
     use std::os::unix::fs::PermissionsExt;
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let file = h.dir.path().join("opencode/opencode.json");
     // before any server: written, nothing to reload
     h.server.apply_config("{\"a\":1}\n").unwrap();
@@ -409,7 +409,7 @@ fn the_config_is_written_private_once_and_a_change_reloads_a_running_server_once
 #[test]
 fn the_skills_of_two_live_chats_share_one_config_and_a_released_chat_leaves_it() {
     use super::server::ChatSkills;
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let file = h.dir.path().join("opencode/opencode.json");
     let bundle = "/data/agent-skills/writer/skills".to_string();
     let chat = |user: &str| ChatSkills {
@@ -481,17 +481,83 @@ fn the_ready_line_and_the_versions_are_read_strictly() {
             "{bad}"
         );
     }
-    for ok in ["2.4.0", "2.4.1", "2.10.0", "v2.4.0", "2.4.0-beta.1"] {
-        assert!(version_ok(ok), "{ok}");
+    // derived from the minimum, so a bump of the contract needs no edit here
+    let [major, minor, patch]: [u64; 3] = api::MIN_VERSION
+        .split('.')
+        .map(|p| p.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let min = api::MIN_VERSION;
+    for ok in [
+        min.to_string(),
+        format!("v{min}"),
+        format!("{min}+build.7"),
+        format!("{major}.{minor}.{}", patch + 1),
+        format!("{major}.{}.0", minor + 1),
+        format!("{major}.{}.0", minor + 10),
+        // a pre-release of a later version is fine
+        format!("{major}.{minor}.{}-beta.1", patch + 1),
+        format!("{major}.{}.0-rc.2", minor + 1),
+    ] {
+        assert_eq!(version_issue(&ok), None, "{ok}");
     }
-    for bad in ["2.3.9", "1.99.0", "3.0.0", "3.1.0", "", "dev", "2"] {
-        assert!(!version_ok(bad), "{bad}");
+    // too old: lower, a pre-release of exactly the minimum, not a version
+    let mut old = vec![
+        format!("{min}-beta.1"),
+        String::new(),
+        "dev".into(),
+        major.to_string(),
+        "0.0.1".into(),
+    ];
+    if patch > 0 {
+        old.push(format!("{major}.{minor}.{}", patch - 1));
+    } else if minor > 0 {
+        old.push(format!("{major}.{}.99", minor - 1));
+    }
+    for bad in old {
+        assert_eq!(version_issue(&bad), Some(VersionIssue::TooOld), "{bad}");
+        assert!(!version_ok(&bad), "{bad}");
+    }
+    // a newer major is a different refusal: the contract may have changed
+    for newer in [
+        format!("{}.0.0", major + 1),
+        format!("{}.1.0", major + 1),
+        format!("{}.0.0-beta.1", major + 1),
+    ] {
+        assert_eq!(
+            version_issue(&newer),
+            Some(VersionIssue::NewerMajor),
+            "{newer}"
+        );
     }
 }
 
 #[test]
+fn the_refusal_says_to_update_for_an_old_version_and_not_yet_for_a_newer_major() {
+    let min = api::MIN_VERSION;
+    let major = min_major();
+    let old = ServerError::Unsupported {
+        found: "0.0.1".into(),
+        issue: VersionIssue::TooOld,
+    }
+    .to_string();
+    assert!(old.contains("0.0.1") && old.contains(&format!("update OpenCode to {min} or newer")));
+    let newer = ServerError::Unsupported {
+        found: format!("{}.0.0", major + 1),
+        issue: VersionIssue::NewerMajor,
+    }
+    .to_string();
+    assert!(newer.contains(&format!("{}.0.0", major + 1)), "{newer}");
+    assert!(
+        newer.contains(&format!("OpenCode {major}.x from {min}")) && !newer.contains("update"),
+        "{newer}"
+    );
+}
+
+#[test]
 fn a_server_that_was_never_asked_for_starts_no_process() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let (_, _seen) = collect(&h.server);
     assert_eq!(h.launcher.launches(), 0);
     assert_eq!(h.server.starts(), 0);
@@ -500,13 +566,13 @@ fn a_server_that_was_never_asked_for_starts_no_process() {
 
 #[test]
 fn the_server_starts_once_with_the_isolated_environment_and_a_fresh_config_home() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     std::fs::create_dir_all(h.dir.path().join("opencode/xdg-config")).unwrap();
     std::fs::write(h.dir.path().join("opencode/xdg-config/stale"), "x").unwrap();
     let a = h.server.ensure_started().unwrap();
     let b = h.server.ensure_started().unwrap();
     assert_eq!(a.epoch, b.epoch);
-    assert_eq!(a.version, "2.4.0");
+    assert_eq!(a.version, api::MIN_VERSION);
     assert_eq!(h.launcher.launches(), 1);
     assert!(
         !h.dir.path().join("xdg/stale").exists(),
@@ -528,9 +594,15 @@ fn the_server_starts_once_with_the_isolated_environment_and_a_fresh_config_home(
 
 #[test]
 fn a_version_older_than_the_pinned_one_is_refused_and_its_process_stopped() {
-    let h = harness("2.3.9");
+    let h = harness("0.0.1");
     let err = h.server.ensure_started().err().unwrap();
-    assert_eq!(err, ServerError::Unsupported("2.3.9".into()));
+    assert_eq!(
+        err,
+        ServerError::Unsupported {
+            found: "0.0.1".into(),
+            issue: VersionIssue::TooOld
+        }
+    );
     assert!(
         h.launcher.current().exited().is_some(),
         "the refused process is stopped"
@@ -552,7 +624,7 @@ pub(super) fn short_config_waits() -> ServerWaits {
 /// (decided in auto mode, spec "A slow user config"), for later starts too.
 #[test]
 fn a_user_config_that_takes_too_long_to_load_is_skipped_with_a_notice() {
-    let h = harness_with("2.4.0", short_config_waits());
+    let h = harness_with(api::MIN_VERSION, short_config_waits());
     let (_key, seen) = collect(&h.server);
     *h.launcher.delays.lock() = vec![("/api/config".into(), Duration::from_secs(4))];
     let t = Instant::now();
@@ -578,7 +650,7 @@ fn a_user_config_that_takes_too_long_to_load_is_skipped_with_a_notice() {
 
 #[test]
 fn a_missing_program_is_not_found() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     *h.launcher.fail.lock() = Some(LaunchError::NotFound);
     assert_eq!(h.server.ensure_started().err(), Some(ServerError::NotFound));
     h.server.shutdown();
@@ -586,7 +658,7 @@ fn a_missing_program_is_not_found() {
 
 #[test]
 fn a_request_without_the_password_is_unauthorized() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let conn = h.server.ensure_started().unwrap();
     let port = h.launcher.current().server.port;
     let bad = h.server.io().client(Endpoint::without_password(&format!(
@@ -612,13 +684,13 @@ fn a_request_without_the_password_is_unauthorized() {
             Duration::from_secs(5),
         )
         .unwrap();
-    assert_eq!(ok.unwrap()["version"], "2.4.0");
+    assert_eq!(ok.unwrap()["version"], api::MIN_VERSION);
     h.server.shutdown();
 }
 
 #[test]
 fn events_go_to_the_chat_that_owns_their_session_and_children_follow_their_parent() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -658,7 +730,7 @@ fn events_go_to_the_chat_that_owns_their_session_and_children_follow_their_paren
 
 #[test]
 fn a_dropped_stream_reconnects_and_every_chat_resyncs() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();
     let (_, seen) = collect(&h.server);
@@ -674,7 +746,7 @@ fn a_dropped_stream_reconnects_and_every_chat_resyncs() {
 
 #[test]
 fn a_crash_tells_every_chat_once_and_the_next_start_is_a_new_process() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.ensure_started().unwrap();
     let first = h.launcher.current();
     let (_, seen) = collect(&h.server);
@@ -707,7 +779,7 @@ fn a_crash_tells_every_chat_once_and_the_next_start_is_a_new_process() {
 
 #[test]
 fn shutdown_stops_the_process_and_refuses_a_start() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.ensure_started().unwrap();
     h.server.shutdown();
     assert!(h.launcher.current().exited().is_some());
@@ -869,7 +941,7 @@ fn a_program_that_never_listens_is_a_failed_start_after_the_wait_with_what_it_pr
 /// An early exit of the launcher reaches `ensure_started` as the start's error, tail included.
 #[test]
 fn a_launch_failure_with_a_tail_is_the_error_of_the_start() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     *h.launcher.fail.lock() = Some(LaunchError::Failed(
         "OpenCode exited while starting (exit code 1). Last output: boom".into(),
     ));
@@ -916,7 +988,7 @@ fn a_ready_line_naming_another_host_is_a_failed_start_and_the_process_is_stopped
 
 #[test]
 fn a_config_home_that_is_not_writers_own_is_never_deleted() {
-    let mut h = harness("2.4.0");
+    let mut h = harness(api::MIN_VERSION);
     let other = h.dir.path().join("somebody-elses-folder");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("keep.txt"), "mine").unwrap();
@@ -988,7 +1060,7 @@ fn exec_event(kind: &str, session: &str) -> String {
 /// never made.
 #[test]
 fn a_changed_config_is_read_when_the_last_running_turn_ends_and_every_chat_is_told_once() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let (_, seen) = collect(&h.server);
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();
@@ -1023,7 +1095,7 @@ fn a_changed_config_is_read_when_the_last_running_turn_ends_and_every_chat_is_to
 /// turns the server says run, so the next config change is read at once, once.
 #[test]
 fn a_turn_that_ended_unseen_does_not_hold_the_reload_gate() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let (_, seen) = collect(&h.server);
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();
@@ -1058,7 +1130,7 @@ fn a_turn_that_ended_unseen_does_not_hold_the_reload_gate() {
 /// server idle.
 #[test]
 fn a_waiting_reload_is_made_when_the_reconnect_finds_nothing_running() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let (_, seen) = collect(&h.server);
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();
@@ -1080,7 +1152,7 @@ fn a_waiting_reload_is_made_when_the_reconnect_finds_nothing_running() {
 /// A chat that goes away takes its running turns, its children's included, out of the count.
 #[test]
 fn a_released_chat_no_longer_holds_the_reload_gate() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let (key, seen) = collect(&h.server);
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();
@@ -1108,7 +1180,7 @@ fn a_released_chat_no_longer_holds_the_reload_gate() {
 /// is read anyway, once, and a late end changes nothing.
 #[test]
 fn a_reload_that_waited_too_long_is_made_anyway_once() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1130,7 +1202,7 @@ fn a_reload_that_waited_too_long_is_made_anyway_once() {
 
 #[test]
 fn a_config_path_that_is_not_writers_own_is_never_written() {
-    let mut h = harness("2.4.0");
+    let mut h = harness(api::MIN_VERSION);
     let spawner = Spawner::detached();
     let io = Io::start(&spawner).unwrap();
     let mut settings = settings_in(h.dir.path());
@@ -1153,7 +1225,7 @@ fn a_config_path_that_is_not_writers_own_is_never_written() {
 #[test]
 fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let h2 = harness("2.4.0");
+    let h2 = harness(api::MIN_VERSION);
     // the same folder is another harness: stage the same file there, then start
     let w2 = h2.dir.path().join("opencode/writer-shell");
     std::fs::create_dir_all(w2.parent().unwrap()).unwrap();
@@ -1163,7 +1235,7 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
     h2.server.ensure_started().unwrap();
     assert_eq!(std::fs::metadata(&w2).unwrap().ino(), ino2, "not replaced");
     h2.server.shutdown();
-    let h3 = harness("2.4.0");
+    let h3 = harness(api::MIN_VERSION);
     let w3 = h3.dir.path().join("opencode/writer-shell");
     std::fs::create_dir_all(w3.parent().unwrap()).unwrap();
     std::fs::write(&w3, "#!/bin/sh\nold\n").unwrap();
@@ -1248,7 +1320,7 @@ fn policy_resources(doc: &serde_json::Value, action: &str) -> Vec<String> {
 /// is read again, and only then the event stream opens.
 #[test]
 fn a_start_has_the_deny_all_file_on_disk_names_the_servers_then_reloads_before_the_stream() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     *h.launcher.config_reply.lock() = Some(user_doc(
         json!({"g-a": {"type": "local", "command": ["x"], "environment": {"K": "secret"}},
                "g-b": {"type": "remote", "url": "https://x", "headers": {"authorization": "secret"}}}),
@@ -1305,7 +1377,7 @@ fn a_start_has_the_deny_all_file_on_disk_names_the_servers_then_reloads_before_t
 /// Nothing new to say after the names step: no reload (a reload restarts every server).
 #[test]
 fn a_start_with_no_new_names_reloads_nothing() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.apply_config("{}").unwrap();
     h.server.ensure_started().unwrap();
     assert!(h
@@ -1323,7 +1395,7 @@ fn a_start_with_no_new_names_reloads_nothing() {
 #[test]
 fn a_users_mcp_policy_makes_the_start_run_without_their_config_and_say_so() {
     let dir_xdg = tempfile::tempdir().unwrap();
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     *h.launcher.config_reply.lock() = Some(user_doc(
         json!({"g-a": {"type": "local", "command": ["x"]}}),
         json!([{"action": "mcp.use", "resource": "g-a", "effect": "allow"}]),
@@ -1391,7 +1463,7 @@ fn a_users_mcp_policy_makes_the_start_run_without_their_config_and_say_so() {
 fn the_users_home_and_config_home_are_inherited_and_never_written() {
     let home = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
-    let mut h = harness("2.4.0");
+    let mut h = harness(api::MIN_VERSION);
     let (hp, xp) = (
         home.path().to_string_lossy().into_owned(),
         xdg.path().to_string_lossy().into_owned(),
@@ -1441,7 +1513,7 @@ fn the_users_home_and_config_home_are_inherited_and_never_written() {
 /// The folder the first version kept for every start goes at the first start that does not need it.
 #[test]
 fn the_old_empty_config_home_is_removed_by_a_normal_start() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let old = h.dir.path().join("opencode/xdg-config");
     std::fs::create_dir_all(&old).unwrap();
     h.server.ensure_started().unwrap();
@@ -1453,7 +1525,7 @@ fn the_old_empty_config_home_is_removed_by_a_normal_start() {
 /// reads it again, once (a reload restarts every server).
 #[test]
 fn a_switch_renders_the_config_again_and_the_server_reads_it_once() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let on: Arc<Mutex<Vec<String>>> = Arc::default();
     let source = Arc::clone(&on);
     h.server.on_switches(Arc::new(move || Stored {
@@ -1497,7 +1569,7 @@ fn a_switch_renders_the_config_again_and_the_server_reads_it_once() {
 /// Before the first `apply_config` there is nothing to render again: the next start does.
 #[test]
 fn a_reapply_before_any_config_does_nothing() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.reapply().unwrap();
     assert!(!h.dir.path().join("opencode/opencode.json").exists());
 }
@@ -1512,7 +1584,7 @@ fn reload_answers_500(fake: &FakeServer) {
 /// process loaded the file as it was at launch, and nothing else would tell it.
 #[test]
 fn a_switch_written_between_the_launch_and_the_names_step_still_applies() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     *h.launcher.delays.lock() = vec![("/api/config".into(), Duration::from_millis(600))];
     let on: Arc<Mutex<Vec<String>>> = Arc::default();
     let source = Arc::clone(&on);
@@ -1544,7 +1616,7 @@ fn a_switch_written_between_the_launch_and_the_names_step_still_applies() {
 /// A switch made while a turn runs waits for the turn and is read when it ends.
 #[test]
 fn a_switch_during_a_running_turn_applies_after_the_turn() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     let on: Arc<Mutex<Vec<String>>> = Arc::default();
     let source = Arc::clone(&on);
     h.server.on_switches(Arc::new(move || Stored {
@@ -1573,7 +1645,7 @@ fn a_switch_during_a_running_turn_applies_after_the_turn() {
 /// it is stopped, so the next start reads the file.
 #[test]
 fn a_reload_the_server_refuses_stops_it_so_the_next_start_reads_the_file() {
-    let h = harness("2.4.0");
+    let h = harness(api::MIN_VERSION);
     h.server.apply_config("{\"v\":1}").unwrap();
     h.server.ensure_started().unwrap();
     let fake = h.launcher.current().server.clone();

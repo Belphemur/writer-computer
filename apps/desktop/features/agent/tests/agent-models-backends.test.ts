@@ -73,6 +73,16 @@ describe("backend registry", () => {
     expect(deriveBackendStatus(claude, { ...found, version: "2.1.300" }, null).kind).toBe(
       "unsupported-version",
     );
+    // the card shows the version the backend reported, suffix and all
+    expect(
+      deriveBackendStatus(claude, { ...found, version: "2.1.300-beta.1", supported: false }, null),
+    ).toMatchObject({ kind: "unsupported-version", version: "2.1.300-beta.1" });
+    // the backend says whether its minimum is enforced; absent means advice
+    const old = { ...found, version: "2.1.300" };
+    expect(deriveBackendStatus(claude, old, null)).toMatchObject({ enforced: false });
+    expect(deriveBackendStatus(claude, { ...old, minEnforced: true }, null)).toMatchObject({
+      enforced: true,
+    });
     expect(deriveBackendStatus(claude, { ...found, authenticated: false }, null).kind).toBe(
       "needs-sign-in",
     );

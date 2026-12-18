@@ -545,7 +545,7 @@ impl Transport for OpencodeTransport {
         let failed = |e: ServerError| match e {
             ServerError::NotFound => SpawnError::NotFound,
             ServerError::Closed => SpawnError::Gone,
-            ServerError::Unsupported(_) => SpawnError::Failed {
+            ServerError::Unsupported { .. } => SpawnError::Failed {
                 kind: AgentErrorKind::SpawnFailed,
                 message: e.to_string(),
                 retryable: false,

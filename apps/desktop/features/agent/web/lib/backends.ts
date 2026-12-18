@@ -208,7 +208,16 @@ export type BackendStatus =
   | { kind: "ready"; path: string; version: string | null }
   | { kind: "not-found" }
   | { kind: "needs-sign-in"; path: string }
-  | { kind: "unsupported-version"; path: string; version: string; minVersion: string }
+  | {
+      kind: "unsupported-version";
+      path: string;
+      version: string;
+      minVersion: string;
+      /** The backend refuses to start on it (else the minimum is advice). */
+      enforced: boolean;
+      /** Why it refuses, when it says. */
+      issue: NonNullable<DetectedProgram["versionIssue"]> | null;
+    }
   | { kind: "error"; message: string };
 
 /** One pure function from a detection result to the badge. */
@@ -230,8 +239,12 @@ export function deriveBackendStatus(
     return {
       kind: "unsupported-version",
       path: info.path,
-      version: have?.join(".") ?? info.version ?? "unknown",
+      // as the backend reported it (a pre-release keeps its suffix), the first word only
+      version: info.version?.trim().split(/\s+/)[0]?.replace(/^v/, "") || "unknown",
       minVersion: min?.join(".") ?? "",
+      // only a backend's own detection says it (the CLI probe's shape has no such field)
+      enforced: "minEnforced" in info && info.minEnforced === true,
+      issue: ("versionIssue" in info && info.versionIssue) || null,
     };
   }
   if (info.authenticated === false) return { kind: "needs-sign-in", path: info.path ?? null };

@@ -161,7 +161,8 @@ fn recorded(key: &str) -> serde_json::Value {
 #[test]
 fn the_recorded_replies_parse_as_the_wire_types() {
     let info: Info = serde_json::from_value(recorded("info")).unwrap();
-    assert_eq!(info.version, super::opencode_api::MIN_VERSION);
+    // recorded on the release of the day (2.4.0), not re-recorded when the minimum moves
+    assert!(!info.version.is_empty());
     let models: Data<Vec<ModelInfo>> = serde_json::from_value(recorded("models")).unwrap();
     assert!(
         models.data.iter().any(|m| m.limit.context > 0),

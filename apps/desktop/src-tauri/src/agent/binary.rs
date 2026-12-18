@@ -183,21 +183,32 @@ pub fn locate_program(
     (Some((hit, source)), vec![])
 }
 
-/// `2.1.325 (Claude Code)` -> `2.1.325`; `othercli v2.4.0` -> `2.4.0` (a leading `v` is dropped).
+/// `2.1.325 (Claude Code)` -> `2.1.325`; `othercli v2.4.0` -> `2.4.0` (a leading `v` is dropped);
+/// `2.5.1-beta.1` and `2.5.1+build.7` keep their suffix (a backend may refuse a pre-release, and
+/// its status says which version it found).
 pub fn parse_version(out: &str) -> Option<String> {
     out.split_whitespace()
         .map(|t| t.strip_prefix('v').unwrap_or(t))
         .find(|t| {
-            !t.is_empty()
-                && t.split('.').count() >= 2
-                && t.split('.')
+            let (core, suffix) = t.split_at(t.find(['-', '+']).unwrap_or(t.len()));
+            !core.is_empty()
+                && core.split('.').count() >= 2
+                && core
+                    .split('.')
                     .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                && (suffix.is_empty()
+                    || (suffix.len() > 1
+                        && suffix[1..]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))))
         })
         .map(str::to_string)
 }
 
+/// The numbers of a version, a suffix left out (the comparisons below are of releases).
 fn numeric(v: &str) -> Vec<u64> {
-    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+    let core = &v[..v.find(['-', '+']).unwrap_or(v.len())];
+    core.split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
 /// `true` only for a known version older than the verified one.
@@ -456,6 +467,25 @@ mod tests {
             Some("2.1.325")
         );
         assert_eq!(parse_version("othercli v2.4.0\n").as_deref(), Some("2.4.0"));
+        // a valid pre-release or build suffix is kept (a backend that refuses a pre-release says so);
+        // the comparisons below use the numbers only
+        assert_eq!(
+            parse_version("othercli 2.5.1-beta.1\n").as_deref(),
+            Some("2.5.1-beta.1")
+        );
+        assert_eq!(
+            parse_version("v2.5.1+build.7").as_deref(),
+            Some("2.5.1+build.7")
+        );
+        assert_eq!(
+            parse_version("2.1.325 (Claude Code)").as_deref(),
+            Some("2.1.325")
+        );
+        assert_eq!(parse_version("2.5.1-"), None);
+        assert_eq!(parse_version("2.5.x"), None);
+        assert!(is_older_than_verified(Some("2.1.324-beta.1")));
+        assert!(!is_older_than_verified(Some("2.1.325-beta.1")));
+        assert!(can_run_hook(Some("2.1.335-rc.1")));
         assert_eq!(parse_version("v"), None);
         assert_eq!(parse_version("nonsense"), None);
         assert!(is_older_than_verified(Some("2.1.324")));
