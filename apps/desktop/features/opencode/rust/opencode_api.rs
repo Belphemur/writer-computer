@@ -6,7 +6,7 @@
 //! - **Request bodies** are structs with their field names listed once ([`WireBody::FIELDS`]).
 //! - **Events** are declared once, name and the `data` fields Writer reads ([`events!`]): the
 //!   macro writes the struct of each, the [`Event`] enum the mapper matches on and the list
-//!   ([`EVENT_SPECS`]) the contract test checks against `contract/openapi-2.4.0.json`.
+//!   ([`EVENT_SPECS`]) the contract test checks against `contract/openapi.json`.
 //!   `tools/used.json` is generated from [`used`] (`WRITER_UPDATE_CONTRACT_LIST=1 cargo test used_list`).
 //!
 //! Field names are OpenCode's own (`sessionID`, `assistantMessageID`), so the structs read as the
@@ -23,8 +23,10 @@ use crate::agent::events::{McpServerStatus, McpState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The OpenCode version this wire was recorded against; the server refuses anything older.
-pub const MIN_VERSION: &str = "2.4.0";
+/// The OpenCode release the pinned contract was fetched from, and so the oldest Writer supports
+/// (the server refuses anything older). The one place for the version: `contract/VERSION`, written
+/// by `fixtures/tools/refresh_contract.py` beside `contract/openapi.json`; a test says the two agree.
+pub const MIN_VERSION: &str = include_str!("../contract/VERSION").trim_ascii();
 
 // ---------------------------------------------------------------------------------------------
 // Routes
@@ -218,6 +220,95 @@ routes! {
     INSTRUCTION_PUT = Put "/api/experimental/session/{sessionID}/instructions/entries/{key}", body InstructionBody;
     INSTRUCTION_DELETE = Delete "/api/experimental/session/{sessionID}/instructions/entries/{key}";
 }
+
+/// A response field Writer reads through a `serde_json::Value` instead of a wire type: the
+/// route, the path in its 200 reply (`.` between properties, `[]` an array's items, `*` a map's
+/// values) and the JSON Schema `type` it expects. The wire-type tables above cannot say these, so
+/// the contract test checks each one resolves, and the upgrade gate (`tools/used.json`) flags a
+/// removed or retyped one. `ty` is one JSON Schema type, or several joined with `|` where the reply
+/// has a few (a tool's `input` is a string until it is parsed); a null branch is never a type here,
+/// the code reads through `as_str` and friends, which take null for absent.
+#[derive(Debug)]
+pub struct Read {
+    pub route: &'static Route,
+    pub path: &'static str,
+    pub ty: &'static str,
+}
+
+const fn read(route: &'static Route, path: &'static str, ty: &'static str) -> Read {
+    Read { route, path, ty }
+}
+
+/// The fields read through `Value`, kept BY HAND: no seam ties a row to the code that reads it, so a
+/// new `v["x"]["y"]` of a reply needs its row here. What is checked is the table, not the readers:
+/// `every_value_read_resolves_in_the_contract_with_its_type` (below) checks that each row resolves
+/// in the pinned contract with its type, and `tools/refresh_contract.py` checks them against a new
+/// release before it writes one. The readers are `driver.rs`, `models.rs`, `config.rs`,
+/// `opencode_events.rs` (the message list), `server.rs` and `transport.rs`.
+pub const READS: &[Read] = &[
+    read(&AGENTS, "data[].id", "string"),
+    read(&AGENTS, "data[].mode", "string"),
+    read(&AGENTS, "data[].hidden", "boolean"),
+    read(&MODELS, "data[].id", "string"),
+    read(&MODELS, "data[].providerID", "string"),
+    read(&MODELS, "data[].name", "string"),
+    read(&MODELS, "data[].type", "string"),
+    read(&MODELS, "data[].cost", "array"),
+    read(&MODELS, "data[].capabilities", "object"),
+    read(&MODELS, "data[].variants[].id", "string"),
+    read(&MODELS, "data[].limit.context", "integer"),
+    read(&MODELS, "data[].enabled", "boolean"),
+    read(&MODELS, "data[].status", "string"),
+    read(&PROVIDERS, "data[].id", "string"),
+    read(&PROVIDERS, "data[].name", "string"),
+    read(&MODEL_DEFAULT, "data.id", "string"),
+    read(&MODEL_DEFAULT, "data.providerID", "string"),
+    read(&SAVED_RULES, "data[].id", "string"),
+    read(&SAVED_RULES, "data[].action", "string"),
+    read(&SAVED_RULES, "data[].resource", "string"),
+    read(&SAVED_RULES, "data[].projectID", "string"),
+    read(&LOCATION, "project.id", "string"),
+    read(&LOCATION, "project.canonical", "string"),
+    read(&LOCATION, "project.directory", "string"),
+    read(&PROJECTS, "[].id", "string"),
+    read(&PROJECTS, "[].canonical", "string"),
+    read(&PROJECTS, "[].sandboxes", "array"),
+    read(&PROJECTS, "[].sandboxes[]", "string"),
+    read(&CONFIG, "[].info.mcp.servers", "object"),
+    read(&CONFIG, "[].info.policies[].action", "string"),
+    read(&MCP, "data[].name", "string"),
+    read(&MCP, "data[].status.status", "string"),
+    read(&SKILLS, "data[].name", "string"),
+    read(&COMMANDS, "data[].name", "string"),
+    read(&MODELS, "data[].cost[].input", "number"),
+    read(&MODELS, "data[].cost[].output", "number"),
+    read(&MODELS, "data[].capabilities.input", "array"),
+    read(&MODELS, "data[].capabilities.tools", "boolean"),
+    read(&CONFIG, "[].path", "string"),
+    read(&SESSIONS_ACTIVE, "data", "object"),
+    read(&INBOX, "data[].id", "string"),
+    read(&PERMISSIONS, "data[].id", "string"),
+    read(&PERMISSIONS, "data[].action", "string"),
+    read(&PERMISSIONS, "data[].resources", "array"),
+    read(&PERMISSIONS, "data[].source.id", "string"),
+    read(&FORMS, "data[].id", "string"),
+    read(&MESSAGES, "data[].id", "string"),
+    read(&MESSAGES, "data[].type", "string"),
+    read(&MESSAGES, "data[].outcome", "string"),
+    read(&MESSAGES, "data[].time.created", "number"),
+    read(&MESSAGES, "data[].content[].type", "string"),
+    read(&MESSAGES, "data[].content[].text", "string"),
+    read(&MESSAGES, "data[].content[].id", "string"),
+    read(&MESSAGES, "data[].content[].name", "string"),
+    read(&MESSAGES, "data[].content[].state.status", "string"),
+    read(&MESSAGES, "data[].content[].state.input", "object|string"),
+    read(&MESSAGES, "data[].content[].state.content", "array"),
+    read(&MESSAGES, "data[].content[].state.error.message", "string"),
+    read(&MESSAGES, "data[].content[].state.error.type", "string"),
+    read(&MESSAGES, "data[].content[].state.metadata", "object"),
+    read(&SESSION_CREATE, "data.id", "string"),
+    read(&GENERATE, "data.text", "string"),
+];
 
 // ---------------------------------------------------------------------------------------------
 // Shared shapes
@@ -601,6 +692,11 @@ pub fn used() -> serde_json::Value {
         "note": "Generated from features/opencode/rust/opencode_api.rs by `WRITER_UPDATE_CONTRACT_LIST=1 cargo test used_list`; never edited by hand.",
         "routes": ROUTES.iter().map(|r| format!("{} {}", r.method.as_str(), r.template)).collect::<Vec<_>>(),
         "events": EVENT_SPECS.iter().map(|e| e.name).collect::<Vec<_>>(),
+        "reads": READS.iter().map(|r| serde_json::json!({
+            "route": format!("{} {}", r.route.method.as_str(), r.route.template),
+            "path": r.path,
+            "type": r.ty,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -665,7 +761,7 @@ mod tests {
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
 
-    const CONTRACT: &str = include_str!("../contract/openapi-2.4.0.json");
+    const CONTRACT: &str = include_str!("../contract/openapi.json");
 
     fn contract() -> Value {
         serde_json::from_str(CONTRACT).unwrap()
@@ -723,6 +819,163 @@ mod tests {
         out
     }
 
+    /// The contract is stamped with the release it was fetched from (`info["x-opencode-version"]`,
+    /// by `fixtures/tools/refresh_contract.py`); the minimum supported version is `contract/VERSION`.
+    /// Replacing the contract without moving the minimum, or the other way round, fails here.
+    #[test]
+    fn the_minimum_version_is_the_release_the_contract_was_fetched_from() {
+        assert_eq!(
+            contract()["info"]["x-opencode-version"].as_str(),
+            Some(MIN_VERSION),
+            "contract/openapi.json and contract/VERSION disagree: refresh both with refresh_contract.py"
+        );
+        assert!(
+            MIN_VERSION.split('.').count() == 3
+                && MIN_VERSION.split('.').all(|p| p.parse::<u64>().is_ok()),
+            "contract/VERSION is `major.minor.patch`: {MIN_VERSION:?}"
+        );
+    }
+
+    /// The schemas a path of a 200 reply resolves to (`$ref`s followed, unions merged).
+    fn resolve_read(doc: &Value, schema: &Value, path: &[&str], depth: usize) -> Vec<Value> {
+        if depth > 12 {
+            return vec![];
+        }
+        let mut branches = Vec::new();
+        fn flatten(doc: &Value, s: &Value, out: &mut Vec<Value>, depth: usize) {
+            if depth > 12 {
+                return;
+            }
+            if let Some(r) = s.get("$ref").and_then(Value::as_str) {
+                let name = r.rsplit('/').next().unwrap();
+                if let Some(t) = doc["components"]["schemas"].get(name) {
+                    flatten(doc, t, out, depth + 1);
+                }
+                return;
+            }
+            let mut union = false;
+            for key in ["allOf", "anyOf", "oneOf"] {
+                for m in s.get(key).and_then(Value::as_array).into_iter().flatten() {
+                    union = true;
+                    flatten(doc, m, out, depth + 1);
+                }
+            }
+            if !union {
+                out.push(s.clone());
+            }
+        }
+        flatten(doc, schema, &mut branches, 0);
+        let Some((head, rest)) = path.split_first() else {
+            return branches;
+        };
+        let mut out = Vec::new();
+        for b in &branches {
+            let next = match *head {
+                "[]" => b.get("items"),
+                "*" => b.get("additionalProperties").filter(|v| v.is_object()),
+                name => b["properties"].get(name),
+            };
+            if let Some(next) = next {
+                out.extend(resolve_read(doc, next, rest, depth + 1));
+            }
+        }
+        out
+    }
+
+    /// `data[].limit.context` -> `["data", "[]", "limit", "context"]`.
+    fn read_tokens(path: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        for seg in path.split('.') {
+            let (name, arrays) = match seg.find('[') {
+                Some(i) => (&seg[..i], seg[i..].matches("[]").count()),
+                None => (seg, 0),
+            };
+            if !name.is_empty() {
+                out.push(name);
+            }
+            out.extend(std::iter::repeat_n("[]", arrays));
+        }
+        out
+    }
+
+    /// Does the schema node allow only the types in `expected` (`a|b`)? `"null"` in a type list is
+    /// the same as an `anyOf` null branch (the resolver already split those): neither counts, a
+    /// node that is only null is skipped.
+    fn read_type_ok(node: &Value, expected: &str) -> bool {
+        let allowed: BTreeSet<&str> = expected.split('|').collect();
+        let types: BTreeSet<&str> = match &node["type"] {
+            Value::String(t) => [t.as_str()].into(),
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => return false,
+        };
+        let types: BTreeSet<&str> = types.into_iter().filter(|t| *t != "null").collect();
+        types.is_subset(&allowed)
+            && (!types.is_empty() || node["type"] == "null" || node["type"].is_array())
+    }
+
+    /// Writer reads these through `Value`, which no wire type pins: each must resolve in the
+    /// contract, to the type the code expects. A removed field fails here, not at run time.
+    #[test]
+    fn every_value_read_resolves_in_the_contract_with_its_type() {
+        let doc = contract();
+        for r in READS {
+            let op = &doc["paths"][r.route.template][r.route.method.as_str().to_lowercase()];
+            let reply = &op["responses"]["200"]["content"]["application/json"]["schema"];
+            let tokens = read_tokens(r.path);
+            let found = resolve_read(&doc, reply, &tokens, 0);
+            let which = format!(
+                "{} {} {}",
+                r.route.method.as_str(),
+                r.route.template,
+                r.path
+            );
+            assert!(!found.is_empty(), "{which}: not in the contract");
+            for f in &found {
+                assert!(
+                    read_type_ok(f, r.ty),
+                    "{which}: the contract says {}, Writer expects {}",
+                    f["type"],
+                    r.ty
+                );
+            }
+        }
+    }
+
+    /// The resolver itself: a removed property finds nothing, a retyped one is caught.
+    #[test]
+    fn a_nullable_type_is_read_like_a_plain_one_whichever_way_it_is_spelled() {
+        let list = json!({"type": ["string", "null"]});
+        let any_of = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+        let doc = json!({});
+        assert!(read_type_ok(&list, "string"));
+        assert!(!read_type_ok(&list, "integer"));
+        assert!(!read_type_ok(
+            &json!({"type": ["string", "integer"]}),
+            "string"
+        ));
+        assert!(read_type_ok(
+            &json!({"type": ["string", "integer"]}),
+            "integer|string"
+        ));
+        // the `anyOf` spelling: the resolver gives one branch per member, null among them
+        let branches = resolve_read(&doc, &any_of, &[], 0);
+        assert_eq!(branches.len(), 2);
+        assert!(branches.iter().all(|b| read_type_ok(b, "string")));
+    }
+
+    #[test]
+    fn the_read_resolver_finds_nothing_for_a_removed_field() {
+        let doc = json!({"components": {"schemas": {"M": {
+            "type": "object",
+            "properties": {"limit": {"type": "object", "properties": {"output": {"type": "integer"}}}}
+        }}}});
+        let reply = json!({"type": "object", "properties": {"data": {
+            "type": "array", "items": {"$ref": "#/components/schemas/M"}}}});
+        let found = |p: &str| resolve_read(&doc, &reply, &read_tokens(p), 0);
+        assert!(found("data[].limit.context").is_empty());
+        assert_eq!(found("data[].limit.output")[0]["type"], "integer");
+    }
+
     #[test]
     fn every_route_and_its_body_fields_are_in_the_contract() {
         let doc = contract();
@@ -730,7 +983,7 @@ mod tests {
             let op = &doc["paths"][route.template][route.method.as_str().to_lowercase()];
             assert!(
                 op.is_object(),
-                "{} {} is not in openapi-2.4.0.json",
+                "{} {} is not in contract/openapi.json",
                 route.method.as_str(),
                 route.template
             );
@@ -805,15 +1058,11 @@ mod tests {
     fn every_event_and_its_data_fields_are_in_the_contract() {
         let events = contract_events(&contract());
         for spec in EVENT_SPECS {
-            // `server.connected` has no data object in the contract
-            let Some(known) = events.get(spec.name) else {
-                assert_eq!(
-                    spec.name, "server.connected",
-                    "{} is not in the contract",
-                    spec.name
-                );
-                continue;
-            };
+            // `server.connected` had no data object until 2.5 (it now carries `stream`, which
+            // Writer does not read: its spec lists no field)
+            let known = events
+                .get(spec.name)
+                .unwrap_or_else(|| panic!("{} is not in the contract", spec.name));
             for field in spec.fields {
                 assert!(
                     known.contains(*field),

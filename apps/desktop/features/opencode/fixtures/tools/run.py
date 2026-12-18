@@ -31,7 +31,7 @@ def main():
     p.add_argument("--model", default="opencode/beam-free", help="provider/model of the chat model")
     p.add_argument("--image-model", default="opencode/hy4-flash-free", help="a model that accepts images")
     p.add_argument("--nologin-model", default="", help="provider/model of a configured provider with no login (optional)")
-    p.add_argument("--openapi", default="", help="the pinned openapi-<version>.json, to check the served one against")
+    p.add_argument("--openapi", default="", help="the pinned contract/openapi.json, to check the served one against")
     p.add_argument("--scenarios", default="all")
     p.add_argument("--fixtures", default="", help="where the global-config scenarios (s38 to s46, `--scenarios global`) write their scrubbed fact files")
     p.add_argument("--list", action="store_true")

@@ -1450,7 +1450,7 @@ fn a_child_nobody_saw_created_is_registered_by_the_launch_block_of_the_list() {
 
 // ---------------------------------------------------------------------------------------------
 // Retries (issue #9). SYNTHETIC frames in the shape of the 2.4.0 contract
-// (`contract/openapi-2.4.0.json`, `session.retry.scheduled`); no retry was captured.
+// (`contract/openapi.json`, `session.retry.scheduled`); no retry was captured.
 
 fn retry_frame(created: f64, data: Value) -> WireEvent {
     WireEvent::parse(

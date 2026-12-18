@@ -3,7 +3,7 @@
 
 use super::fake_server_tests::*;
 use super::modes::ModePolicy;
-use super::opencode_api::{message_id_for, receipt_for, ModelRef};
+use super::opencode_api::{message_id_for, receipt_for, ModelRef, MIN_VERSION};
 use super::server::Process;
 use super::server_tests::{harness, harness_with, short_config_waits, Harness};
 use super::transport::*;
@@ -81,7 +81,7 @@ impl Rig {
     /// still settling).
     fn refusing() -> Rig {
         Rig::build_waits(
-            "2.4.0",
+            MIN_VERSION,
             |_| {},
             policy,
             Waits {
@@ -94,7 +94,7 @@ impl Rig {
     /// A rig whose start watchdog waits `stall` (the others wait a minute: it never fires).
     fn stalled(stall: Duration) -> Rig {
         Rig::build_waits(
-            "2.4.0",
+            MIN_VERSION,
             |_| {},
             policy,
             Waits {
@@ -286,7 +286,7 @@ fn count(events: &[AgentEvent], f: impl Fn(&AgentEvent) -> bool) -> usize {
 fn the_first_send_makes_the_session_announces_it_and_posts_the_prompt_with_a_stable_id() {
     // the recorded list, `opencode_console` needs_auth included: a server that is not running
     // offers no tools, so it passes the gate
-    let r = Rig::with("2.4.0", |l| {
+    let r = Rig::with(MIN_VERSION, |l| {
         let all: Value = serde_json::from_str(
             &std::fs::read_to_string(super::events_tests::fixtures_dir().join("rest.json"))
                 .unwrap(),
@@ -344,7 +344,7 @@ fn the_first_send_makes_the_session_announces_it_and_posts_the_prompt_with_a_sta
                         && skills.len() == 4
                         && mcp_servers.iter().any(|m| m.name == "writer" && m.status == McpState::Connected)
                         && mcp_servers.iter().any(|m| m.status == McpState::NeedsAuth)
-                        && cli_version.as_deref() == Some("2.4.0")
+                        && cli_version.as_deref() == Some(MIN_VERSION)
             ))))
     });
     assert!(r.log.lock().iter().all(|i| i.gen == 1));
@@ -352,7 +352,7 @@ fn the_first_send_makes_the_session_announces_it_and_posts_the_prompt_with_a_sta
 
 #[test]
 fn a_turn_the_server_streams_reaches_the_chat_as_neutral_events() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -372,7 +372,7 @@ fn a_turn_the_server_streams_reaches_the_chat_as_neutral_events() {
 
 #[test]
 fn files_go_inline_in_the_prompt() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     let file = FilePart {
         kind: FileKind::Document,
@@ -394,7 +394,7 @@ fn files_go_inline_in_the_prompt() {
 
 #[test]
 fn a_steer_is_a_steering_prompt_then_an_interrupt_that_resumes_it() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let receipt = uuid::Uuid::new_v4().to_string();
     let got = r.t.send(&Outbound {
@@ -426,7 +426,7 @@ fn a_steer_is_a_steering_prompt_then_an_interrupt_that_resumes_it() {
 
 #[test]
 fn a_queued_message_joins_at_the_next_step_and_a_resend_is_the_same_item() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let receipt = uuid::Uuid::new_v4().to_string();
     for _ in 0..2 {
@@ -452,7 +452,7 @@ fn a_queued_message_joins_at_the_next_step_and_a_resend_is_the_same_item() {
 
 #[test]
 fn unqueue_waits_for_the_servers_event_and_says_unqueued_in_stream_order() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -491,7 +491,7 @@ fn unqueue_waits_for_the_servers_event_and_says_unqueued_in_stream_order() {
 
 #[test]
 fn a_late_answer_after_a_timeout_still_says_unqueued() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -530,7 +530,7 @@ fn a_late_answer_after_a_timeout_still_says_unqueued() {
 
 #[test]
 fn interrupt_close_and_reload_end_as_the_session_expects() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     r.t.interrupt();
     wait_for("the interrupt", 10, || {
@@ -557,7 +557,7 @@ fn interrupt_close_and_reload_end_as_the_session_expects() {
 
 #[test]
 fn permission_answers_carry_what_opencode_needs() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -627,7 +627,7 @@ fn asked_event(id: &str, session: &str, action: &str, resource: &str) -> String 
 
 #[test]
 fn an_allow_for_this_chat_is_writers_own_never_an_opencode_session_rule() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -683,7 +683,7 @@ fn an_allow_for_this_chat_is_writers_own_never_an_opencode_session_rule() {
 
 #[test]
 fn under_accept_edits_writer_answers_the_chats_own_edits_and_nothing_else() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1163,7 +1163,7 @@ fn a_shell_command_that_only_reads_is_answered_once_in_every_mode_and_one_that_w
 
 /// A chat in `mode`, its stream open and the mode on the session.
 fn chat_in(mode: AgentPermissionMode) -> (Rig, Arc<FakeServer>) {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1323,7 +1323,7 @@ fn the_glob_of_a_kept_rule_matches_like_a_prefix_pattern() {
 
 #[test]
 fn replying_to_a_request_a_reject_already_settled_is_not_an_error() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1344,7 +1344,7 @@ fn replying_to_a_request_a_reject_already_settled_is_not_an_error() {
 
 #[test]
 fn questions_are_answered_by_field_and_skipped_with_a_message() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1416,7 +1416,7 @@ fn questions_are_answered_by_field_and_skipped_with_a_message() {
 
 #[test]
 fn a_sub_agents_events_reach_the_chat_and_in_plan_its_session_gets_the_plan_rules() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message_in(AgentPermissionMode::Plan);
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1455,7 +1455,7 @@ fn a_sub_agents_events_reach_the_chat_and_in_plan_its_session_gets_the_plan_rule
 
 #[test]
 fn a_dropped_stream_is_reconciled_from_the_message_list_without_repeats() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1507,7 +1507,7 @@ fn a_dropped_stream_is_reconciled_from_the_message_list_without_repeats() {
 
 #[test]
 fn a_crash_ends_the_generation_once_and_the_resume_sends_the_same_message_id() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     let receipt = uuid::Uuid::new_v4().to_string();
     r.start(1, false, "chat").unwrap();
     r.t.send(&Outbound {
@@ -1577,7 +1577,7 @@ fn a_crash_ends_the_generation_once_and_the_resume_sends_the_same_message_id() {
 
 #[test]
 fn a_command_of_an_ended_generation_is_dropped_and_the_next_start_makes_the_session() {
-    let r = Rig::with("2.4.0", |l| {
+    let r = Rig::with(MIN_VERSION, |l| {
         l.unknown_session
             .store(true, std::sync::atomic::Ordering::SeqCst)
     });
@@ -1635,7 +1635,7 @@ fn a_command_of_an_ended_generation_is_dropped_and_the_next_start_makes_the_sess
 /// pre-send guess from the list (issue #9).
 #[test]
 fn the_no_credentials_model_list_does_not_refuse_the_message() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     assert!(!r
         .events()
@@ -1687,7 +1687,7 @@ fn fire_disarmed_watchdog(r: &Rig) {
 /// nothing.
 #[test]
 fn a_turn_whose_execution_started_is_never_called_stalled() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1701,7 +1701,7 @@ fn a_turn_whose_execution_started_is_never_called_stalled() {
 /// An interrupt inside the window disarms it: no "did not start" card afterwards.
 #[test]
 fn an_interrupt_inside_the_wait_leaves_no_stall_card() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     assert!(r.t.watching());
     r.t.interrupt();
@@ -1716,7 +1716,7 @@ fn an_interrupt_inside_the_wait_leaves_no_stall_card() {
 #[test]
 fn a_slow_config_read_tells_the_starting_chat_loading_then_started_without_it() {
     let r = Rig::build_in(
-        harness_with("2.4.0", short_config_waits()),
+        harness_with(MIN_VERSION, short_config_waits()),
         |l| *l.delays.lock() = vec![("/api/config".into(), Duration::from_secs(4))],
         policy,
         Waits::default(),
@@ -1759,7 +1759,7 @@ fn a_slow_config_read_tells_the_starting_chat_loading_then_started_without_it() 
 /// gets `SpawnError::Failed` with it, not a silent wait.
 #[test]
 fn a_server_that_exits_at_launch_fails_the_start_with_the_tail_in_the_message() {
-    let r = Rig::with("2.4.0", |l| {
+    let r = Rig::with(MIN_VERSION, |l| {
         *l.fail.lock() = Some(super::server::LaunchError::Failed(
             "OpenCode exited while starting (exit code 1). Last output: boom".into(),
         ));
@@ -1776,7 +1776,7 @@ fn a_server_that_exits_at_launch_fails_the_start_with_the_tail_in_the_message() 
 
 #[test]
 fn a_refused_first_prompt_is_an_error_card_and_a_finished_turn_a_refused_queued_one_only_a_card() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     *r.fake().shared.handler.lock() = Some(Box::new(|q: &Req| {
         q.path
@@ -1828,7 +1828,7 @@ fn a_refused_first_prompt_is_an_error_card_and_a_finished_turn_a_refused_queued_
 
 #[test]
 fn start_reports_a_missing_program_and_an_unsupported_version_in_its_own_words() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     *r.h.launcher.fail.lock() = Some(super::server::LaunchError::NotFound);
     assert_eq!(r.start(1, false, "chat"), Err(SpawnError::NotFound));
     let old = Rig::new("2.0.0");
@@ -1839,7 +1839,7 @@ fn start_reports_a_missing_program_and_an_unsupported_version_in_its_own_words()
             retryable: false,
         }) => {
             assert!(
-                message.contains("2.0.0") && message.contains("2.4.0"),
+                message.contains("2.0.0") && message.contains(MIN_VERSION),
                 "{message}"
             );
         }
@@ -1849,7 +1849,7 @@ fn start_reports_a_missing_program_and_an_unsupported_version_in_its_own_words()
 
 #[test]
 fn a_live_model_and_mode_change_is_applied_on_the_session_and_not_before_it_exists() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     let change = ModelChange {
         model: Some("fake/other".into()),
@@ -1914,7 +1914,7 @@ fn a_live_model_and_mode_change_is_applied_on_the_session_and_not_before_it_exis
 
 #[test]
 fn a_refused_live_change_asks_for_a_restart() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     *r.fake().shared.handler.lock() = Some(Box::new(|q: &Req| {
         q.path
@@ -1934,7 +1934,7 @@ fn a_refused_live_change_asks_for_a_restart() {
 
 #[test]
 fn dropping_the_transport_gives_back_its_routes() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let before = r.h.server.dropped();
     let Rig { h, t, .. } = r;
@@ -1947,7 +1947,7 @@ fn dropping_the_transport_gives_back_its_routes() {
 
 #[test]
 fn a_child_whose_rules_cannot_be_set_is_interrupted_and_the_chat_is_told() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message_in(AgentPermissionMode::Plan);
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1967,7 +1967,7 @@ fn a_child_whose_rules_cannot_be_set_is_interrupted_and_the_chat_is_told() {
 
 #[test]
 fn a_late_child_patch_does_not_hold_the_stream_and_a_mode_change_reaches_the_running_child() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message_in(AgentPermissionMode::Plan);
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -1992,7 +1992,7 @@ fn a_late_child_patch_does_not_hold_the_stream_and_a_mode_change_reaches_the_run
 #[test]
 fn entering_plan_puts_its_rules_on_the_running_children_and_outside_of_plan_a_child_is_left_alone()
 {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -2013,7 +2013,7 @@ fn entering_plan_puts_its_rules_on_the_running_children_and_outside_of_plan_a_ch
 
 #[test]
 fn queued_commands_run_when_the_transport_is_dropped() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     r.t.send(&Outbound {
         text: "last words",
@@ -2031,7 +2031,7 @@ fn queued_commands_run_when_the_transport_is_dropped() {
 
 #[test]
 fn the_models_are_read_again_when_they_change() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -2044,7 +2044,7 @@ fn the_models_are_read_again_when_they_change() {
 
 #[test]
 fn a_failed_instruction_put_is_an_error_card_and_the_prompt_still_goes() {
-    let r = Rig::with("2.4.0", |_| {});
+    let r = Rig::with(MIN_VERSION, |_| {});
     r.start(1, false, "chat").unwrap();
     *r.fake().shared.handler.lock() = Some(Box::new(|q: &Req| {
         q.path
@@ -2066,7 +2066,7 @@ fn a_failed_instruction_put_is_an_error_card_and_the_prompt_still_goes() {
 
 #[test]
 fn accepting_edits_for_good_switches_the_mode_and_the_other_choices_do_what_they_say() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -2091,7 +2091,7 @@ fn accepting_edits_for_good_switches_the_mode_and_the_other_choices_do_what_they
 
 #[test]
 fn a_blocking_stop_never_stalls_the_runtime() {
-    let r = Rig::with("2.4.0", |l| {
+    let r = Rig::with(MIN_VERSION, |l| {
         *l.stop_delay.lock() = Duration::from_millis(1200)
     });
     r.start(1, false, "chat").unwrap();
@@ -2126,7 +2126,7 @@ fn a_blocking_stop_never_stalls_the_runtime() {
 fn a_chat_resumed_in_a_fresh_transport_does_not_replay_its_history() {
     let (_, rest) = super::events_tests::fixture("steer-now");
     let history = rest["messages"].clone();
-    let r = Rig::with("2.4.0", |l| *l.messages.lock() = Some(history));
+    let r = Rig::with(MIN_VERSION, |l| *l.messages.lock() = Some(history));
     r.start(1, true, SESSION).unwrap();
     r.until("announced", |l| {
         l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::SessionStarted { .. }))))
@@ -2154,7 +2154,7 @@ fn a_chat_resumed_in_a_fresh_transport_does_not_replay_its_history() {
 
 #[test]
 fn a_new_start_after_a_crash_is_a_new_item_and_a_replayed_one_keeps_its_id() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     let id = new_id();
     r.start(1, false, "chat").unwrap();
     r.t.send(&Outbound {
@@ -2192,7 +2192,7 @@ fn a_new_start_after_a_crash_is_a_new_item_and_a_replayed_one_keeps_its_id() {
 
 #[test]
 fn a_child_created_while_the_stream_was_down_is_owned_from_the_launch_block_of_the_list() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -2229,7 +2229,7 @@ fn a_child_created_while_the_stream_was_down_is_owned_from_the_launch_block_of_t
 
 #[test]
 fn plan_set_while_the_server_is_down_is_on_the_session_before_the_first_prompt_of_the_resume() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -2261,7 +2261,7 @@ fn plan_set_while_the_server_is_down_is_on_the_session_before_the_first_prompt_o
 
 #[test]
 fn rules_that_cannot_be_set_refuse_the_turn_and_no_prompt_goes() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start_in(1, false, "chat", AgentPermissionMode::Plan)
         .unwrap();
     let fake = r.fake();
@@ -2302,7 +2302,7 @@ fn an_id_another_session_holds_is_a_conflict_and_the_message_goes_again_under_a_
     // of a message into a new session cannot reuse the id the lost session held
     let id = new_id();
     let held = id.clone();
-    let r = Rig::with("2.4.0", |_| {});
+    let r = Rig::with(MIN_VERSION, |_| {});
     r.start(1, false, "chat").unwrap();
     // the fake of the first launch: the id is taken by "another session"
     r.t.send(&Outbound {
@@ -2353,7 +2353,7 @@ fn an_id_another_session_holds_is_a_conflict_and_the_message_goes_again_under_a_
 
 #[test]
 fn a_queued_line_refused_for_rules_that_cannot_be_set_is_forgotten_by_the_session() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
@@ -2401,7 +2401,7 @@ fn a_queued_line_refused_for_rules_that_cannot_be_set_is_forgotten_by_the_sessio
 
 #[test]
 fn the_session_is_announced_once_by_the_send_that_retried_the_rules_and_before_the_prompt() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start_in(1, false, "chat", AgentPermissionMode::Plan)
         .unwrap();
     let fake = r.fake();
@@ -2461,7 +2461,7 @@ fn the_session_is_announced_once_by_the_send_that_retried_the_rules_and_before_t
     r.pull();
     assert_eq!(started(&r.log.lock()), 1);
     // a session made in one go announces itself too (once)
-    let r2 = Rig::new("2.4.0");
+    let r2 = Rig::new(MIN_VERSION);
     r2.first_message();
     r2.pull();
     assert_eq!(started(&r2.log.lock()), 1);
@@ -2471,7 +2471,7 @@ fn the_session_is_announced_once_by_the_send_that_retried_the_rules_and_before_t
 fn two_queued_sends_of_one_receipt_never_both_post_the_original_id() {
     // the id is read when the worker runs the send, not when it is queued: after the first send was
     // given a fresh id (a 409), the second of the same receipt uses it
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     let id = new_id();
@@ -2496,7 +2496,7 @@ fn two_queued_sends_of_one_receipt_never_both_post_the_original_id() {
 
 #[test]
 fn a_start_writes_the_config_first_and_a_changed_one_reloads_the_running_server_once() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     let file = r.h.dir.path().join("opencode/opencode.json");
     assert!(!file.exists());
     r.start(1, false, "chat").unwrap();
@@ -2523,7 +2523,7 @@ fn a_start_writes_the_config_first_and_a_changed_one_reloads_the_running_server_
 
 #[test]
 fn the_chats_own_memory_is_written_without_a_card_and_a_sub_agents_never() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     let mut l = launch(AgentPermissionMode::Manual);
     l.memory_dir = Some(r.cwd.join(".memory"));
     r.t.start(&StartRequest {
@@ -2586,7 +2586,7 @@ fn the_chats_own_memory_is_written_without_a_card_and_a_sub_agents_never() {
 
 #[test]
 fn memory_is_not_written_unasked_in_plan() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     let mut l = launch(AgentPermissionMode::Plan);
     l.memory_dir = Some(r.cwd.join(".memory"));
     r.t.start(&StartRequest {
@@ -2694,7 +2694,7 @@ fn refusals(l: &[Inbound]) -> usize {
 /// and the session announced the first time, which must not be taken for a passed check).
 #[test]
 fn a_refused_agent_check_is_refused_again_on_the_next_send_and_no_prompt_ever_goes() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     *r.fake().shared.handler.lock() = Some(agent_list(
         json!([{"id": "writer", "mode": "primary"}, {"id": "build", "mode": "primary"}]),
@@ -2719,7 +2719,7 @@ fn a_refused_agent_check_is_refused_again_on_the_next_send_and_no_prompt_ever_go
 /// The list is polled once per start of the server, before a session is given an agent of it.
 #[test]
 fn the_agent_list_is_read_once_per_start_and_before_the_session_is_given_its_agent() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     send_first(&r);
     let fake = r.fake();
@@ -2784,7 +2784,7 @@ fn mcp_until_reload(shared: Arc<super::fake_server_tests::Shared>, bad: Value) -
 /// the file rewritten and read again, once); when the reload obeys, the start goes on.
 #[test]
 fn an_mcp_server_that_runs_unasked_is_held_off_by_name_and_the_start_goes_on() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     let shared = Arc::clone(&r.fake().shared);
     *shared.handler.lock() = Some(mcp_until_reload(
@@ -2845,7 +2845,7 @@ fn an_mcp_server_that_still_runs_after_the_rewrite_stops_the_server_and_refuses_
 /// (b) A server that is switched on may run; a `disabled` one that is not is fine.
 #[test]
 fn a_switched_on_server_and_a_disabled_one_pass_the_gate() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.h.server.on_switches(Arc::new(|| super::server::Stored {
         mcp_on: vec!["g-a".to_string()],
         providers_off: Vec::new(),
@@ -2865,7 +2865,7 @@ fn a_switched_on_server_and_a_disabled_one_pass_the_gate() {
 /// (a) An agent of the user's is disabled by name (rewrite, reload, recheck) and the start goes on.
 #[test]
 fn a_foreign_agent_is_disabled_by_name_and_the_start_goes_on() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     let shared = Arc::clone(&r.fake().shared);
     let seen = Arc::clone(&shared);
@@ -2899,7 +2899,7 @@ fn a_foreign_agent_is_disabled_by_name_and_the_start_goes_on() {
 /// reload, no prompt.
 #[test]
 fn permissions_that_are_looser_than_writers_refuse_the_start() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     *r.fake().shared.handler.lock() = Some(Box::new(|q: &Req| {
         (q.method == "GET" && q.path == "/api/agent").then(|| {
@@ -2949,11 +2949,8 @@ fn a_hidden_agent_of_another_name_is_foreign_and_opencodes_own_are_not() {
         super::config::foreign_agents(&[json!({"id": "summary", "mode": "all"})], &ours),
         ["summary"]
     );
-    assert!(super::config::foreign_agents(
-        &list(json!({"id": "x", "mode": "all", "disabled": true})),
-        &ours
-    )
-    .is_empty());
+    // a disabled agent is absent from the server's list, so it is never foreign
+    assert!(super::config::foreign_agents(&[], &ours).is_empty());
 }
 
 /// The real 2.4.0 lists (`fixtures/config-load.json`, s35): the built-in list is foreign, Writer's
@@ -2984,7 +2981,7 @@ fn the_captured_agent_lists_decide_as_the_check_needs() {
 #[test]
 fn a_policy_with_no_vault_fails_the_start_and_names_why() {
     let r = Rig::build(
-        "2.4.0",
+        MIN_VERSION,
         |_| {},
         |_| Arc::new(ModePolicy::new(super::events_tests::table())),
     );
@@ -3002,13 +2999,13 @@ fn a_policy_with_no_vault_fails_the_start_and_names_why() {
 
 #[test]
 fn hidden_disabled_and_writers_own_agents_are_fine() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     *r.fake().shared.handler.lock() = Some(agent_list(json!([
         {"id": "writer", "mode": "primary"},
         {"id": "writer-worker", "mode": "subagent"},
         {"id": "compaction", "mode": "primary", "hidden": true},
-        {"id": "title", "mode": "primary", "disabled": true},
+        // (the user's disabled agent, `title`, is absent from the server's list)
         {"id": "tool-helper", "mode": "tool"},
     ])));
     send_first(&r);
@@ -3033,7 +3030,7 @@ fn a_server_that_never_shows_writers_agent_is_refused_too() {
 /// After the server read its config again, each live chat puts its instruction entry back.
 #[test]
 fn a_reload_puts_the_instruction_entry_of_every_live_chat_back_once() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 10, || fake.streams() == 1);
@@ -3067,7 +3064,7 @@ fn a_reload_puts_the_instruction_entry_of_every_live_chat_back_once() {
 #[test]
 fn a_model_the_user_switched_off_refuses_the_start_before_any_server_runs() {
     let r = Rig::build(
-        "2.4.0",
+        MIN_VERSION,
         |_| {},
         |root| {
             Arc::new(
@@ -3142,7 +3139,7 @@ fn a_switched_off_provider_refuses_a_model_of_it_before_the_start() {
 fn a_chat_on_a_stopped_server_is_gone_for_good_and_not_a_failed_start() {
     // the feature went off and on again: the chat still holds the old server, which never starts
     // again; the `Session` reads `Gone` as terminal and the next start asks for the backend anew
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "s").unwrap();
     r.h.server.shutdown();
     let err = r.start(2, false, "s").unwrap_err();
@@ -3153,7 +3150,7 @@ fn a_chat_on_a_stopped_server_is_gone_for_good_and_not_a_failed_start() {
 /// card, and the next send, on a new process that reads the rewritten file, passes the gate.
 #[test]
 fn a_gate_reload_that_fails_stops_the_server_and_the_next_send_passes() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     r.start(1, false, "chat").unwrap();
     let shared = Arc::clone(&r.fake().shared);
     let seen = Arc::clone(&shared);
@@ -3242,7 +3239,7 @@ fn gate_of(r: &Rig, saved: &[&str]) -> ShellGate {
 
 /// A chat whose launch carries `gate`, its stream open (manual mode).
 fn gated_chat(saved: &[&str]) -> (Rig, Arc<FakeServer>, ShellGate) {
-    let r = Rig::new("2.4.0");
+    let r = Rig::new(MIN_VERSION);
     let gate = gate_of(&r, saved);
     let mut l = launch(AgentPermissionMode::Manual);
     l.shell_gate = Some(gate.clone());
