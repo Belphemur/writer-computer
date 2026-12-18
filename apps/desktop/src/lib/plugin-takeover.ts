@@ -48,7 +48,7 @@ export async function offerPluginTakeover(t: PluginTakeover): Promise<boolean> {
   if (!control || open.has(scope)) return false;
   open.add(scope);
   try {
-    const yes = await confirmAction(t.message, t.title);
+    const yes = await confirmAction(t.message, t.title, `plugin-takeover:${scope}`);
     markAsked(t.askedKey);
     if (!yes) return false;
     try {

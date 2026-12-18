@@ -1844,3 +1844,23 @@ fn a_reload_asked_with_a_message_queued_is_refused_and_the_message_goes_out() {
     wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
     assert_eq!(a.reload().ok(), Some(ReloadOutcome::Busy), "a turn runs");
 }
+
+/// Closing a chat whose turn never finishes (the pane stuck on "Working") does not wait for a
+/// `turn-finished`: the process is asked to close at once and ended after the grace, and the chat
+/// leaves the window.
+#[test]
+fn closing_a_chat_does_not_wait_for_a_turn_that_never_finishes() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    a.send(Outgoing::text("hello")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+    w.sessions.close("w", &a.chat_id).unwrap();
+    assert!(fa.calls().contains(&Call::Close(Close::Graceful)));
+    wait_for("the process was ended after the grace", || {
+        terminated(&fa) == 1
+    });
+    fa.ended(143);
+    wait_for("the chat is gone", || {
+        w.sessions.get("w", &a.chat_id).is_err()
+    });
+}

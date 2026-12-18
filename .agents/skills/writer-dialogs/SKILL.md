@@ -12,7 +12,7 @@ Apply `.agents/skills/engineering-philosophy/SKILL.md` first: this skill decides
 ## The rules
 
 1. **One at a time per subject.** While a question about a thing is in front of the user, nothing opens a second one about the same thing. A repeated trigger (a second click, a middle click, a shortcut, an event) returns the question that is already open. It never stacks a dialog and never runs the action.
-   - Native confirmations go through the one keyed wrapper in `src/lib/tauri.ts`; the key names the subject (a chat id, a path). No component imports `ask` or `confirm` from `@tauri-apps/plugin-dialog` itself.
+   - Native dialogs go through the keyed wrappers in `src/lib/tauri.ts`: `confirmAction(message, title, key)` for a confirmation, `pickPath(key, options)` and `pickSavePath(key, options)` for the file pickers. The key names the subject (`close-chat:<chatId>`, `delete-secret:<id>`); a call while that key is open returns the open dialog's answer. Nothing else imports `@tauri-apps/plugin-dialog`.
    - In-app modals are mounted from one piece of state, so a second open is the same modal.
 2. **Only a person opens a native dialog.** A native dialog cannot be closed by code. Open one only from a direct gesture of the user, never from a timer, a watcher, a stream event or a retry loop.
 3. **The answer is checked against the state now.** The thing may have changed while the question was open (the chat finished, the file moved, the tab closed). A yes does what the user meant on the current state; it does not ask again, and it does not act on something that is gone. A no changes nothing and allows asking later.
@@ -40,7 +40,7 @@ Apply `.agents/skills/engineering-philosophy/SKILL.md` first: this skill decides
 - A slow start: the pending state is set before the work resolves, and cleared when the work fails or rejects.
 - A stuck backend: Close and Stop still finish.
 
-The inventory tests keep the structure: `tests/modal-inventory.test.ts` for modals, and the native-dialog inventory for confirmations (no direct `@tauri-apps/plugin-dialog` `ask` or `confirm` outside the wrapper).
+The inventory tests keep the structure: `tests/modal-inventory.test.ts` for modals, and `tests/dialog-inventory.test.ts` for native dialogs (no import of `@tauri-apps/plugin-dialog` outside `src/lib/tauri.ts`).
 
 ## When reviewing
 

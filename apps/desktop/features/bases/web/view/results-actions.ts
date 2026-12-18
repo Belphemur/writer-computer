@@ -1,6 +1,5 @@
 // Side effects of the Results menu: clipboard and CSV export. Kept out of the component so they
 // can be exercised with mocked Tauri plugins.
-import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { resultToCsv, resultToMarkdown } from "../lib/export";
 import type { BaseQueryResult } from "../lib/types";
@@ -29,7 +28,10 @@ export async function exportResultsAsCsv(
   const defaultPath = startDir
     ? `${startDir.replace(/[\\/]+$/, "")}/${suggestedName}`
     : suggestedName;
-  const path = await save({ defaultPath, filters: [{ name: "CSV", extensions: ["csv"] }] });
+  const path = await tauri.pickSavePath("save-csv", {
+    defaultPath,
+    filters: [{ name: "CSV", extensions: ["csv"] }],
+  });
   if (path === null) return null;
   await tauri.writeFile(path, resultToCsv(result, shown));
   return path;

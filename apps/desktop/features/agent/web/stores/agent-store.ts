@@ -1540,7 +1540,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = get().chats[chatId];
       if (!chat) return;
       releaseBranchLoad(chatId);
-      if (chat.session)
+      // (a chat that sent a message has a backend session even when no event ever came back)
+      if (hasChatStarted(chat))
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
           .catch(() => {});
