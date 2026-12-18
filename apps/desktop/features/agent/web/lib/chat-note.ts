@@ -252,6 +252,11 @@ export type ChatNoteMessage = {
   /** A user message sent into the running turn (a steer): `"steer":true` in its comment. Notes
    *  without the mark read as a plain message; an older Writer ignores the key. */
   steer?: boolean;
+  /** A user message the backend has not taken (`"unsent":true` in its comment): written when the
+   *  message is sent, cleared by the save after the backend took it, kept by a send that was
+   *  stopped or failed. A reopened chat shows it as "Not sent"; the replay seed leaves it out.
+   *  Notes without the mark read as delivered; an older Writer ignores the key. */
+  unsent?: boolean;
   tools?: ChatNoteTool[];
   /** The "Changes" card's summary (assistant only): paths and counts, never contents. */
   changes?: TurnChangesSummary;
@@ -441,6 +446,7 @@ function serializeMessage(m: ChatNoteMessage): string {
   const msg: Record<string, unknown> = { id: m.id, at: m.at };
   if (m.reason) msg.reason = m.reason;
   if (m.steer) msg.steer = true;
+  if (m.unsent) msg.unsent = true;
   const images = m.images ?? [];
   if (images.length > 0) msg.images = images;
   // the quoted selections ride in the message comment (the one comment every parser consumes);
@@ -571,6 +577,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   let selections: ChatNoteSelection[] | undefined;
   let summaries: ChatNoteSummary[] | undefined;
   let steer = false;
+  let unsent = false;
   const msg = rest.length > 0 ? jsonOr<Record<string, unknown>>(payload(rest[0], "msg")) : null;
   if (rest.length > 0 && payload(rest[0], "msg") !== null) {
     if (msg) {
@@ -578,6 +585,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
       if (typeof msg.at === "number") at = msg.at;
       if (typeof msg.reason === "string") reason = msg.reason as TurnFinishReason;
       steer = msg.steer === true;
+      unsent = msg.unsent === true;
       if (Array.isArray(msg.images)) {
         const paths = msg.images.filter((p): p is string => typeof p === "string");
         if (paths.length > 0) images = paths;
@@ -629,6 +637,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (selections) message.selections = selections;
   if (summaries) message.summaries = summaries;
   if (steer) message.steer = true;
+  if (unsent) message.unsent = true;
   if (tools) message.tools = tools;
   if (changes && Array.isArray(changes.files)) message.changes = changes;
   return message;

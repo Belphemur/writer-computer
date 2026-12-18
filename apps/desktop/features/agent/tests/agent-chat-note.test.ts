@@ -108,6 +108,26 @@ function withQueued(): ChatNoteDoc {
   return d;
 }
 
+/** A delivered exchange, then a message the backend never took (`unsent`: a send still pending
+ *  when Writer quit, or one that was stopped or failed). */
+function withUnsent(): ChatNoteDoc {
+  const d = base();
+  d.meta.turns = 2;
+  d.meta.preview = "List the notes.";
+  d.messages = [
+    { role: "user", id: "m-user-1", at: T0, text: "List the notes." },
+    {
+      role: "assistant",
+      id: "m-user-1-a",
+      at: T0 + 5_000,
+      reason: "completed",
+      text: "Two notes.",
+    },
+    { role: "user", id: "m-user-2", at: T0 + 9_000, text: "Only the client ones.", unsent: true },
+  ];
+  return d;
+}
+
 function escapes(): ChatNoteDoc {
   const d = base();
   d.meta.title = 'Tricky: a "quoted" title #1';
@@ -273,6 +293,7 @@ const CASES: Record<string, () => ChatNoteDoc> = {
   images: withImages,
   subagents: withSubagents,
   queued: withQueued,
+  unsent: withUnsent,
 };
 
 describe("chat note golden files", () => {

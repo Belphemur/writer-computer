@@ -662,7 +662,7 @@ fn log_call(what: &str, took: Duration, result: &Result<Output, RunError>) {
         Err(RunError::Timeout) => log::warn!(target: "git", "{what} timed out after {ms}ms"),
         Err(RunError::Io(kind)) => log::warn!(target: "git", "{what} could not run: {kind}"),
         Err(RunError::Absent) => log::info!(target: "git", "{what}: program not found"),
-        Err(RunError::Cancelled) => log::info!(target: "git", "{what} stopped"),
+        Err(RunError::Cancelled) => log::info!(target: "git", "{what} stopped after {ms}ms"),
     }
 }
 

@@ -374,6 +374,7 @@ async function confirmReplace(labels: readonly string[]): Promise<string[] | nul
   const yes = await confirmAction(
     `${linkSentence(labels)} Writer replaces ${labels.length === 1 ? "that link" : "those links"} with links to the skills that are on. No skill is deleted.`,
     "Replace .claude/skills",
+    "replace-claude-skills",
   );
   return yes ? [...labels] : null;
 }

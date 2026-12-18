@@ -199,6 +199,8 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
     // true while the line still waits behind the running turn
     unqueue: async ({ messageId }) => waiting.delete(messageId),
     cancel: async ({ chatId }) => {
+      // true when a scenario of the chat is running, like the backend's "a turn was found"
+      const found = running.has(chatId);
       cancelled.add(chatId);
       // a stop takes the waiting lines out of the CLI and tells their chips
       for (const [messageId, chat] of waiting) {
@@ -211,6 +213,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
         for (const w of m.values()) w("cancelled");
         m.clear();
       }
+      return found;
     },
     permission: async ({ chatId, requestId, decision }) => {
       const w = waiters.get(chatId)?.get(requestId);

@@ -56,7 +56,13 @@ function ResultsBody({ ctx, close }: { ctx: MenuContext; close: () => void }) {
     close();
     try {
       const name = getFileName(ctx.path).replace(/\.base$/i, "");
-      const saved = await exportResultsAsCsv(result, shown, `${name}.csv`, getWorkspaceRoot());
+      const saved = await exportResultsAsCsv(
+        result,
+        shown,
+        `${name}.csv`,
+        getWorkspaceRoot(),
+        ctx.path,
+      );
       if (saved) ctx.notify("info", `Exported ${result.rows.length} rows to ${saved}`);
     } catch (e) {
       ctx.notify("error", `Could not export the results: ${errorMessage(e)}`);

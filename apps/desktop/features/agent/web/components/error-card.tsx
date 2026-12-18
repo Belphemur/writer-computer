@@ -1,5 +1,5 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { pickPath } from "@/lib/tauri";
 import { Alert02Icon } from "@hugeicons/core-free-icons";
 import { detectAgentBinary, retryAgent } from "@features/agent/web/hooks/agent-api";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
@@ -26,8 +26,7 @@ export function Button({ onClick, children }: { onClick: () => void; children: R
  *  "not found" and nothing is saved. The setting change makes every reader look again. */
 export async function chooseBinary(backendId: string) {
   const backend = backendOrDefault(backendId);
-  const picked = await openDialog({
-    multiple: false,
+  const picked = await pickPath(`choose-binary:${backendId}`, {
     directory: false,
     title: `Choose the ${backend.program} binary`,
   });

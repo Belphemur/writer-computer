@@ -29,6 +29,8 @@ The layout and UI rules that keep the same bugs from coming back (a page drawn o
 
 What exists; do not add a layer.
 
+How a dialog, a modal or a pending state behaves toward the user (one at a time per subject, repeated triggers, the way out when something is stuck) is in [`.agents/skills/writer-dialogs/SKILL.md`](../.agents/skills/writer-dialogs/SKILL.md).
+
 - **Modal**: `ModalShell` (`src/components/modal-shell.tsx`): fixed backdrop and card, `z-50`, Escape, Tab trap, focus restore. No hand-written `aria-modal` or Tab trap. Enforced by: `tests/modal-inventory.test.ts`.
 - **Full screen** of an editor widget (a Mermaid diagram, a table, an embedded drawing): the one shell `openFullscreen` (`src/lib/fullscreen-overlay.ts`, imperative, for CodeMirror widgets): opaque panel (`--bg-base`) over a dimmed backdrop, header (title, the surface's action buttons, Close), Esc, backdrop press, focus captured and restored, one at a time, closed with its editor (`closeFullscreenWithEditor`). A surface is content in it and never builds its own backdrop, Esc or focus handling; the inventory allows `aria-modal` in the shell only. Enforced by: `tests/fullscreen-overlay.test.ts` (the shell) and `tests/modal-inventory.test.ts`; per surface, `tests/mermaid.test.ts`, `features/tables/tests/table-widget.test.ts`, `features/excalidraw/tests/drawing-fullscreen.test.tsx`.
 - **Popover under an anchor** (menus, pickers): `AnchoredPopover` (`src/components/editor-area/anchored-popover.tsx`): portalled to `document.body`, fixed, `z-50`.
