@@ -28,6 +28,16 @@ use std::sync::Arc;
 /// The core's own backend; every other one comes through [`BACKENDS`].
 pub const BACKEND_CLAUDE: &str = "claude";
 
+/// What a contributor of [`TURN_STARTED`] may spend: it bounds its own waits (a lock, a commit) by
+/// this, the one budget of a feature hook ([`crate::close::FEATURE_BUDGET`]).
+pub const TURN_STARTED_BUDGET: std::time::Duration = crate::close::FEATURE_BUDGET;
+/// What the runner waits for the contributors in all (the budget and the grace of a feature hook,
+/// [`crate::close::FEATURE_GRACE`]); a contributor still running then is left to finish alone and
+/// the message is sent.
+pub const TURN_STARTED_LIMIT: std::time::Duration = std::time::Duration::from_secs(
+    crate::close::FEATURE_BUDGET.as_secs() + crate::close::FEATURE_GRACE.as_secs(),
+);
+
 #[derive(Debug, Clone)]
 pub struct TurnStarted {
     /// The vault root (canonical).

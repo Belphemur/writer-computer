@@ -50,6 +50,8 @@ import {
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
 import { useBranchLoadStore } from "@features/agent/web/stores/branch-load-store";
+import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
+import { agentChatsService } from "@features/agent/web/service";
 import {
   closeAgentPane,
   openAgentHistory,
@@ -537,6 +539,84 @@ describe("openSavedChat", () => {
     // opening it again only selects it
     await get().openSavedChat("saved-1");
     expect(client.load).toHaveBeenCalledTimes(1);
+  });
+
+  /** A `load` the test settles itself: the wait the user sees. */
+  function deferredLoad() {
+    let resolve!: (v: Awaited<ReturnType<ChatHistoryClient["load"]>>) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<Awaited<ReturnType<ChatHistoryClient["load"]>>>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { load: vi.fn(() => promise), resolve, reject };
+  }
+
+  it("shows the tab, its title and a loading state at once, before the note is read", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    useChatFamilyStore.getState().adopt(SUMMARY);
+    get().openPane();
+    const opening = get().openSavedChat("saved-1");
+    // synchronously: tab, title, view and the loading marker
+    expect(get().activeChatId).toBe("saved-1");
+    expect(get().order).toEqual(["saved-1"]);
+    expect(get().view).toBe("chat");
+    expect(chat().title).toBe("Plan the review");
+    expect(chat().opening).toBe(true);
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    await opening;
+    expect(chat().opening).toBeUndefined();
+    expect(chat().turns).toHaveLength(2);
+  });
+
+  it("clicks while it loads read the note once and keep one tab", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const first = get().openSavedChat("saved-1");
+    const second = get().openSavedChat("saved-1");
+    const third = get().openSavedChat("saved-1");
+    expect(second).toBe(first);
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    await Promise.all([first, second, third]);
+    expect(client.load).toHaveBeenCalledTimes(1);
+    expect(get().order).toEqual(["saved-1"]);
+    expect(chat().turns).toHaveLength(2);
+  });
+
+  it("a read that fails removes the pending tab and says why", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const opening = get().openSavedChat("saved-1");
+    expect(get().chats["saved-1"]?.opening).toBe(true);
+    d.reject(new Error("disk gone"));
+    await opening;
+    expect(get().chats["saved-1"]).toBeUndefined();
+    expect(get().order).not.toContain("saved-1");
+    expect(get().historyError).toMatch(/Could not open this chat/);
+    // a later click tries again
+    await get().openSavedChat("saved-1");
+    expect(client.load).toHaveBeenCalledTimes(2);
+  });
+
+  it("a note opened by its path needs no lookup when the vault list knows it", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    useChatFamilyStore.getState().adopt(SUMMARY);
+    hoisted.invoke.mockClear();
+    get().openPane();
+    await agentChatsService.openChatNote(SUMMARY.path);
+    expect(get().activeChatId).toBe("saved-1");
+    expect(hoisted.invoke.mock.calls.some(([cmd]) => cmd === "agent_chat_by_path")).toBe(false);
   });
 
   it("keeps an empty tab that is waiting for its branch summary", async () => {

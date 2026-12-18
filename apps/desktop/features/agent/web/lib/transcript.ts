@@ -308,6 +308,9 @@ export type Chat = {
   /** The agent backend this chat talks to (`backends.ts`); a chat keeps it for good. */
   backendId: string;
   state: AgentSessionState;
+  /** A saved chat whose note is still being read (`openSavedChat`): its tab and title show at
+   *  once, the transcript says "Loading…", nothing can be sent. Never saved. */
+  opening?: boolean;
   turns: Turn[];
   session: SessionInfo | null;
   /** Permission requests waiting for an answer, oldest first. */

@@ -274,6 +274,7 @@ fn timing() -> Timing {
         unqueue_ack: Duration::from_millis(1500),
         route_grace: Duration::from_secs(300),
         hook_answer_wait: Duration::from_secs(10),
+        turn_started_limit: Duration::from_secs(10),
     }
 }
 
@@ -1077,11 +1078,16 @@ struct Window {
 
 impl Window {
     fn new(limit: f64) -> Window {
+        Self::with_timing(limit, |_| {})
+    }
+
+    fn with_timing(limit: f64, tune: impl FnOnce(&mut Timing)) -> Window {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut t = timing();
         t.close_grace = Duration::from_millis(200);
         t.term_to_kill = Duration::from_millis(200);
+        tune(&mut t);
         let sessions = AgentSessions::with_timing(t);
         let limit = super::runner_tests::Limit::new(Some(limit));
         sessions.ports().set_settings(limit.clone());
@@ -1341,61 +1347,21 @@ fn a_message_sent_while_a_quiet_restart_starts_is_not_left_queued() {
     assert!(reloaded[0] < answer);
 }
 
-/// A turn `send` announced (it read the chat as idle) whose message then only queued, because a
-/// restart's start had begun, is finished once when that restart is refused twice and the
-/// message is dropped: `agent.turn-finished` pairs every `agent.turn-started`.
+/// A turn `send` announced (it read the chat as stale and idle) whose message then waits for the
+/// restart that comes first is finished once when that restart's start is refused and the message
+/// is dropped: `agent.turn-finished` pairs every `agent.turn-started`.
 #[test]
 fn an_announced_turn_whose_start_is_refused_is_finished_once() {
-    use crate::agent::api;
-    use std::sync::atomic::AtomicUsize;
     let w = Window::new(2.0);
     let (a, fa) = w.idle_chat(1);
-    let (started, finished) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (announced_tx, announced) = channel::<()>();
-    let (go_on, go_on_rx) = channel::<()>();
-    let (announced_tx, go_on_rx) = (Mutex::new(announced_tx), Mutex::new(go_on_rx));
-    let (s, chat) = (Arc::clone(&started), a.chat_id.clone());
-    w.sessions
-        .points()
-        .extend_raw(&api::TURN_STARTED, "count-started", move |t| {
-            if t.chat_id == chat {
-                s.fetch_add(1, Ordering::SeqCst);
-                let _ = announced_tx.lock().send(());
-                let _ = go_on_rx.lock().recv();
-            }
-        });
-    let (f, chat) = (Arc::clone(&finished), a.chat_id.clone());
-    w.sessions
-        .points()
-        .extend_raw(&api::TURN_FINISHED, "count-finished", move |t| {
-            if t.chat_id == chat {
-                f.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-    // the send reads the chat as idle and announces its turn (held there)
-    let sender = Arc::clone(&a);
-    let sending = std::thread::spawn(move || sender.send(Outgoing::text("x")));
-    announced.recv().unwrap();
-    // meanwhile a config restart begins, and its start is held
-    config_reload(&a);
-    wait_for("the reload stopped it", || terminated(&fa) == 1);
-    let (entered_tx, entered) = channel();
-    let (release, release_rx) = channel();
-    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    a.set_restart_on_config_change_for_test(true);
+    assert!(a.config_changed(super::config_sync::Reason::Skill("x".into())));
+    // the chat is stale and idle: the restart comes first, the message waits for it
+    a.send(Outgoing::text("x")).unwrap();
+    wait_for("the restart stopped it", || terminated(&fa) == 1);
     *fa.fail_start.lock() = Some(SpawnError::Full);
     fa.ended(143);
-    entered.recv().unwrap();
-    // the send goes on: the start has begun, so its message only queues
-    go_on.send(()).unwrap();
-    sending.join().unwrap().unwrap();
-    // the restart is refused; the start for the queued message is refused too
-    let (entered_tx, entered) = channel();
-    let (release2, release_rx) = channel();
-    *fa.hold_start.lock() = Some((entered_tx, release_rx));
-    release.send(()).unwrap();
-    entered.recv().unwrap();
-    *fa.fail_start.lock() = Some(SpawnError::Full);
-    release2.send(()).unwrap();
     wait_for("the turn finished", || finished.load(Ordering::SeqCst) == 1);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(started.load(Ordering::SeqCst), 1);
@@ -1592,4 +1558,191 @@ fn a_chat_shut_down_while_it_waits_for_room_starts_no_process() {
         )),
         "{events:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A message sent in a chat (spec `SPECs/native-agent-spec.md`): the announced turn is the chat's
+// until the message is written or the user stops it, whatever the hook, a reload or Stop does.
+
+/// Makes `agent.turn-started` block for `chat_id`: the first channel says the hook is entered,
+/// sending on the second releases it.
+fn hold_turn_started(sessions: &AgentSessions, chat_id: &str) -> (Receiver<()>, Sender<()>) {
+    use super::api;
+    let (entered_tx, entered) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    let chat = chat_id.to_string();
+    sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "hold", move |t| {
+            if t.chat_id == chat {
+                let _ = entered_tx.lock().send(());
+                let _ = release_rx.lock().recv();
+            }
+        });
+    (entered, release)
+}
+
+fn sent(fake: &Fake) -> Vec<String> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Send { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The 15:27 report: a chat whose `agent.turn-started` hook is slow read as idle to the config
+/// restart, which ended its process under the message being sent. A chat announcing its turn is in
+/// motion: the restart waits and the message is written once the hook returns.
+#[test]
+fn a_chat_announcing_its_turn_is_not_restarted_as_idle() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("hello")));
+    entered.recv().unwrap();
+    config_reload(&a);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        terminated(&fa),
+        0,
+        "the chat was restarted under its message"
+    );
+    assert!(sent(&fa).is_empty());
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    // the message found the chat stale and idle: the restart comes first, then it is written
+    wait_for("the restart", || terminated(&fa) == 1);
+    fa.ended(143);
+    wait_for("the message was written", || {
+        sent(&fa) == ["hello".to_string()]
+    });
+}
+
+/// Counts the announced and the finished turns of `chat_id` (the two agent points).
+fn count_turn_points(
+    sessions: &AgentSessions,
+    chat_id: &str,
+) -> (
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use super::api;
+    use std::sync::atomic::AtomicUsize;
+    let (started, finished) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (s, c) = (Arc::clone(&started), chat_id.to_string());
+    sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "count-started", move |t| {
+            if t.chat_id == c {
+                s.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    let (f, c) = (Arc::clone(&finished), chat_id.to_string());
+    sessions
+        .points()
+        .extend_raw(&api::TURN_FINISHED, "count-finished", move |t| {
+            if t.chat_id == c {
+                f.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    (started, finished)
+}
+
+fn interrupted_turns(session: &Session) -> usize {
+    let (_, events) = session.snapshot(0);
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event,
+                AgentEvent::TurnFinished {
+                    reason: TurnFinishReason::Interrupted,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// Stop while the hook of the message's turn runs: the message is never written, the pane hears
+/// the turn is over, and the announced turn is finished once.
+#[test]
+fn stop_during_the_turn_started_hook_drops_the_message() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("hello")));
+    entered.recv().unwrap();
+    a.cancel();
+    assert_eq!(interrupted_turns(&a), 1, "the pane leaves Stopping");
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    assert!(sent(&fa).is_empty(), "a stopped message is not written");
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    wait_for("the announced turn finished", || {
+        finished.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(a.state(), AgentSessionState::Idle);
+    // the chat takes its next message
+    a.send(Outgoing::text("again")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["again".to_string()]);
+}
+
+/// Stop on a chat with nothing running still answers: the pane's "Stopping" ends.
+#[test]
+fn stop_with_no_turn_running_still_answers() {
+    let w = Window::new(2.0);
+    let (a, _fa) = w.idle_chat(1);
+    a.cancel();
+    assert_eq!(interrupted_turns(&a), 1);
+    assert_eq!(a.state(), AgentSessionState::Idle);
+    // and with no process at all
+    let (b, _fb) = w.chat(2);
+    b.cancel();
+    assert_eq!(interrupted_turns(&b), 1);
+}
+
+/// Stop while the start of the process the message waits for is still going: the queue is
+/// dropped and the announced turn finished (it used to be left announced for good).
+#[test]
+fn stop_while_the_start_waits_finishes_the_announced_turn() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let (entered_tx, entered) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("hello")));
+    entered.recv().unwrap();
+    a.cancel();
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    wait_for("the announced turn finished once", || {
+        finished.load(Ordering::SeqCst) == 1
+    });
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(sent(&fa).is_empty(), "the stopped message was not written");
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+}
+
+/// A contributor that never returns holds the send only for `turn_started_limit`: the message
+/// goes on without it.
+#[test]
+fn a_turn_started_hook_that_never_returns_does_not_hold_the_send() {
+    let w = Window::with_timing(2.0, |t| t.turn_started_limit = Duration::from_millis(200));
+    let (a, fa) = w.idle_chat(1);
+    let (_entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let began = Instant::now();
+    a.send(Outgoing::text("hello")).unwrap();
+    assert!(began.elapsed() < Duration::from_secs(5));
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+    let _ = release.send(());
 }

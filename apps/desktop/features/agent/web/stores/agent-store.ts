@@ -667,12 +667,18 @@ export function hasChatStarted(chat: Chat): boolean {
 function isUntouchedChat(chat: Chat, draft: Draft | undefined): boolean {
   return (
     !hasChatStarted(chat) &&
+    !chat.opening &&
     !draft?.text.trim() &&
     !(draft?.mentions.length ?? 0) &&
     // a branch waiting for its summary is not an empty tab
     !useBranchLoadStore.getState().loads[chat.chatId]
   );
 }
+
+/** The saved chats being opened, by id: one read per chat however often its row is clicked. */
+const openingChats = new Map<ChatId, Promise<void>>();
+const OPEN_SOURCE = "agent-open";
+const shortId = (id: string) => id.slice(0, 8);
 
 /** Branch calls made in this window, and the one the parent's "summarizing" state belongs to. */
 let branchSeq = 0;
@@ -1132,12 +1138,25 @@ export const useAgentStore = create<AgentState>((set, get) => {
         };
       });
     if (!opts.queue) scheduleSave(chatId);
+    // one line per await: a send that never reaches the backend is told from the log alone
+    const began = performance.now();
+    const lap = (what: string) =>
+      logger.log(
+        "info",
+        "agent-send",
+        `send ${shortId(chatId)}: ${what} +${Math.round(performance.now() - began)}ms`,
+      );
+    lap(
+      `start (live=${live}, resume=${resumeSessionId !== null}, ${opts.steer ? "steer" : opts.queue ? "queue" : opts.replay ? "replay" : "send"})`,
+    );
     try {
       // The open note is on disk before the message goes out: the lines of a selection ref (and
       // the path the agent reads) then match what a later Read sees (spec 5). A failed save
       // never blocks the send.
       await saveActiveNoteBeforeSend();
+      lap("note saved");
       const { client } = await ensureRuntime();
+      lap("runtime ready");
       if (!live) {
         const settings = agentSettingsFrom(
           useSettingsStore.getState().settings,
@@ -1146,6 +1165,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         const chosen = { ...settings, ...get().chatModels[chatId] };
         // a blank model of a live backend becomes its first enabled one, before the start
         const resolved = await resolveStartModel(backendOrDefault(before.backendId), chosen);
+        lap("model resolved");
         await client.start({
           chatId,
           projectPath: before.projectPath,
@@ -1159,10 +1179,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
           },
           appendSystemPrompt: null,
         });
+        lap("process started");
       }
       // What claude receives is built at send time (the active note resolves now); the card and
       // the chat note keep `text` as the user saw it.
       const refs = await resolveRefs(text, context);
+      lap("refs resolved");
       const tabs = currentOpenTabs(before.projectPath);
       const tabsBlock = openTabsBlock(tabs);
       // a fresh session (replay) never saw the previous footer
@@ -1181,13 +1203,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
         sendText = `${seed.text}\n\n${sendText}`;
       }
       const message = { chatId, messageId, text: sendText, context: refs };
+      lap("calling the backend");
       if (opts.steer) await client.steer(message);
       else if (opts.queue) await client.queue(message);
       else await client.send(message);
+      lap("backend took the message");
       if (tabsBlock !== null && sendText.includes(tabsBlock))
         lastOpenTabsSent.set(chatId, tabsBlock);
     } catch (e) {
       const { kind, message } = classifyStartError(e);
+      lap(`failed (${kind})`);
       if (opts.queue) {
         // the running turn is fine: the message goes back to waiting in Writer
         revertLine(chatId, messageId);
@@ -1540,7 +1565,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
     selectChat: (chatId) => {
       if (!get().chats[chatId]) return;
       // a switch to another tab is traced to its first paint (`open-trace.ts`)
-      if (get().activeChatId !== chatId || get().view !== "chat") beginOpenTrace(chatId, "switch");
+      // (a chat still being opened keeps the trace of its first click)
+      if (!get().chats[chatId]!.opening && (get().activeChatId !== chatId || get().view !== "chat"))
+        beginOpenTrace(chatId, "switch");
       set((s) => ({
         activeChatId: chatId,
         view: "chat",
@@ -2051,52 +2078,28 @@ export const useAgentStore = create<AgentState>((set, get) => {
       else chatRestore.lastKey = JSON.stringify(now);
     },
 
-    openSavedChat: async (chatId) => {
-      if (get().chats[chatId]) {
+    openSavedChat: (chatId) => {
+      const known = get().chats[chatId];
+      if (known && !known.opening) {
         usePaneStore.getState().setOpen(true);
         get().selectChat(chatId);
-        return;
+        return Promise.resolve();
       }
-      try {
-        beginOpenTrace(chatId, "open");
-        const { summary, markdown } = await traceIpc("load chat", persistence.history.load(chatId));
-        markOpen(chatId, "read");
-        const doc = parseChatNote(markdown);
-        const chat = chatFromNote(doc, summary);
-        markOpen(chatId, "parse", chat.turns.length);
-        const savedModel = doc.meta.model;
-        const settingsEffort = settingsEffortFor(chat.backendId);
-        set((s) => {
-          // An untouched empty tab makes room instead of piling up.
-          const active = s.activeChatId ? s.chats[s.activeChatId] : null;
-          const drop =
-            active && isUntouchedChat(active, s.drafts[active.chatId]) ? active.chatId : null;
-          const chats = { ...s.chats, [chatId]: chat };
-          const notes = { ...s.notes, [chatId]: noteStateFromDoc(doc) };
-          if (drop) {
-            delete chats[drop];
-            delete notes[drop];
-          }
-          return {
-            chats,
-            notes,
-            chatModels: savedModel
-              ? { ...s.chatModels, [chatId]: { model: savedModel, effort: settingsEffort } }
-              : s.chatModels,
-            order: [...s.order.filter((id) => id !== drop), chatId],
-            activeChatId: chatId,
-            view: "chat",
-            historyError: null,
-            focusComposerTick: s.focusComposerTick + 1,
-          };
-        });
-        markOpen(chatId, "store");
+      // one open per chat: a repeat click shows the tab again and waits for the same read
+      const pending = openingChats.get(chatId);
+      if (pending) {
+        logger.log("info", OPEN_SOURCE, `open ${shortId(chatId)}: already opening, repeat click`);
         usePaneStore.getState().setOpen(true);
-        // its relatives (the "Branched" lines) come from the chats the vault lists
-        void traceIpc("list chats", refreshChatFamily());
-      } catch (e) {
-        set({ historyError: `Could not open this chat: ${classifyStartError(e).message}` });
+        get().selectChat(chatId);
+        return pending;
       }
+      beginOpenTrace(chatId, "open");
+      const began = performance.now();
+      logger.log("info", OPEN_SOURCE, `open ${shortId(chatId)}: click, tab shown`);
+      showOpeningChat(chatId);
+      const run = loadOpeningChat(chatId, began).finally(() => openingChats.delete(chatId));
+      openingChats.set(chatId, run);
+      return run;
     },
 
     branchChat: async (chatId, opts = {}) => {
@@ -2237,6 +2240,89 @@ export const useAgentStore = create<AgentState>((set, get) => {
       };
     });
     useBranchLoadStore.getState().clear(childId, useBranchLoadStore.getState().loads[childId]!.seq);
+  }
+
+  /** The tab of a saved chat, shown the moment it is clicked: its title (from the vault's chat
+   *  list), the chat view and "Loading…" under it, until `loadOpeningChat` fills it in. */
+  function showOpeningChat(chatId: ChatId) {
+    const summary = useChatFamilyStore.getState().byId[chatId];
+    const backendId = summary?.backend ?? backendOrDefault(null).id;
+    const chat = {
+      ...createChat(chatId, { projectPath: summary?.projectPath ?? null, backendId }),
+      title: summary?.title || "Chat",
+      opening: true,
+    };
+    set((s) => {
+      // An untouched empty tab makes room instead of piling up.
+      const active = s.activeChatId ? s.chats[s.activeChatId] : null;
+      const drop =
+        active && isUntouchedChat(active, s.drafts[active.chatId]) ? active.chatId : null;
+      const chats = { ...s.chats, [chatId]: chat };
+      const notes = { ...s.notes, [chatId]: newNoteState(chatId, chat.projectPath, Date.now()) };
+      if (drop) {
+        delete chats[drop];
+        delete notes[drop];
+      }
+      return {
+        chats,
+        notes,
+        order: [...s.order.filter((id) => id !== drop && id !== chatId), chatId],
+        activeChatId: chatId,
+        view: "chat",
+        historyError: null,
+      };
+    });
+    usePaneStore.getState().setOpen(true);
+  }
+
+  /** Reads the note of the tab `showOpeningChat` opened and fills the tab in; a read that fails
+   *  removes the tab again and says why (`historyError`). */
+  async function loadOpeningChat(chatId: ChatId, began: number): Promise<void> {
+    const id = shortId(chatId);
+    try {
+      const { summary, markdown } = await traceIpc("load chat", persistence.history.load(chatId));
+      logger.log(
+        "info",
+        OPEN_SOURCE,
+        `open ${id}: note read, ${Math.round(performance.now() - began)}ms after the click`,
+      );
+      markOpen(chatId, "read");
+      const doc = parseChatNote(markdown);
+      const chat = chatFromNote(doc, summary);
+      markOpen(chatId, "parse", chat.turns.length);
+      const savedModel = doc.meta.model;
+      const settingsEffort = settingsEffortFor(chat.backendId);
+      set((s) => {
+        // the tab was closed while it loaded, or the chat came another way: nothing to fill in
+        if (!s.chats[chatId]?.opening) return s;
+        return {
+          chats: { ...s.chats, [chatId]: chat },
+          notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
+          chatModels: savedModel
+            ? { ...s.chatModels, [chatId]: { model: savedModel, effort: settingsEffort } }
+            : s.chatModels,
+          historyError: null,
+          focusComposerTick:
+            s.activeChatId === chatId ? s.focusComposerTick + 1 : s.focusComposerTick,
+        };
+      });
+      markOpen(chatId, "store");
+      logger.log(
+        "info",
+        OPEN_SOURCE,
+        `open ${id}: filled in, ${chat.turns.length} turn(s), ${Math.round(performance.now() - began)}ms after the click`,
+      );
+      // its relatives (the "Branched" lines) come from the chats the vault lists
+      void traceIpc("list chats", refreshChatFamily());
+    } catch (e) {
+      const why = classifyStartError(e);
+      logger.warn(
+        OPEN_SOURCE,
+        `open ${id}: failed after ${Math.round(performance.now() - began)}ms (${why.kind})`,
+      );
+      if (get().chats[chatId]?.opening) get().closeChat(chatId);
+      set({ historyError: `Could not open this chat: ${why.message}` });
+    }
   }
 
   /** The new chat of a branch, opened before its summary exists: its backend, its project (the

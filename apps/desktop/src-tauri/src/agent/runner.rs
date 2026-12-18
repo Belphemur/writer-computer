@@ -50,6 +50,11 @@ use std::time::{Duration, Instant};
 const MAX_RESPAWNS: u8 = 2;
 const DENY_MESSAGE: &str = "The user denied this action";
 
+/// The first 8 characters of a chat or session id: enough to tell chats apart in the log.
+pub(crate) fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
 impl SpawnError {
     /// The words of a start refused for want of a place (`Busy`, `Full`), `None` otherwise.
     pub fn no_room_text(&self) -> Option<String> {
@@ -602,6 +607,9 @@ struct Inner {
     respawns: u8,
     fallback_used: bool,
     cancel_token: u64,
+    /// Advanced by every Stop (`cancel`): a send whose hook was running when it advanced was
+    /// stopped with it and is not written.
+    stops: u64,
     restart_after_turn: bool,
     /// The process is being stopped to be replaced: the restart that follows respawns although no
     /// message waits, then reports `session-reloaded`.
@@ -893,6 +901,7 @@ impl Session {
                 respawns: 0,
                 fallback_used: false,
                 cancel_token: 0,
+                stops: 0,
                 restart_after_turn: false,
                 reload_pending: None,
                 reload_notice: None,
@@ -910,6 +919,12 @@ impl Session {
 
     /// A helper thread of this chat (a watchdog, the respawn) on the host's scope: it gets the
     /// spawner to sleep on (a stopped host wakes it) and is refused once the host has stopped.
+    /// The one line format of a chat's life in the log (`agent: chat <id8> <what>`, info): ids,
+    /// states, counts and milliseconds only, never a message, a path or a note.
+    fn trace(&self, what: std::fmt::Arguments<'_>) {
+        log::info!(target: "agent", "agent: chat {} {what}", short_id(&self.chat_id));
+    }
+
     fn spawn_helper(&self, name: &'static str, f: impl FnOnce(&Spawner) + Send + 'static) {
         let sp = self.spawner.clone();
         if let Err(e) = self.spawner.spawn(name, move |_| f(&sp)) {
@@ -1280,8 +1295,15 @@ impl Session {
     /// turn `send` announced, which the caller then finishes (`emit_turn_finished`) once its lock
     /// is released.
     fn drop_queue(&self, g: &mut Inner) -> bool {
+        let dropped = g.queue.len();
         g.queue.clear();
-        std::mem::take(&mut g.announced)
+        let announced = std::mem::take(&mut g.announced);
+        if dropped > 0 || announced {
+            self.trace(format_args!(
+                "dropped {dropped} queued message(s), announced turn={announced}"
+            ));
+        }
+        announced
     }
 
     /// This chat's counted place is free (its process exited or its start failed): a start
@@ -2310,6 +2332,8 @@ impl Session {
         let mut respawn: Option<(Vec<Outgoing>, Option<String>)> = None;
         let mut closed: Option<ClosedTurn> = None;
         let mut user_reload = false;
+        // an announced turn whose message was dropped with the queue: it is finished below
+        let mut announced_dropped = false;
         let had_turn;
         {
             let mut g = self.inner.lock();
@@ -2355,8 +2379,12 @@ impl Session {
             let clean = code == Some(0) && signal.is_none();
             log::info!(
                 target: "agent",
-                "agent: exited (code {:?}, signal {:?}, closing {closing:?}, mid-turn {mid_turn})",
-                code, signal
+                "agent: chat {} exited (code {:?}, signal {:?}, closing {closing:?}, mid-turn {mid_turn}, queue {}, announced {}, gen {gen})",
+                short_id(&self.chat_id),
+                code,
+                signal,
+                g.queue.len(),
+                g.announced
             );
             match closing {
                 Some(Closing::Closed) => {
@@ -2367,7 +2395,7 @@ impl Session {
                 }
                 Some(Closing::Killed) => {
                     g.turn_active = false;
-                    g.queue.clear();
+                    announced_dropped |= self.drop_queue(&mut g);
                     g.inflight.clear();
                     g.state = AgentSessionState::Idle;
                     self.log.push(AgentEvent::SessionEnded {
@@ -2454,7 +2482,7 @@ impl Session {
                             respawn = Some((replay, None));
                         } else {
                             g.state = AgentSessionState::Error;
-                            g.queue.clear();
+                            announced_dropped |= self.drop_queue(&mut g);
                             self.log.push(AgentEvent::Error {
                                 kind: AgentErrorKind::ProcessExited,
                                 message: self.transport.phrases().keeps_exiting.into(),
@@ -2476,7 +2504,7 @@ impl Session {
             self.log.push(AgentEvent::TurnChanges(summary.clone()));
         }
         // the process died under a turn that is not resumed: it is over
-        if had_turn && respawn.is_none() {
+        if (had_turn && respawn.is_none()) || announced_dropped {
             self.emit_turn_finished(summary.as_ref(), Vec::new());
         }
         if ended_card {
@@ -2814,6 +2842,16 @@ impl Session {
     fn flush_queue(&self, g: &mut Inner) {
         // a process that is being stopped gets nothing: the respawn sends the queue
         if !g.ready || g.turn_active || g.terminal || g.closing.is_some() {
+            if !g.queue.is_empty() {
+                self.trace(format_args!(
+                    "flush: holds {} message(s): ready={} turn_active={} terminal={} closing={}",
+                    g.queue.len(),
+                    g.ready,
+                    g.turn_active,
+                    g.terminal,
+                    g.closing.is_some()
+                ));
+            }
             return;
         }
         let Some(mut out) = g.queue.pop_front() else {
@@ -2844,6 +2882,12 @@ impl Session {
         g.announced = false;
         g.secret_asks_turn = 0;
         g.turn_seq += 1;
+        self.trace(format_args!(
+            "flush: wrote 1 message to gen {:?}, turn {}, {} still queued",
+            g.live_gen,
+            g.turn_seq,
+            g.queue.len()
+        ));
         self.changes.begin_turn(&self.chat_id);
         g.last_activity = Instant::now();
         if g.state == AgentSessionState::Idle || g.state == AgentSessionState::Reconnecting {
@@ -2884,37 +2928,50 @@ impl Session {
     /// Queue the user's message; it is written now when idle, after the running turn
     /// otherwise, and the process is started first when there is none.
     pub(crate) fn send(self: &Arc<Self>, out: Outgoing) -> Result<(), SpawnError> {
+        let began = Instant::now();
         // an idle chat's message starts a turn: `agent.turn-started` (may block, no lock held).
         // The decision is made and recorded under the lock, so of two concurrent sends to an
         // idle chat exactly one announces the turn.
-        let (starts_turn, turn) = {
+        let (starts_turn, turn, stops) = {
             let mut g = self.inner.lock();
-            let idle = !g.terminal && !self.in_motion(&g) && !g.turn_starting;
+            let idle = !g.terminal && !self.in_motion(&g);
             g.turn_starting |= idle;
+            self.trace(format_args!(
+                "send: announces={idle} turn={} queue={} live={} state={:?}",
+                g.turn_seq + 1,
+                g.queue.len(),
+                g.live_gen.is_some(),
+                g.state
+            ));
             // the number the turn takes when its message is flushed
-            (idle, g.turn_seq + 1)
+            (idle, g.turn_seq + 1, g.stops)
         };
         if starts_turn {
-            self.points.emit(
-                &api::TURN_STARTED,
-                &api::TurnStarted {
-                    root: self.root.clone(),
-                    chat_id: self.chat_id.clone(),
-                    turn,
-                },
-            );
+            self.announce_turn(turn);
         }
         let need_process = {
             let mut g = self.inner.lock();
             // from here the message is in the queue (or refused), so the chat reads as busy
             g.turn_starting &= !starts_turn;
             if g.terminal {
+                self.trace(format_args!("send: refused, the chat has ended"));
                 if starts_turn {
                     drop(g);
                     self.emit_turn_finished(None, Vec::new());
                     return Err(SpawnError::Ended);
                 }
                 return Err(SpawnError::Ended);
+            }
+            if starts_turn && g.stops != stops {
+                // Stop came while the hook ran: the message it stopped is not written (the pane
+                // was told by `cancel`)
+                self.trace(format_args!(
+                    "send: stopped during the hook after {}ms, not written",
+                    began.elapsed().as_millis()
+                ));
+                drop(g);
+                self.emit_turn_finished(None, Vec::new());
+                return Ok(());
             }
             g.respawns = 0;
             // the turn just announced is the chat's to finish from here (`announced`)
@@ -2926,21 +2983,28 @@ impl Session {
                 && config_sync::decide(self.stale_view(&g, !idle_now)) == Decision::RestartNow;
             let planned_first = g.restart_after_turn && idle_now;
             g.queue.push_back(out);
-            if g.live_gen.is_none() && !g.spawning {
-                true
+            let (branch, spawn) = if g.live_gen.is_none() && !g.spawning {
+                ("spawn", true)
             } else if restart_first {
                 let why = self.config_why(&g);
                 self.begin_reload(&mut g, why);
-                false
+                ("restart first", false)
             } else if planned_first {
                 g.restart_after_turn = false;
                 g.closing = Some(Closing::Restart);
                 self.terminate(&g);
-                false
+                ("planned restart first", false)
             } else {
                 self.flush_queue(&mut g);
-                false
-            }
+                ("flush", false)
+            };
+            self.trace(format_args!(
+                "send: queued after {}ms, branch={branch} queue={} announced={}",
+                began.elapsed().as_millis(),
+                g.queue.len(),
+                g.announced
+            ));
+            spawn
         };
         if need_process {
             if let Err(e) = self.ensure_process() {
@@ -2958,6 +3022,38 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// `agent.turn-started`, bounded: a contributor that does not return within
+    /// `Timing::turn_started_limit` is left to finish on its own thread (WARN) and the message
+    /// goes on, so a hook can never hold a chat's send (and Stop with it) for good. The contributors
+    /// bound their own work by [`api::TURN_STARTED_BUDGET`]; this is the backstop.
+    fn announce_turn(&self, turn: u64) {
+        let started = Instant::now();
+        let (points, args) = (
+            self.points.clone(),
+            api::TurnStarted {
+                root: self.root.clone(),
+                chat_id: self.chat_id.clone(),
+                turn,
+            },
+        );
+        let in_time =
+            crate::close::run_bounded("turn-started", self.timing.turn_started_limit, move || {
+                points.emit(&api::TURN_STARTED, &args)
+            });
+        let ms = started.elapsed().as_millis();
+        if in_time {
+            self.trace(format_args!(
+                "turn-started hook returned in {ms}ms (turn {turn})"
+            ));
+        } else {
+            log::warn!(
+                target: "agent",
+                "agent: chat {} turn-started hook did not return within {ms}ms (turn {turn}); sending anyway",
+                short_id(&self.chat_id)
+            );
+        }
     }
 
     /// A steer: write the message to the CLI now, into the running turn, never held in Writer's
@@ -3217,6 +3313,22 @@ impl Session {
     /// a card waits for the user (see [`Self::cards_open`]), a process is starting or being
     /// replaced, or a message waits: a restart must not cut into it. The one fact behind the
     /// manual reload, the config sync and the project move.
+    /// What [`Self::in_motion`] saw, for the log: a restart decision can be told from it alone.
+    fn motion_facts(&self, g: &Inner) -> String {
+        format!(
+            "turn_active={} turn_starting={} pending={} queue={} spawning={} closing={} background={} cards={} state={:?}",
+            g.turn_active,
+            g.turn_starting,
+            g.pending.len(),
+            g.queue.len(),
+            g.spawning,
+            g.closing.is_some(),
+            g.background_open,
+            self.cards_open(g),
+            g.state
+        )
+    }
+
     fn is_busy(&self, g: &Inner) -> bool {
         self.in_motion(g) || self.cards_open(g)
     }
@@ -3227,6 +3339,7 @@ impl Session {
     /// it.
     fn in_motion(&self, g: &Inner) -> bool {
         g.turn_active
+            || g.turn_starting
             || g.background_open
             || !g.pending.is_empty()
             || g.spawning
@@ -3281,6 +3394,14 @@ impl Session {
 
     /// Stops the connection so that the restart path starts a fresh one (`--resume`, same argv).
     fn begin_reload(&self, g: &mut Inner, why: ReloadWhy) {
+        self.trace(format_args!(
+            "reload: why={} {}",
+            match &why {
+                ReloadWhy::Manual => "manual",
+                ReloadWhy::Config(_) => "config",
+            },
+            self.motion_facts(g)
+        ));
         g.reload_pending = Some(why);
         g.closing = Some(Closing::Restart);
         self.stop(g, |t| t.reload());
@@ -3329,11 +3450,17 @@ impl Session {
         }
         match config_sync::decide(self.stale_view(&g, self.is_busy(&g))) {
             Decision::RestartNow => {
-                log::info!(target: "agent", "agent: config changed, restarting the idle process");
+                self.trace(format_args!(
+                    "config changed, restarting the idle process ({})",
+                    self.motion_facts(&g)
+                ));
                 let why = self.config_why(&g);
                 self.begin_reload(&mut g, why);
             }
-            Decision::AfterTurn => {}
+            Decision::AfterTurn => self.trace(format_args!(
+                "config changed, restart waits for the turn ({})",
+                self.motion_facts(&g)
+            )),
             Decision::Ignore | Decision::Forget => g.stale = None,
         }
     }
@@ -3403,19 +3530,56 @@ impl Session {
         let mut g = self.inner.lock();
         // Stop answers every call that waits on a card; the cards stay as they are
         self.release_waits(&mut g, crate::ipc::STOPPED_TEXT);
-        g.queue.clear();
+        g.stops += 1;
+        let queued = g.queue.len();
+        let announced = self.drop_queue(&mut g);
         self.forget_unechoed(&mut g);
-        if g.live_gen.is_none() {
+        self.trace(format_args!(
+            "stop: turn_active={} turn_starting={} pending={} queued={queued} announced={announced} live={} state={:?}",
+            g.turn_active,
+            g.turn_starting,
+            g.pending.len(),
+            g.live_gen.is_some(),
+            g.state
+        ));
+        if g.live_gen.is_none() || (!g.turn_active && g.pending.is_empty()) {
+            // nothing runs to interrupt, but the pane may still show a turn that starts or is
+            // being stopped: it hears that the turn is over, and the announced one is finished
             g.turn_active = false;
-            return;
-        }
-        if !g.turn_active && g.pending.is_empty() {
+            if g.background_open {
+                // a background sub-agent still runs: the pane keeps showing it
+                drop(g);
+                if announced {
+                    self.emit_turn_finished(None, Vec::new());
+                }
+                return;
+            }
+            if !g.terminal {
+                g.state = AgentSessionState::Idle;
+            }
+            self.log.push(AgentEvent::TurnFinished {
+                reason: TurnFinishReason::Interrupted,
+                duration_ms: 0,
+                api_duration_ms: None,
+                num_turns: None,
+                is_error: false,
+                result: None,
+                session_id: Some(g.session_id.clone()),
+                errors: Vec::new(),
+            });
+            drop(g);
+            if announced {
+                self.emit_turn_finished(None, Vec::new());
+            }
             return;
         }
         g.state = AgentSessionState::Cancelling;
         self.transport.interrupt();
         let (token, gen) = (g.cancel_token, g.live_gen);
         drop(g);
+        if announced {
+            self.emit_turn_finished(None, Vec::new());
+        }
         let me = Arc::clone(self);
         let grace = self.timing.cancel_grace;
         self.spawn_helper("agent-cancel", move |sp| {
@@ -4456,12 +4620,15 @@ impl Session {
             return;
         }
         g.terminal = true;
-        g.queue.clear();
+        let announced = self.drop_queue(&mut g);
         self.stop_runs();
         if let Some(gen) = g.live_gen {
             g.closing = Some(Closing::Closed);
             self.transport.close(Close::Graceful);
             drop(g);
+            if announced {
+                self.emit_turn_finished(None, Vec::new());
+            }
             let me = Arc::clone(self);
             let grace = self.timing.close_grace;
             self.spawn_helper("agent-close", move |sp| {
@@ -4475,6 +4642,10 @@ impl Session {
             });
         } else {
             self.finish_terminal(&mut g, SessionEndReason::Closed, None, None);
+            drop(g);
+            if announced {
+                self.emit_turn_finished(None, Vec::new());
+            }
         }
     }
 
@@ -4484,11 +4655,12 @@ impl Session {
     /// is a close step under the close budget (`close.rs`: the window's teardown, the exit hooks,
     /// the feature's stop).
     pub(crate) fn shutdown(&self) {
+        let mut announced = false;
         {
             let mut g = self.inner.lock();
             if !g.terminal {
                 g.terminal = true;
-                g.queue.clear();
+                announced = self.drop_queue(&mut g);
                 self.stop_runs();
                 if g.live_gen.is_some() {
                     g.closing = Some(Closing::Shutdown);
@@ -4497,6 +4669,9 @@ impl Session {
                     self.finish_terminal(&mut g, SessionEndReason::VaultSwitched, None, None);
                 }
             }
+        }
+        if announced {
+            self.emit_turn_finished(None, Vec::new());
         }
         self.delete_temp();
     }
@@ -4509,13 +4684,9 @@ impl Session {
     /// The one test of an idle chat, for the reaper and for making room at the window's limit: a
     /// process that is up and ready, nothing busy ([`Self::is_busy`]: no turn, no background
     /// work, no card, nothing queued, not starting or closing), no message being sent
-    /// (`turn_starting`: `send` announces the turn before it queues) and no line it has not echoed.
+    /// (`turn_starting`, part of [`Self::in_motion`]: `send` announces the turn before it queues) and no line it has not echoed.
     fn is_idle(&self, g: &Inner) -> bool {
-        g.live_gen.is_some()
-            && g.ready
-            && !self.is_busy(g)
-            && !g.turn_starting
-            && g.unechoed.is_empty()
+        g.live_gen.is_some() && g.ready && !self.is_busy(g) && g.unechoed.is_empty()
     }
 
     /// When the chat was last active, if it is idle ([`Self::is_idle`]).

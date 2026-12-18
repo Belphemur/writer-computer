@@ -940,12 +940,22 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
         .cloned()
     {
         if p.is_file() {
+            log::debug!(target: "agent", "agent: chat {} found in the location cache", id8(chat_id));
             return Ok(Some(p));
         }
         forget(root, chat_id);
     }
+    let began = std::time::Instant::now();
     let suffix = format!("-{}.md", id8(chat_id));
-    for dir in all_chat_dirs(root) {
+    let dirs = all_chat_dirs(root);
+    log::debug!(
+        target: "agent",
+        "agent: chat {} not cached, looking in {} folder(s) ({}ms to list them)",
+        id8(chat_id),
+        dirs.len(),
+        began.elapsed().as_millis()
+    );
+    for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -958,6 +968,7 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
             if let Ok(Some(meta)) = read_meta(&path) {
                 if meta.chat_id.eq_ignore_ascii_case(chat_id) {
                     remember(root, chat_id, &path);
+                    log::debug!(target: "agent", "agent: chat {} found by the walk in {}ms", id8(chat_id), began.elapsed().as_millis());
                     return Ok(Some(path));
                 }
             }

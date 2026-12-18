@@ -74,6 +74,9 @@ pub struct Timing {
     pub route_grace: Duration,
     /// How long the CLI has to answer the hook registration before it counts as refused.
     pub hook_answer_wait: Duration,
+    /// The longest a chat's send waits for the contributors of `agent.turn-started`
+    /// ([`super::api::TURN_STARTED_LIMIT`]); then it goes on without them.
+    pub turn_started_limit: Duration,
 }
 
 impl Default for Timing {
@@ -95,6 +98,7 @@ impl Default for Timing {
             unqueue_ack: Duration::from_secs(5),
             route_grace: tool_route::startup_grace(std::env::var("MCP_TIMEOUT").ok().as_deref()),
             hook_answer_wait: super::transport::HOOK_ANSWER_WAIT,
+            turn_started_limit: super::api::TURN_STARTED_LIMIT,
         }
     }
 }

@@ -549,9 +549,10 @@ pub fn commit_user_now<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<bo
     commit_user_with(app, label, git::ChatNotes::Commit, None)
 }
 
-/// How long the save before an agent turn may wait for the signer: the turn must not stall on a
-/// key prompt (it starts without a baseline instead).
-const TURN_START_BUDGET: Duration = Duration::from_secs(10);
+/// How long the whole of `agent.turn-started` may take (the repository's lock, the save, the
+/// signer): the turn must not stall on a key prompt or a busy repository (it starts without a
+/// baseline instead). The agent's one budget for the hook.
+const TURN_START_BUDGET: Duration = crate::agent::api::TURN_STARTED_BUDGET;
 
 /// The runner a commit's git children (the signer) go through: the feature's scope, so turning the
 /// feature off kills a signer that waits, cut to `budget` when one is given. `None` while the
@@ -613,7 +614,21 @@ fn commit_user_checked<R: Runtime>(
     };
     let _busy = Busy::new(&v.committing);
     let lock = v.write_lock(&root);
-    let _write = lock.lock();
+    // a commit with a time budget (the save before a turn) never waits longer than it for the
+    // repository: another commit or a sync may hold it
+    let _write = match budget {
+        Some(b) => match lock.try_lock_for(b) {
+            Some(guard) => guard,
+            None => {
+                log::warn!(target: "git", "git: the repository stayed busy for {}ms, no commit was tried", b.as_millis());
+                return Err(git::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the repository is busy",
+                )));
+            }
+        },
+        None => lock.lock(),
+    };
     let cfg = config_of(app, label);
     let dev = device::name();
     recover_now(app, label, &root, &dev);
@@ -912,6 +927,7 @@ pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
         .canonicalize()
         .unwrap_or_else(|_| args.root.clone());
     let key = (root.clone(), args.chat_id.clone());
+    let deadline = Instant::now() + TURN_START_BUDGET;
     v.turn_starts.lock().remove(&key);
     let labels = v.labels_of(&root);
     let mut vouchable = !labels.is_empty();
@@ -923,8 +939,13 @@ pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
             // a signature that failed a moment ago holds the commits: nothing is tried, and no
             // baseline is vouched for
             vouchable &= !v.held(&label)
-                && commit_user_with(app, &label, git::ChatNotes::Hold, Some(TURN_START_BUDGET))
-                    .is_ok()
+                && commit_user_with(
+                    app,
+                    &label,
+                    git::ChatNotes::Hold,
+                    Some(deadline.saturating_duration_since(Instant::now())),
+                )
+                .is_ok()
                 && !v.is_syncing(&label);
         } else {
             vouchable &= active(&root);
@@ -938,11 +959,19 @@ pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
         // under the repository's write lock: no commit, sync or restore moves the branch or the
         // files between the commit that was read and the status that was taken
         let lock = v.write_lock(&root);
-        let _write = lock.lock();
-        if let Some(start) = git::baseline::record(&root, lfs) {
-            v.turn_starts
-                .lock()
-                .insert(key, (args.turn, Arc::new(start)));
+        let waited = lock.try_lock_until(deadline);
+        match waited {
+            Some(_write) => {
+                if let Some(start) = git::baseline::record(&root, lfs) {
+                    v.turn_starts
+                        .lock()
+                        .insert(key, (args.turn, Arc::new(start)));
+                }
+            }
+            // not vouched: the turn starts without a baseline, as when the save could not run
+            None => {
+                log::warn!(target: "git", "git: the repository stayed busy, the turn starts without a baseline")
+            }
         }
     }
 }
