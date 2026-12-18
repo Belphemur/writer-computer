@@ -60,6 +60,7 @@ import {
   noteStateFromDoc,
   recordEvents,
   recordSend,
+  unrecordSend,
   recordSteer,
   type NoteState,
 } from "@features/agent/web/lib/chat-persist";
@@ -679,6 +680,9 @@ function isUntouchedChat(chat: Chat, draft: Draft | undefined): boolean {
 const openingChats = new Map<ChatId, Promise<void>>();
 /** A chat's Stops so far: a send that began before one never goes out after it (`deliver`). */
 const stopEpoch = new Map<ChatId, number>();
+/** The message of a send that the backend has not taken yet, by chat: a chat closed meanwhile is
+ *  saved without it (`closeChat`). */
+const unsent = new Map<ChatId, string>();
 const OPEN_SOURCE = "agent-open";
 const shortId = (id: string) => id.slice(0, 8);
 
@@ -1158,7 +1162,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
           resuming: { ...s.resuming, [chatId]: !live && resumeSessionId !== null },
         };
       });
-    if (!opts.queue) scheduleSave(chatId);
+    if (!opts.queue) {
+      unsent.set(chatId, messageId);
+      scheduleSave(chatId);
+    }
     // one line per await: a send that never reaches the backend is told from the log alone
     const began = performance.now();
     const epoch = stopEpoch.get(chatId) ?? 0;
@@ -1169,7 +1176,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
     // a stopped or closed send ends here; a queued line goes back to waiting in Writer
     const bail = () => {
       lap("stopped, not sent");
-      if (opts.queue && get().chats[chatId]) revertLine(chatId, messageId);
+      const now = get().chats[chatId];
+      if (!now) return;
+      if (opts.queue) revertLine(chatId, messageId);
+      // the steer card was shown as sent: it says it was not, as when the backend refuses it
+      if (opts.steer)
+        get().ingest(chatId, [{ type: "steer-undelivered", messageId } as AgentEvent], now.lastSeq);
     };
     const lap = (what: string) =>
       logger.log(
@@ -1269,6 +1281,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
           ? withChat(s, chatId, failSend(s.chats[chatId]!, message, kind, Date.now()))
           : s,
       );
+    } finally {
+      if (unsent.get(chatId) === messageId) unsent.delete(chatId);
     }
   }
 
@@ -1564,6 +1578,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!chat) return;
       releaseBranchLoad(chatId);
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+      // a message the backend never took is not in the saved note: reopened, it must not look sent
+      const notTaken = unsent.get(chatId);
+      if (notTaken) {
+        unsent.delete(chatId);
+        set((s) =>
+          s.notes[chatId]
+            ? { notes: { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, notTaken) } }
+            : s,
+        );
+      }
       // (a chat that sent a message has a backend session even when no event ever came back)
       if (hasChatStarted(chat))
         void ensureRuntime()
@@ -1786,9 +1810,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
           const settled = settleStopWithNothing(s, chatId);
           const after = (settled.chats ?? s.chats)[chatId]!;
           if (after.state === "error") return settled;
+          // the state the settle left (a turn with events is still running: Stop stays available)
           return withChat(s, chatId, {
             ...s.chats[chatId]!,
-            state: "idle",
+            state: after.state === "cancelling" ? "idle" : after.state,
             error: { kind: "unknown", message, retryable: true, at: Date.now() },
           });
         });
@@ -2096,7 +2121,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           // untouched empty tabs make room, like opening a saved chat
           const keep = s.order.filter((id) => {
             const c = s.chats[id];
-            const empty = c && c.turns.length === 0 && !(s.drafts[id]?.text ?? "");
+            const empty = c && isUntouchedChat(c, s.drafts[id]);
             if (empty) {
               delete chats[id];
               delete notes[id];

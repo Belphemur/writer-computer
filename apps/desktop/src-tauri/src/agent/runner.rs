@@ -551,6 +551,9 @@ struct Inner {
     /// starts the turn (`flush_queue`), and a start that fails with it queued ends it
     /// (`drop_queue`), so every announced turn is finished once.
     announced: bool,
+    /// The turn number the last announce took (`TurnStarted::turn`); the one a finish names while
+    /// that turn is still owed, not yet flushed.
+    owed_turn: u64,
     /// The chat's turn sequence: advanced every time a message starts a turn of the CLI
     /// (`flush_queue`), also one that no `agent.turn-started` announces (a message queued during a
     /// turn). A contributor of `agent.turn-baseline` answers only for the turn it recorded.
@@ -881,6 +884,7 @@ impl Session {
                 turn_starting: false,
                 announced: false,
                 turn_seq: 0,
+                owed_turn: 0,
                 queue: VecDeque::new(),
                 inflight: Vec::new(),
                 unechoed: Vec::new(),
@@ -1324,9 +1328,10 @@ impl Session {
         if !std::mem::take(&mut g.announced) {
             return;
         }
+        let turn = g.turn_seq.max(g.owed_turn);
         if let Some(me) = self.me.upgrade() {
             self.spawn_helper("agent-turn-finished", move |_| {
-                me.emit_turn_finished(None, Vec::new())
+                me.emit_turn_finished_for(turn, None, Vec::new())
             });
         }
     }
@@ -1763,6 +1768,24 @@ impl Session {
         if self.points.contributors(api::TURN_FINISHED.id) == 0 {
             return;
         }
+        // the turn number now: a finish that waits below must still name the turn it ends
+        let turn = {
+            let g = self.inner.lock();
+            g.turn_seq.max(g.owed_turn)
+        };
+        self.emit_turn_finished_for(turn, summary, models);
+    }
+
+    /// [`Self::emit_turn_finished`] for the turn `turn`.
+    fn emit_turn_finished_for(
+        &self,
+        turn: u64,
+        summary: Option<&TurnChangesSummary>,
+        models: Vec<String>,
+    ) {
+        if self.points.contributors(api::TURN_FINISHED.id) == 0 {
+            return;
+        }
         if self.hook_running.load(Ordering::SeqCst) > 0 {
             if let Some(me) = self.me.upgrade() {
                 let summary = summary.cloned();
@@ -1773,15 +1796,20 @@ impl Session {
                             return;
                         }
                     }
-                    me.emit_turn_finished_now(summary.as_ref(), models);
+                    me.emit_turn_finished_now(turn, summary.as_ref(), models);
                 });
                 return;
             }
         }
-        self.emit_turn_finished_now(summary, models);
+        self.emit_turn_finished_now(turn, summary, models);
     }
 
-    fn emit_turn_finished_now(&self, summary: Option<&TurnChangesSummary>, models: Vec<String>) {
+    fn emit_turn_finished_now(
+        &self,
+        turn: u64,
+        summary: Option<&TurnChangesSummary>,
+        models: Vec<String>,
+    ) {
         let points = &self.points;
         let files = summary
             .map(|s| s.files.as_slice())
@@ -1809,6 +1837,7 @@ impl Session {
             &api::TurnFinished {
                 root: self.root.clone(),
                 chat_id: self.chat_id.clone(),
+                turn,
                 turn_id: summary.map(|s| s.turn_id.clone()),
                 title,
                 backend: self.backend.id.to_string(),
@@ -3045,20 +3074,28 @@ impl Session {
                 // finishes it; this announce is handed to it
                 // (running: that turn's own announce finishes it; queued: it becomes the owed
                 // one, finished when the queue ends or is dropped; already owed: nothing)
-                let hand_over = !g.turn_active && g.queue.front().is_some() && !g.announced;
+                // (flushed since: a message of this chat took turn `turn` or a later one, and that
+                // turn finishes by itself, even when it already did)
+                let flushed = g.turn_seq >= turn;
+                let hand_over =
+                    !flushed && !g.turn_active && g.queue.front().is_some() && !g.announced;
                 if hand_over {
                     g.announced = true;
+                    g.owed_turn = turn;
                 }
-                let taken = g.turn_active || !g.queue.is_empty() || g.announced;
+                let taken = flushed || g.turn_active || !g.queue.is_empty() || g.announced;
                 drop(g);
                 if !taken {
-                    self.emit_turn_finished(None, Vec::new());
+                    self.emit_turn_finished_for(turn, None, Vec::new());
                 }
                 return Ok(());
             }
             g.respawns = 0;
             // the turn just announced is the chat's to finish from here (`announced`)
             g.announced |= starts_turn;
+            if starts_turn {
+                g.owed_turn = turn;
+            }
             // stale (or a model, effort or mode change waiting for its restart) and idle: restart
             // first, then send (the respawn writes the queue)
             let idle_now = !self.is_busy(&g);

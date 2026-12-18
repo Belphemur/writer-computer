@@ -52,7 +52,7 @@ pub struct Cadence {
     dirty: bool,
     /// Chats with a turn running in the vault, with when it started: a set, so a start or a finish
     /// seen twice (or a finish never seen) cannot leave a count stuck.
-    running: std::collections::HashMap<String, Instant>,
+    running: std::collections::HashMap<String, (u64, Instant)>,
     /// Turns dropped for running longer than [`TURN_CAP`] (their finish never came).
     expired: usize,
     ended: Vec<AgentTurn>,
@@ -78,15 +78,22 @@ impl Cadence {
         self.dirty = true;
     }
 
-    /// A turn of `chat` started (again: one entry per chat).
-    pub fn turn_started(&mut self, chat: &str, now: Instant) {
-        self.running.insert(chat.to_string(), now);
+    /// Turn number `turn` of `chat` started (again: one entry per chat). A start that arrives
+    /// after a newer turn's (a hook that overran its limit) leaves the newer one's mark.
+    pub fn turn_started(&mut self, chat: &str, turn: u64, now: Instant) {
+        if self.running.get(chat).is_some_and(|(t, _)| *t > turn) {
+            return;
+        }
+        self.running.insert(chat.to_string(), (turn, now));
     }
 
-    /// A turn of `chat` is over (a chat not known to be running changes nothing but the queue).
+    /// Turn number `turn` of `chat` is over (a chat not known to be running changes nothing but
+    /// the queue). A finish that arrives after a newer turn started leaves that turn's mark.
     /// `commit` is its commit when it changed files and agent commits are on.
-    pub fn turn_ended(&mut self, chat: &str, commit: Option<AgentTurn>) {
-        self.running.remove(chat);
+    pub fn turn_ended(&mut self, chat: &str, turn: u64, commit: Option<AgentTurn>) {
+        if self.running.get(chat).is_some_and(|(t, _)| *t <= turn) {
+            self.running.remove(chat);
+        }
         self.ended.extend(commit);
     }
 
@@ -136,7 +143,7 @@ impl Cadence {
     pub fn tick(&mut self, now: Instant, quiet: Option<Duration>, paused: bool) -> Action {
         let before = self.running.len();
         self.running
-            .retain(|_, t| now.duration_since(*t) < TURN_CAP);
+            .retain(|_, (_, t)| now.duration_since(*t) < TURN_CAP);
         self.expired += before - self.running.len();
         if paused || self.turn_running() {
             return Action::Nothing;

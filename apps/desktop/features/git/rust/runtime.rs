@@ -951,7 +951,13 @@ pub(super) fn turn_started_within<R: Runtime>(
         .unwrap_or_else(|_| args.root.clone());
     let key = (root.clone(), args.chat_id.clone());
     let deadline = Instant::now() + budget;
-    v.turn_starts.lock().remove(&key);
+    // the start this one replaces (never a newer turn's, when this hook came late)
+    {
+        let mut starts = v.turn_starts.lock();
+        if starts.get(&key).is_some_and(|(t, _)| *t <= args.turn) {
+            starts.remove(&key);
+        }
+    }
     let labels = v.labels_of(&root);
     let mut vouchable = !labels.is_empty();
     let first_label = labels.first().cloned();
@@ -993,7 +999,9 @@ pub(super) fn turn_started_within<R: Runtime>(
             vouchable &= active(&root);
         }
         v.with(&label, |vault| {
-            vault.cadence.turn_started(&args.chat_id, Instant::now())
+            vault
+                .cadence
+                .turn_started(&args.chat_id, args.turn, Instant::now())
         });
     }
     if let (true, Some(label)) = (vouchable && !v.stopped(), first_label) {
@@ -1009,9 +1017,11 @@ pub(super) fn turn_started_within<R: Runtime>(
         match waited {
             Some(_write) => {
                 if let Some(start) = git::baseline::record(&root, lfs) {
-                    v.turn_starts
-                        .lock()
-                        .insert(key, (args.turn, Arc::new(start)));
+                    let mut starts = v.turn_starts.lock();
+                    // a late hook never overwrites a newer turn's start
+                    if !starts.get(&key).is_some_and(|(t, _)| *t > args.turn) {
+                        starts.insert(key, (args.turn, Arc::new(start)));
+                    }
                 }
             }
             // not vouched: the turn starts without a baseline, as when the save could not run
@@ -1074,9 +1084,14 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
         .canonicalize()
         .unwrap_or_else(|_| args.root.clone());
     // the turn is over: what it started from answers for it no more
-    v.turn_starts
-        .lock()
-        .remove(&(root.clone(), args.chat_id.clone()));
+    // (a finish that came late, behind a newer turn's start, leaves that turn's)
+    {
+        let mut starts = v.turn_starts.lock();
+        let key = (root.clone(), args.chat_id.clone());
+        if starts.get(&key).is_some_and(|(t, _)| *t <= args.turn) {
+            starts.remove(&key);
+        }
+    }
     for label in v.labels_of(&root) {
         let cfg = config_of(app, &label);
         let commit = (cfg.agent_commits && !args.files.is_empty()).then(|| AgentTurn {
@@ -1088,7 +1103,7 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
             files: touched(&args.files),
         });
         v.with(&label, |vault| {
-            vault.cadence.turn_ended(&args.chat_id, commit)
+            vault.cadence.turn_ended(&args.chat_id, args.turn, commit)
         });
     }
 }

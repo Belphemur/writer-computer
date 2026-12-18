@@ -25,14 +25,12 @@ export const agentChatsService: AgentChatsService = {
     await useAgentStore.getState().openSavedChat(chatId);
   },
   async openChatNote(path) {
-    const [{ useAgentStore }, { chatHistoryClient }, { useChatFamilyStore }] = await Promise.all([
+    const [{ useAgentStore }, { chatHistoryClient }] = await Promise.all([
       import("@features/agent/web/stores/agent-store"),
       import("./lib/chat-history-client"),
-      import("@features/agent/web/stores/chat-family-store"),
     ]);
-    // a chat the vault list already knows by this path needs no lookup
-    const known = Object.values(useChatFamilyStore.getState().byId).find((c) => c.path === path);
-    const chatId = known?.chatId ?? (await chatHistoryClient.byPath(path)).chatId;
+    // the backend's index decides: the vault's chat list is never polled and can be stale
+    const { chatId } = await chatHistoryClient.byPath(path);
     await useAgentStore.getState().openSavedChat(chatId);
   },
 };

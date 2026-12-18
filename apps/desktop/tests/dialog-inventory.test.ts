@@ -2,8 +2,9 @@
 // wrappers of `src/lib/tauri.ts` only (`confirmAction`, `pickPath`, `pickSavePath`), so a repeated
 // trigger can never stack a second one. No other file imports the dialog plugin's functions.
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, matchesGlob, relative } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
+import { TEST_INCLUDE } from "../test-include";
 import { DESKTOP, sourceFiles } from "./helpers/import-graph";
 
 const WRAPPER = "src/lib/tauri.ts";
@@ -32,7 +33,7 @@ describe("native dialog inventory", () => {
 
 // A test file outside the folders the runner includes (`vite.config.ts` `test.include`) never runs.
 describe("test file inventory", () => {
-  const INCLUDED = /^(tests\/|features\/[^/]+\/tests\/)/;
+  const included = (rel: string) => TEST_INCLUDE.some((glob) => matchesGlob(rel, glob));
   const SKIP = new Set(["node_modules", "dist", "src-tauri", "target", ".git"]);
 
   function testFiles(dir: string, out: string[] = []): string[] {
@@ -48,6 +49,6 @@ describe("test file inventory", () => {
   it("every *.test.ts(x) lives in an included folder", () => {
     const files = testFiles(DESKTOP);
     expect(files.length).toBeGreaterThan(100);
-    expect(files.filter((f) => !INCLUDED.test(f))).toEqual([]);
+    expect(files.filter((f) => !included(f))).toEqual([]);
   });
 });

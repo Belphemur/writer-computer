@@ -44,8 +44,9 @@ export async function offerPluginTakeover(t: PluginTakeover): Promise<boolean> {
   const control = communityPluginControl();
   const scope = t.title.toLowerCase();
   if (!control) return false;
-  // a call while the question is open is not asked (`false`): only the first acts
+  // a call while the question is open is not asked (`null`): only the first acts and remembers
   const yes = await confirmAction(t.message, t.title, `plugin-takeover:${scope}`);
+  if (yes === null) return false;
   markAsked(t.askedKey);
   if (!yes) return false;
   try {

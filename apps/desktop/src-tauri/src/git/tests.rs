@@ -1245,13 +1245,13 @@ fn no_user_commit_during_a_turn_and_the_agent_commit_goes_first() {
     let t0 = Instant::now();
     let mut c = Cadence::new();
     c.on_write(t0);
-    c.turn_started("chat", t0);
+    c.turn_started("chat", 1, t0);
     assert_eq!(
         c.tick(at(t0, 600), MIN, false),
         Action::Nothing,
         "turn running"
     );
-    c.turn_ended("chat", Some(turn(&["a.md"])));
+    c.turn_ended("chat", 1, Some(turn(&["a.md"])));
     assert_eq!(
         c.tick(at(t0, 601), MIN, false),
         Action::CommitAgent(turn(&["a.md"]))
@@ -1265,8 +1265,8 @@ fn a_turn_without_changes_just_unblocks() {
     let t0 = Instant::now();
     let mut c = Cadence::new();
     c.on_write(t0);
-    c.turn_started("chat", t0);
-    c.turn_ended("chat", None);
+    c.turn_started("chat", 1, t0);
+    c.turn_ended("chat", 1, None);
     assert_eq!(c.tick(at(t0, 60), MIN, false), Action::CommitUser);
 }
 
@@ -2067,17 +2067,17 @@ fn the_sync_timer_follows_commits_the_interval_open_and_requests() {
 fn turns_are_a_set_of_chats_and_a_lost_one_expires() {
     let t0 = Instant::now();
     let mut c = Cadence::new();
-    c.turn_started("a", t0);
-    c.turn_started("a", t0);
-    c.turn_ended("unknown", None);
+    c.turn_started("a", 1, t0);
+    c.turn_started("a", 1, t0);
+    c.turn_ended("unknown", 1, None);
     assert!(
         c.turn_running(),
         "a finish for another chat changes nothing"
     );
-    c.turn_ended("a", None);
+    c.turn_ended("a", 1, None);
     assert!(!c.turn_running(), "a double start is one entry");
     // a finish that never comes (the agent was turned off): the next finish or the cap clears it
-    c.turn_started("b", t0);
+    c.turn_started("b", 1, t0);
     c.on_write(t0);
     let quiet = Some(Duration::from_secs(60));
     assert_eq!(
@@ -2310,8 +2310,8 @@ fn a_failed_signature_requeues_the_turn_and_holds_commits_for_a_minute() {
     let t0 = Instant::now();
     let mut c = Cadence::new();
     c.on_write(t0);
-    c.turn_started("c", t0);
-    c.turn_ended("c", Some(chat_turn("c", &["a.md"])));
+    c.turn_started("c", 1, t0);
+    c.turn_ended("c", 1, Some(chat_turn("c", &["a.md"])));
     let quiet = Some(Duration::from_secs(30));
     let Action::CommitAgent(t) = c.tick(t0, quiet, false) else {
         panic!("the turn's commit is due first")

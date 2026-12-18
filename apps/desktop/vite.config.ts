@@ -1,6 +1,7 @@
 import { defineConfig } from "vite-plus";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { TEST_INCLUDE } from "./test-include";
 import { staticAssets } from "./vite-static-assets";
 import { katexWoff2Only } from "./vite-katex-fonts";
 import { pdfjsAssets } from "./features/pdf/vite-assets";
@@ -50,7 +51,7 @@ export default defineConfig(async () => ({
     environment: "node",
     // Range geometry stubs for the per-file jsdom environments (see the file).
     setupFiles: ["tests/setup/jsdom-geometry.ts"],
-    include: ["tests/**/*.test.{ts,tsx}", "features/*/tests/**/*.test.{ts,tsx}"],
+    include: TEST_INCLUDE,
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`

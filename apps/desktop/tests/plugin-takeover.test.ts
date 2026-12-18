@@ -14,13 +14,15 @@ afterEach(() => {
   setCommunityPluginControl(null);
 });
 
-const confirmAction = vi.hoisted(() => vi.fn(async () => true));
-vi.mock("@/lib/tauri", () => ({ confirmAction }));
+// the REAL keyed `confirmAction`, over a native `ask` the test answers
+const ask = vi.hoisted(() => vi.fn(async (): Promise<boolean> => true));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ ask, open: vi.fn(), save: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: vi.fn() }));
 
 function setup(yes = true, setEnabled = vi.fn(async () => {})) {
   localStorage.clear();
-  confirmAction.mockClear();
-  confirmAction.mockImplementation(async () => yes);
+  ask.mockReset();
+  ask.mockImplementation(async () => yes);
   setRunningCommunityPlugins(["p"]);
   setCommunityPluginControl({ setEnabled });
   const offer = { pluginId: "p", askedKey: "asked-p", message: "Turn off?", title: "Plugin P" };
@@ -33,7 +35,7 @@ describe("offerPluginTakeover", () => {
     expect(await offerPluginTakeover(offer)).toBe(true);
     expect(setEnabled).toHaveBeenCalledWith("p", false);
     expect(await offerPluginTakeover(offer)).toBe(false);
-    expect(confirmAction).toHaveBeenCalledTimes(1);
+    expect(ask).toHaveBeenCalledTimes(1);
   });
 
   it("leaves the plugin on for no, and does not ask again", async () => {
@@ -41,22 +43,34 @@ describe("offerPluginTakeover", () => {
     expect(await offerPluginTakeover(offer)).toBe(false);
     expect(setEnabled).not.toHaveBeenCalled();
     expect(await offerPluginTakeover(offer)).toBe(false);
-    expect(confirmAction).toHaveBeenCalledTimes(1);
+    expect(ask).toHaveBeenCalledTimes(1);
   });
 
-  it("does nothing without the plugin or without control, and not twice at once", async () => {
+  it("does nothing without the plugin or without control", async () => {
     const { offer } = setup();
     setRunningCommunityPlugins([]);
     expect(await offerPluginTakeover(offer)).toBe(false);
     setRunningCommunityPlugins(["p"]);
     setCommunityPluginControl(null);
     expect(await offerPluginTakeover(offer)).toBe(false);
-    setCommunityPluginControl({ setEnabled: async () => {} });
-    // the keyed `confirmAction` answers a call made while its dialog is open `false`
-    confirmAction.mockReset();
-    confirmAction.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    const results = await Promise.all([offerPluginTakeover(offer), offerPluginTakeover(offer)]);
-    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("a repeat while the dialog is open asks nothing and does not mark the question asked; a rejected first asks again next time", async () => {
+    const { offer, setEnabled } = setup();
+    let fail!: (e: unknown) => void;
+    ask.mockImplementationOnce(() => new Promise<boolean>((_, reject) => (fail = reject)));
+    const first = offerPluginTakeover(offer);
+    expect(await offerPluginTakeover(offer)).toBe(false);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(offer.askedKey)).toBeNull();
+    fail(new Error("dialog failed"));
+    await expect(first).rejects.toThrow("dialog failed");
+    expect(localStorage.getItem(offer.askedKey)).toBeNull();
+    // the next offer asks again
+    expect(await offerPluginTakeover(offer)).toBe(true);
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(setEnabled).toHaveBeenCalledTimes(1);
   });
 
   it("reports a plugin that could not be turned off", async () => {

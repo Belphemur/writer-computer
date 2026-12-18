@@ -268,6 +268,7 @@ pub fn set_signing(root: &Path, on: bool) -> std::result::Result<(), String> {
 }
 
 /// Whether a commit in this vault runs a signer (the budget of a commit then needs room for it).
+/// A repository that cannot be opened answers `false`: no commit is made there at all.
 pub fn signs_commits(root: &Path) -> bool {
     Repo::open(root)
         .ok()

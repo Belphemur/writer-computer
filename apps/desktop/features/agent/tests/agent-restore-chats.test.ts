@@ -262,4 +262,36 @@ describe("agent chats in the editor session file", () => {
     await saveAgentChats(ROOT, { chats: [], activeChatId: null });
     expect(invoke).not.toHaveBeenCalled();
   });
+
+  it("a chat opened by a click while the restore reads its notes keeps its tab and is filled", async () => {
+    const notes = { y: noteMarkdown("y", "restored", null), x: noteMarkdown("x", "clicked", null) };
+    const gates: Record<string, () => void> = {};
+    const held = (id: keyof typeof notes) =>
+      new Promise<void>((resolve) => {
+        gates[id] = resolve;
+      });
+    const waits = { y: held("y"), x: held("x") };
+    const history = {
+      load: vi.fn(async (chatId: keyof typeof notes) => {
+        await waits[chatId];
+        return { summary: summaryOf(chatId), markdown: notes[chatId] };
+      }),
+      save: vi.fn(async (a: { chatId: string }) => summaryOf(a.chatId)),
+      list: vi.fn(async () => []),
+    } as unknown as ChatHistoryClient;
+    const io = fakeIo({ chats: [{ chatId: "y", sessionId: null }], activeChatId: "y" });
+    configureChatPersistenceForTests({ history, delayMs: 2, chatsIo: io.io });
+    const restoring = get().restoreChats(ROOT);
+    await vi.waitFor(() => expect(history.load).toHaveBeenCalledWith("y"));
+    const opening = get().openSavedChat("x");
+    expect(get().chats.x?.opening).toBe(true);
+    gates.y!();
+    await restoring;
+    expect(get().chats.x?.opening).toBe(true);
+    gates.x!();
+    await opening;
+    expect(get().chats.x?.opening).toBeUndefined();
+    expect(get().chats.x?.turns.length).toBeGreaterThan(0);
+    expect(get().activeChatId).toBe("x");
+  });
 });

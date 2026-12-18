@@ -106,6 +106,7 @@ fn finished(root: &Path, files: &[&str]) -> TurnFinished {
     TurnFinished {
         root: root.to_path_buf(),
         chat_id: "chat-1".into(),
+        turn: 1,
         turn_id: Some("turn-1".into()),
         title: Some("Tidy the plan".into()),
         backend: "claude".into(),
@@ -526,7 +527,7 @@ fn a_commit_stuck_on_the_signer_does_not_hold_the_start_of_a_turn_up() {
     let _ = committing.join();
 }
 
-/// The budget of the save before a turn is spent waiting for the repository: no signer is started
+/// The budget of the save before a turn is below the floor a signer needs: no signer is started
 /// with the crumbs, and no "signing failed" is recorded (no hold of the next commits).
 #[test]
 fn a_budget_spent_on_the_lock_starts_no_signer_and_records_no_signing_failure() {
@@ -540,23 +541,14 @@ fn a_budget_spent_on_the_lock_starts_no_signer_and_records_no_signing_failure() 
     let vaults = runtime::vaults(app.handle()).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
-    let budget = Duration::from_millis(2300);
-    let lock = vaults.write_lock(&root);
-    let holder = {
-        let lock = lock.clone();
-        std::thread::spawn(move || {
-            let _held = lock.lock();
-            std::thread::sleep(budget - Duration::from_millis(100));
-        })
-    };
-    std::thread::sleep(Duration::from_millis(50));
+    // less than the floor a signer needs, with no waiting at all: nothing here is timed
+    let budget = Duration::from_millis(500);
     let saved = runtime::commit_user_with(
         app.handle(),
         "main",
         crate::git::ChatNotes::Hold,
         Some(budget),
     );
-    holder.join().unwrap();
     assert!(saved.is_err(), "the save did not run");
     assert!(!matches!(saved, Err(crate::git::Error::Signing { .. })));
     assert!(pids_of(&pids).is_empty(), "no signer was started");
@@ -575,23 +567,14 @@ fn a_save_with_little_budget_left_still_commits_when_nothing_signs() {
     let vaults = runtime::vaults(app.handle()).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
-    let budget = Duration::from_millis(2300);
-    let lock = vaults.write_lock(&root);
-    let holder = {
-        let lock = lock.clone();
-        std::thread::spawn(move || {
-            let _held = lock.lock();
-            std::thread::sleep(budget - Duration::from_millis(100));
-        })
-    };
-    std::thread::sleep(Duration::from_millis(50));
+    // less than the floor a signer needs, with no waiting at all: nothing here is timed
+    let budget = Duration::from_millis(500);
     let saved = runtime::commit_user_with(
         app.handle(),
         "main",
         crate::git::ChatNotes::Hold,
         Some(budget),
     );
-    holder.join().unwrap();
     assert!(matches!(saved, Ok(true)), "{saved:?}");
 }
 
@@ -777,13 +760,17 @@ fn ask(app: &tauri::App<MockRuntime>, root: &Path, chat: &str, path: &str) -> Op
 }
 
 fn start_turn(app: &tauri::App<MockRuntime>, root: &Path, chat: &str) {
+    start_turn_n(app, root, chat, 1);
+}
+
+fn start_turn_n(app: &tauri::App<MockRuntime>, root: &Path, chat: &str, turn: u64) {
     emit_point(
         app,
         &TURN_STARTED_POINT,
         &TurnStarted {
             root: root.to_path_buf(),
             chat_id: chat.into(),
-            turn: 1,
+            turn,
         },
     );
 }
@@ -2186,4 +2173,47 @@ fn git_creates_no_ignore_block_for_a_vault_it_has_not_set_up() {
     );
     runtime::sync_ignore_lines(app.handle(), &vaults, "main");
     assert_eq!(ignore_text(&root), "mine\n");
+}
+
+/// A finish of turn 1 that comes after turn 2 started (a stopped turn's deferred finish) leaves
+/// turn 2's baseline and its running mark.
+#[test]
+fn a_late_finish_of_an_older_turn_leaves_the_newer_turns_start() {
+    let app = app_with(vec![&Git], &[]);
+    let (_dir, root) = baseline_vault(&app);
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    start_turn_n(&app, &root, "chat-1", 1);
+    start_turn_n(&app, &root, "chat-1", 2);
+    emit_point(
+        &app,
+        &TURN_FINISHED_POINT,
+        &TurnFinished {
+            turn: 1,
+            ..finished(&root, &[])
+        },
+    );
+    assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_some());
+    assert!(vaults.turn_running("main"), "turn 2 is still running");
+    // its own finish ends it
+    emit_point(
+        &app,
+        &TURN_FINISHED_POINT,
+        &TurnFinished {
+            turn: 2,
+            ..finished(&root, &[])
+        },
+    );
+    assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_none());
+    assert!(!vaults.turn_running("main"));
+}
+
+/// A start hook of turn 1 that comes late, after turn 2's, overwrites nothing of turn 2.
+#[test]
+fn a_late_start_of_an_older_turn_overwrites_nothing_of_the_newer_one() {
+    let app = app_with(vec![&Git], &[]);
+    let (_dir, root) = baseline_vault(&app);
+    start_turn_n(&app, &root, "chat-1", 2);
+    start_turn_n(&app, &root, "chat-1", 1);
+    assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_some());
+    assert!(ask_turn(&app, &root, "chat-1", 1, "a.md").is_none());
 }

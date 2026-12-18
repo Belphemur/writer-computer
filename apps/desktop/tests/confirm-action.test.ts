@@ -24,12 +24,12 @@ describe("confirmAction", () => {
     h.ask.mockReset();
   });
 
-  it("a repeat while the key is open is not asked: false, one dialog, the first answer acts", async () => {
+  it("a repeat while the key is open is not asked: null, one dialog, the first answer acts", async () => {
     const open = dialogs();
     const first = confirmAction("m", "t", "k");
     const second = confirmAction("m", "t", "k");
     expect(h.ask).toHaveBeenCalledTimes(1);
-    await expect(second).resolves.toBe(false);
+    await expect(second).resolves.toBeNull();
     open[0]!(true);
     await expect(first).resolves.toBe(true);
     // after it settles a new dialog may open

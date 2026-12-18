@@ -618,7 +618,7 @@ export function importAttachmentUrl(
 const pendingDialogs = new Map<string, Promise<unknown>>();
 
 /** The one native dialog per subject: a call made while the dialog of the same `key` is open
- *  is not asked (`repeat`: `false` / `null`, "the user did not say yes") and runs no action, so
+ *  is not asked (`repeat`: `null`, "nobody was asked") and runs no action, so
  *  only the first caller acts on the one answer (`writer-dialogs` skill, rule 1). A native dialog
  *  cannot be closed by code, so a repeat must never stack, and must never act twice. */
 function onePerKey<T>(key: string, open: () => Promise<T>, repeat: T): Promise<T> {
@@ -631,8 +631,12 @@ function onePerKey<T>(key: string, open: () => Promise<T>, repeat: T): Promise<T
 /** Native yes/no confirmation. Resolves to whether the user accepted. `key` names the subject
  *  (`close-chat:<id>`, `delete-secret:<name>`): name the whole subject the answer depends on. While
  *  one is open, the same key opens no second and the repeat answers `false`. */
-export function confirmAction(message: string, title: string, key: string): Promise<boolean> {
-  return onePerKey(key, () => ask(message, { title, kind: "warning" }), false);
+export function confirmAction(
+  message: string,
+  title: string,
+  key: string,
+): Promise<boolean | null> {
+  return onePerKey<boolean | null>(key, () => ask(message, { title, kind: "warning" }), null);
 }
 
 /** Native "open" picker for one file or folder; `null` when the user cancels. One per `key`; a repeat gets `null`. */

@@ -98,6 +98,16 @@ export function recordSend(note: NoteState, msg: SentMessage): NoteState {
   return { ...note, messages: [...note.messages, userNoteMessage(msg)], pending: [] };
 }
 
+/** The message taken back out of the note: it never went out (its chat was closed while it was
+ *  still starting), so a reopened chat must not show it as sent. */
+export function unrecordSend(note: NoteState, messageId: string): NoteState {
+  return {
+    ...note,
+    messages: note.messages.filter((m) => m.id !== messageId),
+    steers: note.steers?.filter((m) => m.id !== messageId),
+  };
+}
+
 /** A message sent into the running turn: a user message marked `steer`, placed after the
  *  assistant message of the turn it cut short (the events in flight close into that one). */
 export function recordSteer(note: NoteState, msg: SentMessage): NoteState {

@@ -721,11 +721,11 @@ export const usePluginsStore = create<PluginsState>((set, get) => {
     requestTrust: async () => {
       let confirmed = false;
       try {
-        confirmed = await confirmAction(
+        confirmed = !!(await confirmAction(
           TRUST_MESSAGE,
           "Turn on community plugins?",
           "community-plugins-trust",
-        );
+        ));
       } catch (e) {
         // A failed dialog must not look like a dead button.
         console.error("[plugins] trust confirmation failed:", e);

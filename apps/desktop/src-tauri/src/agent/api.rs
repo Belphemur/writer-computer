@@ -72,6 +72,10 @@ pub struct FileChange {
 pub struct TurnFinished {
     pub root: PathBuf,
     pub chat_id: String,
+    /// The chat's turn sequence number of the turn that ended ([`TurnStarted::turn`]). A finish
+    /// can arrive late (after a Stop, behind a start hook that overran), when the chat already
+    /// runs a newer turn: a contributor drops only what it recorded for this turn or an older one.
+    pub turn: u64,
     /// The agent's id of the turn (`TurnChangesSummary.turn_id`): unique per app run, `None` for a
     /// turn that changed no file. A contributor that records its own work for the turn (the Git
     /// history's `Writer-Turn`) uses it, so a Changes card finds it again.

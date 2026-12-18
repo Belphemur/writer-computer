@@ -42,7 +42,7 @@ import {
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
-import { reduceEvent } from "@features/agent/web/lib/reduce";
+import { canStop, reduceEvent } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   configureAgentRuntimeForTests,
@@ -672,6 +672,89 @@ describe("Stop that finds nothing to stop", () => {
     }
   });
 
+  it("a Stop during a steer's awaits sends no steer and marks its card undelivered", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    const steer = vi.spyOn(mock, "steer").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("first");
+    useAgentStore.setState((st) => {
+      const c = st.chats[st.activeChatId!]!;
+      return { chats: { ...st.chats, [c.chatId]: { ...c, state: "running" } } };
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    configureRefIoForTests({
+      exists: async () => {
+        await held;
+        return false;
+      },
+      findByName: async () => [],
+    } as never);
+    try {
+      const steering = get().sendMessage("go left @docs/x.md", { steer: true });
+      await vi.waitFor(() =>
+        expect(chat().turns.some((t) => t.blocks.some((b) => b.kind === "steer"))).toBe(true),
+      );
+      await get().stop();
+      release();
+      await steering;
+      expect(steer).not.toHaveBeenCalled();
+      const card = chat()
+        .turns.flatMap((t) => t.blocks)
+        .find((b) => b.kind === "steer") as { undelivered?: boolean } | undefined;
+      expect(card?.undelivered).toBe(true);
+    } finally {
+      configureRefIoForTests(null);
+    }
+  });
+
+  it("a Stop the backend rejects on a turn that has events keeps the chat stoppable", async () => {
+    await lostMessage(async () => {
+      throw new Error("backend gone");
+    });
+    useAgentStore.setState((s) => {
+      const c = s.chats[s.activeChatId!]!;
+      const turns = c.turns.slice();
+      turns[0] = {
+        ...turns[0]!,
+        blocks: [{ kind: "text", id: "b", text: "partial", streaming: false } as never],
+      };
+      return { chats: { ...s.chats, [c.chatId]: { ...c, turns } } };
+    });
+    await get().stop();
+    expect(chat().error?.message).toMatch(/backend gone/);
+    expect(canStop(chat())).toBe(true);
+  });
+
+  it("a chat closed while its send was still starting is saved without the message that never went out", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      return { chatId: "x", sessionId: "s" };
+    });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("never sent text");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    get().closeChat(get().activeChatId!);
+    release();
+    await sending;
+    await new Promise((r) => setTimeout(r, 30));
+    const written = saves.map((x) => x.markdown).join("\n");
+    expect(written).not.toContain("never sent text");
+  });
+
   it("a turn that got backend events only leaves Stopping", async () => {
     await lostMessage(async () => false);
     useAgentStore.setState((s) => {
@@ -803,16 +886,22 @@ describe("openSavedChat", () => {
     expect(client.load).toHaveBeenCalledTimes(2);
   });
 
-  it("a note opened by its path needs no lookup when the vault list knows it", async () => {
+  it("a note opened by its path is resolved by the index, whatever the vault list holds", async () => {
     const { client } = fakeHistory();
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
     useChatFamilyStore.getState().adopt(SUMMARY);
     hoisted.invoke.mockClear();
+    hoisted.invoke.mockImplementation(async (cmd: string) =>
+      cmd.includes("agent_chat_by_path") ? { chatId: "saved-1" } : undefined,
+    );
     get().openPane();
     await agentChatsService.openChatNote(SUMMARY.path);
     expect(get().activeChatId).toBe("saved-1");
-    expect(hoisted.invoke.mock.calls.some(([cmd]) => cmd === "agent_chat_by_path")).toBe(false);
+    expect(hoisted.invoke.mock.calls.some(([cmd]) => cmd.includes("agent_chat_by_path"))).toBe(
+      true,
+    );
+    hoisted.invoke.mockImplementation(async () => undefined);
   });
 
   it("keeps an empty tab that is waiting for its branch summary", async () => {
@@ -1108,6 +1197,35 @@ describe("history and project home in the pane", () => {
     expect(container.querySelectorAll("[data-agent-user-turn]")).toHaveLength(2);
     expect(container.textContent).toContain("the answer");
     expect(container.textContent).toContain("[[Plan]], #client");
+  });
+
+  it("choosing a chat moves focus into the pane before its note is read", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    hoisted.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plugin:agent|agent_list_chats") return [SUMMARY];
+      if (cmd === "plugin:agent|agent_load_chat") {
+        await held;
+        return { summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) };
+      }
+      return undefined;
+    });
+    act(() => get().openPane());
+    act(() => get().setView("history"));
+    await act(async () => root.render(<AgentPane />));
+    await flush(10);
+    const row = [...container.querySelectorAll<HTMLElement>("button")].find((b) =>
+      b.textContent?.includes("Plan the review"),
+    )!;
+    row.focus();
+    await act(async () => row.click());
+    await flush(10);
+    expect(get().chats["saved-1"]?.opening).toBe(true);
+    const pane = container.querySelector("[data-agent-pane]")!;
+    expect(pane.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+    release();
+    await flush(20);
   });
 
   it("the header History button switches to the history view", async () => {

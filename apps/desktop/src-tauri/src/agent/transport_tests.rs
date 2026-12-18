@@ -2041,3 +2041,72 @@ fn a_turn_whose_respawn_has_no_room_is_finished_once() {
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(finished.load(Ordering::SeqCst), 1);
 }
+
+/// Stop, then a new message that is flushed and whose turn is over before A's hook returns: A
+/// emits no second finish (one start, one finish).
+#[test]
+fn a_stopped_message_whose_replacement_already_finished_adds_no_second_finish() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("A")));
+    entered.recv().unwrap();
+    a.cancel();
+    a.send(Outgoing::text("C")).unwrap();
+    wait_for("C was written", || sent(&fa) == ["C".to_string()]);
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    // C's turn is over before A's hook returns (its finish waits for that hook, bounded)
+    std::thread::sleep(Duration::from_millis(150));
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    wait_for("C finished", || finished.load(Ordering::SeqCst) >= 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        1,
+        "A adds no second finish"
+    );
+}
+
+/// A finish names the turn it ends (the chat's turn sequence the start announced).
+#[test]
+fn a_finish_names_the_turn_the_start_announced() {
+    use super::api;
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let seen = Arc::new(Mutex::new(Vec::<(&'static str, u64)>::new()));
+    let (s, c) = (Arc::clone(&seen), a.chat_id.clone());
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "t-started", move |t| {
+            if t.chat_id == c {
+                s.lock().push(("started", t.turn));
+            }
+        });
+    let (s, c) = (Arc::clone(&seen), a.chat_id.clone());
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_FINISHED, "t-finished", move |t| {
+            if t.chat_id == c {
+                s.lock().push(("finished", t.turn));
+            }
+        });
+    for n in 1..=2u64 {
+        a.send(Outgoing::text("m")).unwrap();
+        wait_for("written", || sent(&fa).len() as u64 == n);
+        fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+        wait_for("finished", || seen.lock().len() as u64 == 2 * n);
+    }
+    assert_eq!(
+        *seen.lock(),
+        vec![
+            ("started", 1),
+            ("finished", 1),
+            ("started", 2),
+            ("finished", 2)
+        ]
+    );
+}
