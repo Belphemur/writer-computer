@@ -67,6 +67,8 @@ Take the feedback, determine what is valid, and update the worksheet. Iterate un
 
 ## Step 5: Implement
 
+Read and apply `.agents/skills/engineering-philosophy/SKILL.md` (DRY > SOLID > KISS, in that order) before writing code, every time: search for the existing code first, one source of truth, registries over per-case branches.
+
 Re-read the spec and worksheet. Implement in small validated steps. Run targeted tests as you go.
 
 - Follow the [Engineering Guardrails](../../CLAUDE.md#engineering-guardrails)
@@ -78,6 +80,8 @@ Re-read the spec and worksheet. Implement in small validated steps. Run targeted
 If you encounter adjacent issues not part of the current task (code quality problems, missing docs, potential bugs), add them as new TODOs. Do not scope-creep the current task. The exception is fixing clearly wrong docs — do that immediately.
 
 ## Step 6: Implementation Review
+
+The review enforces `.agents/skills/engineering-philosophy/SKILL.md`. Every duplication, second source of truth or per-case branch it finds is fixed in the fix pass; it is never deferred to `TODOS.md`.
 
 Run an implementation review using the personas and process in [`agent-review.md`](./agent-review.md). As with plan review, each reviewer must have fresh context — spawn separate sub-agents, do not self-review.
 
