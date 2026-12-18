@@ -22,12 +22,13 @@
 //! At the end every such process is looked at again, killed and the table looked at again, until
 //! two looks in a row find none and none could not be made. What it can miss: a daemon that
 //! cleared its environment, closed its pipes and double-forked between two polls (about 2 ms) of a
-//! live run, or past a poll's budget. Bubblewrap needs none of this (its PID namespace ends with
+//! live run, or past a poll's budget; one that kept the run's pipe only above stderr; and, in a
+//! head-only run (no pipe signal), one that also cleared its environment. Bubblewrap needs none of this (its PID namespace ends with
 //! the run); Landlock alone on Linux gets the group kill only.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use crate::ipc::peer::{Info, Look, Processes};
+use crate::ipc::peer::{Info, Look, Pin, Processes};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,11 +44,11 @@ const SWEEP_LIMIT: Duration = Duration::from_secs(3);
 /// the end's full table walk.
 const POLL_LOOKUPS: usize = 256;
 
-/// The pipe signal counts only a process that holds the run's pipe as its stdout or stderr. macOS
-/// has no atomic close-on-exec pipe: a process forked by another thread between our `pipe()` and
-/// its `fcntl` (another run, a test, any spawn) holds the write end on a higher descriptor for
-/// good, and is no one's of this run to kill.
-const STDERR_FD: i32 = 2;
+/// The pipe signal counts only a process that holds the run's pipe on descriptor 0 to 2 (stdin,
+/// stdout, stderr; the last one it counts). macOS has no atomic close-on-exec pipe: a process
+/// forked by another thread between our `pipe()` and its `fcntl` (another run, a test, any spawn)
+/// holds the write end on a higher descriptor for good, and is no one's of this run to kill.
+const LAST_STD_FD: i32 = 2;
 
 /// How many clean looks in a row end a sweep: one look can have missed a process that was
 /// between two states, a second one a little later says it is stable.
@@ -66,13 +67,14 @@ pub struct Sweep {
     /// The run's first process and its start time, until it is reaped (its pid is another
     /// process's after that).
     leader: Option<(u32, u64)>,
-    /// The write ends of the run's output pipes, as the kernel numbers them.
-    writers: Vec<u64>,
-    /// Our own copies of the read ends, kept open until the sweep is over: the kernel gives the
-    /// number of a pipe that is closed to the next pipe anyone makes, so once nothing of ours held
-    /// the run's pipes, `writers` would name some other process's new pipe and the sweep would
-    /// kill whoever held it.
-    _held: Vec<Box<dyn std::any::Any + Send>>,
+    /// The write ends of the run's output pipes, as the kernel numbers them, each with our own
+    /// copy of the read end kept open until the sweep is over: the kernel gives the number of a
+    /// pipe that is closed to the next pipe anyone makes, so without the copy the number would
+    /// name some other process's new pipe and the sweep would kill whoever held it.
+    pins: Vec<Pin>,
+    /// An output pipe that was passed in could not be pinned: that signal was never used, so the
+    /// end cannot say it ended everything ([`Sweep::finish`] returns `false`).
+    blind: bool,
     done: bool,
     unswept: Option<Unswept>,
     /// Where the next poll goes on among the processes seen.
@@ -105,22 +107,21 @@ impl Sweep {
             Look::Found(i) => Some((leader, i.start)),
             _ => None,
         };
-        let mut writers = Vec::new();
-        let mut held = Vec::new();
+        let mut pins = Vec::new();
+        let mut blind = false;
         for fd in outputs {
-            if let Some(peer) = procs.pipe_peer(*fd) {
-                // (a pipe that cannot be held is not trusted: its number may name another's)
-                if let Some(copy) = procs.hold_pipe(*fd) {
-                    writers.push(peer);
-                    held.push(copy);
-                }
+            match procs.pin_pipe(*fd) {
+                Look::Found(pin) => pins.push(pin),
+                // (the write end is closed already: no process holds it, nothing to look for)
+                Look::Gone => {}
+                Look::Failed => blind = true,
             }
         }
         Sweep {
             uid: procs.uid(),
             me: std::process::id(),
-            writers,
-            _held: held,
+            pins,
+            blind,
             procs,
             mark,
             seen: HashMap::new(),
@@ -271,12 +272,12 @@ impl Sweep {
                 continue;
             }
             let mut is_run = false;
-            if !self.writers.is_empty() {
+            if !self.pins.is_empty() {
                 match procs.pipe_ends(*pid) {
                     Look::Found(ends) => {
-                        is_run = ends
-                            .iter()
-                            .any(|(fd, h)| *fd <= STDERR_FD && self.writers.contains(h));
+                        is_run = ends.iter().any(|(fd, h)| {
+                            *fd <= LAST_STD_FD && self.pins.iter().any(|p| p.peer == *h)
+                        });
                     }
                     Look::Gone => {}
                     Look::Failed => uncertain = true,
@@ -346,8 +347,9 @@ impl Sweep {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        // (a poll that left work undone may have missed a process that went away from its parent)
-        let ended = ended && !self.starved;
+        // (a poll that left work undone may have missed a process that went away from its parent,
+        // and a pipe that could not be pinned was no signal at all)
+        let ended = ended && !self.starved && !self.blind;
         if !ended {
             if let Some(hook) = &self.unswept {
                 hook();
@@ -388,6 +390,16 @@ mod tests {
         immortal: bool,
     }
 
+    /// What the fake says to a pin of a pipe.
+    #[derive(Clone, Default)]
+    enum PinAnswer {
+        #[default]
+        Held,
+        /// The write end is closed already.
+        Closed,
+        Fails,
+    }
+
     /// A fake process table: what the kernel would list, with failures on demand.
     #[derive(Default)]
     struct Table {
@@ -399,6 +411,7 @@ mod tests {
         /// `has_env` fails this many more times.
         env_fails: AtomicUsize,
         calls: AtomicUsize,
+        pin: Mutex<PinAnswer>,
         killed: Mutex<Vec<u32>>,
     }
 
@@ -470,11 +483,12 @@ mod tests {
                 None => Look::Gone,
             }
         }
-        fn pipe_peer(&self, fd: i32) -> Option<u64> {
-            Some(1000 + fd as u64)
-        }
-        fn hold_pipe(&self, _: i32) -> Option<Box<dyn std::any::Any + Send>> {
-            Some(Box::new(()))
+        fn pin_pipe(&self, fd: i32) -> Look<Pin> {
+            match self.pin.lock().unwrap().clone() {
+                PinAnswer::Held => Look::Found(Pin::new(1000 + fd as u64, Box::new(()))),
+                PinAnswer::Closed => Look::Gone,
+                PinAnswer::Fails => Look::Failed,
+            }
         }
         fn has_env(&self, pid: u32, needle: &str) -> Look<bool> {
             if self
@@ -640,8 +654,8 @@ mod tests {
         let mut s = Sweep::new(Arc::new(SystemProcesses), "m".into(), 0, &[fds[0]], None);
         // (nothing to sweep: do not scan the machine's table on drop)
         s.done = true;
-        assert_eq!(s.writers.len(), 1);
-        let writer = s.writers[0];
+        assert_eq!(s.pins.len(), 1);
+        let writer = s.pins[0].peer;
         // (the drain thread is done with its end, and so is the child)
         // SAFETY: the two descriptors made above
         unsafe {
@@ -652,7 +666,10 @@ mod tests {
             let mut f = [0i32; 2];
             // SAFETY: as above
             assert_eq!(unsafe { libc::pipe(f.as_mut_ptr()) }, 0);
-            let seen = procs.pipe_peer(f[0]);
+            let seen = match procs.pin_pipe(f[0]) {
+                Look::Found(pin) => Some(pin.peer),
+                _ => None,
+            };
             // SAFETY: as above
             unsafe {
                 libc::close(f[0]);
@@ -664,6 +681,46 @@ mod tests {
                 "another pipe was given the run's number"
             );
         }
+    }
+
+    /// A pipe that cannot be pinned is a signal never used: the end says so, and the caller is told.
+    #[test]
+    fn a_pipe_that_cannot_be_pinned_is_not_a_clean_sweep() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        *t.pin.lock().unwrap() = PinAnswer::Fails;
+        let (hook, n) = counted();
+        let mut s = sweep(&t, Some(hook));
+        t.procs.lock().unwrap().remove(&10);
+        assert!(!s.finish());
+        assert_eq!(n.load(Ordering::SeqCst), 1, "the caller is told once");
+    }
+
+    /// A write end that is closed already has no holder to find: nothing to look for, not blind.
+    #[test]
+    fn a_pipe_whose_write_end_is_closed_leaves_nothing_to_look_for() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        *t.pin.lock().unwrap() = PinAnswer::Closed;
+        let (hook, n) = counted();
+        let mut s = sweep(&t, Some(hook));
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.pins.is_empty());
+        assert!(s.finish());
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    /// A head-only run passes no output pipes by design: not blind.
+    #[test]
+    fn a_run_without_output_pipes_is_not_blind() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        *t.pin.lock().unwrap() = PinAnswer::Fails;
+        let mut s = Sweep::new(t.clone(), MARK.into(), 10, &[], None);
+        s.me = ME;
+        s.limit = Duration::from_millis(150);
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.finish());
     }
 
     /// A pid reused by an unrelated process is not followed: its children are not adopted.

@@ -613,6 +613,18 @@ mod tests {
         assert_daemon_gone(&log);
     }
 
+    /// A daemon with no mark (`env -i`) that keeps the run's stdout is found by that pipe alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_daemon_without_the_mark_that_keeps_stdout_is_gone_when_the_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = with_daemon(&log, "echo hi").replacen("perl", "env -i /usr/bin/perl", 1);
+        let f = finished(&script, 20_000, Keep::Ends, 64, true);
+        assert_eq!(f.output.stdout, "hi\n");
+        assert_daemon_gone(&log);
+    }
+
     /// The other ways a run ends: the timeout, and a Stop (the chat's token, which a dropped
     /// call and the chat's close fire too).
     #[cfg(target_os = "macos")]
