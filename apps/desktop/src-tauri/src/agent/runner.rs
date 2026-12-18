@@ -556,7 +556,10 @@ struct Inner {
     owed_turn: u64,
     /// The chat's turn sequence: advanced every time a message starts a turn of the CLI
     /// (`flush_queue`), also one that no `agent.turn-started` announces (a message queued during a
-    /// turn). A contributor of `agent.turn-baseline` answers only for the turn it recorded.
+    /// turn). A contributor of `agent.turn-baseline` answers only for the turn it recorded. It
+    /// starts at the session's own base (`next_turn_seq_base`), so a later session of the chat
+    /// never reuses a number an earlier one gave out: whoever compares them per chat (the Git
+    /// cadence) can tell a late finish of the old session from the new session's turn.
     turn_seq: u64,
     queue: VecDeque<Outgoing>,
     inflight: Vec<Outgoing>,
@@ -693,6 +696,34 @@ pub(crate) struct RecheckTarget {
     pub cwd: PathBuf,
     pub root: PathBuf,
     pub label: String,
+}
+
+/// Turn numbers of one session are `base + 1, base + 2, ...`; this many per session, so the
+/// numbers of every session of the process are disjoint and grow with the session's creation.
+const TURNS_PER_SESSION_BITS: u32 = 32;
+
+/// The base of a new session's turn sequence: one step of a process-wide counter, so a session
+/// created later always numbers its turns above every turn of the sessions before it (the first
+/// one of the process counts from 1).
+fn next_turn_seq_base() -> u64 {
+    static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << TURNS_PER_SESSION_BITS
+}
+
+/// A restart an exit asks for (`Session::settle_exit`), run by `Session::respawn`.
+pub(super) struct Respawn {
+    pub(super) replay: Vec<Outgoing>,
+    pub(super) replaced_from: Option<String>,
+    pub(super) user_reload: bool,
+    /// The chat's Stops when the process ended: a Stop after it voids what the restart replays.
+    pub(super) stops_at_exit: u64,
+}
+
+/// A turn's number within its session (1 for the first), the base taken off: for tests that read
+/// the numbers a session gives out.
+#[cfg(test)]
+pub(super) fn turn_in_session(turn: u64) -> u64 {
+    turn & ((1 << TURNS_PER_SESSION_BITS) - 1)
 }
 
 pub struct Session {
@@ -883,7 +914,7 @@ impl Session {
                 sub_models: SubModels::default(),
                 turn_starting: false,
                 announced: false,
-                turn_seq: 0,
+                turn_seq: next_turn_seq_base(),
                 owed_turn: 0,
                 queue: VecDeque::new(),
                 inflight: Vec::new(),
@@ -2421,6 +2452,24 @@ impl Session {
     }
 
     fn on_exit(self: &Arc<Self>, gen: u64, ended: Ended) {
+        if let Some(Respawn {
+            replay,
+            replaced_from,
+            user_reload,
+            stops_at_exit,
+        }) = self.settle_exit(gen, ended)
+        {
+            let me = Arc::clone(self);
+            self.spawn_helper("agent-respawn", move |_| {
+                me.respawn(replay, replaced_from, user_reload, stops_at_exit)
+            });
+        }
+    }
+
+    /// What the end of the process of generation `gen` settles (the state, the events, the turn's
+    /// finish), and the restart it asks for, if any: the caller runs it. (`pub(super)`: the
+    /// transport tests drive the gap between an exit and its respawn.)
+    pub(super) fn settle_exit(self: &Arc<Self>, gen: u64, ended: Ended) -> Option<Respawn> {
         let Ended {
             code,
             signal,
@@ -2437,7 +2486,7 @@ impl Session {
         {
             let mut g = self.inner.lock();
             if g.live_gen != Some(gen) {
-                return;
+                return None;
             }
             had_turn = g.turn_active || g.background_open;
             stops_at_exit = g.stops;
@@ -2534,6 +2583,9 @@ impl Session {
                             std::mem::replace(&mut g.session_id, uuid::Uuid::new_v4().to_string());
                         g.resume_next = false;
                         let replay = std::mem::take(&mut g.inflight);
+                        // the turn this process was under is owed its finish, as when it dies
+                        // mid-turn: the replay's flush, a Stop or the end of the respawn pays it
+                        g.announced |= g.turn_active;
                         g.turn_active = false;
                         log::info!(target: "agent", "agent: resume found no conversation, starting a new session");
                         self.set_state(&mut g, AgentSessionState::Starting, "on_exit");
@@ -2614,12 +2666,12 @@ impl Session {
             self.push_session_changes();
         }
         self.place_freed();
-        if let Some((replay, replaced_from)) = respawn {
-            let me = Arc::clone(self);
-            self.spawn_helper("agent-respawn", move |_| {
-                me.respawn(replay, replaced_from, user_reload, stops_at_exit)
-            });
-        }
+        respawn.map(|(replay, replaced_from)| Respawn {
+            replay,
+            replaced_from,
+            user_reload,
+            stops_at_exit,
+        })
     }
 
     /// (`pub(super)`: the transport tests drive the gap between an exit and this start.)

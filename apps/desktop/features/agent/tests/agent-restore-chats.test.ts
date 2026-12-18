@@ -9,7 +9,12 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 
 import { invoke } from "@tauri-apps/api/core";
 import { loadAgentChats, saveAgentChats } from "@/lib/session";
-import { buildNote, newNoteState, recordSend } from "@features/agent/web/lib/chat-persist";
+import {
+  buildNote,
+  markDelivered,
+  newNoteState,
+  recordSend,
+} from "@features/agent/web/lib/chat-persist";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import type { ChatSummary } from "@features/agent/web/lib/events";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
@@ -29,12 +34,15 @@ const get = () => useAgentStore.getState();
 const ROOT = "/vault";
 
 function noteMarkdown(chatId: string, text: string, sessionId: string | null) {
-  const note = recordSend(newNoteState(chatId, null, 0), {
-    messageId: `${chatId}-u`,
-    text,
-    context: [],
-    ts: 1,
-  });
+  const note = markDelivered(
+    recordSend(newNoteState(chatId, null, 0), {
+      messageId: `${chatId}-u`,
+      text,
+      context: [],
+      ts: 1,
+    }),
+    `${chatId}-u`,
+  );
   return buildNote(
     { chatId, title: text, projectPath: null, session: null, resumeSessionId: sessionId },
     note,

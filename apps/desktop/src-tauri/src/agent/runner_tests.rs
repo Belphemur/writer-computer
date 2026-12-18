@@ -3266,6 +3266,39 @@ fn a_command_changed_file_with_a_vouched_baseline_has_a_diff_and_an_undo() {
     h.sessions.points().retract("probe-git");
 }
 
+/// A chat closed and opened again is a new session: its turn numbers continue above the old one's,
+/// never from 1 again. The Git cadence compares numbers per chat, so a finish of the old session
+/// that arrives late (its start hook was slow) must be older than the new session's turn.
+#[test]
+fn a_later_session_of_a_chat_numbers_its_turns_above_the_earlier_ones() {
+    use crate::agent::api;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    let seen: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let (log, mine) = (Arc::clone(&seen), h.root.clone());
+    h.sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "probe-numbers", move |a| {
+            if a.root == mine {
+                log.lock().unwrap().push(a.turn);
+            }
+        });
+    h.start(CHAT);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.sessions.close("w", CHAT).unwrap();
+    h.start(CHAT);
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let numbers = seen.lock().unwrap().clone();
+    assert_eq!(numbers.len(), 2, "{numbers:?}");
+    assert!(
+        numbers[1] > numbers[0],
+        "the new session reused a number: {numbers:?}"
+    );
+    h.sessions.points().retract("probe-numbers");
+}
+
 /// A message queued during a turn starts a turn that no `agent.turn-started` announces: the
 /// baseline recorded for the first turn must not answer for the second (it would diff, and Undo
 /// would wipe, what the first turn did). The question carries the chat's turn sequence, which the
@@ -3330,10 +3363,11 @@ fn a_queued_second_turn_is_a_new_turn_for_the_baseline_question() {
     }) else {
         unreachable!()
     };
-    assert_eq!(*started.lock().unwrap(), vec![1], "one announced start");
+    let first = started.lock().unwrap()[0];
+    assert_eq!(*started.lock().unwrap(), vec![first], "one announced start");
     assert_eq!(
         *asked.lock().unwrap(),
-        vec![2],
+        vec![first + 1],
         "asked about the second turn"
     );
     assert!(live.files[0].no_diff, "listed without a diff, as before");

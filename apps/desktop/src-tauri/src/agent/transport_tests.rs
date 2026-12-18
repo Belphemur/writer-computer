@@ -2083,7 +2083,8 @@ fn a_finish_names_the_turn_the_start_announced() {
         .points()
         .extend_raw(&api::TURN_STARTED, "t-started", move |t| {
             if t.chat_id == c {
-                s.lock().push(("started", t.turn));
+                s.lock()
+                    .push(("started", super::runner::turn_in_session(t.turn)));
             }
         });
     let (s, c) = (Arc::clone(&seen), a.chat_id.clone());
@@ -2091,7 +2092,8 @@ fn a_finish_names_the_turn_the_start_announced() {
         .points()
         .extend_raw(&api::TURN_FINISHED, "t-finished", move |t| {
             if t.chat_id == c {
-                s.lock().push(("finished", t.turn));
+                s.lock()
+                    .push(("finished", super::runner::turn_in_session(t.turn)));
             }
         });
     for n in 1..=2u64 {
@@ -2123,7 +2125,8 @@ fn record_turn_numbers(
         .points()
         .extend_raw(&api::TURN_STARTED, "n-started", move |t| {
             if t.chat_id == c {
-                s.lock().push(("started", t.turn));
+                s.lock()
+                    .push(("started", super::runner::turn_in_session(t.turn)));
             }
         });
     let (s, c) = (Arc::clone(&seen), chat_id.to_string());
@@ -2131,7 +2134,8 @@ fn record_turn_numbers(
         .points()
         .extend_raw(&api::TURN_FINISHED, "n-finished", move |t| {
             if t.chat_id == c {
-                s.lock().push(("finished", t.turn));
+                s.lock()
+                    .push(("finished", super::runner::turn_in_session(t.turn)));
             }
         });
     seen
@@ -2172,20 +2176,71 @@ fn a_send_refused_for_a_closed_chat_finishes_the_turn_it_announced_by_number() {
 }
 
 /// Stop lands after the process died under a turn and before the respawn queues the replay: the
-/// stopped message is not sent again, and one a Stop did not touch is.
+/// stopped message is not sent again, and one a Stop did not touch is. The exit goes through
+/// `settle_exit`, which decides what the respawn replays.
 #[test]
 fn a_stop_between_an_exit_and_its_respawn_voids_the_replay() {
     let w = Window::new(2.0);
     let (a, fa) = w.chat(1);
-    let stops_at_exit = 0;
+    a.send(Outgoing::text("stopped")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["stopped".to_string()]);
+    // the process died before it took the message: the exit replays it
+    let restart = a
+        .settle_exit(fa.gen.load(Ordering::SeqCst), killed(false))
+        .unwrap();
+    assert_eq!(restart.replay.len(), 1);
     a.cancel();
-    a.respawn(vec![Outgoing::text("stopped")], None, false, stops_at_exit);
+    run_respawn(&a, restart);
     std::thread::sleep(Duration::from_millis(100));
-    assert!(sent(&fa).is_empty(), "the stopped message went out again");
+    assert_eq!(sent(&fa).len(), 1, "the stopped message went out again");
 
     let (b, fb) = w.chat(2);
-    b.respawn(vec![Outgoing::text("kept")], None, false, 0);
+    b.send(Outgoing::text("kept")).unwrap();
+    wait_for("it was written", || sent(&fb) == ["kept".to_string()]);
+    let restart = b
+        .settle_exit(fb.gen.load(Ordering::SeqCst), killed(false))
+        .unwrap();
+    run_respawn(&b, restart);
     wait_for("the replay is written", || {
-        sent(&fb) == ["kept".to_string()]
+        sent(&fb) == ["kept".to_string(), "kept".to_string()]
     });
+}
+
+/// The same Stop when the exit is "this conversation is unknown" (a resume that found nothing):
+/// the turn the replay would have run is finished once, by the Stop's respawn, not left to Git as
+/// running.
+#[test]
+fn a_stop_after_a_resume_that_found_no_conversation_finishes_its_turn_once() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (_started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    // a session the CLI is asked to resume
+    a.rebind("55555555-5555-4555-8555-555555555555".into());
+    a.send(Outgoing::text("hello")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+    let restart = a
+        .settle_exit(fa.gen.load(Ordering::SeqCst), killed(true))
+        .unwrap();
+    assert!(
+        restart.replaced_from.is_some(),
+        "a new session replaces the unknown one"
+    );
+    a.cancel();
+    run_respawn(&a, restart);
+    wait_for("the turn finished", || finished.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(finished.load(Ordering::SeqCst), 1, "once");
+    assert_eq!(sent(&fa).len(), 1, "the stopped message went out again");
+}
+
+fn killed(session_unknown: bool) -> Ended {
+    Ended {
+        code: Some(1),
+        signal: None,
+        session_unknown,
+    }
+}
+
+fn run_respawn(session: &Arc<Session>, r: super::runner::Respawn) {
+    session.respawn(r.replay, r.replaced_from, r.user_reload, r.stops_at_exit);
 }

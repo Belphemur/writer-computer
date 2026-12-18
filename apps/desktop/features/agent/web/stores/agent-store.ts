@@ -60,6 +60,7 @@ import {
   noteStateFromDoc,
   recordEvents,
   recordSend,
+  markDelivered,
   unrecordSend,
   recordSteer,
   type NoteState,
@@ -681,9 +682,8 @@ const openingChats = new Map<ChatId, Promise<void>>();
 /** A chat's Stops so far: a send that began before one never goes out after it (`deliver`). */
 const stopEpoch = new Map<ChatId, number>();
 /** The messages of the sends the backend has not taken yet, by chat (a Cmd+Enter can start a second
- *  steer while the first still resolves its references). No save of the note carries them
- *  (`scheduleSave`), so a chat closed meanwhile is on disk without them, and the one that settles
- *  (`settleUnsent`) schedules the save that adds its own. */
+ *  steer while the first still resolves its references): what Stop reads to tell a turn never
+ *  taken. The note carries the same fact on the message itself (`unsent`, `recordSend`). */
 const unsent = new Map<ChatId, Set<string>>();
 
 function markUnsent(chatId: ChatId, messageId: string) {
@@ -884,8 +884,8 @@ function flushOpenChats() {
   void chatRestore.io.save(root, snap);
 }
 
-/** The open-chats snapshot and every chat's pending note, written now. */
-async function flushAgentChats(): Promise<void> {
+/** The open-chats snapshot and every chat's pending note, written now (the window-close flusher). */
+export async function flushAgentChats(): Promise<void> {
   flushOpenChats();
   await Promise.all(
     Object.keys(useAgentStore.getState().chats).map((id) => persistence.saver().flush(id)),
@@ -904,10 +904,8 @@ function scheduleSave(chatId: ChatId) {
     const chat = chats[chatId];
     const note = notes[chatId];
     if (!chat || !note) return null;
-    // a message the backend has not taken is never written: a reopened chat must not show it
-    const sent = [...(unsent.get(chatId) ?? [])].reduce(unrecordSend, note);
-    if (sent.messages.length === 0) return null;
-    return buildNote(chat, sent, Date.now(), chatModels[chatId]?.model);
+    if (note.messages.length === 0) return null;
+    return buildNote(chat, note, Date.now(), chatModels[chatId]?.model);
   });
 }
 
@@ -1185,8 +1183,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
           resuming: { ...s.resuming, [chatId]: !live && resumeSessionId !== null },
         };
       });
-    // (no save yet: the note is written once the backend has the message, `scheduleSave`)
-    if (!opts.queue) markUnsent(chatId, messageId);
+    // the note has it at once, marked `unsent` until the backend takes it
+    if (!opts.queue) {
+      markUnsent(chatId, messageId);
+      scheduleSave(chatId);
+    }
     // one line per await: a send that never reaches the backend is told from the log alone
     const began = performance.now();
     const epoch = stopEpoch.get(chatId) ?? 0;
@@ -1290,6 +1291,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       else await client.send(message);
       lap("backend took the message");
       settleUnsent(chatId, messageId);
+      set((s) =>
+        s.notes[chatId]
+          ? { notes: { ...s.notes, [chatId]: markDelivered(s.notes[chatId]!, messageId) } }
+          : s,
+      );
       scheduleSave(chatId);
       if (tabsBlock !== null && sendText.includes(tabsBlock))
         lastOpenTabsSent.set(chatId, tabsBlock);
@@ -1313,7 +1319,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       );
     } finally {
       settleUnsent(chatId, messageId);
-      // a send that failed or was stopped keeps its message in the note (the pane shows it)
+      // a send that failed or was stopped keeps its message in the note, still marked `unsent`
       if (get().chats[chatId]) scheduleSave(chatId);
     }
   }
@@ -1611,13 +1617,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
       releaseBranchLoad(chatId);
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
       // (a chat that sent a message has a backend session even when no event ever came back)
-      if (hasChatStarted(chat))
+      // (a chat still loading has no turns, yet its send may have started a session)
+      if (hasChatStarted(chat) || chat.opening)
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
           .catch(() => {});
       runtime?.pump.forget(chatId);
       useCardAnswers.getState().forgetChat(chatId);
-      // (what the backend never took is left out of this write: `unsent`, `scheduleSave`)
       void persistence.saver().flush(chatId);
       unsent.delete(chatId);
       set((s) => {
@@ -1976,7 +1982,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!chatId || !chat || isBusy(chat)) return;
       const last = [...chat.turns].reverse().find((t) => t.user);
       if (!last?.user) return;
-      set((s) => withChat(s, chatId, { ...s.chats[chatId]!, error: null, state: "idle" }));
+      set((s) => {
+        const note = s.notes[chatId];
+        // a send the backend never took is in the note, marked: the new send replaces it
+        const again = note?.messages.some((m) => m.id === last.user!.messageId && m.unsent);
+        return {
+          ...withChat(s, chatId, { ...s.chats[chatId]!, error: null, state: "idle" }),
+          ...(note && again
+            ? { notes: { ...s.notes, [chatId]: unrecordSend(note, last.user!.messageId) } }
+            : {}),
+        };
+      });
       await deliver(chatId, last.user.text, last.user.context);
     },
     detectBinary: async (backendId, override) => {

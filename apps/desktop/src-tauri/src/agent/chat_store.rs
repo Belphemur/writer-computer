@@ -253,6 +253,11 @@ pub struct Turn {
     /// note without the mark reads as `false`, an older Writer ignores it).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub steer: bool,
+    /// A user message the backend never took (`"unsent":true` in its `writer:msg` comment, written
+    /// when it was sent and cleared once the backend had it; a note without the mark reads as
+    /// delivered, an older Writer ignores it). The replay seed leaves it out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[specta(type = Option<specta_typescript::Unknown>)]
     pub tools: Option<Value>,
@@ -370,6 +375,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut reason = None;
     let mut images: Option<Vec<String>> = None;
     let mut steer = false;
+    let mut unsent = false;
     let mut summaries: Vec<SummaryQuote> = Vec::new();
     if let Some(first) = rest.first() {
         if let Some(p) = comment_payload(first, "msg") {
@@ -387,6 +393,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
                     .map(|a| a.iter().filter_map(summary_quote).collect())
                     .unwrap_or_default();
                 steer = v.get("steer").and_then(Value::as_bool) == Some(true);
+                unsent = v.get("unsent").and_then(Value::as_bool) == Some(true);
                 images = v
                     .get("images")
                     .and_then(Value::as_array)
@@ -446,6 +453,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
         context,
         images,
         steer,
+        unsent,
         tools,
         changes,
         summaries,
@@ -1686,7 +1694,8 @@ pub fn turns_of(markdown: &str) -> Vec<Turn> {
 
 /// A capped replay of the note's user and assistant text: the most recent messages that fit
 /// `max_tokens` (estimated at 4 characters per token), oldest first, each message cut to half the
-/// budget. The newest message is always included. Tool trails and context lines are left out.
+/// budget. The newest message is always included. Tool trails and context lines are left out, and
+/// so is a message the backend never took (`Turn::unsent`).
 pub fn replay_seed(markdown: &str, max_tokens: usize) -> ReplaySeed {
     replay_of(&turns_of(markdown), max_tokens, REPLAY_INTRO)
 }
@@ -1694,14 +1703,14 @@ pub fn replay_seed(markdown: &str, max_tokens: usize) -> ReplaySeed {
 /// [`replay_seed`] over any turns and under any `intro` (the branch summary's fallback is the
 /// replay of the turns up to the branch point under its own introduction): the one cap.
 pub fn replay_of(turns: &[Turn], max_tokens: usize, intro: &str) -> ReplaySeed {
-    let total = turns.len();
+    let total = turns.iter().filter(|t| !t.unsent).count();
     let per_message_chars = (max_tokens * 4 / 2).max(200);
     let origin = summary_preamble(turns, max_tokens * 4 * 2 / 5);
     let budget = max_tokens.saturating_sub(est_tokens(intro) + est_tokens(&origin) + 20);
     let mut picked: Vec<String> = Vec::new();
     let mut used = 0usize;
     for t in turns.iter().rev() {
-        if t.text.trim().is_empty() {
+        if t.unsent || t.text.trim().is_empty() {
             continue;
         }
         let mut text: String = t.text.chars().take(per_message_chars).collect();

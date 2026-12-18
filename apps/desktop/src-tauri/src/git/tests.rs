@@ -2080,16 +2080,33 @@ fn a_start_hook_that_overran_its_own_turns_finish_marks_nothing() {
         t0 + Duration::from_secs(7),
     );
     assert!(c.turn_running());
-    // a later session's first turn (the numbers start again) began after the finish: kept
+    // a later turn began after the finish: kept
     let mut c = Cadence::new();
     c.turn_ended("a", 5, t0 + Duration::from_secs(5), None);
     c.turn_started(
         "a",
-        1,
+        6,
         t0 + Duration::from_secs(8),
         t0 + Duration::from_secs(8),
     );
     assert!(c.turn_running());
+}
+
+/// A chat closed while its start hook was slow is opened again: the new session's turn is newer
+/// than the old session's (the runner never reuses a number, `next_turn_seq_base`), so the old
+/// finish, arriving late, leaves the new turn running with its mark.
+#[test]
+fn a_late_finish_of_an_earlier_session_leaves_the_new_sessions_turn_running() {
+    let t0 = Instant::now();
+    let mut c = Cadence::new();
+    let (old, new) = (3, 1 << 32 | 1);
+    c.turn_started("a", new, t0, t0 + Duration::from_secs(1));
+    c.turn_ended("a", old, t0 + Duration::from_secs(2), None);
+    assert!(c.turn_running(), "the old finish ended the new turn");
+    // and the old session's late start, after the new one began, marks nothing over it
+    c.turn_started("a", old, t0, t0 + Duration::from_secs(3));
+    c.turn_ended("a", new, t0 + Duration::from_secs(4), None);
+    assert!(!c.turn_running());
 }
 
 #[test]

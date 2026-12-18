@@ -94,12 +94,28 @@ function userNoteMessage(msg: SentMessage): ChatNoteMessage {
   };
 }
 
+/** A message just sent is in the note at once, marked `unsent` until the backend has taken it
+ *  (`markDelivered`): a Writer that quits while the send is pending keeps the text. */
 export function recordSend(note: NoteState, msg: SentMessage): NoteState {
-  return { ...note, messages: [...note.messages, userNoteMessage(msg)], pending: [] };
+  return {
+    ...note,
+    messages: [...note.messages, { ...userNoteMessage(msg), unsent: true }],
+    pending: [],
+  };
 }
 
-/** The message taken back out of the note: it never went out (its chat was closed while it was
- *  still starting), so a reopened chat must not show it as sent. */
+/** The backend took the message: its `unsent` mark is cleared, wherever the note holds it. */
+export function markDelivered(note: NoteState, messageId: string): NoteState {
+  const clear = (m: ChatNoteMessage): ChatNoteMessage => {
+    if (m.id !== messageId || !m.unsent) return m;
+    const { unsent: _unsent, ...rest } = m;
+    return rest;
+  };
+  return { ...note, messages: note.messages.map(clear), steers: note.steers?.map(clear) };
+}
+
+/** The message taken back out of the note: it never went out and the pane no longer shows it
+ *  as sent (a stopped steer, a retry of a send that was not taken). */
 export function unrecordSend(note: NoteState, messageId: string): NoteState {
   return {
     ...note,
@@ -111,7 +127,10 @@ export function unrecordSend(note: NoteState, messageId: string): NoteState {
 /** A message sent into the running turn: a user message marked `steer`, placed after the
  *  assistant message of the turn it cut short (the events in flight close into that one). */
 export function recordSteer(note: NoteState, msg: SentMessage): NoteState {
-  return { ...note, steers: [...(note.steers ?? []), { ...userNoteMessage(msg), steer: true }] };
+  return {
+    ...note,
+    steers: [...(note.steers ?? []), { ...userNoteMessage(msg), steer: true, unsent: true }],
+  };
 }
 
 /** The turn in flight (its pending events) closed into an assistant message of the note, with
