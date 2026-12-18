@@ -42,6 +42,7 @@ import {
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
+import { reduceEvent } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   configureAgentRuntimeForTests,
@@ -547,6 +548,38 @@ describe("Stop that finds nothing to stop", () => {
     expect(chat().turns[0]!.status).toBe("error");
   });
 
+  it("a Stop during the start of a send means the message is never sent", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      return { chatId: "x", sessionId: "s" };
+    });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(false);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    await get().stop();
+    release();
+    await sending;
+    expect(send).not.toHaveBeenCalled();
+    expect(chat().state).toBe("error");
+    expect(chat().error?.message).toBe("Not sent");
+    // nothing that arrives afterwards revives the turn
+    const late = reduceEvent(chat(), {
+      type: "text-delta",
+      messageId: "m",
+      blockIndex: 0,
+      text: "late",
+    } as never);
+    expect(late.state).toBe("error");
+  });
+
   it("a turn that got backend events only leaves Stopping", async () => {
     await lostMessage(async () => false);
     useAgentStore.setState((s) => {
@@ -638,6 +671,25 @@ describe("openSavedChat", () => {
     await Promise.all([first, second, third]);
     expect(client.load).toHaveBeenCalledTimes(1);
     expect(get().order).toEqual(["saved-1"]);
+    expect(chat().turns).toHaveLength(2);
+  });
+
+  it("a click after the pending tab was closed shows the chat again once the read lands", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const first = get().openSavedChat("saved-1");
+    await get().closeChat("saved-1");
+    expect(get().chats["saved-1"]).toBeUndefined();
+    const second = get().openSavedChat("saved-1");
+    expect(get().chats["saved-1"]?.opening).toBe(true);
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    await Promise.all([first, second]);
+    expect(client.load).toHaveBeenCalledTimes(1);
+    expect(get().activeChatId).toBe("saved-1");
+    expect(get().order.filter((id) => id === "saved-1")).toHaveLength(1);
     expect(chat().turns).toHaveLength(2);
   });
 

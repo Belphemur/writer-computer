@@ -440,7 +440,7 @@ fn a_signer_that_does_not_answer_does_not_hold_the_start_of_a_turn_up() {
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
     let began = Instant::now();
-    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_secs(2));
+    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_secs(3));
     assert!(
         began.elapsed() < Duration::from_secs(10),
         "the hook waited {:?}",
@@ -469,7 +469,7 @@ fn a_signer_that_does_not_answer_does_not_hold_the_start_of_a_turn_up() {
             chat_id: "chat-2".into(),
             ..started(&root)
         },
-        Duration::from_secs(2),
+        Duration::from_secs(3),
     );
     assert!(
         again.elapsed() < Duration::from_millis(1500),
@@ -505,10 +505,11 @@ fn a_commit_stuck_on_the_signer_does_not_hold_the_start_of_a_turn_up() {
         assert!(Instant::now() < deadline, "the signer was never called");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // the real budget (8 s): a signer is known to be waiting, so nothing waits for the lock
     let began = Instant::now();
-    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_millis(500));
+    runtime::turn_started(app.handle(), &started(&root));
     assert!(
-        began.elapsed() < Duration::from_secs(5),
+        began.elapsed() < Duration::from_millis(1500),
         "{:?}",
         began.elapsed()
     );
@@ -523,6 +524,43 @@ fn a_commit_stuck_on_the_signer_does_not_hold_the_start_of_a_turn_up() {
         .args(["-9", &pid])
         .output();
     let _ = committing.join();
+}
+
+/// The budget of the save before a turn is spent waiting for the repository: no signer is started
+/// with the crumbs, and no "signing failed" is recorded (no hold of the next commits).
+#[test]
+fn a_budget_spent_on_the_lock_starts_no_signer_and_records_no_signing_failure() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let pids = hung_signer(&root, home.path());
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    let budget = Duration::from_millis(2300);
+    let lock = vaults.write_lock(&root);
+    let holder = {
+        let lock = lock.clone();
+        std::thread::spawn(move || {
+            let _held = lock.lock();
+            std::thread::sleep(budget - Duration::from_millis(100));
+        })
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    let saved = runtime::commit_user_with(
+        app.handle(),
+        "main",
+        crate::git::ChatNotes::Hold,
+        Some(budget),
+    );
+    holder.join().unwrap();
+    assert!(saved.is_err(), "the save did not run");
+    assert!(!matches!(saved, Err(crate::git::Error::Signing { .. })));
+    assert!(pids_of(&pids).is_empty(), "no signer was started");
+    assert!(!vaults.held("main"), "no signing failure was recorded");
 }
 
 #[test]

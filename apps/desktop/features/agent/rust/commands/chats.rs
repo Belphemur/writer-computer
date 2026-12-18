@@ -159,7 +159,7 @@ pub async fn agent_load_chat<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<LoadedChat, AppError> {
     let entered = std::time::Instant::now();
-    let short = chat_id.get(..8).unwrap_or(&chat_id).to_string();
+    let short = chat_store::id8(&chat_id);
     log::debug!(target: "agent", "agent: load chat {short} entered");
     let root = root_of(&app, &webview)?;
     let window = webview.label().to_string();

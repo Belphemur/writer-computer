@@ -1260,6 +1260,7 @@ impl AgentSessions {
                 files,
                 receipt: None,
                 start: None,
+                notes: notes.clone(),
             },
             notes,
         ))

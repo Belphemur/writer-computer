@@ -32,8 +32,9 @@ pub const BACKEND_CLAUDE: &str = "claude";
 /// this, the one budget of a feature hook ([`crate::close::FEATURE_BUDGET`]).
 pub const TURN_STARTED_BUDGET: std::time::Duration = crate::close::FEATURE_BUDGET;
 /// What the runner waits for the contributors in all (the budget and the grace of a feature hook,
-/// [`crate::close::FEATURE_GRACE`]); a contributor still running then is left to finish alone and
-/// the message is sent.
+/// [`crate::close::FEATURE_GRACE`]); a contributor still running then is left to finish alone (the
+/// agent stops waiting; the contributor may still be running while the turn does) and the message
+/// is sent. A finish waits, bounded by the same limit, for a start still running.
 pub const TURN_STARTED_LIMIT: std::time::Duration = std::time::Duration::from_secs(
     crate::close::FEATURE_BUDGET.as_secs() + crate::close::FEATURE_GRACE.as_secs(),
 );

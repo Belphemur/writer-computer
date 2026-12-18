@@ -922,18 +922,18 @@ impl StdioTransport {
             .and_then(Value::as_str);
         let ok = resp.and_then(|r| r.get("subtype")).and_then(Value::as_str) == Some("success");
         if id.is_some() && st.init_request.as_deref() == id {
-            let took = st.init_sent.take().map(|t| t.elapsed().as_millis());
+            let took = st.init_sent.take().map_or(0, |t| t.elapsed().as_millis());
             if ok {
                 st.init_request = None;
                 st.init_wait = None;
                 // registered: what waited goes now, in order
                 let held = st.held.take().unwrap_or_default();
-                log::info!(target: "agent", "agent: handshake answered in {took:?}ms, hooks registered, {} held line(s) released", held.len());
+                log::info!(target: "agent", "agent: handshake answered in {took}ms, hooks registered, {} held line(s) released", held.len());
                 for line in held {
                     self.write(line);
                 }
             } else {
-                log::warn!(target: "agent", "agent: handshake refused after {took:?}ms");
+                log::warn!(target: "agent", "agent: handshake refused after {took}ms");
                 // the request stays open until `hook_refused` has acted on it
                 st.refusal = Some(st.serial);
             }

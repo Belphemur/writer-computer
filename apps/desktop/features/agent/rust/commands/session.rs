@@ -10,6 +10,7 @@
 use super::super::sessions;
 use super::root_of;
 use crate::agent::binary::{self, AgentBinaryInfo};
+use crate::agent::chat_store::id8;
 use crate::agent::cli_launcher;
 use crate::agent::events::*;
 use crate::agent::ports::InjectAgentsMd;
@@ -137,7 +138,7 @@ pub async fn agent_start<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<StartedIds, AppError> {
     let began = std::time::Instant::now();
-    let short = chat_id.get(..8).unwrap_or(&chat_id).to_string();
+    let short = id8(&chat_id);
     log::info!(
         target: "agent",
         "agent: start entered for chat {short} (resume {}, backend {})",
@@ -216,7 +217,7 @@ pub async fn agent_send<R: Runtime>(
     // `message_id` is the UI's key for the optimistic card; the CLI has no use for it
     let _ = message_id;
     let began = std::time::Instant::now();
-    let short = chat_id.get(..8).unwrap_or(&chat_id).to_string();
+    let short = id8(&chat_id);
     log::info!(target: "agent", "agent: send entered for chat {short} ({} context ref(s))", context.len());
     blocking(move || {
         let sent = sessions(&app)?
@@ -297,7 +298,19 @@ pub async fn agent_cancel<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<bool, AppError> {
     let label = webview.label().to_string();
-    blocking(move || sessions(&app)?.cancel(&label, &chat_id).map_err(rejected)).await
+    let short = id8(&chat_id);
+    log::info!(target: "agent", "agent: stop entered for chat {short}");
+    blocking(move || {
+        let found = sessions(&app)?.cancel(&label, &chat_id).map_err(rejected);
+        match &found {
+            Ok(stopped) => {
+                log::info!(target: "agent", "agent: stop for chat {short} answered (a turn was found: {stopped})")
+            }
+            Err(_) => log::info!(target: "agent", "agent: stop for chat {short} found no session"),
+        }
+        found
+    })
+    .await
 }
 
 #[tauri::command]

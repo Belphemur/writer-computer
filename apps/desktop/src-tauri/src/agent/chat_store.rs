@@ -621,7 +621,9 @@ fn check_id(id: &str) -> Result<()> {
     }
 }
 
-fn id8(id: &str) -> String {
+/// The first 8 characters of a chat id, lowercase: the suffix of its note's file name, and what the
+/// log calls the chat (enough to tell chats apart, never the whole id).
+pub fn id8(id: &str) -> String {
     id.chars().take(8).collect::<String>().to_ascii_lowercase()
 }
 

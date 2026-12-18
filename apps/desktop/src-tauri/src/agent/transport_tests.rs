@@ -1656,6 +1656,10 @@ fn count_turn_points(
     (started, finished)
 }
 
+fn finished_event(reason: TurnFinishReason) -> AgentEvent {
+    finished(reason)
+}
+
 fn interrupted_turns(session: &Session) -> usize {
     let (_, events) = session.snapshot(0);
     events
@@ -1837,7 +1841,7 @@ fn a_message_sent_while_a_start_is_in_flight_is_written_when_it_is_up() {
 /// is pushed cannot happen (the chat is in motion for the whole send); one that begins with the
 /// message already queued is the send's own "restart first", and the restart writes the queue.
 #[test]
-fn a_reload_asked_with_a_message_queued_is_refused_and_the_message_goes_out() {
+fn a_reload_asked_while_a_message_is_running_is_refused() {
     let w = Window::new(2.0);
     let (a, fa) = w.idle_chat(1);
     a.send(Outgoing::text("hello")).unwrap();
@@ -1863,4 +1867,113 @@ fn closing_a_chat_does_not_wait_for_a_turn_that_never_finishes() {
     wait_for("the chat is gone", || {
         w.sessions.get("w", &a.chat_id).is_err()
     });
+}
+
+/// A Stop during one message's hook and a new message before it returns: the announced turn is
+/// handed to the new message's turn, which finishes it once, when it ends.
+#[test]
+fn a_stop_then_a_new_message_during_a_hook_leaves_the_finish_to_the_new_turn() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("A")));
+    entered.recv().unwrap();
+    a.cancel();
+    a.send(Outgoing::text("C")).unwrap();
+    wait_for("C was written", || sent(&fa) == ["C".to_string()]);
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    assert_eq!(finished.load(Ordering::SeqCst), 0, "C's turn is running");
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("C's turn finished once", || {
+        finished.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(sent(&fa), ["C".to_string()], "A was never written");
+}
+
+/// A turn whose process died under it and that resumed with nothing to replay is finished once;
+/// a Stop while the chat reconnects finishes it too.
+#[test]
+fn a_turn_that_lost_its_process_is_finished_once_whether_it_resumes_or_is_stopped() {
+    for stopped in [false, true] {
+        let w = Window::new(2.0);
+        let (a, fa) = w.idle_chat(1);
+        let (_started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+        a.send(Outgoing::text("hello")).unwrap();
+        wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+        fa.events(vec![started()]);
+        let (entered_tx, entered) = channel::<()>();
+        let (release, release_rx) = channel::<()>();
+        if stopped {
+            *fa.hold_start.lock() = Some((entered_tx, release_rx));
+        }
+        fa.ended(1);
+        if stopped {
+            entered.recv().unwrap();
+            a.cancel();
+            release.send(()).unwrap();
+        }
+        wait_for("the turn finished", || finished.load(Ordering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            1,
+            "once (stopped: {stopped})"
+        );
+    }
+}
+
+/// A hook that overran its limit and is still running when its turn ends: the finish waits for
+/// it, so a contributor never sees the end before the start.
+#[test]
+fn a_turn_finish_waits_for_a_start_hook_that_is_still_running() {
+    let w = Window::with_timing(2.0, |t| t.turn_started_limit = Duration::from_secs(5));
+    let (a, fa) = w.idle_chat(1);
+    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let (_entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    a.send(Outgoing::text("hello")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        0,
+        "the start is still being recorded"
+    );
+    release.send(()).unwrap();
+    wait_for("the finish came after it", || {
+        finished.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+}
+
+/// A message dropped by a Stop during its hook gives its secret notes back: the next message
+/// carries them.
+#[test]
+fn a_stopped_message_gives_its_secret_notes_back() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    a.restore_secret_notes(vec!["The user granted TOKEN.".into()]);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| w.sessions.send("w", &a.chat_id, "A".into(), &[]));
+        entered.recv().unwrap();
+        a.cancel();
+        release.send(()).unwrap();
+        sending.join().unwrap().unwrap();
+    });
+    assert!(sent(&fa).is_empty());
+    w.sessions
+        .send("w", &a.chat_id, "next".into(), &[])
+        .unwrap();
+    wait_for("the next message was written", || sent(&fa).len() == 1);
+    assert!(
+        sent(&fa)[0].contains("[Writer] The user granted TOKEN."),
+        "{:?}",
+        sent(&fa)
+    );
 }

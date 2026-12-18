@@ -549,6 +549,9 @@ pub fn commit_user_now<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<bo
     commit_user_with(app, label, git::ChatNotes::Commit, None)
 }
 
+/// The least of a budget worth starting a signed commit with.
+const MIN_SIGN_BUDGET: Duration = Duration::from_secs(2);
+
 /// How long the whole of `agent.turn-started` may take (the repository's lock, the save, the
 /// signer): the turn must not stall on a key prompt or a busy repository (it starts without a
 /// baseline instead). The agent's one budget for the hook.
@@ -567,7 +570,7 @@ fn commit_exec<R: Runtime>(app: &AppHandle<R>, budget: Option<Duration>) -> Opti
 
 /// [`commit_user_now`] under a chat-note policy (`Hold`: before a turn, whose commit takes its
 /// chat's note) and an optional time budget for the signer.
-fn commit_user_with<R: Runtime>(
+pub(super) fn commit_user_with<R: Runtime>(
     app: &AppHandle<R>,
     label: &str,
     chats: git::ChatNotes,
@@ -609,25 +612,36 @@ fn commit_user_checked<R: Runtime>(
     let Some(root) = v.root_of(label) else {
         return Ok(false);
     };
-    let Some(exec) = commit_exec(app, budget) else {
+    if commit_exec(app, None).is_none() {
         return Ok(false);
-    };
+    }
     let _busy = Busy::new(&v.committing);
     let lock = v.write_lock(&root);
+    let waited = Instant::now();
     // a commit with a time budget (the save before a turn) never waits longer than it for the
     // repository: another commit or a sync may hold it
+    let busy = |why: &str| {
+        log::warn!(target: "git", "git: no commit was tried: {why}");
+        git::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the repository is busy",
+        ))
+    };
     let _write = match budget {
         Some(b) => match lock.try_lock_for(b) {
             Some(guard) => guard,
-            None => {
-                log::warn!(target: "git", "git: the repository stayed busy for {}ms, no commit was tried", b.as_millis());
-                return Err(git::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the repository is busy",
-                )));
-            }
+            None => return Err(busy("the repository stayed busy for the whole budget")),
         },
         None => lock.lock(),
+    };
+    // what is left of the budget is the signer's: too little of it would cut a signer that was
+    // never given the time to answer, and record a failure that did not happen
+    let left = budget.map(|b| b.saturating_sub(waited.elapsed()));
+    if left.is_some_and(|l| l < MIN_SIGN_BUDGET) {
+        return Err(busy("the budget was spent waiting for the repository"));
+    }
+    let Some(exec) = commit_exec(app, left) else {
+        return Ok(false);
     };
     let cfg = config_of(app, label);
     let dev = device::name();
@@ -948,7 +962,10 @@ pub(super) fn turn_started_within<R: Runtime>(
             // a signature that failed a moment ago holds the commits: nothing is tried, and no
             // baseline is vouched for
             let began = Instant::now();
-            let ok = if v.held(&label) {
+            let ok = if git::signing::in_progress(&root) {
+                log::info!(target: "git", "git: turn start: the save is skipped, a signer is waiting on this repository (it may be locked)");
+                false
+            } else if v.held(&label) {
                 log::info!(target: "git", "git: turn start: the save is skipped, a signature failed a moment ago (the signer is known blocked)");
                 false
             } else {
@@ -984,7 +1001,11 @@ pub(super) fn turn_started_within<R: Runtime>(
         // under the repository's write lock: no commit, sync or restore moves the branch or the
         // files between the commit that was read and the status that was taken
         let lock = v.write_lock(&root);
-        let waited = lock.try_lock_until(deadline);
+        let waited = if git::signing::in_progress(&root) {
+            None
+        } else {
+            lock.try_lock_until(deadline)
+        };
         match waited {
             Some(_write) => {
                 if let Some(start) = git::baseline::record(&root, lfs) {
