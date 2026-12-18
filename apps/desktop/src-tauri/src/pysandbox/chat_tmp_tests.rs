@@ -928,28 +928,33 @@ fn an_entry_named_by_the_secret_is_removed_by_the_scan_as_well() {
 }
 
 /// The count of runs that hold a secret is shared by every copy of the root and falls on every way
-/// a run ends, a panic included; a taint keeps the folder exposed until the chat ends.
+/// a run ends; one that ends with no scan (a panic) leaves the folder tainted, never open and
+/// unscanned; a taint keeps the folder exposed until the chat ends.
 #[test]
 fn the_secret_run_count_is_shared_and_falls_on_every_path() {
     let rig = Rig::new();
     let temp = ChatTemp::make(&rig.data).unwrap();
     let copy = temp.root().clone();
-    assert!(!temp.root().secret_exposed());
+    assert!(!temp.root().secret_run_in_flight());
     let (one, two) = (copy.begin_secret_run(), temp.root().begin_secret_run());
-    assert!(temp.root().secret_exposed() && copy.secret_exposed());
+    assert!(temp.root().secret_run_in_flight() && copy.secret_run_in_flight());
+    one.settle();
     drop(one);
-    assert!(temp.root().secret_exposed(), "one run still holds it");
+    assert!(temp.root().secret_run_in_flight(), "one run still holds it");
+    two.settle();
     drop(two);
-    assert!(!temp.root().secret_exposed());
+    assert!(!temp.root().secret_run_in_flight() && !temp.root().tainted());
     let held = temp.root().clone();
     let unwound = std::panic::catch_unwind(move || {
         let _run = held.begin_secret_run();
         panic!("a run that fails part way");
     });
     assert!(unwound.is_err());
-    assert!(!temp.root().secret_exposed(), "dropped on the unwind");
-    temp.root().taint();
-    assert!(temp.root().secret_exposed());
+    assert!(!temp.root().secret_run_in_flight(), "dropped on the unwind");
+    assert!(
+        temp.root().tainted(),
+        "no scan ran: the folder stays closed"
+    );
 }
 
 /// The agent's `temp_list` and `temp_read` while a run that was given a secret is in flight: refused,
@@ -966,7 +971,7 @@ fn the_agents_reads_are_refused_while_a_secret_run_is_in_flight_and_find_no_valu
     let root = temp.root().clone();
     let watcher = std::thread::spawn(move || {
         for _ in 0..400 {
-            if root.secret_exposed() {
+            if root.secret_run_in_flight() {
                 return Some((
                     list(&root, "").unwrap_err(),
                     read(&root, "earlier.txt", None, None).unwrap_err(),
@@ -992,7 +997,7 @@ fn the_agents_reads_are_refused_while_a_secret_run_is_in_flight_and_find_no_valu
     let seen = watcher.join().unwrap().expect("the run was seen in flight");
     assert_eq!(seen, (SECRET_RUN.to_string(), SECRET_RUN.to_string()));
     // after: the leak and the entry named by the value are gone, the rest reads
-    assert!(!temp.root().secret_exposed());
+    assert!(!temp.root().secret_run_in_flight() && !temp.root().tainted());
     assert!(!temp.path().join("leak.txt").exists());
     let names: Vec<String> = list(temp.root(), "")
         .unwrap()
@@ -1006,6 +1011,55 @@ fn the_agents_reads_are_refused_while_a_secret_run_is_in_flight_and_find_no_valu
     );
     assert!(names.contains(&"fine.txt".to_string()) && names.contains(&"earlier.txt".to_string()));
     assert!(read(temp.root(), "fine.txt", None, None).is_ok());
+}
+
+/// A run that was given a secret and is stopped (or fails) after its script wrote the value is
+/// scanned too: `run` returns early on the way out, and the folder is never handed back to reads
+/// with the value in it.
+#[test]
+fn a_secret_run_that_is_stopped_after_writing_the_value_is_still_scanned() {
+    use super::chat_tmp_files::{list, read};
+    use crate::features::scope::{CancelToken, Spawner};
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let token = CancelToken::default();
+    let spawner = Spawner::detached().with_token(token.clone());
+    let mut ctx = rig.context(&sb, &find, Settings::default());
+    ctx.secrets = Some(&Gives);
+    ctx.spawner = &spawner;
+    // the Stop comes once the script has written the value, and before it ends
+    let (dir, fire) = (temp.path().to_path_buf(), token.clone());
+    let stopper = std::thread::spawn(move || {
+        for _ in 0..400 {
+            if dir.join("leak.txt").is_file() && dir.join("named").exists() {
+                fire.cancel();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    });
+    let req = Request {
+        secrets: vec!["TOKEN".into()],
+        timeout: Duration::from_secs(60),
+        ..in_chat(
+            &temp,
+            "printf '%s' \"$TOKEN\" > \"$TMPDIR/leak.txt\"\n\
+             printf x > \"$TMPDIR/$TOKEN\"\n\
+             printf x > \"$TMPDIR/named\"\n\
+             sleep 30",
+        )
+    };
+    let outcome = run(&ctx, &req);
+    assert!(stopper.join().unwrap(), "the script wrote its files");
+    assert!(outcome.is_err(), "a stopped run is an error, not a report");
+    // the file and the entry named by the value are gone, and the folder reads again
+    assert!(!temp.path().join("leak.txt").exists());
+    assert!(!temp.path().join("sk-live-Zq93-VALUE").exists());
+    assert!(!temp.root().secret_run_in_flight() && !temp.root().tainted());
+    assert!(list(temp.root(), "").is_ok());
+    assert!(read(temp.root(), "leak.txt", None, None).is_err());
 }
 
 /// The scan fails closed: a changed file a script locked is removed (it cannot be shown clean),
@@ -1285,11 +1339,16 @@ fn a_run_that_prints_its_temp_folder_path_gets_tmpdir_and_a_secret_beside_it_is_
     let (sb, find) = (Recording::default(), python_only(&rig));
     let temp = ChatTemp::make(&rig.data).unwrap();
     let dir = temp.path().to_str().unwrap().to_string();
-    // every spelling the system knows: as made, and the firmlink form where there is one
-    let firmlink = format!("/System/Volumes/Data{dir}");
+    // every spelling the system knows: as made, and the firmlink form where there is one (only
+    // macOS has it: elsewhere `/System/Volumes/Data{dir}` is not a spelling of the folder)
+    let firmlink = if cfg!(target_os = "macos") {
+        format!("echo \"data /System/Volumes/Data{dir}/y\"; ")
+    } else {
+        String::new()
+    };
     let code = format!(
         "echo \"$TMPDIR\"; echo \"$TMPDIR/out/a.csv\"; echo \"file {dir}/x.txt\"; \
-         echo \"data {firmlink}/y\"; echo \"secret $TOKEN\"; echo \"in {dir}/err\" >&2; \
+         {firmlink}echo \"secret $TOKEN\"; echo \"in {dir}/err\" >&2; \
          echo ok > \"$TMPDIR/note.txt\"; echo \"path in the file: $TMPDIR\" > \"$TMPDIR/p.txt\""
     );
     let mut ctx = rig.context(&sb, &find, Settings::default());
@@ -1307,9 +1366,14 @@ fn a_run_that_prints_its_temp_folder_path_gets_tmpdir_and_a_secret_beside_it_is_
     assert_eq!(lines[0], "$TMPDIR");
     assert_eq!(lines[1], "$TMPDIR/out/a.csv");
     assert_eq!(lines[2], "file $TMPDIR/x.txt");
-    assert_eq!(lines[3], "data $TMPDIR/y");
+    let secret_at = if cfg!(target_os = "macos") {
+        assert_eq!(lines[3], "data $TMPDIR/y");
+        4
+    } else {
+        3
+    };
     // the secret is still `[NAME]`, in the same output
-    assert_eq!(lines[4], "secret [TOKEN]");
+    assert_eq!(lines[secret_at], "secret [TOKEN]");
     assert!(
         r.stderr.contains("in $TMPDIR/err") && !r.stderr.contains(&dir),
         "{}",

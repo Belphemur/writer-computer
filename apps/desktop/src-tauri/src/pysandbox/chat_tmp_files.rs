@@ -36,6 +36,8 @@ pub const MAX_LISTED: usize = 1000;
 const MAX_SCANNED: usize = chat_tmp::MAX_ENTRIES;
 /// The least a page takes: room for any one character.
 const MIN_PAGE_BYTES: usize = 4;
+/// What a file takes on disk is a whole number of these (the room check counts disk blocks).
+const BLOCK_BYTES: u64 = 4096;
 /// How much of a file is looked at to tell text from binary and to sniff its type.
 const SNIFF_BYTES: usize = 8192;
 
@@ -43,11 +45,15 @@ const SNIFF_BYTES: usize = 8192;
 /// outside client): the storage is a chat's.
 pub const NO_CHAT: &str = "there is no chat temp storage here: it belongs to a Writer chat";
 
-/// The line `list` and `read` are refused with while a run that holds a secret is in flight, or
-/// after one left a process that may still write: until the scan of the folder for the secret has
-/// run (`TempRoot::remove_files_with_secrets`) a file may hold its value, and a name may be it.
-/// `write` is not refused: it returns nothing of the storage, only its own size.
-pub const SECRET_RUN: &str = "the temp storage cannot be read while a run that was given a secret is in flight, or after one left a process running: try again when the run ends";
+/// The line `list` and `read` are refused with while a run that holds a secret is in flight: until
+/// the scan of the folder for the secret has run (`TempRoot::remove_files_with_secrets`) a file
+/// may hold its value, and a name may be it. `write` is not refused: it returns nothing of the
+/// storage, only its own size.
+pub const SECRET_RUN: &str = "the temp storage cannot be read while a run that was given a secret is in flight: try again when the run ends";
+
+/// The line `list` and `read` are refused with for the rest of the chat, once a process of a run
+/// outlived it ([`TempRoot::taint`]): it may still be writing, and no scan can say the folder is clean.
+pub const TAINTED: &str = "the temp storage cannot be read for the rest of this chat: a process of an earlier run is still alive and may still be writing";
 
 /// What kind of entry a listing line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +105,8 @@ pub struct Page {
     pub text: String,
     /// Where the page starts (at a character boundary, at or after the offset asked for).
     pub offset: u64,
-    /// Where the page ends: the byte after its last (what the text takes in the file, which is
-    /// not the length of `text` where a byte was not valid UTF-8).
+    /// Where the page ends: the byte after its last (at a character boundary), so `text` is the
+    /// file's bytes from `offset` to here, as they are.
     pub end: u64,
     /// The file's size.
     pub total: u64,
@@ -226,9 +232,12 @@ fn open_folder(from: &OwnedFd, parts: &[&str], make: bool) -> Result<OwnedFd, St
 }
 
 /// Why a read or a listing is refused now: the folder may hold a secret's value, or a name made of
-/// it ([`SECRET_RUN`]).
+/// it. A run in flight ends ([`SECRET_RUN`]); a taint does not ([`TAINTED`]), so it is told first.
 fn closed_to_reads(root: &TempRoot) -> Result<(), String> {
-    if root.secret_exposed() {
+    if root.tainted() {
+        return Err(TAINTED.into());
+    }
+    if root.secret_run_in_flight() {
         return Err(SECRET_RUN.into());
     }
     Ok(())
@@ -350,8 +359,16 @@ fn read_once(
     let n =
         read_fully(&file, &mut head, 0).map_err(|_| "the file could not be read".to_string())?;
     head.truncate(n);
-    match sniff(&head, total > head.len() as u64) {
-        Sniffed::Text => read_page(&file, total, offset, limit),
+    let mut sniffed = sniff(&head, total > head.len() as u64);
+    if matches!(sniffed, Sniffed::Text) {
+        // the start of a file says little of the rest: a page that is not valid UTF-8 is a binary
+        // file, given back as it is, never with its bytes replaced
+        match read_page(&file, total, offset, limit)? {
+            Paged::Text(page) => return Ok(Read::Text(page)),
+            Paged::NotText => sniffed = Sniffed::Binary("application/octet-stream"),
+        }
+    }
+    match sniffed {
         Sniffed::Image(mime) if total > MAX_IMAGE_BYTES => Err(format!(
             "the image is {total} bytes ({mime}), over the {} bytes that make 5 MiB as base64, the most a model takes: cut or convert it in a run_python script",
             MAX_IMAGE_BYTES
@@ -392,12 +409,23 @@ fn read_fully(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<
     Ok(done)
 }
 
+/// What a page of a text file came to.
+enum Paged {
+    Text(Page),
+    /// The bytes of the page are not valid UTF-8: the file is not text.
+    NotText,
+}
+
+/// A page of at most `limit` bytes from `offset`: the start moves on to the next character when
+/// `offset` is inside one (looked at first, so what follows is sized from the real start), the end
+/// moves back to a character boundary, and the page is the file's bytes exactly or `NotText`.
 fn read_page(
     file: &std::fs::File,
     total: u64,
     offset: Option<u64>,
     limit: Option<u64>,
-) -> Result<Read, String> {
+) -> Result<Paged, String> {
+    let unreadable = |_| "the file could not be read".to_string();
     let offset = offset.unwrap_or(0);
     if offset > total {
         return Err(format!(
@@ -407,33 +435,37 @@ fn read_page(
     let limit = usize::try_from(limit.unwrap_or(DEFAULT_TEXT_BYTES as u64))
         .unwrap_or(MAX_TEXT_BYTES)
         .clamp(MIN_PAGE_BYTES, MAX_TEXT_BYTES);
-    // three bytes more than the page, to know whether the cut splits a character
-    let mut buf = vec![0u8; limit + 3];
-    let got =
-        read_fully(file, &mut buf, offset).map_err(|_| "the file could not be read".to_string())?;
-    buf.truncate(got);
-    // an offset inside a character starts at the next one
-    let skip = if offset > 0 {
-        buf.iter()
-            .take(3)
-            .take_while(|b| is_continuation(**b))
-            .count()
+    // an offset inside a character starts at the next one: at most three continuation bytes
+    let mut lead = [0u8; 3];
+    let looked = if offset > 0 {
+        read_fully(file, &mut lead, offset).map_err(unreadable)?
     } else {
         0
     };
-    let body = &buf[skip..];
+    let skip = lead[..looked]
+        .iter()
+        .take_while(|b| is_continuation(**b))
+        .count();
+    let start = offset + skip as u64;
+    // three bytes more than the page, to know whether the cut splits a character
+    let mut body = vec![0u8; limit + 3];
+    let got = read_fully(file, &mut body, start).map_err(unreadable)?;
+    body.truncate(got);
     let mut end = body.len().min(limit);
     // a page that stops inside a character stops before it
     while end > 0 && end < body.len() && is_continuation(body[end]) {
         end -= 1;
     }
+    // no whole character at the start (a stray continuation byte): not text
     if end == 0 && !body.is_empty() {
-        end = body.len().min(limit);
+        return Ok(Paged::NotText);
     }
-    let start = offset + skip as u64;
+    let Ok(text) = std::str::from_utf8(&body[..end]) else {
+        return Ok(Paged::NotText);
+    };
     let next = start + end as u64;
-    Ok(Read::Text(Page {
-        text: String::from_utf8_lossy(&body[..end]).into_owned(),
+    Ok(Paged::Text(Page {
+        text: text.to_owned(),
         offset: start,
         end: next,
         total,
@@ -448,15 +480,22 @@ fn read_page(
 /// replaced, never written through. A name that is a folder, a link, a special file or a
 /// hard-linked file is refused.
 pub fn write(root: &TempRoot, path: &str, bytes: &[u8]) -> Result<Written, String> {
-    write_within(root, path, bytes, chat_tmp::CAP_BYTES)
+    write_within(
+        root,
+        path,
+        bytes,
+        chat_tmp::CAP_BYTES,
+        chat_tmp::MAX_ENTRIES,
+    )
 }
 
-/// [`write`] with the storage's cap given (tests use a small one).
+/// [`write`] with the storage's bounds given (tests use small ones).
 pub(super) fn write_within(
     root: &TempRoot,
     path: &str,
     bytes: &[u8],
     cap: u64,
+    max_entries: usize,
 ) -> Result<Written, String> {
     let parts = parts(path, false)?;
     let (name, folders) = parts.split_last().expect("a file name was required");
@@ -467,7 +506,19 @@ pub(super) fn write_within(
             MAX_BINARY_BYTES >> 20
         ));
     }
-    root.check_room_within(cap, chat_tmp::MAX_ENTRIES)?;
+    // one write at a time: the look at the room and the commit are one step
+    let _one_write = root.write_lock();
+    // the storage's room with what this write adds: the file on disk (whole blocks) and its entry,
+    // and every folder of its path as if new (an entry each). A file that is replaced counts as
+    // added too: its temp file is written beside it before the rename, so that is the peak.
+    root.check_room_for(
+        cap,
+        max_entries,
+        chat_tmp::Adds {
+            bytes: (bytes.len() as u64).div_ceil(BLOCK_BYTES) * BLOCK_BYTES,
+            entries: 1 + folders.len(),
+        },
+    )?;
     let base = open_root(root)?;
     let dir = open_folder(&base, folders, true)?;
     let name = nofollow::cstring(name).map_err(|e| why(e, "file"))?;

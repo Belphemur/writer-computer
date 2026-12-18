@@ -241,6 +241,117 @@ fn text_pages_at_a_character_boundary_with_the_total_and_the_next_offset() {
     assert!(page.text.is_empty() && page.next.is_none());
 }
 
+/// For every offset and a range of small limits, a page is the file's bytes from its start (the
+/// offset, or the next character when that is inside one) to its end, with no character cut at
+/// either end and no byte changed, and `next` is exactly where it ended: pages joined from an
+/// offset on are the rest of the text, minus nothing (`"😀ééé"` at offset 1, limit 5 once lost
+/// a character).
+#[test]
+fn pages_never_start_or_end_inside_a_character_and_join_into_the_text() {
+    let (_d, t) = storage();
+    for body in ["😀ééé", "aé€😀b€é😀😀x", "ééééééé", "€€€", "a"] {
+        fs::write(t.path().join("m.txt"), body).unwrap();
+        for limit in MIN_PAGE_BYTES as u64..=11 {
+            for offset in 0..=body.len() as u64 {
+                let page = text(read(t.root(), "m.txt", Some(offset), Some(limit)).unwrap());
+                assert!(
+                    body.is_char_boundary(page.offset as usize)
+                        && body.is_char_boundary(page.end as usize),
+                    "{body:?} {offset} {limit}: {}..{}",
+                    page.offset,
+                    page.end
+                );
+                // the start is the offset or the next character
+                let start = (offset as usize..=body.len())
+                    .find(|i| body.is_char_boundary(*i))
+                    .unwrap();
+                assert_eq!(page.offset, start as u64, "{body:?} {offset} {limit}");
+                assert_eq!(page.text, body[start..page.end as usize]);
+                assert!(page.text.len() as u64 <= limit);
+                assert_eq!(page.end, page.offset + page.text.len() as u64);
+                let rest = body.len() as u64 - page.end;
+                assert_eq!(page.next, (rest > 0).then_some(page.end));
+                // a page that is not the last holds a character (the file moves forward)
+                assert!(
+                    rest == 0 || !page.text.is_empty(),
+                    "{body:?} {offset} {limit}"
+                );
+            }
+            // from the start, following `next`, the pages are the text
+            let (mut joined, mut at) = (String::new(), 0u64);
+            loop {
+                let page = text(read(t.root(), "m.txt", Some(at), Some(limit)).unwrap());
+                joined.push_str(&page.text);
+                match page.next {
+                    Some(n) => at = n,
+                    None => break,
+                }
+            }
+            assert_eq!(joined, body, "limit {limit}");
+        }
+    }
+    let one = "😀ééé";
+    fs::write(t.path().join("one.txt"), one).unwrap();
+    let page = text(read(t.root(), "one.txt", Some(1), Some(5)).unwrap());
+    assert_eq!((page.text.as_str(), page.offset, page.end), ("éé", 4, 8));
+    let page = text(read(t.root(), "one.txt", Some(8), Some(5)).unwrap());
+    assert_eq!(page.text, "é");
+}
+
+/// A file that starts as text and holds bytes that are not UTF-8 later is not given back as text
+/// with them replaced: the page that holds them is the file as it is, by the binary rule (whole up
+/// to the bound, else refused with its size and type), and a page before them is still text.
+#[test]
+fn a_page_that_is_not_valid_utf8_is_given_back_as_binary_never_with_bytes_replaced() {
+    let (_d, t) = storage();
+    let mut file = vec![b'a'; SNIFF_BYTES];
+    file.extend(std::iter::repeat_n(0xFFu8, 10_000));
+    fs::write(t.path().join("late.bin"), &file).unwrap();
+    // the whole of it is one page: not text, so it is the bytes, whole
+    match read(t.root(), "late.bin", None, None).unwrap() {
+        Read::Binary { mime, bytes } => {
+            assert_eq!(mime, "application/octet-stream");
+            assert_eq!(bytes, file);
+        }
+        other => panic!("{other:?}"),
+    }
+    // a page of the clean part reads as text, and the next one (the bad bytes) as the whole file
+    let clean = text(read(t.root(), "late.bin", Some(0), Some(4096)).unwrap());
+    assert_eq!(clean.text.len(), 4096);
+    assert!(matches!(
+        read(t.root(), "late.bin", Some(SNIFF_BYTES as u64), Some(4096)).unwrap(),
+        Read::Binary { .. }
+    ));
+    // the expansion of lossy decoding (one byte to three) cannot overflow a page: a page is the
+    // bytes asked for, at most `MAX_TEXT_BYTES`, or the file whole as binary
+    let mut big = vec![b'a'; SNIFF_BYTES];
+    big.extend(std::iter::repeat_n(0xFFu8, 188_416));
+    fs::write(t.path().join("big.bin"), &big).unwrap();
+    assert!(matches!(
+        read(t.root(), "big.bin", Some(0), Some(196_608)).unwrap(),
+        Read::Binary { bytes, .. } if bytes == big
+    ));
+    // over the binary bound: refused with its size and type
+    let mut huge = vec![b'a'; SNIFF_BYTES];
+    huge.extend(std::iter::repeat_n(0xFFu8, MAX_BINARY_BYTES as usize));
+    fs::write(t.path().join("huge.bin"), &huge).unwrap();
+    let why = refused(read(t.root(), "huge.bin", None, None));
+    assert!(
+        why.contains(&huge.len().to_string()) && why.contains("application/octet-stream"),
+        "{why}"
+    );
+    // a stray continuation byte where a page starts is not text either
+    fs::write(
+        t.path().join("stray"),
+        [0x80u8, 0x80, 0x80, 0x80, 0x80, b'a'],
+    )
+    .unwrap();
+    assert!(matches!(
+        read(t.root(), "stray", None, None).unwrap(),
+        Read::Binary { .. }
+    ));
+}
+
 #[test]
 fn an_image_and_other_binary_come_whole_with_the_type_sniffed_from_the_bytes() {
     let (_d, t) = storage();
@@ -388,7 +499,13 @@ fn a_write_looks_at_the_storages_room_first_so_a_full_folder_writes_nothing() {
     let (_d, t) = storage();
     write(t.root(), "kept.bin", &vec![1u8; 40 << 10]).unwrap();
     // over a tiny cap: refused with the full-folder line a run gets, and nothing is written
-    let line = refused(write_within(t.root(), "more.bin", b"x", 32 << 10));
+    let line = refused(write_within(
+        t.root(),
+        "more.bin",
+        b"x",
+        32 << 10,
+        chat_tmp::MAX_ENTRIES,
+    ));
     assert!(line.contains("$TMPDIR"), "{line}");
     assert!(!line.contains(t.path().to_str().unwrap()), "{line}");
     let names: Vec<String> = fs::read_dir(t.path())
@@ -397,11 +514,86 @@ fn a_write_looks_at_the_storages_room_first_so_a_full_folder_writes_nothing() {
         .collect();
     assert_eq!(names, ["kept.bin"], "no file and no half-written temp file");
     // the same write passes at the real cap, so the cap is what refused it
-    write_within(t.root(), "more.bin", b"x", chat_tmp::CAP_BYTES).unwrap();
+    write_within(
+        t.root(),
+        "more.bin",
+        b"x",
+        chat_tmp::CAP_BYTES,
+        chat_tmp::MAX_ENTRIES,
+    )
+    .unwrap();
     // an ended chat or a replaced folder is refused before any room is looked at
     let (_d2, gone) = storage();
     gone.end();
     assert_eq!(refused(write(gone.root(), "a", b"a")), chat_tmp::REPLACED);
+}
+
+/// A write that would pass the byte cap, or the entry bound, is refused: what it adds (its blocks,
+/// its entry and every folder of its path) counts, not only what is already there, so a successful
+/// write never leaves the folder one the next run refuses.
+#[test]
+fn a_write_that_would_pass_the_byte_cap_or_the_entry_bound_is_refused() {
+    let (_d, t) = storage();
+    let cap = 64 << 10;
+    let wide = chat_tmp::MAX_ENTRIES;
+    write(t.root(), "kept.bin", &vec![1u8; 40 << 10]).unwrap();
+    // under the cap now, over it with the write: refused, nothing written
+    let line = refused(write_within(
+        t.root(),
+        "big.bin",
+        &vec![2u8; 40 << 10],
+        cap,
+        wide,
+    ));
+    assert!(line.contains("is full"), "{line}");
+    assert!(!t.path().join("big.bin").exists());
+    // a write that fits goes through, and the folder is still one a run is given
+    write_within(t.root(), "ok.bin", &vec![3u8; 8 << 10], cap, wide).unwrap();
+    t.root().check_room_within(cap, wide).unwrap();
+    // a replacement counts what it writes beside the old file (its temp file is the peak)
+    assert!(refused(write_within(
+        t.root(),
+        "kept.bin",
+        &vec![4u8; 40 << 10],
+        cap,
+        wide
+    ))
+    .contains("is full"));
+    assert_eq!(fs::read(t.path().join("kept.bin")).unwrap()[0], 1);
+    // a write bigger than the cap alone is refused even in an empty folder
+    let (_d2, empty) = storage();
+    assert!(refused(write_within(
+        empty.root(),
+        "x.bin",
+        &vec![0u8; 8 << 10],
+        4 << 10,
+        wide
+    ))
+    .contains("is full"));
+    // entries: the file and each new folder of its path count
+    let (_d3, few) = storage();
+    write_within(few.root(), "a", b"x", chat_tmp::CAP_BYTES, 3).unwrap();
+    write_within(few.root(), "b", b"x", chat_tmp::CAP_BYTES, 3).unwrap();
+    // one entry of room: a file in a new folder takes two
+    assert!(refused(write_within(
+        few.root(),
+        "d/c",
+        b"x",
+        chat_tmp::CAP_BYTES,
+        3
+    ))
+    .contains("is full"));
+    assert!(
+        !few.path().join("d").exists(),
+        "no folder made for a refused write"
+    );
+    write_within(few.root(), "c", b"x", chat_tmp::CAP_BYTES, 3).unwrap();
+    assert!(
+        refused(write_within(few.root(), "e", b"x", chat_tmp::CAP_BYTES, 3)).contains("is full")
+    );
+    few.root()
+        .check_room_within(chat_tmp::CAP_BYTES, 3)
+        .unwrap();
 }
 
 /// A secret's value reaches the shared folder through a run that was given it, and the scan that
@@ -412,8 +604,10 @@ fn list_and_read_are_refused_while_a_run_with_a_secret_is_in_flight_or_the_folde
     let (_d, t) = storage();
     write(t.root(), "a.txt", b"fine").unwrap();
     {
-        let _run = t.root().begin_secret_run();
-        let _second = t.root().begin_secret_run();
+        let (run, second) = (t.root().begin_secret_run(), t.root().begin_secret_run());
+        // scanned, as a run that ended is (a guard dropped unsettled taints the folder)
+        run.settle();
+        second.settle();
         assert_eq!(refused(list(t.root(), "")), SECRET_RUN);
         assert_eq!(refused(read(t.root(), "a.txt", None, None)), SECRET_RUN);
         assert!(!SECRET_RUN.contains('\n'));
@@ -428,8 +622,11 @@ fn list_and_read_are_refused_while_a_run_with_a_secret_is_in_flight_or_the_folde
     assert_eq!(list(t.root(), "").unwrap().items.len(), 2);
     // a process of a run that could not be ended may write after any scan: closed until the chat ends
     t.root().taint();
-    assert_eq!(refused(list(t.root(), "")), SECRET_RUN);
-    assert_eq!(refused(read(t.root(), "a.txt", None, None)), SECRET_RUN);
+    assert_eq!(refused(list(t.root(), "")), TAINTED);
+    assert_eq!(refused(read(t.root(), "a.txt", None, None)), TAINTED);
+    // the line for a run in flight says to try again; the one for a taint must not (it never clears)
+    assert!(SECRET_RUN.contains("try again") && !TAINTED.contains("try again"));
+    assert!(TAINTED.contains("rest of this chat") && !TAINTED.contains('\n'));
     write(t.root(), "c.txt", b"x").unwrap();
 }
 

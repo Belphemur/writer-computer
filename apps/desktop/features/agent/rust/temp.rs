@@ -246,6 +246,8 @@ async fn temp(call: Call) -> Result<Value, IpcError> {
             _ => refused("not a tool of the temp storage"),
         }
     };
+    // a socket command's handler, which every one in `ipc` and the features does with tokio's own
+    // `spawn_blocking` (`commands::blocking` is the Tauri commands' way and answers an `AppError`)
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|_| IpcError::new(ErrorCode::Internal, "the temp storage call failed"))
@@ -283,11 +285,19 @@ fn plain(name: &str) -> String {
         .collect()
 }
 
+/// Room kept after the rows for the summary lines (the omitted count and the storage's use).
+const LIST_TAIL_BYTES: usize = 1024;
+
+/// One row per entry, then the summary. A row is added only while it and the summary still fit in
+/// the tool's result (`MAX_RESULT_BYTES`, past which the route cuts the tail off and the summary
+/// with it), and every entry not shown, cut by this or by the listing's own bound, is counted.
 fn render_list(listing: &files::Listing) -> String {
+    let room = crate::cli::mcp::MAX_RESULT_BYTES - LIST_TAIL_BYTES;
     let mut out = String::new();
+    let mut shown = 0;
     for item in &listing.items {
         let time = crate::bases::datetime::iso_string(item.modified.saturating_mul(1000), true);
-        out.push_str(&format!(
+        let row = format!(
             "{}\t{}\t{time}Z\t{}{}\n",
             item.kind.word(),
             item.size,
@@ -297,15 +307,20 @@ fn render_list(listing: &files::Listing) -> String {
             } else {
                 ""
             }
-        ));
+        );
+        if out.len() + row.len() > room {
+            break;
+        }
+        out.push_str(&row);
+        shown += 1;
     }
     if listing.items.is_empty() {
         out.push_str("(empty)\n");
     }
-    if listing.more > 0 {
+    let more = listing.more + (listing.items.len() - shown);
+    if more > 0 {
         out.push_str(&format!(
-            "[{} more entries not shown{}]\n",
-            listing.more,
+            "[{more} more entries not shown{}]\n",
             if listing.unread { " (at least)" } else { "" }
         ));
     } else if listing.unread {
@@ -646,6 +661,42 @@ mod tests {
             }),
             "(empty)\n"
         );
+    }
+
+    /// A folder of a thousand long names cannot pass the tool's result cap, which would cut the
+    /// tail and the summary off: rows stop in time, the summary stays, every unshown entry counts.
+    #[test]
+    fn a_listing_of_long_names_stays_within_the_result_cap_and_counts_what_it_leaves_out() {
+        let items: Vec<files::Item> = (0..files::MAX_LISTED)
+            .map(|i| files::Item {
+                name: format!("{i:04}{}", "n".repeat(250)),
+                kind: files::Kind::File,
+                size: 1,
+                modified: 1_700_000_000,
+            })
+            .collect();
+        let listing = files::Listing {
+            items,
+            more: 7,
+            unread: false,
+            used: Some(crate::pysandbox::chat_tmp::Used {
+                bytes: 4096,
+                complete: true,
+            }),
+            cap: 2 << 30,
+        };
+        let text = render_list(&listing);
+        assert!(
+            text.len() <= crate::cli::mcp::MAX_RESULT_BYTES,
+            "{}",
+            text.len()
+        );
+        let rows = text.lines().filter(|l| l.starts_with("file\t")).count();
+        assert!(rows > 500 && rows < files::MAX_LISTED, "{rows}");
+        let last: Vec<&str> = text.lines().rev().take(2).collect();
+        assert_eq!(last[0], "[the storage uses 4096 of 2147483648 bytes]");
+        let omitted = files::MAX_LISTED - rows + 7;
+        assert_eq!(last[1], format!("[{omitted} more entries not shown]"));
     }
 
     // ---- the app's side, as the in-process route calls it --------------------------------------
