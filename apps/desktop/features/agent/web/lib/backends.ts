@@ -216,7 +216,7 @@ export type BackendStatus =
       /** The backend refuses to start on it (else the minimum is advice). */
       enforced: boolean;
       /** Why it refuses, when it says. */
-      issue: "tooOld" | "newerMajor" | null;
+      issue: NonNullable<DetectedProgram["versionIssue"]> | null;
     }
   | { kind: "error"; message: string };
 

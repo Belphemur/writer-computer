@@ -1,8 +1,9 @@
 """Refresh the pinned OpenAPI contract from a private OpenCode server and gate the upgrade (stdlib only).
 
-  python3 -I refresh_contract.py --out DIR [--bin opencode] [--previous FILE] [--work DIR] [--accept]
+  python3 -I refresh_contract.py --out DIR [--bin opencode] [--previous FILE] [--first] [--work DIR] [--accept]
 
-Run from this folder, DIR is `../../contract`. --previous defaults to DIR/openapi.json when it exists.
+Run from this folder, DIR is `../../contract`. --previous defaults to DIR/openapi.json; an explicit --previous
+that does not exist, or a missing default without --first (the very first pin), is an error (exit 2).
 --work holds the private server's config, home and logs (default: a fresh temporary directory, never inside a
 git checkout).
 
@@ -15,6 +16,8 @@ document with the previous one BEFORE writing anything:
     enum value, a removed response or union member, a newly required request field, or a read path that no
     longer resolves with its type is a breaking change; a description, a pattern, an added optional property or
     an added enum value is not;
+  - a response that WIDENS (a type gains a type or null, a field leaves `required`) is breaking: Writer's types were
+    written for the narrower one; a request may widen and a response may narrow freely;
   - on a breaking change nothing is written and the exit code is 1, unless --accept says a person read the
     report and takes the new contract (fix the wire types after that; the Rust contract test is the next gate).
 
@@ -120,9 +123,13 @@ def breaking(old, new, direction, path="", out=None):
 
 def _dict(old, new, direction, path, out):
     # types
+    # `"null"` in a type list is an `anyOf` null branch: types_of sees both the same way. What Writer
+    # sends may only widen, what it receives may only narrow.
     a, b = types_of(old), types_of(new)
-    if a and not a <= b:
-        out.append(f"{path}.type: {sorted(a)} -> {sorted(b)}")
+    if direction == "request" and a and not a <= b:
+        out.append(f"{path}.type: {sorted(a)} -> {sorted(b)} (narrowed)")
+    elif direction == "response" and a and not b <= a:
+        out.append(f"{path}.type: {sorted(a)} -> {sorted(b)} (widened)")
     if "const" in old and old["const"] != new.get("const", old["const"]):
         out.append(f"{path}.const: {old['const']!r} -> {new['const']!r}")
     # enum: a removed value
@@ -140,7 +147,12 @@ def _dict(old, new, direction, path, out):
                 out.append(f"{path}.properties.{name}: removed")
             else:
                 breaking(sub, np_[name], direction, f"{path}.{name}", out)
-    # required: a newly required field breaks what Writer sends
+    # required: a newly required field breaks what Writer sends; a field that leaves it breaks what
+    # Writer receives (it may now be absent)
+    if direction == "response" and isinstance(old.get("required"), list) and isinstance(new.get("required", []), list):
+        gone = [r for r in old["required"] if r not in new.get("required", []) and r in (new.get("properties") or {})]
+        if gone:
+            out.append(f"{path}.required: {gone} no longer required")
     if direction == "request" and isinstance(old.get("required", []), list) and isinstance(new.get("required", []), list):
         added = [r for r in new.get("required", []) if r not in old.get("required", [])]
         if added:
@@ -243,7 +255,9 @@ def read_types(doc, route, path):
     out = []
     for n in nodes:
         for b in _branches(n, schemas):
-            out.append(sorted(types_of(b)))
+            t = types_of(b) - {"null"}
+            if t:
+                out.append(t)
     return out
 
 
@@ -276,12 +290,21 @@ def check(prev, new, used):
         elif key in eo:
             for x in breaking(eo[key], en[key], "response", "event"):
                 lines.append(f"event {key}: {x}")
+    return lines + check_reads(new, used)
+
+
+def check_reads(new, used):
+    """The response paths Writer reads through `Value` (used.json "reads"), against the new document alone: each
+    must resolve, to the type Writer expects (`a|b`: either). A null branch is no type: the code reads through
+    `as_str` and friends, which take null for absent."""
+    lines = []
     for r in used.get("reads", []):
         have = read_types(new, r["route"], r["path"])
+        allowed = set(r["type"].split("|"))
         if not have:
             lines.append(f"read {r['route']} {r['path']}: no longer in the contract")
-        elif any(r["type"] not in t for t in have):
-            lines.append(f"read {r['route']} {r['path']}: now {have}, Writer expects {r['type']}")
+        elif any(not (t <= allowed) for t in have):
+            lines.append(f"read {r['route']} {r['path']}: now {[sorted(t) for t in have]}, Writer expects {r['type']}")
     return lines
 
 
@@ -315,6 +338,7 @@ def main(argv=None):
     p.add_argument("--previous", default="", help="the old openapi.json (default: OUT/openapi.json when it exists)")
     p.add_argument("--work", default="", help="folder for the private server's config, home and logs (default: a temp dir)")
     p.add_argument("--accept", action="store_true", help="write the new contract although Writer-used parts changed")
+    p.add_argument("--first", action="store_true", help="there is no previous contract (the very first pin): nothing to compare, the reads are still checked")
     a = p.parse_args(argv)
     work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="oc-contract-")
     os.environ["OC_WORK"] = work  # before oc is imported: it reads its folders at import time
@@ -330,19 +354,28 @@ def main(argv=None):
         code, doc = s.api("GET", "/openapi.json")
         assert code == 200 and "openapi" in doc, code
     doc.setdefault("info", {})["x-opencode-version"] = version  # the API reports "0.0.1": the stamp says which release this is
-    return decide(doc, version, a.out, a.previous, a.accept)
+    return decide(doc, version, a.out, a.previous, a.accept, a.first)
 
 
-def decide(doc, version, out_dir, previous, accept):
-    """Compare, then write (or not). Returns the exit code."""
-    prev_path = previous or os.path.join(out_dir, "openapi.json")
-    flagged = []
+def decide(doc, version, out_dir, previous, accept, first=False):
+    """Compare, then write (or not). Returns the exit code: 0 written, 1 breaking (nothing written), 2 usage."""
+    default = os.path.join(out_dir, "openapi.json")
+    prev_path = previous or default
+    used = json.load(open(os.path.join(HERE, "used.json")))
     if os.path.exists(prev_path):
         prev = json.load(open(prev_path))  # read first: it may be the file that is written below
-        used = json.load(open(os.path.join(HERE, "used.json")))
         flagged = report(prev, doc, used)
+    elif previous:
+        print(f"--previous {previous}: no such file")
+        return 2
+    elif first:
+        print("no previous contract (--first): only the reads are checked")
+        flagged = check_reads(doc, used)
+        for line in flagged:
+            print("  BREAKING", line)
     else:
-        print("no previous contract: nothing to compare")
+        print(f"no previous contract at {default}: pass --previous FILE, or --first for the very first pin")
+        return 2
     if flagged and not accept:
         print(f"Writer-used contract changed ({len(flagged)}): nothing written; read the report, then --accept")
         return 1

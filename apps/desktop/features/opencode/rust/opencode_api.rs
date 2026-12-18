@@ -225,7 +225,9 @@ routes! {
 /// route, the path in its 200 reply (`.` between properties, `[]` an array's items, `*` a map's
 /// values) and the JSON Schema `type` it expects. The wire-type tables above cannot say these, so
 /// the contract test checks each one resolves, and the upgrade gate (`tools/used.json`) flags a
-/// removed or retyped one.
+/// removed or retyped one. `ty` is one JSON Schema type, or several joined with `|` where the reply
+/// has a few (a tool's `input` is a string until it is parsed); a null branch is never a type here,
+/// the code reads through `as_str` and friends, which take null for absent.
 #[derive(Debug)]
 pub struct Read {
     pub route: &'static Route,
@@ -237,7 +239,12 @@ const fn read(route: &'static Route, path: &'static str, ty: &'static str) -> Re
     Read { route, path, ty }
 }
 
-/// Every such field. Add a row where code starts reading a new `Value` path.
+/// The fields read through `Value`, kept BY HAND: no seam ties a row to the code that reads it, so a
+/// new `v["x"]["y"]` of a reply needs its row here. What is checked is the table, not the readers:
+/// `every_value_read_resolves_in_the_contract_with_its_type` (below) checks that each row resolves
+/// in the pinned contract with its type, and `tools/refresh_contract.py` checks them against a new
+/// release before it writes one. The readers are `driver.rs`, `models.rs`, `config.rs`,
+/// `opencode_events.rs` (the message list), `server.rs` and `transport.rs`.
 pub const READS: &[Read] = &[
     read(&AGENTS, "data[].id", "string"),
     read(&AGENTS, "data[].mode", "string"),
@@ -272,6 +279,32 @@ pub const READS: &[Read] = &[
     read(&MCP, "data[].status.status", "string"),
     read(&SKILLS, "data[].name", "string"),
     read(&COMMANDS, "data[].name", "string"),
+    read(&MODELS, "data[].cost[].input", "number"),
+    read(&MODELS, "data[].cost[].output", "number"),
+    read(&MODELS, "data[].capabilities.input", "array"),
+    read(&MODELS, "data[].capabilities.tools", "boolean"),
+    read(&CONFIG, "[].path", "string"),
+    read(&SESSIONS_ACTIVE, "data", "object"),
+    read(&INBOX, "data[].id", "string"),
+    read(&PERMISSIONS, "data[].id", "string"),
+    read(&PERMISSIONS, "data[].action", "string"),
+    read(&PERMISSIONS, "data[].resources", "array"),
+    read(&PERMISSIONS, "data[].source.id", "string"),
+    read(&FORMS, "data[].id", "string"),
+    read(&MESSAGES, "data[].id", "string"),
+    read(&MESSAGES, "data[].type", "string"),
+    read(&MESSAGES, "data[].outcome", "string"),
+    read(&MESSAGES, "data[].time.created", "number"),
+    read(&MESSAGES, "data[].content[].type", "string"),
+    read(&MESSAGES, "data[].content[].text", "string"),
+    read(&MESSAGES, "data[].content[].id", "string"),
+    read(&MESSAGES, "data[].content[].name", "string"),
+    read(&MESSAGES, "data[].content[].state.status", "string"),
+    read(&MESSAGES, "data[].content[].state.input", "object|string"),
+    read(&MESSAGES, "data[].content[].state.content", "array"),
+    read(&MESSAGES, "data[].content[].state.error.message", "string"),
+    read(&MESSAGES, "data[].content[].state.error.type", "string"),
+    read(&MESSAGES, "data[].content[].state.metadata", "object"),
     read(&SESSION_CREATE, "data.id", "string"),
     read(&GENERATE, "data.text", "string"),
 ];
@@ -864,6 +897,21 @@ mod tests {
         out
     }
 
+    /// Does the schema node allow only the types in `expected` (`a|b`)? `"null"` in a type list is
+    /// the same as an `anyOf` null branch (the resolver already split those): neither counts, a
+    /// node that is only null is skipped.
+    fn read_type_ok(node: &Value, expected: &str) -> bool {
+        let allowed: BTreeSet<&str> = expected.split('|').collect();
+        let types: BTreeSet<&str> = match &node["type"] {
+            Value::String(t) => [t.as_str()].into(),
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => return false,
+        };
+        let types: BTreeSet<&str> = types.into_iter().filter(|t| *t != "null").collect();
+        types.is_subset(&allowed)
+            && (!types.is_empty() || node["type"] == "null" || node["type"].is_array())
+    }
+
     /// Writer reads these through `Value`, which no wire type pins: each must resolve in the
     /// contract, to the type the code expects. A removed field fails here, not at run time.
     #[test]
@@ -882,12 +930,10 @@ mod tests {
             );
             assert!(!found.is_empty(), "{which}: not in the contract");
             for f in &found {
-                let ty = &f["type"];
-                let ok = ty.as_str() == Some(r.ty)
-                    || ty.as_array().is_some_and(|a| a.iter().any(|t| t == r.ty));
                 assert!(
-                    ok,
-                    "{which}: the contract says {ty}, Writer expects {}",
+                    read_type_ok(f, r.ty),
+                    "{which}: the contract says {}, Writer expects {}",
+                    f["type"],
                     r.ty
                 );
             }
@@ -895,6 +941,27 @@ mod tests {
     }
 
     /// The resolver itself: a removed property finds nothing, a retyped one is caught.
+    #[test]
+    fn a_nullable_type_is_read_like_a_plain_one_whichever_way_it_is_spelled() {
+        let list = json!({"type": ["string", "null"]});
+        let any_of = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+        let doc = json!({});
+        assert!(read_type_ok(&list, "string"));
+        assert!(!read_type_ok(&list, "integer"));
+        assert!(!read_type_ok(
+            &json!({"type": ["string", "integer"]}),
+            "string"
+        ));
+        assert!(read_type_ok(
+            &json!({"type": ["string", "integer"]}),
+            "integer|string"
+        ));
+        // the `anyOf` spelling: the resolver gives one branch per member, null among them
+        let branches = resolve_read(&doc, &any_of, &[], 0);
+        assert_eq!(branches.len(), 2);
+        assert!(branches.iter().all(|b| read_type_ok(b, "string")));
+    }
+
     #[test]
     fn the_read_resolver_finds_nothing_for_a_removed_field() {
         let doc = json!({"components": {"schemas": {"M": {

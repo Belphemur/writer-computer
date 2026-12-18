@@ -2949,11 +2949,8 @@ fn a_hidden_agent_of_another_name_is_foreign_and_opencodes_own_are_not() {
         super::config::foreign_agents(&[json!({"id": "summary", "mode": "all"})], &ours),
         ["summary"]
     );
-    assert!(super::config::foreign_agents(
-        &list(json!({"id": "x", "mode": "all", "disabled": true})),
-        &ours
-    )
-    .is_empty());
+    // a disabled agent is absent from the server's list, so it is never foreign
+    assert!(super::config::foreign_agents(&[], &ours).is_empty());
 }
 
 /// The real 2.4.0 lists (`fixtures/config-load.json`, s35): the built-in list is foreign, Writer's
@@ -3008,7 +3005,7 @@ fn hidden_disabled_and_writers_own_agents_are_fine() {
         {"id": "writer", "mode": "primary"},
         {"id": "writer-worker", "mode": "subagent"},
         {"id": "compaction", "mode": "primary", "hidden": true},
-        {"id": "title", "mode": "primary", "disabled": true},
+        // (the user's disabled agent, `title`, is absent from the server's list)
         {"id": "tool-helper", "mode": "tool"},
     ])));
     send_first(&r);

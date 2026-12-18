@@ -131,6 +131,43 @@ class Compare(unittest.TestCase):
         new = edit(lambda d: d["components"]["schemas"]["Event.A"]["properties"]["data"]["properties"].pop("n"))
         self.assertTrue(any(x.startswith("event a.happened") for x in self.check(new)))
 
+    # a response that WIDENS is the break: Writer's types were written for the old, narrower one
+    def test_a_response_type_widened_to_a_nullable_list_is_breaking(self):
+        new = edit(lambda d: model(d)["properties"]["limit"]["properties"]["context"].update(type=["integer", "null"]))
+        self.assertTrue(any("limit" in x and "type" in x for x in self.check(new)), self.check(new))
+
+    def test_a_response_type_widened_to_an_anyof_null_is_breaking(self):
+        def f(d):
+            ctx = model(d)["properties"]["limit"]["properties"]["context"]
+            ctx.pop("type")
+            ctx["anyOf"] = [{"type": "integer"}, {"type": "null"}]
+        self.assertTrue(any("type" in x for x in self.check(edit(f))), self.check(edit(f)))
+
+    def test_a_response_type_widened_to_two_types_is_breaking(self):
+        new = edit(lambda d: model(d)["properties"]["id"].update(type=["string", "integer"]))
+        self.assertTrue(any("type" in x for x in self.check(new)), self.check(new))
+
+    def test_a_response_field_that_leaves_required_is_breaking(self):
+        new = edit(lambda d: model(d).update(required=[]))
+        self.assertTrue(any("no longer required" in x for x in self.check(new)), self.check(new))
+
+    def test_a_request_may_widen_and_a_response_may_narrow(self):
+        def f(d):
+            body = d["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            body["properties"]["prompt"]["type"] = ["string", "null"]  # accepts more
+            model(d)["properties"]["id"]["type"] = "string"
+            model(d)["required"] = ["id", "limit"]  # guarantees more
+        self.assertEqual(self.check(edit(f)), [])
+
+    def test_a_nullable_read_is_the_same_as_a_plain_one_for_both_spellings(self):
+        def list_form(d):
+            model(d)["properties"]["id"]["type"] = ["string", "null"]
+        def anyof_form(d):
+            model(d)["properties"]["id"] = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        for f in (list_form, anyof_form):
+            lines = [x for x in self.check(edit(f)) if x.startswith("read ")]
+            self.assertEqual(lines, [], lines)
+
     def test_a_removed_route_is_breaking(self):
         new = edit(lambda d: d["paths"].pop("/api/model"))
         self.assertTrue(any("missing in the new contract" in x for x in self.check(new)))
@@ -162,6 +199,36 @@ class Decide(unittest.TestCase):
         self.assertIn("context", json.dumps(json.load(open(os.path.join(self.dir, "openapi.json")))))
         self.assertEqual(rc.decide(new, "2.0.0", self.dir, "", True), 0)
         self.assertEqual(open(os.path.join(self.dir, "VERSION")).read().strip(), "2.0.0")
+
+
+class Previous(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="oc-selfcheck-out-")
+        used_dir = tempfile.mkdtemp(prefix="oc-selfcheck-used-")
+        json.dump(USED, open(os.path.join(used_dir, "used.json"), "w"))
+        self._here = rc.HERE
+        rc.HERE = used_dir
+
+    def tearDown(self):
+        rc.HERE = self._here
+
+    def written(self):
+        return os.path.exists(os.path.join(self.dir, "openapi.json"))
+
+    def test_an_explicit_previous_that_is_missing_is_an_error(self):
+        self.assertEqual(rc.decide(copy.deepcopy(BASE), "1.0.0", self.dir, os.path.join(self.dir, "nope.json"), False), 2)
+        self.assertFalse(self.written())
+
+    def test_a_missing_default_previous_needs_first(self):
+        self.assertEqual(rc.decide(copy.deepcopy(BASE), "1.0.0", self.dir, "", False), 2)
+        self.assertFalse(self.written())
+        self.assertEqual(rc.decide(copy.deepcopy(BASE), "1.0.0", self.dir, "", False, first=True), 0)
+        self.assertTrue(self.written())
+
+    def test_the_reads_are_checked_even_with_no_previous(self):
+        new = edit(lambda d: model(d)["properties"]["limit"]["properties"].pop("context"))
+        self.assertEqual(rc.decide(new, "1.0.0", self.dir, "", False, first=True), 1)
+        self.assertFalse(self.written())
 
 
 class Isolation(unittest.TestCase):

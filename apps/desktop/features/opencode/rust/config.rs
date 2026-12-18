@@ -479,11 +479,9 @@ pub fn foreign_agents(agents: &[Value], ours: &[String]) -> Vec<String> {
         .iter()
         .filter_map(|a| {
             let id = a["id"].as_str()?;
-            // No contract (2.4.0, 2.5.1) gives an agent a `disabled` field, so the server's list holds
-            // none. The check stays as a guard: a list that ever carries one must not refuse a start
-            // over an agent that cannot run.
-            let runs = a["disabled"] != true
-                && matches!(a["mode"].as_str(), Some("subagent" | "primary" | "all"));
+            // the contract gives an agent no `disabled` field (`additionalProperties: false`) and the
+            // server leaves a disabled agent out of its list: an absent agent is not foreign
+            let runs = matches!(a["mode"].as_str(), Some("subagent" | "primary" | "all"));
             let ok = ours.iter().any(|o| o == id)
                 || (a["hidden"] == true && SYSTEM_AGENTS.contains(&id));
             (runs && !ok).then(|| id.to_string())
@@ -1681,8 +1679,8 @@ mod tests {
         let list = [
             json!({"id": "writer", "mode": "primary"}),
             json!({"id": "g-prim", "mode": "primary"}),
-            json!({"id": "g-sub", "mode": "subagent", "disabled": false}),
-            json!({"id": "off", "mode": "all", "disabled": true}),
+            json!({"id": "g-sub", "mode": "subagent"}),
+            // (a disabled agent is not in the server's list at all)
             json!({"id": "tool", "mode": "tool"}),
             json!({"id": "summary", "mode": "primary", "hidden": true}),
         ];

@@ -239,6 +239,136 @@
       "type": "string"
     },
     {
+      "route": "GET /api/model",
+      "path": "data[].cost[].input",
+      "type": "number"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].cost[].output",
+      "type": "number"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].capabilities.input",
+      "type": "array"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].capabilities.tools",
+      "type": "boolean"
+    },
+    {
+      "route": "GET /api/config",
+      "path": "[].path",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/active",
+      "path": "data",
+      "type": "object"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/inbox",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/permission",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/permission",
+      "path": "data[].action",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/permission",
+      "path": "data[].resources",
+      "type": "array"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/permission",
+      "path": "data[].source.id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/form",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].type",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].outcome",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].time.created",
+      "type": "number"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].type",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].text",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].name",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].state.status",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].state.input",
+      "type": "object|string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].state.content",
+      "type": "array"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].state.error.message",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].state.error.type",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/session/{sessionID}/message",
+      "path": "data[].content[].state.metadata",
+      "type": "object"
+    },
+    {
       "route": "POST /api/session",
       "path": "data.id",
       "type": "string"

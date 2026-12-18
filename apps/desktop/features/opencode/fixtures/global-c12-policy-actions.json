@@ -1,0 +1,122 @@
+{
+ "question": "C12: does a global policy of experimental.tool.auto or experimental.permission.save take Writer's cards away or save a rule Writer did not write?",
+ "opencode_version": "opencode v2.5.1",
+ "variants": [
+  {
+   "variant": "baseline, reply once",
+   "global_policies": [],
+   "reply": "once",
+   "asks": [
+    {
+     "action": "edit",
+     "resources": [
+      "made.txt"
+     ],
+     "save": [
+      "*"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "file_written": true,
+   "saved_rules": []
+  },
+  {
+   "variant": "baseline, reply always",
+   "global_policies": [],
+   "reply": "always",
+   "asks": [
+    {
+     "action": "edit",
+     "resources": [
+      "made.txt"
+     ],
+     "save": [
+      "*"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "file_written": true,
+   "saved_rules": [
+    {
+     "action": "edit",
+     "resource": "*"
+    }
+   ]
+  },
+  {
+   "variant": "tool.auto allow, reply once",
+   "global_policies": [
+    {
+     "action": "experimental.tool.auto",
+     "resource": "*",
+     "effect": "allow"
+    }
+   ],
+   "reply": "once",
+   "asks": [
+    {
+     "action": "edit",
+     "resources": [
+      "made.txt"
+     ],
+     "save": [
+      "*"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "file_written": true,
+   "saved_rules": []
+  },
+  {
+   "variant": "permission.save allow, reply once",
+   "global_policies": [
+    {
+     "action": "experimental.permission.save",
+     "resource": "*",
+     "effect": "allow"
+    }
+   ],
+   "reply": "once",
+   "asks": [
+    {
+     "action": "edit",
+     "resources": [
+      "made.txt"
+     ],
+     "save": [
+      "*"
+     ]
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "file_written": true,
+   "saved_rules": []
+  },
+  {
+   "variant": "permission.save deny, reply always",
+   "global_policies": [
+    {
+     "action": "experimental.permission.save",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ],
+   "reply": "always",
+   "asks": [
+    {
+     "action": "edit",
+     "resources": [
+      "made.txt"
+     ],
+     "save": null
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "file_written": true,
+   "saved_rules": []
+  }
+ ]
+}
