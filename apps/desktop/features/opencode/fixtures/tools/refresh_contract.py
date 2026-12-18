@@ -1,32 +1,53 @@
-"""Refresh the pinned OpenAPI contract from a private OpenCode server and print what changed (stdlib only).
+"""Refresh the pinned OpenAPI contract from a private OpenCode server and gate the upgrade (stdlib only).
 
-  python3 -I refresh_contract.py --out DIR [--bin opencode] [--previous DIR/openapi.json] [--work DIR]
+  python3 -I refresh_contract.py --out DIR [--bin opencode] [--previous FILE] [--work DIR] [--accept]
 
---work holds the private server's config and logs (default: a fresh temporary directory, never inside a git
-checkout).
+Run from this folder, DIR is `../../contract`. --previous defaults to DIR/openapi.json when it exists.
+--work holds the private server's config, home and logs (default: a fresh temporary directory, never inside a
+git checkout).
 
-Starts its own server (same safety rules as run.py), reads `GET /api/info` for the version and `GET /openapi.json`,
-writes DIR/openapi.json (the document, stamped with `info["x-opencode-version"]`) and DIR/VERSION (the version
-alone: the one place Writer's minimum supported OpenCode comes from, `MIN_VERSION`), and, with --previous (the old openapi.json; it
-may be the file --out overwrites: it is read first), prints the added and removed routes and events, and the
-changes (request, parameters, responses; $refs resolved) in the routes and events listed in used.json.
-Exit code 1 when something Writer uses changed, so an upgrade does not slip through.
+Starts its own server (same safety rules as run.py: a free port, a synthetic HOME and XDG_* homes inside the
+work folder, no model call), reads `GET /api/info` for the version and `GET /openapi.json`, and compares the new
+document with the previous one BEFORE writing anything:
+
+  - what Writer uses (used.json, generated from `rust/opencode_api.rs`: its routes, events and the response
+    fields it reads through `Value`) is compared semantically: a removed property, a changed type, a removed
+    enum value, a removed response or union member, a newly required request field, or a read path that no
+    longer resolves with its type is a breaking change; a description, a pattern, an added optional property or
+    an added enum value is not;
+  - on a breaking change nothing is written and the exit code is 1, unless --accept says a person read the
+    report and takes the new contract (fix the wire types after that; the Rust contract test is the next gate).
+
+On success it writes DIR/openapi.json (the document, stamped with `info["x-opencode-version"]`) and DIR/VERSION
+(the version alone: the one place Writer's minimum supported OpenCode comes from, `MIN_VERSION`).
+
+Self-checks: `python3 -I refresh_contract_selfcheck.py`.
 """
 import argparse, json, os, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Keys of a schema node that say nothing about its shape. They are dropped from schema nodes only: a
+# PROPERTY named "description" or "title" is a name in a `properties` map and stays.
+METADATA = ("description", "title", "examples", "example", "$comment")
+NAME_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
 
 
-def resolve(node, schemas, depth=0, seen=()):
+def resolve(node, schemas, depth=0, seen=(), names=False):
+    """The node with every $ref followed. `names`: the node is a map of names (a `properties` object), whose
+    keys are kept whatever they are."""
     if isinstance(node, dict):
-        if "$ref" in node:
+        if not names and "$ref" in node:
             name = node["$ref"].split("/")[-1]
             if name in seen or depth > 12:
                 return "<" + name + ">"
             return resolve(schemas.get(name, {}), schemas, depth + 1, seen + (name,))
-        return {k: resolve(v, schemas, depth, seen) for k, v in node.items() if k not in ("description", "title", "examples")}
+        return {
+            k: resolve(v, schemas, depth, seen, names=(not names and k in NAME_MAPS))
+            for k, v in node.items()
+            if names or k not in METADATA
+        }
     if isinstance(node, list):
         return [resolve(x, schemas, depth, seen) for x in node]
     return node
@@ -53,63 +74,284 @@ def events(doc):
     return out
 
 
-def flat(node, prefix=""):
-    if isinstance(node, dict):
-        for k, v in node.items():
-            yield from flat(v, f"{prefix}.{k}" if prefix else k)
-    elif isinstance(node, list):
-        for i, v in enumerate(node):
-            yield from flat(v, f"{prefix}[{i}]")
-    else:
-        yield prefix, node
+# ------------------------------------------------------------------------------------------------
+# The semantic comparison: what in `new` can break a client written against `old`.
+
+UNIONS = ("anyOf", "oneOf", "allOf")
 
 
-def compare(label, old, new, used):
-    changed = False
-    print(f"{label}: {len(new)} now, {len(old)} before; added {sorted(set(new) - set(old))}; removed {sorted(set(old) - set(new))}")
-    for key in sorted(used):
-        if key not in new:
-            print(f"  USED {key}: missing in the new contract")
-            changed = True
-        elif key in old and old[key] != new[key]:
-            a, b = dict(flat(old[key])), dict(flat(new[key]))
-            diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
-            print(f"  USED {key}: changed at {diff[:12]}{' ...' if len(diff) > 12 else ''}")
-            changed = True
-    return changed
+def types_of(node):
+    """The JSON types a node allows: its own `type`, else the types its union members allow (a schema
+    that moved its `type` into an `allOf` is the same schema)."""
+    if not isinstance(node, dict):
+        return set()
+    t = node.get("type")
+    if t:
+        return set(t) if isinstance(t, list) else {t}
+    out = set()
+    for key in UNIONS:
+        for m in node.get(key, []) if isinstance(node.get(key), list) else []:
+            out |= types_of(m)
+    return out
 
 
-def main():
+def discriminator(member):
+    """The single value of a member's `type` property (an event's name), when it has one."""
+    t = member.get("properties", {}).get("type", {}) if isinstance(member, dict) else {}
+    e = t.get("enum") if isinstance(t, dict) else None
+    return e[0] if e and len(e) == 1 else None
+
+
+def breaking(old, new, direction, path="", out=None):
+    """Breaking changes from `old` to `new` as strings. `direction` is "request" (what Writer sends: a newly
+    required field breaks it) or "response" (what Writer receives: a removed field breaks it)."""
+    out = [] if out is None else out
+    if isinstance(old, dict) and isinstance(new, dict):
+        _dict(old, new, direction, path, out)
+    elif isinstance(old, list) and isinstance(new, list):
+        pass  # lists are handled by the keys that own them (required, enum, unions, parameters)
+    elif isinstance(old, bool) and isinstance(new, bool):
+        if direction == "request" and path.endswith("requestBody.required") and new and not old:
+            out.append(f"{path}: the body is now required")
+    elif type(old) is not type(new) and not (old is None or new is None):
+        out.append(f"{path or '<root>'}: {type(old).__name__} -> {type(new).__name__}")
+    return out
+
+
+def _dict(old, new, direction, path, out):
+    # types
+    a, b = types_of(old), types_of(new)
+    if a and not a <= b:
+        out.append(f"{path}.type: {sorted(a)} -> {sorted(b)}")
+    if "const" in old and old["const"] != new.get("const", old["const"]):
+        out.append(f"{path}.const: {old['const']!r} -> {new['const']!r}")
+    # enum: a removed value
+    if isinstance(old.get("enum"), list) and isinstance(new.get("enum"), list):
+        gone = [v for v in old["enum"] if v not in new["enum"]]
+        if gone:
+            out.append(f"{path}.enum: removed {gone}")
+    elif isinstance(old.get("enum"), list) and "enum" not in new and "const" not in new:
+        pass  # an enum widened to its type
+    # properties: a removed one; the rest recursed (a property is the same as before or better)
+    op, np_ = old.get("properties"), new.get("properties")
+    if isinstance(op, dict):
+        for name, sub in op.items():
+            if not isinstance(np_, dict) or name not in np_:
+                out.append(f"{path}.properties.{name}: removed")
+            else:
+                breaking(sub, np_[name], direction, f"{path}.{name}", out)
+    # required: a newly required field breaks what Writer sends
+    if direction == "request" and isinstance(old.get("required", []), list) and isinstance(new.get("required", []), list):
+        added = [r for r in new.get("required", []) if r not in old.get("required", [])]
+        if added:
+            out.append(f"{path}.required: newly required {added}")
+    for key in ("items", "additionalProperties"):
+        if key in old:
+            o, n = old[key], new.get(key)
+            if isinstance(o, dict) and isinstance(n, dict):
+                breaking(o, n, direction, f"{path}.{key}", out)
+            elif o is not False and n is False:
+                out.append(f"{path}.{key}: now refused")
+            elif isinstance(o, dict) and n is None:
+                out.append(f"{path}.{key}: removed")
+    if isinstance(old.get("prefixItems"), list) and isinstance(new.get("prefixItems"), list):
+        for i, (o, n) in enumerate(zip(old["prefixItems"], new["prefixItems"])):
+            breaking(o, n, direction, f"{path}.prefixItems[{i}]", out)
+    # unions: every old member must still have a compatible new member (matched by its discriminator when
+    # it has one: an event inserted in the middle shifts every index)
+    for key in UNIONS:
+        if isinstance(old.get(key), list) and isinstance(new.get(key), list):
+            _union(old[key], new[key], direction, f"{path}.{key}", out)
+    # parameters: by name and place
+    if isinstance(old.get("parameters"), list) and isinstance(new.get("parameters"), list):
+        index = {(p.get("name"), p.get("in")): p for p in new["parameters"] if isinstance(p, dict)}
+        for p in old["parameters"]:
+            k = (p.get("name"), p.get("in"))
+            label = f"{path}.parameters[{k[0]}]"
+            if k not in index:
+                out.append(f"{label}: removed")
+                continue
+            breaking(p, index[k], direction, label, out)
+        old_keys = {(p.get("name"), p.get("in")) for p in old["parameters"]}
+        for k, p in index.items():
+            if k not in old_keys and p.get("required"):
+                out.append(f"{path}.parameters[{k[0]}]: newly required")
+    # requestBody / responses / content: a removed key is a removed reply or media type
+    for key in ("requestBody", "responses", "content", "schema"):
+        if key in old:
+            if key not in new:
+                out.append(f"{path}.{key}: removed")
+            elif key in ("responses", "content") and isinstance(old[key], dict) and isinstance(new[key], dict):
+                for name, sub in old[key].items():
+                    if name not in new[key]:
+                        out.append(f"{path}.{key}.{name}: removed")
+                    else:
+                        d = "response" if key == "responses" or direction == "response" else direction
+                        breaking(sub, new[key][name], d, f"{path}.{key}.{name}", out)
+            else:
+                d = "request" if key == "requestBody" else direction
+                breaking(old[key], new[key], d, f"{path}.{key}", out)
+    # a request body that became required
+    if path.endswith("requestBody") and new.get("required") is True and old.get("required") is not True and direction == "request":
+        out.append(f"{path}.required: the body is now required")
+
+
+def _union(old_members, new_members, direction, path, out):
+    by_key = {}
+    for m in new_members:
+        k = discriminator(m)
+        if k is not None:
+            by_key.setdefault(k, []).append(m)
+    for i, o in enumerate(old_members):
+        k = discriminator(o)
+        pool = by_key.get(k, []) if k is not None else new_members
+        if not any(not breaking(o, n, direction, "") for n in pool):
+            # the first candidate's reasons say what went wrong
+            why = breaking(o, pool[0], direction, "")[:2] if pool else ["no such member"]
+            out.append(f"{path}[{k if k is not None else i}]: no compatible member now ({'; '.join(why)})")
+
+
+def read_types(doc, route, path):
+    """The `type`s a response path resolves to in `doc` (empty: it does not resolve). Path syntax as in
+    `opencode_api.rs` `READS`: `.` between properties, `[]` an array's items, `*` a map's values."""
+    method, template = route.split(" ", 1)
+    schemas = doc.get("components", {}).get("schemas", {})
+    try:
+        reply = doc["paths"][template][method.lower()]["responses"]["200"]["content"]["application/json"]["schema"]
+    except KeyError:
+        return []
+    tokens = []
+    for seg in path.split("."):
+        name = seg.split("[", 1)[0]
+        if name:
+            tokens.append(name)
+        tokens += ["[]"] * seg.count("[]")
+    nodes = [reply]
+    for t in tokens:
+        nxt = []
+        for n in nodes:
+            for b in _branches(n, schemas):
+                if t == "[]":
+                    if "items" in b:
+                        nxt.append(b["items"])
+                elif t == "*":
+                    if isinstance(b.get("additionalProperties"), dict):
+                        nxt.append(b["additionalProperties"])
+                elif t in b.get("properties", {}):
+                    nxt.append(b["properties"][t])
+        nodes = nxt
+    out = []
+    for n in nodes:
+        for b in _branches(n, schemas):
+            out.append(sorted(types_of(b)))
+    return out
+
+
+def _branches(node, schemas, depth=0):
+    if depth > 12 or not isinstance(node, dict):
+        return []
+    if "$ref" in node:
+        return _branches(schemas.get(node["$ref"].split("/")[-1], {}), schemas, depth + 1)
+    members = [m for k in UNIONS for m in node.get(k, [])]
+    if not members:
+        return [node]
+    return [b for m in members for b in _branches(m, schemas, depth + 1)]
+
+
+def check(prev, new, used):
+    """Every breaking change Writer would feel, as report lines (empty: safe to take the new contract)."""
+    lines = []
+    ro, rn = routes(prev), routes(new)
+    for key in sorted(used.get("routes", [])):
+        if key not in rn:
+            lines.append(f"route {key}: missing in the new contract")
+        elif key in ro:
+            # parameters and requestBody are what Writer sends, responses what it receives
+            for x in breaking(ro[key], rn[key], "request"):
+                lines.append(f"route {key}: {x}")
+    eo, en = events(prev), events(new)
+    for key in sorted(used.get("events", [])):
+        if key not in en:
+            lines.append(f"event {key}: missing in the new contract")
+        elif key in eo:
+            for x in breaking(eo[key], en[key], "response", "event"):
+                lines.append(f"event {key}: {x}")
+    for r in used.get("reads", []):
+        have = read_types(new, r["route"], r["path"])
+        if not have:
+            lines.append(f"read {r['route']} {r['path']}: no longer in the contract")
+        elif any(r["type"] not in t for t in have):
+            lines.append(f"read {r['route']} {r['path']}: now {have}, Writer expects {r['type']}")
+    return lines
+
+
+def report(prev, new, used):
+    """Prints what changed (added and removed routes and events: information) and the breaking lines."""
+    ro, rn = routes(prev), routes(new)
+    eo, en = events(prev), events(new)
+    print(f"routes: {len(rn)} now, {len(ro)} before; added {len(set(rn) - set(ro))}; removed {sorted(set(ro) - set(rn))}")
+    print(f"events: {len(en)} now, {len(eo)} before; added {sorted(set(en) - set(eo))}; removed {sorted(set(eo) - set(en))}")
+    lines = check(prev, new, used)
+    for line in lines:
+        print("  BREAKING", line)
+    return lines
+
+
+def assert_isolated(server, work):
+    """The private server's HOME and every XDG home are inside the work folder: nothing of the user's own
+    OpenCode setup, login or data can be read."""
+    env = server.build_env()
+    work = os.path.abspath(work)
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        v = os.path.abspath(env.get(key, ""))
+        if os.path.commonpath([v, work]) != work:
+            raise RuntimeError(f"{key} is outside the work folder: refusing to start")
+
+
+def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True)
     p.add_argument("--bin", default=None)
-    p.add_argument("--previous", default="")
-    p.add_argument("--work", default="", help="folder for the private server's config and logs (default: a temp dir)")
-    a = p.parse_args()
+    p.add_argument("--previous", default="", help="the old openapi.json (default: OUT/openapi.json when it exists)")
+    p.add_argument("--work", default="", help="folder for the private server's config, home and logs (default: a temp dir)")
+    p.add_argument("--accept", action="store_true", help="write the new contract although Writer-used parts changed")
+    a = p.parse_args(argv)
     work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="oc-contract-")
     os.environ["OC_WORK"] = work  # before oc is imported: it reads its folders at import time
     if a.bin:
         os.environ["OC_BIN"] = a.bin
     from oc import Server
-    with Server("contract", cfg={}) as s:
+    # global_config={}: HOME and the XDG data, cache and state homes move into the work folder too
+    server = Server("contract", cfg={}, global_config={})
+    assert_isolated(server, work)
+    with server as s:
         code, info = s.api("GET", "/api/info")
         version = info["version"]
         code, doc = s.api("GET", "/openapi.json")
         assert code == 200 and "openapi" in doc, code
-    prev = json.load(open(a.previous)) if a.previous else None  # before the write: it may be the file --out replaces
-    os.makedirs(a.out, exist_ok=True)
     doc.setdefault("info", {})["x-opencode-version"] = version  # the API reports "0.0.1": the stamp says which release this is
-    out = os.path.join(a.out, "openapi.json")
-    json.dump(doc, open(out, "w"), indent=1, sort_keys=False)
-    open(os.path.join(a.out, "VERSION"), "w").write(version + "\n")
+    return decide(doc, version, a.out, a.previous, a.accept)
+
+
+def decide(doc, version, out_dir, previous, accept):
+    """Compare, then write (or not). Returns the exit code."""
+    prev_path = previous or os.path.join(out_dir, "openapi.json")
+    flagged = []
+    if os.path.exists(prev_path):
+        prev = json.load(open(prev_path))  # read first: it may be the file that is written below
+        used = json.load(open(os.path.join(HERE, "used.json")))
+        flagged = report(prev, doc, used)
+    else:
+        print("no previous contract: nothing to compare")
+    if flagged and not accept:
+        print(f"Writer-used contract changed ({len(flagged)}): nothing written; read the report, then --accept")
+        return 1
+    os.makedirs(out_dir, exist_ok=True)
+    json.dump(doc, open(os.path.join(out_dir, "openapi.json"), "w"), indent=1, sort_keys=False)
+    open(os.path.join(out_dir, "VERSION"), "w").write(version + "\n")
     print("wrote openapi.json and VERSION for OpenCode", version)
-    if prev is None:
-        return 0
-    used = json.load(open(os.path.join(HERE, "used.json")))
-    bad = compare("routes", routes(prev), routes(doc), used["routes"])
-    bad = compare("events", events(prev), events(doc), used["events"]) or bad
-    print("Writer-used contract changed" if bad else "Nothing Writer uses changed")
-    return 1 if bad else 0
+    print("Writer-used contract changed (accepted)" if flagged else "Nothing Writer uses changed")
+    return 0
 
 
 if __name__ == "__main__":

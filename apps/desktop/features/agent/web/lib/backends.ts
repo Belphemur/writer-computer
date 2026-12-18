@@ -215,6 +215,8 @@ export type BackendStatus =
       minVersion: string;
       /** The backend refuses to start on it (else the minimum is advice). */
       enforced: boolean;
+      /** Why it refuses, when it says. */
+      issue: "tooOld" | "newerMajor" | null;
     }
   | { kind: "error"; message: string };
 
@@ -239,7 +241,9 @@ export function deriveBackendStatus(
       path: info.path,
       version: have?.join(".") ?? info.version ?? "unknown",
       minVersion: min?.join(".") ?? "",
-      enforced: (info as DetectedProgram).minEnforced === true,
+      // only a backend's own detection says it (the CLI probe's shape has no such field)
+      enforced: "minEnforced" in info && info.minEnforced === true,
+      issue: ("versionIssue" in info && info.versionIssue) || null,
     };
   }
   if (info.authenticated === false) return { kind: "needs-sign-in", path: info.path ?? null };

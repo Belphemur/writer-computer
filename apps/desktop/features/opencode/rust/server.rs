@@ -38,6 +38,7 @@ use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -149,8 +150,12 @@ pub trait Launcher: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerError {
     NotFound,
-    /// A version older than [`MIN_VERSION`], of another major, or one that is not a version.
-    Unsupported(String),
+    /// A version Writer does not support: older than [`MIN_VERSION`] (or not a version), or of a
+    /// newer major than the contract.
+    Unsupported {
+        found: String,
+        issue: VersionIssue,
+    },
     Failed(String),
     /// The server was stopped (its window closed, the feature went off): it never starts again.
     Closed,
@@ -160,12 +165,17 @@ impl std::fmt::Display for ServerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ServerError::NotFound => write!(f, "The opencode program was not found"),
-            ServerError::Unsupported(v) => {
-                write!(
+            ServerError::Unsupported { found, issue } => match issue {
+                VersionIssue::TooOld => write!(
                     f,
-                    "OpenCode {v} is not supported; update OpenCode to {MIN_VERSION} or newer"
-                )
-            }
+                    "OpenCode {found} is not supported; update OpenCode to {MIN_VERSION} or newer"
+                ),
+                VersionIssue::NewerMajor => write!(
+                    f,
+                    "OpenCode {found} is not supported yet; Writer supports OpenCode {}.x from {MIN_VERSION}",
+                    min_major()
+                ),
+            },
             ServerError::Failed(m) => write!(f, "{m}"),
             ServerError::Closed => write!(f, "OpenCode is stopped"),
         }
@@ -390,15 +400,55 @@ pub fn listening_url(line: &str) -> Option<Listening> {
     })
 }
 
-/// `x.y.z` is not older than `MIN_VERSION` and of the same major (a leading `v` and a suffix after `-` are ignored).
-pub fn version_ok(found: &str) -> bool {
-    fn parts(v: &str) -> Option<[u64; 3]> {
-        let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
-        let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-        Some([it.next()??, it.next()??, it.next().unwrap_or(Some(0))?])
+/// Why a version is refused. The reason is Rust's: the web shows it and compares nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum VersionIssue {
+    /// Older than `MIN_VERSION` (a pre-release of exactly the minimum is older), or not a version.
+    TooOld,
+    /// Of a newer major than the contract: it may have changed it, so it waits for a refresh.
+    NewerMajor,
+}
+
+/// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are ignored.
+fn parse_version(v: &str) -> Option<([u64; 3], bool)> {
+    let v = v.trim().trim_start_matches('v');
+    let v = v.split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((core, _)) => (core, true),
+        None => (v, false),
+    };
+    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+    Some((
+        [it.next()??, it.next()??, it.next().unwrap_or(Some(0))?],
+        pre,
+    ))
+}
+
+/// The major of the minimum: the line of releases the contract was fetched from (`2` for `2.x`).
+pub fn min_major() -> u64 {
+    parse_version(MIN_VERSION).map_or(0, |(v, _)| v[0])
+}
+
+/// What is wrong with `found` against `MIN_VERSION`, or `None` when it is supported. A pre-release
+/// of the minimum itself is older than it; a pre-release of a later version is fine.
+pub fn version_issue(found: &str) -> Option<VersionIssue> {
+    let (Some((have, pre)), Some((min, _))) = (parse_version(found), parse_version(MIN_VERSION))
+    else {
+        return Some(VersionIssue::TooOld);
+    };
+    match have[0].cmp(&min[0]) {
+        std::cmp::Ordering::Less => Some(VersionIssue::TooOld),
+        std::cmp::Ordering::Greater => Some(VersionIssue::NewerMajor),
+        std::cmp::Ordering::Equal if have < min || (have == min && pre) => {
+            Some(VersionIssue::TooOld)
+        }
+        std::cmp::Ordering::Equal => None,
     }
-    // the pinned major only: a newer major may have changed the contract
-    matches!((parts(found), parts(MIN_VERSION)), (Some(a), Some(b)) if a[0] == b[0] && a >= b)
+}
+
+pub fn version_ok(found: &str) -> bool {
+    version_issue(found).is_none()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -726,8 +776,14 @@ impl OpencodeServer {
                 ))
             }
         };
-        if !version_ok(&info.version) {
-            return Err(refuse(ServerError::Unsupported(info.version), &process));
+        if let Some(issue) = version_issue(&info.version) {
+            return Err(refuse(
+                ServerError::Unsupported {
+                    found: info.version,
+                    issue,
+                },
+                &process,
+            ));
         }
         // the plugin is read at the first location-scoped call, a moment from now: the folder is
         // looked at once more (a local read), and a start whose plugin changed since the check

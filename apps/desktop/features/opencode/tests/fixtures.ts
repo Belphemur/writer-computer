@@ -81,4 +81,6 @@ export const STATUS_READY = {
   version: MIN_VERSION,
   supported: true,
   minVersion: MIN_VERSION,
+  minEnforced: true,
+  versionIssue: null,
 };

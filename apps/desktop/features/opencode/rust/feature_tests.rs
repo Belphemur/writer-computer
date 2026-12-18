@@ -1448,9 +1448,9 @@ fn a_version_of_another_major_is_found_but_not_supported() {
         Some(true)
     );
     assert_eq!(
-        detect("2.3.9").supported,
+        detect("0.0.1").supported,
         Some(false),
-        "older than the pinned one"
+        "older than the minimum"
     );
     // not found: nothing to say about a version
     let missing = super::driver::detect(&spawner, Some("/nonexistent/opencode"));

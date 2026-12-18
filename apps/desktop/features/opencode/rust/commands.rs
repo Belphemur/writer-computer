@@ -30,6 +30,11 @@ pub struct OpencodeStatus {
     pub supported: bool,
     /// The oldest version Writer supports.
     pub min_version: String,
+    /// Writer refuses to start a chat on a version outside the range (the card says so, it is not
+    /// advice).
+    pub min_enforced: bool,
+    /// Why the version is refused (`None`: supported or unknown), decided by `server::version_issue`.
+    pub version_issue: Option<super::server::VersionIssue>,
     /// Whether the user's own OpenCode config is loaded in this window's server (`None`: no server
     /// is up, so nothing is known yet).
     pub global_config: Option<super::server::GlobalConfig>,
@@ -65,12 +70,18 @@ pub async fn opencode_status<R: Runtime>(
             .filter(|o| !o.is_empty())
             .or_else(|| servers.setting(&label, super::servers::BINARY_SETTING));
         let info = super::driver::detect(servers.spawner(), override_path.as_deref());
+        let version_issue = info
+            .version
+            .as_deref()
+            .and_then(super::server::version_issue);
         Ok(OpencodeStatus {
             found: info.found,
             supported: info.supported.unwrap_or(true),
             path: info.path,
             version: info.version,
             min_version: info.min_version.unwrap_or_default(),
+            min_enforced: true,
+            version_issue,
             global_config: servers.global_config(&label),
         })
     })

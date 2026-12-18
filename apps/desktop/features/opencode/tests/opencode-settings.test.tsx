@@ -216,7 +216,7 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
     });
 
     it("a refused version names itself and says to update, never that it may work", async () => {
-      status = { ...STATUS_READY, version: "2.0.0", supported: false };
+      status = { ...STATUS_READY, version: "2.0.0", supported: false, versionIssue: "tooOld" };
       await openTab();
       const text = q("[data-agent-binary-status]")?.textContent ?? "";
       expect(text).toContain("2.0.0");
@@ -224,8 +224,20 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
       expect(text).not.toMatch(/may still work|Tested with/);
     });
 
+    it("a newer major is not supported yet, and is never told to update", async () => {
+      status = { ...STATUS_READY, version: "3.0.0", supported: false, versionIssue: "newerMajor" };
+      await openTab();
+      const text = q("[data-agent-binary-status]")?.textContent ?? "";
+      const major = MIN_VERSION.split(".")[0];
+      expect(text).toContain("3.0.0");
+      expect(text).toContain(
+        `Not supported yet: Writer supports OpenCode ${major}.x from ${MIN_VERSION}`,
+      );
+      expect(text).not.toMatch(/update to|may still work/);
+    });
+
     it("a version the backend calls unsupported is Unsupported, whatever the number", async () => {
-      status = { ...STATUS_READY, version: "3.0.0", supported: false, minVersion: MIN_VERSION };
+      status = { ...STATUS_READY, version: "3.0.0", supported: false, versionIssue: "newerMajor" };
       await openTab();
       expect(q("[data-agent-status]")?.dataset.agentStatus).toBe("unsupported-version");
       expect(q("[data-agent-binary-status]")?.textContent).toContain("3.0.0");

@@ -479,6 +479,9 @@ pub fn foreign_agents(agents: &[Value], ours: &[String]) -> Vec<String> {
         .iter()
         .filter_map(|a| {
             let id = a["id"].as_str()?;
+            // No contract (2.4.0, 2.5.1) gives an agent a `disabled` field, so the server's list holds
+            // none. The check stays as a guard: a list that ever carries one must not refuse a start
+            // over an agent that cannot run.
             let runs = a["disabled"] != true
                 && matches!(a["mode"].as_str(), Some("subagent" | "primary" | "all"));
             let ok = ours.iter().any(|o| o == id)

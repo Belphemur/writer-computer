@@ -71,5 +71,182 @@
     "session.inbox.cancelled",
     "experimental.job.updated",
     "session.retry.scheduled"
+  ],
+  "reads": [
+    {
+      "route": "GET /api/agent",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/agent",
+      "path": "data[].mode",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/agent",
+      "path": "data[].hidden",
+      "type": "boolean"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].providerID",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].name",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].type",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].cost",
+      "type": "array"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].capabilities",
+      "type": "object"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].variants[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].limit.context",
+      "type": "integer"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].enabled",
+      "type": "boolean"
+    },
+    {
+      "route": "GET /api/model",
+      "path": "data[].status",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/provider",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/provider",
+      "path": "data[].name",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/model/default",
+      "path": "data.id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/model/default",
+      "path": "data.providerID",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/permission/saved",
+      "path": "data[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/permission/saved",
+      "path": "data[].action",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/permission/saved",
+      "path": "data[].resource",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/permission/saved",
+      "path": "data[].projectID",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/location",
+      "path": "project.id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/location",
+      "path": "project.canonical",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/location",
+      "path": "project.directory",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/project",
+      "path": "[].id",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/project",
+      "path": "[].canonical",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/project",
+      "path": "[].sandboxes",
+      "type": "array"
+    },
+    {
+      "route": "GET /api/config",
+      "path": "[].info.mcp.servers",
+      "type": "object"
+    },
+    {
+      "route": "GET /api/config",
+      "path": "[].info.policies[].action",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/mcp",
+      "path": "data[].name",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/mcp",
+      "path": "data[].status.status",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/skill",
+      "path": "data[].name",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/command",
+      "path": "data[].name",
+      "type": "string"
+    },
+    {
+      "route": "POST /api/session",
+      "path": "data.id",
+      "type": "string"
+    },
+    {
+      "route": "POST /api/session/{sessionID}/generate",
+      "path": "data.text",
+      "type": "string"
+    }
   ]
 }

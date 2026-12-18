@@ -203,12 +203,19 @@ function StatusBadge({ status }: { status: BackendStatus }) {
   }
 }
 
-/** A refused version says what to do; an advised minimum says it may still work. */
+/** A refused version says what to do (the reason is the backend's); an advised minimum says it
+ *  may still work. */
 function unsupportedVersionText(
   status: Extract<BackendStatus, { kind: "unsupported-version" }>,
+  backend: AgentBackendDescriptor,
 ): string {
+  if (status.enforced && status.issue === "newerMajor") {
+    // the major line of the minimum ("2.x"), not a second comparison
+    const line = `${status.minVersion.split(".")[0]}.x`;
+    return `${status.path}  ${status.version}. Not supported yet: Writer supports ${backend.product} ${line} from ${status.minVersion}.`;
+  }
   if (status.enforced) {
-    return `${status.path}  ${status.version}. Not supported: update to ${status.minVersion || "the latest version"} or newer.`;
+    return `${status.path}  ${status.version}. Not supported: update to ${status.minVersion} or newer.`;
   }
   return `${status.path}  ${status.version}. ${
     status.minVersion ? `Tested with ${status.minVersion} and later; ` : ""
@@ -224,7 +231,7 @@ function statusDetail(status: BackendStatus, backend: AgentBackendDescriptor): s
     case "needs-sign-in":
       return `${status.path}. ${backend.signIn.hint}`;
     case "unsupported-version":
-      return unsupportedVersionText(status);
+      return unsupportedVersionText(status, backend);
     case "error":
       return status.message;
     case "checking":

@@ -23,6 +23,9 @@ export interface DetectedProgram {
   /** The backend refuses to start below `minVersion` (true), or only advises it (`null`, absent or
    *  false: "tested with"). Decides the words of the unsupported-version card. */
   minEnforced?: boolean | null;
+  /** Why an enforced minimum refuses the version: older than it, or of a newer major than the
+   *  backend was built for. The backend says it; the web compares nothing. */
+  versionIssue?: "tooOld" | "newerMajor" | null;
 }
 
 /** The effort levels Writer can select (the wire's `Effort`): a backend's other levels (`none`,

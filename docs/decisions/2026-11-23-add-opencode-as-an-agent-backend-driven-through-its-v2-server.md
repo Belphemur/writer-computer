@@ -182,7 +182,6 @@ Phases, one at a time, each validated and reviewed before the next (the project 
 - Research of 2026-11-23: the OpenAPI from a private v2.4.0 server, the online docs, and the open unknowns listed in phase 0. An earlier note in `SPECs/native-agent-spec.md` §9 named `session.step.streamed` and `session.idle`. In v2.4.0 these are `session.text.*` / `session.tool.*` and `session.execution.*`.
 - Related: ADR 2026-11-17 roles and adapters, ADR 2026-11-19 Writer's MCP server through adapters, ADR 2026-11-20 "Let features cooperate through owned points, optional services and rare requires", ADR 2026-11-17 "Restart claude agent sessions when their loaded config changes".
 - Phase 0 results: [SPECs/opencode-backend-spec.md](../../SPECs/opencode-backend-spec.md) (confirmed protocol, event mapping, tool-kind table, config file and permission modes, parity table, and section 10 "Risks and corrections to the ADR"). Fixtures, the recorder and scrub tools and the pinned contract: `apps/desktop/features/opencode/{fixtures,contract}/`. See "Amended 2026-11-23" below.
-- 2026-12-18 note (maintainer): OpenCode always follows the latest release. The contract (`features/opencode/contract/openapi.json`) and the minimum supported version (`contract/VERSION`) move together to each new release; today 2.5.1. This replaces the `>= 2.4.0` pin above and in the sections it governs; the 2.4.0 captures stay as history. See "Version policy" in [SPECs/opencode-backend-spec.md](../../SPECs/opencode-backend-spec.md).
 
 ## Amended 2026-11-23
 
@@ -290,3 +289,12 @@ Decided with the user; see [ADR 2026-11-24](2026-11-24-show-one-mcp-servers-menu
 - **Writer's server entry also sets `codemode: false`** (the recorded `mcp-direct` fixture): its tools are direct `writer_<tool>` calls, each with its own arguments, the same `writer_<tool>` permission action and its own row.
 - **For MCP, the entries of the servers the user enables themselves stay untouched** — their `codemode` key is the user's own config and Writer does not rewrite it; the deny decides at runtime. A direct `<server>_<tool>` call of another server asks as any other server's tool does, so in `auto` a user server's write now asks where its inner call under codemode ran without a card: a tightening, accepted.
 - **What stays:** the codemode answers of [ADR 2026-11-30](2026-11-30-answer-read-only-shell-commands-and-codemode-calls-in-auto-ourselves-for-opencode.md) (amended 2026-12-01) remain in `modes.rs` unchanged for an `execute` request that slips through (in `auto` the answer is permissive; the deny, not the policy, is what removes Code Mode); the `execute` row stays in the tool table; Plan keeps `execute` denied (D4); the recorded codemode fixtures and their goldens keep pinning the mapper. The read-only shell answers and Claude are unchanged.
+
+## Amended 2026-12-18 (decided with the user)
+
+**OpenCode always follows the latest release.** This replaces the `>= 2.4.0` pin above (the version rule in "Ready", the registry's `minVersion: "2.4.0"`, and the consequence that Writer "pins `>= 2.4.0`"); where they differ, this section wins. The accepted text stays as decided.
+
+- **Trigger (the maintainer):** "For OpenCode we always use the latest available version, 2.5.1 is that today; update the spec and anything else about that."
+- **One place for the version:** `features/opencode/contract/VERSION` (today 2.5.1), written with `contract/openapi.json` by `fixtures/tools/refresh_contract.py`. It is the minimum supported version (`MIN_VERSION`, the status's `minVersion`); the contract carries the same release in `info["x-opencode-version"]`, and a test fails when the two disagree. The contract and the minimum move together to each new release.
+- **Two refusals:** a version older than the minimum is told to update; a newer major than the contract's is "not supported yet" (it may have changed the contract) until a refresh. A pre-release of exactly the minimum is older than it.
+- The 2.4.0 captures stay as history; fixtures are re-recorded only for shapes the contract diff says changed. See "Version policy" in [SPECs/opencode-backend-spec.md](../../SPECs/opencode-backend-spec.md).

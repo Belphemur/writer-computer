@@ -1,0 +1,181 @@
+"""Self-checks of refresh_contract.py (stdlib only): `python3 -I refresh_contract_selfcheck.py`.
+
+Mini OpenAPI documents stand for the contract: the additions a new OpenCode release makes (a description, a
+pattern, an optional property, an enum value, a route, an event, a union member) are not breaking; a removed
+field Writer reads, a retyped one, a removed enum value, a newly required request field and a removed event are.
+Also: the private server is isolated (HOME and every XDG home inside the work folder), and a flagged change
+writes nothing without --accept.
+"""
+import copy, json, os, sys, tempfile, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+WORK = tempfile.mkdtemp(prefix="oc-selfcheck-")  # outside any git checkout: oc.py refuses one inside
+os.environ["OC_WORK"] = WORK
+import refresh_contract as rc  # noqa: E402
+
+BASE = {
+    "openapi": "3.1.0",
+    "info": {"title": "t", "version": "0.0.1"},
+    "paths": {
+        "/api/model": {"get": {
+            "parameters": [{"name": "location", "in": "query", "required": False, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {
+                "type": "object", "required": ["data"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/Model"}}},
+            }}}}},
+        }},
+        "/api/session/{sessionID}/prompt": {"post": {
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                "type": "object", "required": ["prompt"],
+                "properties": {"prompt": {"type": "string"}, "delivery": {"type": "string", "enum": ["steer", "queue"]}},
+            }}}},
+            "responses": {"200": {"description": "ok"}},
+        }},
+    },
+    "components": {"schemas": {
+        "Model": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string", "description": "the id"},
+            "description": {"type": "string"},  # a PROPERTY named description: a name, not metadata
+            "limit": {"type": "object", "properties": {"context": {"type": "integer"}}},
+            "type": {"type": "string", "enum": ["chat", "image"]},
+        }},
+        "Event.A": {"type": "object", "properties": {
+            "id": {"type": "string"}, "type": {"enum": ["a.happened"]},
+            "data": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+            "location": {"type": "object", "properties": {"workspaceID": {"type": "string", "pattern": "^wrk"}}},
+        }},
+        "Event.B": {"type": "object", "properties": {"id": {"type": "string"}, "type": {"enum": ["b.happened"]}, "data": {"type": "object"}}},
+    }},
+}
+USED = {
+    "routes": ["GET /api/model", "POST /api/session/{sessionID}/prompt"],
+    "events": ["a.happened", "b.happened"],
+    "reads": [
+        {"route": "GET /api/model", "path": "data[].limit.context", "type": "integer"},
+        {"route": "GET /api/model", "path": "data[].id", "type": "string"},
+    ],
+}
+
+
+def edit(fn):
+    d = copy.deepcopy(BASE)
+    fn(d)
+    return d
+
+
+def model(d):
+    return d["components"]["schemas"]["Model"]
+
+
+class Compare(unittest.TestCase):
+    def check(self, new):
+        return rc.check(BASE, new, USED)
+
+    def test_the_same_document_is_clean(self):
+        self.assertEqual(self.check(copy.deepcopy(BASE)), [])
+
+    def test_a_new_release_s_additions_are_not_breaking(self):
+        def additions(d):
+            m = model(d)
+            m["properties"]["id"]["description"] = "reworded"
+            m["properties"]["experimental"] = {"type": "object", "required": ["speed"], "properties": {"speed": {"type": "string"}}}
+            m["properties"]["type"]["enum"] += ["realtime"]
+            m["properties"]["limit"]["properties"]["output"] = {"type": "integer"}
+            ev = d["components"]["schemas"]["Event.A"]["properties"]
+            ev["location"]["properties"]["workspaceID"]["pattern"] = "^wrk_[A-Za-z0-9_-]+$"
+            d["paths"]["/api/new"] = {"get": {"responses": {"200": {"description": "new"}}}}
+            d["components"]["schemas"]["Event.C"] = {"type": "object", "properties": {"id": {"type": "string"}, "type": {"enum": ["c.new"]}, "data": {"type": "object"}}}
+            body = d["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            body["properties"]["note"] = {"type": "string"}  # an added OPTIONAL body field
+            body["properties"]["delivery"]["enum"].append("now")
+        self.assertEqual(self.check(edit(additions)), [])
+
+    def test_a_removed_limit_context_is_breaking(self):
+        new = edit(lambda d: model(d)["properties"]["limit"]["properties"].pop("context"))
+        lines = self.check(new)
+        self.assertTrue(any("limit.properties.context: removed" in x or "limit.context" in x for x in lines), lines)
+        self.assertTrue(any(x.startswith("read GET /api/model data[].limit.context") for x in lines), lines)
+
+    def test_a_retyped_field_is_breaking(self):
+        new = edit(lambda d: model(d)["properties"]["limit"]["properties"]["context"].update(type="string"))
+        self.assertTrue(any("type" in x for x in self.check(new)))
+
+    def test_a_removed_enum_value_is_breaking(self):
+        new = edit(lambda d: model(d)["properties"]["type"].update(enum=["chat"]))
+        self.assertTrue(any("removed ['image']" in x for x in self.check(new)))
+
+    def test_a_newly_required_body_field_is_breaking(self):
+        def f(d):
+            body = d["paths"]["/api/session/{sessionID}/prompt"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            body["properties"]["note"] = {"type": "string"}
+            body["required"].append("note")
+        lines = self.check(edit(f))
+        self.assertTrue(any("newly required ['note']" in x for x in lines), lines)
+
+    def test_a_newly_required_parameter_and_a_removed_one_are_breaking(self):
+        def f(d):
+            d["paths"]["/api/model"]["get"]["parameters"].append({"name": "x", "in": "query", "required": True, "schema": {"type": "string"}})
+        self.assertTrue(any("newly required" in x for x in self.check(edit(f))))
+        g = edit(lambda d: d["paths"]["/api/model"]["get"].update(parameters=[]))
+        self.assertTrue(any("removed" in x for x in self.check(g)))
+
+    def test_a_property_named_description_is_a_name_not_metadata(self):
+        new = edit(lambda d: model(d)["properties"].pop("description"))
+        self.assertTrue(any("properties.description: removed" in x for x in self.check(new)))
+
+    def test_a_removed_event_is_breaking(self):
+        new = edit(lambda d: d["components"]["schemas"].pop("Event.B"))
+        self.assertTrue(any("event b.happened: missing" in x for x in self.check(new)))
+
+    def test_a_removed_event_field_is_breaking(self):
+        new = edit(lambda d: d["components"]["schemas"]["Event.A"]["properties"]["data"]["properties"].pop("n"))
+        self.assertTrue(any(x.startswith("event a.happened") for x in self.check(new)))
+
+    def test_a_removed_route_is_breaking(self):
+        new = edit(lambda d: d["paths"].pop("/api/model"))
+        self.assertTrue(any("missing in the new contract" in x for x in self.check(new)))
+
+
+class Decide(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="oc-selfcheck-out-")
+        json.dump(BASE, open(os.path.join(self.dir, "openapi.json"), "w"))
+        open(os.path.join(self.dir, "VERSION"), "w").write("1.0.0\n")
+        self._used = rc.HERE
+        used_dir = tempfile.mkdtemp(prefix="oc-selfcheck-used-")
+        json.dump(USED, open(os.path.join(used_dir, "used.json"), "w"))
+        rc.HERE = used_dir
+
+    def tearDown(self):
+        rc.HERE = self._used
+
+    def test_a_clean_change_is_written_and_exits_0(self):
+        new = copy.deepcopy(BASE)
+        model(new)["properties"]["extra"] = {"type": "string"}
+        self.assertEqual(rc.decide(new, "1.1.0", self.dir, "", False), 0)
+        self.assertEqual(open(os.path.join(self.dir, "VERSION")).read().strip(), "1.1.0")
+
+    def test_a_flagged_change_writes_nothing_without_accept(self):
+        new = edit(lambda d: model(d)["properties"]["limit"]["properties"].pop("context"))
+        self.assertEqual(rc.decide(new, "2.0.0", self.dir, "", False), 1)
+        self.assertEqual(open(os.path.join(self.dir, "VERSION")).read().strip(), "1.0.0")
+        self.assertIn("context", json.dumps(json.load(open(os.path.join(self.dir, "openapi.json")))))
+        self.assertEqual(rc.decide(new, "2.0.0", self.dir, "", True), 0)
+        self.assertEqual(open(os.path.join(self.dir, "VERSION")).read().strip(), "2.0.0")
+
+
+class Isolation(unittest.TestCase):
+    def test_the_private_server_s_homes_are_inside_the_work_folder(self):
+        from oc import Server
+        s = Server("selfcheck", cfg={}, global_config={})
+        rc.assert_isolated(s, WORK)
+        env = s.build_env()
+        self.assertTrue(os.path.abspath(env["HOME"]).startswith(os.path.abspath(WORK) + os.sep), env["HOME"])
+        # the check fails for a server that keeps the real home
+        real = Server("selfcheck-real", cfg={})
+        with self.assertRaises(RuntimeError):
+            rc.assert_isolated(real, WORK)
+
+
+if __name__ == "__main__":
+    unittest.main()

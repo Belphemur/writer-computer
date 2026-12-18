@@ -492,31 +492,67 @@ fn the_ready_line_and_the_versions_are_read_strictly() {
     for ok in [
         min.to_string(),
         format!("v{min}"),
-        format!("{min}-beta.1"),
+        format!("{min}+build.7"),
         format!("{major}.{minor}.{}", patch + 1),
         format!("{major}.{}.0", minor + 1),
         format!("{major}.{}.0", minor + 10),
+        // a pre-release of a later version is fine
+        format!("{major}.{minor}.{}-beta.1", patch + 1),
+        format!("{major}.{}.0-rc.2", minor + 1),
     ] {
-        assert!(version_ok(&ok), "{ok}");
+        assert_eq!(version_issue(&ok), None, "{ok}");
     }
-    let mut bad = vec![
-        format!("{}.0.0", major + 1),
-        format!("{}.1.0", major + 1),
+    // too old: lower, a pre-release of exactly the minimum, not a version
+    let mut old = vec![
+        format!("{min}-beta.1"),
         String::new(),
         "dev".into(),
         major.to_string(),
+        "0.0.1".into(),
     ];
     if patch > 0 {
-        bad.push(format!("{major}.{minor}.{}", patch - 1));
+        old.push(format!("{major}.{minor}.{}", patch - 1));
     } else if minor > 0 {
-        bad.push(format!("{major}.{}.99", minor - 1));
+        old.push(format!("{major}.{}.99", minor - 1));
     }
-    if major > 0 {
-        bad.push(format!("{}.99.0", major - 1));
-    }
-    for bad in bad {
+    for bad in old {
+        assert_eq!(version_issue(&bad), Some(VersionIssue::TooOld), "{bad}");
         assert!(!version_ok(&bad), "{bad}");
     }
+    // a newer major is a different refusal: the contract may have changed
+    for newer in [
+        format!("{}.0.0", major + 1),
+        format!("{}.1.0", major + 1),
+        format!("{}.0.0-beta.1", major + 1),
+    ] {
+        assert_eq!(
+            version_issue(&newer),
+            Some(VersionIssue::NewerMajor),
+            "{newer}"
+        );
+    }
+}
+
+#[test]
+fn the_refusal_says_to_update_for_an_old_version_and_not_yet_for_a_newer_major() {
+    let min = api::MIN_VERSION;
+    let major = min_major();
+    let old = ServerError::Unsupported {
+        found: "0.0.1".into(),
+        issue: VersionIssue::TooOld,
+    }
+    .to_string();
+    assert!(old.contains("0.0.1") && old.contains(&format!("update OpenCode to {min} or newer")));
+    let newer = ServerError::Unsupported {
+        found: format!("{}.0.0", major + 1),
+        issue: VersionIssue::NewerMajor,
+    }
+    .to_string();
+    assert!(newer.contains(&format!("{}.0.0", major + 1)), "{newer}");
+    assert!(
+        newer.contains(&format!("OpenCode {major}.x from {min}")) && !newer.contains("update"),
+        "{newer}"
+    );
 }
 
 #[test]
@@ -558,9 +594,15 @@ fn the_server_starts_once_with_the_isolated_environment_and_a_fresh_config_home(
 
 #[test]
 fn a_version_older_than_the_pinned_one_is_refused_and_its_process_stopped() {
-    let h = harness("2.3.9");
+    let h = harness("0.0.1");
     let err = h.server.ensure_started().err().unwrap();
-    assert_eq!(err, ServerError::Unsupported("2.3.9".into()));
+    assert_eq!(
+        err,
+        ServerError::Unsupported {
+            found: "0.0.1".into(),
+            issue: VersionIssue::TooOld
+        }
+    );
     assert!(
         h.launcher.current().exited().is_some(),
         "the refused process is stopped"
