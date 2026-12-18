@@ -207,8 +207,9 @@ impl SkillRun {
     }
 
     /// A yes on "Keep these changes?" added to this record, and only if it is still `approving`,
-    /// the record the run went on (a flag-only edit: a record changed, revoked or made again since
-    /// is left as it is). The one rule of the keychain's entry and of a chat's allowance.
+    /// the record the run went on (a flag-only edit: a record changed or revoked since, or made
+    /// again over other files, is left as it is; one made again over the same files compares
+    /// equal and gets the flag). The one rule of the keychain's entry and of a chat's allowance.
     pub fn add_data_writes(&mut self, approving: &SkillRun) -> bool {
         let same = SkillRun {
             data_writes: self.data_writes,

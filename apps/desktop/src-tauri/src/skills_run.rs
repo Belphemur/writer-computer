@@ -1150,6 +1150,32 @@ mod tests {
         assert_eq!(got.unwrap_err(), ReadStop::Unreadable("references".into()));
     }
 
+    /// A folder that can be listed but not entered (no search permission): its subfolder exists
+    /// and still cannot be read. That is a stop, never a missing folder, or a part of the skill
+    /// would be staged and hashed as the whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_entered_stops_the_read() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root enters any folder
+        }
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        fs::create_dir_all(d.join("references/sub")).unwrap();
+        fs::write(d.join("references/sub/t.md"), "x").unwrap();
+        fs::set_permissions(d.join("references"), fs::Permissions::from_mode(0o600)).unwrap();
+        let got = skill_files(&d);
+        fs::set_permissions(d.join("references"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(&got, Err(ReadStop::Unreadable(p)) if p == "references/sub"),
+            "{:?}",
+            got.map(|r| r.files.len())
+        );
+        assert!(skill_files(&d).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_linked_skill_md_is_not_read_whole() {
