@@ -1496,6 +1496,65 @@ fn skills_sync_holds_the_skill_of_a_feature_that_is_off_and_leaves_what_is_insta
 }
 
 #[test]
+fn a_date_with_a_time_prints_as_local_time_with_its_offset_in_every_format() {
+    let t = T::new();
+    t.write(
+        "Stamps/One.md",
+        "---\nupdated_at: 2026-12-18T19:42:07Z\ndue: 2026-12-18\n---\nbody\n",
+    );
+    t.write(
+        "stamps.base",
+        "filters:\n  and:\n    - file.inFolder(\"Stamps\")\nviews:\n  - type: table\n    name: All\n    order: [file.name, updated_at, due]\n",
+    );
+    let argv = |format: &str| -> Vec<String> {
+        ["base:query", "file=stamps", &format!("format={format}")]
+            .map(String::from)
+            .to_vec()
+    };
+    let in_zone = |zone: crate::local_time::Zone, format: &str| {
+        let env = Env {
+            zone: Ok(zone),
+            ..t.env(false)
+        };
+        let o = execute(&argv(format), t.vault.path(), &env);
+        assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+        o.stdout
+    };
+    let ny = crate::local_time::Zone::Fixed(-300);
+    // a date alone is unchanged, a value with a time carries the offset in force
+    assert_eq!(
+        in_zone(ny, "json"),
+        "[\n  {\n    \"file.name\": \"One.md\",\n    \"updated_at\": \"2026-12-18T14:42:07-05:00\",\n    \"due\": \"2026-12-18\"\n  }\n]\n"
+    );
+    assert_eq!(
+        in_zone(ny, "csv"),
+        "file.name,updated_at,due\nOne.md,2026-12-18T14:42:07-05:00,2026-12-18\n"
+    );
+    assert_eq!(
+        in_zone(crate::local_time::Zone::Fixed(540), "tsv"),
+        "file.name\tupdated_at\tdue\nOne.md\t2026-12-19T04:42:07+09:00\t2026-12-18\n"
+    );
+    assert_eq!(
+        in_zone(crate::local_time::Zone::UTC, "md"),
+        "| file.name | updated_at | due |\n| --- | --- | --- |\n| One.md | 2026-12-18T19:42:07+00:00 | 2026-12-18 |\n"
+    );
+}
+
+#[test]
+fn bases_commands_fail_when_the_system_zone_is_unknown() {
+    let t = T::new();
+    let env = Env {
+        zone: Err(crate::local_time::ZoneError("test".into())),
+        ..t.env(false)
+    };
+    let argv: Vec<String> = ["base:query", "file=tasks"].map(String::from).to_vec();
+    let o = execute(&argv, t.vault.path(), &env);
+    assert_eq!(o.code, EXIT_FAIL);
+    assert!(o.stdout.is_empty());
+    assert!(o.stderr.contains("time zone"), "{}", o.stderr);
+}
+
+#[test]
 fn bases_commands_and_golden_query_outputs() {
     let t = T::new();
     assert_eq!(t.ok(&["bases"]), "tasks.base\n");

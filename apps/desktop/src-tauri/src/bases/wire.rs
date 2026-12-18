@@ -33,7 +33,8 @@ pub enum CellValueWire {
     Icon {
         value: String,
     },
-    /// An ISO string: `YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss...`.
+    /// An ISO string: `YYYY-MM-DD`, or the local time with its offset in force,
+    /// `YYYY-MM-DDTHH:mm:ss[.SSS]+HH:mm`.
     #[serde(rename_all = "camelCase")]
     Date {
         value: String,
@@ -106,6 +107,7 @@ mod tests {
     use crate::bases::value::{
         DateValue, ErrorKind, ErrorValue, FileValue, LinkValue, RegexpValue, Value,
     };
+    use crate::local_time::Zone;
 
     /// One value of every variant (nested lists and objects included).
     fn every_variant() -> Vec<Value> {
@@ -147,7 +149,7 @@ mod tests {
         let names: std::collections::BTreeSet<_> = variants.iter().map(Value::type_name).collect();
         assert_eq!(names.len(), 15, "one value per engine type: {names:?}");
         for v in variants {
-            let cell = Cell::new(v.clone());
+            let cell = Cell::new(v.clone(), Zone::UTC);
             let json = serde_json::to_value(&cell).unwrap();
             let wire: CellWire = serde_json::from_value(json.clone())
                 .unwrap_or_else(|e| panic!("{json} is not a CellWire: {e}"));

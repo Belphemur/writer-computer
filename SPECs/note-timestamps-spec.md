@@ -1,0 +1,42 @@
+# Note timestamps: `created_at` and `updated_at`
+
+Status: phase 1 of 5 implemented (reads only). Decision: [ADR 2026-12-18](../docs/decisions/2026-12-18-have-writer-own-created-at-and-updated-at-on-every-note-stored-in-utc-and-read-in-the-devices-time-zone.md) (the whole reasoning, alternatives and the maintainer's answers live there; this file is the rules and the build state).
+
+## Summary
+
+Writer owns two front matter properties on every note, `created_at` and `updated_at`, stored as UTC instants (`updated_at: 2026-12-18T19:42:07Z`) and read in the device's time zone. The value lives in the file so every device sharing a vault agrees on it. File mtime (reset by every clone and sync), git history (batched, slow to walk) and the index (a per-device cache) cannot give "when was this note last changed".
+
+## Rules
+
+1. **The properties.** Names are fixed, not configurable. Stored form: a UTC instant to the second, bare so it reads back as a datetime. Both are `datetime` in the property types; a legacy date-only value fits and raises no mismatch.
+2. **Eligible files** (`note_stamp::eligible(rel_path)`, the one predicate): every `.md` file, chat notes, `project.md` and agent memory files included. Not: a name ending in `.excalidraw.md` (a suffix test, never the file kind), any other extension (`.base` too), and anything under `.agents/`, `.claude/`, `.obsidian/`, `.git/` or `.writer/` at the vault root, except `.writer/memory/`.
+3. **What counts as an update** (`note_stamp::stamp`, phase 3): any difference other than the two keys' lines. A write that only sets them changes nothing. `updated_at` never moves backwards on a device and a stored value more than a day ahead of now is replaced. `created_at` is set when Writer creates the file and never filled at an edit. A note whose front matter cannot be patched safely, a conflicted or read-only note is written as given and not stamped. A note with no front matter gets a block. Not an update: link rewrites, a move or rename, a sync or merge, a restore from history, the agent's Undo, the migration.
+4. **One write path** (phase 3): `vault_ops::write_note(root, rel, text, origin)`, `Edit` stamps, `Mechanical` writes as given and records a content-addressed exemption. The two keys are read-only in the properties panel, Bases cells and `property:set`.
+5. **The editor's buffer** (phase 3): `WriteResult.written` returns the stamped text; the buffer takes the two values without becoming dirty and without an undo step.
+6. **Edits by other programs and agent turns** (phase 4): with Writer's git live, one stamper per vault stamps an outside edit after 5 quiet seconds with the file's mtime; a turn's changed notes are stamped before the end images are read. Elsewhere only rules 3 and 4 stamp.
+7. **Time zones.** Stored values are UTC. A value with `Z` or an offset is an exact instant; a zone-less datetime or a date-only value is the device's local time (a date: the start of that local day). The zone is the operating system's, read in Rust (`local_time::Zone::system`), never the webview's; an unreadable zone is an error and never UTC. A local time that does not exist (a daylight-saving gap) is read with the offset before the change; one that exists twice is the earlier instant.
+8. **Display and output.** The panel, pinned chips and Bases cells show local time through one formatter (`src/lib/stored-date.ts`, `Dec 18 14:42`). A date with a time prints in query output as local time with its offset in force then (`2026-12-18T14:42:07-05:00`) in `format=json|csv|tsv|md`, `toString()` and the wire; a date alone stays `YYYY-MM-DD`.
+9. **The index** keeps `files.created_at`, `files.updated_at` (UTC epoch ms: the property when it parses, else the file's birth time and mtime) and `files.stamp_hash` (the hash of an eligible note's text with the two keys' lines, and an empty front matter, taken out; none when the front matter cannot be parsed). A zone-less legacy value is normalised with the zone in force when the file was indexed, and re-read only when the file is next indexed; with no readable zone it is not a time and the file times stand. `files.mtime` stays the real file time and drives the unchanged-file skip. Recents (`NameCache::recent`) and search ranking (`Recency.updated_ms`, `search.rs`) read `updated_at`.
+10. **Merge and migration** (phases 2 and 5): `git/merge.rs` resolves the two keys itself (later `updated_at`, earlier `created_at`); a CLI migration, dry run by default, fills the keys from git history.
+
+## Phases
+
+| #   | Scope                                                                                                                                                                                                                                                                                                                                       | State           |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| 1   | Time model, index and display, reads only: `local_time::Zone` (offset at each instant, gap and overlap), `note_stamp` (`eligible`, `parse_stored`, `stamp_hash`), the zone taken from the OS in the app's Bases commands, Bases dates and output, the index columns, recents and ranking, the read-only rows, the property type, skill text | **this change** |
+| 2   | The merge rule (`git/merge.rs`, `resolve.rs`, merge page)                                                                                                                                                                                                                                                                                   | not built       |
+| 3   | Writer's own writes: `write_note`, `stamp`, `WriteResult.written`, the refusals, the vault setting (hidden, off), agent instructions                                                                                                                                                                                                        | not built       |
+| 4   | Other programs and agent turns, the stamper, the exemption table, the setting visible and on                                                                                                                                                                                                                                                | not built       |
+| 5   | The migration command                                                                                                                                                                                                                                                                                                                       | not built       |
+
+The setting ships off and hidden until phases 2, 3 and 4's buffer, exemption and merge pieces have landed (ADR "Phasing gate").
+
+## What phase 1 changes for a user
+
+- Bases and the CLI evaluate dates in the device's zone with the offset in force at each instant (it was one offset, the one in force now, for every value, and the webview's in the app). `format=json` and the other formats print a time with its offset.
+- Quick open's empty list, the new tab's recent files and search ranking order by `updated_at` where a note has one. Until phase 3 stamps edits, a note that carries an old `updated_at` is ordered by it, not by when it was last saved.
+- A note's `created_at` / `updated_at` rows in the properties panel are text, not editors, and have no remove or rename.
+
+## Tests
+
+Rust: `note_stamp` (eligibility, parsing, `stamp_hash`), `local_time` (gap, overlap, zone tables), `bases::datetime`, `index::bases_source` (a zone west and a zone east of UTC for `updated_at >= today()`, a summer instant read in winter, a gap and an overlap, date-only output, file times), `index::stamp_tests`, `index::names`, `index::search_tests`, `property_types`, `cli::tests`. TypeScript: `tests/stored-date.test.ts`, `tests/properties-panel.test.tsx`, `tests/search-rank.test.ts` against `shared/search-rank-vectors.json`, `features/bases/tests/bases-lib.test.ts`. The key names are shared by `shared/note-stamp.json` (both sides test it).

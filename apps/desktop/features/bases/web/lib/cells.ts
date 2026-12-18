@@ -1,6 +1,7 @@
 // Pure helpers for table cells: which editor a cell gets, how text maps to a
 // property value (and back), and why a cell may be read-only. No React, no IPC.
 import { joinList, splitList } from "@/lib/property-conversion";
+import { formatStoredDate } from "@/lib/stored-date";
 import { isWikiLink, parseWikiLinkValue } from "@/lib/wiki-links";
 import type { Cell, CellValue, Column, PropertyJson, PropertyValueType, Row } from "./types";
 
@@ -169,6 +170,14 @@ export function editTargetFor(
 // Text <-> property value
 // ---------------------------------------------------------------------------
 
+/** What a table shows for a cell: its `display`, except a date with a time, which is shown in local
+ *  time without the offset the query prints it with (`Dec 18 14:42`). */
+export function cellShownText(cell: Cell, now?: Date, timeZone?: string): string {
+  return cell.type === "date" && cell.hasTime
+    ? formatStoredDate(cell.value, now, timeZone)
+    : cell.display;
+}
+
 /** Text of a copied TSV cell: what the table displays, but a list as list text that pastes back
  *  as the same items (`joinList`); the cell itself shows the items as the base does. */
 export function cellCopyText(cell: Cell): string {
@@ -181,7 +190,10 @@ export type ParsedCellText =
   | { ok: false; error: string };
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/;
+// a time may carry the offset a query prints it with (`2026-12-18T14:42:07-05:00`): a copied cell
+// pastes back
+const DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:Z|[+-]\d{2}(?::?\d{2})?)?$/;
 
 function validCalendarDate(y: number, m: number, d: number): boolean {
   const date = new Date(Date.UTC(y, m - 1, d));
@@ -313,8 +325,9 @@ export function itemText(item: CellValue): string {
     case "image":
     case "icon":
     case "file":
-    case "date":
       return item.value;
+    case "date":
+      return item.hasTime ? formatStoredDate(item.value) : item.value;
     case "number":
       return item.value == null ? "NaN" : String(item.value);
     case "boolean":

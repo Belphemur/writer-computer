@@ -18,6 +18,7 @@ use super::interp::{Dialect, FormulaSet, Interp, Scope};
 use super::lexer::ParseError;
 use super::parser;
 use super::value::{compare_for_sort, ErrorKind, ErrorValue, Value};
+use crate::local_time::Zone;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -113,12 +114,18 @@ fn doc_dialect(doc: &Document) -> Dialect {
 pub struct Cell {
     pub value: Value,
     pub display: String,
+    /// The zone a date with a time prints its offset in (`display` and the JSON form).
+    pub zone: Zone,
 }
 
 impl Cell {
-    pub fn new(value: Value) -> Cell {
-        let display = value.display();
-        Cell { value, display }
+    pub fn new(value: Value, zone: Zone) -> Cell {
+        let display = value.display_in(zone);
+        Cell {
+            value,
+            display,
+            zone,
+        }
     }
 }
 
@@ -132,7 +139,7 @@ impl specta::Type for Cell {
 
 impl Serialize for Cell {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let j = self.value.to_json();
+        let j = self.value.to_json_in(self.zone);
         let mut m = s.serialize_map(None)?;
         if let serde_json::Value::Object(o) = &j {
             for (k, v) in o {
@@ -835,7 +842,7 @@ fn execute(
         for (ci, (_, pid)) in cols.iter().enumerate() {
             let v = m.interp.eval_property(pid);
             col_values[ci].push(v.clone());
-            cells.push(Cell::new(v));
+            cells.push(Cell::new(v, clock.zone()));
         }
         result.rows.push(Row {
             path: m.path.clone(),
@@ -851,12 +858,10 @@ fn execute(
             .enumerate()
             .map(|(ci, (c, _))| {
                 c.summary.as_ref().map(|name| {
-                    Cell::new(summarize(
-                        name,
-                        &col_values[ci][start..start + len],
-                        &customs,
-                        clock,
-                    ))
+                    Cell::new(
+                        summarize(name, &col_values[ci][start..start + len], &customs, clock),
+                        clock.zone(),
+                    )
                 })
             })
             .collect()
@@ -867,7 +872,7 @@ fn execute(
             group_spans
                 .into_iter()
                 .map(|(key, start, len)| Group {
-                    key: Cell::new(key),
+                    key: Cell::new(key, clock.zone()),
                     start,
                     len,
                     summaries: summarize_range(start, len),
@@ -1445,7 +1450,7 @@ fn group_rows<'a>(
             line: None,
             cells: cols
                 .iter()
-                .map(|(_, pid)| Cell::new(it.eval_property(pid)))
+                .map(|(_, pid)| Cell::new(it.eval_property(pid), it.zone()))
                 .collect(),
         })
         .collect();

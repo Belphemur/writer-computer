@@ -13,6 +13,7 @@ use super::query::{run_view, BaseQueryResult, QueryErrorKind, QueryOptions};
 use super::testkit::*;
 use super::value::{compare_for_sort, ErrorKind, Value};
 use crate::bases::choices::FilterErrorPolicy;
+use crate::local_time::Zone;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -326,7 +327,7 @@ fn explicit_offset_in_date_strings_uses_the_clock_offset() {
     let mut e = Env::new();
     e.clock = FixedClock {
         utc_ms: d("2024-03-15T10:30:00"),
-        offset_minutes: 120,
+        zone: Zone::Fixed(120),
     };
     // now() is local: UTC 10:30 at +02:00 => 12:30
     assert_eq!(e.disp("now()"), "2024-03-15T12:30:00");
@@ -1556,7 +1557,8 @@ views:
     assert_eq!(sum("due"), "2024-03-20");
     assert_eq!(sum("status"), "3"); // active, done, planned
     assert_eq!(sum("mood"), "20");
-    assert_eq!(sum("stamp"), "2024-03-01T07:00:00");
+    // a cell prints a time with its offset in the clock's zone (UTC here)
+    assert_eq!(sum("stamp"), "2024-03-01T07:00:00+00:00");
     assert_eq!(sum("weekly"), "4");
     // tags: empty list on one note, missing on many
     let empty: usize = sum("tags").parse().unwrap();

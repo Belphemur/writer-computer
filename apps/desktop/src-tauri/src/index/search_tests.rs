@@ -700,6 +700,27 @@ fn recency_breaks_ties_between_equally_relevant_notes() {
     assert_eq!(page.total, 3);
 }
 
+/// `YYYY-MM-DDTHH:mm:ssZ` of epoch milliseconds, for a stored `updated_at`.
+fn stored_utc(ms: i64) -> String {
+    format!("{}Z", crate::bases::datetime::iso_string(ms, true))
+}
+
+#[test]
+fn recency_reads_the_notes_updated_at_not_its_file_time() {
+    let v = V::new();
+    let note = |updated: &str| {
+        format!("---\nupdated_at: {updated}\n---\n# Quarterly review\nThe quarterly numbers.\n")
+    };
+    // the file times say the opposite of the notes: a was just written, but its note says it was
+    // last updated a year ago; b is a fresh clone of a note updated yesterday
+    v.write("a.md", &note(&stored_utc(NOW_MS - 400 * DAY_MS)));
+    v.write("b.md", &note(&stored_utc(NOW_MS - DAY_MS)));
+    set_mtime(&v, "a.md", NOW_MS - DAY_MS);
+    set_mtime(&v, "b.md", NOW_MS - 400 * DAY_MS);
+    let index = v.index();
+    assert_eq!(paths(&ranked(&index, "quarterly", &[])), ["b.md", "a.md"]);
+}
+
 #[test]
 fn recency_does_not_beat_a_much_better_text_match() {
     let v = V::new();

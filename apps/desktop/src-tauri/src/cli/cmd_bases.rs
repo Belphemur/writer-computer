@@ -5,13 +5,13 @@ use super::args::Args;
 use super::format::{list_lines, render, Table};
 use super::registry::{self, CommandSpec};
 use super::{CliError, Ctx, Target};
-use crate::bases::context::SystemClock;
 use crate::bases::document::Document;
 use crate::bases::query::{pushdown_hint, BaseQueryResult, CompareOp};
 use crate::bases::value::Value;
 use crate::index::bases_source::run_base_view;
 use crate::index::patch::ValueType;
 use crate::index::FileFilter;
+use crate::local_time::Zone;
 use crate::vault_ops;
 use serde_json::{json, Value as Json};
 
@@ -60,26 +60,27 @@ pub fn base_views(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cli
     Ok(list_lines(doc.views.iter().map(|v| v.name.clone())))
 }
 
-/// Plain JSON of a cell value (machine output; `display` is used for the
-/// text formats).
-fn plain(v: &Value) -> Json {
+/// Plain JSON of a cell value (machine output; `display` is used for the text formats). A date
+/// with a time prints with its offset in `zone`; without a zone (a literal written back to a note)
+/// it is the bare wall clock.
+fn plain(v: &Value, zone: Option<Zone>) -> Json {
     match v {
         Value::Null => Json::Null,
         Value::Bool(b) => json!(b),
         Value::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => json!(*n as i64),
         Value::Number(n) => json!(n),
         Value::String(s) | Value::Html(s) | Value::Image(s) | Value::Icon(s) => json!(s),
-        Value::List(l) => Json::Array(l.iter().map(plain).collect()),
+        Value::List(l) => Json::Array(l.iter().map(|x| plain(x, zone)).collect()),
         Value::Object(o) => {
             let mut m = serde_json::Map::new();
             for (k, x) in o {
-                m.insert(k.clone(), plain(x));
+                m.insert(k.clone(), plain(x, zone));
             }
             Json::Object(m)
         }
         Value::Link(l) => json!(l.resolved.clone().unwrap_or_else(|| l.target.clone())),
         Value::File(f) => json!(f.path),
-        other => json!(other.display()),
+        other => json!(zone.map_or_else(|| other.display(), |z| other.display_in(z))),
     }
 }
 
@@ -102,7 +103,12 @@ pub fn format_result(r: &BaseQueryResult, format: &str) -> Result<String, CliErr
                 rows: Vec::new(),
             };
             for row in &r.rows {
-                t.push(row.cells.iter().map(|c| plain(&c.value)).collect());
+                t.push(
+                    row.cells
+                        .iter()
+                        .map(|c| plain(&c.value, Some(c.zone)))
+                        .collect(),
+                );
             }
             render(&t, "json", true).map_err(fail)
         }
@@ -124,9 +130,7 @@ pub fn base_query(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, 
     let format = args.format(spec)?;
     let t = base_target(ctx, args)?;
     let doc = load_document(&t)?;
-    let clock = SystemClock {
-        offset_minutes: ctx.env.utc_offset_minutes,
-    };
+    let clock = ctx.env.clock()?;
     let result = run_base_view(ctx.index()?, &doc, args.get("view"), Some(&t.rel), &clock)?;
     if let Some(e) = &result.error {
         let mut msg = format!("{}: {}", t.rel, e.message);
@@ -214,7 +218,7 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
             cmp.value,
             Value::String(_) | Value::Number(_) | Value::Bool(_)
         ) {
-            vault_ops::set_property_file(&c.abs, &cmp.property, &plain(&cmp.value), None)?;
+            vault_ops::set_property_file(&c.abs, &cmp.property, &plain(&cmp.value, None), None)?;
             done.push(cmp.property.clone());
         }
     }

@@ -174,7 +174,6 @@ export function useBaseQuery({ source, thisPath, view, isActive, extras }: Param
       const common = {
         ...(queryView !== undefined ? { view: queryView } : {}),
         ...(thisFile !== undefined ? { thisPath: thisFile } : {}),
-        nowOffsetMinutes: -new Date().getTimezoneOffset(),
       };
       // A view that needs values it does not show queries the file's text with those properties
       // appended to its `order` (in memory only; the file is never touched).

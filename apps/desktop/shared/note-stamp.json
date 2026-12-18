@@ -1,0 +1,4 @@
+{
+  "comment": "The two front matter properties Writer owns on every note (SPECs/note-timestamps-spec.md). Shared by src-tauri/src/note_stamp.rs (KEYS) and src/lib/note-timestamps.ts (STAMP_KEYS); both tests read this file.",
+  "keys": ["created_at", "updated_at"]
+}

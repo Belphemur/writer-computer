@@ -10,6 +10,7 @@ use super::paths::{is_indexable_rel, rel_to_string};
 use super::resolve::PathIndex;
 use super::{IndexError, Shared};
 use crate::code_files::rel_is_indexed_with;
+use crate::note_stamp;
 use ignore::{WalkBuilder, WalkState};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -99,6 +100,11 @@ pub(crate) struct FileRecord {
     size: i64,
     ctime: i64,
     mtime: i64,
+    /// The note timestamps, UTC epoch ms (`note_stamp::Facts`, the file times where the property
+    /// does not give one) and the stamp hash.
+    created_at: i64,
+    updated_at: i64,
+    stamp_hash: Option<i64>,
     existed: bool,
     /// The id of the kind the file is indexed as, `""` when it is not listed (`index::kinds`).
     kind: &'static str,
@@ -181,7 +187,8 @@ fn doc_content(
 /// Stat (and for changed markdown, read and parse; for a kind with an extractor, read and
 /// extract) one file. `trust_mtime`: skip reading markdown whose mtime and size match the stored
 /// row. The watcher path passes `false` because a same-size edit inside one mtime tick must not
-/// be missed. `policy` decides the file's kind (`index::kinds`).
+/// be missed. `policy` decides the file's kind (`index::kinds`); `zone` is where a zone-less
+/// `created_at` / `updated_at` is read (`Shared::zone`).
 fn process_file(
     abs: &Path,
     rel: &str,
@@ -189,6 +196,7 @@ fn process_file(
     existing: Option<&ExistingRow>,
     trust_mtime: bool,
     policy: &crate::code_files::Policy,
+    zone: Option<crate::local_time::Zone>,
 ) -> Outcome {
     let size = meta.len() as i64;
     let mtime = ms(meta.modified()).unwrap_or(0);
@@ -206,7 +214,7 @@ fn process_file(
     let same_kind = existing.is_some_and(|e| e.kind == kind_id && e.text_indexed == has_text);
     let is_md = ext == "md";
 
-    let record = |content| {
+    let record = |content, facts: note_stamp::Facts| {
         Outcome::Record(Box::new(FileRecord {
             path: rel.to_string(),
             name: name.clone(),
@@ -216,6 +224,9 @@ fn process_file(
             size,
             ctime,
             mtime,
+            created_at: facts.created_at.unwrap_or(ctime),
+            updated_at: facts.updated_at.unwrap_or(mtime),
+            stamp_hash: facts.stamp_hash,
             existed: existing.is_some(),
             kind: kind_id,
             has_fts: has_text,
@@ -227,30 +238,43 @@ fn process_file(
         if same_stat && same_kind {
             return Outcome::Unchanged;
         }
-        return record(match extract {
-            Some((k, e)) => doc_content(k, e, abs, &name, size),
-            None => Content::MetaOnly(None),
-        });
+        return record(
+            match extract {
+                Some((k, e)) => doc_content(k, e, abs, &name, size),
+                None => Content::MetaOnly(None),
+            },
+            note_stamp::Facts::default(),
+        );
     }
     if same_stat && same_kind && trust_mtime && existing.is_some_and(|e| e.hash.is_some()) {
         return Outcome::Unchanged;
     }
     let bytes = match std::fs::read(abs) {
         Ok(b) => b,
-        Err(e) => return record(Content::ReadError(format!("read error: {e}"))),
+        Err(e) => {
+            return record(
+                Content::ReadError(format!("read error: {e}")),
+                note_stamp::Facts::default(),
+            )
+        }
     };
     let hash = content_hash(&bytes);
+    // Invalid UTF-8 is decoded lossily; Obsidian assumes UTF-8 as well.
+    let text = String::from_utf8_lossy(&bytes);
     if let Some(e) = existing {
         if e.hash == Some(hash) && same_kind {
             return if same_stat {
                 Outcome::Unchanged
             } else {
-                record(Content::MetaOnly(Some(hash)))
+                // only the file time moved (a sync, a clone): the note's own times are re-read,
+                // so one that falls back to the file times follows it
+                record(
+                    Content::MetaOnly(Some(hash)),
+                    note_stamp::facts(rel, &text, zone),
+                )
             };
         }
     }
-    // Invalid UTF-8 is decoded lossily; Obsidian assumes UTF-8 as well.
-    let text = String::from_utf8_lossy(&bytes);
     let mut note = parse_note(&text);
     if let Some(kinds::IndexAs::LinksAndText {
         text_keys,
@@ -281,7 +305,8 @@ fn process_file(
             }
         }
     }
-    record(Content::Parsed(Box::new(note), hash))
+    let facts = note_stamp::facts(rel, &text, zone);
+    record(Content::Parsed(Box::new(note), hash), facts)
 }
 
 /// The walker over the vault under one policy snapshot, so a scan sees a single policy even when a
@@ -446,10 +471,22 @@ fn write_record(
             let id: i64 = conn
                 .prepare_cached(
                     "UPDATE files SET size=?2, ctime=?3, mtime=?4, body_hash=COALESCE(?5, body_hash), \
-                     kind=?6, text_indexed=?7 WHERE path=?1 RETURNING id",
+                     kind=?6, text_indexed=?7, created_at=?8, updated_at=?9, stamp_hash=?10 \
+                     WHERE path=?1 RETURNING id",
                 )?
                 .query_row(
-                    params![rec.path, rec.size, rec.ctime, rec.mtime, hash, rec.kind, rec.has_fts],
+                    params![
+                        rec.path,
+                        rec.size,
+                        rec.ctime,
+                        rec.mtime,
+                        hash,
+                        rec.kind,
+                        rec.has_fts,
+                        rec.created_at,
+                        rec.updated_at,
+                        rec.stamp_hash
+                    ],
                     |r| r.get(0),
                 )?;
             if !rec.has_fts {
@@ -550,19 +587,21 @@ fn insert_file(
 ) -> Result<i64, IndexError> {
     Ok(conn
         .prepare_cached(
-            "INSERT INTO files(path,name,basename,ext,folder,size,ctime,mtime,fm_json,fm_error,body_hash,words,chars,kind,text_indexed) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
+            "INSERT INTO files(path,name,basename,ext,folder,size,ctime,mtime,fm_json,fm_error,body_hash,words,chars,kind,text_indexed,created_at,updated_at,stamp_hash) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) \
              ON CONFLICT(path) DO UPDATE SET name=excluded.name, basename=excluded.basename, ext=excluded.ext, \
                folder=excluded.folder, size=excluded.size, ctime=excluded.ctime, mtime=excluded.mtime, \
                fm_json=excluded.fm_json, fm_error=excluded.fm_error, body_hash=excluded.body_hash, \
                words=excluded.words, chars=excluded.chars, kind=excluded.kind, \
-               text_indexed=excluded.text_indexed \
+               text_indexed=excluded.text_indexed, created_at=excluded.created_at, \
+               updated_at=excluded.updated_at, stamp_hash=excluded.stamp_hash \
              RETURNING id",
         )?
         .query_row(
             params![
                 rec.path, rec.name, rec.basename, rec.ext, rec.folder, rec.size, rec.ctime,
-                rec.mtime, fm_json, fm_error, hash, words, chars, rec.kind, rec.has_fts
+                rec.mtime, fm_json, fm_error, hash, words, chars, rec.kind, rec.has_fts,
+                rec.created_at, rec.updated_at, rec.stamp_hash
             ],
             |r| r.get(0),
         )?)
@@ -694,6 +733,7 @@ pub(crate) fn scan(
     let walker_shared = Arc::clone(shared);
     let walker_existing = Arc::clone(&existing);
     let policy = shared.policy();
+    let zone = shared.zone();
     let walker = std::thread::spawn(move || {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().min(8))
@@ -748,6 +788,7 @@ pub(crate) fn scan(
                         existing.get(&rel_str),
                         true,
                         &policy,
+                        zone,
                     ) {
                         Outcome::Unchanged => Item::Unchanged(rel_str),
                         Outcome::Record(r) => Item::Record(r),
@@ -925,6 +966,7 @@ pub(crate) fn index_paths(
     let mut removed: Vec<String> = Vec::new();
     let mut handled: HashSet<&PathBuf> = HashSet::new();
     let policy = shared.policy();
+    let zone = shared.zone();
 
     for abs in abs_paths {
         if !handled.insert(abs) {
@@ -956,9 +998,15 @@ pub(crate) fn index_paths(
             Ok(meta) if meta.is_file() && rel_is_indexed_with(&policy, rel, Some(false)) => {
                 let existing =
                     load_existing(conn, Some((rel_str.clone(), format!("{rel_str}\0"))))?;
-                if let Outcome::Record(r) =
-                    process_file(abs, &rel_str, &meta, existing.get(&rel_str), false, &policy)
-                {
+                if let Outcome::Record(r) = process_file(
+                    abs,
+                    &rel_str,
+                    &meta,
+                    existing.get(&rel_str),
+                    false,
+                    &policy,
+                    zone,
+                ) {
                     records.push(r);
                 }
             }
@@ -987,7 +1035,7 @@ pub(crate) fn index_paths(
                         .map_err(|e| IndexError::Internal(e.to_string()))?;
                     seen.insert(p.clone());
                     if let Outcome::Record(rec) =
-                        process_file(entry.path(), &p, &m, existing.get(&p), false, &policy)
+                        process_file(entry.path(), &p, &m, existing.get(&p), false, &policy, zone)
                     {
                         records.push(rec);
                     }

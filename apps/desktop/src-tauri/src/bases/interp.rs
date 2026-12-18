@@ -11,6 +11,7 @@ use super::functions;
 use super::lexer::ParseError;
 use super::parser;
 use super::value::{DateValue, ErrorKind, ErrorValue, FileValue, LinkValue, RegexpValue, Value};
+use crate::local_time::Zone;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -153,8 +154,9 @@ impl<'a> Interp<'a> {
         (r >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    pub fn offset(&self) -> i32 {
-        self.clock.utc_offset_minutes()
+    /// The local time zone of this evaluation.
+    pub fn zone(&self) -> Zone {
+        self.clock.zone()
     }
 
     /// Parse and evaluate; a syntax error becomes an error value.

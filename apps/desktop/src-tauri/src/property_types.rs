@@ -472,9 +472,14 @@ impl TypeTable {
         self.pins.get(&normalize(name)).copied()
     }
 
-    /// The recorded type of `name`, if any, and whose record it is.
+    /// The recorded type of `name`, if any, and whose record it is. Writer's own `created_at` and
+    /// `updated_at` (`note_stamp`) are `datetime` whatever a record says: they are UTC instants
+    /// Writer keeps, never a date or text.
     pub fn recorded(&self, name: &str) -> Option<(PropertyType, TypeSource)> {
         let key = normalize(name);
+        if crate::note_stamp::is_stamp_key(&key) {
+            return Some((PropertyType::Datetime, TypeSource::Writer));
+        }
         self.writer
             .get(&key)
             .map(|r| (r.ty, TypeSource::Writer))
@@ -653,6 +658,16 @@ pub struct PropertyTypeInfo {
     pub pinned: Option<u32>,
 }
 
+/// Whether a value of index type `vtype` is valid for the property `name` of type `ty`: the type's
+/// own rule, and for Writer's `created_at` / `updated_at` a legacy date without a time too (read as
+/// the start of that day, `note_stamp::parse_stored`), which raises no mismatch.
+pub fn fits_value(name: &str, ty: PropertyType, vtype: &str) -> bool {
+    ty.fits(vtype)
+        || (ty == PropertyType::Datetime
+            && vtype == "date"
+            && crate::note_stamp::is_stamp_key(&normalize(name)))
+}
+
 /// The vault's properties (from the index counts, merged case-insensitively) plus every recorded
 /// name no note uses yet, each with its effective type.
 pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> {
@@ -678,7 +693,7 @@ pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> 
             let (ty, source) = table.resolve(&norm, &types);
             let mismatched = types
                 .iter()
-                .filter(|(t, _)| !ty.fits(t))
+                .filter(|(t, _)| !fits_value(&norm, ty, t))
                 .map(|(_, n)| n)
                 .sum();
             let multi = holds_lists(&types);
@@ -2106,6 +2121,50 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(v.path().join(WRITER_FILE)).unwrap(),
             "{not json"
+        );
+    }
+
+    #[test]
+    fn writers_two_timestamps_are_datetime_and_a_legacy_date_is_no_mismatch() {
+        let v = tempfile::tempdir().unwrap();
+        // a record that says otherwise does not win: the keys are Writer's
+        write(
+            v.path(),
+            ".obsidian/types.json",
+            r#"{"types":{"updated_at":"date","created_at":"text"}}"#,
+        );
+        write(
+            v.path(),
+            ".writer/property-types.json",
+            r#"{"types":{"Updated_At":{"pinned":0}}}"#,
+        );
+        let r = report(
+            v.path(),
+            vec![
+                count("updated_at", &[("datetime", 5), ("date", 3), ("text", 1)]),
+                count("created_at", &[("date", 4)]),
+                count("modified_at", &[("datetime", 2), ("date", 1)]),
+            ],
+        );
+        let info = |k: &str| r.iter().find(|p| p.key == k).unwrap();
+        let updated = info("updated_at");
+        assert_eq!(updated.ty, PropertyType::Datetime);
+        assert_eq!(updated.source, TypeSource::Writer);
+        // the legacy date-only values fit; only the text one is a mismatch
+        assert_eq!(updated.mismatched, 1);
+        // a pin recorded for the key is kept
+        assert_eq!(updated.pinned, Some(0));
+        let created = info("created_at");
+        assert_eq!(
+            (created.ty, created.mismatched),
+            (PropertyType::Datetime, 0)
+        );
+        // any other datetime property keeps the type's own rule: a date is a mismatch
+        let other = info("modified_at");
+        assert_eq!((other.ty, other.mismatched), (PropertyType::Datetime, 1));
+        assert_eq!(
+            recorded_type(v.path(), "Updated_At"),
+            Some(PropertyType::Datetime)
         );
     }
 }

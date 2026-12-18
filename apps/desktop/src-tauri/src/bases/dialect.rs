@@ -583,7 +583,7 @@ fn f_dateformat(i: &Interp, a: &[Value]) -> Res {
         (Value::Date(d), Value::String(f)) => Ok(Value::String(datetime::format_date(
             d.ms,
             &luxon_to_moment(f),
-            i.offset(),
+            i.zone(),
         ))),
         (Value::Null, _) => Ok(Value::Null),
         (v, _) => type_err(format!(
