@@ -24,11 +24,12 @@ export async function exportResultsAsCsv(
   shown: number,
   suggestedName: string,
   startDir: string | null,
+  subject: string,
 ): Promise<string | null> {
   const defaultPath = startDir
     ? `${startDir.replace(/[\\/]+$/, "")}/${suggestedName}`
     : suggestedName;
-  const path = await tauri.pickSavePath("save-csv", {
+  const path = await tauri.pickSavePath(`save-csv:${subject}`, {
     defaultPath,
     filters: [{ name: "CSV", extensions: ["csv"] }],
   });

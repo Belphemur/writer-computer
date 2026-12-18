@@ -1366,7 +1366,12 @@ impl AgentSessions {
     }
 
     /// Stop: whether a turn was there to stop (`Session::cancel`).
+    /// A chat with no session yet (its send is still before the start) has no turn to stop:
+    /// `Ok(false)`, as `close` answers; another window's chat stays an error.
     pub fn cancel(&self, label: &str, chat_id: &str) -> Result<bool, Rejected> {
+        if !self.shared.sessions.lock().contains_key(chat_id) {
+            return Ok(false);
+        }
         Ok(self.get(label, chat_id)?.cancel())
     }
 

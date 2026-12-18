@@ -634,10 +634,10 @@ fn commit_user_checked<R: Runtime>(
         },
         None => lock.lock(),
     };
-    // what is left of the budget is the signer's: too little of it would cut a signer that was
-    // never given the time to answer, and record a failure that did not happen
+    // what is left of the budget is the signer's (when one runs): too little of it would cut a
+    // signer that was never given the time to answer, and record a failure that did not happen
     let left = budget.map(|b| b.saturating_sub(waited.elapsed()));
-    if left.is_some_and(|l| l < MIN_SIGN_BUDGET) {
+    if left.is_some_and(|l| l < MIN_SIGN_BUDGET) && git::signs_commits(&root) {
         return Err(busy("the budget was spent waiting for the repository"));
     }
     let Some(exec) = commit_exec(app, left) else {

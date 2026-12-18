@@ -1977,3 +1977,67 @@ fn a_stopped_message_gives_its_secret_notes_back() {
         sent(&fa)
     );
 }
+
+/// A Stop for a chat the backend has no session for (the send is still before its start) finds
+/// nothing to stop: `Ok(false)`, not an error. Another window's chat stays an error.
+#[test]
+fn a_stop_for_a_chat_without_a_session_finds_nothing_to_stop() {
+    let w = Window::new(2.0);
+    assert!(!w.sessions.cancel("w", "never-started").unwrap());
+    let (a, _fa) = w.idle_chat(1);
+    assert!(w.sessions.cancel("other", &a.chat_id).is_err());
+}
+
+/// Stop, then a new message whose spawn is still running when A's hook returns and then fails:
+/// the turn A announced is finished once, not left to git as running.
+#[test]
+fn a_stop_then_a_message_whose_spawn_fails_still_finishes_the_announced_turn() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("A")));
+    entered.recv().unwrap();
+    a.cancel();
+    // C's start is held, then fails; A's hook returns while it is held
+    let (start_entered_tx, start_entered) = channel::<()>();
+    let (start_release, start_release_rx) = channel::<()>();
+    *fa.hold_start.lock() = Some((start_entered_tx, start_release_rx));
+    *fa.fail_start.lock() = Some(SpawnError::Failed {
+        kind: AgentErrorKind::SpawnFailed,
+        message: "no".into(),
+        retryable: true,
+    });
+    let sender = Arc::clone(&a);
+    let second = std::thread::spawn(move || sender.send(Outgoing::text("C")));
+    start_entered.recv().unwrap();
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    start_release.send(()).unwrap();
+    let _ = second.join().unwrap();
+    wait_for("a finish", || finished.load(Ordering::SeqCst) >= 1);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        1,
+        "A's turn is finished once"
+    );
+}
+
+/// A turn whose process died and whose respawn finds no room is finished once.
+#[test]
+fn a_turn_whose_respawn_has_no_room_is_finished_once() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (_started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    a.send(Outgoing::text("hello")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+    fa.events(vec![started()]);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(1);
+    wait_for("the turn finished", || finished.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+}

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // The shared takeover prompt: asks once, only while the plugin runs and core can control it, and
 // turns the plugin off only on yes.
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -5,8 +6,8 @@ import {
   setCommunityPluginControl,
   setRunningCommunityPlugins,
   subscribeCommunityPlugins,
-} from "./community-plugins";
-import { offerPluginTakeover } from "./plugin-takeover";
+} from "@/lib/community-plugins";
+import { offerPluginTakeover } from "@/lib/plugin-takeover";
 
 afterEach(() => {
   setRunningCommunityPlugins([]);
@@ -14,7 +15,7 @@ afterEach(() => {
 });
 
 const confirmAction = vi.hoisted(() => vi.fn(async () => true));
-vi.mock("./tauri", () => ({ confirmAction }));
+vi.mock("@/lib/tauri", () => ({ confirmAction }));
 
 function setup(yes = true, setEnabled = vi.fn(async () => {})) {
   localStorage.clear();
@@ -51,9 +52,11 @@ describe("offerPluginTakeover", () => {
     setCommunityPluginControl(null);
     expect(await offerPluginTakeover(offer)).toBe(false);
     setCommunityPluginControl({ setEnabled: async () => {} });
+    // the keyed `confirmAction` answers a call made while its dialog is open `false`
+    confirmAction.mockReset();
+    confirmAction.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     const results = await Promise.all([offerPluginTakeover(offer), offerPluginTakeover(offer)]);
     expect(results.filter(Boolean)).toHaveLength(1);
-    expect(confirmAction).toHaveBeenCalledTimes(1);
   });
 
   it("reports a plugin that could not be turned off", async () => {

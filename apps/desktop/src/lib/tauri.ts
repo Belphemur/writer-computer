@@ -618,31 +618,32 @@ export function importAttachmentUrl(
 const pendingDialogs = new Map<string, Promise<unknown>>();
 
 /** The one native dialog per subject: a call made while the dialog of the same `key` is open
- *  gets that dialog's answer instead of opening a second one (`writer-dialogs` skill, rule 1). A
- *  native dialog cannot be closed by code, so a repeat must never stack. */
-function onePerKey<T>(key: string, open: () => Promise<T>): Promise<T> {
-  const pending = pendingDialogs.get(key) as Promise<T> | undefined;
-  if (pending) return pending;
+ *  is not asked (`repeat`: `false` / `null`, "the user did not say yes") and runs no action, so
+ *  only the first caller acts on the one answer (`writer-dialogs` skill, rule 1). A native dialog
+ *  cannot be closed by code, so a repeat must never stack, and must never act twice. */
+function onePerKey<T>(key: string, open: () => Promise<T>, repeat: T): Promise<T> {
+  if (pendingDialogs.has(key)) return Promise.resolve(repeat);
   const asking = open().finally(() => pendingDialogs.delete(key));
   pendingDialogs.set(key, asking);
   return asking;
 }
 
 /** Native yes/no confirmation. Resolves to whether the user accepted. `key` names the subject
- *  (`close-chat:<id>`, `delete-secret:<name>`): while one is open, the same key opens no second. */
+ *  (`close-chat:<id>`, `delete-secret:<name>`): name the whole subject the answer depends on. While
+ *  one is open, the same key opens no second and the repeat answers `false`. */
 export function confirmAction(message: string, title: string, key: string): Promise<boolean> {
-  return onePerKey(key, () => ask(message, { title, kind: "warning" }));
+  return onePerKey(key, () => ask(message, { title, kind: "warning" }), false);
 }
 
-/** Native "open" picker for one file or folder; `null` when the user cancels. One per `key`. */
+/** Native "open" picker for one file or folder; `null` when the user cancels. One per `key`; a repeat gets `null`. */
 export function pickPath(
   key: string,
   options: Omit<OpenDialogOptions, "multiple">,
 ): Promise<string | null> {
-  return onePerKey(key, () => openDialog({ ...options, multiple: false }));
+  return onePerKey(key, () => openDialog({ ...options, multiple: false }), null);
 }
 
-/** Native "save as" picker; `null` when the user cancels. One per `key`. */
+/** Native "save as" picker; `null` when the user cancels. One per `key`; a repeat gets `null`. */
 export function pickSavePath(key: string, options: SaveDialogOptions): Promise<string | null> {
-  return onePerKey(key, () => saveDialog(options));
+  return onePerKey(key, () => saveDialog(options), null);
 }

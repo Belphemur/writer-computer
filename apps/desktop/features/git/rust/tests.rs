@@ -563,6 +563,38 @@ fn a_budget_spent_on_the_lock_starts_no_signer_and_records_no_signing_failure() 
     assert!(!vaults.held("main"), "no signing failure was recorded");
 }
 
+/// With no signer configured the floor of 2 s does not apply: a save with little budget left
+/// after the lock still commits.
+#[test]
+fn a_save_with_little_budget_left_still_commits_when_nothing_signs() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    let budget = Duration::from_millis(2300);
+    let lock = vaults.write_lock(&root);
+    let holder = {
+        let lock = lock.clone();
+        std::thread::spawn(move || {
+            let _held = lock.lock();
+            std::thread::sleep(budget - Duration::from_millis(100));
+        })
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    let saved = runtime::commit_user_with(
+        app.handle(),
+        "main",
+        crate::git::ChatNotes::Hold,
+        Some(budget),
+    );
+    holder.join().unwrap();
+    assert!(matches!(saved, Ok(true)), "{saved:?}");
+}
+
 #[test]
 fn a_vault_that_is_not_set_up_gets_no_commit_and_no_error_from_any_hook() {
     let app = app_with(vec![&Git], &[]);

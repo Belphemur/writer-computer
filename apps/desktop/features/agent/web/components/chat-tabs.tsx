@@ -27,26 +27,18 @@ import { RowMenu } from "@/components/row-menu";
 import { ProjectPathIcon } from "./project-icon";
 import { isWorking } from "@features/agent/web/lib/reduce";
 
-const closing = new Set<ChatId>();
-
 /** Closes the chat, after a confirmation when it is working. One confirmation per chat is ever
- *  open: a click, a middle click or a shortcut while it is up does nothing more (the dialog is
- *  already in front of the user), and a yes closes once. The answer decides, whatever the chat's
+ *  open (`confirmAction` answers a repeat `false`: a click, a middle click or a shortcut while it
+ *  is up does nothing more), and a yes closes once. The answer decides, whatever the chat's
  *  state became meanwhile. */
 export async function requestCloseChat(chatId: ChatId, busy: boolean) {
-  if (closing.has(chatId)) return;
   if (busy) {
-    closing.add(chatId);
-    try {
-      const ok = await confirmAction(
-        "This chat is still working. Stop it and close the chat?",
-        "Close chat",
-        `close-chat:${chatId}`,
-      );
-      if (!ok) return;
-    } finally {
-      closing.delete(chatId);
-    }
+    const ok = await confirmAction(
+      "This chat is still working. Stop it and close the chat?",
+      "Close chat",
+      `close-chat:${chatId}`,
+    );
+    if (!ok) return;
   }
   closeAgentChat(chatId);
 }

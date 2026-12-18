@@ -41,7 +41,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -713,7 +713,7 @@ pub struct Session {
     points: Points,
     timing: Timing,
     /// A `turn-started` hook of this chat is running (it may outlive the send that waited for it).
-    hook_running: Arc<AtomicBool>,
+    hook_running: Arc<AtomicUsize>,
     pub(crate) log: Arc<EventLog>,
     /// The chat has a process (or connection) from its start to its exit: what
     /// `Shared::live_in_window` counts, for a chat that holds its own process, toward
@@ -1124,7 +1124,7 @@ impl Session {
                 self.trace(format_args!(
                     "start needs room (limit {limit}): ended another chat = {}, one closing = {}",
                     mine.as_ref()
-                        .map_or("none".to_string(), |(s, _)| id8(&s.chat_id).to_string()),
+                        .map_or("none".to_string(), |(s, _)| id8(&s.chat_id)),
                     shared.any_closing(Some(&self.label))
                 ));
                 if mine.is_some() {
@@ -1763,12 +1763,12 @@ impl Session {
         if self.points.contributors(api::TURN_FINISHED.id) == 0 {
             return;
         }
-        if self.hook_running.load(Ordering::SeqCst) {
+        if self.hook_running.load(Ordering::SeqCst) > 0 {
             if let Some(me) = self.me.upgrade() {
                 let summary = summary.cloned();
                 self.spawn_helper("agent-turn-finished-wait", move |sp| {
                     let end = Instant::now() + me.timing.turn_started_limit;
-                    while me.hook_running.load(Ordering::SeqCst) && Instant::now() < end {
+                    while me.hook_running.load(Ordering::SeqCst) > 0 && Instant::now() < end {
                         if !sp.sleep(Duration::from_millis(20)) {
                             return;
                         }
@@ -2637,6 +2637,8 @@ impl Session {
                     if !g.terminal {
                         self.set_state(&mut g, AgentSessionState::Idle, "respawn");
                     }
+                    // a turn the death cut is finished, the chat has no room to resume it
+                    self.finish_owed_later(&mut g);
                     if user_reload {
                         // not a send error: Retry would send the last message again. The chat
                         // says why the reload did not happen, and its next message starts it
@@ -3041,6 +3043,12 @@ impl Session {
                 Self::give_back_notes(&mut g, std::iter::once(out));
                 // a later message took the chat meanwhile: the turn is that message's, which
                 // finishes it; this announce is handed to it
+                // (running: that turn's own announce finishes it; queued: it becomes the owed
+                // one, finished when the queue ends or is dropped; already owed: nothing)
+                let hand_over = !g.turn_active && g.queue.front().is_some() && !g.announced;
+                if hand_over {
+                    g.announced = true;
+                }
                 let taken = g.turn_active || !g.queue.is_empty() || g.announced;
                 drop(g);
                 if !taken {
@@ -3114,16 +3122,16 @@ impl Session {
             },
         );
         let running = Arc::clone(&self.hook_running);
-        running.store(true, Ordering::SeqCst);
+        running.fetch_add(1, Ordering::SeqCst);
         let in_time = crate::bounded::run_for(
             "writer-turn-started-hook".into(),
             self.timing.turn_started_limit,
             move || {
                 // cleared however the contributors end (a panic included)
-                struct Done(Arc<AtomicBool>);
+                struct Done(Arc<AtomicUsize>);
                 impl Drop for Done {
                     fn drop(&mut self) {
-                        self.0.store(false, Ordering::SeqCst);
+                        self.0.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
                 let _done = Done(running);

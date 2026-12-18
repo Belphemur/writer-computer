@@ -267,6 +267,14 @@ pub fn set_signing(root: &Path, on: bool) -> std::result::Result<(), String> {
     signing::set_local(root, on).map_err(|_| "Could not change the setting".to_string())
 }
 
+/// Whether a commit in this vault runs a signer (the budget of a commit then needs room for it).
+pub fn signs_commits(root: &Path) -> bool {
+    Repo::open(root)
+        .ok()
+        .flatten()
+        .is_some_and(|r| r.signs_commits())
+}
+
 /// Whether a remote is linked (`remote.origin.url`).
 pub fn has_remote(repo: &Repo) -> bool {
     repo.config_string(&format!("remote.{}.url", transport::REMOTE))

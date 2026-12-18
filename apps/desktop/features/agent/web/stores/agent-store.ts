@@ -1164,7 +1164,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
     const epoch = stopEpoch.get(chatId) ?? 0;
     // Stop came while this send waited: the user stopped it, so it is not sent (the pane was
     // settled by `stop`)
-    const stopped = () => (stopEpoch.get(chatId) ?? 0) !== epoch && !opts.queue && !opts.steer;
+    // (a closed chat bumps the epoch too: one owner of "this chat's sends are void")
+    const stopped = () => (stopEpoch.get(chatId) ?? 0) !== epoch || !get().chats[chatId];
+    // a stopped or closed send ends here; a queued line goes back to waiting in Writer
+    const bail = () => {
+      lap("stopped, not sent");
+      if (opts.queue && get().chats[chatId]) revertLine(chatId, messageId);
+    };
     const lap = (what: string) =>
       logger.log(
         "info",
@@ -1180,10 +1186,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // never blocks the send.
       await saveActiveNoteBeforeSend();
       lap("note saved");
-      if (stopped()) return lap("stopped, not sent");
+      if (stopped()) return bail();
       const { client } = await ensureRuntime();
       lap("runtime ready");
-      if (stopped()) return lap("stopped, not sent");
+      if (stopped()) return bail();
       if (!live) {
         const settings = agentSettingsFrom(
           useSettingsStore.getState().settings,
@@ -1193,7 +1199,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         // a blank model of a live backend becomes its first enabled one, before the start
         const resolved = await resolveStartModel(backendOrDefault(before.backendId), chosen);
         lap("model resolved");
-        if (stopped()) return lap("stopped, not sent");
+        if (stopped()) return bail();
         await client.start({
           chatId,
           projectPath: before.projectPath,
@@ -1208,13 +1214,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
           appendSystemPrompt: null,
         });
         lap("process started");
-        if (stopped()) return lap("stopped, not sent");
+        if (stopped()) {
+          // closed while it started: the session the start made has no tab to serve
+          if (!get().chats[chatId]) void client.close({ chatId }).catch(() => {});
+          return bail();
+        }
       }
       // What claude receives is built at send time (the active note resolves now); the card and
       // the chat note keep `text` as the user saw it.
       const refs = await resolveRefs(text, context);
       lap("refs resolved");
-      if (stopped()) return lap("stopped, not sent");
+      if (stopped()) return bail();
       const tabs = currentOpenTabs(before.projectPath);
       const tabsBlock = openTabsBlock(tabs);
       // a fresh session (replay) never saw the previous footer
@@ -1233,7 +1243,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         sendText = `${seed.text}\n\n${sendText}`;
       }
       const message = { chatId, messageId, text: sendText, context: refs };
-      if (stopped()) return lap("stopped, not sent");
+      if (stopped()) return bail();
       lap("calling the backend");
       if (opts.steer) await client.steer(message);
       else if (opts.queue) await client.queue(message);
@@ -1244,7 +1254,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     } catch (e) {
       const { kind, message } = classifyStartError(e);
       lap(`failed (${kind})`);
-      if (stopped()) return;
+      if (stopped()) return bail();
       if (opts.queue) {
         // the running turn is fine: the message goes back to waiting in Writer
         revertLine(chatId, messageId);
@@ -1553,6 +1563,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = get().chats[chatId];
       if (!chat) return;
       releaseBranchLoad(chatId);
+      stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
       // (a chat that sent a message has a backend session even when no event ever came back)
       if (hasChatStarted(chat))
         void ensureRuntime()
@@ -1769,15 +1780,18 @@ export const useAgentStore = create<AgentState>((set, get) => {
       } catch (e) {
         const { kind, message } = classifyStartError(e);
         logger.log("info", "agent-send", `stop ${shortId(chatId)}: failed (${kind})`);
-        set((s) =>
-          s.chats[chatId]
-            ? withChat(s, chatId, {
-                ...s.chats[chatId]!,
-                state: "idle",
-                error: { kind: "unknown", message, retryable: true, at: Date.now() },
-              })
-            : s,
-        );
+        set((s) => {
+          if (!s.chats[chatId]) return s;
+          // a turn the backend never took is "Not sent", whatever the stop answered
+          const settled = settleStopWithNothing(s, chatId);
+          const after = (settled.chats ?? s.chats)[chatId]!;
+          if (after.state === "error") return settled;
+          return withChat(s, chatId, {
+            ...s.chats[chatId]!,
+            state: "idle",
+            error: { kind: "unknown", message, retryable: true, at: Date.now() },
+          });
+        });
       }
     },
     decidePermission: async (requestId, decision, persist, message, rules) => {

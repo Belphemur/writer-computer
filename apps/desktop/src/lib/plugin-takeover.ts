@@ -35,8 +35,6 @@ function markAsked(key: string): void {
   }
 }
 
-const open = new Set<string>();
-
 /**
  * "Turn the plugin off in Writer?", asked once, remembered in `localStorage`. Resolves to
  * whether the plugin was turned off.
@@ -45,20 +43,16 @@ export async function offerPluginTakeover(t: PluginTakeover): Promise<boolean> {
   if (!isCommunityPluginRunning(t.pluginId) || asked(t.askedKey)) return false;
   const control = communityPluginControl();
   const scope = t.title.toLowerCase();
-  if (!control || open.has(scope)) return false;
-  open.add(scope);
+  if (!control) return false;
+  // a call while the question is open is not asked (`false`): only the first acts
+  const yes = await confirmAction(t.message, t.title, `plugin-takeover:${scope}`);
+  markAsked(t.askedKey);
+  if (!yes) return false;
   try {
-    const yes = await confirmAction(t.message, t.title, `plugin-takeover:${scope}`);
-    markAsked(t.askedKey);
-    if (!yes) return false;
-    try {
-      await control.setEnabled(t.pluginId, false);
-      return true;
-    } catch (e) {
-      logger.warn(scope, `could not turn the plugin off: ${String(e)}`);
-      return false;
-    }
-  } finally {
-    open.delete(scope);
+    await control.setEnabled(t.pluginId, false);
+    return true;
+  } catch (e) {
+    logger.warn(scope, `could not turn the plugin off: ${String(e)}`);
+    return false;
   }
 }

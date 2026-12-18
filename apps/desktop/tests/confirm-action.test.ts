@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const h = vi.hoisted(() => ({ ask: vi.fn(), open: vi.fn(), save: vi.fn() }));
@@ -19,18 +20,20 @@ function dialogs() {
 }
 
 describe("confirmAction", () => {
-  beforeEach(() => h.ask.mockReset());
+  beforeEach(() => {
+    h.ask.mockReset();
+  });
 
-  it("returns the same promise for a key that is open, and a new dialog after it settles", async () => {
+  it("a repeat while the key is open is not asked: false, one dialog, the first answer acts", async () => {
     const open = dialogs();
     const first = confirmAction("m", "t", "k");
     const second = confirmAction("m", "t", "k");
-    expect(second).toBe(first);
     expect(h.ask).toHaveBeenCalledTimes(1);
+    await expect(second).resolves.toBe(false);
     open[0]!(true);
     await expect(first).resolves.toBe(true);
+    // after it settles a new dialog may open
     const third = confirmAction("m", "t", "k");
-    expect(third).not.toBe(first);
     expect(h.ask).toHaveBeenCalledTimes(2);
     open[1]!(false);
     await expect(third).resolves.toBe(false);
@@ -44,14 +47,14 @@ describe("confirmAction", () => {
     open.forEach((resolve) => resolve(false));
   });
 
-  it("the pickers are one per key too, and the open one's answer is shared", async () => {
+  it("the pickers are one per key too: a repeat gets null and only the first caller has a path", async () => {
     let answer!: (path: string | null) => void;
     h.open.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
     const first = pickPath("pick", { title: "x" });
     const second = pickPath("pick", { title: "x" });
-    expect(second).toBe(first);
     expect(h.open).toHaveBeenCalledTimes(1);
     expect(h.open.mock.calls[0]![0]).toMatchObject({ multiple: false });
+    await expect(second).resolves.toBeNull();
     answer("/a");
     await expect(first).resolves.toBe("/a");
     h.save.mockResolvedValue(null);

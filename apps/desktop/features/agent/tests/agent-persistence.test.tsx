@@ -46,6 +46,7 @@ import { reduceEvent } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   configureAgentRuntimeForTests,
+  configureRefIoForTests,
   configureChatPersistenceForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
@@ -578,6 +579,97 @@ describe("Stop that finds nothing to stop", () => {
       text: "late",
     } as never);
     expect(late.state).toBe("error");
+  });
+
+  it("a Stop before the backend has a session settles the turn whatever the backend answers", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      return { chatId: "x", sessionId: "s" };
+    });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockRejectedValue(new Error("no such chat: start it first"));
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    await get().stop();
+    release();
+    await sending;
+    expect(send).not.toHaveBeenCalled();
+    expect(chat().turns.some((t) => t.status === "running")).toBe(false);
+    expect(chat().error?.message).toBe("Not sent");
+  });
+
+  it("closing the chat while its start is held sends nothing and closes the session the start made", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const order: string[] = [];
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      order.push("start returned");
+      return { chatId: "x", sessionId: "s" };
+    });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "close").mockImplementation(async () => {
+      order.push("close");
+    });
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    const id = get().activeChatId!;
+    get().closeChat(id);
+    release();
+    await sending;
+    await vi.waitFor(() => expect(order.at(-1)).toBe("close"));
+    expect(send).not.toHaveBeenCalled();
+    expect(order.indexOf("start returned")).toBeLessThan(order.lastIndexOf("close"));
+  });
+
+  it("a Stop during a queued send's awaits cancels it and the chip goes back to waiting", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    const queue = vi.spyOn(mock, "queue").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("first");
+    useAgentStore.setState((st) => {
+      const c = st.chats[st.activeChatId!]!;
+      return { chats: { ...st.chats, [c.chatId]: { ...c, state: "running" } } };
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    configureRefIoForTests({
+      exists: async () => {
+        await held;
+        return false;
+      },
+      findByName: async () => [],
+    } as never);
+    try {
+      const queuing = get().sendMessage("then @docs/x.md");
+      await vi.waitFor(() => expect(get().queued[get().activeChatId!]?.id).toBeTruthy());
+      await get().stop();
+      release();
+      await queuing;
+      expect(queue).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(get().queued[get().activeChatId!]?.id).toBeNull();
+    } finally {
+      configureRefIoForTests(null);
+    }
   });
 
   it("a turn that got backend events only leaves Stopping", async () => {
