@@ -209,6 +209,11 @@
       "type": "array"
     },
     {
+      "route": "GET /api/project",
+      "path": "[].sandboxes[]",
+      "type": "string"
+    },
+    {
       "route": "GET /api/config",
       "path": "[].info.mcp.servers",
       "type": "object"

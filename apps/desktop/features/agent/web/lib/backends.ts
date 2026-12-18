@@ -239,7 +239,8 @@ export function deriveBackendStatus(
     return {
       kind: "unsupported-version",
       path: info.path,
-      version: have?.join(".") ?? info.version ?? "unknown",
+      // as the backend reported it (a pre-release keeps its suffix), the first word only
+      version: info.version?.trim().split(/\s+/)[0]?.replace(/^v/, "") || "unknown",
       minVersion: min?.join(".") ?? "",
       // only a backend's own detection says it (the CLI probe's shape has no such field)
       enforced: "minEnforced" in info && info.minEnforced === true,

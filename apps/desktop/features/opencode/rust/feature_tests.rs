@@ -1452,6 +1452,13 @@ fn a_version_of_another_major_is_found_but_not_supported() {
         Some(false),
         "older than the minimum"
     );
+    // a pre-release of exactly the minimum keeps its version and is refused (the status carries it)
+    let pre = detect(&format!("{}-beta.1", super::opencode_api::MIN_VERSION));
+    assert_eq!(
+        pre.version.as_deref(),
+        Some(format!("{}-beta.1", super::opencode_api::MIN_VERSION).as_str())
+    );
+    assert_eq!(pre.supported, Some(false));
     // not found: nothing to say about a version
     let missing = super::driver::detect(&spawner, Some("/nonexistent/opencode"));
     assert!(!missing.found);

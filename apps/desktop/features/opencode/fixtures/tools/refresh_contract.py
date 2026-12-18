@@ -184,6 +184,8 @@ def _dict(old, new, direction, path, out):
                 out.append(f"{label}: removed")
                 continue
             breaking(p, index[k], direction, label, out)
+            if p.get("required") is not True and index[k].get("required") is True:
+                out.append(f"{label}: now required")
         old_keys = {(p.get("name"), p.get("in")) for p in old["parameters"]}
         for k, p in index.items():
             if k not in old_keys and p.get("required"):

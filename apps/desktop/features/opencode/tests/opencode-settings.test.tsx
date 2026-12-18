@@ -224,6 +224,15 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
       expect(text).not.toMatch(/may still work|Tested with/);
     });
 
+    it("a pre-release of the minimum shows its own version, not the release it is before", async () => {
+      const pre = `${MIN_VERSION}-beta.1`;
+      status = { ...STATUS_READY, version: pre, supported: false, versionIssue: "tooOld" };
+      await openTab();
+      const text = q("[data-agent-binary-status]")?.textContent ?? "";
+      expect(text).toContain(`${pre}.`);
+      expect(text).toContain(`update to ${MIN_VERSION} or newer`);
+    });
+
     it("a newer major is not supported yet, and is never told to update", async () => {
       status = { ...STATUS_READY, version: "3.0.0", supported: false, versionIssue: "newerMajor" };
       await openTab();

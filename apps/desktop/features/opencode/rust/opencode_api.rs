@@ -273,6 +273,7 @@ pub const READS: &[Read] = &[
     read(&PROJECTS, "[].id", "string"),
     read(&PROJECTS, "[].canonical", "string"),
     read(&PROJECTS, "[].sandboxes", "array"),
+    read(&PROJECTS, "[].sandboxes[]", "string"),
     read(&CONFIG, "[].info.mcp.servers", "object"),
     read(&CONFIG, "[].info.policies[].action", "string"),
     read(&MCP, "data[].name", "string"),

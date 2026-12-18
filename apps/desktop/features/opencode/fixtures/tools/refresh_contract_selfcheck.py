@@ -119,6 +119,18 @@ class Compare(unittest.TestCase):
         g = edit(lambda d: d["paths"]["/api/model"]["get"].update(parameters=[]))
         self.assertTrue(any("removed" in x for x in self.check(g)))
 
+    def test_an_existing_optional_parameter_that_becomes_required_is_breaking(self):
+        def f(d):
+            d["paths"]["/api/model"]["get"]["parameters"][0]["required"] = True
+        lines = self.check(edit(f))
+        self.assertTrue(any("parameters[location]" in x and "required" in x for x in lines), lines)
+
+    def test_a_required_parameter_that_becomes_optional_is_fine(self):
+        def f(d):
+            d["paths"]["/api/model"]["get"]["parameters"][0]["required"] = False
+        base = edit(lambda d: d["paths"]["/api/model"]["get"]["parameters"][0].update(required=True))
+        self.assertEqual(rc.check(base, edit(f), USED), [])
+
     def test_a_property_named_description_is_a_name_not_metadata(self):
         new = edit(lambda d: model(d)["properties"].pop("description"))
         self.assertTrue(any("properties.description: removed" in x for x in self.check(new)))
