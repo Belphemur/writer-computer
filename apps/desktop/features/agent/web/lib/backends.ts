@@ -208,7 +208,14 @@ export type BackendStatus =
   | { kind: "ready"; path: string; version: string | null }
   | { kind: "not-found" }
   | { kind: "needs-sign-in"; path: string }
-  | { kind: "unsupported-version"; path: string; version: string; minVersion: string }
+  | {
+      kind: "unsupported-version";
+      path: string;
+      version: string;
+      minVersion: string;
+      /** The backend refuses to start on it (else the minimum is advice). */
+      enforced: boolean;
+    }
   | { kind: "error"; message: string };
 
 /** One pure function from a detection result to the badge. */
@@ -232,6 +239,7 @@ export function deriveBackendStatus(
       path: info.path,
       version: have?.join(".") ?? info.version ?? "unknown",
       minVersion: min?.join(".") ?? "",
+      enforced: (info as DetectedProgram).minEnforced === true,
     };
   }
   if (info.authenticated === false) return { kind: "needs-sign-in", path: info.path ?? null };

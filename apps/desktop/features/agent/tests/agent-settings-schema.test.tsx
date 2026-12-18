@@ -281,6 +281,7 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     await mount();
     expect(q("[data-agent-status]")?.dataset.agentStatus).toBe("unsupported-version");
     expect(q("[data-agent-binary-status]")?.textContent).toMatch(/2\.1\.325 and later/);
+    expect(q("[data-agent-binary-status]")?.textContent).toMatch(/may still work/);
     act(() => root.unmount());
     root = createRoot(container);
     detect = {

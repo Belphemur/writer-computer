@@ -28,6 +28,7 @@ async function detect(binaryOverride: string | null): Promise<DetectedProgram> {
     authenticated: null,
     supported: s.supported,
     minVersion: s.minVersion,
+    minEnforced: true, // the server refuses to start below it
   };
 }
 

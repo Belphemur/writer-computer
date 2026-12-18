@@ -20,6 +20,9 @@ export interface DetectedProgram {
   supported?: boolean | null;
   /** The oldest version the backend supports, when it says (shown with an unsupported version). */
   minVersion?: string | null;
+  /** The backend refuses to start below `minVersion` (true), or only advises it (`null`, absent or
+   *  false: "tested with"). Decides the words of the unsupported-version card. */
+  minEnforced?: boolean | null;
 }
 
 /** The effort levels Writer can select (the wire's `Effort`): a backend's other levels (`none`,
