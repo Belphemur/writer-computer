@@ -809,13 +809,13 @@ console.log(JSON.stringify([
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// The contract with OpenCode (pinned 2.4.0, probed with 2.4.3, `fixtures/plugin-tools-probe.json`):
+    /// The contract with OpenCode (contract in `contract/openapi.json`, probed with 2.4.3 and 2.4.0, `fixtures/plugin-tools-probe.json`):
     /// the config key and entry shape the file's `plugins` entry uses, the tool name the plugin's
     /// namespace gives, the session id the call carries, and the permission request that makes the
     /// host's rules and Writer's answers apply to a plugin tool.
     #[test]
     fn the_plugin_matches_what_the_pinned_opencode_and_its_probe_say() {
-        let api = feature_file("contract/openapi-2.4.0.json");
+        let api = feature_file("contract/openapi.json");
         let schemas = &api["components"]["schemas"];
         let plugins = &schemas["Config.InfoEncoded"]["properties"]["plugins"]["items"]["anyOf"];
         assert!(plugins

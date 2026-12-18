@@ -17,12 +17,12 @@ Spec `SPECs/opencode-backend-spec.md` section 4.13. They need no model, no login
 ## After an OpenCode upgrade
 
 1. Refresh the contract and read the diff of what Writer uses:
-   `python3 -I refresh_contract.py --out ../../contract --previous ../../contract/openapi-<old>.json` (add `--bin <path>` for a non-default binary). It writes `openapi-<new>.json` and prints added and removed routes and events and, for those in `used.json`, which request, parameter or response fields changed. Exit code 1 means something Writer uses changed.
+   `python3 -I refresh_contract.py --out ../../contract --previous ../../contract/openapi.json` (add `--bin <path>` for a non-default binary; run it with a synthetic `HOME` and `XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME` in your environment: the tool moves only `XDG_CONFIG_HOME`). It overwrites `openapi.json` (stamped `info["x-opencode-version"]`) and `VERSION` and prints added and removed routes and events and, for those in `used.json`, which request, parameter or response fields changed. Exit code 1 means something Writer uses changed.
 2. Re-record the scenarios into a scratch folder (`--work`, default a fresh temp folder; `oc.py` refuses one inside a git checkout, and `refresh_contract.py` takes `--work` too), using a free model:
    `python3 -I run.py --work <scratch> --model <provider/model> [--image-model ...] [--nologin-model ...] [--openapi ../../contract/openapi-<new>.json] [--scenarios all]` (`--list` shows the names; a scenario sends a few short prompts).
 3. Scrub into the fixtures (the only way they enter the repo), passing words that must never appear (your employer, an account name) with `--deny` or `OC_SCRUB_DENY`:
    `python3 -I scrub.py --raw <scratch>/raw --out .. --deny word,word`. It ends with the check and exits 1 if anything is left.
-4. Update the pinned version (`minVersion`, the contract file name) and run the contract test and the mapper golden tests (`WRITER_UPDATE_GOLDEN=1 cargo test golden` regenerates the goldens deliberately).
+4. Nothing to retype: `../../contract/VERSION` is the minimum (`MIN_VERSION`, the status's `minVersion`). Run the contract test and the mapper golden tests (`WRITER_UPDATE_GOLDEN=1 cargo test golden` regenerates the goldens deliberately).
 5. Review the whole diff of `fixtures/` and the goldens by eye before committing: a changed event order or field is a protocol change, not noise.
 
 Raw captures and the work folder hold unscrubbed local paths: keep them outside the repo and delete them after step 3.

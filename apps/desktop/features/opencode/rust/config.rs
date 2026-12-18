@@ -1530,7 +1530,7 @@ mod tests {
     #[test]
     fn the_rendered_document_conforms_to_the_pinned_config_schema() {
         let contract: Value =
-            serde_json::from_str(include_str!("../contract/openapi-2.4.0.json")).unwrap();
+            serde_json::from_str(include_str!("../contract/openapi.json")).unwrap();
         let schema = contract["components"]["schemas"]["Config.InfoEncoded"].clone();
         for (name, doc) in [
             ("fixture", fixture_doc()),

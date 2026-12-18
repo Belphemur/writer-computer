@@ -34,7 +34,7 @@ Apply `.agents/skills/engineering-philosophy/SKILL.md` (DRY > SOLID > KISS) firs
 - **Shared over per-backend.** One memory (`.writer/memory/`), one pane, one note format, one Changes card for every agent backend.
 - **Per item, with a default in Settings.** For example a backend per chat, defaulting to the Settings value.
 - **Prefer the fast, predictable path,** and switch off what slows it if the user's environment would. Example: an empty OpenCode global config, because the user's 30 MCP servers stalled the first prompt for over a minute.
-- **Experimental upstream APIs are fine** when they buy something concrete. Pin the version and add a contract test.
+- **Experimental upstream APIs are fine** when they buy something concrete. Pin the version and add a contract test. OpenCode follows the latest release: its contract and its minimum supported version move together (`features/opencode/contract/VERSION`; maintainer, 2026-12-18).
 - **Token and cost economy matter.** Use OpenCode's codemode for MCP tools, cheap models for titles, free models for test runs.
 - **Obsidian parity** for anything Obsidian users know (tags as pills, Bases, Excalidraw, file-name links), unless it breaks Writer's rules.
 - **Browser-like links everywhere:** middle click and Cmd/Ctrl+click open a new tab and show it; Navigate back, and closing it, return to the tab the link was in (2026-12-15).

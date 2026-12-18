@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { memoryOverview } from "@features/agent/tests/memory-fixture";
 import { mcpMenu } from "@features/agent/tests/mcp-fixture";
-import { MODELS, STATUS_READY } from "./fixtures";
+import { MIN_VERSION, MODELS, STATUS_READY } from "./fixtures";
 import {
   closeDropdown,
   dropdownOptions,
@@ -194,7 +194,7 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
     it("Ready: the version in the badge, the path below", async () => {
       await openTab();
       expect(q("[data-agent-status]")?.dataset.agentStatus).toBe("ready");
-      expect(q("[data-agent-status]")?.textContent).toBe("✓ Ready · 2.4.0");
+      expect(q("[data-agent-status]")?.textContent).toBe(`✓ Ready · ${MIN_VERSION}`);
       expect(q("[data-agent-binary-status]")?.textContent).toContain("/synthetic/bin/opencode");
     });
 
@@ -209,18 +209,18 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
     });
 
     it("Unsupported version", async () => {
-      status = { ...STATUS_READY, version: "2.3.0", supported: false };
+      status = { ...STATUS_READY, version: "2.0.0", supported: false };
       await openTab();
       expect(q("[data-agent-status]")?.dataset.agentStatus).toBe("unsupported-version");
-      expect(q("[data-agent-binary-status]")?.textContent).toContain("2.4.0");
+      expect(q("[data-agent-binary-status]")?.textContent).toContain(MIN_VERSION);
     });
 
     it("a version the backend calls unsupported is Unsupported, whatever the number", async () => {
-      status = { ...STATUS_READY, version: "3.0.0", supported: false, minVersion: "2.4.0" };
+      status = { ...STATUS_READY, version: "3.0.0", supported: false, minVersion: MIN_VERSION };
       await openTab();
       expect(q("[data-agent-status]")?.dataset.agentStatus).toBe("unsupported-version");
       expect(q("[data-agent-binary-status]")?.textContent).toContain("3.0.0");
-      expect(q("[data-agent-binary-status]")?.textContent).toContain("2.4.0");
+      expect(q("[data-agent-binary-status]")?.textContent).toContain(MIN_VERSION);
     });
 
     it("a version the backend calls supported is Ready, with no minimum of Writer's own", async () => {

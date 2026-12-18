@@ -153,7 +153,7 @@ fn rig_with_env(extra: &[(&str, &str)]) -> Rig {
     let app = mock_app();
     app.manage(AppState::new());
     let data = tempfile::tempdir().unwrap();
-    let launcher = FakeLauncher::new("2.4.0");
+    let launcher = FakeLauncher::new(super::opencode_api::MIN_VERSION);
     let env: Env = Arc::new(move |dir| {
         crate::agent::env::child_env(
             [("HOME".to_string(), "/home/fake".to_string())]
@@ -1443,7 +1443,10 @@ fn a_version_of_another_major_is_found_but_not_supported() {
         new.min_version.as_deref(),
         Some(super::opencode_api::MIN_VERSION)
     );
-    assert_eq!(detect("2.4.0").supported, Some(true));
+    assert_eq!(
+        detect(super::opencode_api::MIN_VERSION).supported,
+        Some(true)
+    );
     assert_eq!(
         detect("2.3.9").supported,
         Some(false),

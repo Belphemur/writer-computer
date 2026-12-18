@@ -182,6 +182,7 @@ Phases, one at a time, each validated and reviewed before the next (the project 
 - Research of 2026-11-23: the OpenAPI from a private v2.4.0 server, the online docs, and the open unknowns listed in phase 0. An earlier note in `SPECs/native-agent-spec.md` §9 named `session.step.streamed` and `session.idle`. In v2.4.0 these are `session.text.*` / `session.tool.*` and `session.execution.*`.
 - Related: ADR 2026-11-17 roles and adapters, ADR 2026-11-19 Writer's MCP server through adapters, ADR 2026-11-20 "Let features cooperate through owned points, optional services and rare requires", ADR 2026-11-17 "Restart claude agent sessions when their loaded config changes".
 - Phase 0 results: [SPECs/opencode-backend-spec.md](../../SPECs/opencode-backend-spec.md) (confirmed protocol, event mapping, tool-kind table, config file and permission modes, parity table, and section 10 "Risks and corrections to the ADR"). Fixtures, the recorder and scrub tools and the pinned contract: `apps/desktop/features/opencode/{fixtures,contract}/`. See "Amended 2026-11-23" below.
+- 2026-12-18 note (maintainer): OpenCode always follows the latest release. The contract (`features/opencode/contract/openapi.json`) and the minimum supported version (`contract/VERSION`) move together to each new release; today 2.5.1. This replaces the `>= 2.4.0` pin above and in the sections it governs; the 2.4.0 captures stay as history. See "Version policy" in [SPECs/opencode-backend-spec.md](../../SPECs/opencode-backend-spec.md).
 
 ## Amended 2026-11-23
 

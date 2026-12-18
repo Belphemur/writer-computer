@@ -1,5 +1,7 @@
 // Fixture data of the OpenCode web tests: the shape of `opencode_models`, trimmed (synthetic ids and
 // numbers, never a real account or vault).
+// The Rust half owns the minimum version (`contract/VERSION`); the web gets it in the status.
+import contractVersion from "../contract/VERSION?raw";
 import type { OpencodeModel } from "../web/ipc";
 import { toBackendModel } from "../web/lib/models";
 
@@ -70,10 +72,13 @@ export const MODELS: OpencodeModel[] = [
 
 export const BACKEND_MODELS = MODELS.map(toBackendModel);
 
+/** The oldest OpenCode Writer supports, read from the file the Rust half includes. */
+export const MIN_VERSION = contractVersion.trim();
+
 export const STATUS_READY = {
   found: true,
   path: "/synthetic/bin/opencode",
-  version: "2.4.0",
+  version: MIN_VERSION,
   supported: true,
-  minVersion: "2.4.0",
+  minVersion: MIN_VERSION,
 };

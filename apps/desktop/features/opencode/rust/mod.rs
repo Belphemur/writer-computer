@@ -19,7 +19,7 @@
 //!   with the tool table (`tools.json`).
 //! - [`config`]: Writer's config file, built from the adapter's output and the vault.
 //! - [`opencode_api`]: routes, request bodies and events, written once; the contract test pins
-//!   them to `contract/openapi-2.4.0.json`.
+//!   them to `contract/openapi.json`.
 //! - [`opencode_events`]: the pure mapper from one event to the neutral `AgentEvent`s.
 //! - [`modes`]: the permission modes as rules of the session ([`modes::ModePolicy`], spec 10.9).
 //! - [`client`]: HTTP with the Basic header, on the server's own runtime.

@@ -1,12 +1,14 @@
 """Refresh the pinned OpenAPI contract from a private OpenCode server and print what changed (stdlib only).
 
-  python3 -I refresh_contract.py --out DIR [--bin opencode] [--previous DIR/openapi-<old>.json] [--work DIR]
+  python3 -I refresh_contract.py --out DIR [--bin opencode] [--previous DIR/openapi.json] [--work DIR]
 
 --work holds the private server's config and logs (default: a fresh temporary directory, never inside a git
 checkout).
 
 Starts its own server (same safety rules as run.py), reads `GET /api/info` for the version and `GET /openapi.json`,
-writes DIR/openapi-<version>.json, and, with --previous, prints the added and removed routes and events, and the
+writes DIR/openapi.json (the document, stamped with `info["x-opencode-version"]`) and DIR/VERSION (the version
+alone: the one place Writer's minimum supported OpenCode comes from, `MIN_VERSION`), and, with --previous (the old openapi.json; it
+may be the file --out overwrites: it is read first), prints the added and removed routes and events, and the
 changes (request, parameters, responses; $refs resolved) in the routes and events listed in used.json.
 Exit code 1 when something Writer uses changed, so an upgrade does not slip through.
 """
@@ -94,13 +96,15 @@ def main():
         version = info["version"]
         code, doc = s.api("GET", "/openapi.json")
         assert code == 200 and "openapi" in doc, code
+    prev = json.load(open(a.previous)) if a.previous else None  # before the write: it may be the file --out replaces
     os.makedirs(a.out, exist_ok=True)
-    out = os.path.join(a.out, f"openapi-{version}.json")
+    doc.setdefault("info", {})["x-opencode-version"] = version  # the API reports "0.0.1": the stamp says which release this is
+    out = os.path.join(a.out, "openapi.json")
     json.dump(doc, open(out, "w"), indent=1, sort_keys=False)
-    print("wrote", os.path.basename(out), "for OpenCode", version)
-    if not a.previous:
+    open(os.path.join(a.out, "VERSION"), "w").write(version + "\n")
+    print("wrote openapi.json and VERSION for OpenCode", version)
+    if prev is None:
         return 0
-    prev = json.load(open(a.previous))
     used = json.load(open(os.path.join(HERE, "used.json")))
     bad = compare("routes", routes(prev), routes(doc), used["routes"])
     bad = compare("events", events(prev), events(doc), used["events"]) or bad

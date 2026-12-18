@@ -6,7 +6,7 @@
 //! - **Request bodies** are structs with their field names listed once ([`WireBody::FIELDS`]).
 //! - **Events** are declared once, name and the `data` fields Writer reads ([`events!`]): the
 //!   macro writes the struct of each, the [`Event`] enum the mapper matches on and the list
-//!   ([`EVENT_SPECS`]) the contract test checks against `contract/openapi-2.4.0.json`.
+//!   ([`EVENT_SPECS`]) the contract test checks against `contract/openapi.json`.
 //!   `tools/used.json` is generated from [`used`] (`WRITER_UPDATE_CONTRACT_LIST=1 cargo test used_list`).
 //!
 //! Field names are OpenCode's own (`sessionID`, `assistantMessageID`), so the structs read as the
@@ -23,8 +23,10 @@ use crate::agent::events::{McpServerStatus, McpState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The OpenCode version this wire was recorded against; the server refuses anything older.
-pub const MIN_VERSION: &str = "2.4.0";
+/// The OpenCode release the pinned contract was fetched from, and so the oldest Writer supports
+/// (the server refuses anything older). The one place for the version: `contract/VERSION`, written
+/// by `fixtures/tools/refresh_contract.py` beside `contract/openapi.json`; a test says the two agree.
+pub const MIN_VERSION: &str = include_str!("../contract/VERSION").trim_ascii();
 
 // ---------------------------------------------------------------------------------------------
 // Routes
@@ -665,7 +667,7 @@ mod tests {
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
 
-    const CONTRACT: &str = include_str!("../contract/openapi-2.4.0.json");
+    const CONTRACT: &str = include_str!("../contract/openapi.json");
 
     fn contract() -> Value {
         serde_json::from_str(CONTRACT).unwrap()
@@ -723,6 +725,23 @@ mod tests {
         out
     }
 
+    /// The contract is stamped with the release it was fetched from (`info["x-opencode-version"]`,
+    /// by `fixtures/tools/refresh_contract.py`); the minimum supported version is `contract/VERSION`.
+    /// Replacing the contract without moving the minimum, or the other way round, fails here.
+    #[test]
+    fn the_minimum_version_is_the_release_the_contract_was_fetched_from() {
+        assert_eq!(
+            contract()["info"]["x-opencode-version"].as_str(),
+            Some(MIN_VERSION),
+            "contract/openapi.json and contract/VERSION disagree: refresh both with refresh_contract.py"
+        );
+        assert!(
+            MIN_VERSION.split('.').count() == 3
+                && MIN_VERSION.split('.').all(|p| p.parse::<u64>().is_ok()),
+            "contract/VERSION is `major.minor.patch`: {MIN_VERSION:?}"
+        );
+    }
+
     #[test]
     fn every_route_and_its_body_fields_are_in_the_contract() {
         let doc = contract();
@@ -730,7 +749,7 @@ mod tests {
             let op = &doc["paths"][route.template][route.method.as_str().to_lowercase()];
             assert!(
                 op.is_object(),
-                "{} {} is not in openapi-2.4.0.json",
+                "{} {} is not in contract/openapi.json",
                 route.method.as_str(),
                 route.template
             );
@@ -805,15 +824,11 @@ mod tests {
     fn every_event_and_its_data_fields_are_in_the_contract() {
         let events = contract_events(&contract());
         for spec in EVENT_SPECS {
-            // `server.connected` has no data object in the contract
-            let Some(known) = events.get(spec.name) else {
-                assert_eq!(
-                    spec.name, "server.connected",
-                    "{} is not in the contract",
-                    spec.name
-                );
-                continue;
-            };
+            // `server.connected` had no data object until 2.5 (it now carries `stream`, which
+            // Writer does not read: its spec lists no field)
+            let known = events
+                .get(spec.name)
+                .unwrap_or_else(|| panic!("{} is not in the contract", spec.name));
             for field in spec.fields {
                 assert!(
                     known.contains(*field),

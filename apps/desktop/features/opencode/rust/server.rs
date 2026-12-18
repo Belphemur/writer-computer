@@ -163,7 +163,7 @@ impl std::fmt::Display for ServerError {
             ServerError::Unsupported(v) => {
                 write!(
                     f,
-                    "OpenCode {v} is not supported; Writer needs {MIN_VERSION} or newer"
+                    "OpenCode {v} is not supported; update OpenCode to {MIN_VERSION} or newer"
                 )
             }
             ServerError::Failed(m) => write!(f, "{m}"),
