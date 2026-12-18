@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-18
 decision-makers: Writer maintainers
 ---
@@ -121,3 +121,4 @@ No backend-specific code: Claude gets the tools in-process, OpenCode through `wr
 - Added by the maintainer on 2026-12-18: the folder's path is treated like a secret value in a run's result and redacted to `$TMPDIR`.
 - Decided in auto mode, review: the tools accept a leading `$TMPDIR/`; the bounds (256 KiB text, 5 MiB binary and write, 1,000 entries), no delete tool, refusing a call that runs as no chat.
 - The vault's shell gate allowing `sort --files0-from`, `md5sum -c` and `strings @list` (found by the stopped lane's review, older than it) is tracked in `TODOS.md` on its own.
+- Approved by the maintainer on 2026-12-18.
