@@ -1195,8 +1195,15 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         )));
     }
 
-    // Built once: every text this run returns, a report or an error, goes through it.
+    // Built once: every text this run returns, a report or an error, goes through it. The secrets'
+    // values become `[NAME]`; the chat's temp folder path, in every spelling, becomes `$TMPDIR`
+    // (ADR 2026-12-18: the agent reaches the folder through its tools and is not given the path).
+    // The path is a redaction, never a secret: the scans for a leaked value skip it.
     let scrub = super::secrets::Scrubber::new(&values.0);
+    let scrub = match &req.chat_tmp {
+        Some(tmp) => scrub.redacting(super::chat_tmp::TMPDIR_NAME, &tmp.spellings()),
+        None => scrub,
+    };
     let launch = || -> Result<Report, Error> {
         let (python, mut roots, installed) = match &chosen {
             Toolchain::Uv(uv) => {
@@ -1574,7 +1581,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         duration.as_millis()
     );
         let [out, err] = &done.raw;
-        let (stdout, stderr) = if scrub.is_empty() {
+        let (stdout, stderr) = if scrub.is_idle() {
             (done.output.stdout.clone(), done.output.stderr.clone())
         } else {
             (scrub.stream(out), scrub.stream(err))

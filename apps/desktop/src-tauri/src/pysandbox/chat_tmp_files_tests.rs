@@ -1,0 +1,383 @@
+//! The chat's temp storage tools' module (ADR 2026-12-18), over real folders: every refusal, a link
+//! and a hard link planted inside, paging at a character boundary, the bounds, two chats.
+
+use super::*;
+use crate::pysandbox::chat_tmp::ChatTemp;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+/// A chat's storage under a fresh app data folder.
+fn storage() -> (tempfile::TempDir, ChatTemp) {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().canonicalize().unwrap();
+    let temp = ChatTemp::make(&dir).unwrap();
+    (data, temp)
+}
+
+fn text(read: Read) -> Page {
+    match read {
+        Read::Text(page) => page,
+        other => panic!("not text: {other:?}"),
+    }
+}
+
+fn refused<T: std::fmt::Debug>(r: Result<T, String>) -> String {
+    r.expect_err("must be refused")
+}
+
+#[test]
+fn a_written_file_is_read_back_and_a_leading_tmpdir_is_the_same_path() {
+    let (_d, t) = storage();
+    let done = write(t.root(), "out/deep/a.csv", b"x,y\n1,2\n").unwrap();
+    assert_eq!(
+        done,
+        Written {
+            size: 8,
+            replaced: false
+        }
+    );
+    // parents made, owner-only, and no temp file left behind
+    let on_disk = t.path().join("out/deep");
+    assert!(on_disk.join("a.csv").is_file());
+    assert_eq!(fs::read_dir(&on_disk).unwrap().count(), 1);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&on_disk), 0o700);
+        assert_eq!(mode(&on_disk.join("a.csv")), 0o600);
+    }
+    for given in [
+        "out/deep/a.csv",
+        "$TMPDIR/out/deep/a.csv",
+        "./out//deep/a.csv",
+    ] {
+        assert_eq!(
+            text(read(t.root(), given, None, None).unwrap()).text,
+            "x,y\n1,2\n",
+            "{given}"
+        );
+    }
+    // a second write replaces it
+    let again = write(t.root(), "$TMPDIR/out/deep/a.csv", b"new").unwrap();
+    assert!(again.replaced);
+    assert_eq!(fs::read(on_disk.join("a.csv")).unwrap(), b"new");
+}
+
+#[test]
+fn an_absolute_path_a_dotdot_an_empty_name_and_a_nul_are_refused() {
+    let (_d, t) = storage();
+    for bad in ["/etc/hosts", "//a", "../x", "a/../b", "a/..", "", "a\0b"] {
+        for call in [
+            refused(read(t.root(), bad, None, None)),
+            refused(write(t.root(), bad, b"x")),
+        ] {
+            assert!(!call.is_empty() && !call.contains('\n'), "{bad:?}: {call}");
+        }
+    }
+    // an empty name is a file needed, not the storage's top
+    assert!(refused(read(t.root(), "", None, None)).contains("file name"));
+    assert!(refused(read(t.root(), "$TMPDIR", None, None)).contains("file name"));
+    // the folder tools take the top as empty or `$TMPDIR`
+    assert!(list(t.root(), "").is_ok() && list(t.root(), "$TMPDIR").is_ok());
+    assert!(refused(list(t.root(), "..")).contains(".."));
+    assert!(refused(list(t.root(), "/")).contains("absolute"));
+    // nothing was made outside by a refused write
+    assert!(!t.path().parent().unwrap().join("x").exists());
+}
+
+#[test]
+fn a_link_planted_by_a_script_is_never_followed_at_any_step() {
+    let (_d, t) = storage();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret.txt"), "private").unwrap();
+    fs::create_dir(outside.path().join("sub")).unwrap();
+    // as the file, as a folder, and as a folder in the middle of the way
+    symlink(
+        outside.path().join("secret.txt"),
+        t.path().join("file-link"),
+    )
+    .unwrap();
+    symlink(outside.path(), t.path().join("dir-link")).unwrap();
+    fs::create_dir(t.path().join("real")).unwrap();
+    symlink(outside.path(), t.path().join("real/inner")).unwrap();
+    for path in ["file-link", "dir-link/secret.txt", "real/inner/secret.txt"] {
+        let why = refused(read(t.root(), path, None, None));
+        assert!(why.contains("link"), "{path}: {why}");
+        assert!(!why.contains("private"));
+    }
+    for path in ["dir-link", "real/inner", "real/inner/sub"] {
+        assert!(refused(list(t.root(), path)).contains("link"), "{path}");
+    }
+    // a write through a link, or into a folder behind one, writes nothing outside
+    for path in [
+        "file-link",
+        "dir-link/new.txt",
+        "real/inner/new.txt",
+        "real/inner/deep/a",
+    ] {
+        refused(write(t.root(), path, b"overwritten"));
+    }
+    assert_eq!(
+        fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
+        "private"
+    );
+    assert!(!outside.path().join("new.txt").exists());
+    assert!(!outside.path().join("deep").exists());
+    // the listing names a link as a link, and does not follow it
+    let top = list(t.root(), "").unwrap();
+    let kinds: Vec<(&str, Kind)> = top
+        .items
+        .iter()
+        .map(|i| (i.name.as_str(), i.kind))
+        .collect();
+    assert!(kinds.contains(&("file-link", Kind::Link)) && kinds.contains(&("real", Kind::Folder)));
+}
+
+#[test]
+fn a_hard_linked_file_is_refused_to_read_and_never_written_through() {
+    let (_d, t) = storage();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("elsewhere.txt");
+    fs::write(&target, "outside data").unwrap();
+    fs::hard_link(&target, t.path().join("hard.txt")).unwrap();
+    let why = refused(read(t.root(), "hard.txt", None, None));
+    assert!(why.contains("hard link"), "{why}");
+    assert!(refused(write(t.root(), "hard.txt", b"changed")).contains("hard link"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "outside data");
+}
+
+#[test]
+fn a_special_file_and_a_folder_are_refused_to_read() {
+    let (_d, t) = storage();
+    let fifo = std::ffi::CString::new(t.path().join("pipe").to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path we own
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    // returns at once: a pipe is refused by its type, never waited on
+    assert!(refused(read(t.root(), "pipe", None, None)).contains("special"));
+    assert!(refused(write(t.root(), "pipe", b"x")).contains("special"));
+    fs::create_dir(t.path().join("folder")).unwrap();
+    assert!(refused(read(t.root(), "folder", None, None)).contains("folder"));
+    assert!(refused(write(t.root(), "folder", b"x")).contains("folder"));
+    assert!(refused(read(t.root(), "missing.txt", None, None)).contains("no such"));
+}
+
+#[test]
+fn a_folder_that_is_no_longer_the_one_made_refuses_every_call() {
+    let (_d, t) = storage();
+    write(t.root(), "a", b"a").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("a"), "from elsewhere").unwrap();
+    let root = t.root().clone();
+    let moved = t.path().with_file_name("moved");
+    fs::rename(t.path(), &moved).unwrap();
+    symlink(elsewhere.path(), t.path()).unwrap();
+    assert_eq!(refused(read(&root, "a", None, None)), chat_tmp::REPLACED);
+    assert_eq!(refused(list(&root, "")), chat_tmp::REPLACED);
+    assert_eq!(refused(write(&root, "b", b"b")), chat_tmp::REPLACED);
+    assert!(!elsewhere.path().join("b").exists());
+    // the chat ended: nothing is inside any more
+    fs::remove_file(t.path()).unwrap();
+    fs::rename(&moved, t.path()).unwrap();
+    t.end();
+    assert!(read(t.root(), "a", None, None).is_err());
+}
+
+#[test]
+fn text_pages_at_a_character_boundary_with_the_total_and_the_next_offset() {
+    let (_d, t) = storage();
+    // two-byte, three-byte and four-byte characters between ASCII
+    let body: String = "aé€😀b".repeat(40_000);
+    fs::write(t.path().join("big.txt"), &body).unwrap();
+    assert!(body.len() > MAX_TEXT_BYTES * 2);
+    let mut got = String::new();
+    let mut offset = 0u64;
+    let mut pages = 0;
+    loop {
+        let page = text(read(t.root(), "big.txt", Some(offset), None).unwrap());
+        // always a whole number of characters, at most a page, the size said every time
+        assert!(page.text.len() <= MAX_TEXT_BYTES, "{}", page.text.len());
+        assert_eq!(page.total, body.len() as u64);
+        assert_eq!(page.offset, offset);
+        got.push_str(&page.text);
+        pages += 1;
+        match page.next {
+            Some(next) => {
+                assert_eq!(next, offset + page.text.len() as u64);
+                offset = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(got, body);
+    assert!(pages >= 3);
+    // a small limit still moves forward, a character at a time at the least
+    let page = text(read(t.root(), "big.txt", Some(0), Some(1)).unwrap());
+    assert!(!page.text.is_empty() && page.text.len() <= MIN_PAGE_BYTES);
+    // an offset inside a character starts at the next one
+    let inside = body.find('€').unwrap() as u64 + 1;
+    let page = text(read(t.root(), "big.txt", Some(inside), Some(20)).unwrap());
+    assert_eq!(page.offset, inside + 2, "skips the rest of the euro sign");
+    assert!(body[page.offset as usize..].starts_with(&page.text));
+    // past the end is said with the size; the end exactly is an empty last page
+    let why = refused(read(t.root(), "big.txt", Some(body.len() as u64 + 1), None));
+    assert!(why.contains(&body.len().to_string()), "{why}");
+    let last = text(read(t.root(), "big.txt", Some(body.len() as u64), None).unwrap());
+    assert!(last.text.is_empty() && last.next.is_none());
+    // the limit asked for is never more than a page
+    let page = text(read(t.root(), "big.txt", None, Some(u64::MAX)).unwrap());
+    assert!(page.text.len() <= MAX_TEXT_BYTES);
+    // an empty file is empty text
+    fs::write(t.path().join("empty"), "").unwrap();
+    let page = text(read(t.root(), "empty", None, None).unwrap());
+    assert!(page.text.is_empty() && page.next.is_none());
+}
+
+#[test]
+fn an_image_and_other_binary_come_whole_with_the_type_sniffed_from_the_bytes() {
+    let (_d, t) = storage();
+    let png = [
+        &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..],
+        &[1u8; 64],
+    ]
+    .concat();
+    // the name says text; the bytes say image
+    write(t.root(), "plot.txt", &png).unwrap();
+    match read(t.root(), "plot.txt", None, None).unwrap() {
+        Read::Image { mime, bytes } => {
+            assert_eq!((mime.as_str(), bytes), ("image/png", png.clone()))
+        }
+        other => panic!("{other:?}"),
+    }
+    // and the other way round: a text file called .png is text
+    write(t.root(), "notes.png", b"just words").unwrap();
+    assert_eq!(
+        text(read(t.root(), "notes.png", None, None).unwrap()).text,
+        "just words"
+    );
+    // an image a model cannot read is a resource, not an image
+    let bmp = [&b"BM"[..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+    write(t.root(), "x.bin", &bmp).unwrap();
+    assert!(matches!(
+        read(t.root(), "x.bin", None, None).unwrap(),
+        Read::Binary { ref mime, .. } if mime == "image/bmp"
+    ));
+    write(t.root(), "doc.pdf", b"%PDF-1.7 \x00\x01 binary").unwrap();
+    assert!(matches!(
+        read(t.root(), "doc.pdf", None, None).unwrap(),
+        Read::Binary { ref mime, .. } if mime == "application/pdf"
+    ));
+    write(t.root(), "blob", &[0u8, 159, 146, 150]).unwrap();
+    assert!(matches!(
+        read(t.root(), "blob", None, None).unwrap(),
+        Read::Binary { ref mime, .. } if mime == "application/octet-stream"
+    ));
+    // SVG is text a model reads as text
+    write(t.root(), "a.svg", b"<svg xmlns='x'></svg>").unwrap();
+    assert!(matches!(
+        read(t.root(), "a.svg", None, None).unwrap(),
+        Read::Text(_)
+    ));
+}
+
+#[test]
+fn a_binary_over_five_mib_is_refused_with_its_size_and_type_and_a_write_over_it_too() {
+    let (_d, t) = storage();
+    let mut big = vec![0u8; MAX_BINARY_BYTES as usize + 1];
+    big[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    fs::write(t.path().join("big.png"), &big).unwrap();
+    let why = refused(read(t.root(), "big.png", None, None));
+    assert!(
+        why.contains(&big.len().to_string()) && why.contains("image/png") && why.contains("script"),
+        "{why}"
+    );
+    // exactly five MiB goes through, both ways
+    let exact = vec![0u8; MAX_BINARY_BYTES as usize];
+    write(t.root(), "exact.bin", &exact).unwrap();
+    assert!(matches!(
+        read(t.root(), "exact.bin", None, None).unwrap(),
+        Read::Binary { bytes, .. } if bytes.len() == exact.len()
+    ));
+    let why = refused(write(t.root(), "over.bin", &big));
+    assert!(why.contains("5 MiB"), "{why}");
+    assert!(!t.path().join("over.bin").exists());
+}
+
+#[test]
+fn a_listing_shows_a_level_with_sizes_kinds_times_and_counts_the_rest() {
+    let (_d, t) = storage();
+    write(t.root(), "b.txt", b"12345").unwrap();
+    write(t.root(), "a/inner.txt", b"x").unwrap();
+    let top = list(t.root(), "").unwrap();
+    let rows: Vec<(&str, Kind, u64)> = top
+        .items
+        .iter()
+        .map(|i| (i.name.as_str(), i.kind, i.size))
+        .collect();
+    // by name, one level, a folder as a folder
+    assert_eq!(rows[0].0, "a");
+    assert_eq!(rows[0].1, Kind::Folder);
+    assert_eq!(rows[1], ("b.txt", Kind::File, 5));
+    assert!(top.items.iter().all(|i| i.modified > 1_600_000_000));
+    assert_eq!(
+        (top.more, top.unread, top.cap),
+        (0, false, chat_tmp::CAP_BYTES)
+    );
+    assert!(top.used.unwrap().bytes > 0);
+    assert_eq!(
+        list(t.root(), "$TMPDIR/a").unwrap().items[0].name,
+        "inner.txt"
+    );
+    // the rest is counted
+    for i in 0..MAX_LISTED + 5 {
+        fs::write(t.path().join("many").join(i.to_string()), "").unwrap_or_else(|_| {
+            fs::create_dir_all(t.path().join("many")).unwrap();
+            fs::write(t.path().join("many").join(i.to_string()), "").unwrap();
+        });
+    }
+    let many = list(t.root(), "many").unwrap();
+    assert_eq!((many.items.len(), many.more), (MAX_LISTED, 5));
+    assert!(refused(list(t.root(), "b.txt")).contains("folder"));
+}
+
+#[test]
+fn a_write_looks_at_the_storages_room_first_so_a_refused_folder_writes_nothing() {
+    let (_d, t) = storage();
+    t.end();
+    assert_eq!(refused(write(t.root(), "a", b"a")), chat_tmp::REPLACED);
+    // the full-folder line a run gets says `$TMPDIR` and no path
+    let (_d2, full) = storage();
+    fs::write(full.path().join("f"), vec![1u8; 4096]).unwrap();
+    let line = chat_tmp::check_room_within(full.path(), 1, 100).unwrap_err();
+    assert!(line.contains("$TMPDIR") && !line.contains(full.path().to_str().unwrap()));
+}
+
+#[test]
+fn one_chat_cannot_list_read_or_write_another_chats_storage() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().canonicalize().unwrap();
+    let (a, b) = (ChatTemp::make(&dir).unwrap(), ChatTemp::make(&dir).unwrap());
+    write(a.root(), "mine.txt", b"A's").unwrap();
+    write(b.root(), "theirs.txt", b"B's").unwrap();
+    // each sees only its own, by the relative path (there is no other way to name one)
+    assert_eq!(list(a.root(), "").unwrap().items[0].name, "mine.txt");
+    assert_eq!(list(b.root(), "").unwrap().items[0].name, "theirs.txt");
+    assert!(refused(read(b.root(), "mine.txt", None, None)).contains("no such"));
+    // the other's real path, as an absolute path or by climbing to it, is refused
+    let other_abs = a.path().join("mine.txt");
+    assert!(refused(read(b.root(), other_abs.to_str().unwrap(), None, None)).contains("absolute"));
+    let climb = format!(
+        "../{}/mine.txt",
+        a.path().file_name().unwrap().to_string_lossy()
+    );
+    assert!(refused(read(b.root(), &climb, None, None)).contains(".."));
+    assert!(refused(write(b.root(), &climb, b"overwritten")).contains(".."));
+    // and its folder's name as a relative folder is just a missing folder of B's own
+    let by_name = a.path().file_name().unwrap().to_string_lossy().into_owned();
+    assert!(refused(list(b.root(), &by_name)).contains("no such"));
+    write(b.root(), "mine.txt", b"B's own").unwrap();
+    assert_eq!(
+        fs::read_to_string(a.path().join("mine.txt")).unwrap(),
+        "A's"
+    );
+}

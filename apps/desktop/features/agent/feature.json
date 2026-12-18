@@ -70,7 +70,8 @@
     ],
     "events": ["agent:event"],
     "hooks": ["start", "onWorkspaceClose", "onExit"],
-    "cliCommands": ["project:archive", "project:unarchive"]
+    "cliCommands": ["project:archive", "project:unarchive", "temp_list", "temp_read", "temp_write"],
+    "ipcCommands": ["agent:temp"]
   },
   "contributes": {
     "workspaceListeners": ["agent.chat-disk-sync"],

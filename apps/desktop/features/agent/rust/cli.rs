@@ -1,6 +1,6 @@
 //! The `writer` commands of the agent feature: the table the CLI registry appends
 //! (`Feature::cli_commands`). The handlers are `cli::cmd_project` (Tauri-free, over
-//! `agent::project`); this is only where they are declared, tagged with the feature so the CLI's
+//! `agent::project`) and `temp.rs` (the chat's temp storage tools); this is only where they are declared, tagged with the feature so the CLI's
 //! one gate (`cli::feature_off`) answers "turned off" while `features.agent.enabled` is false.
 
 use crate::cli::cmd_project;
@@ -39,4 +39,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             cmd_project::project_unarchive
         )
     },
+    // the chat's temp storage (`temp.rs`)
+    super::temp::TEMP_LIST,
+    super::temp::TEMP_READ,
+    super::temp::TEMP_WRITE,
 ];

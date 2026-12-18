@@ -263,6 +263,9 @@ struct Form {
     mixed_after: usize,
     /// `[NAME]`, filled in by [`Scrubber::new`].
     with: Vec<u8>,
+    /// A secret's value: what files and cuts are looked for ([`Scrubber::contains`]). Not a
+    /// redaction ([`Scrubber::redacting`]), which only rewrites the text a run returns.
+    secret: bool,
 }
 
 impl Form {
@@ -275,6 +278,7 @@ impl Form {
             mixed_before: 0,
             mixed_after: 0,
             with: Vec::new(),
+            secret: true,
         }
     }
 
@@ -567,15 +571,46 @@ impl Scrubber {
         }
     }
 
+    /// Holds no secret value (a redaction, [`Self::redacting`], is not one): nothing to look for
+    /// in files, and no cut stream to seam-scrub.
     pub fn is_empty(&self) -> bool {
+        !self.forms.iter().any(|f| f.secret)
+    }
+
+    /// Does nothing at all: no secret value and no redaction.
+    pub fn is_idle(&self) -> bool {
         self.forms.is_empty()
+    }
+
+    /// Also replaces `spellings` (a path, every way a run may print it) by `with` in every text
+    /// the run returns (ADR 2026-12-18: the chat's temp folder becomes `$TMPDIR`), through this
+    /// same pass. Redaction only: not a secret, so [`Self::contains`], [`Self::scan_overlap`] and
+    /// the seam of a cut stream never look for it (a file that holds the path is no leak). An
+    /// empty spelling is ignored. The longest spelling is met first by the merge of overlapping
+    /// hits, so a spelling that is the end of a longer one leaves no tail.
+    pub fn redacting(mut self, with: &str, spellings: &[String]) -> Self {
+        for text in spellings.iter().filter(|t| !t.is_empty()) {
+            let mut form = Form::new("redaction", text.as_bytes().to_vec(), Kind::Exact);
+            form.secret = false;
+            form.with = with.as_bytes().to_vec();
+            self.by_first[form.needle[0] as usize].push(self.forms.len());
+            self.forms.push(form);
+        }
+        self
     }
 
     /// The length of the longest form of any value: how far a scan of a file in pieces must
     /// overlap (a base64 form wrapped at 76 characters adds a line break to each, so twice and a
     /// margin).
     pub fn scan_overlap(&self) -> usize {
-        2 * self.forms.iter().map(|f| f.needle.len()).max().unwrap_or(0) + 64
+        2 * self
+            .forms
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.needle.len())
+            .max()
+            .unwrap_or(0)
+            + 64
     }
 
     /// Does `hay` hold any form of any value (the exact one or a shape of it)? The same forms as
@@ -584,7 +619,7 @@ impl Scrubber {
         (0..hay.len()).any(|at| {
             self.by_first[hay[at] as usize]
                 .iter()
-                .any(|&i| self.forms[i].match_at(hay, at).is_some())
+                .any(|&i| self.forms[i].secret && self.forms[i].match_at(hay, at).is_some())
         })
     }
 
@@ -650,6 +685,7 @@ impl Scrubber {
     fn longest_piece(&self, fits: impl Fn(&[u8], usize) -> bool) -> Option<(usize, &Form)> {
         self.forms
             .iter()
+            .filter(|f| f.secret)
             .filter_map(|f| {
                 (f.kind.min_piece()..f.needle.len())
                     .rev()

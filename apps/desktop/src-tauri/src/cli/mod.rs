@@ -345,6 +345,7 @@ pub struct Ctx<'a> {
     root: OnceCell<PathBuf>,
     index: OnceCell<Arc<Index>>,
     warnings: RefCell<Vec<String>>,
+    media: RefCell<Vec<Media>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -356,6 +357,7 @@ impl<'a> Ctx<'a> {
             root: OnceCell::new(),
             index: OnceCell::new(),
             warnings: RefCell::new(Vec::new()),
+            media: RefCell::new(Vec::new()),
         }
     }
 
@@ -414,6 +416,16 @@ impl<'a> Ctx<'a> {
     /// A note for stderr (never stdout).
     pub fn warn(&self, msg: impl Into<String>) {
         self.warnings.borrow_mut().push(msg.into());
+    }
+
+    /// A part of the result that is not text (an image, a file's bytes): carried beside the
+    /// handler's text where the route can ([`Outcome::media`]), never part of stdout.
+    pub fn push_media(&self, media: Media) {
+        self.media.borrow_mut().push(media);
+    }
+
+    pub fn take_media(&self) -> Vec<Media> {
+        std::mem::take(&mut self.media.borrow_mut())
     }
 
     pub fn take_warnings(&self) -> Vec<String> {
@@ -478,6 +490,25 @@ pub struct Outcome {
     pub code: u8,
     pub stdout: String,
     pub stderr: String,
+    /// The parts of the result that are not text, after the text (`Ctx::push_media`): the MCP
+    /// server carries them as `image` and embedded `resource` content (`cli::mcp`); a terminal or a
+    /// route that can only carry text (OpenCode's plugin tool) shows the handler's text alone,
+    /// which says what the part was.
+    pub media: Vec<Media>,
+}
+
+/// A part of a tool's result that is not text, as MCP carries it (spec 2025-06-18, tool results).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Media {
+    /// An image the model sees (`type: "image"`).
+    Image { mime: String, base64: String },
+    /// A file's bytes as an embedded resource (`type: "resource"`, a `blob`), its `uri` a name for
+    /// it, never a real path.
+    Resource {
+        uri: String,
+        mime: String,
+        base64: String,
+    },
 }
 
 fn usage_outcome(msg: &str, hint: Option<&str>) -> Outcome {
@@ -489,6 +520,7 @@ fn usage_outcome(msg: &str, hint: Option<&str>) -> Outcome {
         code: EXIT_USAGE,
         stdout: String::new(),
         stderr,
+        media: Vec::new(),
     }
 }
 
@@ -547,6 +579,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
             code: EXIT_USAGE,
             stdout: String::new(),
             stderr: format!("Not available in the Writer CLI: {}\n", inv.command),
+            media: Vec::new(),
         };
     }
     if let Some(f) = inv.flags.iter().find(|f| *f == "active" || *f == "daily") {
@@ -556,6 +589,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
             stderr: format!(
                 "Not available in the Writer CLI: the {f} flag (it has no active file or daily note); use file= or path=\n"
             ),
+            media: Vec::new(),
         };
     }
     let Some(spec) = registry::find(&inv.command) else {
@@ -569,6 +603,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
             code: EXIT_OK,
             stdout: registry::help_for(spec, env),
             stderr: String::new(),
+            media: Vec::new(),
         };
     }
     if spec.agent_only && env.mcp.get().is_none() {
@@ -589,6 +624,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
             code: EXIT_FAIL,
             stdout: String::new(),
             stderr: format!("writer: {message}\n"),
+            media: Vec::new(),
         };
     }
     let ctx = Ctx::new(env, cwd, inv.vault.clone());
@@ -608,6 +644,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
                         code: EXIT_FAIL,
                         stdout,
                         stderr,
+                        media: Vec::new(),
                     };
                 }
             }
@@ -615,6 +652,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
                 code: EXIT_OK,
                 stdout,
                 stderr,
+                media: ctx.take_media(),
             }
         }
         Err(CliError::Usage(m)) => {
@@ -632,6 +670,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
                 },
                 stdout: String::new(),
                 stderr,
+                media: Vec::new(),
             }
         }
     }

@@ -41,19 +41,14 @@ fn two_runs_of_one_chat_share_its_temp_folder_and_another_chat_does_not() {
     )
     .unwrap();
     assert!(wrote.succeeded(), "{}", wrote.render());
-    // TMPDIR, TMP and TEMP name the chat's folder by its real path
+    // TMPDIR, TMP and TEMP name the chat's folder by its real path, which the answer shows as
+    // `$TMPDIR` (ADR 2026-12-18): the policy has the real one (below)
     for name in ["TMPDIR", "TMP", "TEMP"] {
-        assert_eq!(
-            var(&wrote.stdout, name),
-            Some(one.path().to_str().unwrap()),
-            "{name}"
-        );
+        assert_eq!(var(&wrote.stdout, name), Some("$TMPDIR"), "{name}");
     }
     // HOME stays the run's own
-    assert_ne!(
-        var(&wrote.stdout, "HOME"),
-        Some(one.path().to_str().unwrap())
-    );
+    assert_ne!(var(&wrote.stdout, "HOME"), Some("$TMPDIR"));
+    assert!(!wrote.stdout.contains(one.path().to_str().unwrap()));
     let read = run(&ctx, &in_chat(&one, "cat \"$TMPDIR/pack.txt\"")).unwrap();
     assert_eq!(read.stdout, "pack\n", "{}", read.render());
     let other = run(
@@ -1164,4 +1159,107 @@ fn a_root_a_run_locked_is_unlocked_and_the_next_run_still_has_the_folder() {
     assert!(r.succeeded() && r.notes.is_empty(), "{}", r.render());
     assert!(sb.policies.lock().unwrap()[0].tmp.is_some());
     assert!(temp.path().join("kept").exists());
+}
+
+/// A run's result never carries the chat's temp folder path (ADR 2026-12-18): every spelling of
+/// it in the output, the error text and the hint becomes `$TMPDIR`, the rest of the path stays (it
+/// is the relative path `temp_read` takes), and a secret printed in the same output is still
+/// `[NAME]`.
+#[test]
+fn a_run_that_prints_its_temp_folder_path_gets_tmpdir_and_a_secret_beside_it_is_still_redacted() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let dir = temp.path().to_str().unwrap().to_string();
+    // every spelling the system knows: as made, and the firmlink form where there is one
+    let firmlink = format!("/System/Volumes/Data{dir}");
+    let code = format!(
+        "echo \"$TMPDIR\"; echo \"$TMPDIR/out/a.csv\"; echo \"file {dir}/x.txt\"; \
+         echo \"data {firmlink}/y\"; echo \"secret $TOKEN\"; echo \"in {dir}/err\" >&2; \
+         echo ok > \"$TMPDIR/note.txt\"; echo \"path in the file: $TMPDIR\" > \"$TMPDIR/p.txt\""
+    );
+    let mut ctx = rig.context(&sb, &find, Settings::default());
+    ctx.secrets = Some(&Gives);
+    let req = Request {
+        secrets: vec!["TOKEN".into()],
+        ..in_chat(&temp, &code)
+    };
+    let r = run(&ctx, &req).unwrap();
+    assert!(r.succeeded(), "{}", r.render());
+    let shown = r.render();
+    assert!(!shown.contains(&dir), "{shown}");
+    assert!(!shown.contains(temp.path().file_name().unwrap().to_str().unwrap()));
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(lines[0], "$TMPDIR");
+    assert_eq!(lines[1], "$TMPDIR/out/a.csv");
+    assert_eq!(lines[2], "file $TMPDIR/x.txt");
+    assert_eq!(lines[3], "data $TMPDIR/y");
+    // the secret is still `[NAME]`, in the same output
+    assert_eq!(lines[4], "secret [TOKEN]");
+    assert!(
+        r.stderr.contains("in $TMPDIR/err") && !r.stderr.contains(&dir),
+        "{}",
+        r.stderr
+    );
+    // a path is no secret: the files holding it stay (the scan for a leaked value skips it), and
+    // the run says nothing of removed files
+    for name in ["note.txt", "p.txt"] {
+        assert!(temp.path().join(name).exists(), "{name} was removed");
+    }
+    assert!(
+        !shown.contains("removed from this chat's temp folder"),
+        "{shown}"
+    );
+}
+
+/// A run with no secret: the path is the only thing redacted, and nothing is scanned or removed.
+#[test]
+fn a_run_with_no_secret_redacts_the_path_and_removes_no_file_holding_it() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &in_chat(&temp, "echo \"$TMPDIR\" | tee \"$TMPDIR/p.txt\""),
+    )
+    .unwrap();
+    assert_eq!(r.stdout, "$TMPDIR\n", "{}", r.render());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("p.txt"))
+            .unwrap()
+            .trim(),
+        temp.path().to_str().unwrap()
+    );
+    // a run of no chat has no such path to hide: nothing is rewritten
+    let plain = run(&ctx, &request("echo \"$TMPDIR\"")).unwrap();
+    assert!(
+        plain.stdout.trim().starts_with(rig.data.to_str().unwrap()),
+        "{}",
+        plain.stdout
+    );
+}
+
+/// Writer's own lines that named the folder say `$TMPDIR`, never the path.
+#[test]
+fn writers_own_lines_about_the_folder_never_name_its_path() {
+    let (_d, data) = {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        (d, p)
+    };
+    let temp = ChatTemp::make(&data).unwrap();
+    let dir = temp.path().to_str().unwrap().to_string();
+    for line in [
+        super::chat_tmp::REPLACED.to_string(),
+        super::run::TMP_HINT.to_string(),
+        super::chat_tmp::check_room_within(temp.path(), 0, 0)
+            .err()
+            .unwrap_or_default(),
+    ] {
+        assert!(!line.contains(&dir), "{line}");
+    }
+    fs::write(temp.path().join("f"), vec![1u8; 4096]).unwrap();
+    let full = super::chat_tmp::check_room_within(temp.path(), 1, 10).unwrap_err();
+    assert!(full.contains("$TMPDIR") && !full.contains(&dir), "{full}");
 }

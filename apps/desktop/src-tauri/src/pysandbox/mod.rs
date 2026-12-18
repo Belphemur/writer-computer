@@ -30,6 +30,7 @@
 pub mod app_run;
 mod boot;
 pub mod chat_tmp;
+pub mod chat_tmp_files;
 mod deps;
 mod engine;
 mod envs;
