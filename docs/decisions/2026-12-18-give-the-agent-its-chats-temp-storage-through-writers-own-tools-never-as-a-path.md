@@ -45,7 +45,8 @@ This supersedes section 3 ("For the agent") of ADR 2026-12-17. Sections 1, 2 and
 
 - **No path.** The backend is no longer launched with the folder as an extra working folder (Claude's `--add-dir` entry for it goes; OpenCode's permission rules for it go). The Writer block, the `files=` text and the `writer-python` and `writer-skills` skills no longer name the path. Writer's shell rules lose their special case for it.
 - **One sentence instead** (one wording, `chat_tmp::SENTENCE`, the bundle version bumped): each chat has temp storage; `run_python` and `skill_run` reach it as `$TMPDIR`; the agent lists, reads and writes it with `temp_list`, `temp_read` and `temp_write`; it is deleted when the chat closes, so anything to keep goes into the vault.
-- If the agent learns the path anyway (a script prints `$TMPDIR`) and uses Read or a shell line on it, that is an ordinary path outside the vault under the backend's ordinary rules. Writer does nothing special for it, in either direction.
+- **The path is redacted from what a run returns** (maintainer, 2026-12-18), the way a secret's value is: before a `run_python` or `skill_run` result goes back to the agent, every spelling of the chat's temp folder path in its output, error text, hints and write report is replaced by `$TMPDIR`. It goes through the one scrubber that already does this for secrets (`pysandbox/secrets.rs` `Scrubber`, `Reply::scrubbed`), given the path as one more value, so there is one redaction pass and one place that knows what leaves a run. Spellings covered: the path as Writer made it, its canonical form (`/private/var/...` for `/var/...` on macOS), and the firmlink form (`/System/Volumes/Data/...`). The replacement keeps the rest of the path, so `<folder>/out/a.csv` reads `$TMPDIR/out/a.csv`: that is the relative path `temp_read` takes (`out/a.csv`), and the tools accept a leading `$TMPDIR/` and drop it. Writer's own messages that named the folder (the full-folder line, the `/tmp` hint) say `$TMPDIR` too.
+- The redaction is a courtesy that keeps the agent on the tools, not a security boundary: a script can still print the path in pieces or encoded. If the agent learns it that way and uses Read or a shell line on it, that is an ordinary path outside the vault under the backend's ordinary rules. Writer does nothing special for it, in either direction.
 
 ### 2. The tools
 
@@ -97,7 +98,8 @@ No backend-specific code: Claude gets the tools in-process, OpenCode through `wr
 - **Add** the three commands to the registry with their MCP shapes; results map to MCP content: text, image, embedded resource (blob). Check OpenCode's handling of image and blob results against `features/opencode/contract/openapi.json`; where it cannot carry one, the result degrades to the size-and-type line, said in the spec.
 - **Texts**: reword `chat_tmp::SENTENCE`; update `writer-python` and `writer-skills`; bump `BUNDLE_VERSION`; tool tables in `shared/agent-tools/<backend>.json` only if Writer's own tools are listed there.
 - **Spec first**: a dated section in `SPECs/agent-python-sandbox-spec.md` ("The chat's temp storage and its tools") and a line in `SPECs/writer-cli-spec.md`.
-- **Tests**: the module with fakes and real temp dirs (each refusal; a link and a hard link planted inside; paging at a character boundary; the bounds; the cap); a tool call as chat A cannot list, read or write chat B's storage (two sessions, same app); a call as no chat is refused; no card is raised in ask, plan and auto modes; the launch no longer carries the folder (Claude argv, OpenCode config); the sentence test.
+- **Redaction**: hand the chat's temp folder path (its three spellings) to the run's `Scrubber` beside the secret values; replacement text `$TMPDIR`; the tools strip a leading `$TMPDIR/`.
+- **Tests**: a run that prints `$TMPDIR`, a file path inside it, and the canonical spelling returns `$TMPDIR` in output, error and report, with a secret in the same output still redacted; the module with fakes and real temp dirs (each refusal; a link and a hard link planted inside; paging at a character boundary; the bounds; the cap); a tool call as chat A cannot list, read or write chat B's storage (two sessions, same app); a call as no chat is refused; no card is raised in ask, plan and auto modes; the launch no longer carries the folder (Claude argv, OpenCode config); the sentence test.
 - **Not in this work**: the stopped lane's code (branch `feat/chat-temp-card-free` stays local and unmerged until the maintainer says to delete it); any answering of the backend's own file tools or shell.
 
 ### Verification
@@ -108,6 +110,7 @@ No backend-specific code: Claude gets the tools in-process, OpenCode through `wr
 - [ ] A call as chat A cannot reach chat B's storage; a call as no chat is refused
 - [ ] No approval card for the three tools in any mode
 - [ ] The backend launch and the texts no longer carry the folder's path
+- [ ] A run that echoes its temp folder path returns `$TMPDIR` in its place, in output, errors and the write report
 - [ ] Text pages at 256 KiB; an image returns as an image; other binary as a base64 resource; over 5 MiB is refused with size and type
 - [ ] Nothing logs a path, a name or content of the storage
 - [ ] `node scripts/check-adr.cjs --dir docs/decisions` passes
@@ -115,5 +118,6 @@ No backend-specific code: Claude gets the tools in-process, OpenCode through `wr
 ## More Information
 
 - Decided with the maintainer on 2026-12-18: tools only and no path; list, read and write; a file is given back as it is, base64 where the protocol needs it; for Claude and OpenCode alike.
-- Decided in auto mode, review: the bounds (256 KiB text, 5 MiB binary and write, 1,000 entries), no delete tool, refusing a call that runs as no chat.
+- Added by the maintainer on 2026-12-18: the folder's path is treated like a secret value in a run's result and redacted to `$TMPDIR`.
+- Decided in auto mode, review: the tools accept a leading `$TMPDIR/`; the bounds (256 KiB text, 5 MiB binary and write, 1,000 entries), no delete tool, refusing a call that runs as no chat.
 - The vault's shell gate allowing `sort --files0-from`, `md5sum -c` and `strings @list` (found by the stopped lane's review, older than it) is tracked in `TODOS.md` on its own.
