@@ -45,7 +45,7 @@ Apply `.agents/skills/engineering-philosophy/SKILL.md` (DRY > SOLID > KISS) firs
 
 - **Decide the UX with them first**, then write an ADR with the adr-skill, a dated `YYYY-MM-DD-slug.md` in the index, and `node scripts/check-adr.cjs`. Then delegate.
 - **Implementation goes to `writer-engineer` sub-agents in worktrees.** Run several in parallel lanes when independent. The lead commits signed, rebases, validates, pushes and lands. Sub-agents never commit.
-- **"Don't forget to use the reviewer":** every lane gets an independent `writer-reviewer` before it lands, then a fix pass, then a short verification review of the fix commit.
+- **"Don't forget to use the reviewer":** every lane gets one independent `writer-reviewer` pass before it lands, then one fix pass, then it lands. One round only (2026-12-18): no verification review of the fix commit, and no second review; what the fix pass leaves goes to `TODOS.md`. A clear data-loss bug found by that review is still fixed before landing.
 - **One phase at a time.** Validate and review before the next phase.
 - **Real CLIs only in fresh temp dirs** with synthetic data, and fixtures scrubbed. Tests use fakes. Probing scripts are Python, written and run by the agent, kept in the scratchpad.
 - **Keep them informed briefly** while they are present: what landed, what is running, what needs them.
