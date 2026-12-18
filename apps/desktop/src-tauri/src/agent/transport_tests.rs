@@ -1683,7 +1683,7 @@ fn stop_during_the_turn_started_hook_drops_the_message() {
     let sender = Arc::clone(&a);
     let sending = std::thread::spawn(move || sender.send(Outgoing::text("hello")));
     entered.recv().unwrap();
-    a.cancel();
+    assert!(a.cancel(), "a turn whose hook runs is stopped");
     assert_eq!(interrupted_turns(&a), 1, "the pane leaves Stopping");
     release.send(()).unwrap();
     sending.join().unwrap().unwrap();
@@ -1704,12 +1704,23 @@ fn stop_during_the_turn_started_hook_drops_the_message() {
 fn stop_with_no_turn_shown_marks_no_interruption() {
     let w = Window::new(2.0);
     let (a, _fa) = w.idle_chat(1);
-    a.cancel();
+    assert!(!a.cancel(), "nothing to stop");
     assert_eq!(interrupted_turns(&a), 0);
     assert_eq!(a.state(), AgentSessionState::Idle);
     let (b, _fb) = w.chat(2);
-    b.cancel();
+    assert!(!b.cancel());
     assert_eq!(interrupted_turns(&b), 0);
+}
+
+/// What Stop answers the pane: a running turn is stopped (`true`, the interrupt goes out).
+#[test]
+fn stop_answers_true_for_a_running_turn() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    a.send(Outgoing::text("hello")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+    assert!(a.cancel());
+    assert!(fa.calls().contains(&Call::Interrupt));
 }
 
 /// Stop on a chat whose process is still starting (the pane shows "Starting…"): it answers, so
@@ -1724,7 +1735,7 @@ fn stop_while_the_process_is_starting_answers() {
     let starter = Arc::clone(&a);
     let starting = std::thread::spawn(move || starter.ensure_process());
     entered.recv().unwrap();
-    a.cancel();
+    assert!(a.cancel(), "a start in progress is a turn the pane shows");
     assert_eq!(interrupted_turns(&a), 1);
     assert_eq!(a.state(), AgentSessionState::Idle);
     release.send(()).unwrap();

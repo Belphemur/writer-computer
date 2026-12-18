@@ -947,15 +947,31 @@ pub(super) fn turn_started_within<R: Runtime>(
             // the history was not brought up to the start of the turn
             // a signature that failed a moment ago holds the commits: nothing is tried, and no
             // baseline is vouched for
-            vouchable &= !v.held(&label)
-                && commit_user_with(
+            let began = Instant::now();
+            let ok = if v.held(&label) {
+                log::info!(target: "git", "git: turn start: the save is skipped, a signature failed a moment ago (the signer is known blocked)");
+                false
+            } else {
+                let saved = commit_user_with(
                     app,
                     &label,
                     git::ChatNotes::Hold,
                     Some(deadline.saturating_duration_since(Instant::now())),
-                )
-                .is_ok()
-                && !v.is_syncing(&label);
+                );
+                match &saved {
+                    Ok(_) => {
+                        log::info!(target: "git", "git: turn start: the save took {}ms", began.elapsed().as_millis())
+                    }
+                    Err(git::Error::Signing { .. }) => {
+                        log::warn!(target: "git", "git: turn start: the save met a signer that failed or did not answer after {}ms; the turn starts without a baseline", began.elapsed().as_millis())
+                    }
+                    Err(_) => {
+                        log::warn!(target: "git", "git: turn start: the save did not run ({}ms: the repository stayed busy or the commit failed); the turn starts without a baseline", began.elapsed().as_millis())
+                    }
+                }
+                saved.is_ok()
+            };
+            vouchable &= ok && !v.is_syncing(&label);
         } else {
             vouchable &= active(&root);
         }

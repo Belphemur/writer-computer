@@ -3546,7 +3546,9 @@ impl Session {
         }
     }
 
-    pub(crate) fn cancel(self: &Arc<Self>) {
+    /// Stop. `true`: it found a turn to stop (running, announced, or starting: the pane hears the
+    /// turn end); `false`: nothing to stop, so the caller (the pane) settles its own "Stopping".
+    pub(crate) fn cancel(self: &Arc<Self>) -> bool {
         // Stop stops everything: the runs of this turn and any late run still going
         self.stop_turn_runs();
         let mut g = self.inner.lock();
@@ -3584,7 +3586,7 @@ impl Session {
                 if announced {
                     self.emit_turn_finished(None, Vec::new());
                 }
-                return;
+                return announced;
             }
             if !g.terminal {
                 self.set_state(&mut g, AgentSessionState::Idle, "cancel");
@@ -3603,7 +3605,7 @@ impl Session {
             if announced {
                 self.emit_turn_finished(None, Vec::new());
             }
-            return;
+            return true;
         }
         self.set_state(&mut g, AgentSessionState::Cancelling, "cancel");
         self.transport.interrupt();
@@ -3625,6 +3627,7 @@ impl Session {
                 me.signal(&g, Close::Kill);
             }
         });
+        true
     }
 
     pub(crate) fn permission(

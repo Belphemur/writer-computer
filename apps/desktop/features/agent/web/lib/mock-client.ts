@@ -211,6 +211,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
         for (const w of m.values()) w("cancelled");
         m.clear();
       }
+      return true;
     },
     permission: async ({ chatId, requestId, decision }) => {
       const w = waiters.get(chatId)?.get(requestId);

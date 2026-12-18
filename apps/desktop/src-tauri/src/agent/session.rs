@@ -1364,9 +1364,9 @@ impl AgentSessions {
         Ok(())
     }
 
-    pub fn cancel(&self, label: &str, chat_id: &str) -> Result<(), Rejected> {
-        self.get(label, chat_id)?.cancel();
-        Ok(())
+    /// Stop: whether a turn was there to stop (`Session::cancel`).
+    pub fn cancel(&self, label: &str, chat_id: &str) -> Result<bool, Rejected> {
+        Ok(self.get(label, chat_id)?.cancel())
     }
 
     #[allow(clippy::too_many_arguments)] // the IPC command's flat arguments, one line each

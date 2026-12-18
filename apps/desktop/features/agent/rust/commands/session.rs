@@ -295,7 +295,7 @@ pub async fn agent_cancel<R: Runtime>(
     chat_id: ChatId,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let label = webview.label().to_string();
     blocking(move || sessions(&app)?.cancel(&label, &chat_id).map_err(rejected)).await
 }

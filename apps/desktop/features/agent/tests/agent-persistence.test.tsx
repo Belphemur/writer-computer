@@ -519,6 +519,58 @@ describe("autosave from the store", () => {
   });
 });
 
+describe("Stop that finds nothing to stop", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  /** A chat whose message the backend never took: the optimistic turn, no event ever arrives. */
+  async function lostMessage(cancel: AgentClient["cancel"]) {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockImplementation(cancel);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("hi");
+    expect(chat().turns[0]!.status).toBe("running");
+  }
+
+  it("leaves Stopping and shows the unsent message as not sent", async () => {
+    await lostMessage(async () => false);
+    await get().stop();
+    expect(chat().state).toBe("error");
+    expect(chat().error?.message).toBe("Not sent");
+    expect(chat().error?.retryable).toBe(true);
+    expect(chat().turns[0]!.status).toBe("error");
+  });
+
+  it("a turn that got backend events only leaves Stopping", async () => {
+    await lostMessage(async () => false);
+    useAgentStore.setState((s) => {
+      const c = s.chats[s.activeChatId!]!;
+      const turns = c.turns.slice();
+      turns[0] = {
+        ...turns[0]!,
+        blocks: [{ kind: "text", id: "b", text: "partial", streaming: false } as never],
+      };
+      return { chats: { ...s.chats, [c.chatId]: { ...c, turns } } };
+    });
+    await get().stop();
+    expect(chat().state).not.toBe("cancelling");
+    expect(chat().error).toBeNull();
+    expect(chat().turns[0]!.status).toBe("running");
+  });
+
+  it("a stop the backend answers true waits for its events", async () => {
+    await lostMessage(async () => true);
+    await get().stop();
+    expect(chat().state).toBe("cancelling");
+  });
+});
+
 describe("openSavedChat", () => {
   beforeEach(() => {
     resetStore();

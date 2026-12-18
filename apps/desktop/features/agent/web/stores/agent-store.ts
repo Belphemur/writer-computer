@@ -680,6 +680,25 @@ const openingChats = new Map<ChatId, Promise<void>>();
 const OPEN_SOURCE = "agent-open";
 const shortId = (id: string) => id.slice(0, 8);
 
+/** Stop found nothing to stop at the backend: "Stopping…" ends at once. A turn that got no event
+ *  from the backend was never taken (the optimistic one of a send that was lost): it shows as not
+ *  sent, so the user can send again. A turn that did get events stays as it is. */
+function settleStopWithNothing(s: AgentState, chatId: ChatId): Partial<AgentState> {
+  const chat = s.chats[chatId];
+  if (
+    !chat ||
+    (chat.state !== "cancelling" && chat.state !== "starting" && chat.state !== "running")
+  )
+    return s;
+  const last = chat.turns[chat.turns.length - 1];
+  if (last?.status === "running" && last.blocks.length === 0)
+    return withChat(s, chatId, failSend(chat, "Not sent", "unknown", Date.now()));
+  return withChat(s, chatId, {
+    ...chat,
+    state: last?.status === "running" ? "running" : "idle",
+  });
+}
+
 /** Branch calls made in this window, and the one the parent's "summarizing" state belongs to. */
 let branchSeq = 0;
 let activeBranchSeq = 0;
@@ -1725,7 +1744,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (isBusy(chat)) set((s) => withChat(s, chatId, markCancelling(s.chats[chatId]!)));
       try {
         const { client } = await ensureRuntime();
-        await client.cancel({ chatId });
+        const stopped = await client.cancel({ chatId });
+        if (!stopped) set((s) => settleStopWithNothing(s, chatId));
       } catch (e) {
         const { message } = classifyStartError(e);
         set((s) =>
