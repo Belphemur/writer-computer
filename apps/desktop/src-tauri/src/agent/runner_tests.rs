@@ -9748,8 +9748,6 @@ fn stop_kills_the_chats_runs_in_flight_and_the_next_run_goes_on() {
         Err(crate::process_run::RunError::Cancelled)
     ));
     assert!(stopped.elapsed() < crate::close::STEP_LIMIT);
-    // a Stop with no turn running still answers: the pane's "Stopping" ends
-    assert_eq!(h.turn_finished(&chat), TurnFinishReason::Interrupted);
     // the chat goes on: a new token, a run on it ends by itself, the next turn completes
     let after = s.run_token();
     assert!(before.is_cancelled() && !after.is_cancelled());

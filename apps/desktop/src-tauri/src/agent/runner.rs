@@ -925,6 +925,15 @@ impl Session {
         log::info!(target: "agent", "agent: chat {} {what}", short_id(&self.chat_id));
     }
 
+    /// The one place a chat's state changes: `from -> to` and the step that did it, at info, only
+    /// when it changed. The line that tells a stuck chat's story.
+    fn set_state(&self, g: &mut Inner, to: AgentSessionState, why: &str) {
+        if g.state != to {
+            self.trace(format_args!("state {:?} -> {to:?} ({why})", g.state));
+            g.state = to;
+        }
+    }
+
     fn spawn_helper(&self, name: &'static str, f: impl FnOnce(&Spawner) + Send + 'static) {
         let sp = self.spawner.clone();
         if let Err(e) = self.spawner.spawn(name, move |_| f(&sp)) {
@@ -1048,7 +1057,7 @@ impl Session {
     pub(crate) fn fail(&self, err: &SpawnError) {
         let mut g = self.inner.lock();
         if !g.terminal {
-            g.state = AgentSessionState::Error;
+            self.set_state(&mut g, AgentSessionState::Error, "fail");
         }
         self.log.push(err.to_event(self.transport.phrases()));
     }
@@ -1079,7 +1088,7 @@ impl Session {
             g.agent_tiers = g.launch.settings.tier_models.clone();
             g.spawning = true;
             if g.state != AgentSessionState::Reconnecting {
-                g.state = AgentSessionState::Starting;
+                self.set_state(&mut g, AgentSessionState::Starting, "ensure_inner");
             }
             (g.launch.clone(), g.session_id.clone(), g.resume_next)
         };
@@ -1114,6 +1123,13 @@ impl Session {
             }
             if !mine.as_ref().is_some_and(|(s, gen)| s.runs(*gen)) {
                 mine = shared.end_least_active_idle(Some(&self.label));
+                self.trace(format_args!(
+                    "start needs room (limit {limit}): ended another chat = {}, one closing = {}",
+                    mine.as_ref()
+                        .map_or("none".to_string(), |(s, _)| short_id(&s.chat_id)
+                            .to_string()),
+                    shared.any_closing(Some(&self.label))
+                ));
                 if mine.is_some() {
                     // each chat ended has its own time to exit (a lowered limit ends several)
                     deadline = Instant::now() + self.exit_wait();
@@ -1121,9 +1137,15 @@ impl Session {
                     return Err(SpawnError::Busy { limit });
                 }
             }
+            self.trace(format_args!(
+                "waits for room: {} live in the window, limit {limit}, {}ms at most",
+                shared.live_in_window(&self.label),
+                crate::close::left(deadline).as_millis()
+            ));
             if shared.exited.wait_until(&mut gate, deadline).timed_out()
                 && shared.live_in_window(&self.label) >= limit
             {
+                self.trace(format_args!("no process exited in time to make room"));
                 log::warn!(target: "agent", "agent: no process exited in time to make room");
                 return Err(SpawnError::Busy { limit });
             }
@@ -1417,7 +1439,7 @@ impl Session {
         g.inflight.clear();
         g.reload_notice = None;
         self.live.store(false, Ordering::SeqCst);
-        g.state = AgentSessionState::Error;
+        self.set_state(&mut g, AgentSessionState::Error, "on_spawn_error");
         log::warn!(target: "agent", "agent: could not start the program");
         self.log.push(AgentEvent::Error {
             kind,
@@ -1864,7 +1886,7 @@ impl Session {
                     },
                 );
                 if g.state != AgentSessionState::Cancelling {
-                    g.state = AgentSessionState::AwaitingPermission;
+                    self.set_state(g, AgentSessionState::AwaitingPermission, "apply");
                 }
             }
             AgentEvent::QuestionRequest {
@@ -1886,14 +1908,14 @@ impl Session {
                     },
                 );
                 if g.state != AgentSessionState::Cancelling {
-                    g.state = AgentSessionState::AwaitingPermission;
+                    self.set_state(g, AgentSessionState::AwaitingPermission, "apply");
                 }
             }
             AgentEvent::PermissionResolved { request_id, .. }
             | AgentEvent::QuestionResolved { request_id, .. } => {
                 g.pending.remove(request_id);
                 if g.pending.is_empty() && g.state == AgentSessionState::AwaitingPermission {
-                    g.state = AgentSessionState::Running;
+                    self.set_state(g, AgentSessionState::Running, "apply");
                 }
             }
             AgentEvent::TurnFinished { reason, .. } => {
@@ -1921,7 +1943,7 @@ impl Session {
             AgentEvent::Error {
                 kind: AgentErrorKind::Auth,
                 ..
-            } => g.state = AgentSessionState::Error,
+            } => self.set_state(g, AgentSessionState::Error, "apply"),
             // The backend kept (or fell back to) another model: never pass the refused one again.
             AgentEvent::ModelRefused { using, .. } => g.launch.settings.model = using.clone(),
             _ => {}
@@ -2307,7 +2329,7 @@ impl Session {
                 AgentSessionState::Starting | AgentSessionState::Idle
             )
         {
-            g.state = AgentSessionState::Running;
+            self.set_state(g, AgentSessionState::Running, "mark_running");
         }
     }
 
@@ -2397,7 +2419,7 @@ impl Session {
                     g.turn_active = false;
                     announced_dropped |= self.drop_queue(&mut g);
                     g.inflight.clear();
-                    g.state = AgentSessionState::Idle;
+                    self.set_state(&mut g, AgentSessionState::Idle, "on_exit");
                     self.log.push(AgentEvent::SessionEnded {
                         reason: SessionEndReason::Killed,
                         exit_code: code,
@@ -2406,7 +2428,7 @@ impl Session {
                 }
                 Some(Closing::Restart) | Some(Closing::Idle) => {
                     g.turn_active = false;
-                    g.state = AgentSessionState::Idle;
+                    self.set_state(&mut g, AgentSessionState::Idle, "on_exit");
                     // The restart is Writer's own doing, so a message the process never acknowledged
                     // goes to the new one, once (the same echo that settles it decides; a queued
                     // line keeps its receipt id, so its chip still resolves).
@@ -2436,10 +2458,10 @@ impl Session {
                         let replay = std::mem::take(&mut g.inflight);
                         g.turn_active = false;
                         log::info!(target: "agent", "agent: resume found no conversation, starting a new session");
-                        g.state = AgentSessionState::Starting;
+                        self.set_state(&mut g, AgentSessionState::Starting, "on_exit");
                         respawn = Some((replay, Some(old)));
                     } else if !mid_turn {
-                        g.state = AgentSessionState::Idle;
+                        self.set_state(&mut g, AgentSessionState::Idle, "on_exit");
                         if !clean {
                             self.log.push(AgentEvent::Error {
                                 kind: AgentErrorKind::ProcessExited,
@@ -2460,7 +2482,7 @@ impl Session {
                         g.inflight.clear();
                         if g.respawns < MAX_RESPAWNS {
                             g.respawns += 1;
-                            g.state = AgentSessionState::Reconnecting;
+                            self.set_state(&mut g, AgentSessionState::Reconnecting, "on_exit");
                             self.log.push(AgentEvent::Error {
                                 kind: AgentErrorKind::ProcessExited,
                                 message: self.transport.phrases().connection_lost.into(),
@@ -2481,7 +2503,7 @@ impl Session {
                             }
                             respawn = Some((replay, None));
                         } else {
-                            g.state = AgentSessionState::Error;
+                            self.set_state(&mut g, AgentSessionState::Error, "on_exit");
                             announced_dropped |= self.drop_queue(&mut g);
                             self.log.push(AgentEvent::Error {
                                 kind: AgentErrorKind::ProcessExited,
@@ -2555,7 +2577,7 @@ impl Session {
                         )
                         && g.ready
                     {
-                        g.state = AgentSessionState::Idle;
+                        self.set_state(&mut g, AgentSessionState::Idle, "respawn");
                     }
                 }
                 Err(SpawnError::Busy { .. } | SpawnError::Full) if !for_message => {
@@ -2567,7 +2589,7 @@ impl Session {
                     }
                     g.reload_notice = None;
                     if !g.terminal {
-                        g.state = AgentSessionState::Idle;
+                        self.set_state(&mut g, AgentSessionState::Idle, "respawn");
                     }
                     if user_reload {
                         // not a send error: Retry would send the last message again. The chat
@@ -2584,7 +2606,7 @@ impl Session {
                     g.turn_active = false;
                     g.inflight.clear();
                     if !g.terminal {
-                        g.state = AgentSessionState::Error;
+                        self.set_state(&mut g, AgentSessionState::Error, "respawn");
                     }
                     self.log.push(e.to_event(self.transport.phrases()));
                     let announced = self.drop_queue(&mut g);
@@ -2806,7 +2828,7 @@ impl Session {
         g.terminal = true;
         g.turn_active = false;
         g.queue.clear();
-        g.state = AgentSessionState::Ended;
+        self.set_state(g, AgentSessionState::Ended, "finish_terminal");
         // however the chat ended: a run it asked for has nowhere to answer
         self.stop_runs();
         // the runs give their places back after the log closes: the pane hears "none" now
@@ -2859,7 +2881,7 @@ impl Session {
                 g.state,
                 AgentSessionState::Starting | AgentSessionState::Reconnecting
             ) {
-                g.state = AgentSessionState::Idle;
+                self.set_state(g, AgentSessionState::Idle, "flush_queue");
             }
             return;
         };
@@ -2891,7 +2913,7 @@ impl Session {
         self.changes.begin_turn(&self.chat_id);
         g.last_activity = Instant::now();
         if g.state == AgentSessionState::Idle || g.state == AgentSessionState::Reconnecting {
-            g.state = AgentSessionState::Running;
+            self.set_state(g, AgentSessionState::Running, "flush_queue");
         }
         match &out.receipt {
             // a queued line sent again (a restart replay, or no turn to join): the echo is its
@@ -3011,7 +3033,7 @@ impl Session {
                 let mut g = self.inner.lock();
                 g.reload_notice = None;
                 if !g.terminal {
-                    g.state = AgentSessionState::Error;
+                    self.set_state(&mut g, AgentSessionState::Error, "send");
                 }
                 self.log.push(e.to_event(self.transport.phrases()));
                 let announced = self.drop_queue(&mut g);
@@ -3260,7 +3282,7 @@ impl Session {
         g.inflight.clear();
         g.respawns = 0;
         g.cancel_token += 1;
-        g.state = AgentSessionState::Idle;
+        self.set_state(g, AgentSessionState::Idle, "end_turn");
         if let Some(ev) = finished {
             self.log.push(ev);
         }
@@ -3543,11 +3565,21 @@ impl Session {
             g.state
         ));
         if g.live_gen.is_none() || (!g.turn_active && g.pending.is_empty()) {
-            // nothing runs to interrupt, but the pane may still show a turn that starts or is
-            // being stopped: it hears that the turn is over, and the announced one is finished
+            // nothing runs to interrupt. A turn the pane may show all the same (announced, its
+            // hook still running, or a start or a stop in progress) is over: the pane hears it and
+            // leaves "Stopping…". With none, nothing is said: a turn that never ran is not marked
+            // interrupted in the transcript or the note.
+            let shown = announced
+                || g.turn_starting
+                || matches!(
+                    g.state,
+                    AgentSessionState::Starting
+                        | AgentSessionState::Reconnecting
+                        | AgentSessionState::Cancelling
+                );
             g.turn_active = false;
-            if g.background_open {
-                // a background sub-agent still runs: the pane keeps showing it
+            if g.background_open || !shown {
+                // a background sub-agent still runs, or no turn was shown: the pane keeps what it has
                 drop(g);
                 if announced {
                     self.emit_turn_finished(None, Vec::new());
@@ -3555,7 +3587,7 @@ impl Session {
                 return;
             }
             if !g.terminal {
-                g.state = AgentSessionState::Idle;
+                self.set_state(&mut g, AgentSessionState::Idle, "cancel");
             }
             self.log.push(AgentEvent::TurnFinished {
                 reason: TurnFinishReason::Interrupted,
@@ -3573,7 +3605,7 @@ impl Session {
             }
             return;
         }
-        g.state = AgentSessionState::Cancelling;
+        self.set_state(&mut g, AgentSessionState::Cancelling, "cancel");
         self.transport.interrupt();
         let (token, gen) = (g.cancel_token, g.live_gen);
         drop(g);
@@ -3725,7 +3757,7 @@ impl Session {
             resolution,
         });
         if g.pending.is_empty() && g.state == AgentSessionState::AwaitingPermission {
-            g.state = AgentSessionState::Running;
+            self.set_state(&mut g, AgentSessionState::Running, "permission");
         }
         Ok(())
     }
@@ -3769,7 +3801,7 @@ impl Session {
             answers: answers.unwrap_or_default(),
         });
         if g.pending.is_empty() && g.state == AgentSessionState::AwaitingPermission {
-            g.state = AgentSessionState::Running;
+            self.set_state(&mut g, AgentSessionState::Running, "answer_question");
         }
         Ok(())
     }
@@ -4703,7 +4735,11 @@ impl Session {
         if !self.is_idle(&g) || g.last_activity.elapsed() < after {
             return None;
         }
-        log::info!(target: "agent", "agent: ending an idle process");
+        self.trace(format_args!(
+            "ended as idle to make room or by the reaper: idle for {}ms, {}",
+            g.last_activity.elapsed().as_millis(),
+            self.motion_facts(&g)
+        ));
         g.closing = Some(Closing::Idle);
         self.terminate(&g);
         g.live_gen

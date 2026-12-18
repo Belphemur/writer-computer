@@ -136,6 +136,14 @@ pub async fn agent_start<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<StartedIds, AppError> {
+    let began = std::time::Instant::now();
+    let short = chat_id.get(..8).unwrap_or(&chat_id).to_string();
+    log::info!(
+        target: "agent",
+        "agent: start entered for chat {short} (resume {}, backend {})",
+        resume_session_id.is_some(),
+        backend.as_deref().unwrap_or("default")
+    );
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
     let project = project_path.clone();
@@ -182,7 +190,14 @@ pub async fn agent_start<R: Runtime>(
             sources,
             ..params
         };
-        sessions(&app)?.start(params).map_err(rejected)
+        let started = sessions(&app)?.start(params).map_err(rejected);
+        log::info!(
+            target: "agent",
+            "agent: start for chat {short} returned in {}ms (ok {})",
+            began.elapsed().as_millis(),
+            started.is_ok()
+        );
+        started
     })
     .await
 }
@@ -200,10 +215,15 @@ pub async fn agent_send<R: Runtime>(
     let label = webview.label().to_string();
     // `message_id` is the UI's key for the optimistic card; the CLI has no use for it
     let _ = message_id;
+    let began = std::time::Instant::now();
+    let short = chat_id.get(..8).unwrap_or(&chat_id).to_string();
+    log::info!(target: "agent", "agent: send entered for chat {short} ({} context ref(s))", context.len());
     blocking(move || {
-        sessions(&app)?
+        let sent = sessions(&app)?
             .send(&label, &chat_id, text, &context)
-            .map_err(rejected)
+            .map_err(rejected);
+        log::info!(target: "agent", "agent: send for chat {short} returned in {}ms (ok {})", began.elapsed().as_millis(), sent.is_ok());
+        sent
     })
     .await
 }

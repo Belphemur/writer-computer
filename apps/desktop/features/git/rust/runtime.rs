@@ -189,7 +189,7 @@ pub struct Vaults {
     /// The repository at the start of each chat's running or last turn, per vault and chat: what
     /// the agent's `turn-baseline` question is answered from (`git::baseline`). Memory only; a
     /// chat's next turn, its vault closing and `shutdown` drop it.
-    turn_starts: Mutex<HashMap<(PathBuf, String), StoredStart>>,
+    pub(super) turn_starts: Mutex<HashMap<(PathBuf, String), StoredStart>>,
     /// Repositories `git lfs install --local` was run for (or found done) since the feature started.
     lfs_installed_in: Mutex<std::collections::HashSet<PathBuf>>,
 }
@@ -919,6 +919,15 @@ pub fn flush<R: Runtime>(app: &AppHandle<R>, label: &str) {
 /// what it was; nothing is noted when the commit above could not run (the chat's earlier note is
 /// dropped either way).
 pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
+    turn_started_within(app, args, TURN_START_BUDGET);
+}
+
+/// [`turn_started`] with its time budget as a parameter (tests shorten it).
+pub(super) fn turn_started_within<R: Runtime>(
+    app: &AppHandle<R>,
+    args: &TurnStarted,
+    budget: Duration,
+) {
     let Some(v) = vaults(app).filter(|v| !v.stopped()) else {
         return;
     };
@@ -927,7 +936,7 @@ pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
         .canonicalize()
         .unwrap_or_else(|_| args.root.clone());
     let key = (root.clone(), args.chat_id.clone());
-    let deadline = Instant::now() + TURN_START_BUDGET;
+    let deadline = Instant::now() + budget;
     v.turn_starts.lock().remove(&key);
     let labels = v.labels_of(&root);
     let mut vouchable = !labels.is_empty();

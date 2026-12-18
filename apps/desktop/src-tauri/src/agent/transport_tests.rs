@@ -1161,6 +1161,10 @@ fn a_victim_that_comes_back_at_once_does_not_hold_the_start_up() {
     );
     wait_for("the victim is back too", || a.is_live());
     assert_eq!(w.sessions.live_count("w"), 2);
+    // and its message was written to the process that came back, once
+    wait_for("the victim's message was written", || {
+        sent(&fa) == ["again".to_string()]
+    });
 }
 
 /// A chat whose message is being sent (`send` announces the turn before it queues it) is in use:
@@ -1694,18 +1698,37 @@ fn stop_during_the_turn_started_hook_drops_the_message() {
     wait_for("it was written", || sent(&fa) == ["again".to_string()]);
 }
 
-/// Stop on a chat with nothing running still answers: the pane's "Stopping" ends.
+/// Stop on a chat that shows no turn (idle, or never started) marks no interruption that never
+/// happened: nothing is added to its transcript or note.
 #[test]
-fn stop_with_no_turn_running_still_answers() {
+fn stop_with_no_turn_shown_marks_no_interruption() {
     let w = Window::new(2.0);
     let (a, _fa) = w.idle_chat(1);
     a.cancel();
-    assert_eq!(interrupted_turns(&a), 1);
+    assert_eq!(interrupted_turns(&a), 0);
     assert_eq!(a.state(), AgentSessionState::Idle);
-    // and with no process at all
     let (b, _fb) = w.chat(2);
     b.cancel();
-    assert_eq!(interrupted_turns(&b), 1);
+    assert_eq!(interrupted_turns(&b), 0);
+}
+
+/// Stop on a chat whose process is still starting (the pane shows "Starting…"): it answers, so
+/// "Stopping…" ends.
+#[test]
+fn stop_while_the_process_is_starting_answers() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (entered_tx, entered) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    let starter = Arc::clone(&a);
+    let starting = std::thread::spawn(move || starter.ensure_process());
+    entered.recv().unwrap();
+    a.cancel();
+    assert_eq!(interrupted_turns(&a), 1);
+    assert_eq!(a.state(), AgentSessionState::Idle);
+    release.send(()).unwrap();
+    starting.join().unwrap().unwrap();
 }
 
 /// Stop while the start of the process the message waits for is still going: the queue is
@@ -1745,4 +1768,68 @@ fn a_turn_started_hook_that_never_returns_does_not_hold_the_send() {
     assert!(began.elapsed() < Duration::from_secs(5));
     wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
     let _ = release.send(());
+}
+
+/// Sequence (b): the web starts the process (`agent_start`), a config change restarts the idle
+/// process before `agent_send` arrives, and the message then goes to the new process.
+#[test]
+fn a_send_after_a_start_and_a_restart_in_between_is_written_to_the_new_process() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    config_reload(&a);
+    wait_for("the restart stopped it", || terminated(&fa) == 1);
+    fa.ended(143);
+    wait_for("the new process is up", || {
+        a.is_live() && a.idle_since().is_some()
+    });
+    a.send(Outgoing::text("hello")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+}
+
+/// Sequence (b), the message arriving while the restart is under way: it waits in the queue and
+/// the exit of the old process writes it to the new one (never stranded).
+#[test]
+fn a_message_sent_while_the_process_is_being_restarted_is_written_to_the_new_one() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    config_reload(&a);
+    wait_for("the restart stopped it", || terminated(&fa) == 1);
+    a.send(Outgoing::text("hello")).unwrap();
+    assert!(
+        sent(&fa).is_empty(),
+        "nothing is written to a process that is stopping"
+    );
+    fa.ended(143);
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+}
+
+/// Sequence (c): a message sent while a start of the chat is in flight is queued, and written when
+/// that process is up.
+#[test]
+fn a_message_sent_while_a_start_is_in_flight_is_written_when_it_is_up() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (entered_tx, entered) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    let starter = Arc::clone(&a);
+    let starting = std::thread::spawn(move || starter.ensure_process());
+    entered.recv().unwrap();
+    a.send(Outgoing::text("hello")).unwrap();
+    assert!(sent(&fa).is_empty());
+    release.send(()).unwrap();
+    starting.join().unwrap().unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+}
+
+/// Sequence (c): a reload that begins in the gap after the hook returned and before the message
+/// is pushed cannot happen (the chat is in motion for the whole send); one that begins with the
+/// message already queued is the send's own "restart first", and the restart writes the queue.
+#[test]
+fn a_reload_asked_with_a_message_queued_is_refused_and_the_message_goes_out() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    a.send(Outgoing::text("hello")).unwrap();
+    wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
+    assert_eq!(a.reload().ok(), Some(ReloadOutcome::Busy), "a turn runs");
 }

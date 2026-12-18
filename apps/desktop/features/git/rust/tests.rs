@@ -350,6 +350,37 @@ fn agent_commits_off_leaves_the_agents_files_to_the_users_commit() {
     assert_eq!(subjects(&root).len(), 1, "no agent commit");
 }
 
+/// A repository whose write lock is held (another commit, a sync) does not hold the start of a
+/// turn up: the hook returns within its budget, notes no baseline, and the turn goes on.
+#[test]
+fn a_busy_repository_does_not_hold_the_start_of_a_turn_up() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    vaults.written("main", &root, &[root.join("a.md")], Instant::now());
+    let lock = vaults.write_lock(&root);
+    let _held = lock.lock();
+    let began = Instant::now();
+    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_millis(300));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the hook waited {:?}",
+        began.elapsed()
+    );
+    assert!(
+        vaults.turn_starts.lock().is_empty(),
+        "no baseline was noted"
+    );
+    assert!(vaults.turn_running("main"), "the turn goes on");
+    // the pending edit was not committed by the hook; the turn is not blocked from running
+    assert_eq!(subjects(&root).len(), 1);
+}
+
 #[test]
 fn a_vault_that_is_not_set_up_gets_no_commit_and_no_error_from_any_hook() {
     let app = app_with(vec![&Git], &[]);

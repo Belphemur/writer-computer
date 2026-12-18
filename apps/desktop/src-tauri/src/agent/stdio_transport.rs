@@ -207,6 +207,8 @@ struct State {
     held: Option<Vec<String>>,
     /// Dropped when the registration is answered, which ends its 5 second wait.
     init_wait: Option<Sender<()>>,
+    /// When the registration was sent (the log says how long the CLI took to answer).
+    init_sent: Option<std::time::Instant>,
     /// The registration was answered with an error (set under the lock, acted on after it).
     refusal: Option<u64>,
 }
@@ -304,6 +306,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             restart: None,
             held: None,
             init_wait: None,
+            init_sent: None,
             refusal: None,
         }),
     }))
@@ -919,14 +922,18 @@ impl StdioTransport {
             .and_then(Value::as_str);
         let ok = resp.and_then(|r| r.get("subtype")).and_then(Value::as_str) == Some("success");
         if id.is_some() && st.init_request.as_deref() == id {
+            let took = st.init_sent.take().map(|t| t.elapsed().as_millis());
             if ok {
                 st.init_request = None;
                 st.init_wait = None;
                 // registered: what waited goes now, in order
-                for line in st.held.take().unwrap_or_default() {
+                let held = st.held.take().unwrap_or_default();
+                log::info!(target: "agent", "agent: handshake answered in {took:?}ms, hooks registered, {} held line(s) released", held.len());
+                for line in held {
                     self.write(line);
                 }
             } else {
+                log::warn!(target: "agent", "agent: handshake refused after {took:?}ms");
                 // the request stays open until `hook_refused` has acted on it
                 st.refusal = Some(st.serial);
             }
@@ -1170,6 +1177,8 @@ impl StdioTransport {
                     st.held.get_or_insert_with(Vec::new);
                     let (tx, rx) = channel::<()>();
                     st.init_wait = Some(tx);
+                    st.init_sent = Some(std::time::Instant::now());
+                    log::info!(target: "agent", "agent: handshake sent (hook {}, {} server(s), {} held line(s))", hook.is_some(), servers.len(), st.held.as_ref().map_or(0, Vec::len));
                     self.write(encode_initialize(&id, hook, servers));
                     let weak = self.me.clone();
                     let hook_wait = req.launch.hook_answer_wait;
@@ -1255,6 +1264,7 @@ impl StdioTransport {
             }
             st.init_request = None;
             st.init_wait = None;
+            log::warn!(target: "agent", "agent: the handshake was lost, restarting the process");
             // the events of the process being replaced are ignored from here
             st.serial += 1;
             st.held.get_or_insert_with(Vec::new);
@@ -1285,7 +1295,9 @@ impl StdioTransport {
                 // Writer's server too, whose answer releases them
                 let mut st = self.state.lock();
                 if st.init_request.is_none() {
-                    for line in st.held.take().unwrap_or_default() {
+                    let held = st.held.take().unwrap_or_default();
+                    log::info!(target: "agent", "agent: restarted without a handshake, {} held line(s) released", held.len());
+                    for line in held {
                         self.write(line);
                     }
                 }
@@ -1344,6 +1356,7 @@ impl Transport for StdioTransport {
             let mut st = self.state.lock();
             if let Some(held) = st.held.as_mut() {
                 held.push(line);
+                log::info!(target: "agent", "agent: a message is held for the handshake ({} held)", held.len());
                 return Receipt {
                     message_id: id.clone(),
                     backend_id: id,
