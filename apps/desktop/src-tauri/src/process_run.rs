@@ -80,17 +80,26 @@ mod os_sweep {
     pub fn start(
         child: &ScopedChild,
         mark: Option<String>,
+        keep: Keep,
         unswept: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Sweeper> {
         use std::os::fd::AsRawFd;
         let mark = mark?;
-        let outputs: Vec<i32> = [
-            child.stdout_fd().map(|f| f.as_raw_fd()),
-            child.stderr_fd().map(|f| f.as_raw_fd()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        // The sweep holds the pipes' read ends open to trust their numbers (`sweep`). A head-only
+        // run stops reading at its cap and relies on the pipe closing (the child's next write
+        // meets a closed pipe): holding it would leave the child blocked on a full one. So it is
+        // swept by descent and the mark, without the pipe signal.
+        let outputs: Vec<i32> = if keep == Keep::Head {
+            Vec::new()
+        } else {
+            [
+                child.stdout_fd().map(|f| f.as_raw_fd()),
+                child.stderr_fd().map(|f| f.as_raw_fd()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        };
         Some(sweep::Sweep::new(
             Arc::new(crate::ipc::peer::SystemProcesses),
             mark,
@@ -126,6 +135,7 @@ mod os_sweep {
     pub fn start(
         _: &ScopedChild,
         _: Option<String>,
+        _: Keep,
         _unswept: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Sweeper> {
         None
@@ -325,7 +335,12 @@ pub fn run_to_end(
     // no process of the run survives its end (macOS: `sweep`; bubblewrap's PID namespace ends
     // with the run, Landlock alone gets the group kill): the same steps on every system, the
     // sweep itself exists on macOS only (`os_sweep`)
-    let mut sweep = os_sweep::start(&child, mark, opts.on_unswept.as_ref().map(|h| h.0.clone()));
+    let mut sweep = os_sweep::start(
+        &child,
+        mark,
+        keep,
+        opts.on_unswept.as_ref().map(|h| h.0.clone()),
+    );
     if let (Some(text), Some(mut si)) = (opts.stdin.clone(), child.take_stdin()) {
         // on a thread: a child that never reads must not outlive the timeout; one that exits
         // early closes the pipe and its exit status tells the story
@@ -598,6 +613,18 @@ mod tests {
         assert_daemon_gone(&log);
     }
 
+    /// A daemon with no mark (`env -i`) that keeps the run's stdout is found by that pipe alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_daemon_without_the_mark_that_keeps_stdout_is_gone_when_the_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = with_daemon(&log, "echo hi").replacen("perl", "env -i /usr/bin/perl", 1);
+        let f = finished(&script, 20_000, Keep::Ends, 64, true);
+        assert_eq!(f.output.stdout, "hi\n");
+        assert_daemon_gone(&log);
+    }
+
     /// The other ways a run ends: the timeout, and a Stop (the chat's token, which a dropped
     /// call and the chat's close fire too).
     #[cfg(target_os = "macos")]
@@ -637,6 +664,18 @@ mod tests {
         t.join().unwrap();
         assert_eq!(r.unwrap_err(), RunError::Cancelled);
         assert_daemon_gone(&log);
+    }
+
+    /// A head-only run stops reading at its cap: the sweep's held copy of the read end must not
+    /// keep the pipe open, or a child writing past the cap blocks on a full pipe until the timeout
+    /// instead of meeting a closed one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_swept_head_only_run_does_not_stall_a_child_writing_past_the_cap() {
+        let t = Instant::now();
+        let f = finished("head -c 300000 /dev/zero", 8000, Keep::Head, 4, true);
+        assert!(!f.timed_out, "the child blocked on a pipe nobody reads");
+        assert!(t.elapsed() < Duration::from_secs(6));
     }
 
     #[test]

@@ -42,14 +42,19 @@ import {
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
+import { canStop, reduceEvent } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   configureAgentRuntimeForTests,
+  configureRefIoForTests,
   configureChatPersistenceForTests,
+  flushAgentChats,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
 import { useBranchLoadStore } from "@features/agent/web/stores/branch-load-store";
+import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
+import { agentChatsService } from "@features/agent/web/service";
 import {
   closeAgentPane,
   openAgentHistory,
@@ -517,6 +522,447 @@ describe("autosave from the store", () => {
   });
 });
 
+describe("Stop that finds nothing to stop", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  /** A chat whose message the backend never took: the optimistic turn, no event ever arrives. */
+  async function lostMessage(cancel: AgentClient["cancel"]) {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockImplementation(cancel);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("hi");
+    expect(chat().turns[0]!.status).toBe("running");
+  }
+
+  it("leaves Stopping and shows the unsent message as not sent", async () => {
+    await lostMessage(async () => false);
+    await get().stop();
+    expect(chat().state).toBe("error");
+    expect(chat().error?.message).toBe("Not sent");
+    expect(chat().error?.retryable).toBe(true);
+    expect(chat().turns[0]!.status).toBe("error");
+  });
+
+  it("a Stop during the start of a send means the message is never sent", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      return { chatId: "x", sessionId: "s" };
+    });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(false);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    await get().stop();
+    release();
+    await sending;
+    expect(send).not.toHaveBeenCalled();
+    expect(chat().state).toBe("error");
+    expect(chat().error?.message).toBe("Not sent");
+    // nothing that arrives afterwards revives the turn
+    const late = reduceEvent(chat(), {
+      type: "text-delta",
+      messageId: "m",
+      blockIndex: 0,
+      text: "late",
+    } as never);
+    expect(late.state).toBe("error");
+  });
+
+  it("a Stop before the backend has a session settles the turn whatever the backend answers", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      return { chatId: "x", sessionId: "s" };
+    });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockRejectedValue(new Error("no such chat: start it first"));
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    await get().stop();
+    release();
+    await sending;
+    expect(send).not.toHaveBeenCalled();
+    expect(chat().turns.some((t) => t.status === "running")).toBe(false);
+    expect(chat().error?.message).toBe("Not sent");
+  });
+
+  it("closing the chat while its start is held sends nothing and closes the session the start made", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const order: string[] = [];
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      order.push("start returned");
+      return { chatId: "x", sessionId: "s" };
+    });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "close").mockImplementation(async () => {
+      order.push("close");
+    });
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    const id = get().activeChatId!;
+    get().closeChat(id);
+    release();
+    await sending;
+    await vi.waitFor(() => expect(order.at(-1)).toBe("close"));
+    expect(send).not.toHaveBeenCalled();
+    expect(order.indexOf("start returned")).toBeLessThan(order.lastIndexOf("close"));
+  });
+
+  it("a Stop during a queued send's awaits cancels it and the chip goes back to waiting", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    const queue = vi.spyOn(mock, "queue").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("first");
+    useAgentStore.setState((st) => {
+      const c = st.chats[st.activeChatId!]!;
+      return { chats: { ...st.chats, [c.chatId]: { ...c, state: "running" } } };
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    configureRefIoForTests({
+      exists: async () => {
+        await held;
+        return false;
+      },
+      findByName: async () => [],
+    } as never);
+    try {
+      const queuing = get().sendMessage("then @docs/x.md");
+      await vi.waitFor(() => expect(get().queued[get().activeChatId!]?.id).toBeTruthy());
+      await get().stop();
+      release();
+      await queuing;
+      expect(queue).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(get().queued[get().activeChatId!]?.id).toBeNull();
+    } finally {
+      configureRefIoForTests(null);
+    }
+  });
+
+  it("a Stop during a steer's awaits sends no steer and marks its card undelivered", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    const steer = vi.spyOn(mock, "steer").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("first");
+    useAgentStore.setState((st) => {
+      const c = st.chats[st.activeChatId!]!;
+      return { chats: { ...st.chats, [c.chatId]: { ...c, state: "running" } } };
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    configureRefIoForTests({
+      exists: async () => {
+        await held;
+        return false;
+      },
+      findByName: async () => [],
+    } as never);
+    try {
+      const steering = get().sendMessage("go left @docs/x.md", { steer: true });
+      await vi.waitFor(() =>
+        expect(chat().turns.some((t) => t.blocks.some((b) => b.kind === "steer"))).toBe(true),
+      );
+      await get().stop();
+      release();
+      await steering;
+      expect(steer).not.toHaveBeenCalled();
+      const card = chat()
+        .turns.flatMap((t) => t.blocks)
+        .find((b) => b.kind === "steer") as { undelivered?: boolean } | undefined;
+      expect(card?.undelivered).toBe(true);
+    } finally {
+      configureRefIoForTests(null);
+    }
+  });
+
+  it("a Stop the backend rejects on a turn that has events keeps the chat stoppable", async () => {
+    await lostMessage(async () => {
+      throw new Error("backend gone");
+    });
+    useAgentStore.setState((s) => {
+      const c = s.chats[s.activeChatId!]!;
+      const turns = c.turns.slice();
+      turns[0] = {
+        ...turns[0]!,
+        blocks: [{ kind: "text", id: "b", text: "partial", streaming: false } as never],
+      };
+      return { chats: { ...s.chats, [c.chatId]: { ...c, turns } } };
+    });
+    await get().stop();
+    expect(chat().error?.message).toMatch(/backend gone/);
+    expect(canStop(chat())).toBe(true);
+  });
+
+  /** A chat whose `start` is held: the send is pending, the message typed. */
+  async function sendHeldAtStart(text: string) {
+    const history = fakeHistory();
+    // the autosave never fires on its own here: only a flush or a close writes
+    configureChatPersistenceForTests({
+      history: history.client,
+      delayMs: 60_000,
+      reload: async () => false,
+    });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      return { chatId: "x", sessionId: "s" };
+    });
+    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(false);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage(text);
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    return { ...history, release, sending, send, id: get().activeChatId! };
+  }
+  const lastSave = (saves: { markdown: string }[]) => saves[saves.length - 1]?.markdown ?? "";
+
+  it("a send still starting when the window closes is in the note, marked not sent", async () => {
+    const { saves, release, sending, send } = await sendHeldAtStart("slow start text");
+    await flushAgentChats();
+    const written = parseChatNote(lastSave(saves));
+    expect(written.messages.map((m) => [m.text, m.unsent])).toEqual([["slow start text", true]]);
+    // reopened: the pane shows what a stopped send shows
+    const reopened = chatFromNote(written, { projectPath: null });
+    expect(reopened.turns[0]!.user?.text).toBe("slow start text");
+    expect(reopened.state).toBe("error");
+    expect(reopened.error).toMatchObject({ message: "Not sent", retryable: true });
+    // the send goes on and is taken: the next write clears the mark
+    release();
+    await sending;
+    expect(send).toHaveBeenCalledTimes(1);
+    await flushAgentChats();
+    expect(parseChatNote(lastSave(saves)).messages[0]!.unsent).toBeUndefined();
+  });
+
+  it("a Stop during a held start keeps the message marked in the note", async () => {
+    const { saves, release, sending, send } = await sendHeldAtStart("stopped text");
+    await get().stop();
+    release();
+    await sending;
+    expect(send).not.toHaveBeenCalled();
+    await flushAgentChats();
+    expect(parseChatNote(lastSave(saves)).messages.map((m) => [m.text, m.unsent])).toEqual([
+      ["stopped text", true],
+    ]);
+  });
+
+  it("a send the backend refuses keeps the message marked in the note", async () => {
+    const { saves, release, sending, send } = await sendHeldAtStart("refused text");
+    send.mockRejectedValue(new Error("backend gone"));
+    release();
+    await sending;
+    await flushAgentChats();
+    expect(parseChatNote(lastSave(saves)).messages[0]!.unsent).toBe(true);
+    expect(chat().error?.message).toMatch(/backend gone/);
+  });
+
+  it("a chat closed while its send was still starting is on disk marked, not as a sent message", async () => {
+    const { saves, release, sending, send, id } = await sendHeldAtStart("closed text");
+    get().closeChat(id);
+    release();
+    await sending;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(send).not.toHaveBeenCalled();
+    expect(parseChatNote(lastSave(saves)).messages.map((m) => [m.text, m.unsent])).toEqual([
+      ["closed text", true],
+    ]);
+  });
+
+  it("retrying a send that was not taken replaces its marked message in the note", async () => {
+    const { saves, release, sending, send } = await sendHeldAtStart("again text");
+    send.mockRejectedValueOnce(new Error("backend gone"));
+    release();
+    await sending;
+    await get().retry();
+    await flushAgentChats();
+    expect(parseChatNote(lastSave(saves)).messages.map((m) => [m.text, m.unsent])).toEqual([
+      ["again text", undefined],
+    ]);
+  });
+
+  it("two steers waiting for the backend are marked, and the one it takes is cleared", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    let takeSecond!: () => void;
+    const second = new Promise<void>((r) => (takeSecond = r));
+    let calls = 0;
+    vi.spyOn(mock, "steer").mockImplementation(() =>
+      ++calls === 1 ? new Promise(() => {}) : second,
+    );
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("first");
+    const id = get().activeChatId!;
+    useAgentStore.setState((st) => {
+      const c = st.chats[id]!;
+      return { chats: { ...st.chats, [id]: { ...c, state: "running" } } };
+    });
+    void get().sendMessage("steer one", { steer: true });
+    await vi.waitFor(() => expect(calls).toBe(1));
+    void get().sendMessage("steer two", { steer: true });
+    await vi.waitFor(() => expect(calls).toBe(2));
+    // the turn ends: both steers fold into the note, and its save is due
+    act(() =>
+      get().ingest(
+        id,
+        [
+          {
+            type: "turn-finished",
+            reason: "completed",
+            durationMs: 1,
+            apiDurationMs: null,
+            numTurns: 1,
+            isError: false,
+            result: null,
+            sessionId: null,
+            errors: [],
+          },
+        ] as AgentEvent[],
+        1,
+      ),
+    );
+    await settle(20);
+    const marks = () =>
+      parseChatNote(lastSave(saves))
+        .messages.filter((m) => m.steer)
+        .map((m) => [m.text, m.unsent]);
+    expect(marks()).toEqual([
+      ["steer one", true],
+      ["steer two", true],
+    ]);
+    // the backend takes the second: its mark goes with the next write
+    takeSecond();
+    await vi.waitFor(() =>
+      expect(marks()).toEqual([
+        ["steer one", true],
+        ["steer two", undefined],
+      ]),
+    );
+  });
+
+  it("a steer a Stop cancelled is gone from the note too, folded or not", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "steer").mockResolvedValue(undefined);
+    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    await get().sendMessage("first");
+    const id = get().activeChatId!;
+    useAgentStore.setState((st) => {
+      const c = st.chats[id]!;
+      return { chats: { ...st.chats, [id]: { ...c, state: "running" } } };
+    });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    configureRefIoForTests({
+      exists: async () => {
+        await held;
+        return false;
+      },
+      findByName: async () => [],
+    } as never);
+    try {
+      const steering = get().sendMessage("go left @docs/x.md", { steer: true });
+      await vi.waitFor(() => expect(get().notes[id]!.steers ?? []).toHaveLength(1));
+      await get().stop();
+      release();
+      await steering;
+      expect(get().notes[id]!.steers ?? []).toHaveLength(0);
+      expect(
+        get()
+          .notes[id]!.messages.map((m) => m.text)
+          .join("\n"),
+      ).not.toContain("go left");
+    } finally {
+      configureRefIoForTests(null);
+    }
+  });
+
+  it("a Stop whose cancel fails on a delivered turn with no output yet keeps it running", async () => {
+    await lostMessage(async () => {
+      throw new Error("backend gone");
+    });
+    await get().stop();
+    // the send was taken (it resolved): this is a turn waiting for its first output, not "Not sent"
+    expect(chat().error?.message).toMatch(/backend gone/);
+    expect(chat().turns[0]!.status).toBe("running");
+    expect(canStop(chat())).toBe(true);
+  });
+
+  it("a turn that got backend events only leaves Stopping", async () => {
+    await lostMessage(async () => false);
+    useAgentStore.setState((s) => {
+      const c = s.chats[s.activeChatId!]!;
+      const turns = c.turns.slice();
+      turns[0] = {
+        ...turns[0]!,
+        blocks: [{ kind: "text", id: "b", text: "partial", streaming: false } as never],
+      };
+      return { chats: { ...s.chats, [c.chatId]: { ...c, turns } } };
+    });
+    await get().stop();
+    expect(chat().state).not.toBe("cancelling");
+    expect(chat().error).toBeNull();
+    expect(chat().turns[0]!.status).toBe("running");
+  });
+
+  it("a stop the backend answers true waits for its events", async () => {
+    await lostMessage(async () => true);
+    await get().stop();
+    expect(chat().state).toBe("cancelling");
+  });
+});
+
 describe("openSavedChat", () => {
   beforeEach(() => {
     resetStore();
@@ -537,6 +983,173 @@ describe("openSavedChat", () => {
     // opening it again only selects it
     await get().openSavedChat("saved-1");
     expect(client.load).toHaveBeenCalledTimes(1);
+  });
+
+  /** A `load` the test settles itself: the wait the user sees. */
+  function deferredLoad() {
+    let resolve!: (v: Awaited<ReturnType<ChatHistoryClient["load"]>>) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<Awaited<ReturnType<ChatHistoryClient["load"]>>>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { load: vi.fn(() => promise), resolve, reject };
+  }
+
+  it("shows the tab, its title and a loading state at once, before the note is read", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    useChatFamilyStore.getState().adopt(SUMMARY);
+    get().openPane();
+    const opening = get().openSavedChat("saved-1");
+    // synchronously: tab, title, view and the loading marker
+    expect(get().activeChatId).toBe("saved-1");
+    expect(get().order).toEqual(["saved-1"]);
+    expect(get().view).toBe("chat");
+    expect(chat().title).toBe("Plan the review");
+    expect(chat().opening).toBe(true);
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    await opening;
+    expect(chat().opening).toBeUndefined();
+    expect(chat().turns).toHaveLength(2);
+  });
+
+  it("clicks while it loads read the note once and keep one tab", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const first = get().openSavedChat("saved-1");
+    const second = get().openSavedChat("saved-1");
+    const third = get().openSavedChat("saved-1");
+    expect(second).toBe(first);
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    await Promise.all([first, second, third]);
+    expect(client.load).toHaveBeenCalledTimes(1);
+    expect(get().order).toEqual(["saved-1"]);
+    expect(chat().turns).toHaveLength(2);
+  });
+
+  it("closing the loading placeholder of a chat whose start finished meanwhile closes its session", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(mock, "start").mockImplementation(async () => {
+      await held;
+      return { chatId: "x", sessionId: "s" };
+    });
+    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    get().openPane();
+    const sending = get().sendMessage("hello");
+    await vi.waitFor(() => expect(chat().turns).toHaveLength(1));
+    const id = get().activeChatId!;
+    get().closeChat(id);
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    // reopened from History while the start is still running: a placeholder holds the chat's id
+    const opening = get().openSavedChat(id);
+    expect(get().chats[id]?.opening).toBe(true);
+    release();
+    await sending;
+    // the start finds a tab (the placeholder) and leaves the session to it
+    expect(close).toHaveBeenCalledTimes(1);
+    get().closeChat(id);
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    await opening;
+  });
+
+  it("a click after the pending tab was closed shows the chat again once the read lands", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const first = get().openSavedChat("saved-1");
+    await get().closeChat("saved-1");
+    expect(get().chats["saved-1"]).toBeUndefined();
+    const second = get().openSavedChat("saved-1");
+    expect(get().chats["saved-1"]?.opening).toBe(true);
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    await Promise.all([first, second]);
+    expect(client.load).toHaveBeenCalledTimes(1);
+    expect(get().activeChatId).toBe("saved-1");
+    expect(get().order.filter((id) => id === "saved-1")).toHaveLength(1);
+    expect(chat().turns).toHaveLength(2);
+  });
+
+  it("a read that fails removes the pending tab and says why", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const opening = get().openSavedChat("saved-1");
+    expect(get().chats["saved-1"]?.opening).toBe(true);
+    d.reject(new Error("disk gone"));
+    await opening;
+    expect(get().chats["saved-1"]).toBeUndefined();
+    expect(get().order).not.toContain("saved-1");
+    expect(get().historyError).toMatch(/Could not open this chat/);
+    // a later click tries again
+    await get().openSavedChat("saved-1");
+    expect(client.load).toHaveBeenCalledTimes(2);
+  });
+
+  it("a read that fails while its tab is shown returns to the list that holds the error", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    get().setView("history");
+    const opening = get().openSavedChat("saved-1");
+    expect(get().view).toBe("chat");
+    d.reject(new Error("disk gone"));
+    await opening;
+    expect(get().view).toBe("history");
+    expect(get().historyError).toMatch(/Could not open this chat/);
+  });
+
+  it("a read that fails after the user left its tab removes the tab and publishes no error", async () => {
+    const d = deferredLoad();
+    const { client } = fakeHistory({ load: d.load });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const opening = get().openSavedChat("saved-1");
+    // the user went on to another tab while the note was read
+    get().newChat(null);
+    expect(get().activeChatId).not.toBe("saved-1");
+    d.reject(new Error("disk gone"));
+    await opening;
+    expect(get().chats["saved-1"]).toBeUndefined();
+    expect(get().historyError).toBeNull();
+  });
+
+  it("a note opened by its path is resolved by the index, whatever the vault list holds", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    useChatFamilyStore.getState().adopt(SUMMARY);
+    hoisted.invoke.mockClear();
+    hoisted.invoke.mockImplementation(async (cmd: string) =>
+      cmd.includes("agent_chat_by_path") ? { chatId: "saved-1" } : undefined,
+    );
+    get().openPane();
+    await agentChatsService.openChatNote(SUMMARY.path);
+    expect(get().activeChatId).toBe("saved-1");
+    expect(hoisted.invoke.mock.calls.some(([cmd]) => cmd.includes("agent_chat_by_path"))).toBe(
+      true,
+    );
+    hoisted.invoke.mockImplementation(async () => undefined);
   });
 
   it("keeps an empty tab that is waiting for its branch summary", async () => {
@@ -832,6 +1445,35 @@ describe("history and project home in the pane", () => {
     expect(container.querySelectorAll("[data-agent-user-turn]")).toHaveLength(2);
     expect(container.textContent).toContain("the answer");
     expect(container.textContent).toContain("[[Plan]], #client");
+  });
+
+  it("choosing a chat moves focus into the pane before its note is read", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    hoisted.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plugin:agent|agent_list_chats") return [SUMMARY];
+      if (cmd === "plugin:agent|agent_load_chat") {
+        await held;
+        return { summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) };
+      }
+      return undefined;
+    });
+    act(() => get().openPane());
+    act(() => get().setView("history"));
+    await act(async () => root.render(<AgentPane />));
+    await flush(10);
+    const row = [...container.querySelectorAll<HTMLElement>("button")].find((b) =>
+      b.textContent?.includes("Plan the review"),
+    )!;
+    row.focus();
+    await act(async () => row.click());
+    await flush(10);
+    expect(get().chats["saved-1"]?.opening).toBe(true);
+    const pane = container.querySelector("[data-agent-pane]")!;
+    expect(pane.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+    release();
+    await flush(20);
   });
 
   it("the header History button switches to the history view", async () => {

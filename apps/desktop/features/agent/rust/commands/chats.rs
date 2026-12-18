@@ -158,12 +158,18 @@ pub async fn agent_load_chat<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<LoadedChat, AppError> {
+    let entered = std::time::Instant::now();
+    let short = chat_store::id8(&chat_id);
+    log::debug!(target: "agent", "agent: load chat {short} entered");
     let root = root_of(&app, &webview)?;
     let window = webview.label().to_string();
     blocking(move || {
-        chat_store::load_for_pane(&root, &chat_id, &window)
+        log::debug!(target: "agent", "agent: load chat {short} started on the blocking pool after {}ms", entered.elapsed().as_millis());
+        let loaded = chat_store::load_for_pane(&root, &chat_id, &window)
             .map(|(summary, markdown)| LoadedChat { summary, markdown })
-            .map_err(store_err)
+            .map_err(store_err);
+        log::debug!(target: "agent", "agent: load chat {short} read in {}ms in all", entered.elapsed().as_millis());
+        loaded
     })
     .await
 }
@@ -872,6 +878,7 @@ mod tests {
             unqueue_ack: Duration::from_millis(1500),
             route_grace: Duration::from_secs(300),
             hook_answer_wait: Duration::from_secs(10),
+            turn_started_limit: Duration::from_secs(10),
         }
     }
 

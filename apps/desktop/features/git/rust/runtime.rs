@@ -189,7 +189,7 @@ pub struct Vaults {
     /// The repository at the start of each chat's running or last turn, per vault and chat: what
     /// the agent's `turn-baseline` question is answered from (`git::baseline`). Memory only; a
     /// chat's next turn, its vault closing and `shutdown` drop it.
-    turn_starts: Mutex<HashMap<(PathBuf, String), StoredStart>>,
+    pub(super) turn_starts: Mutex<HashMap<(PathBuf, String), StoredStart>>,
     /// Repositories `git lfs install --local` was run for (or found done) since the feature started.
     lfs_installed_in: Mutex<std::collections::HashSet<PathBuf>>,
 }
@@ -549,9 +549,13 @@ pub fn commit_user_now<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<bo
     commit_user_with(app, label, git::ChatNotes::Commit, None)
 }
 
-/// How long the save before an agent turn may wait for the signer: the turn must not stall on a
-/// key prompt (it starts without a baseline instead).
-const TURN_START_BUDGET: Duration = Duration::from_secs(10);
+/// The least of a budget worth starting a signed commit with.
+const MIN_SIGN_BUDGET: Duration = Duration::from_secs(2);
+
+/// How long the whole of `agent.turn-started` may take (the repository's lock, the save, the
+/// signer): the turn must not stall on a key prompt or a busy repository (it starts without a
+/// baseline instead). The agent's one budget for the hook.
+const TURN_START_BUDGET: Duration = crate::agent::api::TURN_STARTED_BUDGET;
 
 /// The runner a commit's git children (the signer) go through: the feature's scope, so turning the
 /// feature off kills a signer that waits, cut to `budget` when one is given. `None` while the
@@ -566,7 +570,7 @@ fn commit_exec<R: Runtime>(app: &AppHandle<R>, budget: Option<Duration>) -> Opti
 
 /// [`commit_user_now`] under a chat-note policy (`Hold`: before a turn, whose commit takes its
 /// chat's note) and an optional time budget for the signer.
-fn commit_user_with<R: Runtime>(
+pub(super) fn commit_user_with<R: Runtime>(
     app: &AppHandle<R>,
     label: &str,
     chats: git::ChatNotes,
@@ -608,12 +612,37 @@ fn commit_user_checked<R: Runtime>(
     let Some(root) = v.root_of(label) else {
         return Ok(false);
     };
-    let Some(exec) = commit_exec(app, budget) else {
+    if commit_exec(app, None).is_none() {
         return Ok(false);
-    };
+    }
     let _busy = Busy::new(&v.committing);
     let lock = v.write_lock(&root);
-    let _write = lock.lock();
+    let waited = Instant::now();
+    // a commit with a time budget (the save before a turn) never waits longer than it for the
+    // repository: another commit or a sync may hold it
+    let busy = |why: &str| {
+        log::warn!(target: "git", "git: no commit was tried: {why}");
+        git::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the repository is busy",
+        ))
+    };
+    let _write = match budget {
+        Some(b) => match lock.try_lock_for(b) {
+            Some(guard) => guard,
+            None => return Err(busy("the repository stayed busy for the whole budget")),
+        },
+        None => lock.lock(),
+    };
+    // what is left of the budget is the signer's (when one runs): too little of it would cut a
+    // signer that was never given the time to answer, and record a failure that did not happen
+    let left = budget.map(|b| b.saturating_sub(waited.elapsed()));
+    if left.is_some_and(|l| l < MIN_SIGN_BUDGET) && git::signs_commits(&root) {
+        return Err(busy("the budget was spent waiting for the repository"));
+    }
+    let Some(exec) = commit_exec(app, left) else {
+        return Ok(false);
+    };
     let cfg = config_of(app, label);
     let dev = device::name();
     recover_now(app, label, &root, &dev);
@@ -904,6 +933,15 @@ pub fn flush<R: Runtime>(app: &AppHandle<R>, label: &str) {
 /// what it was; nothing is noted when the commit above could not run (the chat's earlier note is
 /// dropped either way).
 pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
+    turn_started_within(app, args, TURN_START_BUDGET);
+}
+
+/// [`turn_started`] with its time budget as a parameter (tests shorten it).
+pub(super) fn turn_started_within<R: Runtime>(
+    app: &AppHandle<R>,
+    args: &TurnStarted,
+    budget: Duration,
+) {
     let Some(v) = vaults(app).filter(|v| !v.stopped()) else {
         return;
     };
@@ -912,7 +950,15 @@ pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
         .canonicalize()
         .unwrap_or_else(|_| args.root.clone());
     let key = (root.clone(), args.chat_id.clone());
-    v.turn_starts.lock().remove(&key);
+    let hook_began = Instant::now();
+    let deadline = hook_began + budget;
+    // the start this one replaces (never a newer turn's, when this hook came late)
+    {
+        let mut starts = v.turn_starts.lock();
+        if starts.get(&key).is_some_and(|(t, _)| *t <= args.turn) {
+            starts.remove(&key);
+        }
+    }
     let labels = v.labels_of(&root);
     let mut vouchable = !labels.is_empty();
     let first_label = labels.first().cloned();
@@ -922,15 +968,41 @@ pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
             // the history was not brought up to the start of the turn
             // a signature that failed a moment ago holds the commits: nothing is tried, and no
             // baseline is vouched for
-            vouchable &= !v.held(&label)
-                && commit_user_with(app, &label, git::ChatNotes::Hold, Some(TURN_START_BUDGET))
-                    .is_ok()
-                && !v.is_syncing(&label);
+            let began = Instant::now();
+            let ok = if git::signing::in_progress(&root) {
+                log::info!(target: "git", "git: turn start: the save is skipped, a signer is waiting on this repository (it may be locked)");
+                false
+            } else if v.held(&label) {
+                log::info!(target: "git", "git: turn start: the save is skipped, a signature failed a moment ago (the signer is known blocked)");
+                false
+            } else {
+                let saved = commit_user_with(
+                    app,
+                    &label,
+                    git::ChatNotes::Hold,
+                    Some(deadline.saturating_duration_since(Instant::now())),
+                );
+                match &saved {
+                    Ok(_) => {
+                        log::info!(target: "git", "git: turn start: the save took {}ms", began.elapsed().as_millis())
+                    }
+                    Err(git::Error::Signing { .. }) => {
+                        log::warn!(target: "git", "git: turn start: the save met a signer that failed or did not answer after {}ms; the turn starts without a baseline", began.elapsed().as_millis())
+                    }
+                    Err(_) => {
+                        log::warn!(target: "git", "git: turn start: the save did not run ({}ms: the repository stayed busy or the commit failed); the turn starts without a baseline", began.elapsed().as_millis())
+                    }
+                }
+                saved.is_ok()
+            };
+            vouchable &= ok && !v.is_syncing(&label);
         } else {
             vouchable &= active(&root);
         }
         v.with(&label, |vault| {
-            vault.cadence.turn_started(&args.chat_id, Instant::now())
+            vault
+                .cadence
+                .turn_started(&args.chat_id, args.turn, hook_began, Instant::now())
         });
     }
     if let (true, Some(label)) = (vouchable && !v.stopped(), first_label) {
@@ -938,11 +1010,25 @@ pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
         // under the repository's write lock: no commit, sync or restore moves the branch or the
         // files between the commit that was read and the status that was taken
         let lock = v.write_lock(&root);
-        let _write = lock.lock();
-        if let Some(start) = git::baseline::record(&root, lfs) {
-            v.turn_starts
-                .lock()
-                .insert(key, (args.turn, Arc::new(start)));
+        let waited = if git::signing::in_progress(&root) {
+            None
+        } else {
+            lock.try_lock_until(deadline)
+        };
+        match waited {
+            Some(_write) => {
+                if let Some(start) = git::baseline::record(&root, lfs) {
+                    let mut starts = v.turn_starts.lock();
+                    // a late hook never overwrites a newer turn's start
+                    if !starts.get(&key).is_some_and(|(t, _)| *t > args.turn) {
+                        starts.insert(key, (args.turn, Arc::new(start)));
+                    }
+                }
+            }
+            // not vouched: the turn starts without a baseline, as when the save could not run
+            None => {
+                log::warn!(target: "git", "git: the repository stayed busy, the turn starts without a baseline")
+            }
         }
     }
 }
@@ -999,9 +1085,14 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
         .canonicalize()
         .unwrap_or_else(|_| args.root.clone());
     // the turn is over: what it started from answers for it no more
-    v.turn_starts
-        .lock()
-        .remove(&(root.clone(), args.chat_id.clone()));
+    // (a finish that came late, behind a newer turn's start, leaves that turn's)
+    {
+        let mut starts = v.turn_starts.lock();
+        let key = (root.clone(), args.chat_id.clone());
+        if starts.get(&key).is_some_and(|(t, _)| *t <= args.turn) {
+            starts.remove(&key);
+        }
+    }
     for label in v.labels_of(&root) {
         let cfg = config_of(app, &label);
         let commit = (cfg.agent_commits && !args.files.is_empty()).then(|| AgentTurn {
@@ -1013,7 +1104,9 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
             files: touched(&args.files),
         });
         v.with(&label, |vault| {
-            vault.cadence.turn_ended(&args.chat_id, commit)
+            vault
+                .cadence
+                .turn_ended(&args.chat_id, args.turn, Instant::now(), commit)
         });
     }
 }

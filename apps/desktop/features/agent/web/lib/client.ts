@@ -35,7 +35,9 @@ export interface AgentClient {
   queue(args: Args<"agent_queue">): Promise<void>;
   /** Takes a waiting queued line back: true when it is gone, false when the CLI already took it. */
   unqueue(args: Args<"agent_unqueue">): Promise<boolean>;
-  cancel(args: Args<"agent_cancel">): Promise<void>;
+  /** Stop. `true`: the backend found a turn to stop (it says so with events); `false`: nothing to
+   *  stop, so the pane settles its own "Stopping…" (`settleStopWithNothing`). */
+  cancel(args: Args<"agent_cancel">): Promise<boolean>;
   permission(args: Args<"agent_permission">): Promise<void>;
   answerQuestion(args: Args<"agent_answer_question">): Promise<void>;
   answerSecret(args: Args<"agent_answer_secret">): Promise<void>;
@@ -70,7 +72,7 @@ export function createTauriAgentClient(): AgentClient {
     steer: (a) => done(call("agent_steer", a)),
     queue: (a) => done(call("agent_queue", a)),
     unqueue: (a) => call("agent_unqueue", a),
-    cancel: (a) => done(call("agent_cancel", a)),
+    cancel: (a) => call("agent_cancel", a),
     permission: (a) => done(call("agent_permission", a)),
     answerQuestion: (a) => done(call("agent_answer_question", a)),
     answerSecret: (a) => done(call("agent_answer_secret", a)),

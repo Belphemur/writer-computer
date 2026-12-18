@@ -55,6 +55,7 @@ fn golden_notes_parse_to_the_shared_json() {
         "subagents",
         "steer",
         "queued",
+        "unsent",
         "branched",
     ] {
         let (meta, body) = parse_note(&fixture(&format!("{name}.md"))).unwrap();
@@ -442,6 +443,25 @@ fn save_enforces_the_bound() {
     let s = save(&root, ID, &big_note(700), None).unwrap();
     let len = std::fs::metadata(root.join(&s.path)).unwrap().len() as usize;
     assert!(len <= MAX_NOTE_BYTES);
+}
+
+/// A message the backend never took (`unsent`: a send still pending when Writer quit, or one that
+/// was stopped or failed) is not history: a new session never receives it from the seed.
+#[test]
+fn the_replay_seed_leaves_out_a_message_the_backend_never_took() {
+    let md = fixture("unsent.md");
+    let turns = turns_of(&md);
+    assert_eq!(turns.len(), 3);
+    assert!(turns[2].unsent && !turns[0].unsent);
+    let seed = replay_seed(&md, DEFAULT_REPLAY_TOKENS);
+    assert!(seed.text.contains("User: List the notes."));
+    assert!(seed.text.contains("Assistant: Two notes."));
+    assert!(
+        !seed.text.contains("Only the client ones."),
+        "{}",
+        seed.text
+    );
+    assert_eq!((seed.turns_included, seed.turns_total), (2, 2));
 }
 
 #[test]

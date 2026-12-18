@@ -4,6 +4,7 @@ pub mod app_start;
 pub mod archive;
 pub mod attachments;
 pub mod bases;
+pub mod bounded;
 pub mod cli;
 #[cfg(unix)]
 pub mod cli_install;

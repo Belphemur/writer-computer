@@ -42,6 +42,7 @@ export function FeatureSecretRows({
     const ok = await confirmAction(
       `Clear "${secret.label}"? The feature will no longer find a value.`,
       "Clear secret",
+      `clear-secret:${featureId}:${secret.key}`,
     );
     if (ok) await remove(featureId, secret.key);
   }

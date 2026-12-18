@@ -106,6 +106,7 @@ fn finished(root: &Path, files: &[&str]) -> TurnFinished {
     TurnFinished {
         root: root.to_path_buf(),
         chat_id: "chat-1".into(),
+        turn: 1,
         turn_id: Some("turn-1".into()),
         title: Some("Tidy the plan".into()),
         backend: "claude".into(),
@@ -350,6 +351,233 @@ fn agent_commits_off_leaves_the_agents_files_to_the_users_commit() {
     assert_eq!(subjects(&root).len(), 1, "no agent commit");
 }
 
+/// A repository whose write lock is held (another commit, a sync) does not hold the start of a
+/// turn up: the hook returns within its budget, notes no baseline, and the turn goes on.
+#[test]
+fn a_busy_repository_does_not_hold_the_start_of_a_turn_up() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    vaults.written("main", &root, &[root.join("a.md")], Instant::now());
+    let lock = vaults.write_lock(&root);
+    let _held = lock.lock();
+    let began = Instant::now();
+    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_millis(300));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the hook waited {:?}",
+        began.elapsed()
+    );
+    assert!(
+        vaults.turn_starts.lock().is_empty(),
+        "no baseline was noted"
+    );
+    assert!(vaults.turn_running("main"), "the turn goes on");
+    // the pending edit was not committed by the hook; the turn is not blocked from running
+    assert_eq!(subjects(&root).len(), 1);
+}
+
+/// A signer that records its pid (one line per call) and never answers, as 1Password does while
+/// it is locked; the vault's commits are signed by it.
+fn hung_signer(root: &Path, dir: &Path) -> std::path::PathBuf {
+    let pids = dir.join("signer.pids");
+    let program = dir.join("sign-hang");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho $$ >> '{}'\nexec sleep 120\n",
+            pids.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cfg = root.join(".git/config");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = ssh-ed25519 AAAAfakefakefake\n[gpg \"ssh\"]\n\tprogram = {}\n",
+        program.display()
+    ));
+    std::fs::write(cfg, text).unwrap();
+    pids
+}
+
+fn pids_of(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// The save before a turn meets a signer that does not answer (1Password locked): the turn starts
+/// within the budget, no commit is made, no baseline is noted and the signer is killed. The
+/// signer is then known blocked, so the next turn does not pay the budget again.
+#[test]
+fn a_signer_that_does_not_answer_does_not_hold_the_start_of_a_turn_up() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let pids = hung_signer(&root, home.path());
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    let before = subjects(&root);
+    write(&root, "a.md", "2");
+    vaults.written("main", &root, &[root.join("a.md")], Instant::now());
+    let began = Instant::now();
+    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_secs(3));
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "the hook waited {:?}",
+        began.elapsed()
+    );
+    assert_eq!(subjects(&root), before, "no commit");
+    assert!(
+        vaults.turn_starts.lock().is_empty(),
+        "no baseline was noted"
+    );
+    assert!(vaults.turn_running("main"), "the turn goes on");
+    let first = pids_of(&pids);
+    assert_eq!(first.len(), 1, "the signer was asked once");
+    assert!(
+        (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !alive(&first[0])
+        }),
+        "the hung signer was killed"
+    );
+    // the next turn: the signer is known blocked, nothing waits and nothing is asked
+    let again = Instant::now();
+    runtime::turn_started_within(
+        app.handle(),
+        &TurnStarted {
+            chat_id: "chat-2".into(),
+            ..started(&root)
+        },
+        Duration::from_secs(3),
+    );
+    assert!(
+        again.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        again.elapsed()
+    );
+    assert_eq!(
+        pids_of(&pids).len(),
+        1,
+        "the blocked signer was not asked again"
+    );
+}
+
+/// Another commit waits on the signer and holds the repository's write lock: a turn starts within
+/// its budget all the same, with no baseline.
+#[test]
+fn a_commit_stuck_on_the_signer_does_not_hold_the_start_of_a_turn_up() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let pids = hung_signer(&root, home.path());
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    // the cadence's commit: it takes the write lock and waits on the signer
+    let handle = app.handle().clone();
+    let committing = std::thread::spawn(move || runtime::commit_user_now(&handle, "main"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pids_of(&pids).is_empty() {
+        assert!(Instant::now() < deadline, "the signer was never called");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // the real budget (8 s): a signer is known to be waiting, so nothing waits for the lock
+    let began = Instant::now();
+    runtime::turn_started(app.handle(), &started(&root));
+    assert!(
+        began.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        vaults.turn_starts.lock().is_empty(),
+        "no baseline was noted"
+    );
+    assert!(vaults.turn_running("main"));
+    // let the stuck commit end (the test's own signer; never a process it did not start)
+    let pid = pids_of(&pids)[0].clone();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid])
+        .output();
+    let _ = committing.join();
+}
+
+/// The budget of the save before a turn is below the floor a signer needs: no signer is started
+/// with the crumbs, and no "signing failed" is recorded (no hold of the next commits).
+#[test]
+fn a_budget_spent_on_the_lock_starts_no_signer_and_records_no_signing_failure() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let pids = hung_signer(&root, home.path());
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    // less than the floor a signer needs, with no waiting at all: nothing here is timed
+    let budget = Duration::from_millis(500);
+    let saved = runtime::commit_user_with(
+        app.handle(),
+        "main",
+        crate::git::ChatNotes::Hold,
+        Some(budget),
+    );
+    assert!(saved.is_err(), "the save did not run");
+    assert!(!matches!(saved, Err(crate::git::Error::Signing { .. })));
+    assert!(pids_of(&pids).is_empty(), "no signer was started");
+    assert!(!vaults.held("main"), "no signing failure was recorded");
+}
+
+/// With no signer configured the floor of 2 s does not apply: a save with little budget left
+/// after the lock still commits.
+#[test]
+fn a_save_with_little_budget_left_still_commits_when_nothing_signs() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    // less than the floor a signer needs, with no waiting at all: nothing here is timed
+    let budget = Duration::from_millis(500);
+    let saved = runtime::commit_user_with(
+        app.handle(),
+        "main",
+        crate::git::ChatNotes::Hold,
+        Some(budget),
+    );
+    assert!(matches!(saved, Ok(true)), "{saved:?}");
+}
+
 #[test]
 fn a_vault_that_is_not_set_up_gets_no_commit_and_no_error_from_any_hook() {
     let app = app_with(vec![&Git], &[]);
@@ -532,13 +760,17 @@ fn ask(app: &tauri::App<MockRuntime>, root: &Path, chat: &str, path: &str) -> Op
 }
 
 fn start_turn(app: &tauri::App<MockRuntime>, root: &Path, chat: &str) {
+    start_turn_n(app, root, chat, 1);
+}
+
+fn start_turn_n(app: &tauri::App<MockRuntime>, root: &Path, chat: &str, turn: u64) {
     emit_point(
         app,
         &TURN_STARTED_POINT,
         &TurnStarted {
             root: root.to_path_buf(),
             chat_id: chat.into(),
-            turn: 1,
+            turn,
         },
     );
 }
@@ -1941,4 +2173,47 @@ fn git_creates_no_ignore_block_for_a_vault_it_has_not_set_up() {
     );
     runtime::sync_ignore_lines(app.handle(), &vaults, "main");
     assert_eq!(ignore_text(&root), "mine\n");
+}
+
+/// A finish of turn 1 that comes after turn 2 started (a stopped turn's deferred finish) leaves
+/// turn 2's baseline and its running mark.
+#[test]
+fn a_late_finish_of_an_older_turn_leaves_the_newer_turns_start() {
+    let app = app_with(vec![&Git], &[]);
+    let (_dir, root) = baseline_vault(&app);
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    start_turn_n(&app, &root, "chat-1", 1);
+    start_turn_n(&app, &root, "chat-1", 2);
+    emit_point(
+        &app,
+        &TURN_FINISHED_POINT,
+        &TurnFinished {
+            turn: 1,
+            ..finished(&root, &[])
+        },
+    );
+    assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_some());
+    assert!(vaults.turn_running("main"), "turn 2 is still running");
+    // its own finish ends it
+    emit_point(
+        &app,
+        &TURN_FINISHED_POINT,
+        &TurnFinished {
+            turn: 2,
+            ..finished(&root, &[])
+        },
+    );
+    assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_none());
+    assert!(!vaults.turn_running("main"));
+}
+
+/// A start hook of turn 1 that comes late, after turn 2's, overwrites nothing of turn 2.
+#[test]
+fn a_late_start_of_an_older_turn_overwrites_nothing_of_the_newer_one() {
+    let app = app_with(vec![&Git], &[]);
+    let (_dir, root) = baseline_vault(&app);
+    start_turn_n(&app, &root, "chat-1", 2);
+    start_turn_n(&app, &root, "chat-1", 1);
+    assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_some());
+    assert!(ask_turn(&app, &root, "chat-1", 1, "a.md").is_none());
 }
