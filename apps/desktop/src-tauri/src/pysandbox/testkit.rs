@@ -17,6 +17,9 @@ impl Sandbox for Passthrough {
     fn name(&self) -> &'static str {
         "passthrough"
     }
+    fn ends_descendants(&self) -> bool {
+        true
+    }
     fn check(&self) -> Result<(), String> {
         Ok(())
     }

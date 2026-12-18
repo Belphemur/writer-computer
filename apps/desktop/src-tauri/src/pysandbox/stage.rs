@@ -6,25 +6,63 @@
 
 use super::Error;
 use crate::fs_entry::{self, EntryKind};
+use crate::process_run::SandboxPair;
 use crate::vault_ops;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+/// Does a run's folder get a pair of files ([`Work::create_with_pair`])?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pairing {
+    Without,
+    With,
+}
+
+/// The suffix of a run folder's pair folder, which sits beside it in `runs/<boot>`.
+const PAIR_SUFFIX: &str = ".pair";
+
+/// The one rule of where a run folder's pair is: beside it, named for it. The pair is made with the
+/// folder, removed with it ([`Work`]'s drop, [`sweep`], the boot's sweep), and never alone while
+/// its folder is there.
+fn pair_dir_of(work_dir: &Path) -> PathBuf {
+    let mut name = work_dir.as_os_str().to_owned();
+    name.push(PAIR_SUFFIX);
+    PathBuf::from(name)
+}
+
 /// One run's folder. Dropping it removes it.
 #[derive(Debug)]
 pub struct Work {
     pub dir: PathBuf,
+    /// macOS: the two files that tell this run's processes from every other (ADR 2026-12-18, 3),
+    /// in a folder beside `dir`; the profile of every phase forbids writing there. Removed with
+    /// the run, after its sweep (the sweep ends inside the run, before the folder is dropped).
+    pub pair: Option<SandboxPair>,
 }
 
 impl Work {
     /// A new private folder under `runs` (which is made when missing), with `tmp/` and `vault/`
     /// inside. `runs` must be canonical (the sandbox matches real paths).
     pub fn create(runs: &Path) -> Result<Work, Error> {
+        Self::make(runs, Pairing::Without)
+    }
+
+    /// [`Work::create`] with the pair of files of the macOS sweep, beside the folder: for a run
+    /// whose sandbox carries it ([`Sandbox::uses_pair`](super::Sandbox::uses_pair)).
+    pub fn create_with_pair(runs: &Path) -> Result<Work, Error> {
+        Self::make(runs, Pairing::With)
+    }
+
+    fn make(runs: &Path, pairing: Pairing) -> Result<Work, Error> {
         fs::create_dir_all(runs).map_err(Error::from)?;
-        let dir = runs.join(uuid::Uuid::new_v4().simple().to_string());
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        let dir = runs.join(&name);
         make_private(&dir)?;
-        let work = Work { dir };
+        let mut work = Work { dir, pair: None };
+        if pairing == Pairing::With {
+            work.pair = Some(SandboxPair::make(&pair_dir_of(&work.dir)).map_err(Error::from)?);
+        }
         for sub in ["tmp", "vault"] {
             make_private(&work.dir.join(sub))?;
         }
@@ -55,6 +93,9 @@ impl Work {
 impl Drop for Work {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+        if let Some(pair) = &self.pair {
+            let _ = fs::remove_dir_all(&pair.dir);
+        }
     }
 }
 
@@ -347,7 +388,15 @@ pub fn sweep(runs: &Path, max_age: Duration, only: impl Fn(&str) -> bool) {
         return;
     };
     for entry in entries.flatten() {
-        if !only(&entry.file_name().to_string_lossy()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // a pair goes with its run folder and never before it: its own age says nothing (it is
+        // made once), and a run longer than the age must not lose it under its sweep
+        if let Some(run) = name.strip_suffix(PAIR_SUFFIX) {
+            if runs.join(run).exists() {
+                continue;
+            }
+        }
+        if !only(&name) {
             continue;
         }
         let old = entry
@@ -358,6 +407,7 @@ pub fn sweep(runs: &Path, max_age: Duration, only: impl Fn(&str) -> bool) {
             .is_some_and(|age| age > max_age);
         if old {
             let _ = fs::remove_dir_all(entry.path());
+            let _ = fs::remove_dir_all(pair_dir_of(&entry.path()));
         }
     }
 }
@@ -1402,6 +1452,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         sweep(&runs, Duration::from_millis(1), |_| true);
         assert!(!runs.join("fresh").exists());
+    }
+
+    /// A pair is never alone while its run folder is there (its own age says nothing: it is made
+    /// once), and goes with the folder.
+    #[test]
+    fn an_old_pair_beside_a_live_run_folder_survives_the_age_sweep_and_goes_with_it() {
+        let runs = tempfile::tempdir().unwrap();
+        let runs = runs.path().canonicalize().unwrap();
+        let work = Work::create_with_pair(&runs).unwrap();
+        let pair = work.pair.clone().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        let age = |p: &Path| fs::File::open(p).unwrap().set_modified(old).unwrap();
+        age(&pair.dir);
+        sweep(&runs, Duration::from_secs(3600), |_| true);
+        assert!(
+            work.dir.is_dir() && pair.intact(),
+            "a live run lost its pair"
+        );
+        // the folder is old too: both go, whichever the sweep meets first
+        age(&work.dir);
+        sweep(&runs, Duration::from_secs(3600), |_| true);
+        assert!(!work.dir.exists() && !pair.dir.exists());
+        // a pair whose folder is already gone is swept by its own age
+        let (alone, orphan) = (runs.join("x.pair"), runs.join("y.pair"));
+        fs::create_dir(&alone).unwrap();
+        fs::create_dir(&orphan).unwrap();
+        age(&orphan);
+        sweep(&runs, Duration::from_secs(3600), |_| true);
+        assert!(alone.exists() && !orphan.exists());
+        // dropped with the run
+        let work = Work::create_with_pair(&runs).unwrap();
+        let dir = work.pair.clone().unwrap().dir;
+        drop(work);
+        assert!(!dir.exists());
     }
 
     #[test]

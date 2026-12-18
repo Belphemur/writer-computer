@@ -17,17 +17,29 @@
 //!   new session or a cleared environment does not hide it). Not on a higher descriptor (a fork
 //!   that raced the pipe's close-on-exec holds it there by chance), and the sweep keeps its own
 //!   copies of the pipes' read ends open until it is over, because the kernel gives a closed
-//!   pipe's number to the next pipe anyone makes.
+//!   pipe's number to the next pipe anyone makes;
+//! - **the sandbox** (ADR 2026-12-18, 3): a process cannot leave its sandbox, and the kernel says
+//!   whether a process's sandbox may read one file Writer made for the run and may not read the
+//!   file beside it ([`SandboxPair`], `sandbox_check.rs`). Nothing a child does hides it from that
+//!   (a new session, a cleared environment, closed descriptors, a parent that is gone). Only a
+//!   positive answer counts: a lookup that fails, or a process that is gone, is not a member.
 //!
-//! At the end every such process is looked at again, killed and the table looked at again, until
-//! two looks in a row find none and none could not be made. What it can miss: a daemon that
-//! cleared its environment, closed its pipes and double-forked between two polls (about 2 ms) of a
-//! live run, or past a poll's budget; one that kept the run's pipe only above stderr; and, in a
-//! head-only run (no pipe signal), one that also cleared its environment. Bubblewrap needs none of this (its PID namespace ends with
-//! the run); Landlock alone on Linux gets the group kill only.
+//! A process any of them finds is the run's. At the end every such process is looked at again,
+//! killed and the table looked at again, until two looks in a row find none and none could not be
+//! made. A run with a pair has a positive control: a process of the run (its first, or one of the
+//! others the signals found) must answer as a member, else the check does not work on this
+//! machine; and the pair must still be the files that were made, else its answers mean nothing:
+//! either way the sweep says it could not end everything. What it can miss without a pair (a run
+//! that is not a Python run): a daemon that cleared its environment, closed its pipes and
+//! double-forked between two polls (about 2 ms) of a live run, or past a poll's budget; one that
+//! kept the run's pipe only above stderr; and, in a head-only run (no pipe signal), one that also
+//! cleared its environment. A process that keeps forking faster than a scan can stay ahead of it:
+//! the sweep then runs out of its time and says so. Bubblewrap needs none of this (its PID
+//! namespace ends with the run); Landlock alone on Linux gets the group kill only.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use super::SandboxPair;
 use crate::ipc::peer::{Info, Look, Pin, Processes};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -83,6 +95,10 @@ pub struct Sweep {
     starved: bool,
     /// [`SWEEP_LIMIT`]; a test shortens it.
     limit: Duration,
+    /// The run's pair of files, when it has one.
+    pair: Option<SandboxPair>,
+    /// The run's first process was seen answering as a member of the pair (the positive control).
+    controlled: bool,
 }
 
 /// What one look at the whole table found.
@@ -94,13 +110,15 @@ struct Pass {
 }
 
 impl Sweep {
-    /// `outputs`: our read ends of the run's stdout and stderr pipes. `unswept` is called once
-    /// when the end could not end every process.
+    /// `outputs`: our read ends of the run's stdout and stderr pipes. `pair`: the run's
+    /// [`SandboxPair`], if it has one. `unswept` is called once when the end could not end every
+    /// process.
     pub fn new(
         procs: Arc<dyn Processes>,
         mark: String,
         leader: u32,
         outputs: &[i32],
+        pair: Option<SandboxPair>,
         unswept: Option<Unswept>,
     ) -> Sweep {
         let start = match procs.info(leader) {
@@ -131,6 +149,8 @@ impl Sweep {
             cursor: 0,
             starved: false,
             limit: SWEEP_LIMIT,
+            pair,
+            controlled: false,
         }
     }
 
@@ -143,9 +163,16 @@ impl Sweep {
     pub fn poll(&mut self) {
         let procs = Arc::clone(&self.procs);
         if let Some((pid, start)) = self.leader {
-            if !matches!(procs.info(pid), Look::Found(i) if i.start == start) {
+            if matches!(procs.info(pid), Look::Found(i) if i.start == start) {
+                self.control([pid]);
+            } else {
                 self.leader = None;
             }
+        }
+        if !self.controlled {
+            // (a few of what was seen: the run's own process may have ended already)
+            let seen: Vec<u32> = self.seen.keys().copied().take(16).collect();
+            self.control(seen);
         }
         let mut left = POLL_LOOKUPS;
         // (what was seen before this poll: what the leader just forked was looked at already)
@@ -186,6 +213,22 @@ impl Sweep {
             }
         }
         self.cursor = 0;
+    }
+
+    /// The positive control: a process of the run answers as a member of the pair, which shows
+    /// the identification works on this system. The run's first process, once it has taken its
+    /// sandbox (it starts as the wrapper, which applies the profile and then becomes the program),
+    /// or any process the other signals found (a first process that took its sandbox and ended
+    /// between two polls is never seen as a member, a child of it is). A look that fails or says no
+    /// is tried again at the next poll.
+    fn control(&mut self, pids: impl IntoIterator<Item = u32>) {
+        let Some(pair) = &self.pair else { return };
+        for pid in pids {
+            if self.controlled {
+                return;
+            }
+            self.controlled = matches!(self.procs.in_pair(pid, pair), Look::Found(true));
+        }
     }
 
     /// Records the children of `parent` not seen yet. `true`: the budget ran out first.
@@ -272,7 +315,19 @@ impl Sweep {
                 continue;
             }
             let mut is_run = false;
-            if !self.pins.is_empty() {
+            // (first: the one signal a process cannot shed, and a few calls)
+            if let Some(pair) = &self.pair {
+                match procs.in_pair(*pid, pair) {
+                    Look::Found(yes) => {
+                        is_run = yes;
+                        // (it answered as a member: the identification works)
+                        self.controlled |= yes;
+                    }
+                    Look::Gone => {}
+                    Look::Failed => uncertain = true,
+                }
+            }
+            if !is_run && !self.pins.is_empty() {
                 match procs.pipe_ends(*pid) {
                     Look::Found(ends) => {
                         is_run = ends.iter().any(|(fd, h)| {
@@ -285,7 +340,9 @@ impl Sweep {
             }
             if !is_run {
                 match procs.has_env(*pid, &format!("{MARK_ENV}={}", self.mark)) {
-                    Look::Found(yes) => is_run = yes,
+                    Look::Found(yes) => {
+                        is_run = yes;
+                    }
                     Look::Gone => {}
                     Look::Failed => uncertain = true,
                 }
@@ -311,7 +368,11 @@ impl Sweep {
         self.leader = None;
         let until = Instant::now() + self.limit;
         let mut clean = 0;
+        // the pair answers by its path: one that was removed or replaced answers "no" for every
+        // process, which a scan cannot tell from a run with none left
+        let mut pair_lost = false;
         let ended = loop {
+            pair_lost |= self.pair.as_ref().is_some_and(|p| !p.intact());
             let pass = self.pass();
             if !pass.found && !pass.uncertain {
                 clean += 1;
@@ -348,8 +409,17 @@ impl Sweep {
             std::thread::sleep(Duration::from_millis(5));
         };
         // (a poll that left work undone may have missed a process that went away from its parent,
-        // and a pipe that could not be pinned was no signal at all)
-        let ended = ended && !self.starved && !self.blind;
+        // and a pipe that could not be pinned was no signal at all; a pair that never recognised
+        // the run's own process is a check that does not work here, so its "none found" says
+        // nothing)
+        let ended = ended
+            && !self.starved
+            && !self.blind
+            && !pair_lost
+            && self
+                .pair
+                .as_ref()
+                .is_none_or(|p| self.controlled && p.intact());
         if !ended {
             if let Some(hook) = &self.unswept {
                 hook();
@@ -388,6 +458,8 @@ mod tests {
         leaked: Vec<u64>,
         env: Vec<String>,
         immortal: bool,
+        /// Its sandbox reads the pair's readable file and not the other (a process of the run).
+        member: bool,
     }
 
     /// What the fake says to a pin of a pipe.
@@ -410,6 +482,8 @@ mod tests {
         list_fails: AtomicUsize,
         /// `has_env` fails this many more times.
         env_fails: AtomicUsize,
+        /// `in_pair` fails this many more times (`usize::MAX`: always).
+        pair_fails: AtomicUsize,
         calls: AtomicUsize,
         pin: Mutex<PinAnswer>,
         killed: Mutex<Vec<u32>>,
@@ -503,6 +577,20 @@ mod tests {
                 None => Look::Gone,
             }
         }
+        fn in_pair(&self, pid: u32, _: &SandboxPair) -> Look<bool> {
+            if self.pair_fails.load(Ordering::SeqCst) > 0 {
+                self.pair_fails.fetch_sub(1, Ordering::SeqCst);
+                return Look::Failed;
+            }
+            // (a process that is gone is no member)
+            Look::Found(
+                self.procs
+                    .lock()
+                    .unwrap()
+                    .get(&pid)
+                    .is_some_and(|p| p.member),
+            )
+        }
         fn kill(&self, pid: u32) {
             let mut procs = self.procs.lock().unwrap();
             if procs.get(&pid).is_some_and(|p| !p.immortal) {
@@ -522,22 +610,31 @@ mod tests {
 
     fn sweep(t: &Arc<Table>, hook: Option<Unswept>) -> Sweep {
         // the run's leader (pid 10, a child of this app) and its stdout read end (fd 5)
-        let mut s = Sweep::new(t.clone(), MARK.into(), 10, &[5], hook);
+        let mut s = Sweep::new(t.clone(), MARK.into(), 10, &[5], None, hook);
         s.me = ME;
         s.limit = Duration::from_millis(150);
         s
     }
 
-    fn counted() -> (Unswept, Arc<AtomicUsize>) {
-        let n = Arc::new(AtomicUsize::new(0));
-        let m = n.clone();
-        (
-            Arc::new(move || {
-                m.fetch_add(1, Ordering::SeqCst);
-            }),
-            n,
-        )
+    /// A sweep of a run that has a real pair (it is looked at again at the end), kept in the
+    /// folder that is returned: its leader (pid 10) is a member unless the test says not.
+    fn sweep_with_pair(t: &Arc<Table>, hook: Option<Unswept>) -> (Sweep, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = sweep(t, hook);
+        s.pair = Some(SandboxPair::make(&dir.path().join("pair")).unwrap());
+        (s, dir)
     }
+
+    fn member(ppid: u32, start: u64) -> P {
+        P {
+            ppid,
+            start,
+            member: true,
+            ..P::default()
+        }
+    }
+
+    use crate::process_run::testkit::counted;
     fn run_with_leader(t: &Table) {
         t.add(
             10,
@@ -651,7 +748,14 @@ mod tests {
         let mut fds = [0i32; 2];
         // SAFETY: `fds` holds two ints
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let mut s = Sweep::new(Arc::new(SystemProcesses), "m".into(), 0, &[fds[0]], None);
+        let mut s = Sweep::new(
+            Arc::new(SystemProcesses),
+            "m".into(),
+            0,
+            &[fds[0]],
+            None,
+            None,
+        );
         // (nothing to sweep: do not scan the machine's table on drop)
         s.done = true;
         assert_eq!(s.pins.len(), 1);
@@ -716,7 +820,7 @@ mod tests {
         let t = Arc::new(Table::default());
         run_with_leader(&t);
         *t.pin.lock().unwrap() = PinAnswer::Fails;
-        let mut s = Sweep::new(t.clone(), MARK.into(), 10, &[], None);
+        let mut s = Sweep::new(t.clone(), MARK.into(), 10, &[], None, None);
         s.me = ME;
         s.limit = Duration::from_millis(150);
         t.procs.lock().unwrap().remove(&10);
@@ -981,5 +1085,333 @@ mod tests {
         // the old one is not this one: the entry is dropped, and the marked one found anew
         assert!(s.finish());
         assert_eq!(t.killed.lock().unwrap().len(), 1);
+    }
+
+    /// A daemon with no mark, no pipe and no parent, found by its sandbox alone.
+    #[test]
+    fn a_daemon_with_nothing_but_its_sandbox_is_found_and_killed_and_others_are_left() {
+        let t = Arc::new(Table::default());
+        t.add(10, member(ME, 7));
+        t.add(20, member(0, 8));
+        // another run's process, a process with no sandbox, another app's sandbox
+        t.add(
+            30,
+            P {
+                ppid: 0,
+                start: 9,
+                ..P::default()
+            },
+        );
+        let (hook, n) = counted();
+        let (mut s, _pair_dir) = sweep_with_pair(&t, Some(hook));
+        s.poll();
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.finish());
+        assert!(!t.alive(20), "the member is killed");
+        assert!(
+            t.alive(30),
+            "a process that is not a member is never touched"
+        );
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    /// Union: each of the other signals still finds a process the pair does not (a run that
+    /// started under no profile of ours would be marked and nothing else).
+    #[test]
+    fn the_pair_adds_to_the_other_signals_and_replaces_none() {
+        let t = Arc::new(Table::default());
+        t.add(10, member(ME, 7));
+        t.add(
+            20,
+            P {
+                ppid: 0,
+                start: 8,
+                env: marked(),
+                ..P::default()
+            },
+        );
+        t.add(
+            21,
+            P {
+                ppid: 0,
+                start: 9,
+                pipes: vec![1005],
+                ..P::default()
+            },
+        );
+        t.add(22, member(0, 10));
+        let (mut s, _pair_dir) = sweep_with_pair(&t, None);
+        s.poll();
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.finish());
+        assert!([20, 21, 22].iter().all(|p| !t.alive(*p)));
+    }
+
+    /// The positive control: a run's first process that never answers as a member means the
+    /// identification does not work here, so "none found" is not an answer.
+    #[test]
+    fn a_first_process_that_is_not_identified_means_the_sweep_could_not_end_everything() {
+        let t = Arc::new(Table::default());
+        // not a member: no sandbox applied, or the check answers wrongly on this machine
+        run_with_leader(&t);
+        let (hook, n) = counted();
+        let (mut s, _pair_dir) = sweep_with_pair(&t, Some(hook));
+        s.poll();
+        t.procs.lock().unwrap().remove(&10);
+        assert!(!s.finish());
+        assert_eq!(n.load(Ordering::SeqCst), 1, "said once");
+    }
+
+    /// The wrapper is not a member until it has applied the profile: a later poll is the control.
+    #[test]
+    fn the_control_waits_for_the_first_process_to_take_its_sandbox() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        let (mut s, _pair_dir) = sweep_with_pair(&t, None);
+        s.poll();
+        assert!(!s.controlled);
+        t.procs.lock().unwrap().get_mut(&10).unwrap().member = true;
+        s.poll();
+        assert!(s.controlled);
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.finish());
+    }
+
+    /// A run with no pair (not a Python run) needs no control.
+    #[test]
+    fn a_run_without_a_pair_has_no_control() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        let mut s = sweep(&t, None);
+        s.poll();
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.finish());
+    }
+
+    /// `sandbox_check` failing is never read as "no process": the sweep cannot settle, says so
+    /// (the caller marks the chat's folder), and kills nothing it could not look at.
+    #[test]
+    fn a_failing_sandbox_check_is_not_ended_and_says_so() {
+        let t = Arc::new(Table::default());
+        t.add(10, member(ME, 7));
+        t.add(20, member(0, 8));
+        t.pair_fails.store(usize::MAX, Ordering::SeqCst);
+        let (hook, n) = counted();
+        let (mut s, _pair_dir) = sweep_with_pair(&t, Some(hook));
+        s.poll();
+        t.procs.lock().unwrap().remove(&10);
+        assert!(!s.finish());
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        assert!(
+            t.alive(20),
+            "a process nothing could identify is not killed"
+        );
+    }
+
+    /// One failed look is looked at again: two clean looks in a row still end the sweep.
+    #[test]
+    fn a_failed_check_that_recovers_still_ends_the_sweep() {
+        let t = Arc::new(Table::default());
+        t.add(10, member(ME, 7));
+        t.add(20, member(0, 8));
+        let (mut s, _pair_dir) = sweep_with_pair(&t, None);
+        s.poll();
+        t.procs.lock().unwrap().remove(&10);
+        t.pair_fails.store(1, Ordering::SeqCst);
+        assert!(s.finish());
+        assert!(!t.alive(20));
+    }
+
+    /// The kill rechecks the start time: a pid that another process took after the look is left.
+    #[test]
+    fn a_member_whose_pid_was_taken_by_another_process_is_not_killed() {
+        let t = Arc::new(Table::default());
+        t.add(10, member(ME, 7));
+        t.add(20, member(0, 8));
+        let (mut s, _pair_dir) = sweep_with_pair(&t, None);
+        s.poll();
+        t.procs.lock().unwrap().remove(&10);
+        s.seen.insert(20, 8);
+        // the daemon ends and an unrelated process takes its pid
+        t.procs.lock().unwrap().remove(&20);
+        t.add(
+            20,
+            P {
+                ppid: 1,
+                start: 99,
+                ..P::default()
+            },
+        );
+        assert!(s.finish());
+        assert!(t.alive(20));
+        assert!(t.killed.lock().unwrap().is_empty());
+    }
+
+    /// The pair answers by its path: one removed (or replaced) after the control passed answers
+    /// "no" for every process, which is not "none left".
+    #[test]
+    fn a_pair_that_was_removed_or_replaced_under_a_live_run_is_not_ended() {
+        for replace in [false, true] {
+            let t = Arc::new(Table::default());
+            t.add(10, member(ME, 7));
+            t.add(20, member(0, 8));
+            let (hook, n) = counted();
+            let (mut s, _dir) = sweep_with_pair(&t, Some(hook));
+            s.poll();
+            assert!(s.controlled);
+            let pair = s.pair.clone().unwrap();
+            std::fs::remove_file(&pair.readable).unwrap();
+            if replace {
+                std::fs::write(&pair.readable, "x").unwrap();
+            }
+            t.procs.lock().unwrap().remove(&10);
+            assert!(!s.finish(), "replace={replace}");
+            assert_eq!(n.load(Ordering::SeqCst), 1, "replace={replace}");
+        }
+    }
+
+    /// A first process that took its sandbox and ended between two polls is never seen as a
+    /// member; a process the other signals found is, and that is the control.
+    #[test]
+    fn a_member_found_by_descent_is_the_control_when_the_first_process_was_never_seen_as_one() {
+        let t = Arc::new(Table::default());
+        run_with_leader(&t);
+        // a child of the run's process, a member
+        t.add(20, member(10, 8));
+        let (hook, n) = counted();
+        let (mut s, _dir) = sweep_with_pair(&t, Some(hook));
+        // (the first poll sees the child, the next asks it)
+        s.poll();
+        s.poll();
+        assert!(s.controlled);
+        t.procs.lock().unwrap().remove(&10);
+        assert!(s.finish());
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    /// The real kernel and the pair alone: the table the sweep sees has no parent links, no pipe
+    /// holders and no environments, so a daemon that left its session, cleared its environment,
+    /// closed its descriptors and lost its parent is found only by its sandbox.
+    #[cfg(target_os = "macos")]
+    mod real {
+        use super::*;
+        use crate::ipc::peer::SystemProcesses;
+        use std::process::{Command, Stdio};
+
+        /// The real table with the three other signals blinded.
+        struct PairOnly(SystemProcesses);
+
+        impl Processes for PairOnly {
+            fn start_time(&self, pid: u32) -> Option<u64> {
+                self.0.start_time(pid)
+            }
+            fn parent(&self, pid: u32) -> Option<u32> {
+                self.0.parent(pid)
+            }
+            fn exe(&self, pid: u32) -> Option<PathBuf> {
+                self.0.exe(pid)
+            }
+            fn list(&self) -> Look<Vec<u32>> {
+                self.0.list()
+            }
+            fn info(&self, pid: u32) -> Look<Info> {
+                // (no parent: nothing is a child of anything)
+                match self.0.info(pid) {
+                    Look::Found(i) => Look::Found(Info { ppid: 0, ..i }),
+                    Look::Gone => Look::Gone,
+                    Look::Failed => Look::Failed,
+                }
+            }
+            fn children(&self, _: u32) -> Look<Vec<u32>> {
+                Look::Found(Vec::new())
+            }
+            fn pipe_ends(&self, _: u32) -> Look<Vec<(i32, u64)>> {
+                Look::Found(Vec::new())
+            }
+            fn has_env(&self, _: u32, _: &str) -> Look<bool> {
+                Look::Found(false)
+            }
+            fn in_pair(&self, pid: u32, pair: &SandboxPair) -> Look<bool> {
+                self.0.in_pair(pid, pair)
+            }
+            fn kill(&self, pid: u32) {
+                self.0.kill(pid)
+            }
+            fn uid(&self) -> u32 {
+                self.0.uid()
+            }
+        }
+
+        fn sandboxed(pair: &SandboxPair, program: &str, args: &[&str]) -> Command {
+            let profile = crate::process_run::testkit::deny_profile(pair);
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.args(["-p", &profile, program])
+                .args(args)
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd
+        }
+
+        #[test]
+        fn a_daemon_that_shed_everything_but_its_sandbox_is_found_by_the_pair_alone() {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path().canonicalize().unwrap();
+            let pair = SandboxPair::make(&dir.join("pair")).unwrap();
+            let log = dir.join("log");
+            let program = crate::process_run::testkit::perl_daemon(&log);
+            // a process with no sandbox, and one of another run's sandbox, which are never touched
+            let mut plain = Command::new("/bin/sleep")
+                .arg("120")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            let other_dir = dir.join("other");
+            std::fs::create_dir(&other_dir).unwrap();
+            let other_pair = SandboxPair::make(&other_dir).unwrap();
+            let mut other = sandboxed(&other_pair, "/bin/sleep", &["120"])
+                .spawn()
+                .unwrap();
+            let mut leader = sandboxed(&pair, "/usr/bin/perl", &["-e", &program])
+                .spawn()
+                .unwrap();
+            let (hook, said) = counted();
+            let mut sweep = Sweep::new(
+                Arc::new(PairOnly(SystemProcesses)),
+                "no-process-has-this".into(),
+                leader.id(),
+                &[],
+                Some(pair),
+                Some(hook),
+            );
+            sweep.limit = Duration::from_secs(20);
+            // (the run: polled until its first process is over; a loaded machine takes its time)
+            let until = Instant::now() + Duration::from_secs(60);
+            while leader.try_wait().unwrap().is_none() && Instant::now() < until {
+                sweep.poll();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(leader.try_wait().unwrap().is_some(), "the run never ended");
+            let ended = sweep.finish();
+            let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+            let at_end = size(&log);
+            std::thread::sleep(Duration::from_millis(600));
+            let grew = size(&log) > at_end;
+            let (plain_alive, other_alive) = (
+                plain.try_wait().unwrap().is_none(),
+                other.try_wait().unwrap().is_none(),
+            );
+            // (these two are the test's own children)
+            plain.kill().unwrap();
+            other.kill().unwrap();
+            plain.wait().unwrap();
+            other.wait().unwrap();
+            assert!(at_end > 0, "the daemon never wrote");
+            assert!(ended && !grew, "ended={ended} grew={grew}");
+            assert_eq!(said.load(Ordering::SeqCst), 0);
+            assert!(plain_alive, "a process with no sandbox was killed");
+            assert!(other_alive, "another run's process was killed");
+        }
     }
 }

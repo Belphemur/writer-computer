@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skills and Python (macOS): when a script or skill run ends, the cleanup also finds the run's leftover processes by their sandbox, which a background process cannot shed by starting a new session, clearing its environment or closing its pipes. A run it cannot prove ended says so.
 - Agent pane: a chat that is slow to start can now always be stopped and closed. Stop answers even when nothing has started yet (the message is marked "Not sent" and is never sent late), closing the chat during its start sends nothing, and a commit waiting on your signing key (for example a 1Password prompt) no longer holds every message back.
 - Agent pane: opening a saved chat shows its tab at once with "Loading…", and clicking it again while it loads no longer starts a second load or does nothing.
 - Dialogs: a confirmation or file picker opens once per subject. Clicking "Close chat" several times on a busy chat shows one dialog, and a repeated click never runs the action a second time.
