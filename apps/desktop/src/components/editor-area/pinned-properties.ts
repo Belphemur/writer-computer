@@ -2,6 +2,8 @@
 // short text of a collapsed-header chip. Pure; the pins themselves live in the property types store.
 import type { PropertyRow } from "@/lib/frontmatter-properties";
 import { typeKey, type PropertyTypeInfo } from "@/lib/property-types";
+import { isStampRow } from "@/lib/note-timestamps";
+import { formatStoredDate } from "@/lib/stored-date";
 import { wikilinkLabel } from "./property-wikilink";
 import { isWikiLink } from "@/lib/wiki-links";
 
@@ -9,8 +11,6 @@ import { isWikiLink } from "@/lib/wiki-links";
 export const PINNED_VISIBLE = 4;
 /** Items of a list value a chip shows before `+n`. */
 const LIST_ITEMS = 2;
-
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /** `tags` keep their own collapsed display, so they have no pin. */
 export function isPinnable(row: PropertyRow): boolean {
@@ -49,15 +49,6 @@ export function orderRows(
   return pinned.length === 0 ? [...rows] : [...pinned, ...rows.filter((r) => !pinned.includes(r))];
 }
 
-/** `2026-11-20` as `Nov 20` (the year follows when it is not `now`'s); anything else as written. */
-export function shortDate(value: string, now: Date = new Date()): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(value);
-  const month = m ? MONTHS[Number(m[2]) - 1] : undefined;
-  if (!m || !month) return value;
-  const year = Number(m[1]) === now.getFullYear() ? "" : `, ${m[1]}`;
-  return `${month} ${Number(m[3])}${year}${m[4] ? ` ${m[4]}` : ""}`;
-}
-
 function itemText(item: string): string {
   return isWikiLink(item) ? wikilinkLabel(item) : item;
 }
@@ -65,6 +56,8 @@ function itemText(item: string): string {
 /** The chip's text for a row, formatted as the panel shows it (dates short, links as their title,
  *  lists joined and cut with `+n`); `null` when the value is empty or has no short form. */
 export function chipText(row: PropertyRow, now: Date = new Date()): string | null {
+  // Writer's own timestamps are stored as UTC instants whatever the row's kind says
+  if (isStampRow(row)) return formatStoredDate(String(row.value), now);
   switch (row.kind) {
     case "list": {
       const items = row.items.filter((i) => i !== "").map(itemText);
@@ -74,7 +67,9 @@ export function chipText(row: PropertyRow, now: Date = new Date()): string | nul
     }
     case "date":
     case "datetime":
-      return row.value === null || row.value === "" ? null : shortDate(String(row.value), now);
+      return row.value === null || row.value === ""
+        ? null
+        : formatStoredDate(String(row.value), now);
     case "checkbox":
       return row.value === true ? "Yes" : "No";
     case "link":

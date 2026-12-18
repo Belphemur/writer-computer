@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import {
   cycleAgentChat,
@@ -42,6 +42,26 @@ import { useDetectBinaryOnMount } from "./use-detect-binary";
  * Pane-scoped shortcuts (only while focus is inside): Cmd+Shift+N new chat, Cmd+Shift+H
  * history, Cmd+[ / Cmd+] previous/next chat, Cmd+W close chat.
  */
+/** "Loading…" while a clicked chat is read: the composer is not there yet, so focus rests here
+ *  (the pane keeps the keyboard; the composer takes it back when the chat is filled in). */
+function OpeningStatus() {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <div
+      ref={ref}
+      role="status"
+      tabIndex={-1}
+      data-agent-opening
+      className="px-3 py-3 text-[13px] text-[var(--text-muted)] outline-none"
+    >
+      Loading…
+    </div>
+  );
+}
+
 export function AgentPane() {
   const open = useIsAgentPaneOpen();
   const width = useAgentPaneWidth();
@@ -53,7 +73,9 @@ export function AgentPane() {
   const showsBranchCard = useShowsBranchCard(chatId);
   const backendId = chat?.backendId ?? DEFAULT_BACKEND_ID;
   // no message yet: the new chat page (heading, composer and recent chats centred and scrolling)
-  const unstarted = !!chat && chat.turns.length === 0 && !chat.error && !chat.localNotice;
+  const opening = !!chat?.opening;
+  const unstarted =
+    !!chat && !opening && chat.turns.length === 0 && !chat.error && !chat.localNotice;
   const centered = unstarted && !showsBranchCard;
   const binary = useAgentBinary(backendId);
   const [dragging, setDragging] = useState(false);
@@ -174,7 +196,9 @@ export function AgentPane() {
             data-centered={centered || undefined}
             className={`flex min-h-0 flex-1 flex-col ${centered ? "overflow-y-auto" : ""}`}
           >
-            {unstarted ? (
+            {opening ? (
+              <OpeningStatus />
+            ) : unstarted ? (
               showsBranchCard ? (
                 // a branched chat starts with its summary as the first item, under the header
                 <div
@@ -192,7 +216,7 @@ export function AgentPane() {
             )}
             <PinnedStack chat={chat} queued={queued} />
             <SubagentTray chat={chat} />
-            <Composer chat={chat} draft={draft} hasQueued={queued !== undefined} />
+            {!opening && <Composer chat={chat} draft={draft} hasQueued={queued !== undefined} />}
             <UsageLine chat={chat} />
             {centered && (
               <NewChatRecent

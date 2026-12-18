@@ -1,6 +1,6 @@
 // Fit-to-content width of a table column (double-click on a column divider). Pure: text is
 // measured through an injected `Measure`, so the DOM/canvas measurer lives in the component.
-import { itemText } from "./cells";
+import { cellShownText, itemText } from "./cells";
 import { MIN_COLUMN_WIDTH } from "./grid";
 import type { Cell } from "./types";
 
@@ -57,10 +57,12 @@ function cellPiece(cell: Cell): Piece | null {
         weight: cell.value.message.length + 8,
         width: (measure) => measure(`! Error: ${cell.value.message}`, "chip") + 12,
       };
-    default:
-      return cell.display === ""
+    default: {
+      const text = cellShownText(cell);
+      return text === ""
         ? null
-        : { weight: cell.display.length, width: (measure) => measure(cell.display, "cell") };
+        : { weight: text.length, width: (measure) => measure(text, "cell") };
+    }
   }
 }
 

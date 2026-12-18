@@ -1,6 +1,7 @@
 // Pure helpers for table cells: which editor a cell gets, how text maps to a
 // property value (and back), and why a cell may be read-only. No React, no IPC.
 import { joinList, splitList } from "@/lib/property-conversion";
+import { formatWallDate, parseStoredDate } from "@/lib/stored-date";
 import { isWikiLink, parseWikiLinkValue } from "@/lib/wiki-links";
 import type { Cell, CellValue, Column, PropertyJson, PropertyValueType, Row } from "./types";
 
@@ -169,6 +170,15 @@ export function editTargetFor(
 // Text <-> property value
 // ---------------------------------------------------------------------------
 
+/** What a table shows for a cell: its `display`, except a date with a time, which is shown without
+ *  the offset the query prints it with (`Dec 18 14:42`). Rust printed the local wall clock already,
+ *  so the clock is shown as written, never converted again in the webview's zone. */
+export function cellShownText(cell: Cell, now?: Date, timeZone?: string): string {
+  return cell.type === "date" && cell.hasTime
+    ? formatWallDate(cell.value, now, timeZone)
+    : cell.display;
+}
+
 /** Text of a copied TSV cell: what the table displays, but a list as list text that pastes back
  *  as the same items (`joinList`); the cell itself shows the items as the base does. */
 export function cellCopyText(cell: Cell): string {
@@ -180,13 +190,8 @@ export type ParsedCellText =
   | { ok: true; clear: false; value: PropertyJson; valueType: EditKind }
   | { ok: false; error: string };
 
-const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/;
-
-function validCalendarDate(y: number, m: number, d: number): boolean {
-  const date = new Date(Date.UTC(y, m - 1, d));
-  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
-}
+// a time may carry the offset a query prints it with (`2026-12-18T14:42:07-05:00`): a copied cell
+// pastes back (the one grammar of `parseStoredDate`)
 
 /** Split the text of a list cell into items: the one comma rule of the app (`splitList`, a comma
  *  inside `[[ ]]`, brackets or quotes does not split), trimmed, empty items dropped. */
@@ -224,20 +229,12 @@ export function parseCellText(kind: EditKind, text: string): ParsedCellText {
       return { ok: false, error: `"${t}" is not true or false` };
     }
     case "date": {
-      const m = DATE_RE.exec(t);
-      if (!m || !validCalendarDate(Number(m[1]), Number(m[2]), Number(m[3])))
-        return { ok: false, error: `"${t}" is not a date (YYYY-MM-DD)` };
+      const d = parseStoredDate(t);
+      if (!d || d.hasTime) return { ok: false, error: `"${t}" is not a date (YYYY-MM-DD)` };
       return { ok: true, clear: false, value: t, valueType: "date" };
     }
     case "datetime": {
-      const m = DATETIME_RE.exec(t);
-      if (
-        !m ||
-        !validCalendarDate(Number(m[1]), Number(m[2]), Number(m[3])) ||
-        Number(m[4]) > 23 ||
-        Number(m[5]) > 59 ||
-        (m[6] !== undefined && Number(m[6]) > 59)
-      )
+      if (!parseStoredDate(t)?.hasTime)
         return { ok: false, error: `"${t}" is not a date and time (YYYY-MM-DDTHH:mm)` };
       return {
         ok: true,
@@ -313,8 +310,9 @@ export function itemText(item: CellValue): string {
     case "image":
     case "icon":
     case "file":
-    case "date":
       return item.value;
+    case "date":
+      return item.hasTime ? formatWallDate(item.value) : item.value;
     case "number":
       return item.value == null ? "NaN" : String(item.value);
     case "boolean":

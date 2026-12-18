@@ -8,7 +8,7 @@ Quick open (`Cmd+P`) and "Search in notes" (`Cmd+Shift+F`) rank by text relevanc
 
 - A recently opened (viewed) or recently modified (updated) file ranks higher, smoothly, between comparably good matches. A clearly better text match still wins over a stale or recent weak one.
 - Typo-tolerant and subsequence matching on file names: `frlam` or `Francios Lamare` finds `François Lamarre`. Diacritics and Unicode normalization form (NFC/NFD) never matter.
-- An empty query in quick open lists recent files: opened first (newest open first), then newest modified.
+- An empty query in quick open lists recent files: opened first (newest open first), then newest updated (`updated_at`).
 - Full-text search gets the same recency boost, and when few notes match exactly it appends similar notes (typos in names, headings and tags).
 
 ## Non-goals
@@ -29,7 +29,7 @@ Quick open (`Cmd+P`) and "Search in notes" (`Cmd+Shift+F`) rank by text relevanc
 | Full-text re-rank and fuzzy fallback (`SearchOptions.recency`/`fuzzy`) | `index/search.rs`, `commands/index.rs`                                                    |
 | Opened history                                                         | `commands/recents.rs` (`opened_under`: global `recent_files.json`, filtered to the vault) |
 
-Opened history is the app's existing recents list (30 entries, `opened_at`); modification time is `files.mtime` from the index.
+Opened history is the app's existing recents list (30 entries, `opened_at`); modification time is `files.updated_at` from the index. **Amended 2026-12-18** ([ADR](../docs/decisions/2026-12-18-have-writer-own-created-at-and-updated-at-on-every-note-stored-in-utc-and-read-in-the-devices-time-zone.md), [note-timestamps-spec](note-timestamps-spec.md)): `files.updated_at` is the note's own `updated_at` property (UTC epoch ms; a zone-less legacy value in the zone in force when the file was indexed) **only where Writer keeps it current in the vault** (`note_stamp::index_updated_at`, `STAMPING_LIVE`, false until Writer stamps edits), else the file's mtime (the permanent rule, amended again 2026-12-18: before stamping, an old property would sink a note just saved); `files.mtime` stays the real file time (unchanged-file skip, the stale-snippet check). Once stamping is live, a fresh clone or a sync no longer makes every note look just modified. `Recency.mtime_ms` / `mtimeMs` became `updated_ms` / `updatedMs`; the vectors say `updated_days_ago`.
 
 ## Text score (per file)
 

@@ -11,7 +11,7 @@ import {
   type GridItem,
   type GridLayout,
 } from "../lib/grid";
-import { canonicalPropertyKey, notePropertyName, type EditKind } from "../lib/cells";
+import { canonicalPropertyKey, cellShownText, notePropertyName, type EditKind } from "../lib/cells";
 import { EnumValueIcon } from "@/components/icon-picker/enum-value-icon";
 import type { BaseQueryResult, BaseView, Cell, Column } from "../lib/types";
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from "../lib/grid";
@@ -106,7 +106,7 @@ function SummaryCells({
               <>
                 <span>{column.summary}</span>
                 <span className="font-medium tabular-nums text-text-secondary">
-                  {summary.type === "error" ? "Error" : summary.display}
+                  {summary.type === "error" ? "Error" : cellShownText(summary)}
                 </span>
               </>
             ) : dash ? (
@@ -255,7 +255,7 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
     if (!grid_ || !column) return;
     const values: string[] = [];
     const addSummary = (cell: Cell | null | undefined) => {
-      if (cell) values.push(cell.type === "error" ? "Error" : cell.display);
+      if (cell) values.push(cell.type === "error" ? "Error" : cellShownText(cell));
     };
     if (showFooter) addSummary(result.summaries[c]);
     for (const item of items) if (item.kind === "group-summary") addSummary(item.summaries[c]);

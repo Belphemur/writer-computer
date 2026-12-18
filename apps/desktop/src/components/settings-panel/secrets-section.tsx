@@ -96,6 +96,7 @@ export function SecretsSection() {
     const ok = await confirmAction(
       `Delete the secret "${id}"? Anything that uses it will no longer find a value.`,
       "Delete secret",
+      `delete-secret:${id}`,
     );
     if (ok) await remove(id);
   }

@@ -36,6 +36,10 @@ function liveFor(chatId: string): Trace | null {
 
 /** A new trace for `chatId`; the previous one, if it never reached a paint, is dropped. */
 export function beginOpenTrace(chatId: string, kind: Trace["kind"]): void {
+  // a click on a chat that is already being opened is part of the same wait: the first click's
+  // start stands, or the time logged would understate what the user waited
+  const same = liveFor(chatId);
+  if (kind === "open" && same?.kind === "open") return;
   live = { chatId, kind, t0: now(), marks: [], turns: null, ipc: [] };
 }
 
@@ -63,8 +67,10 @@ export function finishOpenTrace(chatId: string): void {
 export function traceIpc<T>(name: string, promise: Promise<T>): Promise<T> {
   const start = now();
   const trace = live;
+  logger.log("debug", SOURCE, `ipc ${name}: called`);
   const done = () => {
     const took = now() - start;
+    logger.log("debug", SOURCE, `ipc ${name}: settled after ${ms(took)}`);
     if (trace && live === trace) trace.ipc.push(`${name} ${ms(took)}`);
     else logger.log(took > SLOW_OPEN_MS ? "info" : "debug", SOURCE, `ipc ${name} ${ms(took)}`);
   };

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { pickPath } from "@/lib/tauri";
 import { useSetSetting, useSetting } from "@/hooks/use-settings";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import { BUTTON, RuleList } from "@/components/rule-list";
@@ -12,9 +12,8 @@ function describe(e: unknown): string {
 
 /** "Locate…": pick the backend's program; the caller stores it under its `binaryPath` key. */
 export async function locateBinary(program: string): Promise<string | null> {
-  const picked = await openDialog({
+  const picked = await pickPath(`locate-binary:${program}`, {
     directory: false,
-    multiple: false,
     title: `Choose the ${program} program`,
   });
   return typeof picked === "string" ? picked : null;

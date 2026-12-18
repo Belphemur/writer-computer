@@ -8,7 +8,7 @@ import { selectionRefs, summaryRefs } from "./chat-note";
 import { chatFileRef } from "./chat-files";
 import type { ChatSummary, WriterShellCall } from "./events";
 import { chatIdIsSession, DEFAULT_BACKEND_ID } from "./backends";
-import { createChat } from "./reduce";
+import { createChat, failSend } from "./reduce";
 import type { Chat, SubagentMeta, ToolBlock, Turn, UserMessage } from "./transcript";
 import { restoreSessionChanges } from "./session-changes";
 import { isLaunchCall } from "./subagents";
@@ -139,7 +139,12 @@ export function chatFromNote(doc: ChatNoteDoc, summary: Pick<ChatSummary, "proje
     const last = turns[turns.length - 1];
     if (m.role === "user" && m.steer && last) {
       // a steer sits in the timeline of the turn it cut short; its answer is the next turn
-      last.blocks.push({ kind: "steer", id: `steer:${m.id}`, message: userMessage(m) });
+      last.blocks.push({
+        kind: "steer",
+        id: `steer:${m.id}`,
+        message: userMessage(m),
+        ...(m.unsent ? { undelivered: true } : {}),
+      });
       current = null;
       continue;
     }
@@ -196,8 +201,14 @@ export function chatFromNote(doc: ChatNoteDoc, summary: Pick<ChatSummary, "proje
   }
   const backendId = doc.meta.backend ?? DEFAULT_BACKEND_ID;
   const base = createChat(doc.meta.chatId, { projectPath: summary.projectPath, backendId });
+  // the last message went out of Writer's hands but never reached the backend: as a stopped send
+  const lastMessage = doc.messages[doc.messages.length - 1];
+  const notSent =
+    lastMessage?.role === "user" && lastMessage.unsent && !lastMessage.steer
+      ? failSend(base, "Not sent", "unknown", lastMessage.at)
+      : base;
   return {
-    ...base,
+    ...notSent,
     title: doc.meta.title,
     turns,
     resumeSessionId: doc.meta.sessionId ?? (chatIdIsSession(backendId) ? doc.meta.chatId : null),

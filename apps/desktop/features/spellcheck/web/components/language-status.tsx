@@ -30,7 +30,11 @@ export function writeLanguageProperty(path: string, tag: string): boolean {
 
 async function chooseLanguage(path: string, tag: string): Promise<void> {
   useSpellStore.getState().setOverride(path, tag);
-  const save = await confirmAction(`Save lang: ${tag} in this note's properties?`, "Language");
+  const save = await confirmAction(
+    `Save lang: ${tag} in this note's properties?`,
+    "Language",
+    `language:${path}:${tag}`,
+  );
   if (save && writeLanguageProperty(path, tag)) useSpellStore.getState().setOverride(path, null);
 }
 

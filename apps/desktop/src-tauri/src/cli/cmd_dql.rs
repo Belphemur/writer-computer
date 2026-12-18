@@ -6,7 +6,6 @@ use super::args::Args;
 use super::cmd_bases::format_result;
 use super::registry::CommandSpec;
 use super::{CliError, Ctx};
-use crate::bases::context::SystemClock;
 use crate::dql;
 use crate::index::bases_source::run_base_view;
 
@@ -21,9 +20,7 @@ pub fn dql(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErro
         (None, None) => None,
         _ => Some(ctx.target(args)?.rel),
     };
-    let clock = SystemClock {
-        offset_minutes: ctx.env.utc_offset_minutes,
-    };
+    let clock = ctx.env.clock()?;
     let result = run_base_view(
         ctx.index()?,
         &lowered.live_document(),

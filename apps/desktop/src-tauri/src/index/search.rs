@@ -172,7 +172,10 @@ struct RawHit {
     kind: String,
     hash: Option<i64>,
     score: f64,
+    /// The file's real mtime (the staleness check of a stored text).
     mtime_ms: i64,
+    /// The note's `updated_at` (`files.updated_at`): what the recency boost reads.
+    updated_ms: i64,
     size: i64,
 }
 
@@ -405,7 +408,7 @@ impl Index {
             let sql = format!(
                 "SELECT f.path, f.basename, f.folder, f.body_hash, \
                         -bm25(notes_fts, {BM25_WEIGHTS}) AS score, f.mtime, {TITLE_OVERRIDE_SQL}, \
-                        f.kind, f.size \
+                        f.kind, f.size, f.updated_at \
                  {from}{cond_sql} ORDER BY score DESC, f.path LIMIT {lim} OFFSET {off}"
             );
             let mut st = c.prepare(&sql)?;
@@ -420,6 +423,7 @@ impl Index {
                     title_override: r.get(6)?,
                     kind: r.get(7)?,
                     size: r.get(8)?,
+                    updated_ms: r.get(9)?,
                 })
             })?;
             let raw = rows.collect::<Result<Vec<_>, _>>()?;
@@ -438,7 +442,7 @@ impl Index {
                     now_ms,
                     Recency {
                         opened_ms: opts.opened.get(&r.path).copied(),
-                        mtime_ms: r.mtime_ms,
+                        updated_ms: r.updated_ms,
                     },
                 );
                 r.score = combine(r.score, boost);
@@ -560,28 +564,28 @@ impl Index {
                 params_from_iter(cond_args.iter()),
                 |r| r.get(0),
             )?;
-            // The page's paths, in order. With nothing opened `empty_query_key` is the modified
-            // time, so SQL pages by it (same tie-break by path). With opened files they come first
+            // The page's paths, in order. With nothing opened `empty_query_key` is the note's
+            // `updated_at`, so SQL pages by it (same tie-break by path). With opened files they come first
             // wherever they sit, so every match is ranked, then the page is cut.
             let paths: Vec<String> = if opts.opened.is_empty() {
                 let sql = format!(
                     "SELECT f.path FROM files f WHERE 1 = 1{cond_sql} \
-                     ORDER BY f.mtime DESC, f.path LIMIT {limit} OFFSET {offset}"
+                     ORDER BY f.updated_at DESC, f.path LIMIT {limit} OFFSET {offset}"
                 );
                 let mut st = c.prepare(&sql)?;
                 let rows = st.query_map(params_from_iter(cond_args.iter()), |r| r.get(0))?;
                 rows.collect::<Result<_, _>>()?
             } else {
-                let sql = format!("SELECT f.path, f.mtime FROM files f WHERE 1 = 1{cond_sql}");
+                let sql = format!("SELECT f.path, f.updated_at FROM files f WHERE 1 = 1{cond_sql}");
                 let mut st = c.prepare(&sql)?;
                 let rows = st.query_map(params_from_iter(cond_args.iter()), |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })?;
                 let mut all: Vec<(String, i64)> = rows.collect::<Result<_, _>>()?;
-                let key = |(path, mtime_ms): &(String, i64)| {
+                let key = |(path, updated_ms): &(String, i64)| {
                     empty_query_key(Recency {
                         opened_ms: opts.opened.get(path).copied(),
-                        mtime_ms: *mtime_ms,
+                        updated_ms: *updated_ms,
                     })
                 };
                 all.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.0.cmp(&b.0)));
@@ -654,7 +658,7 @@ impl Index {
         let min_score = FUZZY_MIN_PER_CHAR * q.char_count() as f64;
         let (names, secondary) = self.read(|c| {
             let sql = format!(
-                "SELECT f.id, f.path, f.basename, f.folder, f.mtime, {TITLE_OVERRIDE_SQL}, f.name, f.kind \
+                "SELECT f.id, f.path, f.basename, f.folder, f.updated_at, {TITLE_OVERRIDE_SQL}, f.name, f.kind \
                  FROM files f WHERE f.kind IN ({}){cond_sql}",
                 kind.kinds_sql()
             );
@@ -689,7 +693,7 @@ impl Index {
             Ok((names, secondary))
         })?;
         let mut scored: Vec<(f64, SearchHit)> = Vec::new();
-        for (id, path, basename, folder, mtime_ms, title_override, file_name, kind_id) in names {
+        for (id, path, basename, folder, updated_ms, title_override, file_name, kind_id) in names {
             if seen.contains(&path) {
                 continue;
             }
@@ -719,7 +723,7 @@ impl Index {
                     now_ms,
                     Recency {
                         opened_ms: opts.opened.get(&path).copied(),
-                        mtime_ms,
+                        updated_ms,
                     },
                 )
             } else {

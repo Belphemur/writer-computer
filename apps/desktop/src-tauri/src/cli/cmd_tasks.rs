@@ -8,7 +8,7 @@ use super::cmd_notes::task_target;
 use super::format::list_lines;
 use super::registry::CommandSpec;
 use super::{CliError, Ctx};
-use crate::bases::context::{Clock, SystemClock};
+use crate::bases::context::Clock;
 use crate::bases::document::{Direction, Document, Filter, RowKind, SortKey, View};
 use crate::index::bases_source::run_base_view;
 use crate::tasks::date::Day;
@@ -25,13 +25,8 @@ fn settings(ctx: &Ctx) -> Result<TaskSettings, CliError> {
     Ok(TaskSettings::load(ctx.root()?, &o))
 }
 
-fn today(ctx: &Ctx) -> Day {
-    Day::from_local_ms(
-        SystemClock {
-            offset_minutes: ctx.env.utc_offset_minutes,
-        }
-        .now_local_ms(),
-    )
+fn today(ctx: &Ctx) -> Result<Day, CliError> {
+    Ok(Day::from_local_ms(ctx.env.clock()?.now_local_ms()))
 }
 
 /// `"a"` for a Bases string literal.
@@ -96,9 +91,7 @@ pub fn query(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliEr
         doc.filters = Some(Filter::And(exprs.into_iter().map(Filter::Expr).collect()));
     }
     doc.views = vec![view];
-    let clock = SystemClock {
-        offset_minutes: ctx.env.utc_offset_minutes,
-    };
+    let clock = ctx.env.clock()?;
     let result = run_base_view(ctx.index()?, &doc, None, None, &clock)?;
     if let Some(e) = &result.error {
         let mut msg = e.message.clone();
@@ -163,7 +156,7 @@ pub fn done(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError>
         None,
         StatusChange::Complete,
         &s,
-        today(ctx),
+        today(ctx)?,
     )
     .map_err(|e| CliError::fail(e.to_string()))?;
     let mut out = format!("Done {}:{line}\n", c.path);
@@ -228,7 +221,7 @@ pub fn edit(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError>
             None,
             StatusChange::Set(symbol),
             &s,
-            today(ctx),
+            today(ctx)?,
         )
         .map_err(|e| CliError::fail(e.to_string()))?;
         path = c.path;

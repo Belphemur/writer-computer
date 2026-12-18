@@ -242,7 +242,7 @@ impl WorkspaceState {
         self.pending_open.lock().pop_front()
     }
 
-    /// Bring a just-saved file's mtime forward in the name mirror so recents
+    /// Bring a just-saved file's `updated_at` forward in the name mirror so recents
     /// order is right before the watcher feed re-reads the row.
     pub fn update_index_modified_at(&self, path: &Path, modified_at: u64) {
         self.names.touch(path, modified_at);

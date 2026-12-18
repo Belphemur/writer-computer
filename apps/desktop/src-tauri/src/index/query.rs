@@ -22,12 +22,16 @@ pub struct FileRow {
     pub size: i64,
     pub ctime: i64,
     pub mtime: i64,
+    /// The note timestamps, UTC epoch ms (`files.created_at`, `files.updated_at`).
+    pub created_at: i64,
+    pub updated_at: i64,
     pub words: Option<i64>,
     pub chars: Option<i64>,
 }
 
 const FILE_COLS: &str =
-    "f.path, f.name, f.basename, f.ext, f.folder, f.size, f.ctime, f.mtime, f.words, f.chars";
+    "f.path, f.name, f.basename, f.ext, f.folder, f.size, f.ctime, f.mtime, f.words, f.chars, \
+     f.created_at, f.updated_at";
 
 fn file_row(r: &rusqlite::Row) -> rusqlite::Result<FileRow> {
     Ok(FileRow {
@@ -41,6 +45,8 @@ fn file_row(r: &rusqlite::Row) -> rusqlite::Result<FileRow> {
         mtime: r.get(7)?,
         words: r.get(8)?,
         chars: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
     })
 }
 

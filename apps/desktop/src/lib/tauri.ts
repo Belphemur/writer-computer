@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  ask,
+  open as openDialog,
+  save as saveDialog,
+  type OpenDialogOptions,
+  type SaveDialogOptions,
+} from "@tauri-apps/plugin-dialog";
 import sidebarEntryKinds from "@shared/sidebar-entry-kinds.json";
 import type { FeaturesStatus } from "@/stores/feature-health-store";
 import type { DirEntry, FileContent, SearchResult, WriteResult, WorkspaceInfo } from "@/types/fs";
@@ -219,22 +225,15 @@ export function restoreWorkspace(path: string): Promise<RestoreWorkspaceResponse
 }
 
 export async function pickWorkspace(): Promise<string | null> {
-  const selected = await openDialog({
-    directory: true,
-    multiple: false,
-    title: "Open Folder",
-  });
-  return selected;
+  return pickPath("pick-workspace", { directory: true, title: "Open Folder" });
 }
 
 export async function pickFile(): Promise<string | null> {
-  const selected = await openDialog({
+  return pickPath("pick-file", {
     directory: false,
-    multiple: false,
     title: "Open File",
     filters: [{ name: "Markdown", extensions: ["md", "mdx", "markdown", "txt"] }],
   });
-  return selected;
 }
 
 export function getRecentWorkspaces(): Promise<string[]> {
@@ -616,7 +615,46 @@ export function importAttachmentUrl(
   return invoke("import_attachment_url", { notePath, url, fallbackStem });
 }
 
-/** Native yes/no confirmation. Resolves to whether the user accepted. */
-export function confirmAction(message: string, title: string): Promise<boolean> {
-  return ask(message, { title, kind: "warning" });
+const pendingDialogs = new Map<string, Promise<unknown>>();
+
+/** The one native dialog per subject: a call made while the dialog of the same `key` is open
+ *  is not asked (`repeat`: `null`, "nobody was asked") and runs no action, so
+ *  only the first caller acts on the one answer (`writer-dialogs` skill, rule 1). A native dialog
+ *  cannot be closed by code, so a repeat must never stack, and must never act twice. */
+function onePerKey<T>(key: string, open: () => Promise<T>, repeat: T): Promise<T> {
+  if (pendingDialogs.has(key)) return Promise.resolve(repeat);
+  const asking = open().finally(() => pendingDialogs.delete(key));
+  pendingDialogs.set(key, asking);
+  return asking;
+}
+
+/** Is a native dialog for `key` open now? For a caller whose action has a branch that opens none
+ *  (an idle close) and must still wait out the one that is open. */
+export function isDialogOpen(key: string): boolean {
+  return pendingDialogs.has(key);
+}
+
+/** Native yes/no confirmation. Resolves to whether the user accepted. `key` names the subject
+ *  (`close-chat:<id>`, `delete-secret:<name>`): name the whole subject the answer depends on. While
+ *  one is open, the same key opens no second and the repeat answers `null` ("nobody was asked":
+ *  not a no, and the caller does nothing). */
+export function confirmAction(
+  message: string,
+  title: string,
+  key: string,
+): Promise<boolean | null> {
+  return onePerKey<boolean | null>(key, () => ask(message, { title, kind: "warning" }), null);
+}
+
+/** Native "open" picker for one file or folder; `null` when the user cancels. One per `key`; a repeat gets `null`. */
+export function pickPath(
+  key: string,
+  options: Omit<OpenDialogOptions, "multiple">,
+): Promise<string | null> {
+  return onePerKey(key, () => openDialog({ ...options, multiple: false }), null);
+}
+
+/** Native "save as" picker; `null` when the user cancels. One per `key`; a repeat gets `null`. */
+export function pickSavePath(key: string, options: SaveDialogOptions): Promise<string | null> {
+  return onePerKey(key, () => saveDialog(options), null);
 }

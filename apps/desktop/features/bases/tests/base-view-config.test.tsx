@@ -13,7 +13,11 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn(), ask: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn(), readText: vi.fn() }));
-vi.mock("@/lib/tauri", () => ({ writeFile: vi.fn(), readFile: vi.fn() }));
+vi.mock("@/lib/tauri", () => ({
+  writeFile: vi.fn(),
+  readFile: vi.fn(),
+  pickSavePath: vi.fn(),
+}));
 vi.mock("../web/ipc", () => ({
   baseList: vi.fn(),
   baseRead: vi.fn(),
@@ -29,7 +33,6 @@ vi.mock("../web/ipc", () => ({
   baseFunctions: vi.fn(),
 }));
 
-import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { BaseView } from "../web/view";
 import * as ipc from "../web/ipc";
@@ -800,7 +803,7 @@ describe("results actions", () => {
   });
 
   it("exports CSV through the save dialog and the file write path", async () => {
-    vi.mocked(save).mockResolvedValue("/vault/tasks.csv");
+    vi.mocked(tauri.pickSavePath).mockResolvedValue("/vault/tasks.csv");
     vi.mocked(tauri.writeFile).mockResolvedValue({
       path: "/vault/tasks.csv",
       modifiedAt: 1,
@@ -808,7 +811,7 @@ describe("results actions", () => {
     await mount();
     await openMenu("Results");
     await click([...$$("button")].find((b) => b.textContent === "Export CSV…")!);
-    expect(vi.mocked(save).mock.calls[0]![0]).toEqual(
+    expect(vi.mocked(tauri.pickSavePath).mock.calls[0]![1]).toEqual(
       expect.objectContaining({ defaultPath: "/vault/tasks.csv" }),
     );
     const [path, content] = vi.mocked(tauri.writeFile).mock.calls[0]!;
@@ -821,12 +824,12 @@ describe("results actions", () => {
   });
 
   it("a cancelled dialog writes nothing; a failed write is reported", async () => {
-    vi.mocked(save).mockResolvedValueOnce(null);
+    vi.mocked(tauri.pickSavePath).mockResolvedValueOnce(null);
     await mount();
     await openMenu("Results");
     await click([...$$("button")].find((b) => b.textContent === "Export CSV…")!);
     expect(tauri.writeFile).not.toHaveBeenCalled();
-    vi.mocked(save).mockResolvedValueOnce("/elsewhere/x.csv");
+    vi.mocked(tauri.pickSavePath).mockResolvedValueOnce("/elsewhere/x.csv");
     vi.mocked(tauri.writeFile).mockRejectedValueOnce("path is outside the workspace");
     await openMenu("Results");
     await click([...$$("button")].find((b) => b.textContent === "Export CSV…")!);

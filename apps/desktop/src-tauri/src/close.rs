@@ -14,6 +14,7 @@
 //! - Every step logs at info (no paths): the last `close: <step>` without its `done` names where
 //!   a close stalled.
 
+use crate::bounded::{run_for, spawn_or_inline};
 use parking_lot::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -60,35 +61,6 @@ pub fn left(until: Instant) -> Duration {
     until.saturating_duration_since(Instant::now())
 }
 
-/// `job` with the caller's tracing subscriber (a thread-local default in tests) carried to the
-/// thread it will run on.
-fn carry(job: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
-    let dispatch = tracing::dispatcher::get_default(|d| d.clone());
-    move || tracing::dispatcher::with_default(&dispatch, job)
-}
-
-/// Starts `job` on a named thread; when no thread can be spawned it runs inline (skipping it
-/// would lose the cleanup) and the result is `None`.
-fn spawn_or_inline(name: String, job: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
-    let job = std::sync::Arc::new(Mutex::new(Some(carry(job))));
-    let for_thread = job.clone();
-    let shown = name.clone();
-    match std::thread::Builder::new().name(name).spawn(move || {
-        if let Some(job) = for_thread.lock().take() {
-            job();
-        }
-    }) {
-        Ok(handle) => Some(handle),
-        Err(e) => {
-            log::warn!("close: could not start {shown} ({e}); running it inline");
-            if let Some(job) = job.lock().take() {
-                job();
-            }
-            None
-        }
-    }
-}
-
 /// Runs `job` on its own thread and waits at most `limit` for it. `false` when it overran (the
 /// thread is left to finish or die with the process; nothing waits on it again).
 ///
@@ -97,12 +69,7 @@ fn spawn_or_inline(name: String, job: impl FnOnce() + Send + 'static) -> Option<
 /// a native crash in one may name another's marker as the innermost. Accepted: close hooks are
 /// Rust, and a crash there is logged by the panic hook with its own thread name.
 pub fn run_bounded(name: &str, limit: Duration, job: impl FnOnce() + Send + 'static) -> bool {
-    let (done, finished) = std::sync::mpsc::channel::<()>();
-    spawn_or_inline(format!("writer-close-{name}"), move || {
-        job();
-        let _ = done.send(());
-    });
-    finished.recv_timeout(limit).is_ok()
+    run_for(format!("writer-close-{name}"), limit, job)
 }
 
 /// One logged close step: `close: <step>` at info, then `done` with its duration, or a `warn`

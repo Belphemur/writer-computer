@@ -6,6 +6,7 @@
 //! tree ([`YNode`]) with its own scalar resolution (YAML 1.2 core schema plus
 //! ISO dates/datetimes, the subset Obsidian properties distinguish).
 
+use crate::bases::datetime;
 use serde_json::{Map, Number, Value};
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
@@ -251,109 +252,20 @@ fn parse_number(s: &str) -> Option<YNode> {
     f.is_finite().then_some(YNode::Float(f))
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-fn valid_ymd(y: i64, m: i64, d: i64) -> bool {
-    let dim = match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap(y) => 29,
-        2 => 28,
-        _ => return false,
-    };
-    (1..=dim).contains(&d)
-}
-
-fn digits(s: &str) -> Option<i64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_ymd(s: &str) -> Option<(i64, i64, i64)> {
-    let b = s.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    let (y, m, d) = (digits(&s[0..4])?, digits(&s[5..7])?, digits(&s[8..10])?);
-    valid_ymd(y, m, d).then_some((y, m, d))
-}
-
+/// `YYYY-MM-DD`, as local-naive milliseconds. The grammar is the one of [`datetime::parse_date_parts`]
+/// (the Bases engine's, `shared/date-vectors.json`): the index types a value a date exactly when
+/// Bases reads it as one.
 pub fn parse_date(s: &str) -> Option<i64> {
-    let (y, m, d) = parse_ymd(s)?;
-    Some(days_from_civil(y, m, d) * 86_400_000)
+    let p = datetime::parse_date_parts(s)?;
+    (!p.has_time).then_some(p.wall_ms)
 }
 
-/// `YYYY-MM-DD[T ]HH:MM[:SS[.fff]][ ]?[Z|+hh[:mm]|-hh[:mm]]`.
+/// A date with a time, `YYYY-MM-DD[T ]HH:MM[:SS[.fff]][Z|+hh[:mm]|-hh[:mm]]` (one grammar,
+/// see [`parse_date`]): UTC milliseconds when it wrote an offset, else the wall clock as if UTC.
 pub fn parse_datetime(s: &str) -> Option<i64> {
-    if s.len() < 16 || !s.is_char_boundary(10) {
-        return None;
-    }
-    let (y, m, d) = parse_ymd(&s[..10])?;
-    let rest = &s[10..];
-    let rest = rest.strip_prefix(['T', 't', ' '])?;
-    let (time, offset) = split_offset(rest);
-    let mut parts = time.split(':');
-    let hh = digits(parts.next()?)?;
-    let mm = digits(parts.next()?)?;
-    let (ss, frac_ms) = match parts.next() {
-        None => (0, 0),
-        Some(sec) => {
-            let (whole, frac) = sec.split_once('.').unwrap_or((sec, ""));
-            let frac_ms = if frac.is_empty() {
-                0
-            } else {
-                let padded: String = frac.chars().chain("000".chars()).take(3).collect();
-                digits(&padded)?
-            };
-            (digits(whole)?, frac_ms)
-        }
-    };
-    if parts.next().is_some() || hh > 23 || mm > 59 || ss > 60 {
-        return None;
-    }
-    let mut ms =
-        days_from_civil(y, m, d) * 86_400_000 + ((hh * 60 + mm) * 60 + ss) * 1000 + frac_ms;
-    if let Some(off) = offset {
-        ms -= off;
-    }
-    Some(ms)
-}
-
-/// Returns the time part and the offset in milliseconds (positive east).
-fn split_offset(rest: &str) -> (&str, Option<i64>) {
-    let rest = rest.trim_end();
-    if let Some(t) = rest.strip_suffix(['Z', 'z']) {
-        return (t.trim_end(), Some(0));
-    }
-    if let Some(pos) = rest.rfind(['+', '-']) {
-        let (t, o) = rest.split_at(pos);
-        let sign = if o.starts_with('-') { -1 } else { 1 };
-        let o = &o[1..];
-        let digits_only: String = o.chars().filter(|c| *c != ':').collect();
-        if let Some(n) = digits(&digits_only) {
-            let (h, m) = match digits_only.len() {
-                2 => (n, 0),
-                4 => (n / 100, n % 100),
-                _ => return (rest, None),
-            };
-            return (t.trim_end(), Some(sign * (h * 60 + m) * 60_000));
-        }
-    }
-    (rest, None)
+    let p = datetime::parse_date_parts(s)?;
+    p.has_time
+        .then(|| p.wall_ms - p.offset_min.unwrap_or(0) as i64 * datetime::MS_PER_MINUTE)
 }
 
 #[cfg(test)]
@@ -387,6 +299,42 @@ mod tests {
         assert_eq!(parse_datetime("1970-01-01T01:00:00+01:00"), Some(0));
         assert_eq!(parse_datetime("1970-01-01 00:00"), Some(0));
         assert_eq!(parse_datetime("1970-01-01T25:00"), None);
+    }
+
+    /// The index types a value a date or a datetime exactly when the Bases engine reads it as one:
+    /// the same vectors (`shared/date-vectors.json`) as `bases::datetime` and the web.
+    #[test]
+    fn typing_follows_the_one_date_grammar() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/date-vectors.json")).unwrap();
+        for v in file["vectors"].as_array().unwrap() {
+            let input = v["input"].as_str().unwrap();
+            if input != input.trim() {
+                continue; // a YAML plain scalar carries no outer space
+            }
+            let got = resolve_plain(input);
+            let want = match (v["valid"].as_bool().unwrap(), v["hasTime"].as_bool()) {
+                (true, Some(true)) => "datetime",
+                (true, _) => "date",
+                _ => "text",
+            };
+            let is = match got {
+                YNode::Date { .. } => "date",
+                YNode::DateTime { .. } => "datetime",
+                _ => "text",
+            };
+            assert_eq!(is, want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_datetime_is_utc_with_its_offset_else_the_wall_clock() {
+        assert_eq!(
+            parse_datetime("2026-12-18T14:42:07-05:00"),
+            parse_datetime("2026-12-18T19:42:07Z")
+        );
+        assert_eq!(parse_datetime("2026-12-18"), None);
+        assert_eq!(parse_date("2026-12-18T14:42"), None);
     }
 
     #[test]

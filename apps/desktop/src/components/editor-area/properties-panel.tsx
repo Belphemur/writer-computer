@@ -39,7 +39,8 @@ import { usePropertyTypesStore } from "@/stores/property-types-store";
 import { AddPropertyRow } from "./add-property-row";
 import { BodyTags } from "./body-tags";
 import { PropertyTypeControl } from "./property-type-control";
-import { Chevron, PinRowButton, RemoveRowButton, ROW } from "./property-chip";
+import { Chevron, KEY_COLUMN, PinRowButton, RemoveRowButton, ROW } from "./property-chip";
+import { isStampKey, isStampRow } from "@/lib/note-timestamps";
 import { PinnedChips } from "./pinned-chips";
 import { isPinnable, isPinned, orderRows, pinnedRows } from "./pinned-properties";
 import { PropertyKey, PropertyValue, type PropertyActions } from "./property-value";
@@ -128,6 +129,8 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   /** Record the type vault-wide, and convert THIS note's value as one frontmatter update (one undo
    *  step). A value that cannot be converted is left as it is and shows as not fitting the type. */
   const changeType = async (row: PropertyRow, to: PropertyType) => {
+    // Writer's own timestamps stay datetime
+    if (isStampKey(row.key)) return;
     // plain text becomes a link only when it resolves by file name (the one async step)
     const linkNames =
       to === "relationships"
@@ -243,18 +246,32 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                 {orderRows(rows, typeInfo).map((row) => {
                   const { type, mixed } = typeOf(row);
                   const fits = rowFitsType(row, type);
+                  // Writer's own timestamps (a key that holds a date): no type, no rename, no remove, no editor
+                  const owned = isStampRow(row);
                   return (
                     <li key={row.key} className={ROW}>
                       <span className="-mr-2.5 flex self-center">
-                        <PropertyTypeControl
-                          name={row.key}
-                          type={type}
-                          fits={fits}
-                          mismatched={mixed}
-                          onChange={(t) => void changeType(row, t)}
-                        />
+                        {owned ? (
+                          <span aria-hidden="true" className="h-5 w-5 shrink-0" />
+                        ) : (
+                          <PropertyTypeControl
+                            name={row.key}
+                            type={type}
+                            fits={fits}
+                            mismatched={mixed}
+                            onChange={(t) => void changeType(row, t)}
+                          />
+                        )}
                       </span>
-                      <PropertyKey row={row} actions={actions} />
+                      {owned ? (
+                        <span
+                          className={`${KEY_COLUMN} -mx-1 truncate px-1 text-[13px] leading-[1.4] text-[var(--text-muted)]`}
+                        >
+                          {row.key}
+                        </span>
+                      ) : (
+                        <PropertyKey row={row} actions={actions} />
+                      )}
                       <PropertyValue
                         row={row}
                         actions={actions}
@@ -280,10 +297,14 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                           onToggle={() => void togglePin(row)}
                         />
                       )}
-                      <RemoveRowButton
-                        label={`Remove property ${row.key}`}
-                        onRemove={() => actions.remove(row.key)}
-                      />
+                      {owned ? (
+                        <span aria-hidden="true" className="h-5 w-5 shrink-0" />
+                      ) : (
+                        <RemoveRowButton
+                          label={`Remove property ${row.key}`}
+                          onRemove={() => actions.remove(row.key)}
+                        />
+                      )}
                     </li>
                   );
                 })}

@@ -52,3 +52,7 @@ Order of precedence:
 - Recent timestamps render as relative time and update over time without rerender thrash.
 - Frontmatter `updated` overrides filesystem `mtime` when present.
 - No new heavy dependency for date formatting (use `Intl.RelativeTimeFormat`).
+
+## Amendment 2026-12-18
+
+Writer now owns `created_at` and `updated_at` on every note ([note-timestamps-spec](note-timestamps-spec.md), [ADR 2026-12-18](../docs/decisions/2026-12-18-have-writer-own-created-at-and-updated-at-on-every-note-stored-in-utc-and-read-in-the-devices-time-zone.md)). They replace the `created` / `updated` keys at the top of "Data Source Rules": the order is `updated_at` / `created_at` (UTC instants, a legacy date-only value is the start of that local day), then the file's birth time and mtime. Absolute dates are shown in the device's time zone through the one formatter, `formatStoredDate` in `src/lib/stored-date.ts`. This line is still not built; the index already holds the normalised instants (`files.created_at`, `files.updated_at`).

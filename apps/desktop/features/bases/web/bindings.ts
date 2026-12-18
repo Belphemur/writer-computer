@@ -22,16 +22,16 @@ export const commands = {
 	 * type) for the formula editor's completion. Pure; the frontend caches it.
 	 */
 	baseFunctions: (options?: InvokeOptions) => __TAURI_INVOKE<FunctionInfo[]>("plugin:bases|base_functions", undefined, options),
-	baseQuery: (path: string, view: string | null, thisPath: string | null, nowOffsetMinutes: number | null, options?: InvokeOptions) => __TAURI_INVOKE<BaseQueryResult>("plugin:bases|base_query", { path, view, thisPath, nowOffsetMinutes }, options),
+	baseQuery: (path: string, view: string | null, thisPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BaseQueryResult>("plugin:bases|base_query", { path, view, thisPath }, options),
 	/** Unsaved or embedded ```base blocks: the text is the document. */
-	baseQueryText: (text: string, view: string | null, thisPath: string | null, nowOffsetMinutes: number | null, options?: InvokeOptions) => __TAURI_INVOKE<BaseQueryResult>("plugin:bases|base_query_text", { text, view, thisPath, nowOffsetMinutes }, options),
+	baseQueryText: (text: string, view: string | null, thisPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BaseQueryResult>("plugin:bases|base_query_text", { text, view, thisPath }, options),
 	/**
 	 * Evaluate one expression with `thisPath` as the current row and `this`
 	 * (plugin `getEvaluatedFormula`). `text` is the `.base` source whose
 	 * `formulas` the expression may reference. Returns the tagged value (`Cell`
 	 * shape); an evaluation failure is a value of type `error`.
 	 */
-	baseEval: (expression: string, thisPath: string, nowOffsetMinutes: number | null, text: string | null, options?: InvokeOptions) => __TAURI_INVOKE<CellWire>("plugin:bases|base_eval", { expression, thisPath, nowOffsetMinutes, text }, options),
+	baseEval: (expression: string, thisPath: string, text: string | null, options?: InvokeOptions) => __TAURI_INVOKE<CellWire>("plugin:bases|base_eval", { expression, thisPath, text }, options),
 	noteProperties: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<NoteProperties>("plugin:bases|note_properties", { path }, options),
 	notePropertySet: (path: string, name: string, value: AnyJson, valueType: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:bases|note_property_set", { path, name, value, valueType }, options),
 	notePropertyRemove: (path: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:bases|note_property_remove", { path, name }, options),
@@ -119,7 +119,10 @@ export type BaseRead = {
 export type CellValueWire = { type: "null" } | { type: "boolean"; value: boolean } | 
 /**  `null` for NaN and infinity (JSON has no such number). */
 { type: "number"; value?: number | null } | { type: "string"; value: string } | { type: "html"; value: string } | { type: "image"; value: string } | { type: "icon"; value: string } | 
-/**  An ISO string: `YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss...`. */
+/**
+ *  An ISO string: `YYYY-MM-DD`, or the local time with its offset in force,
+ *  `YYYY-MM-DDTHH:mm:ss[.SSS]+HH:mm`.
+ */
 { type: "date"; value: string; hasTime: boolean } | { type: "duration"; value: DurationWire } | { type: "list"; value: CellValueWire[] } | { type: "object"; value: { [key in string]: CellValueWire } } | { type: "link"; value: LinkWire } | 
 /**  A vault-relative path. */
 { type: "file"; value: string } | { type: "regexp"; value: RegexpWire } | { type: "error"; value: ErrorWire };

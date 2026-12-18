@@ -311,8 +311,8 @@ export function originalIndices(path: string, folded: readonly number[]): number
 export interface Recency {
   /** Last opened, unix ms. */
   openedMs?: number | null;
-  /** Last modified, unix ms (0 or missing: unknown). */
-  mtimeMs?: number | null;
+  /** The note's `updated_at` (else its file time), unix ms (0 or missing: unknown). */
+  updatedMs?: number | null;
 }
 
 function decay(ageMs: number, halfLifeDays: number): number {
@@ -322,8 +322,8 @@ function decay(ageMs: number, halfLifeDays: number): number {
 export function recencyBoost(nowMs: number, r: Recency): number {
   const opened = r.openedMs ? OPENED_WEIGHT * decay(nowMs - r.openedMs, OPENED_HALF_LIFE_DAYS) : 0;
   const modified =
-    r.mtimeMs && r.mtimeMs > 0
-      ? MODIFIED_WEIGHT * decay(nowMs - r.mtimeMs, MODIFIED_HALF_LIFE_DAYS)
+    r.updatedMs && r.updatedMs > 0
+      ? MODIFIED_WEIGHT * decay(nowMs - r.updatedMs, MODIFIED_HALF_LIFE_DAYS)
       : 0;
   return opened + modified;
 }
@@ -355,7 +355,7 @@ export interface RankOptions {
 
 /**
  * Rank candidates for `query`, best first, ties by path. An empty query lists
- * by recency: opened files newest first, then newest modified.
+ * by recency: opened files newest first, then newest updated.
  */
 export function rankCandidates<T>(
   candidates: readonly Candidate<T>[],
@@ -363,12 +363,12 @@ export function rankCandidates<T>(
   opts: RankOptions,
 ): { item: T; score: number }[] {
   const q = prepareQuery(query);
-  const out: { item: T; score: number; path: string; opened: number; mtime: number }[] = [];
+  const out: { item: T; score: number; path: string; opened: number; updated: number }[] = [];
   for (const c of candidates) {
     const opened = c.recency.openedMs ?? 0;
-    const mtime = c.recency.mtimeMs ?? 0;
+    const updated = c.recency.updatedMs ?? 0;
     if (q.length === 0) {
-      out.push({ item: c.item, score: 0, path: c.path, opened, mtime });
+      out.push({ item: c.item, score: 0, path: c.path, opened, updated });
       continue;
     }
     let m = matchPath(q, c.prepared ?? prepare(c.path));
@@ -378,12 +378,12 @@ export function rankCandidates<T>(
     }
     if (!m) continue;
     const boost = opts.recency ? recencyBoost(opts.nowMs, c.recency) : 0;
-    out.push({ item: c.item, score: combine(m.score, boost), path: c.path, opened, mtime });
+    out.push({ item: c.item, score: combine(m.score, boost), path: c.path, opened, updated });
   }
   const byPath = (a: { path: string }, b: { path: string }) =>
     a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
   if (q.length === 0) {
-    out.sort((a, b) => b.opened - a.opened || b.mtime - a.mtime || byPath(a, b));
+    out.sort((a, b) => b.opened - a.opened || b.updated - a.updated || byPath(a, b));
   } else {
     out.sort((a, b) => b.score - a.score || byPath(a, b));
   }

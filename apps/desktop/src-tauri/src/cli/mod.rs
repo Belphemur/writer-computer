@@ -117,8 +117,9 @@ pub struct Env {
     /// `WRITER_INDEX_DIR` or the platform default.
     pub app_data_dir: Option<PathBuf>,
     pub clipboard: Box<dyn Clipboard>,
-    /// Local UTC offset for `now()` in bases.
-    pub utc_offset_minutes: i32,
+    /// The local time zone (the operating system's) for `now()` and every date in bases; an error
+    /// when the system cannot tell it, which fails the commands that need it.
+    pub zone: Result<crate::local_time::Zone, crate::local_time::ZoneError>,
     /// Starts the app for `open --launch`.
     pub launcher: Box<dyn Launcher>,
     /// How long `open --launch` waits for the app it started to open its socket.
@@ -253,7 +254,7 @@ impl Env {
         Env {
             app_data_dir: None,
             clipboard: Box::new(SystemClipboard),
-            utc_offset_minutes: crate::local_time::utc_offset_minutes(),
+            zone: crate::local_time::Zone::system(),
             launcher: Box::new(crate::writer_cli::SystemLauncher),
             launch_wait: std::time::Duration::from_secs(20),
             read_stdin: system_stdin,
@@ -270,11 +271,21 @@ impl Env {
     pub fn for_tests(app_data: Option<PathBuf>) -> Env {
         Env {
             app_data_dir: app_data,
-            utc_offset_minutes: 0,
+            zone: Ok(crate::local_time::Zone::UTC),
             launch_wait: std::time::Duration::ZERO,
             read_stdin: || Ok(String::new()),
             ..Env::system()
         }
+    }
+
+    /// The local time zone, or the failure to read it.
+    pub fn zone(&self) -> Result<crate::local_time::Zone, CliError> {
+        self.zone.clone().map_err(|e| CliError::fail(e.to_string()))
+    }
+
+    /// The wall clock in the local time zone.
+    pub fn clock(&self) -> Result<crate::bases::context::SystemClock, CliError> {
+        Ok(crate::bases::context::SystemClock { zone: self.zone()? })
     }
 
     /// Do the handlers run inside the app ([`Runs::App`])?

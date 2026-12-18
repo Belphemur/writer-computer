@@ -116,6 +116,9 @@ pub struct Outgoing {
     /// through a replay, so a backend that tracks items by id (OpenCode) sees a re-send as the
     /// same item and a new message as a new one.
     pub start: Option<String>,
+    /// The secret notes this message carries (claimed from the chat when it was made): given back
+    /// to the chat when the message is dropped without being written.
+    pub notes: Vec<String>,
 }
 
 impl Outgoing {
@@ -125,6 +128,7 @@ impl Outgoing {
             files: Vec::new(),
             receipt: None,
             start: None,
+            notes: Vec::new(),
         }
     }
 }

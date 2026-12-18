@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ask } from "@tauri-apps/plugin-dialog";
+import { confirmAction, isDialogOpen } from "@/lib/tauri";
 import { Add01Icon, Alert02Icon, Cancel01Icon, GitBranchIcon } from "@hugeicons/core-free-icons";
 import {
   branchAgentChat,
@@ -27,12 +27,19 @@ import { RowMenu } from "@/components/row-menu";
 import { ProjectPathIcon } from "./project-icon";
 import { isWorking } from "@features/agent/web/lib/reduce";
 
+/** Closes the chat, after a confirmation when it is working. One confirmation per chat is ever
+ *  open (`confirmAction` answers a repeat `null`, and a repeat of any kind, even one that finds
+ *  the chat idle by now, does nothing while it is up: a click, a middle click or a shortcut), and
+ *  a yes closes once. The answer decides, whatever the chat's state became meanwhile. */
 export async function requestCloseChat(chatId: ChatId, busy: boolean) {
+  const key = `close-chat:${chatId}`;
+  if (isDialogOpen(key)) return;
   if (busy) {
-    const ok = await ask("This chat is still working. Stop it and close the chat?", {
-      title: "Close chat",
-      kind: "warning",
-    });
+    const ok = await confirmAction(
+      "This chat is still working. Stop it and close the chat?",
+      "Close chat",
+      key,
+    );
     if (!ok) return;
   }
   closeAgentChat(chatId);

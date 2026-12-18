@@ -4,6 +4,7 @@ pub mod app_start;
 pub mod archive;
 pub mod attachments;
 pub mod bases;
+pub mod bounded;
 pub mod cli;
 #[cfg(unix)]
 pub mod cli_install;
@@ -37,6 +38,7 @@ pub mod logging;
 mod macos;
 pub mod managed_skills;
 pub mod markdown_mask;
+pub mod note_stamp;
 pub mod open_target;
 pub mod platform;
 mod plugin_consent;

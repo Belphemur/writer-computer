@@ -50,11 +50,13 @@ SPECs/Agent/qa-typing-pass-2026-10-04/videos/
 !.agents/skills/writer-release/
 !.agents/skills/writer-cards/
 !.agents/skills/writer-pr-review/
+!.agents/skills/writer-dialogs/
 .claude/skills/*
 # Claude Code finds a skill only here: track the link for our always-apply one.
 !.claude/skills/engineering-philosophy
 !.claude/skills/writer-cards
 !.claude/skills/writer-pr-review
+!.claude/skills/writer-dialogs
 
 # OpenCode recorder work folders (raw captures hold unscrubbed local paths)
 oc-work/

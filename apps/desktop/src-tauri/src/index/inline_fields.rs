@@ -15,6 +15,7 @@
 
 use crate::bases::datetime;
 use crate::bases::value::Value;
+use crate::local_time::Zone;
 
 /// One field found in a line. Offsets are byte offsets into the scanned line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -589,35 +590,35 @@ pub fn parse_value(raw: &str) -> FieldValue {
     }
 }
 
-/// The Bases value of a parsed field. `offset` is the local UTC offset in minutes (dates with
+/// The Bases value of a parsed field. `zone` is the local time zone (dates with
 /// a zone are placed on the local wall clock like every date in the engine). Links and tags
 /// stay strings: the interpreter turns whole wikilinks into links when it reads them.
-pub fn to_value(v: &FieldValue, offset: i32) -> Value {
+pub fn to_value(v: &FieldValue, zone: Zone) -> Value {
     match v {
         FieldValue::Null => Value::Null,
         FieldValue::Bool(b) => Value::Bool(*b),
         FieldValue::Number(n) => Value::Number(*n),
         FieldValue::Text(s) | FieldValue::Link(s) | FieldValue::Tag(s) => Value::String(s.clone()),
-        FieldValue::Date(d) => match datetime::parse_date(d, offset) {
-            Some((ms, has_time)) => Value::date(ms, has_time),
+        FieldValue::Date(d) => match datetime::place_date(d, zone) {
+            Some(p) => Value::placed(p),
             None => Value::String(d.clone()),
         },
         FieldValue::Duration(d) => match datetime::parse_duration(d) {
             Some(d) => Value::Duration(d),
             None => Value::String(d.clone()),
         },
-        FieldValue::List(items) => Value::List(items.iter().map(|i| to_value(i, offset)).collect()),
+        FieldValue::List(items) => Value::List(items.iter().map(|i| to_value(i, zone)).collect()),
     }
 }
 
 /// A stored row's value: [`parse_value`] then [`to_value`].
-pub fn raw_to_value(raw: &str, offset: i32) -> Value {
-    to_value(&parse_value(raw), offset)
+pub fn raw_to_value(raw: &str, zone: Zone) -> Value {
+    to_value(&parse_value(raw), zone)
 }
 
 /// The fields of one note as `(key, value)` pairs ready for a row: the raw key and, when it
 /// differs, the canonical key (Dataview exposes both); a repeated key becomes a list.
-pub fn merge_fields(rows: &[(String, String, String)], offset: i32) -> Vec<(String, Value)> {
+pub fn merge_fields(rows: &[(String, String, String)], zone: Zone) -> Vec<(String, Value)> {
     let mut out: Vec<(String, Value)> = Vec::new();
     let mut put = |key: &str, v: Value| match out.iter_mut().find(|(k, _)| k == key) {
         Some((_, existing)) => {
@@ -633,7 +634,7 @@ pub fn merge_fields(rows: &[(String, String, String)], offset: i32) -> Vec<(Stri
         None => out.push((key.to_string(), v)),
     };
     for (key, canonical, raw) in rows {
-        let v = raw_to_value(raw, offset);
+        let v = raw_to_value(raw, zone);
         put(key, v.clone());
         if canonical != key && !canonical.is_empty() {
             put(canonical, v);
@@ -708,11 +709,17 @@ mod tests {
 
     #[test]
     fn values_become_engine_values() {
-        assert_eq!(raw_to_value("12", 0), Value::Number(12.0));
-        assert!(matches!(raw_to_value("2024-03-05", 0), Value::Date(_)));
-        assert!(matches!(raw_to_value("2 days", 0), Value::Duration(_)));
+        assert_eq!(raw_to_value("12", Zone::UTC), Value::Number(12.0));
+        assert!(matches!(
+            raw_to_value("2024-03-05", Zone::UTC),
+            Value::Date(_)
+        ));
+        assert!(matches!(
+            raw_to_value("2 days", Zone::UTC),
+            Value::Duration(_)
+        ));
         assert_eq!(
-            raw_to_value("[[Plan]], 2", 0),
+            raw_to_value("[[Plan]], 2", Zone::UTC),
             Value::List(vec![Value::str("[[Plan]]"), Value::Number(2.0)])
         );
     }
@@ -731,7 +738,7 @@ mod tests {
                 "2".to_string(),
             ),
         ];
-        let merged = merge_fields(&rows, 0);
+        let merged = merge_fields(&rows, Zone::UTC);
         let find = |k: &str| merged.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let want = Value::List(vec![Value::Number(1.0), Value::Number(2.0)]);
         assert_eq!(find("Due Date"), Some(want.clone()));

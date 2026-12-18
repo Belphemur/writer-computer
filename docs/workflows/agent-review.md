@@ -79,6 +79,8 @@ If there are no findings, explicitly say so and list residual risks/testing gaps
 
 ## Quality Checklist
 
+- [ ] `.agents/skills/engineering-philosophy/SKILL.md` was read for this change and holds: DRY first (no copied logic, one source of truth, shared data for Rust and TypeScript twins), then SOLID, then KISS; where two pulled apart, the report says which won and why
+
 - Derived state over new state variables where possible.
 - Spec compliance: all design constraints must be met as specified, not approximated, without very good reason. If not following spec exactly, explain why in the commit message.
 - Correct ownership: components display state, stores own state, Rust owns filesystem.

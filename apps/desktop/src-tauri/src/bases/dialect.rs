@@ -580,10 +580,11 @@ pub fn luxon_to_moment(fmt: &str) -> String {
 
 fn f_dateformat(i: &Interp, a: &[Value]) -> Res {
     match (&a[0], &a[1]) {
-        (Value::Date(d), Value::String(f)) => Ok(Value::String(datetime::format_date(
+        (Value::Date(d), Value::String(f)) => Ok(Value::String(datetime::format_date_at(
             d.ms,
+            d.utc_ms,
             &luxon_to_moment(f),
-            i.offset(),
+            i.zone(),
         ))),
         (Value::Null, _) => Ok(Value::Null),
         (v, _) => type_err(format!(
