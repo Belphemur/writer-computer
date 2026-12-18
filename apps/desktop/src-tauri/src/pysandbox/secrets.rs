@@ -462,7 +462,10 @@ fn forms(value: &str) -> Vec<Form> {
     out
 }
 
-fn percent(bytes: &[u8], keep_slash: bool, plus: bool, upper: bool) -> String {
+/// `bytes` percent-encoded but for the unreserved characters (and `/` with `keep_slash`, a space as
+/// `+` with `plus`): the one percent-encoder of core, for the secret's URL forms and the temp tools'
+/// resource names.
+pub fn percent(bytes: &[u8], keep_slash: bool, plus: bool, upper: bool) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for &b in bytes {
         if b.is_ascii_alphanumeric()

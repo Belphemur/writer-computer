@@ -175,6 +175,9 @@ pub struct TempRoot {
     ended: Arc<AtomicBool>,
     /// How many runs of the chat are in flight ([`TempRoot::begin_run`]), shared by every copy.
     live: Arc<AtomicUsize>,
+    /// How many of those hold a secret ([`TempRoot::begin_secret_run`]), shared by every copy: until
+    /// the scan of the folder for the value has run, a file may hold it, or a name be it.
+    secret_runs: Arc<AtomicUsize>,
     /// A process of a run could not be ended with the run ([`TempRoot::taint`]): the folder may
     /// change under anyone who checked it, so the rule says no until the chat ends.
     tainted: Arc<AtomicBool>,
@@ -198,6 +201,7 @@ impl TempRoot {
             id: identity(&meta),
             ended: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicUsize::new(0)),
+            secret_runs: Arc::new(AtomicUsize::new(0)),
             tainted: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -211,27 +215,14 @@ impl TempRoot {
     /// directory that was made ([`Self::intact`], then the descriptor's own device and inode
     /// against the recorded ones), so a folder swapped between the look and the open is refused.
     pub fn open_dir(&self) -> Option<std::os::fd::OwnedFd> {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        use std::os::unix::ffi::OsStrExt;
+        use std::os::fd::AsRawFd;
         if !self.intact() {
             return None;
         }
-        let c = std::ffi::CString::new(self.dir.as_os_str().as_bytes()).ok()?;
-        // SAFETY: a NUL-terminated path we own
-        let fd = unsafe {
-            libc::open(
-                c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return None;
-        }
-        // SAFETY: a descriptor just opened and owned here
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let owned = super::nofollow::open_dir_path(&self.dir).ok()?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a stat buffer we own, a descriptor that is open
-        let same = unsafe { libc::fstat(fd, &mut st) } == 0
+        let same = unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } == 0
             && self
                 .id
                 .is_none_or(|(dev, ino)| st.st_dev as u64 == dev && st.st_ino as u64 == ino);
@@ -262,6 +253,22 @@ impl TempRoot {
     pub fn begin_run(&self) -> RunGuard {
         self.live.fetch_add(1, Ordering::SeqCst);
         RunGuard(self.clone())
+    }
+
+    /// A run that was given a secret begins: until the guard drops, which is after the scan of the
+    /// folder for the value (`run.rs` holds it over the whole run, so it drops on every path),
+    /// the folder is closed to the agent's reads ([`secret_exposed`](Self::secret_exposed)).
+    pub fn begin_secret_run(&self) -> SecretRunGuard {
+        self.secret_runs.fetch_add(1, Ordering::SeqCst);
+        SecretRunGuard(Arc::clone(&self.secret_runs))
+    }
+
+    /// May the folder hold a secret's value, or a name made of it, that no scan has seen: a run
+    /// that was given one is in flight, or a process of one outlived its run ([`taint`](Self::taint))
+    /// and may write after the scan? The agent's reads of the folder refuse while it is true
+    /// (`chat_tmp_files`).
+    pub fn secret_exposed(&self) -> bool {
+        self.secret_runs.load(Ordering::SeqCst) > 0 || self.tainted()
     }
 
     /// A process of a run of this chat outlived the run and could not be ended (`process_run`'s
@@ -303,7 +310,9 @@ impl TempRoot {
     /// its name still refers to the file that was read (`Entry::unlink_if_same`), and when the walk
     /// could not look at everything (the entry bound, a folder it cannot open, a removal that
     /// failed) the folder's whole contents are cleared (`stage::clear_contents`, which opens locked
-    /// folders), [`SecretScan::cleared`].
+    /// folders), [`SecretScan::cleared`]. An entry of any kind whose NAME holds a form of the value
+    /// goes too (a script can name a file or folder by the value, and the agent's listing prints
+    /// names): a folder by clearing the whole folder.
     pub fn remove_files_with_secrets(
         &self,
         since: std::time::SystemTime,
@@ -329,8 +338,15 @@ impl TempRoot {
         }
         let mut failed = false;
         let end = walk(&self.dir, max_entries, &mut |e| {
-            if e.is_file() && e.changed() >= since {
-                let removed = match file_holds(e, overlap, holds) {
+            if e.changed() < since {
+                return ControlFlow::Continue(());
+            }
+            // a name made of the value (`temp_list` prints names) goes whatever the entry is; a
+            // folder is not unlinked here, the folder is cleared with the rest (below)
+            let removed = if holds(name_of(e)) {
+                Some(!e.is_dir() && e.unlink())
+            } else if e.is_file() {
+                match file_holds(e, overlap, holds) {
                     Holds::No => None,
                     // not known clean: whatever the name holds now goes
                     Holds::Unreadable => Some(e.unlink()),
@@ -338,12 +354,14 @@ impl TempRoot {
                     // renamed it away and put another under the name (the folder is shared) must
                     // not keep the secret; a swap is a failure, which clears the folder
                     Holds::Yes(file) => Some(e.unlink_if_same(&file)),
-                };
-                match removed {
-                    Some(true) => scan.removed += 1,
-                    Some(false) => failed = true,
-                    None => {}
                 }
+            } else {
+                None
+            };
+            match removed {
+                Some(true) => scan.removed += 1,
+                Some(false) => failed = true,
+                None => {}
             }
             ControlFlow::Continue(())
         });
@@ -381,11 +399,16 @@ impl TempRoot {
     /// Is there room in the folder for a run? See [`check_room`]; the folder must be
     /// [`intact`](Self::intact) first, else the run is refused with a line saying so.
     pub fn check_room(&self) -> Result<Room, String> {
+        self.check_room_within(CAP_BYTES, MAX_ENTRIES)
+    }
+
+    /// [`Self::check_room`] with its bounds given (tests use small ones).
+    pub(super) fn check_room_within(&self, cap: u64, max_entries: usize) -> Result<Room, String> {
         if !self.intact() {
             return Err(REPLACED.into());
         }
         self.unlock_root();
-        check_room(&self.dir)
+        check_room_within(&self.dir, cap, max_entries)
     }
 }
 
@@ -395,6 +418,15 @@ pub struct Used {
     pub bytes: u64,
     /// The look saw every entry.
     pub complete: bool,
+}
+
+/// A run of the chat that was given a secret, in flight ([`TempRoot::begin_secret_run`]).
+pub struct SecretRunGuard(Arc<AtomicUsize>);
+
+impl Drop for SecretRunGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A run of the chat in flight ([`TempRoot::begin_run`]).
@@ -415,10 +447,21 @@ pub const REPLACED: &str =
 /// What [`TempRoot::remove_files_with_secrets`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SecretScan {
-    /// Files removed (they held a secret's value, or could not be read to say they did not).
+    /// Entries removed (a file that held a secret's value or could not be read to say it did not,
+    /// or an entry named by it).
     pub removed: usize,
     /// The folder could not be looked at whole, so its contents were all cleared.
     pub cleared: bool,
+}
+
+/// The bytes of an entry's own name (not its path).
+fn name_of<'a>(entry: &'a Entry<'_>) -> &'a [u8] {
+    use std::os::unix::ffi::OsStrExt;
+    entry
+        .path
+        .file_name()
+        .map(OsStrExt::as_bytes)
+        .unwrap_or_default()
 }
 
 /// What a look into one file found.

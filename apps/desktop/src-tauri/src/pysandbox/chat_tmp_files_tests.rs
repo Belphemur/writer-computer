@@ -51,6 +51,9 @@ fn a_written_file_is_read_back_and_a_leading_tmpdir_is_the_same_path() {
         "out/deep/a.csv",
         "$TMPDIR/out/deep/a.csv",
         "./out//deep/a.csv",
+        // doubled slashes after the prefix read like those in the middle of a path
+        "$TMPDIR//out/deep/a.csv",
+        "$TMPDIR///out//deep/a.csv",
     ] {
         assert_eq!(
             text(read(t.root(), given, None, None).unwrap()).text,
@@ -196,9 +199,11 @@ fn text_pages_at_a_character_boundary_with_the_total_and_the_next_offset() {
     loop {
         let page = text(read(t.root(), "big.txt", Some(offset), None).unwrap());
         // always a whole number of characters, at most a page, the size said every time
-        assert!(page.text.len() <= MAX_TEXT_BYTES, "{}", page.text.len());
+        // with no limit a page is the default one, a third of the most
+        assert!(page.text.len() <= DEFAULT_TEXT_BYTES, "{}", page.text.len());
         assert_eq!(page.total, body.len() as u64);
         assert_eq!(page.offset, offset);
+        assert_eq!(page.end, offset + page.text.len() as u64);
         got.push_str(&page.text);
         pages += 1;
         match page.next {
@@ -211,6 +216,9 @@ fn text_pages_at_a_character_boundary_with_the_total_and_the_next_offset() {
     }
     assert_eq!(got, body);
     assert!(pages >= 3);
+    // `limit` may still ask for a page as large as the most, and no larger
+    let page = text(read(t.root(), "big.txt", None, Some(MAX_TEXT_BYTES as u64)).unwrap());
+    assert!(page.text.len() > DEFAULT_TEXT_BYTES && page.text.len() <= MAX_TEXT_BYTES);
     // a small limit still moves forward, a character at a time at the least
     let page = text(read(t.root(), "big.txt", Some(0), Some(1)).unwrap());
     assert!(!page.text.is_empty() && page.text.len() <= MIN_PAGE_BYTES);
@@ -281,6 +289,41 @@ fn an_image_and_other_binary_come_whole_with_the_type_sniffed_from_the_bytes() {
 }
 
 #[test]
+fn an_image_is_capped_by_its_base64_size_at_five_mib_and_other_binary_by_its_own_bytes() {
+    let (_d, t) = storage();
+    let png = |len: u64| {
+        let mut b = vec![0u8; len as usize];
+        b[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        b
+    };
+    // the model API takes an image up to 5 MiB as base64, which is 3.75 MiB of bytes
+    assert_eq!(MAX_IMAGE_BYTES, 15 * (1 << 18));
+    assert_eq!(MAX_IMAGE_BYTES.div_ceil(3) * 4, MAX_BINARY_BYTES);
+    fs::write(t.path().join("ok.png"), png(MAX_IMAGE_BYTES)).unwrap();
+    assert!(matches!(
+        read(t.root(), "ok.png", None, None).unwrap(),
+        Read::Image { bytes, .. } if bytes.len() as u64 == MAX_IMAGE_BYTES
+    ));
+    fs::write(t.path().join("big.png"), png(MAX_IMAGE_BYTES + 1)).unwrap();
+    let why = refused(read(t.root(), "big.png", None, None));
+    assert!(
+        why.contains(&(MAX_IMAGE_BYTES + 1).to_string())
+            && why.contains("image/png")
+            && why.contains("cut or convert"),
+        "{why}"
+    );
+    // a binary that is no image keeps the 5 MiB of raw bytes: the same size passes
+    let mut pdf = vec![0u8; (MAX_IMAGE_BYTES + 1) as usize];
+    pdf[..5].copy_from_slice(b"%PDF-");
+    pdf[5] = 0;
+    fs::write(t.path().join("doc.pdf"), &pdf).unwrap();
+    assert!(matches!(
+        read(t.root(), "doc.pdf", None, None).unwrap(),
+        Read::Binary { ref mime, .. } if mime == "application/pdf"
+    ));
+}
+
+#[test]
 fn a_binary_over_five_mib_is_refused_with_its_size_and_type_and_a_write_over_it_too() {
     let (_d, t) = storage();
     let mut big = vec![0u8; MAX_BINARY_BYTES as usize + 1];
@@ -341,15 +384,53 @@ fn a_listing_shows_a_level_with_sizes_kinds_times_and_counts_the_rest() {
 }
 
 #[test]
-fn a_write_looks_at_the_storages_room_first_so_a_refused_folder_writes_nothing() {
+fn a_write_looks_at_the_storages_room_first_so_a_full_folder_writes_nothing() {
     let (_d, t) = storage();
-    t.end();
-    assert_eq!(refused(write(t.root(), "a", b"a")), chat_tmp::REPLACED);
-    // the full-folder line a run gets says `$TMPDIR` and no path
-    let (_d2, full) = storage();
-    fs::write(full.path().join("f"), vec![1u8; 4096]).unwrap();
-    let line = chat_tmp::check_room_within(full.path(), 1, 100).unwrap_err();
-    assert!(line.contains("$TMPDIR") && !line.contains(full.path().to_str().unwrap()));
+    write(t.root(), "kept.bin", &vec![1u8; 40 << 10]).unwrap();
+    // over a tiny cap: refused with the full-folder line a run gets, and nothing is written
+    let line = refused(write_within(t.root(), "more.bin", b"x", 32 << 10));
+    assert!(line.contains("$TMPDIR"), "{line}");
+    assert!(!line.contains(t.path().to_str().unwrap()), "{line}");
+    let names: Vec<String> = fs::read_dir(t.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["kept.bin"], "no file and no half-written temp file");
+    // the same write passes at the real cap, so the cap is what refused it
+    write_within(t.root(), "more.bin", b"x", chat_tmp::CAP_BYTES).unwrap();
+    // an ended chat or a replaced folder is refused before any room is looked at
+    let (_d2, gone) = storage();
+    gone.end();
+    assert_eq!(refused(write(gone.root(), "a", b"a")), chat_tmp::REPLACED);
+}
+
+/// A secret's value reaches the shared folder through a run that was given it, and the scan that
+/// removes it runs when the run ends: until then, and after a run that left a process behind,
+/// the agent's `list` and `read` are refused (a write returns nothing of the folder, so it is not).
+#[test]
+fn list_and_read_are_refused_while_a_run_with_a_secret_is_in_flight_or_the_folder_is_tainted() {
+    let (_d, t) = storage();
+    write(t.root(), "a.txt", b"fine").unwrap();
+    {
+        let _run = t.root().begin_secret_run();
+        let _second = t.root().begin_secret_run();
+        assert_eq!(refused(list(t.root(), "")), SECRET_RUN);
+        assert_eq!(refused(read(t.root(), "a.txt", None, None)), SECRET_RUN);
+        assert!(!SECRET_RUN.contains('\n'));
+        // a write answers nothing of the folder, and goes on
+        write(t.root(), "b.txt", b"also fine").unwrap();
+    }
+    // both runs ended: the count is back to zero, reads work
+    assert_eq!(
+        text(read(t.root(), "a.txt", None, None).unwrap()).text,
+        "fine"
+    );
+    assert_eq!(list(t.root(), "").unwrap().items.len(), 2);
+    // a process of a run that could not be ended may write after any scan: closed until the chat ends
+    t.root().taint();
+    assert_eq!(refused(list(t.root(), "")), SECRET_RUN);
+    assert_eq!(refused(read(t.root(), "a.txt", None, None)), SECRET_RUN);
+    write(t.root(), "c.txt", b"x").unwrap();
 }
 
 #[test]

@@ -44,6 +44,7 @@ mod skill;
 mod stage;
 pub use layer::RootChanges;
 pub use stage::{inputs_digest, sandbox_visible};
+mod nofollow;
 mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;

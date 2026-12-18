@@ -52,11 +52,11 @@ This supersedes section 3 ("For the agent") of ADR 2026-12-17. Sections 1, 2 and
 
 Three tools, described once in the command registry, so each is also a `writer` CLI command and a readable row in the chat:
 
-| Tool | Arguments | Result |
-| --- | --- | --- |
-| `temp_list` | `path` (optional sub-folder) | names, sizes, kinds (file or folder), modified times, of that level; the total used and the cap |
-| `temp_read` | `path`, optional `offset` and `limit` | the file as it is (see below) |
-| `temp_write` | `path`, and `text` or `base64` | the file written (created or replaced), its size |
+| Tool         | Arguments                             | Result                                                                                          |
+| ------------ | ------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `temp_list`  | `path` (optional sub-folder)          | names, sizes, kinds (file or folder), modified times, of that level; the total used and the cap |
+| `temp_read`  | `path`, optional `offset` and `limit` | the file as it is (see below)                                                                   |
+| `temp_write` | `path`, and `text` or `base64`        | the file written (created or replaced), its size                                                |
 
 - **The chat is the caller, never an argument.** The tool resolves `ChatHandle::temp_root()` of the chat the call runs as. No tool takes a chat id, a root or an absolute path. A call that runs as no chat (the `writer` CLI in a terminal, an outside MCP client) is refused in one line: there is no chat temp storage here.
 - **`path` is relative to the storage.** Refused, in one line each: an absolute path, a `..` component, an empty name, a path through a symbolic link, a file with more than one hard link (the sandbox rule of ADR 2026-12-17 already hides those from runs), a special file. Resolution opens each component without following links, so a link planted by a script cannot lead a tool out. Parent folders of a written file are made.
@@ -73,13 +73,13 @@ Three tools, described once in the command registry, so each is also a `writer` 
 
 ### 3. Where the code lives
 
-| Fact | Its one home |
-| --- | --- |
-| The storage: place, life, cap, sweep | `pysandbox/chat_tmp.rs` (unchanged) |
-| Safe resolution of a relative path inside it, read and write | one new Tauri-free module beside it (`pysandbox/chat_tmp_files.rs`): `list`, `read`, `write`, each taking a `TempRoot` and a relative path |
-| The three tools' names, arguments, texts | the command registry, contributed once through the `Feature` trait by the feature that owns the runs' shared pieces; live while `python` or `skills` is live |
-| Which chat a call is | `ChatHandle` (unchanged) |
-| The sentence the agent is told | `chat_tmp::SENTENCE` (reworded) |
+| Fact                                                         | Its one home                                                                                                                                                 |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The storage: place, life, cap, sweep                         | `pysandbox/chat_tmp.rs` (unchanged)                                                                                                                          |
+| Safe resolution of a relative path inside it, read and write | one new Tauri-free module beside it (`pysandbox/chat_tmp_files.rs`): `list`, `read`, `write`, each taking a `TempRoot` and a relative path                   |
+| The three tools' names, arguments, texts                     | the command registry, contributed once through the `Feature` trait by the feature that owns the runs' shared pieces; live while `python` or `skills` is live |
+| Which chat a call is                                         | `ChatHandle` (unchanged)                                                                                                                                     |
+| The sentence the agent is told                               | `chat_tmp::SENTENCE` (reworded)                                                                                                                              |
 
 No backend-specific code: Claude gets the tools in-process, OpenCode through `writer mcp`, both from the registry.
 
@@ -122,3 +122,12 @@ No backend-specific code: Claude gets the tools in-process, OpenCode through `wr
 - Decided in auto mode, review: the tools accept a leading `$TMPDIR/`; the bounds (256 KiB text, 5 MiB binary and write, 1,000 entries), no delete tool, refusing a call that runs as no chat.
 - The vault's shell gate allowing `sort --files0-from`, `md5sum -c` and `strings @list` (found by the stopped lane's review, older than it) is tracked in `TODOS.md` on its own.
 - Approved by the maintainer on 2026-12-18.
+- 2026-12-18, as built and after its review (decided in auto mode, review):
+  - **Bounds.** A text read returns 64 KiB by default and up to 192 KiB with `limit` (Writer's tool result cap is 200 KiB, and a default page has to fit a backend's own limit for a tool result). An image is capped at 3.75 MiB (5 MiB once in base64, the model API's limit); other binary at 5 MiB. A write over the socket route is bounded by its 1 MiB line; the tool's text says so.
+  - **Secrets.** While a run that was given a secret is in flight, or the folder is marked by a sweep that could not end a process, `temp_list` and `temp_read` are refused in one line: the scan that removes files holding a secret's value has not run yet, or can no longer be trusted. The scan also removes an entry named by a secret's value.
+  - **Owner.** The tools belong to the `agent` feature and are live while it is; they name no other feature.
+  - **The Writer block carries no sentence**: the tools' descriptions, `files=` and the two skills say it.
+  - **The base branch never gave the path to the agent** (no working-folder entry, no rule): the "remove" step of the plan was already true; only the texts changed.
+- Open, for the maintainer:
+  - **OpenCode gets text only.** Its tool results carry text and file links, no inline bytes, so an image or other binary file comes back there as one line with its type and size; Claude gets the image and the bytes. Carrying them needs a probe of what OpenCode accepts.
+  - **A full folder (2 GiB) can only be emptied by closing the chat**: there is no delete tool and a run is refused at the cap.

@@ -12,17 +12,24 @@
 //! `$TMPDIR/` is dropped (a run's result shows the folder as `$TMPDIR`).
 
 use super::chat_tmp::{self, TempRoot, Used, TMPDIR_NAME};
-use super::tree_walk;
-use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use super::{nofollow, tree_walk};
+use std::ffi::CStr;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
 
-/// The most of a text file one call gives back, in bytes (cut at a character boundary). Under the
-/// 200 KiB a tool's result is cut at (`cli::mcp::MAX_RESULT_BYTES`, with room for the lines that
-/// say where the page is), so a page is never cut a second time by the route.
+/// The most of a text file one call gives back, in bytes (cut at a character boundary), when
+/// `limit` asks for it. Under the 200 KiB a tool's result is cut at (`cli::mcp::MAX_RESULT_BYTES`,
+/// with room for the lines that say where the page is), so a page is never cut a second time by
+/// the route.
 pub const MAX_TEXT_BYTES: usize = 192 * 1024;
-/// The most of an image or other binary file one call gives back, and the most a write takes.
+/// A page when `limit` is not given: a full page is about 50k tokens, which can pass a tool
+/// result's default cap in the backend (Claude Code's), so the default is a third of it.
+pub const DEFAULT_TEXT_BYTES: usize = 64 * 1024;
+/// The most of any other binary file one call gives back, and the most a write takes.
 pub const MAX_BINARY_BYTES: u64 = 5 << 20;
+/// The most of an image one call gives back: the model API refuses an image over 5 MiB as base64
+/// (which is 4 bytes for 3), and one it refuses would fail every later turn of the chat.
+pub const MAX_IMAGE_BYTES: u64 = MAX_BINARY_BYTES / 4 * 3;
 /// The most entries of one folder a listing shows; the rest is counted.
 pub const MAX_LISTED: usize = 1000;
 /// The most names of one folder a listing reads to count the rest.
@@ -35,6 +42,12 @@ const SNIFF_BYTES: usize = 8192;
 /// The line a call that runs as no chat is refused with (the `writer` command in a terminal, an
 /// outside client): the storage is a chat's.
 pub const NO_CHAT: &str = "there is no chat temp storage here: it belongs to a Writer chat";
+
+/// The line `list` and `read` are refused with while a run that holds a secret is in flight, or
+/// after one left a process that may still write: until the scan of the folder for the secret has
+/// run (`TempRoot::remove_files_with_secrets`) a file may hold its value, and a name may be it.
+/// `write` is not refused: it returns nothing of the storage, only its own size.
+pub const SECRET_RUN: &str = "the temp storage cannot be read while a run that was given a secret is in flight, or after one left a process running: try again when the run ends";
 
 /// What kind of entry a listing line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +99,9 @@ pub struct Page {
     pub text: String,
     /// Where the page starts (at a character boundary, at or after the offset asked for).
     pub offset: u64,
+    /// Where the page ends: the byte after its last (what the text takes in the file, which is
+    /// not the length of `text` where a byte was not valid UTF-8).
+    pub end: u64,
     /// The file's size.
     pub total: u64,
     /// Where the next page starts; `None` when this one reaches the end.
@@ -120,8 +136,9 @@ pub struct Written {
 /// absolute path, a `..`, a NUL or (unless `folder`, where the storage's own root is meant) an
 /// empty name refused.
 fn parts(path: &str, folder: bool) -> Result<Vec<&str>, String> {
+    // after the `$TMPDIR/` the doubled slashes are skipped, as in the middle of a path
     let rest = match path.strip_prefix(&format!("{TMPDIR_NAME}/")) {
-        Some(rest) => rest,
+        Some(rest) => rest.trim_start_matches('/'),
         None if path == TMPDIR_NAME => "",
         None => path,
     };
@@ -153,14 +170,6 @@ pub fn relative(path: &str) -> Option<String> {
     parts(path, true).ok().map(|p| p.join("/"))
 }
 
-fn cstring(name: &str) -> Result<CString, String> {
-    CString::new(name).map_err(|_| "the path holds a NUL character".to_string())
-}
-
-fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
 /// What a failed open said, in one line (never the path).
 fn why(code: i32, what: &str) -> String {
     match code {
@@ -179,66 +188,6 @@ fn why(code: i32, what: &str) -> String {
 fn open_root(root: &TempRoot) -> Result<OwnedFd, String> {
     root.open_dir()
         .ok_or_else(|| chat_tmp::REPLACED.to_string())
-}
-
-fn open_at(
-    dir: RawFd,
-    name: &CStr,
-    flags: libc::c_int,
-    mode: libc::mode_t,
-) -> Result<OwnedFd, i32> {
-    // SAFETY: a name we own, relative to a descriptor that is open
-    let fd = unsafe {
-        libc::openat(
-            dir,
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            libc::c_uint::from(mode),
-        )
-    };
-    if fd < 0 {
-        return Err(errno());
-    }
-    // SAFETY: a descriptor just opened and owned here
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// The folder `parts` below `from`, each step opened without following a link. With `make`, a
-/// folder that is not there is made (owner-only), as a write needs.
-fn open_folder(from: &OwnedFd, parts: &[&str], make: bool) -> Result<OwnedFd, String> {
-    let mut at = open_at(
-        from.as_raw_fd(),
-        c".",
-        libc::O_RDONLY | libc::O_DIRECTORY,
-        0,
-    )
-    .map_err(|e| why(e, "folder"))?;
-    for part in parts {
-        let name = cstring(part)?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-        at = match open_at(at.as_raw_fd(), &name, flags, 0) {
-            Ok(next) => next,
-            Err(libc::ENOENT) if make => {
-                // SAFETY: a name we own, relative to an open descriptor
-                let made = unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), 0o700) };
-                // a folder made meanwhile by a run is looked at again, never assumed
-                if made != 0 && errno() != libc::EEXIST {
-                    return Err(why(errno(), "folder"));
-                }
-                open_at(at.as_raw_fd(), &name, flags, 0).map_err(|e| why(e, "folder"))?
-            }
-            Err(e) => return Err(why(e, "folder")),
-        };
-    }
-    Ok(at)
-}
-
-fn stat_fd(fd: RawFd) -> Result<libc::stat, String> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: a stat buffer we own, a descriptor that is open
-    (unsafe { libc::fstat(fd, &mut st) } == 0)
-        .then_some(st)
-        .ok_or_else(|| "the file could not be looked at".to_string())
 }
 
 fn stat_at(dir: RawFd, name: &CStr) -> Option<libc::stat> {
@@ -271,11 +220,26 @@ fn plain_file(st: &libc::stat) -> Result<(), String> {
     }
 }
 
+/// A folder under `from`, each step opened without following a link (`with` made, as a write needs).
+fn open_folder(from: &OwnedFd, parts: &[&str], make: bool) -> Result<OwnedFd, String> {
+    nofollow::open_dir_at(from.as_raw_fd(), parts, make).map_err(|e| why(e, "folder"))
+}
+
+/// Why a read or a listing is refused now: the folder may hold a secret's value, or a name made of
+/// it ([`SECRET_RUN`]).
+fn closed_to_reads(root: &TempRoot) -> Result<(), String> {
+    if root.secret_exposed() {
+        return Err(SECRET_RUN.into());
+    }
+    Ok(())
+}
+
 /// One level of the storage: `path` is a folder relative to it (empty or `$TMPDIR`: the storage
 /// itself). At most [`MAX_LISTED`] entries by name, the rest counted, and what the whole storage
 /// takes against its cap.
 pub fn list(root: &TempRoot, path: &str) -> Result<Listing, String> {
     let parts = parts(path, true)?;
+    closed_to_reads(root)?;
     let base = open_root(root)?;
     let dir = open_folder(&base, &parts, false)?;
     let read = tree_walk::read_names(dir.as_raw_fd(), MAX_SCANNED)
@@ -296,6 +260,8 @@ pub fn list(root: &TempRoot, path: &str) -> Result<Listing, String> {
             })
         })
         .collect();
+    // again, after the look: a run given a secret may have begun meanwhile
+    closed_to_reads(root)?;
     Ok(Listing {
         items,
         more,
@@ -318,18 +284,18 @@ fn sniff(head: &[u8], cut: bool) -> Sniffed {
     if let Some(ext) = crate::attachments::sniff_extension(head) {
         // an SVG is text a model reads as such
         if ext != "svg" {
-            let mime = crate::attachments::mime_for_extension(ext).unwrap_or("image/*");
-            let model_sees = crate::agent::files::native_type(&format!("x.{ext}"))
-                .is_some_and(|(kind, _)| kind == crate::agent::files::FileKind::Image);
+            let native = crate::agent::files::native_type(&format!("x.{ext}"));
+            let mime = crate::attachments::mime_for_extension(ext)
+                .or(native.map(|(_, mime)| mime))
+                .unwrap_or("application/octet-stream");
+            let model_sees =
+                native.is_some_and(|(kind, _)| kind == crate::agent::files::FileKind::Image);
             return if model_sees {
                 Sniffed::Image(mime)
             } else {
                 Sniffed::Binary(mime)
             };
         }
-    }
-    if head.starts_with(b"%PDF-") {
-        return Sniffed::Binary("application/pdf");
     }
     let text = !head.contains(&0)
         && match std::str::from_utf8(head) {
@@ -359,17 +325,26 @@ pub fn read(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<Read, String> {
+    let got = read_once(root, path, offset, limit)?;
+    // again, after the read: a run given a secret may have begun meanwhile
+    closed_to_reads(root)?;
+    Ok(got)
+}
+
+fn read_once(
+    root: &TempRoot,
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<Read, String> {
     let parts = parts(path, false)?;
     let (name, folders) = parts.split_last().expect("a file name was required");
+    closed_to_reads(root)?;
     let base = open_root(root)?;
     let dir = open_folder(&base, folders, false)?;
-    let name = cstring(name)?;
-    // O_NONBLOCK: a pipe is refused by its type below, never waited on
-    let fd = open_at(dir.as_raw_fd(), &name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
-        .map_err(|e| why(e, "file"))?;
-    let st = stat_fd(fd.as_raw_fd())?;
+    // a pipe is refused by its type below, never waited on
+    let (file, st) = nofollow::open_file_at(dir.as_raw_fd(), name).map_err(|e| why(e, "file"))?;
     plain_file(&st)?;
-    let file = std::fs::File::from(fd);
     let total = u64::try_from(st.st_size).unwrap_or(0);
     let mut head = vec![0u8; SNIFF_BYTES.min(usize::try_from(total).unwrap_or(SNIFF_BYTES))];
     let n =
@@ -377,7 +352,11 @@ pub fn read(
     head.truncate(n);
     match sniff(&head, total > head.len() as u64) {
         Sniffed::Text => read_page(&file, total, offset, limit),
-        Sniffed::Image(mime) | Sniffed::Binary(mime) if total > MAX_BINARY_BYTES => Err(format!(
+        Sniffed::Image(mime) if total > MAX_IMAGE_BYTES => Err(format!(
+            "the image is {total} bytes ({mime}), over the {} bytes that make 5 MiB as base64, the most a model takes: cut or convert it in a run_python script",
+            MAX_IMAGE_BYTES
+        )),
+        Sniffed::Binary(mime) if total > MAX_BINARY_BYTES => Err(format!(
             "the file is {total} bytes ({mime}), over the {} MiB one call gives back: cut or convert it in a run_python script",
             MAX_BINARY_BYTES >> 20
         )),
@@ -425,7 +404,7 @@ fn read_page(
             "offset {offset} is past the end of the file ({total} bytes)"
         ));
     }
-    let limit = usize::try_from(limit.unwrap_or(MAX_TEXT_BYTES as u64))
+    let limit = usize::try_from(limit.unwrap_or(DEFAULT_TEXT_BYTES as u64))
         .unwrap_or(MAX_TEXT_BYTES)
         .clamp(MIN_PAGE_BYTES, MAX_TEXT_BYTES);
     // three bytes more than the page, to know whether the cut splits a character
@@ -456,6 +435,7 @@ fn read_page(
     Ok(Read::Text(Page {
         text: String::from_utf8_lossy(&body[..end]).into_owned(),
         offset: start,
+        end: next,
         total,
         next: (next < total).then_some(next),
     }))
@@ -468,6 +448,16 @@ fn read_page(
 /// replaced, never written through. A name that is a folder, a link, a special file or a
 /// hard-linked file is refused.
 pub fn write(root: &TempRoot, path: &str, bytes: &[u8]) -> Result<Written, String> {
+    write_within(root, path, bytes, chat_tmp::CAP_BYTES)
+}
+
+/// [`write`] with the storage's cap given (tests use a small one).
+pub(super) fn write_within(
+    root: &TempRoot,
+    path: &str,
+    bytes: &[u8],
+    cap: u64,
+) -> Result<Written, String> {
     let parts = parts(path, false)?;
     let (name, folders) = parts.split_last().expect("a file name was required");
     if bytes.len() as u64 > MAX_BINARY_BYTES {
@@ -477,10 +467,10 @@ pub fn write(root: &TempRoot, path: &str, bytes: &[u8]) -> Result<Written, Strin
             MAX_BINARY_BYTES >> 20
         ));
     }
-    root.check_room()?;
+    root.check_room_within(cap, chat_tmp::MAX_ENTRIES)?;
     let base = open_root(root)?;
     let dir = open_folder(&base, folders, true)?;
-    let name = cstring(name)?;
+    let name = nofollow::cstring(name).map_err(|e| why(e, "file"))?;
     let replaced = match stat_at(dir.as_raw_fd(), &name) {
         Some(st) => {
             plain_file(&st)?;
@@ -488,8 +478,9 @@ pub fn write(root: &TempRoot, path: &str, bytes: &[u8]) -> Result<Written, Strin
         }
         None => false,
     };
-    let temp = cstring(&format!(".writing-{}", uuid::Uuid::new_v4().simple()))?;
-    let made = open_at(
+    let temp = nofollow::cstring(&format!(".writing-{}", uuid::Uuid::new_v4().simple()))
+        .map_err(|e| why(e, "file"))?;
+    let made = nofollow::open_at(
         dir.as_raw_fd(),
         &temp,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,

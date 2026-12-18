@@ -894,6 +894,120 @@ fn the_scan_for_a_secret_follows_no_link_and_sees_a_value_across_a_piece_and_pas
     assert!(temp.path().join("late").exists());
 }
 
+/// A file or folder NAMED by the value is as much a leak as one that holds it (`temp_list` prints
+/// names): removed whatever the entry is, a folder with the whole folder's clearing.
+#[cfg(unix)]
+#[test]
+fn an_entry_named_by_the_secret_is_removed_by_the_scan_as_well() {
+    use std::time::{Duration, SystemTime};
+    let rig = Rig::new();
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let holds = |b: &[u8]| b.windows(5).any(|w| w == b"TOKEN");
+    let since = SystemTime::now() - Duration::from_secs(60);
+    fs::write(temp.path().join("TOKEN.csv"), "harmless content").unwrap();
+    fs::write(temp.path().join("fine.txt"), "kept").unwrap();
+    std::os::unix::fs::symlink("fine.txt", temp.path().join("a-TOKEN-link")).unwrap();
+    let scan = temp.root().remove_files_with_secrets(since, 16, &holds);
+    assert_eq!((scan.removed, scan.cleared), (2, false));
+    assert!(!temp.path().join("TOKEN.csv").exists());
+    assert!(temp.path().join("a-TOKEN-link").symlink_metadata().is_err());
+    assert!(temp.path().join("fine.txt").exists());
+    // a folder named by the value cannot be unlinked there: the folder's contents are all cleared
+    fs::create_dir_all(temp.path().join("x-TOKEN/inner")).unwrap();
+    let scan = temp.root().remove_files_with_secrets(since, 16, &holds);
+    assert!(scan.cleared, "{scan:?}");
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    // a name from before the run is not looked at (the run did not make it)
+    fs::write(temp.path().join("old-TOKEN"), "x").unwrap();
+    let after = SystemTime::now() + Duration::from_secs(60);
+    assert_eq!(
+        temp.root().remove_files_with_secrets(after, 16, &holds),
+        SecretScan::default()
+    );
+    assert!(temp.path().join("old-TOKEN").exists());
+}
+
+/// The count of runs that hold a secret is shared by every copy of the root and falls on every way
+/// a run ends, a panic included; a taint keeps the folder exposed until the chat ends.
+#[test]
+fn the_secret_run_count_is_shared_and_falls_on_every_path() {
+    let rig = Rig::new();
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let copy = temp.root().clone();
+    assert!(!temp.root().secret_exposed());
+    let (one, two) = (copy.begin_secret_run(), temp.root().begin_secret_run());
+    assert!(temp.root().secret_exposed() && copy.secret_exposed());
+    drop(one);
+    assert!(temp.root().secret_exposed(), "one run still holds it");
+    drop(two);
+    assert!(!temp.root().secret_exposed());
+    let held = temp.root().clone();
+    let unwound = std::panic::catch_unwind(move || {
+        let _run = held.begin_secret_run();
+        panic!("a run that fails part way");
+    });
+    assert!(unwound.is_err());
+    assert!(!temp.root().secret_exposed(), "dropped on the unwind");
+    temp.root().taint();
+    assert!(temp.root().secret_exposed());
+}
+
+/// The agent's `temp_list` and `temp_read` while a run that was given a secret is in flight: refused,
+/// and the file the run wrote with the value (and the entry named by it) is gone when it ends,
+/// after which the folder reads again.
+#[test]
+fn the_agents_reads_are_refused_while_a_secret_run_is_in_flight_and_find_no_value_after_it() {
+    use super::chat_tmp_files::{list, read, SECRET_RUN};
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    let mut ctx = rig.context(&sb, &find, Settings::default());
+    ctx.secrets = Some(&Gives);
+    let root = temp.root().clone();
+    let watcher = std::thread::spawn(move || {
+        for _ in 0..400 {
+            if root.secret_exposed() {
+                return Some((
+                    list(&root, "").unwrap_err(),
+                    read(&root, "earlier.txt", None, None).unwrap_err(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        None
+    });
+    fs::write(temp.path().join("earlier.txt"), "fine").unwrap();
+    let req = Request {
+        secrets: vec!["TOKEN".into()],
+        ..in_chat(
+            &temp,
+            "sleep 1\n\
+             printf '%s' \"$TOKEN\" > \"$TMPDIR/leak.txt\"\n\
+             printf x > \"$TMPDIR/$TOKEN\"\n\
+             printf 'plain' > \"$TMPDIR/fine.txt\"",
+        )
+    };
+    let r = run(&ctx, &req).unwrap();
+    assert!(r.succeeded(), "{}", r.render());
+    let seen = watcher.join().unwrap().expect("the run was seen in flight");
+    assert_eq!(seen, (SECRET_RUN.to_string(), SECRET_RUN.to_string()));
+    // after: the leak and the entry named by the value are gone, the rest reads
+    assert!(!temp.root().secret_exposed());
+    assert!(!temp.path().join("leak.txt").exists());
+    let names: Vec<String> = list(temp.root(), "")
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.contains("sk-live-Zq93-VALUE")),
+        "{names:?}"
+    );
+    assert!(names.contains(&"fine.txt".to_string()) && names.contains(&"earlier.txt".to_string()));
+    assert!(read(temp.root(), "fine.txt", None, None).is_ok());
+}
+
 /// The scan fails closed: a changed file a script locked is removed (it cannot be shown clean),
 /// and when the walk could not look at everything (a folder it cannot open, the entry bound) the
 /// folder's whole contents are cleared and it is said, never left half-checked.

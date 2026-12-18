@@ -1204,6 +1204,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         Some(tmp) => scrub.redacting(super::chat_tmp::TMPDIR_NAME, &tmp.spellings()),
         None => scrub,
     };
+    // Held until the function returns, which is after the scan of the chat's temp folder for the
+    // value below, so it drops on every path (an error, a panic too): until then the agent's
+    // tools do not read the folder (`TempRoot::secret_exposed`).
+    let _secret_run = req
+        .chat_tmp
+        .as_ref()
+        .filter(|_| !scrub.is_empty())
+        .map(|tmp| tmp.begin_secret_run());
     let launch = || -> Result<Report, Error> {
         let (python, mut roots, installed) = match &chosen {
             Toolchain::Uv(uv) => {

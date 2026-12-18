@@ -7,14 +7,14 @@
 //! another chat's storage at all. No card in any mode: it is Writer's own scratch space for this
 //! chat. Nothing here logs a path, a name or content.
 //!
-//! The agent feature owns them: the storage lives and dies with the chat's session, and both
-//! features that put files there (`python`, `skills`) nest under the agent. They are served while
-//! either is live ([`storage_gate`], the app's own check in [`temp`]).
+//! The agent feature owns them: the storage lives and dies with the chat's session (the Session
+//! makes it for every chat), so the tools are served while `agent` is live, whatever features nest
+//! under it: no feature of the agent names `python` or `skills` here.
 
 use crate::cli::args::Args;
 use crate::cli::cmd_app::{call_app, with_agent_call};
 use crate::cli::registry::{cmd, p, pvs, req, row, CommandSpec, Kind, NO_FLAGS, NO_FORMATS};
-use crate::cli::{CliError, Ctx, Env, Media};
+use crate::cli::{CliError, Ctx, Media};
 use crate::ipc::{
     boxed, identity, Call, ErrorCode, IpcCommand, IpcError, Origin, ToolBinding, VaultRule,
 };
@@ -47,7 +47,7 @@ const READ_PARAMS: &[Param] = &[
     ),
     p(
         "limit",
-        "text only: the most bytes of a page (default and most 196608); the answer says the file's size and the next offset",
+        "text only: the most bytes of a page (default 65536, most 196608); the answer says the file's size and the next offset",
     ),
 ];
 const WRITE_PARAMS: &[Param] = &[
@@ -64,19 +64,9 @@ const LIST_KEYS: &[&str] = &["path"];
 const READ_KEYS: &[&str] = &["path", "offset", "limit"];
 const WRITE_KEYS: &[&str] = &["path", "text", "base64"];
 
-/// Only while the Python sandbox or the skills feature can put files there: the one thing that
-/// makes the storage worth a tool. (The app asks the same of its own switches, [`temp`].)
-fn storage_gate(env: &Env) -> Option<String> {
-    let dir = env.data_dir().ok()?;
-    let off = |id: &str| crate::features::cli_off(&dir, id).is_some();
-    (off("python") && off("skills"))
-        .then(|| "the chat's temp storage is off with the Python sandbox and skills".into())
-}
-
 pub const TEMP_LIST: CommandSpec = CommandSpec {
     feature: FEATURE,
     agent_only: true,
-    gate: Some(storage_gate),
     row: row(Kind::Search, "Listed temp files", "Listing temp files")
         .titled(&["path"])
         .counted("temp listing", "temp listings"),
@@ -96,14 +86,13 @@ pub const TEMP_LIST: CommandSpec = CommandSpec {
 pub const TEMP_READ: CommandSpec = CommandSpec {
     feature: FEATURE,
     agent_only: true,
-    gate: Some(storage_gate),
     row: row(Kind::Read, "Read temp file", "Reading temp file")
         .titled(&["path"])
         .counted("temp file", "temp files"),
     ..cmd!(
         READ,
         "Agent",
-        "Read a file of this chat's temp storage (the `$TMPDIR` of run_python and skill_run) as it is: text in pages of at most 192 KiB (offset and limit are bytes; the answer says the file's size and where the next page starts), an image as an image, any other file as a resource, up to 5 MiB. No approval.",
+        "Read a file of this chat's temp storage (the `$TMPDIR` of run_python and skill_run) as it is: text in pages of 64 KiB, or up to 192 KiB with limit (offset and limit are bytes; the answer says the file's size and where the next page starts), an image as an image up to 3.75 MiB (5 MiB as base64, the most a model takes), any other file as a resource up to 5 MiB. No approval.",
         READ_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
@@ -119,14 +108,13 @@ pub const TEMP_WRITE: CommandSpec = CommandSpec {
     // a write for read-only roles and Plan mode, like the skill writes, but no backend card
     // and no app card either: the chat's own scratch space
     approves_in_app: true,
-    gate: Some(storage_gate),
     row: row(Kind::Other, "Wrote temp file", "Writing temp file")
         .titled(&["path"])
         .counted("temp file", "temp files"),
     ..cmd!(
         WRITE,
         "Agent",
-        "Write a file in this chat's temp storage (the `$TMPDIR` of run_python and skill_run): text, or base64 for bytes, up to 5 MiB; created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
+        "Write a file in this chat's temp storage (the `$TMPDIR` of run_python and skill_run): text, or base64 for bytes, up to 5 MiB (about 1 MiB of text or 700 KiB of base64 where the call goes over the socket, as a shell or a plugin does: the request line is the bound); created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
         WRITE_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
@@ -221,11 +209,6 @@ async fn temp(call: Call) -> Result<Value, IpcError> {
     call.only_args(&["chat", "tool", "path", "offset", "limit", "text", "base64"])?;
     let chat = call.chat()?;
     let tool = call.require_str("tool")?.to_string();
-    if !call.host.feature_live("python") && !call.host.feature_live("skills") {
-        return Ok(refused(
-            "the chat's temp storage is off with the Python sandbox and skills",
-        ));
-    }
     let Some(root) = chat.temp_root() else {
         return Ok(refused(files::NO_CHAT));
     };
@@ -347,7 +330,7 @@ fn render_read(path: &str, read: Read, carries_media: bool) -> Value {
         Read::Text(page) => {
             let mut text = page.text;
             if page.offset > 0 || page.next.is_some() {
-                let end = page.offset + text.len() as u64;
+                let end = page.end;
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }
@@ -393,23 +376,19 @@ fn encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// A name for the resource: the storage-relative path as a URI, never a real path.
+/// A name for the resource: the storage-relative path as a URI, never a real path (percent-encoded
+/// by the one encoder of the sandbox's secrets, `/` kept).
 fn resource_uri(name: &str) -> String {
-    let mut out = String::from("temp:///");
-    for b in name.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(char::from(b))
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
+    format!(
+        "temp:///{}",
+        crate::pysandbox::secrets::percent(name.as_bytes(), true, false, true)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Env;
     use crate::ipc::registry::Vault;
     use crate::ipc::{
         Approval, BoxFuture, ChatHandle, Host, InAppCaller, Registry, RunApproval, SecretRow,
@@ -435,7 +414,8 @@ mod tests {
                 "{}: no card",
                 c.name
             );
-            assert!(c.gate.is_some(), "{}", c.name);
+            // served while `agent` is live, whatever nests under it: no gate names a feature
+            assert!(c.gate.is_none(), "{}", c.name);
         }
         // reads for every role; the write is the app's own (no backend card) and a write for
         // read-only roles and Plan, like the skill writes
@@ -512,6 +492,50 @@ mod tests {
     }
 
     #[test]
+    fn a_page_prints_the_byte_where_it_ends_not_the_length_of_its_text() {
+        // a byte that is not UTF-8 becomes a 3-byte replacement character in the text: the range
+        // is the file's, taken from the page's own `end`
+        let page = files::Page {
+            text: "a\u{fffd}b".into(),
+            offset: 10,
+            end: 13,
+            total: 100,
+            next: Some(13),
+        };
+        assert_eq!(page.text.len(), 5);
+        let said = render_read("a", Read::Text(page), true);
+        assert!(said["text"]
+            .as_str()
+            .unwrap()
+            .contains("[bytes 10-13 of 100;"));
+    }
+
+    /// Each limit a tool's text names is the constant that enforces it, in the unit the text uses.
+    #[test]
+    fn every_limit_named_in_the_three_descriptions_is_the_constant_that_enforces_it() {
+        use crate::pysandbox::chat_tmp::CAP_BYTES;
+        let help = |c: &CommandSpec| c.summary.to_string();
+        let kib = |n: usize| format!("{} KiB", n >> 10);
+        let mib = |n: u64| format!("{} MiB", n >> 20);
+        let (list, read, write) = (help(&TEMP_LIST), help(&TEMP_READ), help(&TEMP_WRITE));
+        assert!(list.contains(&format!("{} GiB", CAP_BYTES >> 30)), "{list}");
+        assert!(read.contains(&kib(files::DEFAULT_TEXT_BYTES)), "{read}");
+        assert!(read.contains(&kib(files::MAX_TEXT_BYTES)), "{read}");
+        assert!(read.contains(&mib(files::MAX_BINARY_BYTES)), "{read}");
+        // 3.75 MiB: what makes 5 MiB as base64
+        let image = files::MAX_IMAGE_BYTES;
+        assert_eq!(image * 4 / 3, files::MAX_BINARY_BYTES);
+        assert!(
+            read.contains(&format!("{} MiB", image as f64 / (1u64 << 20) as f64)),
+            "{read}"
+        );
+        assert!(write.contains(&mib(files::MAX_BINARY_BYTES)), "{write}");
+        let limit = READ_PARAMS[2].desc;
+        assert!(limit.contains(&format!("default {}", files::DEFAULT_TEXT_BYTES)));
+        assert!(limit.contains(&format!("most {}", files::MAX_TEXT_BYTES)));
+    }
+
+    #[test]
     fn a_resource_uri_names_the_relative_path_only() {
         assert_eq!(resource_uri("out/a b.bin"), "temp:///out/a%20b.bin");
         assert!(!resource_uri("x").contains(TMPDIR_NAME));
@@ -532,6 +556,7 @@ mod tests {
         let page = |next| files::Page {
             text: "abc".into(),
             offset: 10,
+            end: 13,
             total: 100,
             next,
         };
@@ -549,6 +574,7 @@ mod tests {
         let whole = files::Page {
             text: "x\n".into(),
             offset: 0,
+            end: 2,
             total: 2,
             next: None,
         };
@@ -974,16 +1000,13 @@ mod tests {
     }
 
     #[test]
-    fn the_tools_are_served_while_python_or_skills_is_live_and_not_when_neither_is() {
-        for (live, served) in [
-            (&["agent", "python"][..], true),
-            (&["agent", "skills"][..], true),
-            (&["agent"][..], false),
-        ] {
-            let rig = Rig::new(live);
-            let r = rig.call("chat-a", "temp_list", json!({}));
-            assert_eq!(r["isError"] == json!(false), served, "{live:?}: {r}");
-        }
+    fn the_tools_are_served_while_the_agent_is_live_with_no_other_feature() {
+        // the storage is made for every chat, so no feature nested under the agent gates it
+        let rig = Rig::new(&["agent"]);
+        let r = rig.call("chat-a", "temp_list", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        let r = rig.call("chat-a", "temp_write", json!({"path": "a", "text": "x"}));
+        assert_eq!(r["isError"], false, "{r}");
     }
 
     #[test]
