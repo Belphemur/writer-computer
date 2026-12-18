@@ -502,7 +502,6 @@ export class PluginViewInstance implements MountedView {
             const cell = await requireBasesViews().evaluate({
               expression,
               thisPath: props.path,
-              nowOffsetMinutes: -new Date().getTimezoneOffset(),
               ...(formulaSource(props.document) ? { text: formulaSource(props.document)! } : {}),
             });
             next.set(o.key, toValue(cell));

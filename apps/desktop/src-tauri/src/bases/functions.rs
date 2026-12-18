@@ -987,8 +987,8 @@ fn g_escape_html(_: &Interp, _: &Value, a: &[Value]) -> Res {
 fn g_date(i: &Interp, _: &Value, a: &[Value]) -> Res {
     match &a[0] {
         Value::Date(d) => ok(Value::Date(*d)),
-        Value::String(s) => match datetime::parse_date(s, i.offset()) {
-            Some((ms, has_time)) => ok(Value::date(ms, has_time)),
+        Value::String(s) => match datetime::place_date(s, i.zone()) {
+            Some(p) => ok(Value::placed(p)),
             None => Err(ErrorValue::runtime(format!(
                 "cannot parse \"{s}\" as a date"
             ))),
@@ -1144,7 +1144,11 @@ fn g_min(_: &Interp, _: &Value, a: &[Value]) -> Res {
 }
 
 fn g_now(i: &Interp, _: &Value, _: &[Value]) -> Res {
-    ok(Value::date(i.clock.now_local_ms(), true))
+    ok(Value::Date(super::value::DateValue {
+        ms: i.clock.now_local_ms(),
+        has_time: true,
+        utc_ms: Some(i.clock.now_utc_ms()),
+    }))
 }
 
 fn g_today(i: &Interp, _: &Value, _: &[Value]) -> Res {
@@ -1162,9 +1166,7 @@ fn g_number(i: &Interp, _: &Value, a: &[Value]) -> Res {
     match &a[0] {
         Value::Number(n) => ok(Value::Number(*n)),
         Value::Bool(b) => ok(Value::Number(if *b { 1.0 } else { 0.0 })),
-        Value::Date(d) => ok(Value::Number(
-            d.ms.saturating_sub(i.offset() as i64 * datetime::MS_PER_MINUTE) as f64,
-        )),
+        Value::Date(d) => ok(Value::Number(d.instant_in(i.zone()) as f64)),
         Value::String(s) => {
             let t = s.trim();
             match t.parse::<f64>() {
@@ -1191,8 +1193,8 @@ fn a_is_type(_: &Interp, r: &Value, a: &[Value]) -> Res {
     boolean(r.type_name() == t)
 }
 
-fn a_to_string(_: &Interp, r: &Value, _: &[Value]) -> Res {
-    ok(Value::String(r.display()))
+fn a_to_string(i: &Interp, r: &Value, _: &[Value]) -> Res {
+    ok(Value::String(r.display_in(i.zone())))
 }
 
 fn a_is_empty(_: &Interp, r: &Value, _: &[Value]) -> Res {
@@ -1447,10 +1449,11 @@ fn d_date(_: &Interp, r: &Value, _: &[Value]) -> Res {
 
 fn d_format(i: &Interp, r: &Value, a: &[Value]) -> Res {
     let d = recv_date(r, "format")?;
-    ok(Value::String(datetime::format_date(
+    ok(Value::String(datetime::format_date_at(
         d.ms,
+        d.utc_ms,
         arg_str(a, 0, "format")?,
-        i.offset(),
+        i.zone(),
     )))
 }
 

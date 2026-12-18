@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bases and properties: a date with a time now reads in your time zone everywhere. A Bases result prints it as local time with its offset (table, list, CSV, JSON, the `writer` CLI), filters and sorts compare in local time, and a value written in UTC (`...Z`) or with an offset keeps its exact moment, including in the hour a clock change repeats. `created_at` and `updated_at` show as read-only date rows when they hold a date. A date written like `2026-12-18 10:30:00 +0100` is read as a date.
 - Agent pane: a chat that is slow to start can now always be stopped and closed. Stop answers even when nothing has started yet (the message is marked "Not sent" and is never sent late), closing the chat during its start sends nothing, and a commit waiting on your signing key (for example a 1Password prompt) no longer holds every message back.
 - Agent pane: opening a saved chat shows its tab at once with "Loading…", and clicking it again while it loads no longer starts a second load or does nothing.
 - Dialogs: a confirmation or file picker opens once per subject. Clicking "Close chat" several times on a busy chat shows one dialog, and a repeated click never runs the action a second time.

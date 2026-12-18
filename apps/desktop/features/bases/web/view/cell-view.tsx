@@ -5,7 +5,7 @@ import { UrlChip } from "@/components/url-chip";
 import { linkHandlers } from "@/lib/link-activation";
 import { typeKey } from "@/lib/property-types";
 import { usePropertyTypesStore } from "@/stores/property-types-store";
-import { itemText, notePropertyName, propertyNamespace } from "../lib/cells";
+import { cellShownText, itemText, notePropertyName, propertyNamespace } from "../lib/cells";
 import type { Cell, CellValue } from "../lib/types";
 import type { ViewActions } from "../lib/view-registry";
 
@@ -201,6 +201,8 @@ export function CellView({ cell, columnKey, rowPath, readOnlyReason, actions, on
       );
     case "number":
       return <span className="truncate tabular-nums">{cell.display}</span>;
+    case "date":
+      return <span className="truncate">{cellShownText(cell)}</span>;
     default:
       if (columnKey === "file.name")
         return (

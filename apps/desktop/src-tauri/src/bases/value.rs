@@ -4,6 +4,7 @@
 
 use super::choices;
 use super::datetime::{self, DurationValue};
+use crate::local_time::Zone;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{json, Value as Json};
 use std::cmp::Ordering;
@@ -46,11 +47,59 @@ impl ErrorValue {
     }
 }
 
+/// The ISO form of a date, with the offset of its time when a zone is given.
+fn iso(d: &DateValue, zone: Option<Zone>) -> String {
+    match zone {
+        Some(z) => datetime::iso_string_at(d.ms, d.utc_ms, d.has_time, z),
+        None => datetime::iso_string(d.ms, d.has_time),
+    }
+}
+
 /// A date with optional time, as local-naive milliseconds (see `datetime`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DateValue {
     pub ms: i64,
     pub has_time: bool,
+    /// The exact UTC instant when the value was written with an offset (`None` for a zone-less
+    /// one, which is read as the earlier instant of a repeated hour). It prints, converts
+    /// (`number()`, `X`) and orders by the instant, so the two instants of an hour that a
+    /// daylight-saving change repeats stay two values.
+    pub utc_ms: Option<i64>,
+}
+
+impl DateValue {
+    /// Same instant? Two dates with a known instant compare by it, anything else by the wall clock.
+    pub fn same_as(&self, o: &DateValue) -> bool {
+        match (self.utc_ms, o.utc_ms) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.ms == o.ms,
+        }
+    }
+
+    /// Order of two dates: by instant when both are known, else by the wall clock.
+    pub fn order(&self, o: &DateValue) -> Ordering {
+        match (self.utc_ms, o.utc_ms) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => self.ms.cmp(&o.ms),
+        }
+    }
+
+    /// Milliseconds from `o` to `self`: the one elapsed-time rule (`-`, the Range summary). By
+    /// instant in `zone` as soon as either side carries one; two zone-less values are wall-clock
+    /// readings and keep the wall difference, which is what `+` shifts them by (so
+    /// `a + (b - a) == b` on both sides of a daylight-saving change).
+    pub fn elapsed_since(&self, o: &DateValue, zone: Zone) -> i64 {
+        if self.utc_ms.is_none() && o.utc_ms.is_none() {
+            self.ms.saturating_sub(o.ms)
+        } else {
+            self.instant_in(zone).saturating_sub(o.instant_in(zone))
+        }
+    }
+
+    /// The UTC instant: the exact one, else the wall clock read in `zone`.
+    pub fn instant_in(&self, zone: Zone) -> i64 {
+        self.utc_ms.unwrap_or_else(|| zone.utc_of_local_ms(self.ms))
+    }
 }
 
 /// A link. Equality (U18): both resolved => same file; otherwise same text.
@@ -195,7 +244,19 @@ impl Value {
         Value::Error(ErrorValue::new(kind, message))
     }
     pub fn date(ms: i64, has_time: bool) -> Value {
-        Value::Date(DateValue { ms, has_time })
+        Value::Date(DateValue {
+            ms,
+            has_time,
+            utc_ms: None,
+        })
+    }
+    /// A date placed by [`datetime::place_date`], its exact instant kept.
+    pub fn placed(p: datetime::Placed) -> Value {
+        Value::Date(DateValue {
+            ms: p.ms,
+            has_time: p.has_time,
+            utc_ms: p.utc_ms,
+        })
     }
 
     pub fn ty(&self) -> Ty {
@@ -259,20 +320,36 @@ impl Value {
         }
     }
 
-    /// Display / `toString()` form. Null is the empty string (an empty cell).
+    /// Display / `toString()` form. Null is the empty string (an empty cell). A date with a time
+    /// prints as its local wall clock without an offset; the output of a query ([`Cell`], the CLI
+    /// formats) uses [`Value::display_in`], which adds the offset.
     pub fn display(&self) -> String {
+        self.display_with(None)
+    }
+
+    /// [`Value::display`] with the offset of a date's time in force in `zone`
+    /// (`2026-12-18T14:42:07-05:00`); a date without a time stays `YYYY-MM-DD`.
+    pub fn display_in(&self, zone: Zone) -> String {
+        self.display_with(Some(zone))
+    }
+
+    fn display_with(&self, zone: Option<Zone>) -> String {
         match self {
             Value::Null => String::new(),
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => format_number(*n),
             Value::String(s) | Value::Html(s) | Value::Image(s) | Value::Icon(s) => s.clone(),
-            Value::Date(d) => datetime::iso_string(d.ms, d.has_time),
+            Value::Date(d) => iso(d, zone),
             Value::Duration(d) => datetime::format_duration(d),
-            Value::List(l) => l.iter().map(|v| v.display()).collect::<Vec<_>>().join(", "),
+            Value::List(l) => l
+                .iter()
+                .map(|v| v.display_with(zone))
+                .collect::<Vec<_>>()
+                .join(", "),
             Value::Object(o) => format!(
                 "{{{}}}",
                 o.iter()
-                    .map(|(k, v)| format!("{k}: {}", v.display()))
+                    .map(|(k, v)| format!("{k}: {}", v.display_with(zone)))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -293,7 +370,7 @@ impl Value {
             (Value::Html(a), Value::Html(b)) => a == b,
             (Value::Image(a), Value::Image(b)) => a == b,
             (Value::Icon(a), Value::Icon(b)) => a == b,
-            (Value::Date(a), Value::Date(b)) => a.ms == b.ms,
+            (Value::Date(a), Value::Date(b)) => a.same_as(b),
             (Value::Duration(a), Value::Duration(b)) => a == b,
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.equals(y))
@@ -323,7 +400,7 @@ impl Value {
             (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
             (Value::String(a), Value::String(b)) => Some(cmp_str(a, b)),
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-            (Value::Date(a), Value::Date(b)) => Some(a.ms.cmp(&b.ms)),
+            (Value::Date(a), Value::Date(b)) => Some(a.order(b)),
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp_total(b)),
             _ => None,
         }
@@ -333,34 +410,48 @@ impl Value {
     /// Strings are kept as strings except exact ISO dates when `sniff_dates`
     /// is set (U9); wikilink strings stay strings here (the interpreter turns
     /// them into links because resolving needs a row context).
-    pub fn from_json(j: &Json, sniff_dates: bool, utc_offset_min: i32) -> Value {
+    pub fn from_json(j: &Json, sniff_dates: bool, zone: impl Into<Zone>) -> Value {
+        Self::from_json_in(j, sniff_dates, zone.into())
+    }
+
+    fn from_json_in(j: &Json, sniff_dates: bool, zone: Zone) -> Value {
         match j {
             Json::Null => Value::Null,
             Json::Bool(b) => Value::Bool(*b),
             Json::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
             Json::String(s) => {
                 if sniff_dates && looks_like_iso_date(s) {
-                    if let Some((ms, has_time)) = datetime::parse_date(s, utc_offset_min) {
-                        return Value::date(ms, has_time);
+                    if let Some(p) = datetime::place_date(s, zone) {
+                        return Value::placed(p);
                     }
                 }
                 Value::String(s.clone())
             }
             Json::Array(a) => Value::List(
                 a.iter()
-                    .map(|x| Value::from_json(x, sniff_dates, utc_offset_min))
+                    .map(|x| Value::from_json_in(x, sniff_dates, zone))
                     .collect(),
             ),
             Json::Object(o) => Value::Object(
                 o.iter()
-                    .map(|(k, v)| (k.clone(), Value::from_json(v, sniff_dates, utc_offset_min)))
+                    .map(|(k, v)| (k.clone(), Value::from_json_in(v, sniff_dates, zone)))
                     .collect(),
             ),
         }
     }
 
-    /// Tagged JSON form used by `BaseQueryResult`: `{"type": ..., "value": ...}`.
+    /// Tagged JSON form: `{"type": ..., "value": ...}`, a date without an offset.
     pub fn to_json(&self) -> Json {
+        self.to_json_with(None)
+    }
+
+    /// The tagged JSON form of a query result (`BaseQueryResult`, the wire): a date with a time
+    /// carries the offset in force in `zone`.
+    pub fn to_json_in(&self, zone: Zone) -> Json {
+        self.to_json_with(Some(zone))
+    }
+
+    fn to_json_with(&self, zone: Option<Zone>) -> Json {
         let t = self.type_name();
         match self {
             Value::Null => json!({ "type": t }),
@@ -371,19 +462,19 @@ impl Value {
             }
             Value::Date(d) => json!({
                 "type": t,
-                "value": datetime::iso_string(d.ms, d.has_time),
+                "value": iso(d, zone),
                 "hasTime": d.has_time
             }),
             Value::Duration(d) => {
                 json!({ "type": t, "value": { "months": d.months, "millis": d.millis } })
             }
             Value::List(l) => {
-                json!({ "type": t, "value": l.iter().map(Value::to_json).collect::<Vec<_>>() })
+                json!({ "type": t, "value": l.iter().map(|v| v.to_json_with(zone)).collect::<Vec<_>>() })
             }
             Value::Object(o) => {
                 let mut m = serde_json::Map::new();
                 for (k, v) in o {
-                    m.insert(k.clone(), v.to_json());
+                    m.insert(k.clone(), v.to_json_with(zone));
                 }
                 json!({ "type": t, "value": m })
             }
@@ -481,7 +572,7 @@ pub fn compare_for_sort(a: &Value, b: &Value) -> Ordering {
             // NaN sorts below every number, equal to itself
             x.is_nan().cmp(&y.is_nan()).reverse()
         }),
-        (Value::Date(x), Value::Date(y)) => x.ms.cmp(&y.ms),
+        (Value::Date(x), Value::Date(y)) => x.order(y),
         (Value::Duration(x), Value::Duration(y)) => x.cmp_total(y),
         (
             Value::String(x) | Value::Html(x) | Value::Image(x) | Value::Icon(x),

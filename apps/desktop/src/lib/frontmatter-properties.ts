@@ -16,6 +16,7 @@
 // read-only rows that show their source text. A property whose value is a block map is an
 // `object` row with `entries` (two levels, `frontmatter-nested.ts` edits them).
 import type { PropertyType } from "./property-types";
+import { parseStoredDate } from "./stored-date";
 import { isWikiLink } from "./wiki-links";
 import {
   isAlias,
@@ -87,10 +88,22 @@ export const EMPTY_OBJECT: EmptyObject = Object.freeze({});
 
 const PLACEHOLDER_RE = /\{\{.*?\}\}|<%.*?%>/;
 const URL_RE = /^https?:\/\/\S+$/;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?$/;
 const NUMBER_SOURCE_RE = /^-?\d+(?:\.\d+)?$/;
 const TAG_KEYS = new Set(["tags", "tag"]);
+
+/** What a `date` or `datetime-local` input holds without changing it: `YYYY-MM-DD` or
+ *  `YYYY-MM-DD(T| )HH:mm[:ss]`, no offset, no fraction, a year from 0001. Anything else a valid
+ *  stored date can say (`Z`, an offset, a `t`, `.000`) is a text row, so an edit never drops it. */
+const INPUT_HOLDS_RE = /^(\d{4})-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$/;
+
+/** `date` or `datetime` for a stored date (the one grammar, `parseStoredDate`) that its input can
+ *  hold, else `text`. */
+function dateKind(v: string): PropertyKind {
+  const d = parseStoredDate(v);
+  const held = INPUT_HOLDS_RE.exec(v);
+  if (d === null || held === null || Number(held[1]) < 1) return "text";
+  return d.hasTime ? "datetime" : "date";
+}
 
 /** A top-level key that holds the note's tags (`tags`, `tag`, any case). */
 export function isTagKey(key: string): boolean {
@@ -249,15 +262,7 @@ function rowOf(text: string, pair: Pair, depth = 0): PropertyRow {
         return { ...row, kind: "multiline" };
       if (depth === 0 && TAG_KEYS.has(key.toLowerCase()) && v.trim() !== "")
         return { ...row, kind: "tagString", editable: true, items: splitTagString(v), value: v };
-      const kind: PropertyKind = isWikiLink(v)
-        ? "link"
-        : URL_RE.test(v)
-          ? "url"
-          : DATE_RE.test(v)
-            ? "date"
-            : DATETIME_RE.test(v)
-              ? "datetime"
-              : "text";
+      const kind: PropertyKind = isWikiLink(v) ? "link" : URL_RE.test(v) ? "url" : dateKind(v);
       return { ...row, kind, editable: true, value: v };
     }
     return row;

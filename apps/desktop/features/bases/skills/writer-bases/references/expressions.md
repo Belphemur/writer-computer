@@ -34,6 +34,9 @@ When unsure whether a function exists, test it in a throwaway view with `writer 
 - `date(x) - date(y)` is a duration; read `.days`, `.hours`, `.minutes`, `.seconds`, `.milliseconds`, `.weeks` as fractional totals (`.months` and `.years` are approximate).
 - `format` uses Moment-style tokens: `YYYY MM DD HH mm ss`, `MMMM`, `ddd`, `[literal]`, ...
 - `date()` accepts `YYYY-MM-DD` with an optional time and offset; anything else is an error.
+- Every date is read in the device's time zone, each instant with the offset in force then (a July time read in December keeps its summer offset). A value with a `Z` or an offset becomes local time; one with no zone is already local. `format("Z")` and `format("x")` follow the same rule. A local time that does not exist (a daylight-saving gap) uses the offset before the change; one that exists twice is the earlier instant.
+- A date with a time prints as local time with its offset (`2026-12-18T14:42:07-05:00`) in query output and `toString()`; a date alone stays `YYYY-MM-DD`.
+- A stored `created_at` or `updated_at` with `Z` or an offset is read as that instant: `updated_at >= today()`, `now() - updated_at < "1d"`.
 
 ## Truthiness and errors
 

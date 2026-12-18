@@ -1,6 +1,6 @@
 // Pure layout helpers for the table: flattening groups into display items,
 // column widths, row heights and sort indicators. No React, no IPC.
-import { canonicalPropertyKey } from "./cells";
+import { canonicalPropertyKey, cellShownText } from "./cells";
 import type { BaseQueryResult, BaseView, Cell, Column, Group, SortDirection } from "./types";
 
 export const DEFAULT_COLUMN_WIDTH = 180;
@@ -45,7 +45,7 @@ export function groupKey(group: Group): string {
 
 export function groupLabel(group: Group): string {
   if (group.key.type === "null" || group.key.display === "") return "No value";
-  return group.key.display;
+  return cellShownText(group.key);
 }
 
 /**

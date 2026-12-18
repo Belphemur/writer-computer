@@ -44,7 +44,7 @@ fn clock() -> FixedClock {
 
 fn run(v: &Vault, base: &str, narrow: bool) -> BaseQueryResult {
     let doc = Document::parse(base).unwrap();
-    let source = IndexSource::new(Arc::clone(&v.index), 0, None)
+    let source = IndexSource::new(Arc::clone(&v.index), crate::local_time::Zone::UTC, None)
         .unwrap()
         .with_pushdown(narrow)
         .with_today(crate::tasks::date::Day::parse("2024-03-15").unwrap());

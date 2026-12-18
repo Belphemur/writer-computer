@@ -59,7 +59,6 @@ function useExpressionChecks(path: string, expressions: readonly string[]): Map<
         baseQueryText({
           text: validationBase(expr),
           thisPath: path,
-          nowOffsetMinutes: -new Date().getTimezoneOffset(),
         }).then(
           (r) => {
             if (gen !== generation.current) return;

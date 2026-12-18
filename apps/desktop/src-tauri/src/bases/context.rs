@@ -3,19 +3,20 @@
 //! through these two seams, so the engine is deterministic and testable.
 
 use super::value::{LinkValue, Value};
+use crate::local_time::Zone;
 use std::rc::Rc;
 
-/// Source of "now". Injected so tests and probes are deterministic.
+/// Source of "now" and of the time zone. Injected so tests and probes are deterministic.
 pub trait Clock {
     /// Milliseconds since the Unix epoch (UTC).
     fn now_utc_ms(&self) -> i64;
-    /// Local UTC offset in minutes (east positive), at `now`. Dates are
-    /// time-zone-less; the offset is only used to place `now()` on the local
-    /// wall clock and to convert strings that carry an explicit offset.
-    fn utc_offset_minutes(&self) -> i32;
+    /// The local time zone: the offset in force at any instant. Dates are local-naive; the zone
+    /// places `now()` on the local wall clock and converts strings that carry an explicit offset,
+    /// a file's times and the offset a value prints with (see `datetime`).
+    fn zone(&self) -> Zone;
 
     fn now_local_ms(&self) -> i64 {
-        self.now_utc_ms() + self.utc_offset_minutes() as i64 * 60_000
+        self.zone().local_of_utc_ms(self.now_utc_ms())
     }
 }
 
@@ -23,17 +24,22 @@ pub trait Clock {
 #[derive(Clone, Copy, Debug)]
 pub struct FixedClock {
     pub utc_ms: i64,
-    pub offset_minutes: i32,
+    pub zone: Zone,
 }
 
 impl FixedClock {
     /// Convenience for tests: a local wall-clock string such as
-    /// `"2024-03-15T10:30:00"` at offset 0.
+    /// `"2024-03-15T10:30:00"` in UTC.
     pub fn at(local: &str) -> FixedClock {
-        let (ms, _) = super::datetime::parse_date(local, 0).unwrap_or((0, false));
+        FixedClock::at_in(local, Zone::UTC)
+    }
+
+    /// A local wall-clock string in `zone`.
+    pub fn at_in(local: &str, zone: Zone) -> FixedClock {
+        let (ms, _) = super::datetime::parse_date(local, zone).unwrap_or((0, false));
         FixedClock {
-            utc_ms: ms,
-            offset_minutes: 0,
+            utc_ms: zone.utc_of_local_ms(ms),
+            zone,
         }
     }
 }
@@ -42,16 +48,16 @@ impl Clock for FixedClock {
     fn now_utc_ms(&self) -> i64 {
         self.utc_ms
     }
-    fn utc_offset_minutes(&self) -> i32 {
-        self.offset_minutes
+    fn zone(&self) -> Zone {
+        self.zone
     }
 }
 
-/// The wall clock. `std` cannot tell the local zone, so the caller supplies
-/// the offset (the app knows it from the webview, the CLI from the OS).
+/// The wall clock. `std` cannot tell the local zone, so the caller supplies it (the operating
+/// system's, [`Zone::system`], in the app and the CLI).
 #[derive(Clone, Copy, Debug)]
 pub struct SystemClock {
-    pub offset_minutes: i32,
+    pub zone: Zone,
 }
 
 impl Clock for SystemClock {
@@ -61,8 +67,8 @@ impl Clock for SystemClock {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
     }
-    fn utc_offset_minutes(&self) -> i32 {
-        self.offset_minutes
+    fn zone(&self) -> Zone {
+        self.zone
     }
 }
 

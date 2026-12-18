@@ -3,8 +3,8 @@
     "name": "recently opened beats stale with the same text quality",
     "query": "meeting notes",
     "entries": [
-      { "path": "old/Meeting Notes.md", "modified_days_ago": 200 },
-      { "path": "new/Meeting Notes.md", "opened_days_ago": 0.1, "modified_days_ago": 200 }
+      { "path": "old/Meeting Notes.md", "updated_days_ago": 200 },
+      { "path": "new/Meeting Notes.md", "opened_days_ago": 0.1, "updated_days_ago": 200 }
     ],
     "expect": ["new/Meeting Notes.md", "old/Meeting Notes.md"]
   },
@@ -12,8 +12,8 @@
     "name": "recently modified beats stale with the same text quality",
     "query": "budget",
     "entries": [
-      { "path": "a/budget.md", "modified_days_ago": 300 },
-      { "path": "b/budget.md", "modified_days_ago": 0.5 }
+      { "path": "a/budget.md", "updated_days_ago": 300 },
+      { "path": "b/budget.md", "updated_days_ago": 0.5 }
     ],
     "expect": ["b/budget.md", "a/budget.md"]
   },
@@ -24,9 +24,9 @@
       {
         "path": "Project Lane Notes Interesting Gadgets.md",
         "opened_days_ago": 0.01,
-        "modified_days_ago": 0.01
+        "updated_days_ago": 0.01
       },
-      { "path": "Planning.md", "modified_days_ago": 400 }
+      { "path": "Planning.md", "updated_days_ago": 400 }
     ],
     "expect": ["Planning.md", "Project Lane Notes Interesting Gadgets.md"]
   },
@@ -34,7 +34,7 @@
     "name": "recency can be switched off",
     "query": "budget",
     "entries": [
-      { "path": "a/budget.md", "modified_days_ago": 300 },
+      { "path": "a/budget.md", "updated_days_ago": 300 },
       { "path": "b/budget.md", "opened_days_ago": 0.1 }
     ],
     "recency": false,

@@ -19,16 +19,16 @@ describeFeatureIpc({
     base_functions: { call: () => ipc.baseFunctions(), args: {} },
     // An option the caller leaves out goes as `null` (Rust `Option`), the same key set always.
     base_query: {
-      call: () => ipc.baseQuery({ path: "p1", view: "v1", thisPath: "tp1", nowOffsetMinutes: 60 }),
-      args: { path: "p1", view: "v1", thisPath: "tp1", nowOffsetMinutes: 60 },
+      call: () => ipc.baseQuery({ path: "p1", view: "v1", thisPath: "tp1" }),
+      args: { path: "p1", view: "v1", thisPath: "tp1" },
     },
     base_query_text: {
       call: () => ipc.baseQueryText({ text: "t1", thisPath: "tp1" }),
-      args: { text: "t1", view: null, thisPath: "tp1", nowOffsetMinutes: null },
+      args: { text: "t1", view: null, thisPath: "tp1" },
     },
     base_eval: {
       call: () => ipc.baseEval({ expression: "e1", thisPath: "tp1", text: "t1" }),
-      args: { expression: "e1", thisPath: "tp1", nowOffsetMinutes: null, text: "t1" },
+      args: { expression: "e1", thisPath: "tp1", text: "t1" },
     },
     note_properties: { call: () => ipc.noteProperties("p1"), args: { path: "p1" } },
     note_property_set: {

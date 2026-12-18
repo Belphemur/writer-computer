@@ -31,6 +31,22 @@ vi.mock("../src/lib/property-types-events", () => ({
 const VAULT_TYPES = [
   { key: "status", count: 4, types: { text: 4 }, type: "text", source: "inferred", mismatched: 0 },
   { key: "due", count: 2, types: { date: 2 }, type: "date", source: "writer", mismatched: 0 },
+  {
+    key: "updated_at",
+    count: 5,
+    types: { datetime: 3, date: 2 },
+    type: "datetime",
+    source: "writer",
+    mismatched: 0,
+  },
+  {
+    key: "created_at",
+    count: 5,
+    types: { datetime: 5 },
+    type: "datetime",
+    source: "writer",
+    mismatched: 0,
+  },
   { key: "dueDate", count: 1, types: { date: 1 }, type: "date", source: "writer", mismatched: 0 },
   {
     key: "rating",
@@ -66,7 +82,9 @@ vi.mock("@/lib/icon-picker/icon-shards", () => {
 import { scheduleSave } from "../src/lib/save";
 import * as tauri from "../src/lib/tauri";
 import { PropertiesPanel } from "../src/components/editor-area/properties-panel";
-import { chipText, orderRows, shortDate } from "../src/components/editor-area/pinned-properties";
+import { chipText, orderRows } from "../src/components/editor-area/pinned-properties";
+import { formatStoredDate } from "../src/lib/stored-date";
+const shortDate = formatStoredDate;
 import { parseProperties } from "../src/lib/frontmatter-properties";
 import { useEditorStore } from "../src/stores/editor-store";
 import { usePropertiesPanelStore } from "../src/stores/properties-panel-store";
@@ -1384,6 +1402,7 @@ describe("pinned properties", () => {
             icons: { doing: "emoji:🚧" },
           }),
           info("due", "date"),
+          info("updated_at", "datetime"),
           info("priority", "text"),
           info("project", "relationships"),
           info("sources", "multitext"),
@@ -1548,6 +1567,15 @@ describe("pinned properties", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it("a pinned timestamp chip shows the local date and opens a row with no editor", async () => {
+    pin("updated_at");
+    await mountAndLoad(COLLAPSED("updated_at: 2026-12-18T19:42:07Z"));
+    expect(chipLabels()).toEqual([`updated_at: ${formatStoredDate("2026-12-18T19:42:07Z")}`]);
+    await act(async () => chips()[0].click());
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.querySelector('[role="dialog"] input')).toBeNull();
+  });
+
   it("a date chip opens the date editor and a pick writes it", async () => {
     pin("due");
     await mountAndLoad(COLLAPSED("due: 2026-11-20"));
@@ -1587,5 +1615,95 @@ describe("pinned properties", () => {
     usePropertiesPanelStore.setState({ notes: new Map() });
     await mountAndLoad(COLLAPSED("other: 1\nstatus: done"));
     expect(chipLabels()).toEqual(["status: done"]);
+  });
+});
+
+describe("Writer's own timestamps", () => {
+  const FM = "title: Hi\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-18T19:42:07Z";
+  const rowOf = (key: string) =>
+    [...host.querySelectorAll("li")].find((li) => li.textContent?.includes(key)) as HTMLElement;
+  const nameInput = (key: string) => q(`input[aria-label="Property name ${key}"]`) as HTMLElement;
+
+  it("shows both keys as read-only local dates: no editor, no rename, no remove", async () => {
+    await mountAndLoad(FM);
+    for (const [key, stored] of [
+      ["created_at", "2026-12-01T10:00:00Z"],
+      ["updated_at", "2026-12-18T19:42:07Z"],
+    ]) {
+      const li = rowOf(key);
+      expect(li.querySelector("input"), `${key} has an editor`).toBeNull();
+      expect(li.querySelector(`button[aria-label="Remove property ${key}"]`)).toBeNull();
+      expect(li.querySelector(`[aria-label="Property name ${key}"]`)).toBeNull();
+      const shown = li.querySelector(`[title="${stored}"]`) as HTMLElement;
+      expect(shown.textContent).toBe(formatStoredDate(stored));
+      // local and terse: neither the Z nor the seconds
+      expect(shown.textContent).not.toMatch(/Z|:07/);
+    }
+    // another property of the note keeps its editor
+    expect(q('input[aria-label="Property name title"]')).not.toBeNull();
+    expect(q('input[aria-label="title value"]')).not.toBeNull();
+  });
+
+  it("has no type control on an owned row, and keeps one on the other rows", async () => {
+    await mountAndLoad(FM);
+    expect(rowOf("updated_at").querySelector('button[aria-label*="Change type"]')).toBeNull();
+    expect(rowOf("created_at").querySelector('button[aria-label*="Change type"]')).toBeNull();
+    expect(
+      nameInput("title").closest("li")!.querySelector('button[aria-label*="Change type"]'),
+    ).not.toBeNull();
+  });
+
+  it("leaves an empty or garbled value an ordinary editable, removable row", async () => {
+    await mountAndLoad("created_at:\nupdated_at: yesterday\ntitle: Hi");
+    for (const key of ["created_at", "updated_at"]) {
+      const li = nameInput(key).closest("li")!;
+      expect(li.querySelector(`button[aria-label="Remove property ${key}"]`), key).not.toBeNull();
+    }
+    expect(q('input[aria-label="updated_at value"]')).not.toBeNull();
+  });
+
+  it("matches the two keys exactly: another case is an ordinary property", async () => {
+    await mountAndLoad("Updated_At: 2026-12-18T19:42:07Z\ntitle: Hi");
+    const li = nameInput("Updated_At").closest("li")!;
+    expect(li.querySelector('input[aria-label="Updated_At value"]')).not.toBeNull();
+    expect(li.querySelector('button[aria-label="Remove property Updated_At"]')).not.toBeNull();
+  });
+
+  it("shows a Z datetime of another key as a text row with the full text, and an edit keeps the Z", async () => {
+    await mountAndLoad("due: 2026-12-18T19:42:07Z");
+    const li = nameInput("due").closest("li")!;
+    expect(li.querySelector('button[aria-label="Remove property due"]')).not.toBeNull();
+    const input = li.querySelector<HTMLInputElement>('input[aria-label="due value"]')!;
+    expect(input.type).toBe("text");
+    expect(input.value).toBe("2026-12-18T19:42:07Z");
+    await type(input, "2026-12-19T19:42:07Z");
+    expect(stored()).toContain("2026-12-19T19:42:07Z");
+  });
+
+  it("types a datetime its input cannot hold as text and one it can as a datetime", () => {
+    const kind = (v: string) => {
+      const parsed = parseProperties(`due: ${v}`);
+      return parsed.ok ? parsed.rows[0].kind : "unparsed";
+    };
+    for (const v of [
+      "2026-12-18T19:42:07Z",
+      "2026-12-18T20:42:07+01:00",
+      "2026-12-18 10:30:00 +0100",
+      "2026-12-18t19:42:07",
+      "2026-12-18T19:42:07.000",
+      "2026-12-18T19:42:07,5",
+      "0000-01-01",
+    ]) {
+      expect(kind(`'${v}'`), v).toBe("text");
+    }
+    expect(kind("2026-12-18T19:42:07")).toBe("datetime");
+    expect(kind("'2026-12-18 19:42'")).toBe("datetime");
+    expect(kind("2026-12-18")).toBe("date");
+  });
+
+  it("raises no type mismatch for a legacy date-only value", async () => {
+    await mountAndLoad("updated_at: 2026-12-18\ncreated_at: 2026-12-01");
+    expect(q('[role="status"]')).toBeNull();
+    expect(rowOf("updated_at").textContent).toContain(formatStoredDate("2026-12-18"));
   });
 });

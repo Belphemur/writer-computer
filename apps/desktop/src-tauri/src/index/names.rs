@@ -41,7 +41,7 @@ const MAX_LOAD_ATTEMPTS: usize = 5;
 pub struct NameRow {
     /// Vault-relative, forward slashes.
     pub path: String,
-    pub mtime_ms: i64,
+    pub updated_ms: i64,
     /// The note's frontmatter `title` (display-title override), never a heading.
     pub title: Option<String>,
 }
@@ -52,7 +52,7 @@ struct NameEntry {
     lower: String,
     /// Byte offset of the file name inside `lower`.
     name_start: usize,
-    mtime_ms: i64,
+    updated_ms: i64,
     /// The id of the file's kind under the policy the mirror was loaded with (`index::kinds`).
     kind: &'static str,
     /// Folded form for the fuzzy matcher (see `rank.rs`).
@@ -63,14 +63,14 @@ struct NameEntry {
 }
 
 impl NameEntry {
-    fn new(path: &str, mtime_ms: i64, title: Option<String>) -> Self {
+    fn new(path: &str, updated_ms: i64, title: Option<String>) -> Self {
         let lower = path.to_lowercase();
         let name_start = lower.rfind('/').map(|i| i + 1).unwrap_or(0);
         NameEntry {
             kind: crate::code_files::kind_id_of_name(&path[path.rfind('/').map_or(0, |i| i + 1)..]),
             lower,
             name_start,
-            mtime_ms,
+            updated_ms,
             prepared: Prepared::new(path),
             title: title
                 .map(|t| t.trim().to_string())
@@ -256,15 +256,15 @@ impl NameCache {
         }
         let mut found: HashMap<String, (i64, Option<String>)> = found
             .into_iter()
-            .map(|r| (r.path, (r.mtime_ms, r.title)))
+            .map(|r| (r.path, (r.updated_ms, r.title)))
             .collect();
         for path in &batch.paths {
             match found.remove(path) {
-                Some((mtime_ms, title)) => upsert(
+                Some((updated_ms, title)) => upsert(
                     &mut g,
                     NameRow {
                         path: path.clone(),
-                        mtime_ms,
+                        updated_ms,
                         title,
                     },
                 ),
@@ -341,7 +341,9 @@ impl NameCache {
         })
     }
 
-    /// Absolute paths of listed files, newest modification first, ties by path.
+    /// Absolute paths of listed files, most recently updated first (`files.updated_at`: the file's
+    /// time, or the note's `updated_at` property once Writer keeps it, `note_stamp::index_updated_at`),
+    /// ties by path.
     pub fn recent(&self, offset: usize, limit: usize) -> Result<Vec<PathBuf>, IndexError> {
         self.sync()?;
         let g = self.inner.lock();
@@ -351,7 +353,7 @@ impl NameCache {
             .map(|b| b.root.clone())
             .ok_or_else(|| IndexError::Invalid("workspace index is not open".into()))?;
         let mut all: Vec<(&String, &NameEntry)> = g.entries.iter().collect();
-        all.sort_by(|(pa, a), (pb, b)| b.mtime_ms.cmp(&a.mtime_ms).then_with(|| pa.cmp(pb)));
+        all.sort_by(|(pa, a), (pb, b)| b.updated_ms.cmp(&a.updated_ms).then_with(|| pa.cmp(pb)));
         Ok(all
             .into_iter()
             .skip(offset)
@@ -360,11 +362,10 @@ impl NameCache {
             .collect())
     }
 
-    /// Bring one file's modification time forward right after Writer saved it,
-    /// so recents order is right before the watcher feed re-reads the row
-    /// (which then overwrites this with the stored value). Unknown paths are
-    /// left to the feed.
-    pub fn touch(&self, abs_path: &Path, mtime_secs: u64) {
+    /// Bring one file's `updated_at` forward to the time Writer saved it, so recents order is right
+    /// before the watcher feed re-reads the row (which then overwrites this with the stored
+    /// value). Unknown paths are left to the feed.
+    pub fn touch(&self, abs_path: &Path, saved_secs: u64) {
         let mut g = self.inner.lock();
         let Some(b) = g.bound.as_ref() else {
             return;
@@ -376,10 +377,10 @@ impl NameCache {
         else {
             return;
         };
-        let mtime_ms = (mtime_secs as i64).saturating_mul(1000);
+        let updated_ms = (saved_secs as i64).saturating_mul(1000);
         if let Some(e) = g.entries.get_mut(&rel) {
-            if e.mtime_ms != mtime_ms {
-                e.mtime_ms = mtime_ms;
+            if e.updated_ms != updated_ms {
+                e.updated_ms = updated_ms;
                 g.version += 1;
             }
         }
@@ -423,7 +424,7 @@ fn upsert(g: &mut Inner, row: NameRow) {
     }
     g.entries.insert(
         row.path.clone(),
-        NameEntry::new(&row.path, row.mtime_ms, row.title),
+        NameEntry::new(&row.path, row.updated_ms, row.title),
     );
 }
 
@@ -475,7 +476,7 @@ fn rank<'a>(
     let q = PreparedQuery::new(query);
     let recency_of = |path: &str, entry: &NameEntry| Recency {
         opened_ms: ctx.opened.get(path).copied(),
-        mtime_ms: entry.mtime_ms,
+        updated_ms: entry.updated_ms,
     };
 
     struct Hit<'a> {
@@ -587,14 +588,14 @@ fn read_all(db_path: &Path) -> Result<(Vec<NameRow>, bool), IndexError> {
     let tx = conn.unchecked_transaction()?;
     let complete = built(&tx)?;
     let mut st = tx.prepare(&format!(
-        "SELECT path, mtime, {TITLE_SQL} FROM files WHERE {}",
+        "SELECT path, updated_at, {TITLE_SQL} FROM files WHERE {}",
         listed_sql()
     ))?;
     let rows = st
         .query_map([], |r| {
             Ok(NameRow {
                 path: r.get(0)?,
-                mtime_ms: r.get(1)?,
+                updated_ms: r.get(1)?,
                 title: r.get(2)?,
             })
         })?
@@ -621,13 +622,13 @@ fn read_paths(db_path: &Path, paths: &[String]) -> Result<Vec<NameRow>, IndexErr
     for chunk in paths.chunks(PATH_CHUNK) {
         let marks = vec!["?"; chunk.len()].join(",");
         let mut st = conn.prepare(&format!(
-            "SELECT path, mtime, {TITLE_SQL} FROM files WHERE {} AND path IN ({marks})",
+            "SELECT path, updated_at, {TITLE_SQL} FROM files WHERE {} AND path IN ({marks})",
             listed_sql()
         ))?;
         let rows = st.query_map(params_from_iter(chunk.iter()), |r| {
             Ok(NameRow {
                 path: r.get(0)?,
-                mtime_ms: r.get(1)?,
+                updated_ms: r.get(1)?,
                 title: r.get(2)?,
             })
         })?;
@@ -799,9 +800,9 @@ mod tests {
         const NOW: i64 = 1_800_000_000_000;
         const DAY: i64 = 86_400_000;
         let mut map = entries(&["a/budget.md", "b/budget.md", "c/other.md"]);
-        map.get_mut("a/budget.md").unwrap().mtime_ms = NOW - 300 * DAY;
-        map.get_mut("b/budget.md").unwrap().mtime_ms = NOW - 300 * DAY;
-        map.get_mut("c/other.md").unwrap().mtime_ms = NOW - DAY;
+        map.get_mut("a/budget.md").unwrap().updated_ms = NOW - 300 * DAY;
+        map.get_mut("b/budget.md").unwrap().updated_ms = NOW - 300 * DAY;
+        map.get_mut("c/other.md").unwrap().updated_ms = NOW - DAY;
         let mut ctx = RankContext {
             now_ms: NOW,
             opened: OpenedMap::new(),
@@ -1254,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_orders_by_mtime_then_path_and_touch_reorders() {
+    fn recent_orders_by_updated_at_then_path_and_touch_reorders() {
         let h = harness(|r| {
             write(r, "old.md", "o");
             write(r, "new.md", "n");
@@ -1301,6 +1302,48 @@ mod tests {
         // Unknown paths are ignored.
         h.cache.touch(&root.join("ghost.md"), 99_999);
         assert_eq!(h.cache.len(), 3);
+    }
+
+    #[test]
+    fn recent_ignores_the_updated_at_property_while_writer_does_not_keep_it() {
+        // Nothing stamps an edit yet: an old `updated_at` must not sink a note just saved
+        // (`note_stamp::STAMPING_LIVE`)
+        let h = harness(|r| {
+            // `a.md` carries a property from 30 days ago and was saved the latest
+            write(r, "a.md", "---\nupdated_at: 2026-11-18T10:00:00Z\n---\na");
+            write(r, "b.md", "---\nupdated_at: 2026-12-10T10:00:00Z\n---\nb");
+            write(r, "c.md", "no front matter");
+        });
+        h.index.refresh_blocking().unwrap();
+        filetime_set(&h.index.root().join("a.md"), 2_000_000_000);
+        filetime_set(&h.index.root().join("b.md"), 1_000_000);
+        filetime_set(&h.index.root().join("c.md"), 1_900_000_000);
+        h.index.refresh_blocking().unwrap();
+        let generation = h.cache.inner.lock().generation;
+        h.cache
+            .apply(
+                generation,
+                &ChangeBatch {
+                    paths: vec![],
+                    full: true,
+                },
+            )
+            .unwrap();
+        let root = h.index.root().to_path_buf();
+        let order: Vec<String> = h
+            .cache
+            .recent(0, 5)
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        // by file time: a (2033), c (2030), b (1970); the properties order nothing
+        assert_eq!(order, ["a.md", "c.md", "b.md"]);
     }
 
     #[test]
