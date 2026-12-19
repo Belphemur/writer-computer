@@ -177,12 +177,18 @@ export function cellShownText(cell: Cell, format: DateFormatOptions = {}): strin
   return cell.type === "date" ? formatWallDate(cell.value, format) : cell.display;
 }
 
-/** Text of a copied TSV cell: what the table displays (dates follow the setting too), but a list
- *  as list text that pastes back as the same items (`joinList`); the cell itself shows the items
- *  as the base does. */
-export function cellCopyText(cell: Cell, format: DateFormatOptions = {}): string {
-  if (cell.type === "list") return joinList(cell.value.map((item) => itemText(item, format)));
-  return cell.type === "date" ? cellShownText(cell, format) : cell.display;
+/** Text of a copied TSV cell: the cell's stored text, so a copied date pastes back unchanged
+ *  (`parseCellText` reads the stored grammar, not the display format); a list as list text that
+ *  pastes back as the same items (`joinList`), its dates in stored text too. The table still
+ *  shows the configured display format through `cellShownText`. */
+export function cellCopyText(cell: Cell): string {
+  return cell.type === "list" ? joinList(cell.value.map(copyItemText)) : cell.display;
+}
+
+function copyItemText(item: CellValue): string {
+  if (item.type === "date") return item.value;
+  if (item.type === "list") return item.value.map(copyItemText).join(", ");
+  return itemText(item);
 }
 
 export type ParsedCellText =

@@ -26,7 +26,6 @@ import type { TasksRowsService } from "@features/tasks/web/api";
 const TASKS_ROWS = "tasks.rows";
 import { errorMessage } from "./use-base-query";
 import { hasUnsavedEditorChanges, reloadOpenNoteAfterWrite } from "@/lib/open-note-sync";
-import { useDateFormat } from "@/hooks/use-date-format";
 
 /** One written property: enough to write the previous or the next value back. */
 export interface EditOp {
@@ -115,7 +114,6 @@ interface Plan {
  * optimistic cell is dropped once a query that started after its write has landed.
  */
 export function useBaseEdits({ result, fullResult = result, refresh, readOnly = null }: Params) {
-  const format = useDateFormat();
   const [overrides, setOverrides] = useState<ReadonlyMap<string, Cell>>(new Map());
   const [notice, setNotice] = useState<Notice | null>(null);
   // Frontmatter errors found for the current result's rows; a new result clears them.
@@ -554,13 +552,13 @@ export function useBaseEdits({ result, fullResult = result, refresh, readOnly = 
         const parts: string[] = [];
         for (let c = range.colStart; c <= range.colEnd; c++) {
           const cell = overrides.get(overrideKey(row.path, result.columns[c]!.key)) ?? row.cells[c];
-          parts.push(cell ? cellCopyText(cell, format).replace(/[\t\r\n]+/g, " ") : "");
+          parts.push(cell ? cellCopyText(cell).replace(/[\t\r\n]+/g, " ") : "");
         }
         lines.push(parts.join("\t"));
       }
       return lines.join("\n");
     },
-    [overrides, result, format],
+    [overrides, result],
   );
 
   /**

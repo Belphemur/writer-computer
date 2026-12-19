@@ -138,21 +138,43 @@ interface DisplayFields extends WallFields {
   offsetMinutes: number;
 }
 
+// One cached formatter per zone: building an Intl.DateTimeFormat is the expensive part of every
+// date cell render, and the formatter itself is immutable.
+const partsFormatters = new Map<string, Intl.DateTimeFormat>();
+const yearFormatters = new Map<string, Intl.DateTimeFormat>();
+const systemFormatters = new Map<string, Intl.DateTimeFormat>();
+
 function parts(at: Date, timeZone: string | undefined) {
+  const key = timeZone ?? "\u0000";
+  let formatter = partsFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    partsFormatters.set(key, formatter);
+  }
   const out: Record<string, string> = {};
-  for (const p of new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).formatToParts(at)) {
+  for (const p of formatter.formatToParts(at)) {
     out[p.type] = p.value;
   }
   return out;
+}
+
+function yearOf(at: Date, timeZone: string | undefined): number {
+  const key = timeZone ?? "\u0000";
+  let formatter = yearFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric" });
+    yearFormatters.set(key, formatter);
+  }
+  return Number(formatter.format(at));
 }
 
 const pad = (n: number, width = 2) => String(n).padStart(width, "0");
@@ -172,60 +194,88 @@ function wallDate(f: WallFields): Date {
 /** The offset in minutes east of UTC of `timeZone` (the device's when omitted) at `at`. */
 function zoneOffsetAt(at: Date, timeZone: string | undefined): number {
   const p = parts(at, timeZone);
-  const asUtc = wallDate({
-    year: Number(p.year),
-    month: Number(p.month),
-    day: Number(p.day),
-    hour: Number(p.hour),
-    minute: Number(p.minute),
-    second: Number(p.second),
-    millis: 0,
-  }).getTime();
+  return offsetOfWall(
+    {
+      year: Number(p.year),
+      month: Number(p.month),
+      day: Number(p.day),
+      hour: Number(p.hour),
+      minute: Number(p.minute),
+      second: Number(p.second),
+      millis: 0,
+    },
+    at,
+  );
+}
+
+function offsetOfWall(f: WallFields, at: Date): number {
+  const asUtc = wallDate({ ...f, millis: 0 }).getTime();
   const instantSec = Math.floor(at.getTime() / 1000) * 1000;
   return Math.round((asUtc - instantSec) / 60_000);
 }
 
-/** The offset in force for a local wall clock in `timeZone` (the device's when omitted). */
+/** The offset in force for a local wall clock in `timeZone` (the device's when omitted): Rust's
+ *  `local_time::Zone::resolve_local_ms` mirrored — an offset is valid only when it maps back to
+ *  the same instant; a repeated wall time takes the earlier instant (the larger offset), a
+ *  daylight-saving gap the offset before the change. */
 function zoneOffsetForWall(f: WallFields, timeZone: string | undefined): number {
-  const naive = wallDate(f).getTime();
-  let offset = zoneOffsetAt(new Date(naive), timeZone);
-  // Recheck at the instant the wall time names.
-  offset = zoneOffsetAt(new Date(naive - offset * 60_000), timeZone);
-  return offset;
+  const localSecs = Math.floor(wallDate(f).getTime() / 1000);
+  const offsetAt = (secs: number) => zoneOffsetAt(new Date(secs * 1000), timeZone);
+  const before = offsetAt(localSecs - 86_400);
+  const after = offsetAt(localSecs + 86_400);
+  const valid = (offset: number) => offsetAt(localSecs - offset * 60) === offset;
+  const beforeValid = valid(before);
+  const afterValid = valid(after);
+  if (beforeValid && !afterValid) return before;
+  if (!beforeValid && afterValid) return after;
+  if (beforeValid && afterValid) return Math.max(before, after);
+  return before;
 }
 
 /** The wall-clock fields of `d` in the local time of `timeZone` (the device's when omitted):
- *  converted when `convert` is set and the value was written with an offset, as written otherwise. */
+ *  converted when `convert` is set and the value was written with an offset, as written otherwise.
+ *  The offset is computed only when the custom pattern asks for it (`Z`, `ZZ`, `X`, `x`); a value
+ *  that was written with an offset keeps that offset for those tokens (a repeated hour names two
+ *  instants, not one guessed from the wall clock). */
 function displayFields(
   d: StoredDate,
   timeZone: string | undefined,
   convert: boolean,
+  needsOffset: boolean,
 ): DisplayFields {
-  if (!convert || !d.hasTime || d.offsetMinutes === null) {
+  if (convert && d.hasTime && d.offsetMinutes !== null) {
+    const at = instantOf(d);
+    const p = parts(at, timeZone);
     const f: WallFields = {
-      year: d.year,
-      month: d.month,
-      day: d.day,
-      hour: d.hour,
-      minute: d.minute,
-      second: d.second,
-      millis: d.millis,
+      year: Number(p.year),
+      month: Number(p.month),
+      day: Number(p.day),
+      hour: Number(p.hour),
+      minute: Number(p.minute),
+      second: Number(p.second),
+      millis: at.getUTCMilliseconds(),
     };
-    return { ...f, hasTime: d.hasTime, offsetMinutes: zoneOffsetForWall(f, timeZone) };
+    return {
+      ...f,
+      hasTime: d.hasTime,
+      offsetMinutes: needsOffset ? offsetOfWall(f, at) : 0,
+    };
   }
-  const at = instantOf(d);
-  const p = parts(at, timeZone);
-  return {
-    year: Number(p.year),
-    month: Number(p.month),
-    day: Number(p.day),
-    hour: Number(p.hour),
-    minute: Number(p.minute),
-    second: Number(p.second),
-    millis: at.getUTCMilliseconds(),
-    hasTime: d.hasTime,
-    offsetMinutes: zoneOffsetAt(at, timeZone),
+  const f: WallFields = {
+    year: d.year,
+    month: d.month,
+    day: d.day,
+    hour: d.hour,
+    minute: d.minute,
+    second: d.second,
+    millis: d.millis,
   };
+  let offsetMinutes = 0;
+  if (needsOffset) {
+    offsetMinutes =
+      d.hasTime && d.offsetMinutes !== null ? d.offsetMinutes : zoneOffsetForWall(f, timeZone);
+  }
+  return { ...f, hasTime: d.hasTime, offsetMinutes };
 }
 
 // ---------------------------------------------------------------------------
@@ -373,7 +423,6 @@ function renderToken(f: DisplayFields, token: string): string {
   const wd = weekdayOfDate(year, month, day);
   const h12 = hour % 12 === 0 ? 12 : hour % 12;
   const iso = isoWeek(year, month, day);
-  const wallMs = wallDate(f).getTime();
   switch (token) {
     case "YYYY":
       return padSigned(year, 4);
@@ -460,12 +509,51 @@ function renderToken(f: DisplayFields, token: string): string {
         : `${sign}${pad(Math.floor(a / 60))}${pad(a % 60)}`;
     }
     case "X":
-      return String(Math.floor(wallMs / 1000) - offsetMinutes * 60);
+      return String(Math.floor(wallDate(f).getTime() / 1000) - offsetMinutes * 60);
     case "x":
-      return String(wallMs - offsetMinutes * 60_000);
+      return String(wallDate(f).getTime() - offsetMinutes * 60_000);
     default:
       return token;
   }
+}
+
+/** Walk the pattern's tokens and literals, calling `visit` for each token. */
+function eachPatternToken(pattern: string, visit: (token: string) => boolean | void): void {
+  const chars = Array.from(pattern);
+  let i = 0;
+  while (i < chars.length) {
+    if (chars[i] === "[") {
+      const end = chars.slice(i + 1).indexOf("]");
+      if (end >= 0) {
+        i += end + 2;
+        continue;
+      }
+    }
+    if (chars[i] === "\\" && i + 1 < chars.length) {
+      i += 2;
+      continue;
+    }
+    const rest = chars.slice(i, i + 4).join("");
+    const token = TOKENS.find((t) => rest.startsWith(t));
+    if (token) {
+      if (visit(token) === false) return;
+      i += Array.from(token).length;
+    } else {
+      i += 1;
+    }
+  }
+}
+
+/** Whether the pattern renders an offset or epoch token, the only ones an offset feeds. */
+function patternNeedsOffset(pattern: string): boolean {
+  let needed = false;
+  eachPatternToken(pattern, (token) => {
+    if (token === "Z" || token === "ZZ" || token === "X" || token === "x") {
+      needed = true;
+      return false;
+    }
+  });
+  return needed;
 }
 
 /** Moment-style pattern over the token table shared with Rust (`format_date`). Text inside
@@ -520,14 +608,19 @@ function systemText(
   showYear: boolean,
   locale: string | undefined,
 ): string {
-  const options: Intl.DateTimeFormatOptions = {
-    month: "short",
-    day: "numeric",
-    ...(showYear ? { year: "numeric" } : {}),
-    ...(hasTime ? { hour: "numeric", minute: "2-digit" } : {}),
-    timeZone: "UTC",
-  };
-  return new Intl.DateTimeFormat(locale, options).format(wallDate(f));
+  const key = `${locale ?? "\u0000"}|${showYear ? 1 : 0}|${hasTime ? 1 : 0}`;
+  let formatter = systemFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      ...(showYear ? { year: "numeric" } : {}),
+      ...(hasTime ? { hour: "numeric", minute: "2-digit" } : {}),
+      timeZone: "UTC",
+    });
+    systemFormatters.set(key, formatter);
+  }
+  return formatter.format(wallDate(f));
 }
 
 function isoText(f: WallFields, hasTime: boolean, showYear: boolean): string {
@@ -541,10 +634,13 @@ function renderDate(value: string, options: DateFormatOptions, convert: boolean)
   if (!d) return value;
   const format = resolveFormat(options.dateFormat);
   const now = options.now ?? new Date();
-  const f = displayFields(d, options.timeZone, convert);
-  if (format === "custom") return renderPattern(f, resolvePattern(options.pattern));
-  const currentYear = Number(parts(now, options.timeZone).year);
-  const showYear = f.year !== currentYear;
+  if (format === "custom") {
+    const pattern = resolvePattern(options.pattern);
+    const f = displayFields(d, options.timeZone, convert, patternNeedsOffset(pattern));
+    return renderPattern(f, pattern);
+  }
+  const f = displayFields(d, options.timeZone, convert, false);
+  const showYear = f.year !== yearOf(now, options.timeZone);
   if (format === "iso") return isoText(f, d.hasTime, showYear);
   return systemText(f, d.hasTime, showYear, options.locale);
 }
@@ -570,8 +666,8 @@ export function formatStoredDate(value: string, options: DateFormatOptions = {})
 }
 
 /** [`formatStoredDate`] of a value Rust already printed on the local wall clock (a Bases cell: the
- *  offset is the one in force then): the wall clock as written, the suffix ignored, never
- *  converted again. */
+ *  offset is the one in force then): the wall clock as written, never converted again; a written
+ *  offset still feeds the custom `Z`, `ZZ`, `X` and `x` tokens. */
 export function formatWallDate(value: string, options: DateFormatOptions = {}): string {
   return renderDate(value, options, false);
 }
@@ -587,7 +683,7 @@ export function storedToInputValue(
   const d = parseStoredDate(value);
   if (!d) return null;
   if (kind === "datetime" && !d.hasTime) return null;
-  const f = displayFields(d, timeZone, true);
+  const f = displayFields(d, timeZone, true, false);
   const day = `${padSigned(f.year, 4)}-${pad(f.month)}-${pad(f.day)}`;
   return kind === "date" ? day : `${day}T${pad(f.hour)}:${pad(f.minute)}`;
 }

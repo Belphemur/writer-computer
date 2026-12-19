@@ -216,12 +216,23 @@ describe("dates in cells (ADRs 2026-12-18 and 2026-12-19)", () => {
     ).toBe("18/12/2026");
   });
 
-  it("copies the cell as the table shows it, including the date format", () => {
+  it("copies the stored date text so it pastes back unchanged under every display format", () => {
     const cell = dated("2026-12-18T14:42:07-05:00", true);
     expect(cellShownText(cell, iso())).toBe("12-18 14:42");
-    expect(cellCopyText(cell, iso())).toBe("12-18 14:42");
-    expect(cellCopyText(cell, custom("YYYY/MM/DD HH:mm"))).toBe("2026/12/18 14:42");
-    // a list copies its displayed items, dates included
+    expect(cellCopyText(cell)).toBe("2026-12-18T14:42:07-05:00");
+    expect(parseCellText("datetime", cellCopyText(cell))).toMatchObject({
+      ok: true,
+      value: "2026-12-18T14:42:07-05:00",
+      valueType: "datetime",
+    });
+    const dateOnly = dated("2026-12-18", false);
+    expect(cellCopyText(dateOnly)).toBe("2026-12-18");
+    expect(parseCellText("date", cellCopyText(dateOnly))).toMatchObject({
+      ok: true,
+      value: "2026-12-18",
+      valueType: "date",
+    });
+    // a list copies its stored items, dates included
     const list = {
       type: "list",
       value: [
@@ -229,7 +240,7 @@ describe("dates in cells (ADRs 2026-12-18 and 2026-12-19)", () => {
         { type: "date", value: "2026-12-18T14:42:00", hasTime: true },
       ],
     } as never;
-    expect(cellCopyText(list, custom("YYYY-MM-DD"))).toBe("a, 2026-12-18");
+    expect(cellCopyText(list)).toBe("a, 2026-12-18T14:42:00");
   });
 
   it("still parses the query text back into a datetime", () => {

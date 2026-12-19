@@ -130,3 +130,13 @@ One lane, one pull request, from `docs/decisions/` and `SPECs/` first. All paths
 - Decided with the maintainer on 2026-12-19: surfaces everywhere for any date or timestamp property, not only `created_at`/`updated_at`; the setting shape `system` (default) / `iso` / `custom` pattern; no 12h/24h switch (the format says it); the year rule fixed (shown only when not the current year); no locale override for now; phase 2 of the note-timestamps work has landed so the implementation is a lane on its own.
 - Related: ADR 2026-12-18 (`created_at`/`updated_at` stored in UTC and read in the device's time zone — section 7 display, section 8 sync, its note on the panel's webview zone), ADR 2026-04-30 (one settings schema shared by Rust and TypeScript), ADR 2026-11-16 (the properties panel), `SPECs/note-timestamps-spec.md` section 8, `SPECs/properties-panel-spec.md` date rows, `SPECs/document-date-display-spec.md` (its amendment 2026-12-18), `SPECs/obsidian-bases-spec.md` U10 (`date.format` tokens), `TODOS.md` (the `frontmatter.ts` second formatter leftover).
 - Revisit if: a user needs a second locale (a locale picker), a preview of the pattern in Settings is wanted, or a surface outside the web needs the same format (the CLI's `--format` is out of scope here).
+
+## Amended 2026-12-19 (clipboard is data, not display)
+
+`cellCopyText` keeps the cell's stored text (the query's `display`: ISO date or datetime with
+seconds and written offset), not the configured display format; the table, list, group and
+summary views still show `appearance.date-format` through `cellShownText`. Copying the displayed
+text broke paste-back (`parseCellText` reads the stored grammar): the default `system` text is
+unparseable, ISO omits the year in the current year, and custom patterns can drop seconds and the
+offset. The clipboard is the stored text changing never with the setting, so a copied date pastes
+back losslessly; a list copies its dates in stored text too.

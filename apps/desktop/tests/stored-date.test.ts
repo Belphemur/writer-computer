@@ -165,6 +165,35 @@ describe("formatStoredDate: one absolute formatter for a stored date", () => {
       expect(fallback(pattern), String(pattern)).toBe("2026-12-18 14:42");
   });
 
+  it("custom offset and epoch tokens: a written offset is kept, gap and overlap match Rust", () => {
+    const custom = (pattern: string, value: string, timeZone: string) =>
+      formatWallDate(value, { dateFormat: "custom", pattern, now: NOW, timeZone });
+    const pattern = "HH:mm Z ZZ X x";
+    // Paris 2026-10-25 02:30 happens twice: each written offset names its own instant
+    expect(custom(pattern, "2026-10-25T02:30:00+02:00", PARIS)).toBe(
+      "02:30 +02:00 +0200 1792888200 1792888200000",
+    );
+    expect(custom(pattern, "2026-10-25T02:30:00+01:00", PARIS)).toBe(
+      "02:30 +01:00 +0100 1792891800 1792891800000",
+    );
+    // New York 2026-03-08 02:30 is a spring gap: the offset before the change (-05:00), as Rust's
+    // local_time::Zone::resolve_local_ms reads it; an overlap takes the earlier instant (larger offset)
+    expect(custom(pattern, "2026-03-08T02:30:00", NY)).toBe(
+      "02:30 -05:00 -0500 1772955000 1772955000000",
+    );
+    expect(custom(pattern, "2026-11-01T01:30:00", NY)).toBe(
+      "01:30 -04:00 -0400 1793511000 1793511000000",
+    );
+    // a literal or escaped token never asks for an offset; an ordinary date never resolves one
+    expect(
+      formatWallDate("2026-12-18T14:42:07-05:00", {
+        dateFormat: "custom",
+        pattern: "[Z] \\X YYYY-MM-DD",
+        now: NOW,
+      }),
+    ).toBe("Z X 2026-12-18");
+  });
+
   it("falls back to system for an unknown setting value", () => {
     for (const dateFormat of ["bogus", "", undefined]) {
       expect(
