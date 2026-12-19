@@ -6,7 +6,7 @@ Writer's agent pane can chat with [OpenCode](https://opencode.ai) as well as Cla
 
 ## Requirements
 
-- `opencode` 2.4 or newer, installed. Writer looks on your `PATH`, your login shell's `PATH` and the usual install folders. If it isn't found, the card in the pane has **Choose binary…**.
+- `opencode` 2.6.4 or newer, installed. Writer follows the latest OpenCode release and asks you to update an older one. Writer looks on your `PATH`, your login shell's `PATH` and the usual install folders. If it isn't found, the card in the pane has **Choose binary…**.
 - A provider you signed in to once in a terminal: run `opencode auth login`. Writer never reads your credentials. With no login, a send fails with "Connect a provider".
 
 With OpenCode missing or switched off, Writer looks and works as before.
