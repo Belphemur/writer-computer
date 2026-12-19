@@ -2426,9 +2426,8 @@ mod secrets {
         let list = r#"[{"name":"JIRA_TOKEN","reason":"rotated","update":true}]"#;
         let out = call(&h, ipc::ASK, json!({"chat": "chat-1", "secrets": list})).unwrap();
         assert!(out.get("answer").is_none(), "timed out waiting, card stays");
-        assert_eq!(
+        assert!(
             h.chat.asked.lock().unwrap().last().unwrap().4,
-            true,
             "the item asked for an update"
         );
     }
