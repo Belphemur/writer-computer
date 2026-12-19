@@ -1,0 +1,81 @@
+{
+  "comment": "The one Moment-subset display token grammar, shared by src-tauri/src/bases/datetime.rs (format_date) and src/lib/stored-date.ts (the custom date format): both test suites read this file. Each input is a zone-less stored date on the wall clock; no conversion is done. A vector's optional zone names the IANA zone whose offset feeds Z, ZZ, X and x (default UTC). Tokens: YYYY YY MMMM MMM MM Mo M DDDD DDD Do DD D dddd ddd dd d E Qo Q WW Wo W GGGG HH H hh h kk k mm m ss s SSS SS S A a ZZ Z X x; [literal] and backslash escapes; other characters pass through.",
+  "vectors": [
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "YYYY-MM-DD HH:mm",
+      "output": "2026-12-18 14:42"
+    },
+    { "input": "2026-12-18T14:42:07.250", "format": "DD/MM/YYYY", "output": "18/12/2026" },
+    { "input": "2026-12-18T14:42:07.250", "format": "ddd MMM D", "output": "Fri Dec 18" },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "dddd, MMMM Do YYYY",
+      "output": "Friday, December 18th 2026"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "MM Mo M MMM MMMM",
+      "output": "12 12th 12 Dec December"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "DDDD DDD Do DD D",
+      "output": "352 352 18th 18 18"
+    },
+    { "input": "2026-12-18T14:42:07.250", "format": "dd d E", "output": "Fr 5 5" },
+    { "input": "2026-12-18T14:42:07.250", "format": "Qo Q", "output": "4th 4" },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "GGGG WW Wo W",
+      "output": "2026 51 51st 51"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "HH H hh h kk k h:mm A a",
+      "output": "14 14 02 2 14 14 2:42 PM pm"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "HH:mm:ss.SSS SS S",
+      "output": "14:42:07.250 25 2"
+    },
+    {
+      "input": "2026-12-18T00:05:00",
+      "format": "kk k HH H hh h A a",
+      "output": "24 24 00 0 12 12 AM am"
+    },
+    { "input": "2024-01-05T14:07:09.042", "format": "YYYY YY", "output": "2024 24" },
+    { "input": "2024-01-05T14:07:09.042", "format": "DDDD", "output": "005" },
+    {
+      "input": "2024-01-05T14:07:09.042",
+      "format": "dddd Do MMMM YY",
+      "output": "Friday 5th January 24"
+    },
+    { "input": "2024-01-05T14:07:09.042", "format": "h:mm A", "output": "2:07 PM" },
+    { "input": "2021-01-03T12:00:00", "format": "GGGG-WW-Wo", "output": "2020-53-53rd" },
+    { "input": "2021-01-03T12:00:00", "format": "d E dd dddd", "output": "0 7 Su Sunday" },
+    { "input": "2026-12-18T14:42:07.250", "format": "[on] YYYY", "output": "on 2026" },
+    { "input": "2026-12-18T14:42:07.250", "format": "\\Y2026", "output": "Y2026" },
+    { "input": "2026-12-18T14:42:07.250", "format": "unknown y", "output": "unknown y" },
+    { "input": "2026-12-18", "format": "YYYY-MM-DD HH:mm", "output": "2026-12-18 00:00" },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "zone": "UTC",
+      "format": "Z ZZ X x",
+      "output": "+00:00 +0000 1797604927 1797604927250"
+    },
+    {
+      "input": "2026-07-01T12:00:00",
+      "zone": "Europe/Paris",
+      "format": "Z ZZ X x",
+      "output": "+02:00 +0200 1782900000 1782900000000"
+    },
+    {
+      "input": "2026-01-15T12:00:00",
+      "zone": "Europe/Paris",
+      "format": "Z ZZ",
+      "output": "+01:00 +0100"
+    }
+  ]
+}

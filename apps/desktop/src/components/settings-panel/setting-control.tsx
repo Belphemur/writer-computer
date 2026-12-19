@@ -138,15 +138,25 @@ function NumberField({
 function EnumControl({
   value,
   options,
+  labels,
   label,
   onChange,
 }: {
   value: string;
   options: string[];
+  labels?: Record<string, string>;
   label: string;
   onChange: (v: string) => void;
 }) {
-  return <SelectControl value={value} options={options} ariaLabel={label} onChange={onChange} />;
+  return (
+    <SelectControl
+      value={value}
+      options={options}
+      labels={labels}
+      ariaLabel={label}
+      onChange={onChange}
+    />
+  );
 }
 
 const HEX_RE = /^#([0-9a-f]{6}|[0-9a-f]{3})$/i;
@@ -323,6 +333,7 @@ function Control({
         <EnumControl
           value={value as string}
           options={def.options ?? []}
+          labels={def.optionLabels}
           label={def.label}
           onChange={onChange}
         />

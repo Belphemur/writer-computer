@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Dates and timestamps in the properties panel, pinned chips and Bases cells now follow a Date Format setting in Appearance: your system's locale by default, ISO 8601, or a custom pattern. The year shows only for dates outside the current year (unless the pattern asks for it). Stored text, tooltips and query results do not change.
 - Agent: the agent can now ask you to replace a secret it is already granted in a chat's project when a run shows it expired or was wrong (for example a 401). The request card offers Replace… only, the value still goes only through Writer's own entry window and native confirmation and stays limited to the agent in this chat's project, and a refused or dismissed request leaves the old value untouched.
 - Git sync: when two devices changed a note's `created_at` or `updated_at`, Writer settles them itself (the later `updated_at`, the earlier `created_at`) and no longer shows them as a conflict to resolve.
 - Agent: the agent now lists, reads and writes its chat's temp storage (the `$TMPDIR` of script and skill runs) with Writer's own tools, `temp_list`, `temp_read` and `temp_write`, with no approval needed and no way to reach another chat's storage. A run's output shows the temp folder as `$TMPDIR`, never its real path. In Claude chats an image comes back as an image; in OpenCode chats a binary file comes back as its type and size.
