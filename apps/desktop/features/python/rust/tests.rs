@@ -3237,6 +3237,23 @@ mod secrets {
             assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
             assert!(out.stdout.contains(line), "{}", out.stdout);
         }
+        // a pending answer uses neutral wording: an update request for an ungranted name is an
+        // ordinary add/grant ask, so the wait does not claim the user was asked to update it
+        *h.chat.limit.lock().unwrap() = std::time::Duration::from_millis(20);
+        let out = ask(vec![
+            format!("vault={}", h.vault.display()),
+            "ask_user_for_secret".into(),
+            "name=NEW_KEY".into(),
+            "reason=why".into(),
+            "update".into(),
+        ]);
+        assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+        assert!(
+            out.stdout.contains("Asked the user about `NEW_KEY`"),
+            "{}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("update"), "{}", out.stdout);
     }
 
     /// ADR 2026-12-15, review fix 2: with two live chats of the vault, an in-process secret request

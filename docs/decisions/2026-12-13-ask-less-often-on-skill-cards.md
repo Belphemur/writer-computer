@@ -76,9 +76,11 @@ Unchanged from 2026-12-09 for the project allowance and extended to the chat all
   short-circuit applies to ordinary `ask_user_for_secret` requests only. An item marked
   `"update": true` (or the call's `update` flag) for a secret the agent is already granted in
   this chat's project opens the request card with an update row: Replace… only (no Grant), the
-  answer says whether it was updated ("The user updated `A`." / "The user did not update `A`.
-  Don't retry; ask the user what they want instead."), and the value is still typed in Writer's
-  entry window and confirmed by the native dialog. An update request for a name the agent is not
+  answer says whether it was updated ("The user updated `A`." / "The user did not update `A`."),
+  every refused name, added or updated (including a fallback update row handled as an ordinary
+  ask and a mixed card with a declined add row), ends with "Don't retry; ask the user what they
+  want instead.", and the value is still typed in Writer's entry window and confirmed by the
+  native dialog. An update request for a name the agent is not
   granted in this project is handled as an ordinary request (missing → Save…; stored →
   Replace…/Grant), so the user decides whether it is granted; replacing a value goes through the
   same `save_from_card` path and never adds a consumer or widens a grant. The rule "no card for a

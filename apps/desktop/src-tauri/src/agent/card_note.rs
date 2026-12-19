@@ -84,8 +84,8 @@ pub fn quoted<S: AsRef<str>>(names: &[S]) -> String {
 }
 
 /// "The user added `A`, `B`." / "The user updated `A`." / "The user added `A` and updated `B`." /
-/// "The user added `A`; `B` was not added." / "The user did not add `A`."; an update the user
-/// did not make says so and tells the agent not to retry; a muted card ends with what that means.
+/// "The user added `A`; `B` was not added." / "The user did not add `A`."; any refusal tells the
+/// agent not to retry; a muted card ends with what that means.
 fn secrets_text(
     added: &[String],
     updated: &[String],
@@ -134,7 +134,7 @@ fn secrets_text(
         out.pop();
         out.push_str(" and asked not to be asked for secrets in this chat.");
     }
-    if !not_updated.is_empty() {
+    if !not_updated.is_empty() || !not_added.is_empty() {
         out.push_str(" Don't retry; ask the user what they want instead.");
     }
     out
@@ -330,20 +330,23 @@ mod tests {
             "{line}"
         );
         assert!(
-            secrets(&["A"], &["B"], false) == "The user added `A`; `B` was not added.",
+            secrets(&["A"], &["B"], false)
+                == "The user added `A`; `B` was not added. Don't retry; ask the user what they want instead.",
             "{line}"
         );
         assert!(
-            secrets(&["A"], &["B", "C"], false) == "The user added `A`; `B`, `C` were not added.",
+            secrets(&["A"], &["B", "C"], false)
+                == "The user added `A`; `B`, `C` were not added. Don't retry; ask the user what they want instead.",
             "{line}"
         );
         assert!(
-            secrets(&[], &["K"], false) == "The user did not add `K`.",
+            secrets(&[], &["K"], false)
+                == "The user did not add `K`. Don't retry; ask the user what they want instead.",
             "{line}"
         );
         assert!(
             secrets(&[], &["K"], true)
-                == "The user did not add `K` and asked not to be asked for secrets in this chat.",
+                == "The user did not add `K` and asked not to be asked for secrets in this chat. Don't retry; ask the user what they want instead.",
             "{line}"
         );
         // update requests: an update the user made or didn't, and the plain "don't retry"
@@ -380,7 +383,12 @@ mod tests {
         );
         assert_eq!(
             update(&[], &[], &["K"], &[], true),
-            "The user did not add `K` and asked not to be asked for secrets in this chat."
+            "The user did not add `K` and asked not to be asked for secrets in this chat. Don't retry; ask the user what they want instead."
+        );
+        // a mixed card whose update succeeds and whose add row is declined also tells not to retry
+        assert_eq!(
+            update(&["A"], &["B"], &["C"], &[], false),
+            "The user added `A` and updated `B`; `C` was not added. Don't retry; ask the user what they want instead."
         );
         assert_eq!(
             update(&[], &[], &[], &["K"], false),

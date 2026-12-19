@@ -6774,7 +6774,7 @@ fn storing_one_row_and_dismissing_names_each_in_the_note_and_mute_closes_every_r
     session.decline_secrets(&id);
     assert_eq!(
         session.claim_secret_notes(),
-        ["The user added `A_KEY`; `B_KEY` was not added."]
+        ["The user added `A_KEY`; `B_KEY` was not added. Don't retry; ask the user what they want instead."]
     );
     assert!(
         session.open_secret_row(&id, "B_KEY").is_err(),
@@ -6784,7 +6784,7 @@ fn storing_one_row_and_dismissing_names_each_in_the_note_and_mute_closes_every_r
     session.mute_secret_asks(&id);
     assert_eq!(
         session.claim_secret_notes(),
-        ["The user did not add `C_KEY`, `D_KEY` and asked not to be asked for secrets in this chat."]
+        ["The user did not add `C_KEY`, `D_KEY` and asked not to be asked for secrets in this chat. Don't retry; ask the user what they want instead."]
     );
     assert!(ask_rows(&session, &rows(&["E_KEY"])).is_err(), "muted");
 }
@@ -7136,7 +7136,7 @@ fn a_waiting_request_for_secrets_is_answered_with_the_names_and_sends_no_note() 
     assert_eq!(
         waited(w, 2000),
         Waited::Answered(CardAnswer::Said {
-            text: "The user added `A_KEY`; `B_KEY` was not added.".into(),
+            text: "The user added `A_KEY`; `B_KEY` was not added. Don't retry; ask the user what they want instead.".into(),
             ok: true
         })
     );
