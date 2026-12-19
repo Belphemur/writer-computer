@@ -624,6 +624,21 @@ pub struct Info {
 pub struct SessionInfo {
     #[serde(default)]
     pub id: String,
+    /// The model the session runs on (`Session.Info.model`, absent when the server names none).
+    #[serde(default)]
+    pub model: Option<ModelRef>,
+}
+
+/// The model a `GET /api/model/default` reply names (`Model.Info`), as the ref sessions take.
+/// `None` when the server has no default or the reply names no provider and id.
+pub fn default_model_ref(reply: &Value) -> Option<ModelRef> {
+    let data = &reply["data"];
+    let (id, providerID) = (data["id"].as_str()?, data["providerID"].as_str()?);
+    (!id.is_empty() && !providerID.is_empty()).then(|| ModelRef {
+        id: id.to_string(),
+        providerID: providerID.to_string(),
+        variant: None,
+    })
 }
 
 /// One server of `GET /api/mcp` (`Mcp.Server`): only its name and state word are read; its
