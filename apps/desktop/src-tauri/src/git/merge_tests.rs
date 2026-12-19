@@ -788,3 +788,52 @@ fn taking_a_side_keeps_its_text_and_settles_the_two_keys_by_the_rule() {
     // and one without the other's stamp loses nothing
     assert_eq!(take_stamped("n.md", &theirs, bare, &NOW), theirs);
 }
+
+#[test]
+fn taking_a_side_never_rewrites_front_matter_it_cannot_read() {
+    let theirs = with(
+        STAMPED,
+        "updated_at: 2026-12-10T09:00:00Z",
+        "updated_at: 2026-12-14T09:00:00Z",
+    );
+    // an opening fence that never closes is not a block to patch: taken byte for byte
+    let open = "---\nstatus: draft\njust text\n";
+    assert_eq!(take_stamped("n.md", open, &theirs, &NOW), open);
+    let bom_open = "\u{feff}---\nstatus: draft\n";
+    assert_eq!(take_stamped("n.md", bom_open, &theirs, &NOW), bom_open);
+    // a block added to a text with a byte-order mark goes after the mark
+    let out = take_stamped("n.md", "\u{feff}just text\n", &theirs, &NOW);
+    assert!(
+        out.starts_with("\u{feff}---\n") && out.ends_with("just text\n"),
+        "{out:?}"
+    );
+    assert_eq!(out.matches('\u{feff}').count(), 1, "{out:?}");
+}
+
+/// A result written under another name than mine's (a rename conflict) is a note, or not, by the
+/// name it is written under.
+#[test]
+fn compose_settles_the_keys_by_the_name_the_result_is_written_under() {
+    let m = with(STAMPED, "2026-12-10T09", "2026-12-11T09");
+    let t = with(STAMPED, "2026-12-10T09", "2026-12-12T09");
+    let compose = |path: &str, at: &str| {
+        super::compose(
+            path,
+            STAMPED,
+            &m,
+            &t,
+            &|_: &str| None,
+            "l1\n",
+            NOW.for_path(at),
+        )
+    };
+    // written under a note's name: the later updated_at, nothing left to decide
+    let out = compose("x.excalidraw.md", "n.md").unwrap();
+    assert!(out.contains("updated_at: 2026-12-12T09:00:00Z"), "{out}");
+    // written under a name that is no note: both changed it, so it is an ordinary conflict
+    let left = compose("n.md", "x.excalidraw.md").unwrap_err();
+    assert_eq!(
+        left.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["updated_at"]
+    );
+}
