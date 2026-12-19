@@ -836,6 +836,18 @@ mod tests {
         );
     }
 
+    /// The public setup guide states the same minimum; a contract bump that names another version
+    /// there leaves users on an OpenCode the server refuses.
+    #[test]
+    fn the_public_setup_guide_states_the_minimum_version() {
+        let guide = include_str!("../../../../../apps/website/src/docs/use-opencode.md");
+        let requirement = format!("`opencode` {MIN_VERSION} or newer");
+        assert!(
+            guide.contains(&requirement),
+            "apps/website/src/docs/use-opencode.md must state {requirement:?}"
+        );
+    }
+
     /// The schemas a path of a 200 reply resolves to (`$ref`s followed, unions merged).
     fn resolve_read(doc: &Value, schema: &Value, path: &[&str], depth: usize) -> Vec<Value> {
         if depth > 12 {
