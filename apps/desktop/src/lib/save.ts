@@ -14,7 +14,12 @@ const THROTTLE_MS = 1000;
  */
 export interface SaveStoreAccess {
   getOpenFile: (path: string) => OpenFile | undefined;
-  markSaved: (path: string, diskContent: string, hasNewerChanges: boolean) => void;
+  markSaved: (
+    path: string,
+    diskContent: string,
+    hasNewerChanges: boolean,
+    stamped?: boolean,
+  ) => void;
   setSaveError: (path: string, error: string) => void;
 }
 
@@ -251,13 +256,15 @@ async function doSave(path: string, controller: SaveController) {
     if (!current) return;
     const full = serializeForSave(current);
 
-    await tauri.writeFile(path, full);
+    const result = await tauri.writeFile(path, full);
 
     const latestFile = store.getOpenFile(path);
     if (!latestFile) return;
 
+    // compared with what was sent, before the stamp's two values (`result.written`, the text that
+    // reached the disk) are taken into the buffer: the stamp is not an edit to save again
     shouldReschedule = serializeForSave(latestFile) !== full;
-    store.markSaved(path, full, shouldReschedule);
+    store.markSaved(path, result.written ?? full, shouldReschedule, result.written !== undefined);
   } catch (err) {
     console.error(`[save] Failed to save ${path}:`, err);
     const message = err instanceof Error ? err.message : String(err);

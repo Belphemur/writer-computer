@@ -20,6 +20,9 @@ export interface FileContent {
 export interface WriteResult {
   path: string;
   modified_at: number;
+  /** The text that reached the disk when it is not the text sent: the note as Writer stamped it
+   *  (`created_at`, `updated_at`). Only the save's own answer carries it, never an event. */
+  written?: string;
 }
 
 export interface WorkspaceInfo {

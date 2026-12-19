@@ -1500,7 +1500,11 @@ fn write_one(
     // A deletion removes the link itself, never its target.
     let done = match &r.bytes {
         None => vault_ops::remove_file(&r.abs),
-        Some(b) => vault_ops::write_bytes_creating_no_follow(&r.abs, b),
+        // a note the script changed is stamped like any edit of Writer's (the vault's switch)
+        Some(b) => vault_ops::write_bytes_creating_no_follow(
+            &r.abs,
+            &vault_ops::edit_bytes(root, &r.rel, b),
+        ),
     };
     match done {
         Ok(()) => Outcome::Written,

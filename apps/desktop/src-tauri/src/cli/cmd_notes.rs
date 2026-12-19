@@ -96,7 +96,7 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
     if let Some(parent) = c.abs.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    vault_ops::write_text(&c.abs, &text)?;
+    vault_ops::write_note(ctx.root()?, &c.rel, &text, vault_ops::Origin::Edit)?;
     Ok(format!(
         "{} {}\n",
         if existed { "Overwrote" } else { "Created" },
@@ -217,7 +217,7 @@ fn insert(ctx: &Ctx, args: &Args, append: bool) -> Result<String, CliError> {
         append,
         args.flag("inline"),
     )?;
-    vault_ops::write_text(&t.abs, &new)?;
+    vault_ops::write_note(ctx.root()?, &t.rel, &new, vault_ops::Origin::Edit)?;
     Ok(format!(
         "{} {}\n",
         if append {

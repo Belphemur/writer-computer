@@ -589,7 +589,7 @@ fn resolve_cmd(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErr
         &rel,
         side,
         &device::name(),
-        &crate::git::merge::Stamping::system(),
+        &crate::note_stamp::Stamping::system(),
         None,
     )
     .map_err(|e| CliError::fail(e.to_string()))?;
@@ -695,7 +695,7 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
             device: &dev,
             unlocked: None,
             announce: None,
-            stamping: crate::git::merge::Stamping::system(),
+            stamping: crate::note_stamp::Stamping::system(),
         },
     );
     if let Some(e) = outcome.error {

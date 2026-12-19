@@ -2240,7 +2240,7 @@ fn merging_text_for_the_editor_reads_the_vault_relative_path() {
             &base,
             &mine,
             &theirs,
-            &crate::git::merge::Stamping::TEST,
+            &crate::note_stamp::Stamping::TEST,
         )
         .unwrap()
         .text
@@ -2259,7 +2259,7 @@ fn merging_text_for_the_editor_reads_the_vault_relative_path() {
             &base,
             &base,
             &theirs,
-            &crate::git::merge::Stamping::TEST,
+            &crate::note_stamp::Stamping::TEST,
         )
         .unwrap()
         .text
@@ -2272,7 +2272,7 @@ fn merging_text_for_the_editor_reads_the_vault_relative_path() {
         &base,
         &mine,
         &theirs,
-        &crate::git::merge::Stamping::TEST,
+        &crate::note_stamp::Stamping::TEST,
     )
     .is_err());
     let outside = commands::merged_text(
@@ -2281,7 +2281,7 @@ fn merging_text_for_the_editor_reads_the_vault_relative_path() {
         &base,
         &mine,
         &theirs,
-        &crate::git::merge::Stamping::TEST,
+        &crate::note_stamp::Stamping::TEST,
     );
     assert!(outside.is_err());
 }

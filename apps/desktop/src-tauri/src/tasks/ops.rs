@@ -41,7 +41,7 @@ fn edit_file(
     let old = vault_ops::read_text(&c.abs)?;
     let e = f(&old)?;
     if e.text != old {
-        vault_ops::write_text(&c.abs, &e.text)?;
+        vault_ops::write_note(root, &c.rel, &e.text, vault_ops::Origin::Edit)?;
     }
     Ok(change(c.rel, &e))
 }
@@ -117,7 +117,7 @@ pub fn add(
         Err(e) => return Err(e),
     };
     let e = edit::append_task(&old, &line);
-    vault_ops::write_text(&c.abs, &e.text)?;
+    vault_ops::write_note(root, &c.rel, &e.text, vault_ops::Origin::Edit)?;
     Ok(change(c.rel, &e))
 }
 

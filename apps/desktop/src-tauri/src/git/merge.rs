@@ -22,8 +22,7 @@
 //! conflicting properties, for the status and (phase 4) the merge view.
 
 use crate::index::{frontmatter, patch};
-use crate::local_time::Zone;
-use crate::note_stamp;
+use crate::note_stamp::{self, Stamping};
 use crate::text_diff::lines::{diff_lines, Edit};
 use std::collections::BTreeMap;
 
@@ -251,49 +250,7 @@ fn undecided(_: &str) -> Option<Side> {
     None
 }
 
-/// What settles the two stamp keys of a note: the zone a zone-less value is read in and the clock.
-/// Injected into every merge, so the merge stays pure; [`Stamping::system`] is the one place that
-/// reads the system, once per sync or per resolution.
-#[derive(Debug, Clone, Copy)]
-pub struct Stamping {
-    /// The device's zone (`None` when the system's could not be read: a zone-less value then has
-    /// no instant, never a UTC one).
-    pub zone: Option<Zone>,
-    /// This device's clock, UTC epoch milliseconds.
-    pub now_ms: i64,
-}
-
 impl Stamping {
-    /// The system's zone and clock. An unreadable zone is logged once per process (no path, no
-    /// value) and leaves `zone` empty.
-    pub fn system() -> Stamping {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        let zone = Zone::system()
-            .inspect_err(|_| {
-                WARNED.call_once(|| {
-                    log::warn!("the system time zone is unreadable: zone-less stamps do not read")
-                });
-            })
-            .ok();
-        Stamping {
-            zone,
-            now_ms: crate::index::now_ms(),
-        }
-    }
-
-    /// A fixed zone and clock for tests: UTC, 2026-12-18T12:00:00Z. Tests never read the system's.
-    #[cfg(test)]
-    pub(crate) const TEST: Stamping = Stamping {
-        zone: Some(Zone::UTC),
-        now_ms: 1_797_595_200_000,
-    };
-
-    /// `self` for a note of the vault the stamp keys apply to; `None` for any other file, whose
-    /// keys are ordinary properties. `path` is vault-relative.
-    pub fn for_path(&self, path: &str) -> Option<&Stamping> {
-        note_stamp::eligible(path).then_some(self)
-    }
-
     /// The instant a side's entry (`key: value` as written) stands for. `None` when the side has
     /// no such entry, holds the key twice, the value is not a stored time
     /// ([`note_stamp::instant_of`], the one reader) or is [`note_stamp::plausible`] no more

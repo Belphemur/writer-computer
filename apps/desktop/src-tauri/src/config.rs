@@ -253,6 +253,10 @@ pub struct SettingDef {
     /// The OS family the setting applies to; Settings lists it there only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<SettingPlatform>,
+    /// Never listed in Settings: a switch that is not for users yet (the vault's note timestamps,
+    /// until the phases that make it safe have landed, `SPECs/note-timestamps-spec.md`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     /// Show the row only while another setting has this value (Settings hides it otherwise).
     #[serde(rename = "showWhen", default, skip_serializing_if = "Option::is_none")]
     pub show_when: Option<SettingCondition>,
@@ -328,6 +332,22 @@ pub fn read_global_string(global_config_dir: &Path, key: &str) -> Option<String>
     read_global_value(global_config_dir, key)?
         .as_str()
         .map(str::to_string)
+}
+
+/// The vault's own config file, the workspace layer: `<root>/.writer/config`. The one spelling of
+/// the path, for the settings loader and for the code that reads a switch without it.
+pub fn workspace_config_path(root: &Path) -> PathBuf {
+    root.join(".writer").join("config")
+}
+
+/// One boolean of the vault's own `config` (`<root>/.writer/config`, the workspace layer), read
+/// without a [`Settings`]: what the code that writes a note (the app and the `writer` CLI alike)
+/// asks. `None` when the file or the key is absent, or the value is not a boolean.
+pub fn read_workspace_bool(root: &Path, key: &str) -> Option<bool> {
+    let raw = std::fs::read_to_string(workspace_config_path(root)).ok()?;
+    parse_config_with_defaults(&raw, None)
+        .remove(key)?
+        .as_bool()
 }
 
 /// One value of the global `config` file in `global_config_dir`, whatever its type: what the
@@ -423,7 +443,7 @@ pub(crate) struct WorkspaceSettingsLoader {
 
 impl WorkspaceSettingsLoader {
     pub(crate) fn read(&self, workspace_root: &Path) -> WorkspaceSettingsLayer {
-        let path = workspace_root.join(".writer").join("config");
+        let path = workspace_config_path(workspace_root);
         let (raw, values) = if path.exists() {
             let raw = std::fs::read_to_string(&path).unwrap_or_default();
             let values = parse_config_with_defaults(&raw, Some(&self.defaults));

@@ -1074,7 +1074,9 @@ fn restore(root: &Path, f: &FileRec) -> Result<(), String> {
             }
             // not recorded as a self-write: the watcher reports it like any external edit, so an
             // open tab reloads
-            vault_ops::write_text(&c.abs, text).map_err(|e| e.to_string())?;
+            // the Undo is not an update of the note (`Origin::Mechanical`): written as the turn found it
+            vault_ops::write_note_at(root, &c.abs, text, vault_ops::Origin::Mechanical)
+                .map_err(|e| e.to_string())?;
         }
         Snap::Text(None) => match std::fs::remove_file(&c.abs) {
             Ok(()) => {}
