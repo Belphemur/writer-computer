@@ -140,8 +140,9 @@ describe("tool kinds", () => {
       decisionReason: null,
       suggestions: [],
     };
+    // The `temp_*` tools (ADR 2026-12-18) came after the old classes: they have no "as before".
     const tools = Object.values(writerCommands.commands).flatMap((c) =>
-      "tool" in c && c.tool ? [c.tool] : [],
+      "tool" in c && c.tool && !c.tool.startsWith("temp_") ? [c.tool] : [],
     );
     expect(tools.length).toBeGreaterThan(50);
     const keys = new Set([...FALLBACK, ...OLD_CLASSES.flatMap(([, , k]) => k), "content", "x"]);

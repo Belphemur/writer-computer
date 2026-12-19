@@ -30,6 +30,7 @@
 pub mod app_run;
 mod boot;
 pub mod chat_tmp;
+pub mod chat_tmp_files;
 mod deps;
 mod engine;
 mod envs;
@@ -43,6 +44,7 @@ mod skill;
 mod stage;
 pub use layer::RootChanges;
 pub use stage::{inputs_digest, sandbox_visible};
+mod nofollow;
 mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;

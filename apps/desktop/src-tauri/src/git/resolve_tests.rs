@@ -416,7 +416,7 @@ fn edits_that_landed_after_the_view_opened_are_merged_with_their_stamp() {
 }
 
 #[test]
-fn a_rename_settles_the_keys_by_the_path_mine_has_after_it() {
+fn a_sync_replay_settles_the_keys_by_the_path_mine_has_after_a_rename() {
     need_git!();
     let from = |base: &str, to: &str| {
         let w = World::new();
@@ -450,6 +450,79 @@ fn a_rename_settles_the_keys_by_the_path_mine_has_after_it() {
         .flat_map(|c| c.properties.iter().map(|p| p.as_str()))
         .collect();
     assert_eq!(names, ["updated_at"], "{:?}", r.conflicts);
+}
+
+/// Both devices renamed the stamped `Note.md`: A (theirs) to `theirs_name`, as it was (a sync follows only a move of the same bytes); B (mine) to
+/// `mine_name`, edited, with a later `created_at` and `updated_at`.
+fn stamped_rename(
+    w: &World,
+    mine_name: &str,
+    theirs_name: &str,
+) -> crate::git::sync::tests::Device {
+    // long enough that a one-line edit still reads as the same file moved
+    let long = format!("{STAMPED}{}", "filler line of text\n".repeat(20));
+    let (a, b) = pair(w, &[("Note.md", &long)]);
+    let on = |line: &str, created: &str, updated: &str| {
+        long.replace("five", line)
+            .replace("2026-12-01T09", created)
+            .replace("2026-12-10T09", updated)
+    };
+    std::fs::remove_file(a.root.join("Note.md")).unwrap();
+    a.write(theirs_name, &long);
+    a.commit();
+    a.ok();
+    std::fs::remove_file(b.root.join("Note.md")).unwrap();
+    b.write(
+        mine_name,
+        &on("FIVE from B", "2026-12-05T09", "2026-12-12T09"),
+    );
+    b.commit();
+    let r = b.ok();
+    assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
+    assert_eq!(r.conflicts[0].theirs_path.as_deref(), Some(theirs_name));
+    b
+}
+
+const SETTLED: [&str; 2] = [
+    "created_at: 2026-12-01T09:00:00Z",
+    "updated_at: 2026-12-12T09:00:00Z",
+];
+const UNTOUCHED_THEIRS: [&str; 2] = [
+    "created_at: 2026-12-01T09:00:00Z",
+    "updated_at: 2026-12-10T09:00:00Z",
+];
+
+/// Taking a side and saving the merge view write one file: the name it is written under says
+/// whether it is a note with the two keys, whichever side's name that is.
+#[test]
+fn a_resolution_settles_the_keys_by_the_name_it_writes() {
+    need_git!();
+    let take_theirs = |mine: &str, theirs: &str| {
+        let w = World::new();
+        let b = stamped_rename(&w, mine, theirs);
+        take(&b.root, mine, Take::Theirs, "B", &Stamping::TEST, None).unwrap();
+        b.read(theirs)
+    };
+    // a note over a file that is no note, taking the file: byte for byte
+    let text = take_theirs("FromB.md", "Drawing.excalidraw.md");
+    assert_eq!(keys_of(&text), UNTOUCHED_THEIRS, "{text}");
+    // a file that is no note over a note, taking the note: settled
+    let text = take_theirs("Drawing.excalidraw.md", "FromA.md");
+    assert_eq!(keys_of(&text), SETTLED, "{text}");
+    // taking mine writes under mine's name: no note, byte for byte
+    let w = World::new();
+    let b = stamped_rename(&w, "Drawing.excalidraw.md", "FromA.md");
+    let mine = b.read("Drawing.excalidraw.md");
+    take(
+        &b.root,
+        "Drawing.excalidraw.md",
+        Take::Mine,
+        "B",
+        &Stamping::TEST,
+        None,
+    )
+    .unwrap();
+    assert_eq!(b.read("Drawing.excalidraw.md"), mine);
 }
 
 #[test]

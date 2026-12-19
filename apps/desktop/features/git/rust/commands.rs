@@ -1111,8 +1111,9 @@ pub async fn git_merge_text<R: Runtime>(
 }
 
 /// The merge under [`git_merge_text`]. `path` (the editor sends an absolute one) is confined to
-/// the vault like every conflict path and the merge sees the vault-relative one: whether a note
-/// carries the two stamp keys depends on where it lives.
+/// the vault (`.obsidian` is allowed, as in the sync, which writes there; `.git` and anything outside
+/// are refused) and the merge sees the vault-relative one: whether a note carries the two stamp
+/// keys depends on where it lives ([`note_stamp::eligible`] keeps a tool folder's notes out).
 pub(super) fn merged_text(
     root: &std::path::Path,
     path: &str,
@@ -1121,7 +1122,7 @@ pub(super) fn merged_text(
     theirs: &str,
     stamping: &git::merge::Stamping,
 ) -> Result<MergedText, AppError> {
-    let rel = vault_ops::confine(root, path)
+    let rel = vault_ops::confine_unprotected(root, path)
         .map_err(|e| AppError::Refused(e.to_string()))?
         .rel;
     let merged = git::merge::merge_file(

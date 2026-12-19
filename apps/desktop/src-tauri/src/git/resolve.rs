@@ -220,6 +220,7 @@ pub fn save(
     let root = &root.canonicalize()?;
     let repo = Repo::open(root)?.ok_or(repo::Error::NotARepo)?;
     let v = versions(root, &repo, path)?;
+    let final_path = choice.final_path.unwrap_or(path);
     let pick = |name: &str| {
         choice
             .picks
@@ -234,7 +235,7 @@ pub fn save(
         &v.theirs,
         &pick,
         choice.body,
-        stamping,
+        stamping.for_path(final_path),
     )
     .map_err(|left| {
         Error::Undecided(
@@ -245,7 +246,6 @@ pub fn save(
         )
     })?;
     let result = with_later_edits(root, path, choice.mine, result, stamping)?;
-    let final_path = choice.final_path.unwrap_or(path);
     finish(
         root,
         &repo,
@@ -311,7 +311,7 @@ impl Take {
 /// path in a rename) or theirs (the other device's version); a binary takes mine (the conflict
 /// copy goes over the file), theirs (the copy is dropped) or both (the copy stays). A text note
 /// keeps the side's text whole except the two stamp keys, which settle over both sides as in every
-/// merge ([`merge::take_stamped`]; `path`, mine's, says whether the note has them).
+/// merge ([`merge::take_stamped`]; the path written to says whether the note has them: mine's, or theirs' in a rename).
 pub fn take(
     root: &Path,
     path: &str,
@@ -337,7 +337,7 @@ pub fn take(
                 let at = record.theirs_path.as_deref().unwrap_or(path).to_string();
                 // mine, when it reads: a note deleted or not text has no stamp to keep
                 let mine = disk_text(root, path).unwrap_or_default();
-                let bytes = merge::take_stamped(path, &v.theirs, &mine, stamping);
+                let bytes = merge::take_stamped(&at, &v.theirs, &mine, stamping);
                 finish(
                     root,
                     &repo,

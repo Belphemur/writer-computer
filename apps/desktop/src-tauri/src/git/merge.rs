@@ -290,7 +290,7 @@ impl Stamping {
 
     /// `self` for a note of the vault the stamp keys apply to; `None` for any other file, whose
     /// keys are ordinary properties. `path` is vault-relative.
-    fn for_path(&self, path: &str) -> Option<&Stamping> {
+    pub fn for_path(&self, path: &str) -> Option<&Stamping> {
         note_stamp::eligible(path).then_some(self)
     }
 
@@ -618,7 +618,8 @@ pub fn view_parts(
 
 /// The file the user's choices make: for a note the front matter (the conflicting properties
 /// decided by `picks`) followed by `body`; any other file is `body`. `Err` lists the properties
-/// still undecided.
+/// still undecided. `path` (mine's) says how the file reads; `stamping` is `Stamping::for_path` of where the
+/// result is written: `Some` when the two stamp keys are settled there ([`note_stamp::eligible`]).
 pub fn compose(
     path: &str,
     base: &str,
@@ -626,7 +627,7 @@ pub fn compose(
     theirs: &str,
     picks: Picks<'_>,
     body: &str,
-    stamping: &Stamping,
+    stamping: Option<&Stamping>,
 ) -> Result<String, Vec<PropertyConflict>> {
     if !is_markdown(path) {
         return Ok(body.to_string());
@@ -634,19 +635,23 @@ pub fn compose(
     let (fb, fm, ft) = (split_note(base), split_note(mine), split_note(theirs));
     Ok(format!(
         "{}{body}",
-        merge_front(&fb, &fm, &ft, picks, stamping.for_path(path))?
+        merge_front(&fb, &fm, &ft, picks, stamping)?
     ))
 }
 
 /// A whole side taken (the merge view's "Take mine" and "Take theirs", `writer git:resolve`):
 /// `taken` as it is, except the two stamp keys, which `stamping` settles over both sides as in
 /// every merge (the earlier `created_at`, the later `updated_at`; a value that does not read loses,
-/// a tie or no value that reads keeps `taken`'s). Only for a note `path` names
-/// ([`note_stamp::eligible`]); any other file is `taken` byte for byte.
+/// a tie or no value that reads keeps `taken`'s). Only for a note `path` names, the path the
+/// result is written to ([`note_stamp::eligible`]); any other file is `taken` byte for byte, and
+/// so is a `taken` whose front matter cannot be read safely (an opening fence never closed).
 pub fn take_stamped(path: &str, taken: &str, other: &str, stamping: &Stamping) -> String {
     let (Some(stamping), Some(fo)) = (stamping.for_path(path), split_note(other)) else {
         return taken.to_string();
     };
+    if frontmatter::is_unterminated(taken) {
+        return taken.to_string();
+    }
     let ft = split_note(taken);
     let t_in = ft.as_ref().map_or("", |f| f.inner);
     let (Ok(st), Ok(so)) = (patch::entry_spans(t_in), patch::entry_spans(fo.inner)) else {
@@ -684,7 +689,13 @@ pub fn take_stamped(path: &str, taken: &str, other: &str, stamping: &Stamping) -
     // the fences come from `taken`, else from the other side (as in a merge)
     match ft {
         Some(f) => format!("{}{inner}{}{}", f.open, f.close, f.body),
-        None => format!("{}{inner}{}{taken}", fo.open, fo.close),
+        None => {
+            // a byte-order mark stays first: the block goes after it
+            let (bom, rest) =
+                taken.split_at(taken.len() - taken.trim_start_matches('\u{feff}').len());
+            let open = fo.open.trim_start_matches('\u{feff}');
+            format!("{bom}{open}{inner}{}{rest}", fo.close)
+        }
     }
 }
 

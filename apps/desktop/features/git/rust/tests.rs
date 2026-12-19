@@ -2249,7 +2249,32 @@ fn merging_text_for_the_editor_reads_the_vault_relative_path() {
     assert_eq!(merge("Note.md"), Some(theirs.clone()));
     // a skill under `.agents/`: the keys are ordinary properties, both changed: a conflict
     assert_eq!(merge(".agents/skills/x.md"), None);
-    // outside the vault: refused
+    // a tool folder's note is merged, as the sync does; its keys are ordinary properties
+    assert_eq!(merge(".obsidian/plugins/x/Note.md"), None);
+    let one_side = |rel: &str| {
+        let path = root.join(rel).to_string_lossy().into_owned();
+        commands::merged_text(
+            &root,
+            &path,
+            &base,
+            &base,
+            &theirs,
+            &crate::git::merge::Stamping::TEST,
+        )
+        .unwrap()
+        .text
+    };
+    assert_eq!(one_side(".obsidian/Note.md"), Some(theirs.clone()));
+    // `.git` and outside the vault: refused
+    assert!(commands::merged_text(
+        &root,
+        &root.join(".git/Note.md").to_string_lossy(),
+        &base,
+        &mine,
+        &theirs,
+        &crate::git::merge::Stamping::TEST,
+    )
+    .is_err());
     let outside = commands::merged_text(
         &root,
         "/elsewhere/Note.md",
