@@ -133,6 +133,18 @@ describe("copy from the agent transcript", () => {
     expect(writeText).toHaveBeenLastCalledWith("x\ny"); // the text drawn, not a slice of the source
   });
 
+  it("copies the Markdown source of a selected footnote entry", async () => {
+    render(["Claim[^1].\n\n[^1]: Smith 2020"]);
+    const li = container.querySelector("li#fn-1")!;
+    selectContents(li);
+    await finish();
+    expect(writeText).toHaveBeenLastCalledWith("Smith 2020");
+    const first = text(li)[0]!;
+    selectRange(first, 0, first, 10); // just the entry text, without its back arrow
+    await finish();
+    expect(writeText).toHaveBeenLastCalledWith("Smith 2020");
+  });
+
   it("copies two messages separated by a blank line", async () => {
     render(["Second **answer**"], "First *question*");
     const hs = hosts();

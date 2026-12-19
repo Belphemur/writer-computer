@@ -34,6 +34,7 @@ describe("agent markdown footnotes", () => {
 
     const section = host.querySelector("section.footnotes");
     expect(section).not.toBeNull();
+    expect(section!.querySelector("h2")?.textContent).toBe("Footnotes");
     const li = section!.querySelector("li#fn-1");
     expect(li?.textContent).toContain("Smith 2020");
     const back = li!.querySelector("a.footnote-backref");
@@ -169,6 +170,11 @@ describe("streaming footnotes", () => {
     expect(markdownBlockCache.stats().entries).toBe(0);
     // the same cache still stores ordinary prose
     renderAgentMarkdownBlocks("A paragraph.\n\nAnother paragraph.\n\nLast one.");
+    expect(markdownBlockCache.stats().entries).toBeGreaterThan(0);
+  });
+
+  it("keeps regex-like footnote text in code spans cacheable", () => {
+    renderAgentMarkdownBlocks("`[^a-z]` and `^[a-z]+$`\n\nAnother paragraph.\n\nLast one.");
     expect(markdownBlockCache.stats().entries).toBeGreaterThan(0);
   });
 });

@@ -19,7 +19,7 @@ describe("footnote references and definitions", () => {
   test("a reference renders a superscript and one Footnotes section with a back arrow", () => {
     const html = render("Claim[^1].\n\n[^1]: Smith 2020");
     expect(html).toContain(`${ref(1, "fnref-1-1")}.`);
-    expect(html).toContain('<section class="footnotes"><ol><li id="fn-1">');
+    expect(html).toContain('<section class="footnotes"><h2>Footnotes</h2><ol><li id="fn-1">');
     expect(html).toContain("<p>Smith 2020 ");
     expect(html).toContain('<a class="footnote-backref" href="#fnref-1-1">↩</a></p>');
     // the definition line is not an ordinary paragraph
@@ -88,11 +88,39 @@ describe("footnote references and definitions", () => {
     expect(html).toContain("<p>First ");
     expect(html).not.toContain("Second </p></li>");
     const section = html.slice(html.indexOf('<section class="footnotes">'));
+    expect(section).toContain("<h2>Footnotes</h2>");
     expect(section).toContain('<li id="fn-1">');
     expect(section).toContain("[^unused] Left over <em>unused</em>");
     expect(section).toContain("[^a] Second <em>duplicate</em>");
     // listed outside the ordered list, without a back arrow
     expect(section.indexOf("</ol>")).toBeLessThan(section.indexOf("[^unused]"));
+  });
+
+  test("an unused-only section still renders the Footnotes title", () => {
+    const html = render("[^unused]: Left over");
+    expect(html).toContain('<section class="footnotes"><h2>Footnotes</h2>');
+    expect(html).toContain("[^unused] Left over <em>unused</em>");
+  });
+
+  test("lazy continuation lines stay in the definition, while a block ends it", () => {
+    const html = render("Claim[^a].\n\n[^a]: first\ncontinued\n\n# Heading");
+    expect(html).toContain("<p>first\ncontinued ");
+    expect(html).toContain("<h1>Heading</h1>");
+    const next = render("A[^1] B[^2].\n\n[^1]: one\n[^2]: two\nlazy");
+    expect(next).toContain("<p>one ");
+    expect(next).toContain("<p>two\nlazy ");
+  });
+
+  test("a definition inside a blockquote resolves references from the message", () => {
+    const html = render("> Claim[^1].\n> [^1]: Smith");
+    expect(html).toContain(ref(1, "fnref-1-1"));
+    expect(html).toContain('<li id="fn-1"><p>Smith ');
+  });
+
+  test("a definition body resolves a reference link defined later in the message", () => {
+    const html = render("Claim[^a].\n\n[^a]: See [site].\n\n[site]: https://example.com");
+    expect(html).toContain('<a href="https://example.com">site</a>');
+    expect(html).not.toContain("[site]");
   });
 });
 

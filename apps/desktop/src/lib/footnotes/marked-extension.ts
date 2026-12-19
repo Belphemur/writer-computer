@@ -13,7 +13,9 @@
 import type {
   MarkedExtension,
   RendererThis,
+  Rules,
   Token,
+  Tokens,
   TokenizerAndRendererExtension,
   TokenizerThis,
 } from "marked";
@@ -53,17 +55,25 @@ interface FootnoteDefinitionToken {
   raw: string;
   label: string;
   paragraphs: Token[][];
+  /** Source offset of the text after `[^label]:` within `raw`, and the end of its last line. */
+  contentFrom?: number;
+  contentTo?: number;
+  /** Inline parsing waits until the block pass registered every link definition. */
+  parseParagraphs?: () => Token[][];
 }
 
 interface SectionEntry {
   number: number;
   paragraphs: Token[][];
   refs: { href: string; text: string }[];
+  /** The footnote text's source range (its definition's content or its inline text). */
+  range: [number, number];
 }
 
 interface SectionExtra {
   label: string;
   paragraphs: Token[][];
+  range: [number, number];
 }
 
 interface FootnotesSectionToken {
@@ -89,6 +99,20 @@ function stateOf(lexer: object): LexerState {
   }
   return state;
 }
+
+/** Full sources of manual `Lexer.lex` calls, keyed by their options object (the `preprocess` hook
+ *  records `marked.parse` calls itself). `definitionExtension.start` indexes definition lines once
+ *  per source instead of rescanning the remaining document for every paragraph. */
+const footnoteSources = new WeakMap<object, string>();
+const normalizeSource = (src: string): string => src.replace(/\r\n|\r/g, "\n");
+
+/** Records the source passed to a manual `Lexer.lex(source, options)` call. */
+export function withFootnoteSource<T extends object>(options: T, source: string): T {
+  footnoteSources.set(options, normalizeSource(source));
+  return options;
+}
+
+const definitionIndexes = new WeakMap<object, { source: string; starts: number[] }>();
 
 // -- definition scanning ------------------------------------------------------------------------
 
@@ -122,12 +146,19 @@ function leadingChars(line: string): number {
 }
 
 /** The definition start of a line, if any: `[^label]:` under four columns of indent. */
-function definitionHead(line: string): { label: string; content: string } | null {
+function definitionHead(
+  line: string,
+): { label: string; content: string; contentOffset: number } | null {
   if (indentColumns(line) >= DEFINITION_INDENT) return null;
-  const body = line.slice(leadingChars(line));
+  const indent = leadingChars(line);
+  const body = line.slice(indent);
   const start = matchDefinitionStart(body);
   if (!start) return null;
-  return { label: start.label, content: body.slice(start.markLength) };
+  return {
+    label: start.label,
+    content: body.slice(start.markLength),
+    contentOffset: indent + start.markLength,
+  };
 }
 
 /** Removes up to `columns` columns of leading indentation from a continuation line. */
@@ -160,6 +191,37 @@ function nextDefinitionStart(src: string): number | undefined {
     at = line.next;
   }
   return undefined;
+}
+
+/** Every offset in `src` where a definition line starts. */
+function definitionStartsIn(src: string): number[] {
+  const starts: number[] = [];
+  let at = 0;
+  while (at <= src.length) {
+    const line = readLine(src, at);
+    if (definitionHead(line.text)) starts.push(at);
+    if (line.next >= src.length) break;
+    at = line.next;
+  }
+  return starts;
+}
+
+/** Whether an unindented line interrupts an open footnote paragraph. Uses marked's own block
+ *  rules, so a lazy continuation line follows marked's paragraph boundaries (a new definition,
+ *  heading, list, quote, fence, rule, HTML block or table ends the paragraph; `===` does not). */
+function interruptsDefinition(rules: Rules, line: string, rest: string): boolean {
+  if (definitionHead(line)) return true;
+  if (
+    rules.block.heading.test(line) ||
+    rules.block.hr.test(line) ||
+    rules.block.fences.test(line) ||
+    rules.block.html.test(line) ||
+    rules.other.blockquoteStart.test(line) ||
+    rules.other.listInterruptsParagraph.test(line)
+  ) {
+    return true;
+  }
+  return rules.block.table.exec(rest) !== null;
 }
 
 function splitParagraphs(lines: string[]): string[] {
@@ -200,7 +262,32 @@ function lexerIsTop(lexer: TokenizerThis["lexer"]): boolean {
 const definitionExtension: TokenizerAndRendererExtension = {
   name: "footnote-definition",
   level: "block",
-  start(src: string) {
+  start(this: TokenizerThis, src: string) {
+    // Only a paragraph at a block's left edge needs a definition to interrupt it.
+    if (!lexerIsTop(this.lexer)) return undefined;
+    const lexer = this.lexer;
+    if (!lexer.state.inBlockquote) {
+      const source = footnoteSources.get(lexer.options as unknown as object);
+      if (source !== undefined) {
+        let index = definitionIndexes.get(lexer);
+        if (!index || index.source !== source) {
+          index = { source, starts: definitionStartsIn(source) };
+          definitionIndexes.set(lexer, index);
+        }
+        const base = source.length - src.length;
+        if (base >= 0) {
+          const { starts } = index;
+          let lo = 0;
+          let hi = starts.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (starts[mid]! < base) lo = mid + 1;
+            else hi = mid;
+          }
+          return lo < starts.length ? starts[lo]! - base : undefined;
+        }
+      }
+    }
     return nextDefinitionStart(src);
   },
   tokenizer(this: TokenizerThis, src: string) {
@@ -209,10 +296,14 @@ const definitionExtension: TokenizerAndRendererExtension = {
     const first = readLine(src, 0);
     const head = definitionHead(first.text);
     if (!head) return undefined;
+    const rules = this.lexer.tokenizer.rules;
     const lines = [head.content];
+    let paragraphOpen = head.content.trim() !== "";
+    let contentEnd = first.text.length;
     let at = first.next;
     let rawEnd = first.next;
     while (at < src.length) {
+      const lineStart = at;
       const line = readLine(src, at);
       const blank = line.text.trim() === "";
       if (blank) {
@@ -229,46 +320,41 @@ const definitionExtension: TokenizerAndRendererExtension = {
         }
         if (!next || !continuesDefinition(indentColumns(next.text), false)) break;
         lines.push("");
+        paragraphOpen = false;
+        contentEnd = lineStart;
         at = line.next;
         rawEnd = line.next;
         continue;
       }
-      if (!continuesDefinition(indentColumns(line.text), false)) break;
-      lines.push(stripIndent(line.text, DEFINITION_INDENT));
+      if (continuesDefinition(indentColumns(line.text), false)) {
+        lines.push(stripIndent(line.text, DEFINITION_INDENT));
+        paragraphOpen = true;
+      } else if (paragraphOpen && !interruptsDefinition(rules, line.text, src.slice(at))) {
+        // Lazy continuation, as in a list item: an unindented line right after the paragraph.
+        lines.push(stripIndent(line.text, DEFINITION_INDENT));
+      } else {
+        break;
+      }
+      contentEnd = lineStart + line.text.length;
       at = line.next;
       rawEnd = line.next;
     }
+    const lexer = this.lexer;
     return {
       type: "footnote-definition",
       raw: src.slice(0, rawEnd),
       label: head.label,
-      paragraphs: paragraphsOf(this.lexer, lines),
+      contentFrom: head.contentOffset,
+      contentTo: contentEnd,
+      paragraphs: [],
+      // Inline parsing waits until every block, and so every link definition, is registered.
+      parseParagraphs: () => paragraphsOf(lexer, lines),
     } as unknown as Token;
   },
   renderer: () => "",
 };
 
 // -- references and inline footnotes ------------------------------------------------------------
-
-/** The earliest `[^` or `^[` in `src` that can start a footnote (not `[[^` and not escaped):
- *  the inline extension's `start`, so inline text stops before a reference. */
-function nextFootnoteStart(src: string): number | undefined {
-  let best = -1;
-  for (const needle of ["[^", "^["]) {
-    let from = 0;
-    while (from < src.length) {
-      const at = src.indexOf(needle, from);
-      if (at < 0) break;
-      if (src[at - 1] === "\\" || (needle === "[^" && src[at - 1] === "[")) {
-        from = at + 1;
-        continue;
-      }
-      if (best < 0 || at < best) best = at;
-      break;
-    }
-  }
-  return best >= 0 ? best : undefined;
-}
 
 function renderFootnote(this: RendererThis, token: Token): string {
   const t = token as FootnoteToken;
@@ -279,9 +365,6 @@ function renderFootnote(this: RendererThis, token: Token): string {
 const footnoteExtension: TokenizerAndRendererExtension = {
   name: "footnote",
   level: "inline",
-  start(src: string) {
-    return nextFootnoteStart(src);
-  },
   tokenizer(this: TokenizerThis, src: string) {
     if (stateOf(this.lexer).footnoteDepth > 0) return undefined;
     if (src.startsWith("[^")) {
@@ -314,15 +397,26 @@ const footnoteExtension: TokenizerAndRendererExtension = {
 
 // -- the section at the end ---------------------------------------------------------------------
 
-function renderExtra(this: RendererThis, extra: SectionExtra, marker: string): string {
+/** The optional source-range attribute (`#start-end`) a renderer adds to each generated entry. */
+const rangeAttrHtml = (attr: string | undefined, range: [number, number]): string =>
+  attr ? ` ${attr}="#${range[0]}-${range[1]}"` : "";
+
+function renderExtra(
+  this: RendererThis,
+  extra: SectionExtra,
+  marker: string,
+  rangeAttr?: string,
+): string {
   const content = extra.paragraphs
     .map((tokens) => this.parser.parseInline(tokens))
     .filter(Boolean)
     .join(" ");
-  return `<p>[^${escapeHtml(extra.label)}]${content ? ` ${content}` : ""} <em>${marker}</em></p>`;
+  return `<p${rangeAttrHtml(rangeAttr, extra.range)}>[^${escapeHtml(extra.label)}]${
+    content ? ` ${content}` : ""
+  } <em>${marker}</em></p>`;
 }
 
-function renderFootnotes(this: RendererThis, token: Token): string {
+function renderFootnotes(this: RendererThis, token: Token, rangeAttr?: string): string {
   const t = token as FootnotesSectionToken;
   const entries = t.entries
     .map((entry) => {
@@ -343,34 +437,80 @@ function renderFootnotes(this: RendererThis, token: Token): string {
           })
           .join("");
       }
-      return `<li id="${footnoteEntryId(entry.number)}">${body}</li>`;
+      return `<li id="${footnoteEntryId(entry.number)}"${rangeAttrHtml(
+        rangeAttr,
+        entry.range,
+      )}>${body}</li>`;
     })
     .join("");
-  const unused = t.unused.map((entry) => renderExtra.call(this, entry, "unused")).join("");
-  const shadowed = t.shadowed.map((entry) => renderExtra.call(this, entry, "duplicate")).join("");
-  return `<section class="${FOOTNOTES_SECTION_CLASS}">${
+  const unused = t.unused
+    .map((entry) => renderExtra.call(this, entry, "unused", rangeAttr))
+    .join("");
+  const shadowed = t.shadowed
+    .map((entry) => renderExtra.call(this, entry, "duplicate", rangeAttr))
+    .join("");
+  return `<section class="${FOOTNOTES_SECTION_CLASS}"><h2>Footnotes</h2>${
     entries ? `<ol>${entries}</ol>` : ""
   }${unused}${shadowed}</section>`;
 }
 
-const sectionExtension: TokenizerAndRendererExtension = {
-  name: "footnotes",
-  renderer: renderFootnotes,
-};
-
-/** `[^label]` references, `^[inline]` footnotes and `[^label]: …` definitions as marked tokens. */
-export const footnoteMarkedExtension: MarkedExtension = {
-  extensions: [definitionExtension, footnoteExtension, sectionExtension],
-  hooks: {
-    processAllTokens: (tokens) => appendFootnoteSection(tokens as Token[]),
+/** Stops inline text right before `^[` (a reference's `[` already stops marked's own text rule),
+ *  so no inline `start` callback has to rescan the remaining paragraph at every token. */
+const inlineTextTokenizer = {
+  inlineText(src: string): Tokens.Text | undefined {
+    const proto = Object.getPrototypeOf(this) as {
+      inlineText(src: string): Tokens.Text | undefined;
+    };
+    const token = proto.inlineText.call(this, src);
+    if (!token || token.raw.length <= 1 || token.raw.length >= src.length) return token;
+    if (!token.raw.endsWith("^") || src[token.raw.length] !== "[") return token;
+    token.raw = token.raw.slice(0, -1);
+    if (token.text.endsWith("^")) token.text = token.text.slice(0, -1);
+    return token;
   },
 };
+
+export interface FootnoteMarkedOptions {
+  /** Attribute name stamped on each generated entry with its source range as `#start-end`
+   *  (the agent transcript's copy-on-select contract). Absent: no range attribute is emitted. */
+  rangeAttr?: string;
+}
+
+/** `[^label]` references, `^[inline]` footnotes and `[^label]: …` definitions as marked tokens. */
+export function createFootnoteMarkedExtension(
+  options: FootnoteMarkedOptions = {},
+): MarkedExtension {
+  const sectionExtension: TokenizerAndRendererExtension = {
+    name: "footnotes",
+    renderer(this: RendererThis, token: Token) {
+      return renderFootnotes.call(this, token, options.rangeAttr);
+    },
+  };
+  return {
+    extensions: [definitionExtension, footnoteExtension, sectionExtension],
+    tokenizer: inlineTextTokenizer,
+    hooks: {
+      preprocess(markdown) {
+        const opts = (this as unknown as { options?: object }).options;
+        if (opts) footnoteSources.set(opts, normalizeSource(markdown));
+        return markdown;
+      },
+      processAllTokens(this: unknown, tokens) {
+        const opts = (this as { options?: object }).options;
+        const source = opts ? footnoteSources.get(opts) : undefined;
+        return appendFootnoteSection(tokens as Token[], source);
+      },
+    },
+  };
+}
+
+export const footnoteMarkedExtension: MarkedExtension = createFootnoteMarkedExtension();
 
 // -- numbering and the end section --------------------------------------------------------------
 
 type FootnoteItemToken = FootnoteToken | FootnoteDefinitionToken;
 
-function walkTokens(list: Token[], visit: (token: Token) => boolean): void {
+function walkTokens(list: readonly Token[], visit: (token: Token) => boolean): void {
   for (const token of list) {
     if (!visit(token)) continue;
     if (token.type === "list") {
@@ -395,38 +535,107 @@ function walkTokens(list: Token[], visit: (token: Token) => boolean): void {
 
 /** Numbers the footnote tokens of a lexed document from the shared model, writes each reference's
  *  number and anchors on its token, and appends the one Footnotes section token at the end. The
- *  caller passes the array `Lexer.lex` returned; `marked.parse` does it through the hook. Returns
- *  the same array. Idempotent. */
-export function appendFootnoteSection(tokens: Token[]): Token[] {
+ *  caller passes the array `Lexer.lex` returned; `marked.parse` does it through the hook. When
+ *  `source` is passed, each token's real source offsets are located (the model and the section's
+ *  copy ranges need them). Returns the same array. Idempotent. */
+export function appendFootnoteSection(tokens: Token[], source?: string): Token[] {
   if (tokens.some((token) => token.type === "footnotes")) return tokens;
   const items: FootnoteItem[] = [];
   const tokenByItem = new Map<FootnoteItem, FootnoteItemToken>();
-  let pos = 0;
+  const text = source === undefined ? undefined : normalizeSource(source);
+  let searchAt = 0;
+  let fallbackPos = 0;
+
+  const findStart = (raw: string, kind: "footnote" | "footnote-definition"): number => {
+    if (text === undefined) return -1;
+    const firstLine = raw.split("\n", 1)[0]!;
+    let from = searchAt;
+    while (from <= text.length) {
+      const idx = text.indexOf(firstLine, from);
+      if (idx < 0) return -1;
+      let valid = true;
+      if (kind === "footnote-definition") {
+        const lineStart = text.lastIndexOf("\n", idx - 1) + 1;
+        valid = /^(?: {0,3}> ?)*$/.test(text.slice(lineStart, idx));
+      } else {
+        if (text[idx - 1] === "\\") valid = false;
+        if (raw.startsWith("[^") && text[idx - 1] === "[") valid = false;
+      }
+      if (valid) return idx;
+      from = idx + 1;
+    }
+    return -1;
+  };
+
+  // Maps an offset inside a token's `raw` to its offset in the source. A blockquote's token raw
+  // has its `> ` prefixes stripped on continuation lines, so align those lines when needed.
+  const mapRaw = (idx: number, raw: string, offset: number): number => {
+    if (text === undefined) return idx + offset;
+    if (text.startsWith(raw, idx)) return idx + offset;
+    const rawLines = raw.split("\n");
+    const starts = [idx];
+    let srcPos = idx + rawLines[0]!.length;
+    for (let i = 1; i < rawLines.length; i++) {
+      const nl = text.indexOf("\n", srcPos);
+      srcPos = nl < 0 ? text.length : nl + 1;
+      const line = rawLines[i]!;
+      const found = line === "" ? srcPos : text.indexOf(line, srcPos);
+      if (found >= 0) srcPos = found;
+      starts.push(srcPos);
+      srcPos += line.length;
+    }
+    let line = 0;
+    let rem = offset;
+    while (line < rawLines.length - 1 && rem > rawLines[line]!.length) {
+      rem -= rawLines[line]!.length + 1;
+      line++;
+    }
+    return starts[line]! + rem;
+  };
+
+  const locate = (
+    raw: string,
+    kind: "footnote" | "footnote-definition",
+  ): { from: number; to: number; at: (offset: number) => number } => {
+    const idx = findStart(raw, kind);
+    if (idx >= 0) {
+      const to = mapRaw(idx, raw, raw.length);
+      searchAt = to;
+      return { from: idx, to, at: (offset) => mapRaw(idx, raw, offset) };
+    }
+    const from = fallbackPos;
+    fallbackPos += raw.length;
+    return { from, to: fallbackPos, at: (offset) => from + offset };
+  };
+
   walkTokens(tokens, (token) => {
     if (token.type === "footnotes") return false;
     if (token.type === "footnote") {
       const t = token as FootnoteToken;
-      const from = pos;
-      pos += t.raw.length;
+      const { from, to } = locate(t.raw, "footnote");
       const item: FootnoteItem =
         t.kind === "reference"
-          ? { kind: "reference", label: t.label!, from, to: pos }
-          : { kind: "inline", from, to: pos, contentFrom: from + 2, contentTo: pos - 1 };
+          ? { kind: "reference", label: t.label!, from, to }
+          : { kind: "inline", from, to, contentFrom: from + 2, contentTo: to - 1 };
       items.push(item);
       tokenByItem.set(item, t);
       return false;
     }
     if (token.type === "footnote-definition") {
       const t = token as FootnoteDefinitionToken;
-      const from = pos;
-      pos += t.raw.length;
+      if (t.parseParagraphs) {
+        t.paragraphs = t.parseParagraphs();
+        t.parseParagraphs = undefined;
+      }
+      const { from, to, at } = locate(t.raw, "footnote-definition");
+      const contentFrom = at(t.contentFrom ?? 0);
       const item: FootnoteItem = {
         kind: "definition",
         label: t.label,
         from,
-        to: pos,
-        contentFrom: from,
-        contentTo: pos,
+        to,
+        contentFrom,
+        contentTo: Math.max(contentFrom, at(t.contentTo ?? t.raw.length)),
       };
       items.push(item);
       tokenByItem.set(item, t);
@@ -456,6 +665,7 @@ export function appendFootnoteSection(tokens: Token[]): Token[] {
     definitions.map((definition) => ({
       label: definition.label,
       paragraphs: paragraphsOfItem(definition),
+      range: [definition.from, definition.to],
     }));
 
   if (model.entries.length > 0 || model.unused.length > 0 || model.shadowed.length > 0) {
@@ -464,6 +674,7 @@ export function appendFootnoteSection(tokens: Token[]): Token[] {
       return {
         number: entry.number,
         paragraphs: paragraphsOfItem(entry.source),
+        range: [entry.source.contentFrom, entry.source.contentTo],
         refs: entry.refs.map((refIndex) => {
           const use = model.refs[refIndex]!.use;
           return {
@@ -484,9 +695,23 @@ export function appendFootnoteSection(tokens: Token[]): Token[] {
   return tokens;
 }
 
-/** Conservative test for the block cache: any `[^` or `^[` in the source may be footnote syntax,
- *  so the document's rendered HTML can depend on text after a block (a definition arriving later)
- *  and must not be cached per block. */
+/** Conservative test for choosing the footnote-enabled lexer: any `[^` or `^[` in the source may
+ *  be footnote syntax. */
 export function mayContainFootnotes(text: string): boolean {
   return text.includes("[^") || text.includes("^[");
+}
+
+/** Whether any footnote reference, inline footnote or definition token survived lexing. The agent
+ *  block cache keys on this, not on raw source text: `[^a-z]` inside code stays cacheable. */
+export function hasFootnoteTokens(tokens: readonly Token[]): boolean {
+  let found = false;
+  walkTokens(tokens, (token) => {
+    if (found) return false;
+    if (token.type === "footnote" || token.type === "footnote-definition") {
+      found = true;
+      return false;
+    }
+    return token.type !== "footnotes";
+  });
+  return found;
 }
