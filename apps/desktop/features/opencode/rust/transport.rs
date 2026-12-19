@@ -627,15 +627,7 @@ impl Transport for OpencodeTransport {
             st.system_prompt = req.launch.system_prompt.clone();
             st.memory = req.launch.memory_dir.clone();
             st.gate = req.launch.shell_gate.clone();
-            let effort = s.effort.map(|e| e.as_cli_arg().to_string());
-            st.model = s
-                .model
-                .as_deref()
-                .and_then(ModelRef::parse)
-                .map(|m| ModelRef {
-                    variant: effort.clone().or(m.variant),
-                    ..m
-                });
+            st.model = model_from_config(s.model.as_deref(), s.effort);
             st.server_model = None;
             st.model_pending = false;
             st.resume = (req.resume && st.session.is_none()).then(|| req.session_id.to_string());
@@ -807,21 +799,13 @@ impl Transport for OpencodeTransport {
     fn set_model(&self, change: &ModelChange) -> LiveChange {
         {
             let mut st = self.inner.st.lock();
-            let effort = change.effort.map(|e| e.as_cli_arg().to_string());
             if change.model_changed || change.model.is_none() {
                 // a blank model ("Agent default") is resolved by the web before a live switch
                 // (spec A22); the transport never picks one itself
-                st.model = change
-                    .model
-                    .as_deref()
-                    .and_then(ModelRef::parse)
-                    .map(|m| ModelRef {
-                        variant: effort.clone().or(m.variant),
-                        ..m
-                    });
+                st.model = model_from_config(change.model.as_deref(), change.effort);
             } else if change.effort_changed {
                 if let Some(m) = st.model.as_mut() {
-                    m.variant = effort;
+                    m.variant = effort_arg(change.effort);
                 }
             }
         }
@@ -2225,9 +2209,23 @@ async fn interrupt(client: &Client, session: &str, resume: bool) -> Result<Value
         .await
 }
 
+/// The effort as the CLI's own argument string.
+fn effort_arg(effort: Option<Effort>) -> Option<String> {
+    effort.map(|e| e.as_cli_arg().to_string())
+}
+
+/// The model a launch or live switch selects: `provider/model[#variant]`, with an explicit
+/// effort taking precedence over the slug's variant (spec A22).
+pub(super) fn model_from_config(slug: Option<&str>, effort: Option<Effort>) -> Option<ModelRef> {
+    slug.and_then(ModelRef::parse).map(|m| ModelRef {
+        variant: effort_arg(effort).or(m.variant),
+        ..m
+    })
+}
+
 /// Does the model the server reports already run what Writer wants? The server normalises a
 /// model without an effort to its `default` variant, so that counts as no effort.
-fn same_model(actual: &ModelRef, wanted: &ModelRef) -> bool {
+pub(super) fn same_model(actual: &ModelRef, wanted: &ModelRef) -> bool {
     actual.providerID == wanted.providerID
         && actual.id == wanted.id
         && match wanted.variant.as_deref() {

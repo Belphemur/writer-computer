@@ -262,4 +262,46 @@ describe("resolving the model of a live backend", () => {
       expect(get().chats[id]!.error?.message).toMatch(/model is available/);
     });
   });
+
+  describe("after a refused resume", () => {
+    let start: ReturnType<typeof vi.fn>;
+    let setModel: ReturnType<typeof vi.fn>;
+    let mock: ReturnType<typeof createMockAgentClient>;
+    beforeEach(() => {
+      mock = createMockAgentClient({ goldens: goldens as unknown as Goldens });
+      start = vi.fn(mock.start);
+      setModel = vi.fn(async () => {});
+      configureAgentRuntimeForTests({ ...mock, start, setModel } as typeof mock);
+      useAgentStore.setState(useAgentStore.getInitialState(), true);
+      useSettingsStore.setState({ settings: { [FIXTURE_KEYS.effort]: "low" } });
+      get().newChat();
+      get().setChatBackend(get().activeChatId!, FIXTURE_ID);
+    });
+
+    it("a new chip model reaches the retry start after the failed resume", async () => {
+      const id = get().activeChatId!;
+      // a reopened chat whose resume failed before announcing a session
+      useAgentStore.setState((s) => ({
+        chats: {
+          ...s.chats,
+          [id]: {
+            ...s.chats[id]!,
+            session: null,
+            resumeSessionId: "ses_refused",
+            state: "error",
+          },
+        },
+      }));
+      await get().setChatModel("acme/plain", null);
+      expect(setModel).not.toHaveBeenCalled();
+      await get().sendMessage("hi");
+      await mock.idle(id);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(start.mock.calls[0]![0]).toMatchObject({
+        chatId: id,
+        resumeSessionId: "ses_refused",
+        settings: { model: "acme/plain", effort: null },
+      });
+    });
+  });
 });

@@ -2142,6 +2142,113 @@ fn a_refused_model_change_on_resume_fails_the_turn_and_never_prompts_on_the_old_
 }
 
 #[test]
+fn a_live_model_switch_after_a_refused_resume_prompts_on_the_new_model() {
+    let r = Rig::with(MIN_VERSION, |l| {
+        *l.session_model.lock() = Some(json!({"id": "actual", "providerID": "fake"}));
+        l.delays
+            .lock()
+            .push(("ses_fake0001/model".into(), Duration::from_millis(300)));
+    });
+    r.start_model(1, true, SESSION, Some("fake/old"), None)
+        .unwrap();
+    *r.fake().shared.handler.lock() = Some(Box::new(|q: &Req| {
+        (q.method == "POST" && q.path.ends_with("/model"))
+            .then(|| (400, json!({"_tag": "InvalidRequestError"})))
+    }));
+    send_first(&r);
+    r.until("the refused turn", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::TurnFinished { is_error: true, .. }))))
+    });
+    assert!(r.fake().find("POST", "/prompt").is_empty());
+    assert!(!r
+        .events()
+        .iter()
+        .any(|e| matches!(e, AgentEvent::SessionStarted { .. })));
+    // what Session::configure forwards for a retry start after the error: the new chip model
+    *r.fake().shared.handler.lock() = None;
+    r.t.set_model(&ModelChange {
+        model: Some("fake/next".into()),
+        effort: None,
+        model_changed: true,
+        effort_changed: false,
+    });
+    send_first(&r);
+    wait_for("the prompt", 10, || {
+        !r.fake().find("POST", "/prompt").is_empty()
+    });
+    let fake = r.fake();
+    let models: Vec<_> = fake
+        .find("POST", "/model")
+        .into_iter()
+        .map(|q| q.body)
+        .collect();
+    assert_eq!(
+        models,
+        vec![
+            json!({"model": {"id": "old", "providerID": "fake"}}),
+            json!({"model": {"id": "old", "providerID": "fake"}}),
+            json!({"model": {"id": "next", "providerID": "fake"}}),
+        ]
+    );
+    let log = fake.log();
+    let set = log
+        .iter()
+        .rposition(|l| l == "POST /api/session/ses_fake0001/model")
+        .unwrap();
+    let prompt = log
+        .iter()
+        .rposition(|l| l == "POST /api/session/ses_fake0001/prompt")
+        .unwrap();
+    assert!(set < prompt, "{log:?}");
+}
+
+#[test]
+fn model_from_config_lets_the_effort_win_over_the_slugs_variant() {
+    let model = |slug, effort| model_from_config(slug, effort);
+    assert_eq!(
+        model(Some("p/m#low"), Some(Effort::High)),
+        Some(ModelRef {
+            providerID: "p".into(),
+            id: "m".into(),
+            variant: Some("high".into()),
+        })
+    );
+    assert_eq!(
+        model(Some("p/m#low"), None),
+        Some(ModelRef {
+            providerID: "p".into(),
+            id: "m".into(),
+            variant: Some("low".into()),
+        })
+    );
+    assert_eq!(model(None, Some(Effort::High)), None);
+    assert_eq!(
+        model(Some("p/m"), None),
+        Some(ModelRef {
+            providerID: "p".into(),
+            id: "m".into(),
+            variant: None,
+        })
+    );
+}
+
+#[test]
+fn same_model_compares_the_ids_and_the_variant_with_default_as_no_effort() {
+    let at = |id: &str, variant: Option<&str>| ModelRef {
+        providerID: "fake".into(),
+        id: id.into(),
+        variant: variant.map(str::to_string),
+    };
+    let wanted = at("same", Some("high"));
+    assert!(!same_model(&at("same", Some("low")), &wanted));
+    assert!(!same_model(&at("same", None), &wanted));
+    assert!(same_model(&at("same", Some("high")), &wanted));
+    assert!(same_model(&at("same", None), &at("same", None)));
+    assert!(same_model(&at("same", Some("default")), &at("same", None)));
+    assert!(!same_model(&at("other", Some("high")), &wanted));
+}
+
+#[test]
 fn a_refused_live_change_asks_for_a_restart() {
     let r = Rig::new(MIN_VERSION);
     r.first_message();

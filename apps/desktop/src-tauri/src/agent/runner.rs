@@ -1067,17 +1067,31 @@ impl Session {
 
     // ---------------------------------------------------------------- start
 
-    /// Refresh the next spawn's configuration. A running process keeps its own.
+    /// Refresh the next spawn's configuration. A running process keeps its own, except for the
+    /// model and effort: a live start (a retry after a refused model) applies the new selection
+    /// through the same live switch the chip uses (`set_model`).
     pub(crate) fn configure(&self, config: LaunchConfig) {
         let config = with_chat_rules(config, self.me.clone());
-        let mut g = self.inner.lock();
-        // read live by the config watch: a running chat follows the setting too
-        g.launch.settings.auto_reload = config.settings.auto_reload;
-        g.launch.restart_on_config_change = config.restart_on_config_change;
-        if g.live_gen.is_some() || g.spawning {
-            return;
+        let model = config.settings.model.clone().filter(|m| !m.is_empty());
+        let effort = config.settings.effort;
+        let live_change = {
+            let mut g = self.inner.lock();
+            // read live by the config watch: a running chat follows the setting too
+            g.launch.settings.auto_reload = config.settings.auto_reload;
+            g.launch.restart_on_config_change = config.restart_on_config_change;
+            if g.live_gen.is_some() || g.spawning {
+                (g.live_gen.is_some()
+                    && g.ready
+                    && (g.launch.settings.model != model || g.launch.settings.effort != effort))
+                    .then_some((model, effort))
+            } else {
+                g.launch = config;
+                None
+            }
+        };
+        if let Some((model, effort)) = live_change {
+            self.set_model(model, effort);
         }
-        g.launch = config;
     }
 
     /// The shell gate the next start carries (tests).
