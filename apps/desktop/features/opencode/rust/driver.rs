@@ -321,9 +321,7 @@ impl Asker {
                 log::debug!(target: "opencode", "opencode: no default model for the title: {e}");
             })
             .ok()?;
-        let data = &reply["data"];
-        let (id, provider) = (data["id"].as_str()?, data["providerID"].as_str()?);
-        Some(ModelRef::parse(&format!("{provider}/{id}"))?.slug())
+        Some(api::default_model_ref(&reply)?.slug())
     }
 }
 
