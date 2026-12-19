@@ -6,7 +6,12 @@
  */
 import { Lexer, Marked, Parser, type MarkedOptions, type Token } from "marked";
 import { externalOrAnchorUriRegExp } from "@/lib/external-url";
-import { SAFE_ATTR, SAFE_TAGS, sanitizeHtml } from "@/lib/safe-html";
+import {
+  appendFootnoteSection,
+  footnoteMarkedExtension,
+  mayContainFootnotes,
+} from "@/lib/footnotes/marked-extension";
+import { FOOTNOTE_CLASSES, FOOTNOTE_ID, SAFE_ATTR, SAFE_TAGS, sanitizeHtml } from "@/lib/safe-html";
 import { matchWikiLinkAtStart, parseWikiLink } from "@/lib/wiki-links";
 
 const MAX_CHARS = 200_000;
@@ -46,6 +51,7 @@ const marked = new Marked({
     },
   ],
 });
+marked.use(footnoteMarkedExtension);
 
 function hook(node: Element) {
   if (node.tagName === "A") {
@@ -122,6 +128,8 @@ const sanitizeBlock = (html: string) =>
       tags: SAFE_TAGS,
       attrs: [...SAFE_ATTR.filter((a) => a !== "target"), MD_RANGE_ATTR],
       uriRegexp: URI_REGEXP,
+      allowedClasses: FOOTNOTE_CLASSES,
+      allowedIds: FOOTNOTE_ID,
     },
     hook,
   );
@@ -131,6 +139,8 @@ const sanitizeBlock = (html: string) =>
 function renderToken(token: Token, options: MarkedOptions, range: string): string {
   const out = Parser.parse([token], options);
   if (token.type === "space") return out;
+  // Generated blocks (the Footnotes section) have no source range to stamp.
+  if (!token.raw) return sanitizeBlock(out);
   if (token.type === "table")
     return `<div class="${TABLE_CLASS}" ${MD_RANGE_ATTR}="${range}">${sanitizeBlock(out)}</div>`;
   return sanitizeBlock(out.replace(/^<([a-z][a-z0-9]*)/, `<$1 ${MD_RANGE_ATTR}="${range}"`));
@@ -150,7 +160,11 @@ export function renderAgentMarkdownBlocks(
   // the static lexer and parser take the instance's options (renderer, extensions) explicitly
   const options = { ...marked.defaults, breaks, async: false as const };
   const tokens = Lexer.lex(source, options);
-  const cacheable = !opts.sourceOffset && Object.keys(tokens.links).length === 0;
+  appendFootnoteSection(tokens);
+  // A definition that arrives later (while the reply streams) changes the numbers and the section
+  // above it, so a document with any footnote syntax renders every block fresh.
+  const cacheable =
+    !opts.sourceOffset && Object.keys(tokens.links).length === 0 && !mayContainFootnotes(source);
   // one pass per top-level token (the same output as one pass over all) to stamp its range
   const blocks: string[] = [];
   let pos = 0;
