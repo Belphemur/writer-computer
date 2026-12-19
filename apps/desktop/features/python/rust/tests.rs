@@ -371,8 +371,8 @@ mod secrets {
     /// The key the fake chat gives its processes (the socket compares it in constant time).
     const TEST_KEY: &str = "test-chat-key-0123456789";
 
-    /// `(name, reason, hint, exists)` of each row of each card a chat was asked to open.
-    type Asked = (String, String, Option<String>, bool);
+    /// `(name, reason, hint, exists, update)` of each row of each card a chat was asked to open.
+    type Asked = (String, String, Option<String>, bool, bool);
     /// `(names, digest, input)` of each online call that asked for approval.
     type Run = (Vec<String>, String, Value);
 
@@ -506,10 +506,15 @@ mod secrets {
             rows: &[crate::ipc::SecretRow],
         ) -> Result<crate::ipc::CardWaiter, String> {
             self.cards.lock().unwrap().push(rows.len());
-            self.asked.lock().unwrap().extend(
-                rows.iter()
-                    .map(|r| (r.name.clone(), r.reason.clone(), r.hint.clone(), r.exists)),
-            );
+            self.asked.lock().unwrap().extend(rows.iter().map(|r| {
+                (
+                    r.name.clone(),
+                    r.reason.clone(),
+                    r.hint.clone(),
+                    r.exists,
+                    r.update,
+                )
+            }));
             Ok(self.waiter())
         }
         fn card_wait(&self) -> std::time::Duration {
@@ -1794,7 +1799,7 @@ mod secrets {
         )
         .unwrap();
         let asked = h.chat.asked.lock().unwrap();
-        let (_, reason, hint, _) = &asked[0];
+        let (_, reason, hint, _, _) = &asked[0];
         assert!(
             reason.starts_with("open https://amoc.evil.test now"),
             "{reason}"
@@ -1817,7 +1822,8 @@ mod secrets {
                 "UNGRANTED_KEY".to_string(),
                 "to update the sprint".to_string(),
                 Some("Account settings".to_string()),
-                true
+                true,
+                false
             )],
             "the name exists: the card offers to grant or replace"
         );
@@ -2374,6 +2380,136 @@ mod secrets {
         assert_eq!(out["asked"], json!(["JIRA_TOKEN", "NEW_KEY"]));
     }
 
+    /// Issue #79: an explicit update request for a secret the agent is already granted in this
+    /// project is not short-circuited: it opens the card with an update row (Replace… only), and
+    /// the answer says whether it was updated, never a value.
+    #[test]
+    fn an_update_request_for_a_granted_secret_opens_the_card_and_reports_updated() {
+        let (h, _) = host();
+        patient(&h);
+        let waiting = spawn_call(
+            &h,
+            ipc::ASK,
+            json!({
+                "chat": "chat-1",
+                "name": "JIRA_TOKEN",
+                "reason": "the GitHub API returned 401; the token may have expired",
+                "update": true
+            }),
+        );
+        until_waiting(&h, 1);
+        {
+            let asked = h.chat.asked.lock().unwrap().clone();
+            assert_eq!(
+                asked,
+                [(
+                    "JIRA_TOKEN".to_string(),
+                    "the GitHub API returned 401; the token may have expired".to_string(),
+                    None,
+                    true,
+                    true
+                )],
+                "the card asks for the granted secret as an update (stored, replace only)"
+            );
+        }
+        let line = "The user updated `JIRA_TOKEN`.";
+        assert!(h.chat.answer(CardAnswer::Said {
+            text: line.into(),
+            ok: true
+        }));
+        let out = waiting.join().unwrap().unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["answer"], line);
+        assert_eq!(out["asked"], json!(["JIRA_TOKEN"]));
+        assert!(!out.to_string().contains(SENTINEL));
+        // the list form carries the same intent per item (and the flag applies to the call's items)
+        let list = r#"[{"name":"JIRA_TOKEN","reason":"rotated","update":true}]"#;
+        let out = call(&h, ipc::ASK, json!({"chat": "chat-1", "secrets": list})).unwrap();
+        assert!(out.get("answer").is_none(), "timed out waiting, card stays");
+        assert_eq!(
+            h.chat.asked.lock().unwrap().last().unwrap().4,
+            true,
+            "the item asked for an update"
+        );
+    }
+
+    /// Issue #79: an update request for a missing secret behaves like a normal ask (Save…), and
+    /// for a stored secret the agent is not granted here it is an ordinary ask too (the user
+    /// decides whether to grant it), so an update never adds a grant by itself.
+    #[test]
+    fn an_update_request_for_an_ungranted_secret_is_an_ordinary_ask() {
+        let (h, _) = host();
+        patient(&h);
+        for (name, stored) in [("NEW_KEY", false), ("UNGRANTED_KEY", true)] {
+            let waiting = spawn_call(
+                &h,
+                ipc::ASK,
+                json!({"chat": "chat-1", "name": name, "reason": "why", "update": true}),
+            );
+            until_waiting(&h, 1);
+            let asked = h.chat.asked.lock().unwrap().clone();
+            let (asked_name, _, _, exists, update) = asked.last().unwrap().clone();
+            assert_eq!(asked_name, name);
+            assert_eq!(exists, stored, "{name}");
+            assert!(!update, "{name}: an ungranted name is not an update row");
+            let line = if stored {
+                "The user added `UNGRANTED_KEY`."
+            } else {
+                "The user added `NEW_KEY`."
+            };
+            assert!(h.chat.answer(CardAnswer::Said {
+                text: line.into(),
+                ok: true
+            }));
+            let out = waiting.join().unwrap().unwrap();
+            assert_eq!(out["answer"], line, "{name}");
+            assert_eq!(out["asked"], json!([name]));
+        }
+        // the ungranted stored secret is still not granted to the agent (nothing was changed here)
+        assert!(
+            !h.store
+                .names_granted_in(
+                    &crate::pysandbox::secrets::CONSUMER,
+                    Some(&h.chat.root.join("P").to_string_lossy())
+                )
+                .unwrap()
+                .contains(&"UNGRANTED_KEY".to_string())
+        );
+    }
+
+    /// The update flag is part of the call's identity: every form that asks the same update
+    /// digests the same, and an update ask differs from an add of the same name.
+    #[test]
+    fn the_update_flag_digests_with_the_ask() {
+        let cmd = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+        let updated = super::asks::parse(
+            Some(r#"[{"name":"K","reason":"r","update":true}]"#),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut compact = serde_json::Map::new();
+        compact.insert("secrets".into(), json!(super::asks::to_json(&updated)));
+        let req = crate::ipc::call_digest::digest_of_request(cmd, &compact).unwrap();
+        for model in [
+            json!({"name": "K", "reason": "r", "update": true}),
+            json!({"secrets": "[{\"name\":\"K\",\"reason\":\"r\"}]", "update": true}),
+            json!({"secrets": "[{\"name\":\"K\",\"reason\":\"r\",\"update\":true}]"}),
+        ] {
+            let stream =
+                crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model)
+                    .unwrap();
+            assert_eq!(req.1, stream, "{model}");
+        }
+        let added = super::asks::parse(None, Some("K"), Some("r"), None, false).unwrap();
+        let mut plain = serde_json::Map::new();
+        plain.insert("secrets".into(), json!(super::asks::to_json(&added)));
+        let plain = crate::ipc::call_digest::digest_of_request(cmd, &plain).unwrap();
+        assert_ne!(plain.1, req.1, "an update is not an add");
+    }
+
     #[test]
     fn both_ask_forms_digest_to_the_same_call() {
         // the binding canonicalizes the ask (ipc call_digest): every form the model may use
@@ -2393,9 +2529,14 @@ mod secrets {
         ];
         for model in cases {
             let text = |k: &str| model.get(k).and_then(Value::as_str);
-            let asks =
-                super::asks::parse(text("secrets"), text("name"), text("reason"), text("hint"))
-                    .unwrap();
+            let asks = super::asks::parse(
+                text("secrets"),
+                text("name"),
+                text("reason"),
+                text("hint"),
+                false,
+            )
+            .unwrap();
             let stream =
                 crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model)
                     .unwrap();
@@ -2407,7 +2548,7 @@ mod secrets {
         let mut padded = " ".repeat(300 * 1024);
         padded.push_str("[{\"name\":\"K\",\"reason\":\"r\"}]");
         let model = json!({"secrets": padded});
-        let asks = super::asks::parse(Some(&padded), None, None, None).unwrap();
+        let asks = super::asks::parse(Some(&padded), None, None, None, false).unwrap();
         let stream =
             crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model).unwrap();
         let req = crate::ipc::call_digest::digest_of_request(cmd, &compact(&asks)).unwrap();
@@ -3013,6 +3154,87 @@ mod secrets {
         let out = ask("chat-2");
         assert_ne!(out.code, crate::cli::EXIT_OK);
         assert_eq!(h.chat.asked.lock().unwrap().len(), 1, "nothing opened");
+    }
+
+    /// Issue #79, CLI and in-process route: `writer ask_user_for_secret ... update` and a
+    /// `secrets` item with `"update": true` carry the update intent to the card the same way.
+    #[test]
+    fn the_shell_and_in_process_routes_carry_an_update_request_to_the_card() {
+        let (h, _) = host();
+        let data = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let dispatcher = std::sync::Arc::new(crate::ipc::server::Dispatcher::new(
+            crate::ipc::Registry::new(ipc::COMMANDS.iter()),
+            h.clone(),
+        ));
+        let ask = |argv: Vec<String>| {
+            let link = crate::ipc::server::DirectLink {
+                dispatcher: dispatcher.clone(),
+                runtime: rt.handle().clone(),
+                caller: crate::ipc::InAppCaller {
+                    chat: "chat-1".into(),
+                    tool_call: None,
+                },
+                alive: std::sync::Arc::new(|| true),
+            };
+            let env = Env::for_chat(
+                data.path().to_path_buf(),
+                "chat-1",
+                crate::features::scope::Spawner::detached(),
+                std::sync::Arc::new(link),
+            );
+            let inv = crate::cli::args::parse(&argv).unwrap();
+            execute_invocation(&inv, &h.vault, &env)
+        };
+        patient(&h);
+        for (extra, update, line) in [
+            (
+                vec![
+                    "name=JIRA_TOKEN".to_string(),
+                    "reason=the GitHub API returned 401".to_string(),
+                    "update".to_string(),
+                ],
+                true,
+                "The user updated `JIRA_TOKEN`.",
+            ),
+            (
+                vec![
+                    r#"secrets=[{"name":"JIRA_TOKEN","reason":"rotated","update":true}]"#.to_string(),
+                ],
+                true,
+                "The user updated `JIRA_TOKEN`.",
+            ),
+        ] {
+            let start = h.chat.asked.lock().unwrap().len();
+            let argv = [
+                vec![format!("vault={}", h.vault.display()), "ask_user_for_secret".into()],
+                extra,
+            ]
+            .concat();
+            let out = std::thread::scope(|s| {
+                let waiting = s.spawn(|| ask(argv));
+                until_waiting(&h, 1);
+                {
+                    let asked = h.chat.asked.lock().unwrap();
+                    assert_eq!(asked.len(), start + 1);
+                    let (name, _, _, exists, is_update) = &asked[start];
+                    assert_eq!(name, "JIRA_TOKEN");
+                    assert!(*exists);
+                    assert_eq!(*is_update, update);
+                }
+                assert!(h.chat.answer(CardAnswer::Said {
+                    text: line.into(),
+                    ok: true
+                }));
+                waiting.join().unwrap()
+            });
+            assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+            assert!(out.stdout.contains(line), "{}", out.stdout);
+        }
     }
 
     /// ADR 2026-12-15, review fix 2: with two live chats of the vault, an in-process secret request

@@ -4549,6 +4549,7 @@ fn ask1(
             reason: reason.into(),
             hint: hint.map(String::from),
             exists,
+            update: false,
         }])
         .map(|(id, _)| id)
 }
@@ -6702,6 +6703,7 @@ fn rows(names: &[&str]) -> Vec<SecretRow> {
             reason: "why".into(),
             hint: None,
             exists: false,
+            update: false,
         })
         .collect()
 }
@@ -7146,6 +7148,142 @@ fn a_waiting_request_for_secrets_is_answered_with_the_names_and_sends_no_note() 
         waited(old, 2000),
         Waited::Answered(CardAnswer::Said { ok: false, .. })
     ));
+}
+
+/// Issue #79: an update request says "updated"/"not updated" (carrying "don't retry" on a
+/// refusal); a mixed card separates added from updated; an answer after the wait acts once and
+/// reaches the agent as the usual card note.
+#[test]
+fn an_update_request_reports_updated_or_not_updated_and_acts_once() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let row = |name: &str, update: bool| SecretRow {
+        name: name.into(),
+        reason: "the API returned 401".into(),
+        hint: None,
+        exists: update,
+        update,
+    };
+    // answered within the wait: the call takes the line, no separate note
+    let (id, w) = session
+        .ask_secrets(&[row("JIRA_TOKEN", true)])
+        .unwrap();
+    session.finish_secret_row(&id, "JIRA_TOKEN", SecretOutcome::Replaced);
+    assert_eq!(
+        waited(w, 2000),
+        Waited::Answered(CardAnswer::Said {
+            text: "The user updated `JIRA_TOKEN`.".into(),
+            ok: true
+        })
+    );
+    no_note(&h);
+    // one card of an add and an update: each reported by what happened
+    let (id, w) = session
+        .ask_secrets(&[row("A_KEY", false), row("B_KEY", true)])
+        .unwrap();
+    session.finish_secret_row(&id, "A_KEY", SecretOutcome::Saved);
+    session.finish_secret_row(&id, "B_KEY", SecretOutcome::Replaced);
+    assert_eq!(
+        waited(w, 2000),
+        Waited::Answered(CardAnswer::Said {
+            text: "The user added `A_KEY` and updated `B_KEY`.".into(),
+            ok: true
+        })
+    );
+}
+
+/// Not now (or a late answer): an update the user refused leaves the old value untouched and
+/// tells the agent plainly not to retry; a late answer acts once and reaches the agent as the
+/// usual card note.
+#[test]
+fn a_refused_or_late_update_answer_is_told_once() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let row = |name: &str| SecretRow {
+        name: name.into(),
+        reason: "the API returned 401".into(),
+        hint: None,
+        exists: true,
+        update: true,
+    };
+    // a call still waiting takes the refusal line
+    let (id, w) = session.ask_secrets(&[row("C_KEY")]).unwrap();
+    session.decline_secrets(&id);
+    assert_eq!(
+        waited(w, 2000),
+        Waited::Answered(CardAnswer::Said {
+            text: "The user did not update `C_KEY`. Don't retry; ask the user what they want instead."
+                .into(),
+            ok: true
+        })
+    );
+    no_note(&h);
+    // a call that gave up (its waiter dropped) hears the refusal as the card note, and a late
+    // answer acts once
+    let (id, w) = session.ask_secrets(&[row("E_KEY")]).unwrap();
+    drop(w);
+    session.decline_secrets(&id);
+    assert_eq!(
+        session.claim_secret_notes(),
+        ["The user did not update `E_KEY`. Don't retry; ask the user what they want instead."]
+    );
+    let (id, w) = session.ask_secrets(&[row("D_KEY")]).unwrap();
+    drop(w);
+    session.finish_secret_row(&id, "D_KEY", SecretOutcome::Replaced);
+    assert_eq!(session.claim_secret_notes(), ["The user updated `D_KEY`."]);
+    session.finish_secret_row(&id, "D_KEY", SecretOutcome::Replaced);
+    assert!(session.claim_secret_notes().is_empty(), "answered once");
+}
+
+/// Update requests count against the same limits, and a repeated update request joins its open
+/// card while the same name as an add asks a new one.
+#[test]
+fn update_requests_count_once_and_are_not_an_add() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let row = |name: &str, update: bool| SecretRow {
+        name: name.into(),
+        reason: "why".into(),
+        hint: None,
+        exists: update,
+        update,
+    };
+    let (first, _) = session.ask_secrets(&[row("A_KEY", true)]).unwrap();
+    let (again, _) = session.ask_secrets(&[row("A_KEY", true)]).unwrap();
+    assert_eq!(first, again, "the same update request joins its card");
+    let (other, _) = session.ask_secrets(&[row("A_KEY", false)]).unwrap();
+    assert_ne!(first, other, "an add is a different request");
+    let (_, _) = session.ask_secrets(&[row("B_KEY", true)]).unwrap();
+    let refused = match session.ask_secrets(&[row("C_KEY", true)]) {
+        Err(e) => e,
+        Ok(_) => panic!("the fourth request was accepted"),
+    };
+    assert!(refused.contains("already asked"), "{refused}");
+}
+
+/// An update row has no Grant: it is already granted, and a command call cannot grant it.
+#[test]
+fn grant_is_refused_for_an_update_row() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let (id, _w) = session
+        .ask_secrets(&[SecretRow {
+            name: "JIRA_TOKEN".into(),
+            reason: "rotated".into(),
+            hint: None,
+            exists: true,
+            update: true,
+        }])
+        .unwrap();
+    assert_eq!(
+        session.open_secret_row(&id, "JIRA_TOKEN").unwrap(),
+        "JIRA_TOKEN"
+    );
+    let e = session
+        .grantable_secret_row(&id, "JIRA_TOKEN")
+        .unwrap_err();
+    assert!(e.contains("already granted"), "{e}");
+    session.finish_secret_row(&id, "JIRA_TOKEN", SecretOutcome::Replaced);
 }
 
 /// Two calls that ask the same while the card is open (parallel calls, or the agent repeating
