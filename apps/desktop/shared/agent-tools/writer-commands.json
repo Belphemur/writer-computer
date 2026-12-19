@@ -2318,7 +2318,9 @@
           "show": "text"
         }
       ],
-      "flags": []
+      "flags": [
+        "update"
+      ]
     },
     "skill_list": {
       "tool": "skill_list",

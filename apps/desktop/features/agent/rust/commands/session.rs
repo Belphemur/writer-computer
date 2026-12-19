@@ -400,7 +400,7 @@ pub async fn agent_answer_secret<R: Runtime>(
                 .map_err(rejected),
             SecretAnswer::Grant => {
                 let name = sessions
-                    .open_secret_row(
+                    .grantable_secret_row(
                         &label,
                         &chat_id,
                         &request_id,

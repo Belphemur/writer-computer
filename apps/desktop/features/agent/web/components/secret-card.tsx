@@ -22,7 +22,9 @@ const BUTTON =
  * The agent asked the user to store secrets (`ask_user_for_secret`), pinned above the composer
  * like the permission card: one card, one row per secret (the shared `SecretRow` of the skill
  * card). A row shows the name (the request's own), the agent's reason and hint as plain text and
- * whether it is stored; the warnings are said once for the card. The value is NOT typed here:
+ * whether it is stored; the warnings are said once for the card. An update row (`update`: the
+ * agent asks to replace a secret it is already granted in this project) offers Replace… only,
+ * never Grant. The value is NOT typed here:
  * Save… and Replace… open the secret-entry window, a Writer window of its own that never loads
  * the plugin host, and the card learns the result from the request's events. No value is ever in
  * this webview. Not now and Don't ask again are for the whole card.
@@ -46,6 +48,17 @@ export function SecretCard({
   }
   const answer = (kind: "grant" | "not-now" | "mute", name?: string) =>
     run(() => answerAgentSecret(request.requestId, kind, name));
+  const updates = request.secrets.filter((r) => r.update).length;
+  const heading =
+    updates === 0
+      ? request.secrets.length === 1
+        ? "Add a secret"
+        : "Add secrets"
+      : updates === request.secrets.length
+        ? request.secrets.length === 1
+          ? "Update a secret"
+          : "Update secrets"
+        : "Add or update secrets";
 
   return (
     <div
@@ -63,7 +76,7 @@ export function SecretCard({
     >
       <div className="mb-1.5 flex items-center gap-2 font-medium">
         <Ico icon={Key01Icon} size={15} className="text-[var(--agent-warn)]" />
-        <span>{request.secrets.length === 1 ? "Add a secret" : "Add secrets"}</span>
+        <span>{heading}</span>
       </div>
       {waiting && <AgentWaiting />}
       {request.secrets.map((row) => (
@@ -72,12 +85,13 @@ export function SecretCard({
           name={row.name}
           stored={row.stored}
           disabled={busy}
-          notStoredLabel={row.exists ? "Stored, not granted" : "Not stored"}
+          notStoredLabel={row.update ? "Stored" : row.exists ? "Stored, not granted" : "Not stored"}
           saveLabel={row.exists ? "Replace…" : "Save…"}
           saveAria={`${row.exists ? "Replace" : "Save"} ${row.name}`}
           onSave={() => void run(() => openAgentSecretEntry(request.requestId, row.name))}
           actions={
-            row.exists && (
+            row.exists &&
+            !row.update && (
               <button
                 type="button"
                 disabled={busy}

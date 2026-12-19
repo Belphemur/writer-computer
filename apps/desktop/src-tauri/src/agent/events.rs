@@ -1333,6 +1333,7 @@ mod tests {
                     reason: "to update the sprint".into(),
                     hint: Some("Account settings".into()),
                     exists: false,
+                    update: false,
                 }],
             },
             AgentEvent::SecretRowStored {

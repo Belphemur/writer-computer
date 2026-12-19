@@ -111,9 +111,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "ask_user_for_secret",
             "Python",
-            concat!("Asks the user to store secrets in Writer: one card, one row per secret. Ask for every secret a task needs in ONE call (an API key and an app key from the same service, for example), at most 5; one is name and reason, several are secrets, a JSON list. ", crate::never_sees!(), " Waits for the user's answer, up to about 100 seconds, and returns it: which secrets were added and which were not. If it comes back with no answer yet, stop and wait: you are told with their next message. Never ask for a value in chat, and never read key files"),
+            concat!("Asks the user to store secrets in Writer: one card, one row per secret. Ask for every secret a task needs in ONE call (an API key and an app key from the same service, for example), at most 5; one is name and reason, several are secrets, a JSON list. ", crate::never_sees!(), " An ordinary request for a secret the agent is already granted in this project is answered at once with no card. To replace the value of one the agent already uses (an expired or wrong token, for example after a 401), mark it as an update (`update: true` on the item, or the `update` flag for one): the card offers Replace… and the answer says which were updated and which were not. Use an update only when a run shows the credential is wrong or expired, never on every run. Waits for the user's answer, up to about 100 seconds, and returns it: which secrets were updated or added and which were not. If it comes back with no answer yet, stop and wait: you are told with their next message. Never ask for a value in chat, and never read key files"),
             ASK_PARAMS,
-            NO_FLAGS,
+            ASK_FLAGS,
             NO_FORMATS,
             None,
             reads,
@@ -127,12 +127,20 @@ pub static COMMANDS: &[CommandSpec] = &[
 const NEVER_SEES: &str = crate::never_sees!();
 
 const ASK_PARAMS: &[Param] = &[
-    Param { show: Some(Show::Json), ..pvs("secrets", "JSON list of the secrets to ask for, at most 5: [{\"name\":\"DD_API_KEY\",\"reason\":\"what the script does with it\",\"hint\":\"where the user gets it\"}]. Name capitals, digits and underscores, starting with a letter, like JIRA_TOKEN; the hint is optional. Use it, or name and reason for one") },
+    Param { show: Some(Show::Json), ..pvs("secrets", "JSON list of the secrets to ask for, at most 5: [{\"name\":\"DD_API_KEY\",\"reason\":\"what the script does with it\",\"hint\":\"where the user gets it\"}]. Name capitals, digits and underscores, starting with a letter, like JIRA_TOKEN; the hint is optional. Add \"update\": true to an item to ask to replace the value of a secret the agent is already granted in this project (only when a run shows it expired or wrong, for example a 401). Use it, or name and reason for one") },
 
     Param { show: Some(Show::SecretName), ..p("name", "one secret's name, like JIRA_TOKEN (instead of secrets)") },
     p("reason", "one or two sentences the user reads: what the script does with it (with name)"),
     p("hint", "where the user gets it, such as Atlassian > Account settings > API tokens (with name)"),
 ];
+
+/// The `update` flag of `ask_user_for_secret`: mark the single-secret form (or every item of a
+/// `secrets` list that does not carry its own `"update": true`) as a request to replace the stored
+/// value of a secret the agent is already granted in this project.
+const ASK_FLAGS: &[(&str, &str)] = &[(
+    "update",
+    "ask to replace the stored value of a secret the agent is already granted in this project instead of adding one; use only when a run shows the credential is wrong or expired (for example a 401), never every run",
+)];
 
 /// The secrets tools are served while the Python sandbox can run: the same test as the agent's
 /// guidance, with the call's lookup (`mcp::mcp_finder`): in the `writer` process its own PATH (no
@@ -193,6 +201,7 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
         args.get("name"),
         args.get("reason"),
         args.get("hint"),
+        args.flag("update"),
     )
     .map_err(CliError::Usage)?;
     let mut call = with_agent_call(ctx, serde_json::Map::new());
@@ -228,8 +237,13 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
     } else {
         from_reply.iter().map(String::as_str).collect()
     };
+    let what = match (asks.iter().any(|a| a.update), asks.iter().all(|a| a.update)) {
+        (true, true) => "update",
+        (true, false) => "add or update",
+        _ => "add",
+    };
     Ok(format!(
-        "Asked the user to add {}; they have not answered yet. Stop and wait: you are told with their next message.\n",
+        "Asked the user to {what} {}; they have not answered yet. Stop and wait: you are told with their next message.\n",
         crate::agent::card_note::quoted(&names)
     ))
 }
