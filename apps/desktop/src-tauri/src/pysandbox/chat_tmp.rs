@@ -14,7 +14,7 @@ use super::{stage, Error};
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The folder kind under `<app data>/python` ([`stage::boot_dir`]).
@@ -178,6 +178,9 @@ pub struct TempRoot {
     /// How many of those hold a secret ([`TempRoot::begin_secret_run`]), shared by every copy: until
     /// the scan of the folder for the value has run, a file may hold it, or a name be it.
     secret_runs: Arc<AtomicUsize>,
+    /// How many secret runs ever began on this folder (monotonic, shared by every copy): a read
+    /// that saw it move while it worked overlapped a run, even one that ended before the read did.
+    secret_starts: Arc<AtomicU64>,
     /// A process of a run could not be ended with the run ([`TempRoot::taint`]): the folder may
     /// change under anyone who checked it, so the rule says no until the chat ends.
     tainted: Arc<AtomicBool>,
@@ -205,6 +208,7 @@ impl TempRoot {
             ended: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicUsize::new(0)),
             secret_runs: Arc::new(AtomicUsize::new(0)),
+            secret_starts: Arc::new(AtomicU64::new(0)),
             tainted: Arc::new(AtomicBool::new(false)),
             writing: Arc::new(std::sync::Mutex::new(())),
         })
@@ -266,10 +270,18 @@ impl TempRoot {
     /// the folder, so it stays closed to reads rather than open on a folder no scan saw.
     pub fn begin_secret_run(&self) -> SecretRunGuard {
         self.secret_runs.fetch_add(1, Ordering::SeqCst);
+        self.secret_starts.fetch_add(1, Ordering::SeqCst);
         SecretRunGuard {
             root: self.clone(),
             settled: AtomicBool::new(false),
         }
+    }
+
+    /// How many secret runs have begun ([`begin_secret_run`](Self::begin_secret_run)): a read
+    /// records it before it touches the folder and refuses its result if it moved
+    /// (`chat_tmp_files`).
+    pub fn secret_starts(&self) -> u64 {
+        self.secret_starts.load(Ordering::SeqCst)
     }
 
     /// Is a run that was given a secret in flight: until its scan has run a file may hold the
@@ -329,21 +341,28 @@ impl TempRoot {
         overlap: usize,
         holds: &dyn Fn(&[u8]) -> bool,
     ) -> SecretScan {
-        self.remove_files_with_secrets_within(since, overlap, holds, MAX_ENTRIES)
+        self.remove_files_with_secrets_within(
+            since,
+            overlap,
+            holds,
+            MAX_ENTRIES,
+            &stage::clear_contents,
+        )
     }
 
-    /// [`Self::remove_files_with_secrets`] with its entry bound given (tests use a small one).
+    /// [`Self::remove_files_with_secrets`] with its entry bound and the clear given (tests use a
+    /// small bound and a clear that fails). The clear says whether it left the folder empty.
     pub(super) fn remove_files_with_secrets_within(
         &self,
         since: std::time::SystemTime,
         overlap: usize,
         holds: &dyn Fn(&[u8]) -> bool,
         max_entries: usize,
+        clear: &dyn Fn(&Path) -> bool,
     ) -> SecretScan {
         let mut scan = SecretScan::default();
         if !self.intact() {
-            stage::clear_contents(&self.dir);
-            scan.cleared = true;
+            self.clear_or_taint(&mut scan, clear);
             return scan;
         }
         let mut failed = false;
@@ -376,10 +395,20 @@ impl TempRoot {
             ControlFlow::Continue(())
         });
         if !end.complete() || failed {
-            stage::clear_contents(&self.dir);
-            scan.cleared = true;
+            self.clear_or_taint(&mut scan, clear);
         }
         scan
+    }
+
+    /// The fallback: clear the whole folder. Reads reopen only when the clear verifiably emptied
+    /// it; else the folder is tainted and the scan says so (`clear_failed`).
+    fn clear_or_taint(&self, scan: &mut SecretScan, clear: &dyn Fn(&Path) -> bool) {
+        if clear(&self.dir) {
+            scan.cleared = true;
+        } else {
+            scan.clear_failed = true;
+            self.taint();
+        }
     }
 
     /// A run may `chmod` the folder's root where the sandbox does not forbid it (bubblewrap,
@@ -494,8 +523,13 @@ pub struct SecretScan {
     /// Entries removed (a file that held a secret's value or could not be read to say it did not,
     /// or an entry named by it).
     pub removed: usize,
-    /// The folder could not be looked at whole, so its contents were all cleared.
+    /// The folder could not be looked at whole, so its contents were all cleared (and the clear
+    /// found it empty).
     pub cleared: bool,
+    /// The folder could not be looked at whole and the clear did not verifiably empty it (an
+    /// entry could not be listed or removed): the folder is tainted ([`TempRoot::taint`]), closed
+    /// to the agent's reads for the rest of the chat, never reopened on a folder no scan cleared.
+    pub clear_failed: bool,
 }
 
 /// The bytes of an entry's own name (not its path).

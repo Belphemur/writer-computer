@@ -302,13 +302,24 @@ const OPEN_UP_DEPTH: usize = 64;
 /// (`fchmodat` with `AT_SYMLINK_NOFOLLOW`: a link swapped in is refused, never followed).
 /// Removes everything inside `dir` and keeps `dir`: a folder a script locked is opened by name
 /// first ([`open_up`]), nothing is followed ([`remove_tree`]).
-pub(super) fn clear_contents(dir: &Path) {
+///
+/// `true` only when the folder was read and found empty afterwards: any entry that could not be
+/// listed or removed (a failed removal is silent in [`remove_tree`]) makes it `false`.
+pub(super) fn clear_contents(dir: &Path) -> bool {
     open_up(dir, 0);
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            remove_tree(&e.path());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // a folder that is not there holds nothing
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut listed = true;
+    for e in entries {
+        match e {
+            Ok(e) => remove_tree(&e.path()),
+            Err(_) => listed = false,
         }
     }
+    listed && fs::read_dir(dir).is_ok_and(|mut left| left.next().is_none())
 }
 
 fn open_up(dir: &Path, depth: usize) {

@@ -1111,7 +1111,8 @@ fn the_scan_for_a_secret_fails_closed_and_clears_the_folder_when_it_could_not_lo
         scan,
         SecretScan {
             removed: 1,
-            cleared: false
+            cleared: false,
+            clear_failed: false
         }
     );
     assert!(!locked.exists() && temp.path().join("clean.txt").exists());
@@ -1133,9 +1134,13 @@ fn the_scan_for_a_secret_fails_closed_and_clears_the_folder_when_it_could_not_lo
     for i in 0..8 {
         fs::write(temp.path().join(format!("f{i}")), "x").unwrap();
     }
-    let cut = temp
-        .root()
-        .remove_files_with_secrets_within(since, 16, &holds, 3);
+    let cut = temp.root().remove_files_with_secrets_within(
+        since,
+        16,
+        &holds,
+        3,
+        &super::stage::clear_contents,
+    );
     assert!(cut.cleared);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     // and a folder that is not the chat's any more: cleared, never walked
@@ -1145,6 +1150,45 @@ fn the_scan_for_a_secret_fails_closed_and_clears_the_folder_when_it_could_not_lo
             .remove_files_with_secrets(since, 16, &holds)
             .cleared
     );
+}
+
+/// When the scan could not look at everything and the clear could not empty the folder (an entry
+/// that cannot be listed or removed), the folder is not reported as cleared and reads do not
+/// reopen: it is tainted, and the agent's `temp_list` and `temp_read` are refused with the
+/// line for a taint.
+#[test]
+fn a_clear_that_fails_leaves_the_folder_tainted_and_reads_closed() {
+    use super::chat_tmp_files::{list, read, TAINTED};
+    use std::time::{Duration, SystemTime};
+    let rig = Rig::new();
+    let temp = ChatTemp::make(&rig.data).unwrap();
+    for i in 0..8 {
+        fs::write(temp.path().join(format!("f{i}")), "x").unwrap();
+    }
+    let since = SystemTime::now() - Duration::from_secs(60);
+    let holds = |_: &[u8]| false;
+    // the entry bound cuts the scan, and the clear fails on one entry
+    let scan = temp
+        .root()
+        .remove_files_with_secrets_within(since, 16, &holds, 3, &|_| false);
+    assert!(scan.clear_failed && !scan.cleared, "{scan:?}");
+    assert!(temp.root().tainted());
+    assert_eq!(list(temp.root(), "").unwrap_err(), TAINTED);
+    assert_eq!(read(temp.root(), "f0", None, None).unwrap_err(), TAINTED);
+    // a clear that emptied the folder reopens it (no taint)
+    let ok = ChatTemp::make(&rig.data).unwrap();
+    for i in 0..8 {
+        fs::write(ok.path().join(format!("f{i}")), "x").unwrap();
+    }
+    let scan = ok.root().remove_files_with_secrets_within(
+        since,
+        16,
+        &holds,
+        3,
+        &super::stage::clear_contents,
+    );
+    assert!(scan.cleared && !scan.clear_failed && !ok.root().tainted());
+    assert!(list(ok.root(), "").is_ok());
 }
 
 /// The room is looked at again before the run starts (7): a unix socket made while the card was

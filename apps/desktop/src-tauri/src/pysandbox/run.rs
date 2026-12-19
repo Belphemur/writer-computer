@@ -1658,6 +1658,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                         secret_files.removed
                     ));
                 }
+                if secret_files.clear_failed {
+                    notes.push(
+                        "this chat's temp folder could not be fully checked for the secret or cleared, so it is closed to reads for the rest of this chat"
+                            .into(),
+                    );
+                }
                 if secret_files.cleared {
                     notes.push(
                         "this chat's temp folder could not be fully checked for the secret, so everything in it was removed"

@@ -243,12 +243,39 @@ fn closed_to_reads(root: &TempRoot) -> Result<(), String> {
     Ok(())
 }
 
+/// What a read or listing saw of the secret runs before it touched the folder: the count of those
+/// that began. The result is handed back only if no run is in flight and none began meanwhile, so
+/// a run that began after the first look and was scanned before the last cannot pass both.
+struct ReadWindow(u64);
+
+impl ReadWindow {
+    fn open(root: &TempRoot) -> Result<Self, String> {
+        let starts = root.secret_starts();
+        closed_to_reads(root)?;
+        Ok(ReadWindow(starts))
+    }
+
+    /// Call after the bytes are collected: nothing of them is returned unless this is `Ok`.
+    fn close(self, root: &TempRoot) -> Result<(), String> {
+        closed_to_reads(root)?;
+        if root.secret_starts() != self.0 {
+            return Err(SECRET_RUN.into());
+        }
+        Ok(())
+    }
+}
+
 /// One level of the storage: `path` is a folder relative to it (empty or `$TMPDIR`: the storage
 /// itself). At most [`MAX_LISTED`] entries by name, the rest counted, and what the whole storage
 /// takes against its cap.
 pub fn list(root: &TempRoot, path: &str) -> Result<Listing, String> {
+    list_with(root, path, &|| {})
+}
+
+/// [`list`] with a seam between the look and the last check (tests begin a run there).
+fn list_with(root: &TempRoot, path: &str, between: &dyn Fn()) -> Result<Listing, String> {
     let parts = parts(path, true)?;
-    closed_to_reads(root)?;
+    let window = ReadWindow::open(root)?;
     let base = open_root(root)?;
     let dir = open_folder(&base, &parts, false)?;
     let read = tree_walk::read_names(dir.as_raw_fd(), MAX_SCANNED)
@@ -269,8 +296,9 @@ pub fn list(root: &TempRoot, path: &str) -> Result<Listing, String> {
             })
         })
         .collect();
-    // again, after the look: a run given a secret may have begun meanwhile
-    closed_to_reads(root)?;
+    between();
+    // again, after the look: a run given a secret may have begun (and ended) meanwhile
+    window.close(root)?;
     Ok(Listing {
         items,
         more,
@@ -334,9 +362,22 @@ pub fn read(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<Read, String> {
+    read_with(root, path, offset, limit, &|| {})
+}
+
+/// [`read`] with a seam between the read and the last check (tests begin a run there).
+fn read_with(
+    root: &TempRoot,
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    between: &dyn Fn(),
+) -> Result<Read, String> {
+    let window = ReadWindow::open(root)?;
     let got = read_once(root, path, offset, limit)?;
-    // again, after the read: a run given a secret may have begun meanwhile
-    closed_to_reads(root)?;
+    between();
+    // again, after the read: a run given a secret may have begun (and ended) meanwhile
+    window.close(root)?;
     Ok(got)
 }
 
@@ -348,7 +389,6 @@ fn read_once(
 ) -> Result<Read, String> {
     let parts = parts(path, false)?;
     let (name, folders) = parts.split_last().expect("a file name was required");
-    closed_to_reads(root)?;
     let base = open_root(root)?;
     let dir = open_folder(&base, folders, false)?;
     // a pipe is refused by its type below, never waited on

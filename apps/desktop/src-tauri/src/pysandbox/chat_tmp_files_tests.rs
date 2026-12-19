@@ -630,6 +630,35 @@ fn list_and_read_are_refused_while_a_run_with_a_secret_is_in_flight_or_the_folde
     write(t.root(), "c.txt", b"x").unwrap();
 }
 
+/// A secret run that begins after a read's first check and is scanned (settled) before its last
+/// one passes both checks as states, yet the read may have collected what the run wrote: the
+/// result is refused, nothing of it returned (a read that saw no run at all still works).
+#[test]
+fn a_read_that_overlaps_a_whole_secret_run_is_refused_though_both_checks_pass() {
+    let (_d, t) = storage();
+    write(t.root(), "a.txt", b"fine").unwrap();
+    let overlapping_run = || {
+        let run = t.root().begin_secret_run();
+        run.settle();
+        drop(run);
+    };
+    assert!(!t.root().secret_run_in_flight());
+    assert_eq!(
+        refused(read_with(t.root(), "a.txt", None, None, &overlapping_run)),
+        SECRET_RUN
+    );
+    assert_eq!(
+        refused(list_with(t.root(), "", &overlapping_run)),
+        SECRET_RUN
+    );
+    // the run is over and clean: the next read, with no run between its checks, returns the file
+    assert_eq!(
+        text(read(t.root(), "a.txt", None, None).unwrap()).text,
+        "fine"
+    );
+    assert!(list(t.root(), "").is_ok());
+}
+
 #[test]
 fn one_chat_cannot_list_read_or_write_another_chats_storage() {
     let data = tempfile::tempdir().unwrap();
