@@ -206,6 +206,39 @@ describe("restoring the pane's open chats", () => {
     expect(history.load).not.toHaveBeenCalled();
   });
 
+  it("restores an explicit Agent default choice, not the agent.model setting", async () => {
+    useSettingsStore.setState({
+      settings: { "agent.restore-chats": true, "agent.model": "opus", "agent.effort": "high" },
+    } as never);
+    const note = markDelivered(
+      recordSend(newNoteState("a", null, 0), {
+        messageId: "a-u",
+        text: "first",
+        context: [],
+        ts: 1,
+      }),
+      "a-u",
+    );
+    const markdown = buildNote(
+      {
+        chatId: "a",
+        title: "first",
+        projectPath: null,
+        session: null,
+        resumeSessionId: null,
+        reportedModel: "claude-sonnet-5-5",
+      },
+      note,
+      2,
+      null,
+    ).markdown;
+    const history = fakeHistory({ a: markdown });
+    const { io } = fakeIo({ chats: [{ chatId: "a", sessionId: null }], activeChatId: "a" });
+    configureChatPersistenceForTests({ history, delayMs: 2, chatsIo: io });
+    await get().restoreChats(ROOT);
+    expect(get().chatModels.a).toEqual({ model: null, effort: "high" });
+  });
+
   it("spawns no CLI process; the first send resumes the saved session", async () => {
     const history = fakeHistory({ a: noteMarkdown("a", "first", "sess-a") });
     const { io } = fakeIo({ chats: [{ chatId: "a", sessionId: "sess-a" }], activeChatId: "a" });

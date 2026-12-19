@@ -681,6 +681,19 @@ function isUntouchedChat(chat: Chat, draft: Draft | undefined): boolean {
 const openingChats = new Map<ChatId, Promise<void>>();
 /** A chat's Stops so far: a send that began before one never goes out after it (`deliver`). */
 const stopEpoch = new Map<ChatId, number>();
+/** A chat's in-flight live model change (`setChatModel`): a send waits for the chosen model to be
+ *  resolved and applied before it prompts, so it can never run on the model it replaced. */
+const modelChanges = new Map<ChatId, Promise<void>>();
+
+/** The chat's live model change now, including one started while an earlier was awaited. */
+async function waitForModelChange(chatId: ChatId): Promise<void> {
+  for (;;) {
+    const pending = modelChanges.get(chatId);
+    if (!pending) return;
+    await pending;
+    if (modelChanges.get(chatId) === pending) return;
+  }
+}
 /** The messages of the sends the backend has not taken yet, by chat (a Cmd+Enter can start a second
  *  steer while the first still resolves its references): what Stop reads to tell a turn never
  *  taken. The note carries the same fact on the message itself (`unsent`, `recordSend`). */
@@ -948,6 +961,17 @@ function titleModelSetting(backendId: string): string | null {
 function settingsEffortFor(backendId: string): ChatModelChoice["effort"] {
   return agentSettingsFrom(useSettingsStore.getState().settings, backendOrDefault(backendId))
     .effort;
+}
+
+/** The chat's saved model choice from its note: absent (the settings' default), an explicit
+ *  Agent default (`model: null`, never the `agent.model` setting an absent choice uses), or a
+ *  saved model id. */
+function savedModelChoice(
+  meta: { model: string | null; modelDefault?: true },
+  backendId: string,
+): ChatModelChoice | null {
+  if (meta.modelDefault) return { model: null, effort: settingsEffortFor(backendId) };
+  return meta.model ? { model: meta.model, effort: settingsEffortFor(backendId) } : null;
 }
 
 /** "Reload session" for one chat: restarts its idle process with `--resume`. Resolves to the
@@ -1230,6 +1254,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (stopped()) return bail();
       const { client } = await ensureRuntime();
       lap("runtime ready");
+      if (stopped()) return bail();
+      // a live switch resolves the model then calls `setModel`: this prompt waits for that, so it
+      // cannot go out on the model the switch replaced
+      await waitForModelChange(chatId);
+      lap("model change settled");
       if (stopped()) return bail();
       if (!live) {
         const settings = agentSettingsFrom(
@@ -1940,48 +1969,58 @@ export const useAgentStore = create<AgentState>((set, get) => {
           : {}),
       }));
       if (live) {
-        try {
-          const { client } = await ensureRuntime();
-          // A blank model of a live backend is resolved by the one resolver before the live
-          // switch too (A22), so it matches the next start: the first enabled model, skipping
-          // the switched-off models and providers. Rust never picks a model.
-          const resolved = await resolveStartModel(backendOrDefault(chat?.backendId), choice);
-          // a newer selection owns the chat's choice now: leave it alone
-          if (get().chatModels[chatId] !== choice) return;
-          await client.setModel({
-            chatId,
-            model: resolved.model,
-            effort: resolved.effort as ChatModelChoice["effort"],
-          });
-        } catch (e) {
-          const { message } = classifyStartError(e);
-          set((s) => {
+        const pending = (async (): Promise<boolean> => {
+          try {
+            const { client } = await ensureRuntime();
+            // A blank model of a live backend is resolved by the one resolver before the live
+            // switch too (A22), so it matches the next start: the first enabled model, skipping
+            // the switched-off models and providers. Rust never picks a model.
+            const resolved = await resolveStartModel(backendOrDefault(chat?.backendId), choice);
             // a newer selection owns the chat's choice now: leave it alone
-            const superseded = s.chatModels[chatId] !== choice;
-            const reverted = {
-              chatModels: prev
-                ? { ...s.chatModels, [chatId]: prev }
-                : omitKey(s.chatModels, chatId),
-              modelPending: omitKey(s.modelPending, chatId),
-            };
-            const error = {
-              kind: "unknown",
-              message,
-              retryable: true,
-              at: Date.now(),
-            } as const;
-            const chats = s.chats[chatId]
-              ? withChat(s, chatId, {
-                  ...s.chats[chatId]!,
-                  error,
-                  ...(superseded
-                    ? {}
-                    : { reportedModel: s.chats[chatId]!.reportedModel ?? prevReported }),
-                })
-              : s;
-            return superseded ? chats : { ...chats, ...reverted };
-          });
-          return;
+            if (get().chatModels[chatId] !== choice) return false;
+            await client.setModel({
+              chatId,
+              model: resolved.model,
+              effort: resolved.effort as ChatModelChoice["effort"],
+            });
+            return true;
+          } catch (e) {
+            const { message } = classifyStartError(e);
+            set((s) => {
+              // a newer selection owns the chat's choice now: leave it alone
+              const superseded = s.chatModels[chatId] !== choice;
+              const reverted = {
+                chatModels: prev
+                  ? { ...s.chatModels, [chatId]: prev }
+                  : omitKey(s.chatModels, chatId),
+                modelPending: omitKey(s.modelPending, chatId),
+              };
+              const error = {
+                kind: "unknown",
+                message,
+                retryable: true,
+                at: Date.now(),
+              } as const;
+              const chats = s.chats[chatId]
+                ? withChat(s, chatId, {
+                    ...s.chats[chatId]!,
+                    error,
+                    ...(superseded
+                      ? {}
+                      : { reportedModel: s.chats[chatId]!.reportedModel ?? prevReported }),
+                  })
+                : s;
+              return superseded ? chats : { ...chats, ...reverted };
+            });
+            return false;
+          }
+        })();
+        const settled = pending.then(() => undefined);
+        modelChanges.set(chatId, settled);
+        try {
+          if (!(await pending)) return;
+        } finally {
+          if (modelChanges.get(chatId) === settled) modelChanges.delete(chatId);
         }
       }
       scheduleSave(chatId);
@@ -2151,7 +2190,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       await loadLastProject(root);
       if (chatRestore.root !== root || useWorkspaceStore.getState().root !== root) return;
       const saved = await chatRestore.io.load(root);
-      const restored: { chat: Chat; note: NoteState; model: string | null }[] = [];
+      const restored: { chat: Chat; note: NoteState; choice: ChatModelChoice | null }[] = [];
       for (const ref of saved?.chats ?? []) {
         if (get().chats[ref.chatId]) continue;
         try {
@@ -2159,7 +2198,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
           const doc = parseChatNote(markdown);
           const chat = chatFromNote(doc, summary);
           if (!doc.meta.sessionId && ref.sessionId) chat.resumeSessionId = ref.sessionId;
-          restored.push({ chat, note: noteStateFromDoc(doc), model: doc.meta.model });
+          restored.push({
+            chat,
+            note: noteStateFromDoc(doc),
+            choice: savedModelChoice(doc.meta, chat.backendId),
+          });
         } catch (e) {
           // the note is gone (or unreadable): the chat drops out of the saved list
           logger.log("debug", "agent", `skipping a chat to restore: ${String(e)}`);
@@ -2188,11 +2231,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           for (const r of installed) {
             chats[r.chat.chatId] = r.chat;
             notes[r.chat.chatId] = r.note;
-            if (r.model)
-              chatModels[r.chat.chatId] = {
-                model: r.model,
-                effort: settingsEffortFor(r.chat.backendId),
-              };
+            if (r.choice) chatModels[r.chat.chatId] = r.choice;
           }
           const order = [...installed.map((r) => r.chat.chatId), ...keep];
           const current = s.activeChatId && keep.includes(s.activeChatId) ? s.activeChatId : null;
@@ -2429,17 +2468,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const doc = parseChatNote(markdown);
       const chat = chatFromNote(doc, summary);
       markOpen(chatId, "parse", chat.turns.length);
-      const savedModel = doc.meta.model;
-      const settingsEffort = settingsEffortFor(chat.backendId);
+      const savedChoice = savedModelChoice(doc.meta, chat.backendId);
       set((s) => {
         // the tab was closed while it loaded, or the chat came another way: nothing to fill in
         if (!s.chats[chatId]?.opening) return s;
         return {
           chats: { ...s.chats, [chatId]: chat },
           notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
-          chatModels: savedModel
-            ? { ...s.chatModels, [chatId]: { model: savedModel, effort: settingsEffort } }
-            : s.chatModels,
+          chatModels: savedChoice ? { ...s.chatModels, [chatId]: savedChoice } : s.chatModels,
           historyError: null,
           focusComposerTick:
             s.activeChatId === chatId ? s.focusComposerTick + 1 : s.focusComposerTick,

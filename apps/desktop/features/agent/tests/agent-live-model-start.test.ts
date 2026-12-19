@@ -162,6 +162,44 @@ describe("resolving the model of a live backend", () => {
       expect(req.settings).toMatchObject({ model: "acme/big", effort: "high" });
     });
 
+    it("a send waits for the live model resolution and application before it prompts", async () => {
+      const id = get().activeChatId!;
+      await get().sendMessage("hi");
+      await mock.idle(id);
+      let release!: () => void;
+      const gate = new Promise<typeof FIXTURE_MODELS>((r) => {
+        release = () => r(FIXTURE_MODELS);
+      });
+      unregister();
+      unregister = registerFixtureBackend({ models: async () => await gate });
+      resetBackendModelsForTests();
+      const order: string[] = [];
+      const liveSetModel = vi.fn(async () => {
+        order.push("setModel");
+      });
+      const realSend = mock.send;
+      const send = vi.spyOn(mock, "send").mockImplementation(async (a) => {
+        order.push("send");
+        return realSend(a);
+      });
+      configureAgentRuntimeForTests({
+        ...mock,
+        start,
+        setModel: liveSetModel,
+        send,
+      } as typeof mock);
+      const selecting = get().setChatModel(null, "high");
+      await new Promise((r) => setTimeout(r, 0));
+      const sending = get().sendMessage("next");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(order).toEqual([]);
+      release();
+      await selecting;
+      await sending;
+      await mock.idle(id);
+      expect(order).toEqual(["setModel", "send"]);
+    });
+
     it("skips Writer's switched-off models and providers when resolving Agent default live", async () => {
       const zed = {
         id: "zed/one",

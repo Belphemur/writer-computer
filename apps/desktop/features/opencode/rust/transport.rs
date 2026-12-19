@@ -330,6 +330,10 @@ struct TState {
     /// The session's model is not known to be Writer's choice on this session (a resume before
     /// it was read or set, or a refused live change): no prompt goes before it is.
     model_pending: bool,
+    /// A resume whose `ready` failed owes the held ids, the seed or the resync and the pending
+    /// requests: `Some(fresh)` where `fresh` is the transport's first look at the session (seed,
+    /// not resync). The next send that gets past the gates runs it before its prompt.
+    recovery_pending: Option<bool>,
     system_prompt: Option<String>,
     memory: Option<PathBuf>,
     /// What the user allowed for this chat only (`{action, resource}`): Writer answers a matching
@@ -630,6 +634,7 @@ impl Transport for OpencodeTransport {
             st.model = model_from_config(s.model.as_deref(), s.effort);
             st.server_model = None;
             st.model_pending = false;
+            st.recovery_pending = None;
             st.resume = (req.resume && st.session.is_none()).then(|| req.session_id.to_string());
         }
         self.inner.push(req.gen, Message::Started { pid: None });
@@ -1102,7 +1107,9 @@ impl TInner {
         }
         let mut st = self.st.lock();
         st.server_model = Some(wanted.clone());
-        st.model_pending = false;
+        // a model selected while the request was in flight is not on the session yet: the next
+        // send (or the queued live switch) sets it before any prompt
+        st.model_pending = st.model.as_ref() != Some(wanted);
         Ok(())
     }
 
@@ -1467,6 +1474,9 @@ impl TInner {
                     .await
                 {
                     // the session is ours but its rules or model are not set: nothing is prompted
+                    // and what the resume still owes (held ids, seed or resync, pending requests)
+                    // runs on the send that gets past the gates
+                    self.st.lock().recovery_pending = Some(fresh);
                     return self.failed(gen, e, false);
                 }
                 self.read_held(&client, &id).await;
@@ -1614,6 +1624,17 @@ impl TInner {
                 }
             }
             self.announce(gen, &client, &session).await;
+        }
+        // a resume whose ready failed finishes here, before its prompt: what the server holds,
+        // the history (or the stream's resync) and the requests still waiting
+        let recovery = self.st.lock().recovery_pending.take();
+        if let Some(fresh) = recovery {
+            self.read_held(&client, &session).await;
+            if fresh {
+                self.seed(gen, &client, &session).await;
+            } else {
+                self.resync(gen).await;
+            }
         }
         // the id as of now: an earlier send of this receipt may have been given a fresh one
         let wire = self.wire_id(&s.receipt);

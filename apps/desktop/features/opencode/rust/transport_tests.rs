@@ -2142,6 +2142,139 @@ fn a_refused_model_change_on_resume_fails_the_turn_and_never_prompts_on_the_old_
 }
 
 #[test]
+fn a_send_after_a_refused_resume_model_recovers_held_history_and_pending_requests_first() {
+    let (_, rest) = super::events_tests::fixture("steer-now");
+    let history = rest["messages"].clone();
+    let (wire, _) = super::events_tests::fixture("shell-reject");
+    let asked = wire
+        .iter()
+        .find(|e| e.kind == "permission.asked")
+        .unwrap()
+        .data
+        .clone();
+    let asked_after = asked.clone();
+    let r = Rig::with(MIN_VERSION, move |l| {
+        *l.session_model.lock() = Some(json!({"id": "old", "providerID": "fake"}));
+        *l.messages.lock() = Some(history);
+    });
+    r.start_model(1, true, SESSION, Some("fake/new"), None)
+        .unwrap();
+    *r.fake().shared.handler.lock() = Some(Box::new(move |q: &Req| {
+        if q.method == "POST" && q.path.ends_with("/model") {
+            return Some((400, json!({"_tag": "InvalidRequestError"})));
+        }
+        if q.method == "GET" && q.path.ends_with("/permission") {
+            return Some((200, json!({"data": [asked.clone()]})));
+        }
+        None
+    }));
+    send_first(&r);
+    r.until("the refused turn", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::TurnFinished { is_error: true, .. }))))
+    });
+    let before = r.fake();
+    assert!(before.find("POST", "/prompt").is_empty());
+    assert!(before.find("GET", "/inbox").is_empty());
+    assert!(before.find("GET", "/message").is_empty());
+    // the next send gets past the model gate; the resume's held ids, history and pending
+    // requests run before its prompt
+    *before.shared.handler.lock() = Some(Box::new(move |q: &Req| {
+        (q.method == "GET" && q.path.ends_with("/permission"))
+            .then(|| (200, json!({"data": [asked_after.clone()]})))
+    }));
+    send_first(&r);
+    wait_for("the prompt", 10, || {
+        !r.fake().find("POST", "/prompt").is_empty()
+    });
+    let fake = r.fake();
+    let log = fake.log();
+    let at = |needle: &str| log.iter().position(|l| l == needle).unwrap();
+    let prompt = at("POST /api/session/ses_fake0001/prompt");
+    assert!(
+        at("POST /api/session/ses_fake0001/model") < prompt,
+        "{log:?}"
+    );
+    assert!(
+        at("GET /api/session/ses_fake0001/inbox") < prompt,
+        "{log:?}"
+    );
+    assert!(
+        at("GET /api/session/ses_fake0001/message") < prompt,
+        "{log:?}"
+    );
+    assert!(
+        at("GET /api/session/ses_fake0001/permission") < prompt,
+        "{log:?}"
+    );
+    let events = r.events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { request_id, .. } if request_id == "per_fake0001")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_model_selected_during_a_live_switch_is_set_before_the_queued_prompt() {
+    let r = Rig::with(MIN_VERSION, |l| {
+        *l.session_model.lock() = Some(json!({"id": "first", "providerID": "fake"}));
+        l.delays
+            .lock()
+            .push(("ses_fake0001/model".into(), Duration::from_millis(300)));
+    });
+    r.start_model(1, false, "chat", Some("fake/first"), None)
+        .unwrap();
+    send_first(&r);
+    wait_for("the first prompt", 10, || {
+        r.fake().find("POST", "/prompt").len() == 1
+    });
+    // the user switches model; its POST /model is held by the fake
+    r.t.set_model(&ModelChange {
+        model: Some("fake/one".into()),
+        effort: None,
+        model_changed: true,
+        effort_changed: false,
+    });
+    wait_for("the held model call", 10, || {
+        !r.fake().find("POST", "/model").is_empty()
+    });
+    // a prompt queued behind it, then another model chosen during the await
+    let id = new_id();
+    r.t.send(&Outbound {
+        text: "next",
+        files: &[],
+        delivery: Delivery::Queued { receipt: &id },
+    });
+    r.t.set_model(&ModelChange {
+        model: Some("fake/two".into()),
+        effort: None,
+        model_changed: true,
+        effort_changed: false,
+    });
+    wait_for("the second prompt", 10, || {
+        r.fake().find("POST", "/prompt").len() == 2
+    });
+    let fake = r.fake();
+    let reqs = fake.requests();
+    let calls: Vec<&Req> = reqs.iter().filter(|r| r.path != "/api/event").collect();
+    let prompts: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.method == "POST" && r.path.ends_with("/prompt"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    let second_prompt = prompts[1];
+    assert!(
+        calls[..second_prompt].iter().any(|r| {
+            r.method == "POST" && r.path.ends_with("/model") && r.body["model"]["id"] == "two"
+        }),
+        "the selected model is set before the queued prompt: {calls:?}"
+    );
+}
+
+#[test]
 fn a_live_model_switch_after_a_refused_resume_prompts_on_the_new_model() {
     let r = Rig::with(MIN_VERSION, |l| {
         *l.session_model.lock() = Some(json!({"id": "actual", "providerID": "fake"}));
