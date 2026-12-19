@@ -25,6 +25,7 @@
 mod bindings;
 mod cli;
 mod commands;
+mod temp;
 
 use crate::agent::ports::{ApprovalsPort, GuidancePort, SettingsPort};
 use crate::agent::project_context::ProjectLibrary;
@@ -194,9 +195,14 @@ impl<R: Runtime> Feature<R> for Agent {
         Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
-    /// `project:archive` and `project:unarchive`.
+    /// `project:archive` and `project:unarchive`, and the chat's temp storage tools (`temp.rs`).
     fn cli_commands(&self) -> &'static [CommandSpec] {
         cli::COMMANDS
+    }
+
+    /// `agent:temp`, the app's side of the three temp storage tools.
+    fn ipc_commands(&self) -> &'static [crate::ipc::IpcCommand] {
+        temp::IPC
     }
 
     fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {

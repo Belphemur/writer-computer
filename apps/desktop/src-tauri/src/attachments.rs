@@ -405,10 +405,14 @@ pub fn mime_for_extension(ext: &str) -> Option<&'static str> {
         .map(|(m, _)| m.as_str())
 }
 
-/// The image extension the leading bytes say, for responses whose Content-Type is missing or
-/// generic (`application/octet-stream`).
+/// The file extension the leading bytes say (an image type, or `pdf`), for responses whose
+/// Content-Type is missing or generic (`application/octet-stream`) and for a file the app finds by
+/// its bytes, never its name.
 pub fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
     let starts = |magic: &[u8]| bytes.starts_with(magic);
+    if starts(b"%PDF-") {
+        return Some("pdf");
+    }
     if starts(&[0x89, b'P', b'N', b'G']) {
         return Some("png");
     }
@@ -605,7 +609,12 @@ async fn download_image_with(
         bytes.extend_from_slice(&chunk);
     }
     let ext = content_type_ext
-        .or_else(|| sniff_extension(&bytes).map(str::to_string))
+        // an image download takes an image type only (`mimeExtensions` is the image table)
+        .or_else(|| {
+            sniff_extension(&bytes)
+                .filter(|ext| mime_for_extension(ext).is_some())
+                .map(str::to_string)
+        })
         .ok_or_else(|| {
             AttachmentError::Unsupported(
                 "Image not downloaded: the link does not point to a supported image".into(),
@@ -1038,6 +1047,7 @@ mod tests {
         assert_eq!(sniff_extension(b"\0\0\0\x1cftypavif...."), Some("avif"));
         assert_eq!(sniff_extension(b"\0\0\0\x1cftypheic...."), Some("heic"));
         assert_eq!(sniff_extension(b"BM\0\0\0\0\0\0\0\0\0\0"), Some("bmp"));
+        assert_eq!(sniff_extension(b"%PDF-1.7\n"), Some("pdf"));
         assert_eq!(sniff_extension(b"<html></html>"), None);
         assert_eq!(sniff_extension(b"plain text"), None);
     }

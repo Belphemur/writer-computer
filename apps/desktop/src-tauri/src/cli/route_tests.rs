@@ -146,6 +146,8 @@ fn a_failed_agent_call_logs_the_command_and_the_exit_code_and_no_text() {
         code: EXIT_FAIL,
         stdout: String::new(),
         stderr: "writer: SECRET-NAME is not allowed: the reason the agent gave\n".into(),
+
+        media: Vec::new(),
     };
     for command in [
         "tool",

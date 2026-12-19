@@ -2061,6 +2061,9 @@ mod tests {
             [
                 "project:archive",
                 "project:unarchive",
+                "temp_list",
+                "temp_read",
+                "temp_write",
                 "bases",
                 "base:views",
                 "base:create",
@@ -2100,32 +2103,34 @@ mod tests {
             ]
         );
         assert!(cli_commands().iter().all(|c| c.feature
-            == Some(if c.name.starts_with("project:") {
-                "agent"
-            } else if c.name.starts_with("excalidraw:") {
-                "excalidraw"
-            } else if c.name.starts_with("git:") {
-                "git"
-            } else if c.name.starts_with("icon:") {
-                "icons"
-            } else if c.name.starts_with("task:") {
-                "tasks"
-            } else if c.name == "dql" {
-                "dataview"
-            } else if c.name == "lint" || c.name == "lint:fix" {
-                "lint"
-            } else if c.name.starts_with("run_python")
-                || c.name == "list_secrets"
-                || c.name == "ask_user_for_secret"
-            {
-                "python"
-            } else if c.name.starts_with("skill_") {
-                "skills"
-            } else if c.name == "check" {
-                "spellcheck"
-            } else {
-                "bases"
-            })));
+            == Some(
+                if c.name.starts_with("project:") || c.name.starts_with("temp_") {
+                    "agent"
+                } else if c.name.starts_with("excalidraw:") {
+                    "excalidraw"
+                } else if c.name.starts_with("git:") {
+                    "git"
+                } else if c.name.starts_with("icon:") {
+                    "icons"
+                } else if c.name.starts_with("task:") {
+                    "tasks"
+                } else if c.name == "dql" {
+                    "dataview"
+                } else if c.name == "lint" || c.name == "lint:fix" {
+                    "lint"
+                } else if c.name.starts_with("run_python")
+                    || c.name == "list_secrets"
+                    || c.name == "ask_user_for_secret"
+                {
+                    "python"
+                } else if c.name.starts_with("skill_") {
+                    "skills"
+                } else if c.name == "check" {
+                    "spellcheck"
+                } else {
+                    "bases"
+                }
+            )));
         let skills: Vec<_> = skills().iter().map(|s| s.name).collect();
         assert_eq!(
             skills,
@@ -2146,7 +2151,7 @@ mod tests {
             .all(|c| c.is_ascii_digit()));
         assert_eq!(
             crate::cli::registry::commands().count(),
-            crate::cli::registry::COMMANDS.len() + 38
+            crate::cli::registry::COMMANDS.len() + 41
         );
         assert_eq!(
             crate::managed_skills::all_skills().count(),

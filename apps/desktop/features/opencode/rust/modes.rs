@@ -1559,7 +1559,7 @@ mod tests {
                 "{action} in plan"
             );
         }
-        assert_eq!(seen, 6, "the chat-bound tools");
+        assert_eq!(seen, 9, "the chat-bound tools");
     }
 
     /// `create overwrite` replaces a note, so that call is a card in every mode, `auto`
