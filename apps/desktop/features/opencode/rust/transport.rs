@@ -1838,7 +1838,10 @@ impl TInner {
             // never go on prompting on the old model: the next send retries before it prompts
             self.st.lock().model_pending = true;
             self.push(gen, Message::Refused);
+            return;
         }
+        // clearing the last pending gate must not lose this generation's one announcement
+        self.announce(gen, &client, &session).await;
     }
 
     async fn mode(&self, gen: u64) {

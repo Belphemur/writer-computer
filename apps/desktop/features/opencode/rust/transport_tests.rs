@@ -2172,6 +2172,19 @@ fn a_live_model_switch_after_a_refused_resume_prompts_on_the_new_model() {
         model_changed: true,
         effort_changed: false,
     });
+    let announced = |r: &Rig| {
+        r.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::SessionStarted { model, .. } => Some(model),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    r.until("the announcement", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::SessionStarted { .. }))))
+    });
+    assert_eq!(announced(&r), vec![Some("fake/next".into())]);
     send_first(&r);
     wait_for("the prompt", 10, || {
         !r.fake().find("POST", "/prompt").is_empty()
@@ -2200,6 +2213,7 @@ fn a_live_model_switch_after_a_refused_resume_prompts_on_the_new_model() {
         .rposition(|l| l == "POST /api/session/ses_fake0001/prompt")
         .unwrap();
     assert!(set < prompt, "{log:?}");
+    assert_eq!(announced(&r), vec![Some("fake/next".into())]);
 }
 
 #[test]
