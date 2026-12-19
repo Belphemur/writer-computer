@@ -6,7 +6,14 @@
  */
 import { Lexer, Marked, Parser, type MarkedOptions, type Token } from "marked";
 import { externalOrAnchorUriRegExp } from "@/lib/external-url";
-import { SAFE_ATTR, SAFE_TAGS, sanitizeHtml } from "@/lib/safe-html";
+import {
+  appendFootnoteSection,
+  createFootnoteMarkedExtension,
+  hasFootnoteTokens,
+  mayContainFootnotes,
+  withFootnoteSource,
+} from "@/lib/footnotes/marked-extension";
+import { FOOTNOTE_CLASSES, FOOTNOTE_ID, SAFE_ATTR, SAFE_TAGS, sanitizeHtml } from "@/lib/safe-html";
 import { matchWikiLinkAtStart, parseWikiLink } from "@/lib/wiki-links";
 
 const MAX_CHARS = 200_000;
@@ -18,34 +25,54 @@ const escapeAttr = (s: string) =>
 const escapeText = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-const marked = new Marked({
-  gfm: true,
-  breaks: false,
-  renderer: {
-    // Raw HTML in model output is escaped, never passed through.
-    html: ({ text }: { text: string }) => escapeText(text),
-    checkbox: ({ checked }: { checked: boolean }) => (checked ? "☑ " : "☐ "),
-    image: ({ text }: { text: string }) => escapeText(text),
-  },
-  extensions: [
-    {
-      name: "wikilink",
-      level: "inline",
-      start: (src: string) => src.indexOf("[["),
-      tokenizer(src: string) {
-        // The target keeps its `#heading`: the pane opens it like the editor's link does.
-        const m = matchWikiLinkAtStart(src);
-        if (!m) return undefined;
-        const { target, alias } = parseWikiLink(m.inner);
-        return { type: "wikilink", raw: m.raw, target, label: alias ?? target };
-      },
-      renderer(token) {
-        const t = token as unknown as { target: string; label: string };
-        return `<a href="${WIKILINK_PREFIX}${escapeAttr(encodeURIComponent(t.target))}">${escapeText(t.label)}</a>`;
-      },
+/** Where a rendered block came from: `data-md="start-end"`, character offsets in the
+ *  source (`sourceOffset` maps them when the rendered text was a transformed copy of it). The
+ *  selection copy reads them to give back the exact Markdown of the blocks a selection covers. */
+export const MD_RANGE_ATTR = "data-md";
+// The value is `#start-end`: the sanitiser only lets a value through that matches the URI
+// allowlist (which accepts `#...`), whatever the attribute is.
+export const mdRange = (start: number, end: number) => `#${start}-${end}`;
+export const parseMdRange = (value: string): [number, number] =>
+  value.slice(1).split("-").map(Number) as [number, number];
+
+/** One Marked instance with the agent renderer and wikilink extension; the footnote-enabled one
+ *  also carries the shared footnotes extension (with source ranges for selection copy). The plain
+ *  instance costs nothing on the common reply without footnote syntax: no block/inline start scan. */
+function agentMarked(withFootnotes: boolean): Marked {
+  const instance = new Marked({
+    gfm: true,
+    breaks: false,
+    renderer: {
+      // Raw HTML in model output is escaped, never passed through.
+      html: ({ text }: { text: string }) => escapeText(text),
+      checkbox: ({ checked }: { checked: boolean }) => (checked ? "☑ " : "☐ "),
+      image: ({ text }: { text: string }) => escapeText(text),
     },
-  ],
-});
+    extensions: [
+      {
+        name: "wikilink",
+        level: "inline",
+        start: (src: string) => src.indexOf("[["),
+        tokenizer(src: string) {
+          // The target keeps its `#heading`: the pane opens it like the editor's link does.
+          const m = matchWikiLinkAtStart(src);
+          if (!m) return undefined;
+          const { target, alias } = parseWikiLink(m.inner);
+          return { type: "wikilink", raw: m.raw, target, label: alias ?? target };
+        },
+        renderer(token) {
+          const t = token as unknown as { target: string; label: string };
+          return `<a href="${WIKILINK_PREFIX}${escapeAttr(encodeURIComponent(t.target))}">${escapeText(t.label)}</a>`;
+        },
+      },
+    ],
+  });
+  if (withFootnotes) instance.use(createFootnoteMarkedExtension({ rangeAttr: MD_RANGE_ATTR }));
+  return instance;
+}
+
+const markedPlain = agentMarked(false);
+const markedWithFootnotes = agentMarked(true);
 
 function hook(node: Element) {
   if (node.tagName === "A") {
@@ -56,16 +83,6 @@ function hook(node: Element) {
   }
   if (node.tagName === "IMG") node.remove();
 }
-
-/** Where a rendered top-level block came from: `data-md="start-end"`, character offsets in the
- *  source (`sourceOffset` maps them when the rendered text was a transformed copy of it). The
- *  selection copy reads them to give back the exact Markdown of the blocks a selection covers. */
-export const MD_RANGE_ATTR = "data-md";
-// The value is `#start-end`: the sanitiser only lets a value through that matches the URI
-// allowlist (which accepts `#...`), whatever the attribute is.
-export const mdRange = (start: number, end: number) => `#${start}-${end}`;
-export const parseMdRange = (value: string): [number, number] =>
-  value.slice(1).split("-").map(Number) as [number, number];
 
 const TABLE_CLASS = "agent-md-table";
 
@@ -122,6 +139,8 @@ const sanitizeBlock = (html: string) =>
       tags: SAFE_TAGS,
       attrs: [...SAFE_ATTR.filter((a) => a !== "target"), MD_RANGE_ATTR],
       uriRegexp: URI_REGEXP,
+      allowedClasses: FOOTNOTE_CLASSES,
+      allowedIds: FOOTNOTE_ID,
     },
     hook,
   );
@@ -131,6 +150,8 @@ const sanitizeBlock = (html: string) =>
 function renderToken(token: Token, options: MarkedOptions, range: string): string {
   const out = Parser.parse([token], options);
   if (token.type === "space") return out;
+  // Generated blocks (the Footnotes section) have no source range to stamp.
+  if (!token.raw) return sanitizeBlock(out);
   if (token.type === "table")
     return `<div class="${TABLE_CLASS}" ${MD_RANGE_ATTR}="${range}">${sanitizeBlock(out)}</div>`;
   return sanitizeBlock(out.replace(/^<([a-z][a-z0-9]*)/, `<$1 ${MD_RANGE_ATTR}="${range}"`));
@@ -147,10 +168,20 @@ export function renderAgentMarkdownBlocks(
   const source = markdown.length > MAX_CHARS ? markdown.slice(0, MAX_CHARS) : markdown;
   const breaks = opts.breaks ?? false;
   const map = opts.sourceOffset ?? ((n: number) => n);
+  const withFootnotes = mayContainFootnotes(source);
+  const instance = withFootnotes ? markedWithFootnotes : markedPlain;
   // the static lexer and parser take the instance's options (renderer, extensions) explicitly
-  const options = { ...marked.defaults, breaks, async: false as const };
+  const options = { ...instance.defaults, breaks, async: false as const };
+  if (withFootnotes) withFootnoteSource(options, source);
   const tokens = Lexer.lex(source, options);
-  const cacheable = !opts.sourceOffset && Object.keys(tokens.links).length === 0;
+  if (withFootnotes) appendFootnoteSection(tokens, source);
+  // A definition that arrives later (while the reply streams) changes the numbers and the section
+  // above it, so a document with any real footnote token renders every block fresh; literal
+  // footnote-like text in code (regex `[^a-z]`, `^[a-z]+$`) has no such token and stays cacheable.
+  const cacheable =
+    !opts.sourceOffset &&
+    Object.keys(tokens.links).length === 0 &&
+    !(withFootnotes && hasFootnoteTokens(tokens));
   // one pass per top-level token (the same output as one pass over all) to stamp its range
   const blocks: string[] = [];
   let pos = 0;
@@ -172,7 +203,7 @@ export function renderAgentMarkdownBlocks(
     else blocks.push(html);
   }
   if (pos !== source.length)
-    return [sanitizeBlock(marked.parse(source, { async: false, breaks }) as string)];
+    return [sanitizeBlock(instance.parse(source, { async: false, breaks }) as string)];
   return blocks;
 }
 
