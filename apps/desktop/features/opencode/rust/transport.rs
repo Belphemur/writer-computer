@@ -324,8 +324,6 @@ struct TState {
     mode: Option<AgentPermissionMode>,
     /// The model Writer asks for (`None`: the server's own default).
     model: Option<ModelRef>,
-    /// The effort Writer asks for, kept even when no model is named so a default model gets it.
-    effort: Option<String>,
     /// The model the session is known to run: what `SessionStarted` reports, never a request the
     /// server did not take.
     server_model: Option<ModelRef>,
@@ -638,7 +636,6 @@ impl Transport for OpencodeTransport {
                     variant: effort.clone().or(m.variant),
                     ..m
                 });
-            st.effort = effort;
             st.server_model = None;
             st.model_pending = false;
             st.resume = (req.resume && st.session.is_none()).then(|| req.session_id.to_string());
@@ -811,12 +808,9 @@ impl Transport for OpencodeTransport {
         {
             let mut st = self.inner.st.lock();
             let effort = change.effort.map(|e| e.as_cli_arg().to_string());
-            if change.model_changed || change.effort_changed {
-                st.effort = effort.clone();
-            }
             if change.model_changed || change.model.is_none() {
-                // choosing "Agent default" clears the model: the server's default is resolved when
-                // the change is applied, never the old model kept
+                // a blank model ("Agent default") is resolved by the web before a live switch
+                // (spec A22); the transport never picks one itself
                 st.model = change
                     .model
                     .as_deref()
@@ -1090,55 +1084,20 @@ impl TInner {
         Some((self.client()?, session))
     }
 
-    /// The server's own default model for this vault (`GET /api/model/default`), the model a chat
-    /// set to Writer's default runs on. A refusal says Writer cannot pick one; a server that is
-    /// down stays a down error so the chat resumes.
-    async fn default_model(&self, client: &Client) -> Result<ModelRef, ApiError> {
-        let dir = self.cwd.to_string_lossy().into_owned();
-        let reply = client
-            .request(
-                &api::MODEL_DEFAULT,
-                &[],
-                &[("location[directory]", dir.as_str())],
-                None,
-                SHORT,
-            )
-            .await
-            .map_err(|e| match e {
-                ApiError::Status { .. } => ApiError::Refused(
-                    "OpenCode could not say its default model, so the chat's model was not applied"
-                        .into(),
-                ),
-                other => other,
-            })?;
-        api::default_model_ref(&reply).ok_or_else(|| {
-            ApiError::Refused("OpenCode has no default model; choose a model for this chat".into())
-        })
-    }
-
-    /// Makes the session run Writer's configured model (`None`: the server's default). `actual`
-    /// is the model the server reported on the session when it was just read; `None` when it is
-    /// not known (a retry), so the model is set without guessing. A model the server refuses is
-    /// an error that says it could not be applied: the session never goes on silently on another.
+    /// Makes the session run `wanted`, the model Writer resolved for the chat (spec A22: the
+    /// web resolves a blank model to Writer's first enabled one before a start or live switch;
+    /// Rust never picks a model). `actual` is the model the server reported on the session when
+    /// it was just read; `None` when it is not known (a retry), so the model is set without
+    /// guessing. A model the server refuses is an error that says it could not be applied: the
+    /// session never goes on silently on another.
     async fn sync_model(
         &self,
         client: &Client,
         session: &str,
+        wanted: &ModelRef,
         actual: Option<&ModelRef>,
     ) -> Result<(), ApiError> {
-        let (configured, effort) = {
-            let st = self.st.lock();
-            (st.model.clone(), st.effort.clone())
-        };
-        let wanted = match configured {
-            Some(m) => m,
-            None => {
-                let mut m = self.default_model(client).await?;
-                m.variant = effort;
-                m
-            }
-        };
-        if actual.is_none_or(|a| !same_model(a, &wanted)) {
+        if actual.is_none_or(|a| !same_model(a, wanted)) {
             client
                 .send(
                     &api::MODEL_SET,
@@ -1158,7 +1117,7 @@ impl TInner {
                 })?;
         }
         let mut st = self.st.lock();
-        st.server_model = Some(wanted);
+        st.server_model = Some(wanted.clone());
         st.model_pending = false;
         Ok(())
     }
@@ -1222,12 +1181,28 @@ impl TInner {
             st.key
         };
         self.server.own(key, session);
-        if matches!(sync, ModelSync::Resumed(_)) {
-            self.st.lock().model_pending = true;
-        }
+        let resumed_actual = match sync {
+            ModelSync::Resumed(actual) => Some(actual),
+            ModelSync::Created => None,
+        };
+        let wanted = {
+            let mut st = self.st.lock();
+            let wanted = st.model.clone();
+            if let Some(actual) = resumed_actual {
+                if wanted.is_some() {
+                    st.model_pending = true;
+                } else {
+                    // nothing configured (e.g. a blank model never resolved by the web): the
+                    // transport does not pick one (spec A22); report the session's own model
+                    st.server_model = actual.cloned();
+                    st.model_pending = false;
+                }
+            }
+            wanted
+        };
         self.apply_mode(client, session).await?;
-        if let ModelSync::Resumed(actual) = sync {
-            self.sync_model(client, session, actual).await?;
+        if let (Some(actual), Some(wanted)) = (resumed_actual, wanted) {
+            self.sync_model(client, session, &wanted, actual).await?;
         }
         self.announce(gen, client, session).await;
         Ok(())
@@ -1642,7 +1617,15 @@ impl TInner {
                 }
             }
             if model_pending {
-                if let Err(e) = self.sync_model(&client, &session, None).await {
+                let Some(wanted) = self.st.lock().model.clone() else {
+                    return self.refuse(
+                        &s,
+                        ApiError::Refused(
+                            "No model is selected for this chat; choose one to continue".into(),
+                        ),
+                    );
+                };
+                if let Err(e) = self.sync_model(&client, &session, &wanted, None).await {
                     return self.refuse(&s, e);
                 }
             }
@@ -1857,7 +1840,14 @@ impl TInner {
             // no session yet: the create uses it
             return;
         };
-        if let Err(e) = self.sync_model(&client, &session, None).await {
+        let Some(wanted) = self.st.lock().model.clone() else {
+            // a blank model is resolved by the web before a live switch (spec A22): the
+            // transport never picks one, and never keeps the old model silently
+            self.st.lock().model_pending = true;
+            self.push(gen, Message::Refused);
+            return;
+        };
+        if let Err(e) = self.sync_model(&client, &session, &wanted, None).await {
             if e.is_down() {
                 return self.gone(gen);
             }

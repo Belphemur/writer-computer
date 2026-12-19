@@ -1994,7 +1994,8 @@ fn a_resumed_session_already_on_the_configured_model_is_not_set_again() {
 }
 
 #[test]
-fn a_resumed_session_with_agent_default_sets_the_servers_default_model() {
+fn a_resumed_session_without_a_configured_model_keeps_the_sessions_model_and_never_picks_a_default()
+{
     let r = Rig::with(MIN_VERSION, |l| {
         *l.session_model.lock() = Some(json!({"id": "retired", "providerID": "fake"}));
     });
@@ -2004,37 +2005,24 @@ fn a_resumed_session_with_agent_default_sets_the_servers_default_model() {
         !r.fake().find("POST", "/prompt").is_empty()
     });
     let fake = r.fake();
-    let defaults = fake.find("GET", "/model/default");
-    assert_eq!(defaults.len(), 1);
     assert!(
-        defaults[0].query.contains("location[directory]="),
-        "{}",
-        defaults[0].query
+        fake.find("GET", "/model/default").is_empty(),
+        "the transport never picks the server's default model"
     );
-    assert_eq!(
-        fake.find("POST", "/model")[0].body,
-        json!({"model": {"id": "default", "providerID": "fake"}})
+    assert!(
+        fake.find("POST", "/model").is_empty(),
+        "nothing configured means no model change is sent"
     );
-    let log = fake.log();
-    let set = log
-        .iter()
-        .position(|l| l == "POST /api/session/ses_fake0001/model")
-        .unwrap();
-    let prompt = log
-        .iter()
-        .position(|l| l == "POST /api/session/ses_fake0001/prompt")
-        .unwrap();
-    assert!(set < prompt, "{log:?}");
     let events = r.events();
     let model = events.iter().find_map(|e| match e {
         AgentEvent::SessionStarted { model, .. } => Some(model.clone()),
         _ => None,
     });
-    assert_eq!(model, Some(Some("fake/default".into())));
+    assert_eq!(model, Some(Some("fake/retired".into())));
 }
 
 #[test]
-fn set_model_to_agent_default_resets_the_session_to_the_servers_default_model() {
+fn a_live_model_change_with_no_resolved_model_is_refused_and_never_picks_the_servers_default() {
     let r = Rig::with(MIN_VERSION, |l| {
         *l.session_model.lock() = Some(json!({"id": "first", "providerID": "fake"}));
     });
@@ -2050,29 +2038,48 @@ fn set_model_to_agent_default_resets_the_session_to_the_servers_default_model() 
         model_changed: true,
         effort_changed: false,
     });
-    wait_for("the model change", 10, || {
-        !r.fake().find("POST", "/model").is_empty()
+    r.until("refused", |l| {
+        l.iter().any(|i| matches!(i.message, Message::Refused))
     });
     let fake = r.fake();
-    assert_eq!(
-        fake.find("POST", "/model")[0].body,
-        json!({"model": {"id": "default", "providerID": "fake"}})
+    assert!(
+        fake.find("GET", "/model/default").is_empty(),
+        "the transport never picks the server's default model"
     );
-    assert!(!fake.find("GET", "/model/default").is_empty());
-    assert!(fake
-        .find("POST", "/model")
-        .iter()
-        .all(|q| q.body["model"]["id"] != "first"));
-    // the next send runs after the reset model was applied
+    assert!(fake.find("POST", "/model").is_empty());
+    // no prompt goes on the old model while no concrete model was resolved
+    r.t.send(&Outbound {
+        text: "next",
+        files: &[],
+        delivery: Delivery::Queued { receipt: &new_id() },
+    });
+    r.until("the send refused", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("No model is selected")))))
+    });
+    assert_eq!(fake.find("POST", "/prompt").len(), 1);
+    // the model the web resolved is applied, then the next send runs on it
+    r.t.set_model(&ModelChange {
+        model: Some("fake/next".into()),
+        effort: None,
+        model_changed: true,
+        effort_changed: false,
+    });
+    wait_for("the model applied", 10, || {
+        !r.fake().find("POST", "/model").is_empty()
+    });
+    assert_eq!(
+        r.fake().find("POST", "/model")[0].body,
+        json!({"model": {"id": "next", "providerID": "fake"}})
+    );
     r.t.send(&Outbound {
         text: "next",
         files: &[],
         delivery: Delivery::Queued { receipt: &new_id() },
     });
     wait_for("the second prompt", 10, || {
-        fake.find("POST", "/prompt").len() == 2
+        r.fake().find("POST", "/prompt").len() == 2
     });
-    let log = fake.log();
+    let log = r.fake().log();
     let set = log
         .iter()
         .rposition(|l| l == "POST /api/session/ses_fake0001/model")

@@ -116,6 +116,93 @@ describe("resolving the model of a live backend", () => {
     ).rejects.toThrow(/No Fixture model is available/);
   });
 
+  describe("switching a running chat to Agent default", () => {
+    let setModel: ReturnType<typeof vi.fn>;
+    let start: ReturnType<typeof vi.fn>;
+    let mock: ReturnType<typeof createMockAgentClient>;
+    beforeEach(() => {
+      mock = createMockAgentClient({ goldens: goldens as unknown as Goldens });
+      setModel = vi.fn(async () => {});
+      start = vi.fn(mock.start);
+      configureAgentRuntimeForTests({ ...mock, setModel, start } as typeof mock);
+      useAgentStore.setState(useAgentStore.getInitialState(), true);
+      useSettingsStore.setState({ settings: { [FIXTURE_KEYS.effort]: "low" } });
+      get().newChat();
+      get().setChatBackend(get().activeChatId!, FIXTURE_ID);
+    });
+
+    it("resolves Agent default live to Writer's first enabled model, the same model the next start picks", async () => {
+      const id = get().activeChatId!;
+      await get().sendMessage("hi");
+      await mock.idle(id);
+      expect(get().chats[id]!.session).not.toBeNull();
+      await get().setChatModel("acme/plain", null);
+      expect(setModel).toHaveBeenLastCalledWith({
+        chatId: id,
+        model: "acme/plain",
+        effort: null,
+      });
+      setModel.mockClear();
+      await get().setChatModel(null, "high");
+      // not null and not OpenCode's own server default: the one resolver, as for a start
+      expect(setModel).toHaveBeenCalledWith({ chatId: id, model: "acme/big", effort: "high" });
+      // a restart or resumed send resolves the same selection to the same model
+      useAgentStore.setState((s) => ({
+        chats: {
+          ...s.chats,
+          [id]: { ...s.chats[id]!, session: null, state: "ended" },
+        },
+      }));
+      start.mockClear();
+      await get().sendMessage("restarted");
+      await mock.idle(id);
+      const req = start.mock.calls.at(-1)![0] as {
+        settings: { model: string; effort: string };
+      };
+      expect(req.settings).toMatchObject({ model: "acme/big", effort: "high" });
+    });
+
+    it("skips Writer's switched-off models and providers when resolving Agent default live", async () => {
+      const zed = {
+        id: "zed/one",
+        label: "One",
+        provider: "Zed",
+        providerId: "zed",
+        variants: [],
+        available: true,
+      };
+      unregister();
+      unregister = registerFixtureBackend({ models: async () => [...FIXTURE_MODELS, zed] });
+      resetBackendModelsForTests();
+      useSettingsStore.setState({
+        settings: {
+          [FIXTURE_KEYS.effort]: "low",
+          [FIXTURE_KEYS.disabledProviders]: ["acme"],
+        },
+      });
+      const id = get().activeChatId!;
+      await get().sendMessage("hi");
+      await mock.idle(id);
+      setModel.mockClear();
+      await get().setChatModel(null, "high");
+      expect(setModel).toHaveBeenCalledWith({ chatId: id, model: "zed/one", effort: null });
+
+      // a switched-off model is never applied live either
+      useSettingsStore.setState({
+        settings: {
+          [FIXTURE_KEYS.effort]: "low",
+          [FIXTURE_KEYS.disabledModels]: ["acme/big"],
+        },
+      });
+      setModel.mockClear();
+      await get().setChatModel("acme/big", null);
+      expect(setModel).not.toHaveBeenCalled();
+      expect(get().chats[id]!.error?.message).toBe(
+        "The model acme/big is switched off in Settings > Agent > Fixture",
+      );
+    });
+  });
+
   describe("at the start of a chat", () => {
     let start: ReturnType<typeof vi.fn>;
     let mock: ReturnType<typeof createMockAgentClient>;
