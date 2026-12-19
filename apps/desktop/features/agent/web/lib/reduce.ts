@@ -691,6 +691,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
             reason: r.reason,
             hint: r.hint ?? null,
             exists: r.exists,
+            update: r.update,
             stored: false,
           })),
         },
