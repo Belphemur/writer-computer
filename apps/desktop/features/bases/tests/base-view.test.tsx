@@ -26,6 +26,7 @@ import { formatWallDate } from "@/lib/stored-date";
 import type { BaseQueryResult, IndexChangedEvent, NoteProperties } from "../web/lib/types";
 import { open, optionNames, options, trigger } from "./helpers/view-switcher";
 import { useEditorStore } from "@/stores/editor-store";
+import { useSettingsStore } from "@/stores/settings-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import {
   BASE_PATH,
@@ -226,6 +227,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  useSettingsStore.setState({ settings: {} });
   vi.useRealTimers();
 });
 
@@ -380,6 +382,21 @@ describe("rendering", () => {
     ).toEqual(["x", "y"]);
     expect(cell("Tasks/alpha.md", 5).textContent).toBe(formatWallDate("2024-01-05"));
     expect(cell("Tasks/alpha.md", 1).querySelector("[data-cell-link]")?.textContent).toBe("alpha");
+  });
+
+  it("date cells follow appearance.date-format and re-render when it changes", async () => {
+    useSettingsStore.setState({ settings: { "appearance.date-format": "iso" } });
+    await mount();
+    expect(cell("Tasks/alpha.md", 5).textContent).toBe("2024-01-05");
+    await act(async () => {
+      useSettingsStore.setState({
+        settings: {
+          "appearance.date-format": "custom",
+          "appearance.date-format-custom": "DD/MM/YYYY",
+        },
+      });
+    });
+    expect(cell("Tasks/alpha.md", 5).textContent).toBe("05/01/2024");
   });
 
   it("groups rows with counts, collapses groups and shows group and overall summaries", async () => {
