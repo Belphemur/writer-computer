@@ -1125,6 +1125,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stamped_save_is_still_the_apps_own_write() {
+        // the save records the path before the write, and the watcher matches by path: the stamp
+        // changes the bytes, not whose write it is (`SPECs/note-timestamps-spec.md`, rule 5)
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".writer")).unwrap();
+        std::fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        let path = root.join("n.md");
+        std::fs::write(&path, "old\n").unwrap();
+        let state = WorkspaceState::default();
+        record_write(&state, &path);
+        let sent = "new\n";
+        let result =
+            crate::commands::fs::save_file_impl(Some(&root), &path, &path.to_string_lossy(), sent)
+                .unwrap();
+        assert_ne!(result.written.as_deref(), None, "the note was stamped");
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), sent);
+        assert!(is_self_write(&state, &path));
+    }
+
+    #[test]
     fn self_write_entry_is_not_consumed_on_match() {
         // Regression: an earlier implementation removed the entry on first
         // match, which dropped the second and third events from the same

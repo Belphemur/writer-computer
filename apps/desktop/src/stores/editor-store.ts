@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { FileContent } from "@/types/fs";
 import * as tauri from "@/lib/tauri";
 import { getFrontmatterDisplayDate, inferTitle, type TitleSource } from "@/lib/frontmatter";
+import { adoptStamp } from "@/lib/note-timestamps";
 import { parseOpenedFile } from "@/lib/open-file-parse";
 import { noteTyping } from "@/lib/typing-idle";
 import { getDocumentStats, type DocumentStats } from "@/lib/document-stats";
@@ -203,7 +204,15 @@ interface EditorState {
   ) => Promise<void>;
   updateContent: (path: string, content: string) => void;
   updateFrontmatter: (path: string, frontmatter: string | null) => void;
-  markSaved: (path: string, diskContent: string, hasNewerChanges?: boolean) => void;
+  /** `stamped`: `diskContent` is the text Writer stamped (`WriteResult.written`), so its two keys
+   *  are taken into the buffer's front matter. Only the save's own answer says so: any other
+   *  caller (git's apply) hands over text the buffer did not send. */
+  markSaved: (
+    path: string,
+    diskContent: string,
+    hasNewerChanges?: boolean,
+    stamped?: boolean,
+  ) => void;
   setSaveError: (path: string, error: string | null) => void;
   setBaseTabView: (tabId: string, view: string | undefined) => void;
   /** Persists a graph tab's own state (camera, pins) in its location, restored with the session. */
@@ -1849,14 +1858,18 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
       scheduleSave(path);
     },
 
-    markSaved: (path: string, diskContent: string, hasNewerChanges = false) => {
+    markSaved: (path: string, diskContent: string, hasNewerChanges = false, stamped = false) => {
       set((state) => {
         const file = state.openFiles.get(path);
         if (!file) return state;
 
+        // What reached the disk carries the two values Writer stamped (`WriteResult.written`): the
+        // buffer takes them in place, without becoming dirty and outside undo (the front matter
+        // is the store's, not the editor's document).
+        const frontmatter = stamped ? adoptStamp(file.frontmatter, diskContent) : file.frontmatter;
         const files = new Map(state.openFiles);
         files.set(path, {
-          ...file,
+          ...(frontmatter === file.frontmatter ? file : withDerivedDate({ ...file, frontmatter })),
           diskContent,
           isDirty: hasNewerChanges,
           saveError: null,
@@ -1977,8 +1990,8 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
 // accessor instead (see `registerSaveStore`).
 registerSaveStore({
   getOpenFile: (path) => useEditorStore.getState().openFiles.get(path),
-  markSaved: (path, diskContent, hasNewerChanges) =>
-    useEditorStore.getState().markSaved(path, diskContent, hasNewerChanges),
+  markSaved: (path, diskContent, hasNewerChanges, stamped) =>
+    useEditorStore.getState().markSaved(path, diskContent, hasNewerChanges, stamped),
   setSaveError: (path, error) => useEditorStore.getState().setSaveError(path, error),
 });
 

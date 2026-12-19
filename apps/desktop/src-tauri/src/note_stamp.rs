@@ -1,7 +1,7 @@
 //! `created_at` and `updated_at`, the two front matter properties Writer owns on every note
 //! (spec `SPECs/note-timestamps-spec.md`, ADR 2026-12-18). Tauri-free.
 //!
-//! This module is the one owner of three facts, all of them reads:
+//! This module is the one owner of these facts:
 //!
 //! - which files carry the properties ([`eligible`], the one predicate);
 //! - what a stored value means as an instant ([`parse_stored`]: a `Z` or offset value is exact, a
@@ -9,10 +9,12 @@
 //!   [`crate::local_time`]);
 //! - when two texts differ in more than the two keys ([`stamp_hash`]: a content hash of the text
 //!   with the two keys' lines taken out, a front matter that holds nothing else counting as no
-//!   front matter).
+//!   front matter);
+//! - what the text of a write becomes ([`stamp`], pure: the clock and the zone are arguments);
+//! - whether a vault keeps the keys at all ([`keeps`], the vault's own setting).
 //!
-//! Nothing here writes a note. The stamping itself (`stamp`, `write_note`) is a later phase of the
-//! ADR.
+//! Nothing here touches the disk but [`keeps`], which reads the vault's config. The one write path
+//! that calls [`stamp`] is `vault_ops::write_note`.
 
 use crate::agent::memory::VAULT_MEMORY_REL;
 use crate::bases::datetime::{self, DateParts};
@@ -21,6 +23,8 @@ use crate::index::frontmatter::fm_span;
 use crate::index::note::content_hash;
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::local_time::Zone;
+use serde_json::Value as Json;
+use std::path::Path;
 
 /// The property holding the instant a note was created.
 pub const CREATED_AT: &str = "created_at";
@@ -28,6 +32,21 @@ pub const CREATED_AT: &str = "created_at";
 pub const UPDATED_AT: &str = "updated_at";
 /// Both keys, in the order Writer writes them.
 pub const KEYS: [&str; 2] = [CREATED_AT, UPDATED_AT];
+
+/// The vault's switch (`.writer/config`, the workspace layer, `shared/settings.schema.json`): are
+/// the two keys kept in this vault? Hidden and off until the phases that make it safe have landed
+/// (spec "Phases"); a vault's own file, so every device on it agrees.
+pub const SETTING_KEY: &str = "workspace.note-timestamps";
+/// The switch's value in a vault whose config does not name it (the schema's default; a test pins
+/// the two together, reading the schema once per write would cost a parse).
+pub const DEFAULT_KEPT: bool = false;
+
+/// Does the vault at `root` keep `created_at` and `updated_at` (its switch, [`SETTING_KEY`])?
+/// Read at each write: a small file, and a change in Settings or by another device takes effect at
+/// once.
+pub fn keeps(root: &Path) -> bool {
+    crate::config::read_workspace_bool(root, SETTING_KEY).unwrap_or(DEFAULT_KEPT)
+}
 
 /// Folders at the vault root that hold no notes of the vault's own.
 const TOOL_FOLDERS: [&str; 5] = [".agents", ".claude", ".obsidian", ".git", ".writer"];
@@ -213,6 +232,79 @@ pub fn stamp_hash(text: &str) -> Option<i64> {
     let props = patch::read_properties(text).ok()?;
     let has_key = props.iter().any(|p| is_stamp_key(&p.name));
     stamp_text(text, has_key).map(|t| content_hash(t.as_bytes()))
+}
+
+/// A UTC instant in the stored form: to the second, bare, `2026-12-18T19:42:07Z`.
+pub fn format_instant(ms: i64) -> String {
+    let whole_seconds = ms.div_euclid(datetime::MS_PER_SECOND) * datetime::MS_PER_SECOND;
+    format!("{}Z", datetime::iso_string(whole_seconds, true))
+}
+
+/// `name: value` in the stored form, in place when the note has the key.
+fn put(text: &str, name: &str, value: &str) -> Option<String> {
+    let hint = match datetime::parse_date_parts(value)?.has_time {
+        true => patch::ValueType::DateTime,
+        false => patch::ValueType::Date,
+    };
+    patch::set_property(text, name, &Json::String(value.to_string()), Some(hint)).ok()
+}
+
+/// What `new` becomes when Writer writes it over `old` (`None`: the file does not exist yet), at
+/// the instant `now_ms` read in `zone`; the text itself when the note is not to be stamped. Pure.
+///
+/// - Nothing differs but the two keys' lines (the text with them taken out is the same): the note
+///   is not changed, `old` is returned whole and the keys keep their values. A write that only sets
+///   them changes nothing.
+/// - Anything else differs: `updated_at` becomes `now_ms` to the second, never backwards (at least
+///   one second past the stored one) unless the stored one is more than a day ahead of the clock
+///   (a broken one, [`plausible`]); `created_at` is put back as `old` has it.
+/// - No `old`: Writer is creating the file, both keys are `now_ms`.
+/// - A note whose front matter cannot be patched safely (it does not parse, a key twice, a layout
+///   the patcher does not rewrite) is returned as given. The conflicted and read-only notes are
+///   the caller's check (`vault_ops::write_note`), it holds the disk.
+///
+/// A note with no front matter gets a block. A `created_at` is never given to a note that has
+/// none: the file's birth time is the clone time on a second device, only the migration fills it.
+pub fn stamp(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> String {
+    stamped(old, new, now_ms, zone).unwrap_or_else(|| new.to_string())
+}
+
+fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Option<String> {
+    let new_props = patch::read_properties(new).ok()?;
+    let new_core = stamp_text(new, new_props.iter().any(|p| is_stamp_key(&p.name)))?;
+    let now = format_instant(now_ms);
+    let Some(old) = old else {
+        return put(&put(new, CREATED_AT, &now)?, UPDATED_AT, &now);
+    };
+    let old_props = patch::read_properties(old).ok();
+    let old_keyed = old_props
+        .as_deref()
+        .is_some_and(|p| p.iter().any(|p| is_stamp_key(&p.name)));
+    let old_core = old_props
+        .as_deref()
+        .and_then(|_| stamp_text(old, old_keyed));
+    if old_core.as_deref() == Some(new_core.as_str()) {
+        // nothing but the two keys differs: the note is as it was (with no key on either side,
+        // the texts are the same but for an empty block, which is the caller's own)
+        let keyed = new_props.iter().any(|p| is_stamp_key(&p.name));
+        return Some(if old_keyed || keyed { old } else { new }.to_string());
+    }
+    let before = old_props
+        .as_deref()
+        .and_then(|p| instant_of(p, UPDATED_AT, zone))
+        .filter(|&at| plausible(at, now_ms));
+    let at = before.map_or(now_ms, |b| now_ms.max(b + datetime::MS_PER_SECOND));
+    let mut text = put(new, UPDATED_AT, &format_instant(at))?;
+    // `created_at` is set once: what the note had stays, whatever the new text says of it
+    let kept = old_props
+        .as_deref()
+        .and_then(|p| p.iter().find(|p| p.name == CREATED_AT))
+        .and_then(|p| p.value.as_str())
+        .filter(|v| datetime::parse_date_parts(v).is_some());
+    if let Some(created) = kept {
+        text = put(&text, CREATED_AT, created)?;
+    }
+    Some(text)
 }
 
 #[cfg(test)]
@@ -567,6 +659,275 @@ mod tests {
         assert!(plausible(now, now));
         assert!(plausible(now + MAX_AHEAD_MS, now));
         assert!(!plausible(now + MAX_AHEAD_MS + 1, now));
+    }
+
+    // ---- stamp ------------------------------------------------------------------------------
+
+    /// 2026-12-18T12:00:00Z, the clock of the stamping tests.
+    const NOW: i64 = 1_797_595_200_000;
+    const NOW_TEXT: &str = "2026-12-18T12:00:00Z";
+
+    fn stamp_at(old: Option<&str>, new: &str) -> String {
+        stamp(old, new, NOW, Some(Zone::UTC))
+    }
+
+    fn keyed(created: &str, updated: &str, body: &str) -> String {
+        format!("---\ntitle: A\ncreated_at: {created}\nupdated_at: {updated}\n---\n{body}")
+    }
+
+    fn value_of(text: &str, key: &str) -> Option<String> {
+        patch::read_properties(text)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == key)
+            .and_then(|p| p.value.as_str().map(str::to_string))
+    }
+
+    #[test]
+    fn an_edit_sets_updated_at_to_now_and_leaves_the_rest() {
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-10T09:00:00Z", "Body\n");
+        let new = old.replace("Body", "Body, changed");
+        let out = stamp_at(Some(&old), &new);
+        assert_eq!(
+            out,
+            keyed("2026-12-01T10:00:00Z", NOW_TEXT, "Body, changed\n")
+        );
+        // a change of another property counts as well
+        let out = stamp_at(Some(&old), &old.replace("title: A", "title: B"));
+        assert_eq!(value_of(&out, UPDATED_AT).as_deref(), Some(NOW_TEXT));
+        assert!(out.contains("title: B"));
+    }
+
+    #[test]
+    fn a_write_that_changes_nothing_stays_as_it_was() {
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-10T09:00:00Z", "Body\n");
+        assert_eq!(stamp_at(Some(&old), &old), old);
+        // a note without the keys is not given them by a save that changes nothing
+        assert_eq!(stamp_at(Some("Body\n"), "Body\n"), "Body\n");
+    }
+
+    #[test]
+    fn a_write_that_only_sets_the_two_keys_changes_nothing() {
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-10T09:00:00Z", "Body\n");
+        // an agent following the old habit
+        let habit = old.replace("2026-12-10T09:00:00Z", "2026-12-18");
+        assert_eq!(stamp_at(Some(&old), &habit), old);
+        // removing them, or writing them differently, is not an edit either
+        let gone = "---\ntitle: A\n---\nBody\n";
+        assert_eq!(stamp_at(Some(&old), gone), old);
+        let moved = "---\ncreated_at: 2020-01-01\nupdated_at: 2021-01-01\ntitle: A\n---\nBody\n";
+        assert_eq!(stamp_at(Some(&old), moved), old);
+        // a note that has none is left without them
+        let added = "---\nupdated_at: 2026-12-18\n---\nBody\n";
+        assert_eq!(stamp_at(Some("Body\n"), added), "Body\n");
+    }
+
+    #[test]
+    fn updated_at_never_moves_backwards() {
+        // the clock is behind the stored value: one second past it
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-18T12:30:00Z", "Body\n");
+        let out = stamp_at(Some(&old), &old.replace("Body", "More"));
+        assert_eq!(
+            value_of(&out, UPDATED_AT).as_deref(),
+            Some("2026-12-18T12:30:01Z")
+        );
+        // the same second as the stored value moves it on as well
+        let old = keyed("2026-12-01T10:00:00Z", NOW_TEXT, "Body\n");
+        let out = stamp_at(Some(&old), &old.replace("Body", "More"));
+        assert_eq!(
+            value_of(&out, UPDATED_AT).as_deref(),
+            Some("2026-12-18T12:00:01Z")
+        );
+    }
+
+    #[test]
+    fn a_stored_value_a_day_ahead_is_a_broken_clocks_and_replaced() {
+        let old = keyed("2026-12-01T10:00:00Z", "2027-06-01T00:00:00Z", "Body\n");
+        let out = stamp_at(Some(&old), &old.replace("Body", "More"));
+        assert_eq!(value_of(&out, UPDATED_AT).as_deref(), Some(NOW_TEXT));
+        // within the day it still counts: never backwards
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-19T11:00:00Z", "Body\n");
+        let out = stamp_at(Some(&old), &old.replace("Body", "More"));
+        assert_eq!(
+            value_of(&out, UPDATED_AT).as_deref(),
+            Some("2026-12-19T11:00:01Z")
+        );
+    }
+
+    #[test]
+    fn creating_a_file_sets_both_keys_whatever_the_text_carried() {
+        let out = stamp_at(None, "---\ntitle: A\n---\nBody\n");
+        assert_eq!(
+            out,
+            format!("---\ntitle: A\ncreated_at: {NOW_TEXT}\nupdated_at: {NOW_TEXT}\n---\nBody\n")
+        );
+        // a duplicate of another note keeps nothing of the copied stamps
+        let copied = keyed("2020-01-01T00:00:00Z", "2020-02-02T00:00:00Z", "Body\n");
+        let out = stamp_at(None, &copied);
+        assert_eq!(value_of(&out, CREATED_AT).as_deref(), Some(NOW_TEXT));
+        assert_eq!(value_of(&out, UPDATED_AT).as_deref(), Some(NOW_TEXT));
+    }
+
+    #[test]
+    fn a_note_with_no_front_matter_gets_a_block() {
+        let out = stamp_at(None, "# Title\n");
+        assert_eq!(
+            out,
+            format!("---\ncreated_at: {NOW_TEXT}\nupdated_at: {NOW_TEXT}\n---\n# Title\n")
+        );
+        // an edit of an existing note without one adds `updated_at` and no `created_at`
+        let out = stamp_at(Some("# Title\n"), "# Title\n\nMore\n");
+        assert_eq!(
+            out,
+            format!("---\nupdated_at: {NOW_TEXT}\n---\n# Title\n\nMore\n")
+        );
+    }
+
+    #[test]
+    fn created_at_is_never_filled_at_an_edit_and_never_changed() {
+        // an existing note that lacks it is not given one
+        let old = "---\ntitle: A\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let out = stamp_at(Some(old), &old.replace("Body", "More"));
+        assert_eq!(value_of(&out, CREATED_AT), None);
+        // what the note has stays, whatever the new text says
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-10T09:00:00Z", "Body\n");
+        let new = old
+            .replace("2026-12-01T10:00:00Z", "2030-01-01T00:00:00Z")
+            .replace("Body", "More");
+        let out = stamp_at(Some(&old), &new);
+        assert_eq!(
+            value_of(&out, CREATED_AT).as_deref(),
+            Some("2026-12-01T10:00:00Z")
+        );
+        let dropped = old
+            .replace("created_at: 2026-12-01T10:00:00Z\n", "")
+            .replace("Body", "More");
+        let out = stamp_at(Some(&old), &dropped);
+        assert_eq!(
+            value_of(&out, CREATED_AT).as_deref(),
+            Some("2026-12-01T10:00:00Z")
+        );
+        // a legacy date-only value is kept as it was written
+        let old = "---\ncreated_at: 2026-12-01\n---\nBody\n";
+        let out = stamp_at(Some(old), &old.replace("Body", "More"));
+        assert_eq!(value_of(&out, CREATED_AT).as_deref(), Some("2026-12-01"));
+    }
+
+    #[test]
+    fn front_matter_that_cannot_be_patched_is_written_as_given() {
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-10T09:00:00Z", "Body\n");
+        for broken in [
+            "---\ntitle: [unclosed\n---\nMore\n",
+            "---\nupdated_at: 2026-12-01\nupdated_at: 2026-12-02\n---\nMore\n",
+            "---\n{updated_at: 2026-12-01}\n---\nMore\n",
+        ] {
+            assert_eq!(stamp_at(Some(&old), broken), broken, "{broken:?}");
+            assert_eq!(stamp_at(None, broken), broken, "{broken:?}");
+        }
+        // a note the patcher could rewrite but the old text it replaces cannot be read: an edit
+        let was_broken = "---\ntitle: [unclosed\n---\nBody\n";
+        let fixed = "---\ntitle: A\n---\nBody\n";
+        assert_eq!(
+            stamp_at(Some(was_broken), fixed),
+            format!("---\ntitle: A\nupdated_at: {NOW_TEXT}\n---\nBody\n")
+        );
+    }
+
+    #[test]
+    fn a_crlf_note_is_stamped_with_crlf_lines() {
+        let old = "---\r\ntitle: A\r\nupdated_at: 2026-12-10T09:00:00Z\r\n---\r\nBody\r\n";
+        let out = stamp_at(Some(old), &old.replace("Body", "More"));
+        assert_eq!(
+            out,
+            format!("---\r\ntitle: A\r\nupdated_at: {NOW_TEXT}\r\n---\r\nMore\r\n")
+        );
+        let created = stamp_at(None, "---\r\ntitle: A\r\n---\r\nBody\r\n");
+        assert!(created.contains(&format!(
+            "created_at: {NOW_TEXT}\r\nupdated_at: {NOW_TEXT}\r\n---"
+        )));
+        assert!(!created.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn a_note_holding_only_the_two_keys_is_stamped_when_it_gains_text() {
+        let old = "---\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\n"
+            .to_string();
+        assert_eq!(stamp_at(Some(&old), &old), old);
+        let out = stamp_at(Some(&old), &format!("{old}Body\n"));
+        assert_eq!(
+            out,
+            format!("---\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: {NOW_TEXT}\n---\nBody\n")
+        );
+    }
+
+    #[test]
+    fn a_zone_less_stored_value_is_read_in_the_zone_given() {
+        // 2026-12-18 in Paris is 2026-12-17T23:00:00Z: far behind now, so now wins
+        let old = "---\nupdated_at: 2026-12-18\n---\nBody\n";
+        let out = stamp(Some(old), &old.replace("Body", "More"), NOW, Some(PARIS));
+        assert_eq!(value_of(&out, UPDATED_AT).as_deref(), Some(NOW_TEXT));
+        // no zone: no instant, never UTC, and still a stamp
+        let out = stamp(Some(old), &old.replace("Body", "More"), NOW, None);
+        assert_eq!(value_of(&out, UPDATED_AT).as_deref(), Some(NOW_TEXT));
+    }
+
+    #[test]
+    fn the_block_a_stamp_creates_hashes_as_the_note_without_it() {
+        let plain = "# Title\n\nText\n";
+        let created = stamp_at(None, plain);
+        assert_ne!(created, plain);
+        assert_eq!(stamp_hash(&created), stamp_hash(plain));
+        // and an edit's hash is the edited text's, whatever the stamp says
+        let edited = "# Title\n\nText, edited\n";
+        assert_eq!(
+            stamp_hash(&stamp_at(Some(&created), edited)),
+            stamp_hash(edited)
+        );
+        assert_ne!(stamp_hash(&created), stamp_hash(edited));
+    }
+
+    #[test]
+    fn a_stamped_note_stamps_to_itself() {
+        // what the editor sends back after it took the values in changes nothing
+        let created = stamp_at(None, "Body\n");
+        assert_eq!(stamp_at(Some(&created), &created), created);
+    }
+
+    #[test]
+    fn instants_are_stored_to_the_second_in_utc() {
+        assert_eq!(format_instant(NOW), NOW_TEXT);
+        assert_eq!(format_instant(NOW + 999), NOW_TEXT);
+        assert_eq!(format_instant(NOW + 1000), "2026-12-18T12:00:01Z");
+        assert_eq!(parse_stored(&format_instant(NOW), None), Some(NOW));
+    }
+
+    #[test]
+    fn the_vault_switch_is_off_until_it_is_turned_on_and_its_default_is_the_schemas() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../shared/settings.schema.json")).unwrap();
+        let def = schema["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["key"] == SETTING_KEY)
+            .expect("the switch is in the schema");
+        assert_eq!(def["default"].as_bool(), Some(DEFAULT_KEPT));
+        assert_eq!(def["hidden"].as_bool(), Some(true));
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(!keeps(dir.path()));
+        std::fs::create_dir_all(dir.path().join(".writer")).unwrap();
+        std::fs::write(
+            dir.path().join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        assert!(keeps(dir.path()));
+        std::fs::write(
+            dir.path().join(".writer/config"),
+            "workspace.note-timestamps = false\n",
+        )
+        .unwrap();
+        assert!(!keeps(dir.path()));
     }
 
     #[test]

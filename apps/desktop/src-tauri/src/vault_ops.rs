@@ -8,7 +8,9 @@
 //! writes of a sync or a merge) refuses device-local prefixes instead and never writes through a
 //! link.
 
+use crate::git::merge::Stamping;
 use crate::index::patch::{self, PatchError, ValueType};
+use crate::note_stamp;
 use serde_json::Value as Json;
 use std::path::{Component, Path, PathBuf};
 
@@ -432,32 +434,262 @@ pub fn remove_file(abs: &Path) -> Result<(), VaultOpError> {
     }
 }
 
-/// Read, patch and atomically rewrite a note. Returns `false` (and writes
-/// nothing) when the patch leaves the text unchanged.
-pub fn edit_note(
+/// Why Writer writes a note (`SPECs/note-timestamps-spec.md`, rule 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Writer's own edit (a save, a property edit, the CLI, an agent tool, a new note): stamps
+    /// `created_at` and `updated_at` in a vault that keeps them ([`note_stamp::stamp`]).
+    Edit,
+    /// A write that is not an update of the note: a link rewrite, a move, a sync or merge, a
+    /// restore from history, the agent's Undo, the migration. The text is written as given.
+    /// Phase 4 makes this the one place that leaves the content-addressed exemption the watcher's
+    /// stamper reads (ADR section 5); until then nothing is recorded, as nothing reads it.
+    Mechanical,
+}
+
+/// The vault-relative path of `abs` under `root` (forward slashes), `None` when it is not under it.
+pub fn rel_in(root: &Path, abs: &Path) -> Option<String> {
+    let rel = abs.strip_prefix(root).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    parts.map(|p| p.join("/")).filter(|r| !r.is_empty())
+}
+
+/// The system clock and zone when the note at `rel` is [`note_stamp::eligible`] and the vault at
+/// `root` keeps the two keys, else `None`: what an [`Origin::Edit`] write stamps with. Eligibility
+/// is asked first, so a plugin's data or a `.base` never costs a read of the vault's config.
+pub fn stamping_for(root: &Path, rel: &str) -> Option<Stamping> {
+    (note_stamp::eligible(rel) && note_stamp::keeps(root)).then(Stamping::system)
+}
+
+/// [`stamping_for`] a note given by its absolute path (`None` for one outside the vault).
+fn stamping_at(root: &Path, abs: &Path) -> Option<Stamping> {
+    stamping_for(root, &rel_in(root, abs)?)
+}
+
+/// The one write of a note: `text` at `rel` of the vault `root`, atomically (`write_text`).
+///
+/// With [`Origin::Edit`] in a vault that keeps the two keys, an eligible note that is not
+/// conflicted or read-only is written as [`note_stamp::stamp`] makes it; the answer is that text
+/// when it is not the one given (what the editor's buffer must take in, `WriteResult.written`).
+/// Anything else is written as given and the answer is `None`.
+pub fn write_note(
+    root: &Path,
+    rel: &str,
+    text: &str,
+    origin: Origin,
+) -> Result<Option<String>, VaultOpError> {
+    let stamping = (origin == Origin::Edit)
+        .then(|| stamping_for(root, rel))
+        .flatten();
+    write_note_with(root, rel, text, origin, stamping.as_ref())
+}
+
+/// [`write_note`] with the clock and zone given (`None`: the vault does not keep the keys), so a
+/// test or a caller that writes several notes reads the system once.
+pub fn write_note_with(
+    root: &Path,
+    rel: &str,
+    text: &str,
+    origin: Origin,
+    stamping: Option<&Stamping>,
+) -> Result<Option<String>, VaultOpError> {
+    let abs = root.join(rel);
+    let stamped = match (origin, stamping) {
+        (Origin::Edit, Some(s)) if note_stamp::eligible(rel) => {
+            stamped_text(root, rel, &abs, text, s)
+        }
+        _ => None,
+    };
+    write_text(&abs, stamped.as_deref().unwrap_or(text))?;
+    Ok(stamped)
+}
+
+/// [`write_note`] for a caller that holds the absolute path (a confined one, or a note found by
+/// walking the vault): a path outside `root` is no note of the vault and is written as given.
+pub fn write_note_at(
+    root: &Path,
     abs: &Path,
-    f: impl FnOnce(&str) -> Result<String, PatchError>,
+    text: &str,
+    origin: Origin,
+) -> Result<Option<String>, VaultOpError> {
+    let stamping = (origin == Origin::Edit)
+        .then(|| stamping_at(root, abs))
+        .flatten();
+    write_note_at_with(root, abs, text, origin, stamping.as_ref())
+}
+
+/// [`write_note_at`] with the clock and zone given.
+pub fn write_note_at_with(
+    root: &Path,
+    abs: &Path,
+    text: &str,
+    origin: Origin,
+    stamping: Option<&Stamping>,
+) -> Result<Option<String>, VaultOpError> {
+    match rel_in(root, abs) {
+        Some(rel) => write_note_with(root, &rel, text, origin, stamping),
+        None => write_text(abs, text).map(|()| None),
+    }
+}
+
+/// What a new note at `abs` is created with by a caller that creates it exclusively (it never
+/// overwrites, so it cannot go through [`write_note`]): `text` stamped as a creation when the vault
+/// keeps the two keys and the note is eligible, else `text`.
+pub fn new_note_text(root: &Path, abs: &Path, text: &str) -> String {
+    match stamping_at(root, abs) {
+        Some(s) => note_stamp::stamp(None, text, s.now_ms, s.zone),
+        None => text.to_string(),
+    }
+}
+
+/// What an [`Origin::Edit`] write of `bytes` to the file at `rel` leaves on disk, for a caller that
+/// writes bytes itself (the sandbox's copy-back, which keeps its no-follow write): the stamped text
+/// when the file is a note of a vault that keeps the keys and the bytes are text, else `bytes`.
+pub fn edit_bytes<'a>(root: &Path, rel: &str, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    let stamped = stamping_for(root, rel).zip(std::str::from_utf8(bytes).ok());
+    match stamped.and_then(|(s, text)| stamped_text(root, rel, &root.join(rel), text, &s)) {
+        Some(text) => std::borrow::Cow::Owned(text.into_bytes()),
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+/// What [`note_stamp::stamp`] makes of `text` over the file at `abs`, `None` when the note is not
+/// stamped: conflicted (until its conflict is resolved), read-only or not text, or the stamp
+/// leaves the text as it is.
+fn stamped_text(root: &Path, rel: &str, abs: &Path, text: &str, s: &Stamping) -> Option<String> {
+    if crate::git::conflicts::paths(root).iter().any(|p| p == rel) {
+        return None;
+    }
+    let old = match std::fs::metadata(abs) {
+        Ok(m) if m.permissions().readonly() => return None,
+        Ok(_) => Some(String::from_utf8(std::fs::read(abs).ok()?).ok()?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let out = note_stamp::stamp(old.as_deref(), text, s.now_ms, s.zone);
+    (out != text).then_some(out)
+}
+
+/// Writer keeps `name` in the note at `rel`, so it cannot be set or removed by hand (the refusal
+/// of `property:set`, `property:remove` and the Bases cells): the two keys of an eligible note in
+/// a vault that keeps them (`stamping`), whatever they hold now. A hand edit would be discarded
+/// by the stamp (a write that only sets them changes nothing), so it is refused rather than
+/// reported as done. The properties panel shows a row as read-only only when its value is a date
+/// (`lib/note-timestamps.ts`): an empty or garbled one looks editable and the refusal says why it
+/// is not.
+fn refuse_owned(
+    rel: Option<&str>,
+    name: &str,
+    stamping: Option<&Stamping>,
+) -> Result<(), VaultOpError> {
+    if rel.is_some_and(note_stamp::eligible) && stamping.is_some() && note_stamp::is_stamp_key(name)
+    {
+        return Err(VaultOpError::Invalid(format!(
+            "Writer keeps {name}: it is set when the note changes and cannot be edited"
+        )));
+    }
+    Ok(())
+}
+
+/// Read, patch and atomically rewrite the note at `abs` (under the vault `root`) through
+/// [`write_note`] ([`Origin::Edit`]). Returns `false` (and writes nothing) when the patch leaves
+/// the text unchanged.
+pub fn edit_note<E: Into<VaultOpError>>(
+    root: &Path,
+    abs: &Path,
+    f: impl FnOnce(&str) -> Result<String, E>,
+) -> Result<bool, VaultOpError> {
+    edit_note_with(root, abs, Origin::Edit, f, stamping_at(root, abs).as_ref())
+}
+
+/// [`edit_note`] for a rewrite that is not an update of the note ([`Origin::Mechanical`]: a link
+/// kept in step with a rename).
+pub fn rewrite_note<E: Into<VaultOpError>>(
+    root: &Path,
+    abs: &Path,
+    f: impl FnOnce(&str) -> Result<String, E>,
+) -> Result<bool, VaultOpError> {
+    edit_note_with(root, abs, Origin::Mechanical, f, None)
+}
+
+/// [`edit_note`] with the origin, the clock and zone given.
+pub fn edit_note_with<E: Into<VaultOpError>>(
+    root: &Path,
+    abs: &Path,
+    origin: Origin,
+    f: impl FnOnce(&str) -> Result<String, E>,
+    stamping: Option<&Stamping>,
 ) -> Result<bool, VaultOpError> {
     let old = read_text(abs)?;
-    let new = f(&old)?;
+    let new = f(&old).map_err(|e| -> VaultOpError { e.into() })?;
     if new == old {
         return Ok(false);
     }
-    write_text(abs, &new)?;
+    write_note_at_with(root, abs, &new, origin, stamping)?;
     Ok(true)
 }
 
 pub fn set_property_file(
+    root: &Path,
     abs: &Path,
     name: &str,
     value: &Json,
     hint: Option<ValueType>,
 ) -> Result<bool, VaultOpError> {
-    edit_note(abs, |t| patch::set_property(t, name, value, hint))
+    set_property_file_with(
+        root,
+        abs,
+        name,
+        value,
+        hint,
+        stamping_at(root, abs).as_ref(),
+    )
 }
 
-pub fn remove_property_file(abs: &Path, name: &str) -> Result<bool, VaultOpError> {
-    edit_note(abs, |t| patch::remove_property(t, name))
+/// [`set_property_file`] with the clock and zone given. Refuses the two keys Writer keeps.
+pub fn set_property_file_with(
+    root: &Path,
+    abs: &Path,
+    name: &str,
+    value: &Json,
+    hint: Option<ValueType>,
+    stamping: Option<&Stamping>,
+) -> Result<bool, VaultOpError> {
+    let rel = rel_in(root, abs);
+    edit_note_with(
+        root,
+        abs,
+        Origin::Edit,
+        |t| {
+            refuse_owned(rel.as_deref(), name, stamping)?;
+            Ok::<_, VaultOpError>(patch::set_property(t, name, value, hint)?)
+        },
+        stamping,
+    )
+}
+
+pub fn remove_property_file(root: &Path, abs: &Path, name: &str) -> Result<bool, VaultOpError> {
+    remove_property_file_with(root, abs, name, stamping_at(root, abs).as_ref())
+}
+
+/// [`remove_property_file`] with the clock and zone given. Refuses the two keys Writer keeps.
+pub fn remove_property_file_with(
+    root: &Path,
+    abs: &Path,
+    name: &str,
+    stamping: Option<&Stamping>,
+) -> Result<bool, VaultOpError> {
+    let rel = rel_in(root, abs);
+    edit_note_with(
+        root,
+        abs,
+        Origin::Edit,
+        |t| {
+            refuse_owned(rel.as_deref(), name, stamping)?;
+            Ok::<_, VaultOpError>(patch::remove_property(t, name)?)
+        },
+        stamping,
+    )
 }
 
 #[cfg(test)]
@@ -679,20 +911,20 @@ mod tests {
         let (_d, r) = root();
         let abs = r.join("a/n.md");
         std::fs::write(&abs, "---\nk: 1\nmeta:\n  v: 1\n  w: x\n---\nbody\n").unwrap();
-        assert!(set_property_file(&abs, "meta.v", &json!(2), None).unwrap());
+        assert!(set_property_file(&r, &abs, "meta.v", &json!(2), None).unwrap());
         assert_eq!(
             std::fs::read_to_string(&abs).unwrap(),
             "---\nk: 1\nmeta:\n  v: 2\n  w: x\n---\nbody\n"
         );
-        assert!(remove_property_file(&abs, "meta.w").unwrap());
-        assert!(remove_property_file(&abs, "meta.v").unwrap());
+        assert!(remove_property_file(&r, &abs, "meta.w").unwrap());
+        assert!(remove_property_file(&r, &abs, "meta.v").unwrap());
         assert_eq!(
             std::fs::read_to_string(&abs).unwrap(),
             "---\nk: 1\nmeta: {}\n---\nbody\n"
         );
         // a flow map is refused and the file is untouched
         std::fs::write(&abs, "---\nmeta: {v: 1}\n---\nbody\n").unwrap();
-        assert!(set_property_file(&abs, "meta.v", &json!(2), None).is_err());
+        assert!(set_property_file(&r, &abs, "meta.v", &json!(2), None).is_err());
         assert_eq!(
             std::fs::read_to_string(&abs).unwrap(),
             "---\nmeta: {v: 1}\n---\nbody\n"
@@ -703,29 +935,493 @@ mod tests {
     fn set_and_remove_round_trip_on_disk() {
         let (_d, r) = root();
         let abs = r.join("a/n.md");
-        assert!(set_property_file(&abs, "tags", &json!(["x", "y"]), None).unwrap());
+        assert!(set_property_file(&r, &abs, "tags", &json!(["x", "y"]), None).unwrap());
         // `y` as a value is a YAML 1.1 boolean, so it is quoted (`patch::reserved_word`)
         assert_eq!(
             std::fs::read_to_string(&abs).unwrap(),
             "---\nk: 1\ntags:\n  - x\n  - \"y\"\n---\nx\n"
         );
         // no-op writes nothing
-        assert!(!set_property_file(&abs, "k", &json!(1), None).unwrap());
-        assert!(remove_property_file(&abs, "tags").unwrap());
+        assert!(!set_property_file(&r, &abs, "k", &json!(1), None).unwrap());
+        assert!(remove_property_file(&r, &abs, "tags").unwrap());
         assert_eq!(
             std::fs::read_to_string(&abs).unwrap(),
             "---\nk: 1\n---\nx\n"
         );
         assert!(matches!(
-            remove_property_file(&abs, "nope"),
+            remove_property_file(&r, &abs, "nope"),
             Err(VaultOpError::Patch(PatchError::NotFound(_)))
         ));
         // unparsable frontmatter: file untouched
         std::fs::write(&abs, "---\nk: [oops\n---\nbody\n").unwrap();
-        assert!(set_property_file(&abs, "a", &json!(1), None).is_err());
+        assert!(set_property_file(&r, &abs, "a", &json!(1), None).is_err());
         assert_eq!(
             std::fs::read_to_string(&abs).unwrap(),
             "---\nk: [oops\n---\nbody\n"
         );
+    }
+
+    // ---- the one note write -------------------------------------------------------------------
+
+    const T: &Stamping = &Stamping::TEST;
+    const NOW_TEXT: &str = "2026-12-18T12:00:00Z";
+    const OLD: &str = "---\ntitle: A\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+
+    fn stamped(body: &str) -> String {
+        format!(
+            "---\ntitle: A\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: {NOW_TEXT}\n---\n{body}"
+        )
+    }
+
+    fn put(r: &Path, rel: &str, text: &str) {
+        let abs = r.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(abs, text).unwrap();
+    }
+
+    fn get(r: &Path, rel: &str) -> String {
+        std::fs::read_to_string(r.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn an_edit_is_stamped_and_the_answer_is_the_text_that_reached_the_disk() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        let new = OLD.replace("Body", "More");
+        let written = write_note_with(&r, "a/s.md", &new, Origin::Edit, Some(T)).unwrap();
+        assert_eq!(written.as_deref(), Some(stamped("More\n").as_str()));
+        assert_eq!(get(&r, "a/s.md"), stamped("More\n"));
+        // a write that changes nothing but the keys changes nothing and says what is on disk
+        let habit = stamped("More\n").replace(NOW_TEXT, "2030-01-01");
+        let again = write_note_with(&r, "a/s.md", &habit, Origin::Edit, Some(T)).unwrap();
+        assert_eq!(again.as_deref(), Some(stamped("More\n").as_str()));
+        assert_eq!(get(&r, "a/s.md"), stamped("More\n"));
+        // the text the editor holds after it took the values in is written as it is
+        let same = stamped("More\n");
+        assert_eq!(
+            write_note_with(&r, "a/s.md", &same, Origin::Edit, Some(T)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_note_gets_both_keys() {
+        let (_d, r) = root();
+        let w = write_note_with(&r, "a/new.md", "# T\n", Origin::Edit, Some(T)).unwrap();
+        let want = format!("---\ncreated_at: {NOW_TEXT}\nupdated_at: {NOW_TEXT}\n---\n# T\n");
+        assert_eq!(w.as_deref(), Some(want.as_str()));
+        assert_eq!(get(&r, "a/new.md"), want);
+    }
+
+    #[test]
+    fn a_mechanical_write_is_written_as_given() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        let new = OLD.replace("Body", "Rewritten link");
+        let w = write_note_with(&r, "a/s.md", &new, Origin::Mechanical, Some(T)).unwrap();
+        assert_eq!(w, None);
+        assert_eq!(get(&r, "a/s.md"), new);
+        // a note created that way carries no stamp either
+        write_note_with(&r, "a/m.md", "# T\n", Origin::Mechanical, Some(T)).unwrap();
+        assert_eq!(get(&r, "a/m.md"), "# T\n");
+    }
+
+    #[test]
+    fn nothing_is_stamped_where_the_vault_does_not_keep_the_keys() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        let new = OLD.replace("Body", "More");
+        assert_eq!(
+            write_note_with(&r, "a/s.md", &new, Origin::Edit, None).unwrap(),
+            None
+        );
+        assert_eq!(get(&r, "a/s.md"), new);
+        // the public write reads the vault's own switch: off by default, on when the vault says so
+        let new2 = new.replace("More", "Again");
+        assert_eq!(write_note(&r, "a/s.md", &new2, Origin::Edit).unwrap(), None);
+        assert_eq!(get(&r, "a/s.md"), new2);
+        put(&r, ".writer/config", "workspace.note-timestamps = true\n");
+        let new3 = new2.replace("Again", "On");
+        let w = write_note(&r, "a/s.md", &new3, Origin::Edit)
+            .unwrap()
+            .unwrap();
+        assert_ne!(w, new3);
+        assert!(get(&r, "a/s.md").contains("updated_at: 20"));
+        assert_ne!(get(&r, "a/s.md"), new3);
+        // and a property edit follows the same switch
+        put(&r, ".writer/config", "workspace.note-timestamps = false\n");
+        let before = get(&r, "a/s.md");
+        assert!(set_property_file(&r, &r.join("a/s.md"), "k", &json!(2), None).unwrap());
+        assert_eq!(
+            get(&r, "a/s.md"),
+            before.replace("\n---\nOn", "\nk: 2\n---\nOn")
+        );
+    }
+
+    #[test]
+    fn a_note_that_is_not_eligible_is_written_as_given() {
+        let (_d, r) = root();
+        for rel in ["a/d.excalidraw.md", ".agents/skills/x/SKILL.md", "a/t.txt"] {
+            put(&r, rel, "old\n");
+            let w = write_note_with(&r, rel, "new\n", Origin::Edit, Some(T)).unwrap();
+            assert_eq!(w, None, "{rel}");
+            assert_eq!(get(&r, rel), "new\n");
+        }
+    }
+
+    #[test]
+    fn a_conflicted_note_is_not_stamped_until_its_conflict_is_settled() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        crate::git::conflicts::write(
+            &r,
+            &crate::git::conflicts::Book {
+                files: vec![crate::git::conflicts::Record {
+                    path: "a/s.md".into(),
+                    hunks: 1,
+                    properties: vec![],
+                    base: None,
+                    theirs_path: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let new = OLD.replace("Body", "More");
+        assert_eq!(
+            write_note_with(&r, "a/s.md", &new, Origin::Edit, Some(T)).unwrap(),
+            None
+        );
+        assert_eq!(get(&r, "a/s.md"), new);
+        crate::git::conflicts::clear(&r, "a/s.md").unwrap();
+        assert!(write_note_with(
+            &r,
+            "a/s.md",
+            &new.replace("More", "Settled"),
+            Origin::Edit,
+            Some(T)
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_note_is_written_as_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        std::fs::set_permissions(r.join("a/s.md"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        let new = OLD.replace("Body", "More");
+        assert_eq!(
+            write_note_with(&r, "a/s.md", &new, Origin::Edit, Some(T)).unwrap(),
+            None
+        );
+        assert_eq!(get(&r, "a/s.md"), new);
+    }
+
+    #[test]
+    fn a_note_whose_front_matter_cannot_be_patched_is_written_as_given() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        let broken = "---\ntitle: [oops\n---\nMore\n";
+        assert_eq!(
+            write_note_with(&r, "a/s.md", broken, Origin::Edit, Some(T)).unwrap(),
+            None
+        );
+        assert_eq!(get(&r, "a/s.md"), broken);
+    }
+
+    #[test]
+    fn a_property_edit_stamps_the_note_once() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        let abs = r.join("a/s.md");
+        assert!(set_property_file_with(&r, &abs, "k", &json!(1), None, Some(T)).unwrap());
+        assert_eq!(
+            get(&r, "a/s.md"),
+            format!("---\ntitle: A\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: {NOW_TEXT}\nk: 1\n---\nBody\n")
+        );
+        // a second edit moves it on by a second, never behind
+        assert!(remove_property_file_with(&r, &abs, "k", Some(T)).unwrap());
+        assert_eq!(
+            get(&r, "a/s.md"),
+            stamped("Body\n").replace(NOW_TEXT, "2026-12-18T12:00:01Z")
+        );
+        // an edit that changes nothing writes nothing
+        assert!(!set_property_file_with(&r, &abs, "title", &json!("A"), None, Some(T)).unwrap());
+    }
+
+    #[test]
+    fn a_rewrite_of_a_link_is_not_an_update() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        assert!(edit_note_with(
+            &r,
+            &r.join("a/s.md"),
+            Origin::Mechanical,
+            |t| Ok::<_, PatchError>(t.replace("Body", "[[Renamed]]")),
+            Some(T)
+        )
+        .unwrap());
+        assert_eq!(get(&r, "a/s.md"), OLD.replace("Body", "[[Renamed]]"));
+        assert!(rewrite_note(&r, &r.join("a/s.md"), |t| Ok::<_, PatchError>(
+            t.replace("[[Renamed]]", "[[Again]]")
+        ))
+        .unwrap());
+        assert_eq!(get(&r, "a/s.md"), OLD.replace("Body", "[[Again]]"));
+    }
+
+    #[test]
+    fn the_two_keys_cannot_be_set_or_removed_by_hand() {
+        let (_d, r) = root();
+        put(&r, "a/s.md", OLD);
+        let abs = r.join("a/s.md");
+        for key in ["updated_at", "created_at"] {
+            let e = set_property_file_with(&r, &abs, key, &json!("2030-01-01"), None, Some(T))
+                .unwrap_err();
+            assert!(e.to_string().contains("Writer keeps"), "{e}");
+            assert!(e.to_string().contains(key), "{e}");
+            let e = remove_property_file_with(&r, &abs, key, Some(T)).unwrap_err();
+            assert!(e.to_string().contains("Writer keeps"), "{e}");
+        }
+        assert_eq!(get(&r, "a/s.md"), OLD);
+    }
+
+    #[test]
+    fn the_two_keys_are_refused_in_an_eligible_note_whatever_they_hold_and_nowhere_else() {
+        let (_d, r) = root();
+        let set = |rel: &str, key: &str| {
+            set_property_file_with(&r, &r.join(rel), key, &json!("2030-01-01"), None, Some(T))
+        };
+        // an empty, garbled or missing value is refused too, never reported as set: the stamp
+        // would discard it
+        for (rel, text) in [
+            ("a/e.md", "---\nupdated_at:\n---\nBody\n"),
+            ("a/g.md", "---\nupdated_at: soon\n---\nBody\n"),
+            ("a/n.md", "---\nk: 1\n---\nBody\n"),
+        ] {
+            put(&r, rel, text);
+            let e = set(rel, "updated_at").unwrap_err();
+            assert!(e.to_string().contains("Writer keeps"), "{rel}: {e}");
+            assert!(remove_property_file_with(&r, &r.join(rel), "updated_at", Some(T)).is_err());
+            assert_eq!(get(&r, rel), text, "{rel}");
+        }
+        // another case of the name is an ordinary property
+        put(&r, "a/c.md", "---\nUpdated_At: 2026-12-10\n---\nBody\n");
+        assert!(set("a/c.md", "Updated_At").unwrap());
+        // a note that is not eligible keeps no key
+        put(
+            &r,
+            ".agents/skills/s/SKILL.md",
+            "---\nupdated_at: 2026-12-10\n---\nBody\n",
+        );
+        assert!(set(".agents/skills/s/SKILL.md", "updated_at").unwrap());
+        // a vault that does not keep the keys has nothing Writer keeps
+        let abs = r.join("a/s.md");
+        put(&r, "a/s.md", OLD);
+        assert!(
+            set_property_file_with(&r, &abs, "updated_at", &json!("2030-01-01"), None, None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_memory_file_is_stamped_by_a_write_of_writers_own() {
+        let (_d, r) = root();
+        put(&r, ".writer/memory/user.md", "old\n");
+        let w = write_note_with(&r, ".writer/memory/user.md", "new\n", Origin::Edit, Some(T))
+            .unwrap()
+            .unwrap();
+        assert!(
+            w.starts_with("---\nupdated_at: 2026-12-18T12:00:00Z\n---\nnew"),
+            "{w}"
+        );
+    }
+
+    #[test]
+    fn bytes_a_caller_writes_itself_are_stamped_as_an_edit_would() {
+        let (_d, r) = root();
+        put(&r, ".writer/config", "workspace.note-timestamps = true\n");
+        put(&r, "a/s.md", OLD);
+        let new = OLD.replace("Body", "More");
+        let out = edit_bytes(&r, "a/s.md", new.as_bytes());
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        assert!(text.ends_with("More\n") && text != new, "{text}");
+        // not text, not eligible, not kept: as given
+        assert!(matches!(
+            edit_bytes(&r, "a/s.md", &[0xff, 0xfe]),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            edit_bytes(&r, "a/t.txt", b"x"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        put(&r, ".writer/config", "workspace.note-timestamps = false\n");
+        assert!(matches!(
+            edit_bytes(&r, "a/s.md", new.as_bytes()),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn a_path_outside_the_vault_is_no_note_of_it() {
+        let (_d, r) = root();
+        let other = TempDir::new().unwrap();
+        let abs = other.path().join("n.md");
+        std::fs::write(&abs, "old\n").unwrap();
+        assert_eq!(
+            write_note_at_with(&r, &abs, "new\n", Origin::Edit, Some(T)).unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_to_string(&abs).unwrap(), "new\n");
+        assert_eq!(rel_in(&r, &r.join("a/n.md")).as_deref(), Some("a/n.md"));
+        assert_eq!(rel_in(&r, &abs), None);
+        assert_eq!(rel_in(&r, &r), None);
+    }
+
+    #[test]
+    fn a_new_note_created_exclusively_is_stamped_as_a_creation() {
+        let (_d, r) = root();
+        put(&r, ".writer/config", "workspace.note-timestamps = true\n");
+        let text = new_note_text(&r, &r.join("a/new.md"), "# T\n");
+        assert!(text.starts_with("---\ncreated_at: 20"));
+        assert!(text.ends_with("---\n# T\n"));
+        assert_eq!(new_note_text(&r, &r.join("a/new.txt"), "# T\n"), "# T\n");
+        put(&r, ".writer/config", "workspace.note-timestamps = false\n");
+        assert_eq!(new_note_text(&r, &r.join("a/new.md"), "# T\n"), "# T\n");
+    }
+
+    /// Every call of the `vault_ops` write helpers (`write_text`, `write_bytes*`) outside this file
+    /// is listed here with its reason: a new one fails this test, so it is looked at, and a note
+    /// goes through [`write_note`]. It cannot see a write that does not use them: `relocate`'s
+    /// staged rewrites (phase 4, `Mechanical`), the exclusive creates of `agent/project.rs`
+    /// (`new_note_text`), the memory import (a copy, kept as it is), `dropped.rs` and the config
+    /// files, which are listed in the spec instead.
+    #[test]
+    fn no_other_code_writes_a_notes_bytes_through_vault_ops() {
+        use std::collections::BTreeMap;
+        // file -> (calls, why it is not a note write)
+        let allowed: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
+            (
+                "agent/permission_rules.rs",
+                (1, "a rules file, never a note"),
+            ),
+            (
+                "git/mod.rs",
+                (1, "device-local git files under .writer/git"),
+            ),
+            (
+                "git/sync.rs",
+                (
+                    1,
+                    "a sync writes the other side's tree: Mechanical in phase 4",
+                ),
+            ),
+            (
+                "git/resolve.rs",
+                (1, "a merge result: Mechanical in phase 4"),
+            ),
+            (
+                "git/history.rs",
+                (1, "restore from history: Mechanical in phase 4"),
+            ),
+            (
+                "git/repo.rs",
+                (1, "checkout of a tree: Mechanical in phase 4"),
+            ),
+            (
+                "pysandbox/writeback.rs",
+                (1, "a script's change, stamped through `edit_bytes`"),
+            ),
+        ]);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
+        let mut found: BTreeMap<String, usize> = BTreeMap::new();
+        for (base, prefix) in [(src.clone(), ""), (features, "features/")] {
+            scan(&base, &base, prefix, &mut found);
+        }
+        let allowed_features: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
+            (
+                "features/dataview/rust/commands.rs",
+                (1, "a `.base` file, not a note"),
+            ),
+            (
+                "features/tasks/rust/commands.rs",
+                (1, "a `.base` file, not a note"),
+            ),
+            (
+                "features/excalidraw/rust/cli.rs",
+                (2, "a drawing, not eligible"),
+            ),
+            (
+                "features/excalidraw/rust/ipc.rs",
+                (1, "an exported image beside a drawing"),
+            ),
+        ]);
+        for (file, n) in &found {
+            let want = allowed
+                .get(file.as_str())
+                .or_else(|| allowed_features.get(file.as_str()))
+                .map(|(n, _)| *n);
+            assert_eq!(
+                Some(*n),
+                want,
+                "{file}: {n} direct write(s) of vault bytes (vault_ops::write_text/write_bytes*); a note goes through write_note, anything else is listed with its reason"
+            );
+        }
+        for file in allowed.keys().chain(allowed_features.keys()) {
+            assert!(
+                found.contains_key(*file),
+                "{file} no longer writes: drop it from the list"
+            );
+        }
+    }
+
+    fn scan(
+        dir: &Path,
+        base: &Path,
+        prefix: &str,
+        found: &mut std::collections::BTreeMap<String, usize>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| {
+                    n == "web" || n == "tests" || n == "node_modules" || n == "target"
+                }) {
+                    continue;
+                }
+                scan(&path, base, prefix, found);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs")
+                || name.ends_with("tests.rs")
+                || name.ends_with("_test.rs")
+                || name == "vault_ops.rs"
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let live = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let n = live
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| {
+                    ["vault_ops::write_text(", "vault_ops::write_bytes"]
+                        .iter()
+                        .any(|p| l.contains(p))
+                })
+                .count();
+            if n > 0 {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                found.insert(format!("{prefix}{rel}"), n);
+            }
+        }
     }
 }

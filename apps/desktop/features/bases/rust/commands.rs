@@ -259,8 +259,8 @@ pub async fn note_property_set<R: Runtime>(
             ))
         })?),
     };
-    edit_property(path, webview, app, move |abs| {
-        vault_ops::set_property_file(abs, &name, &value.0, hint)
+    edit_property(path, webview, app, move |root, abs| {
+        vault_ops::set_property_file(root, abs, &name, &value.0, hint)
     })
     .await
 }
@@ -272,8 +272,8 @@ pub async fn note_property_remove<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
-    edit_property(path, webview, app, move |abs| {
-        vault_ops::remove_property_file(abs, &name)
+    edit_property(path, webview, app, move |root, abs| {
+        vault_ops::remove_property_file(root, abs, &name)
     })
     .await
 }
@@ -285,10 +285,10 @@ async fn edit_property<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-    edit: impl FnOnce(&std::path::Path) -> Result<bool, VaultOpError> + Send + 'static,
+    edit: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<bool, VaultOpError> + Send + 'static,
 ) -> Result<(), AppError> {
-    crate::commands::vault_edit::edit_vault_file(path, true, webview, app, move |_, c| {
-        Ok((edit(&c.abs)?, ()))
+    crate::commands::vault_edit::edit_vault_file(path, true, webview, app, move |root, c| {
+        Ok((edit(root, &c.abs)?, ()))
     })
     .await
 }

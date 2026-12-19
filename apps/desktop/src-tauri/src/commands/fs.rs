@@ -40,6 +40,12 @@ pub struct FileContent {
 pub struct WriteResult {
     pub path: String,
     pub modified_at: u64,
+    /// The text that reached the disk when it is not the text sent: the note as Writer stamped
+    /// it (`created_at`, `updated_at`; `vault_ops::write_note`). The editor takes its two values
+    /// into its buffer (`SPECs/note-timestamps-spec.md`, rule 5). Never in an event: the note's
+    /// text stays between the save and its caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
 }
 
 use super::blocking;
@@ -464,6 +470,33 @@ pub fn write_file_impl(path: &str, content: &str) -> Result<WriteResult, AppErro
     write_bytes_impl(path, content.as_bytes())
 }
 
+/// The editor's save of `content` over `resolved` (the authorised, resolved form of `path`): a
+/// file of the vault at `root` goes through the one note write (`vault_ops::write_note`, which
+/// stamps an eligible note in a vault that keeps the keys); anything else (a standalone window's
+/// file, no vault) is written as it is.
+pub fn save_file_impl(
+    root: Option<&Path>,
+    resolved: &Path,
+    path: &str,
+    content: &str,
+) -> Result<WriteResult, AppError> {
+    let rel = root.and_then(|r| {
+        let root = r.canonicalize().ok()?;
+        Some((crate::vault_ops::rel_in(&root, resolved)?, root))
+    });
+    let Some((rel, root)) = rel else {
+        return write_file_impl(path, content);
+    };
+    let written =
+        crate::vault_ops::write_note(&root, &rel, content, crate::vault_ops::Origin::Edit)
+            .map_err(crate::commands::vault_edit::op_err)?;
+    Ok(WriteResult {
+        path: path.to_string(),
+        modified_at: modified_time(resolved),
+        written,
+    })
+}
+
 /// The atomic write both save paths share: temp file + rename to `file_path`, keeping the
 /// mode of the file being replaced.
 fn write_bytes_atomic(
@@ -488,6 +521,7 @@ fn write_bytes_atomic(
     Ok(WriteResult {
         path: reported_path.to_string(),
         modified_at: modified_time(file_path),
+        written: None,
     })
 }
 
@@ -520,7 +554,9 @@ pub async fn write_file(
     // The record is per-window so only this window's watcher suppresses
     // the echo — if another window is watching the same workspace it
     // still sees a genuine file-changed event.
-    let state = authorized_state(&app, &webview, &[&path])?;
+    let state = app.state::<AppState>().get_or_create(webview.label());
+    let resolved = state.authorize_path(Path::new(&path))?;
+    let root = state.workspace_root.read().clone();
     let label = webview.label().to_string();
     crate::watcher::record_write(&state, &PathBuf::from(&path));
     let write_path = PathBuf::from(&path);
@@ -543,11 +579,18 @@ pub async fn write_file(
                 );
             }
         }
-        write_file_impl(&path, &content)
+        save_file_impl(root.as_deref(), &resolved, &path, &content)
     })
     .await?;
     state.update_index_modified_at(&write_path, result.modified_at);
-    let _ = app.emit_to(label, "sidebar:metadata-changed", &result);
+    let _ = app.emit_to(
+        label,
+        "sidebar:metadata-changed",
+        &WriteResult {
+            written: None,
+            ..result.clone()
+        },
+    );
     Ok(result)
 }
 
@@ -649,12 +692,23 @@ pub async fn read_file_entries(
     blocking(move || Ok(read_file_entries_impl(paths, &root))).await
 }
 
-pub fn create_file_impl(path: &str) -> Result<FileContent, AppError> {
+/// [`create_file_impl`] in the vault at `root`: a new note is created stamped
+/// (`vault_ops::new_note_text`) in a vault that keeps the two keys.
+pub fn create_file_in(root: Option<&Path>, path: &str) -> Result<FileContent, AppError> {
     let file_path = PathBuf::from(path);
     if let Some(parent) = file_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let default_content = "# ";
+    let default_content = &match root {
+        Some(root) => {
+            // the path as the vault knows it (a folder reached through a link inside it)
+            let resolved =
+                crate::vault_ops::resolve_lenient(&file_path).unwrap_or(file_path.clone());
+            crate::vault_ops::new_note_text(root, &resolved, default_content)
+        }
+        None => default_content.to_string(),
+    };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -684,8 +738,13 @@ pub async fn create_file(
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<FileContent, AppError> {
-    authorized_state(&app, &webview, &[&path])?;
-    blocking(move || create_file_impl(&path)).await
+    let state = authorized_state(&app, &webview, &[&path])?;
+    let root = state
+        .workspace_root
+        .read()
+        .as_deref()
+        .and_then(|r| r.canonicalize().ok());
+    blocking(move || create_file_in(root.as_deref(), &path)).await
 }
 
 pub fn create_directory_impl(path: &str) -> Result<DirEntry, AppError> {
@@ -744,14 +803,16 @@ macro_rules! sidebar_entry_kinds {
 sidebar_entry_kinds!(File => "file", Folder => "folder");
 
 fn create_sidebar_candidate(
+    root: &Path,
     candidate: &Path,
     kind: SidebarEntryKind,
 ) -> Result<DirEntry, AppError> {
     match kind {
-        SidebarEntryKind::File => create_file_impl(&candidate.to_string_lossy()).and_then(|_| {
-            markdown_file_entry(candidate)
-                .ok_or_else(|| AppError::Io("Created Markdown file is unreadable".into()))
-        }),
+        SidebarEntryKind::File => create_file_in(Some(root), &candidate.to_string_lossy())
+            .and_then(|_| {
+                markdown_file_entry(candidate)
+                    .ok_or_else(|| AppError::Io("Created Markdown file is unreadable".into()))
+            }),
         SidebarEntryKind::Folder => create_directory_impl(&candidate.to_string_lossy()),
     }
 }
@@ -813,7 +874,9 @@ pub fn create_sidebar_entry_impl(
     workspace_root: &Path,
     kind: SidebarEntryKind,
 ) -> Result<DirEntry, AppError> {
-    create_sidebar_entry_with(parent_path, workspace_root, kind, create_sidebar_candidate)
+    create_sidebar_entry_with(parent_path, workspace_root, kind, |candidate, kind| {
+        create_sidebar_candidate(workspace_root, candidate, kind)
+    })
 }
 
 fn create_sidebar_entry_for_snapshot(
@@ -845,7 +908,7 @@ fn create_sidebar_entry_for_snapshot(
                 let file_name = candidate.file_name().ok_or_else(|| {
                     AppError::InvalidPath(candidate.to_string_lossy().into_owned())
                 })?;
-                create_sidebar_candidate(&live_parent.join(file_name), kind)
+                create_sidebar_candidate(&live_root, &live_parent.join(file_name), kind)
             })
             .ok_or_else(|| {
                 AppError::InvalidPath(
@@ -1783,6 +1846,105 @@ mod tests {
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
     }
 
+    /// A vault that keeps the two keys (its own config switch) with a note in it.
+    fn stamping_vault(note: &str) -> (TempDir, PathBuf, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".writer")).unwrap();
+        fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        let path = root.join("n.md");
+        fs::write(&path, note).unwrap();
+        (dir, root, path)
+    }
+
+    #[test]
+    fn a_save_in_a_vault_that_keeps_the_keys_answers_with_the_stamped_text() {
+        let (_d, root, path) = stamping_vault("---\nupdated_at: 2026-01-01T00:00:00Z\n---\nold\n");
+        let sent = "---\nupdated_at: 2026-01-01T00:00:00Z\n---\nnew\n";
+        let result = save_file_impl(Some(&root), &path, &path.to_string_lossy(), sent).unwrap();
+        let written = result.written.clone().expect("the stamped text comes back");
+        assert_ne!(written, sent);
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+        assert!(written.ends_with("---\nnew\n"));
+        assert!(!written.contains("2026-01-01"));
+        // the event for the sidebar never carries the note's text
+        assert!(!serde_json::to_string(&WriteResult {
+            written: None,
+            ..result.clone()
+        })
+        .unwrap()
+        .contains("written"));
+        // what the editor sends back once it holds the values is written as it is
+        let again = save_file_impl(Some(&root), &path, &path.to_string_lossy(), &written).unwrap();
+        assert_eq!(again.written, None);
+    }
+
+    #[test]
+    fn a_save_is_written_as_sent_when_the_vault_does_not_keep_the_keys_or_there_is_no_vault() {
+        let (_d, root, path) = stamping_vault("old\n");
+        fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = false\n",
+        )
+        .unwrap();
+        let off = save_file_impl(Some(&root), &path, &path.to_string_lossy(), "new\n").unwrap();
+        assert_eq!(off.written, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        // no workspace (a standalone window's file) and a file outside the vault
+        let alone = save_file_impl(None, &path, &path.to_string_lossy(), "alone\n").unwrap();
+        assert_eq!(alone.written, None);
+        let other = TempDir::new().unwrap();
+        let outside = other.path().join("o.md");
+        fs::write(&outside, "o").unwrap();
+        fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        let res =
+            save_file_impl(Some(&root), &outside, &outside.to_string_lossy(), "o2\n").unwrap();
+        assert_eq!(res.written, None);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "o2\n");
+    }
+
+    #[test]
+    fn a_new_note_is_created_stamped_in_a_vault_that_keeps_the_keys() {
+        let (_d, root, _path) = stamping_vault("x");
+        let target = root.join("sub/new.md");
+        let created = create_file_in(Some(&root), &target.to_string_lossy()).unwrap();
+        assert!(created.content.starts_with("---\ncreated_at: 20"));
+        assert!(created.content.ends_with("---\n# "));
+        assert_eq!(fs::read_to_string(&target).unwrap(), created.content);
+        // a vault that does not keep them, and no vault, create the bare note
+        fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = false\n",
+        )
+        .unwrap();
+        let plain = create_file_in(Some(&root), &root.join("plain.md").to_string_lossy()).unwrap();
+        assert_eq!(plain.content, "# ");
+        assert_eq!(
+            create_file_in(None, &root.join("p2.md").to_string_lossy())
+                .unwrap()
+                .content,
+            "# "
+        );
+        // the sidebar's new note takes the same path
+        fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        let entry = create_sidebar_entry_impl(&root, &root, SidebarEntryKind::File).unwrap();
+        assert!(fs::read_to_string(&entry.path)
+            .unwrap()
+            .starts_with("---\ncreated_at: 20"));
+    }
+
     #[test]
     fn test_write_file_atomic() {
         let dir = TempDir::new().unwrap();
@@ -1802,7 +1964,7 @@ mod tests {
         let path = dir.path().join("exists.md");
         fs::write(&path, "do not overwrite").unwrap();
 
-        let result = create_file_impl(&path.to_string_lossy());
+        let result = create_file_in(None, &path.to_string_lossy());
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), AppError::AlreadyExists(_)));
         assert_eq!(fs::read_to_string(path).unwrap(), "do not overwrite");

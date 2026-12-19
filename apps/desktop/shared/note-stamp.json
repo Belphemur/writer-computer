@@ -1,5 +1,5 @@
 {
-  "comment": "The two front matter properties Writer owns on every note (SPECs/note-timestamps-spec.md). Shared by src-tauri/src/note_stamp.rs (KEYS) and src/lib/note-timestamps.ts (STAMP_KEYS); both tests read this file. legacyDateFits pins the one rule that a stamp key's date without a time fits the Datetime type (a type mismatch is not raised for it) and no other key's does: Rust property_types::fits_value reads kind (the index value type), TS rowFitsType parses value; each case is a key, a value, its kind and whether it fits the datetime type.",
+  "comment": "The two front matter properties Writer owns on every note (SPECs/note-timestamps-spec.md). Shared by src-tauri/src/note_stamp.rs (KEYS) and src/lib/note-timestamps.ts (STAMP_KEYS); both tests read this file. legacyDateFits pins the one rule that a stamp key's date without a time fits the Datetime type (a type mismatch is not raised for it) and no other key's does: Rust property_types::fits_value reads kind (the index value type), TS rowFitsType parses value; each case is a key, a value, its kind and whether it fits the datetime type. ownedRows pins which rows the properties panel shows as Writer's read-only dates (lib/note-timestamps.ts isStampRow): the key matches exactly and the value is a stored date. Which notes carry the keys is note_stamp::eligible, Rust only.",
   "keys": ["created_at", "updated_at"],
   "legacyDateFits": [
     {
@@ -49,6 +49,48 @@
       "value": "2026-12-18T19:42:07",
       "kind": "datetime",
       "fits": true
+    }
+  ],
+  "ownedRows": [
+    {
+      "key": "updated_at",
+      "value": "2026-12-18T19:42:07Z",
+      "owned": true
+    },
+    {
+      "key": "created_at",
+      "value": "2026-12-01",
+      "owned": true
+    },
+    {
+      "key": "updated_at",
+      "value": "2026-12-18T14:42:07-05:00",
+      "owned": true
+    },
+    {
+      "key": "updated_at",
+      "value": "",
+      "owned": false
+    },
+    {
+      "key": "updated_at",
+      "value": "yesterday",
+      "owned": false
+    },
+    {
+      "key": "updated_at",
+      "value": 12,
+      "owned": false
+    },
+    {
+      "key": "Updated_At",
+      "value": "2026-12-18T19:42:07Z",
+      "owned": false
+    },
+    {
+      "key": "due",
+      "value": "2026-12-18T19:42:07Z",
+      "owned": false
     }
   ]
 }

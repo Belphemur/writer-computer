@@ -9,7 +9,7 @@ use crate::bases::document::Document;
 use crate::bases::query::{pushdown_hint, BaseQueryResult, CompareOp};
 use crate::bases::value::Value;
 use crate::index::bases_source::run_base_view;
-use crate::index::patch::ValueType;
+use crate::index::patch::{self, ValueType};
 use crate::index::FileFilter;
 use crate::local_time::Zone;
 use crate::vault_ops;
@@ -208,7 +208,8 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
     if let Some(parent) = c.abs.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    vault_ops::write_text(&c.abs, args.get("content").unwrap_or(""))?;
+    // composed in memory and written once: a write per property would stamp the note each time
+    let mut text = args.get("content").unwrap_or("").to_string();
     let mut done: Vec<String> = Vec::new();
     for cmp in &hint.comparisons {
         if cmp.op != CompareOp::Eq || done.contains(&cmp.property) {
@@ -218,7 +219,8 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
             cmp.value,
             Value::String(_) | Value::Number(_) | Value::Bool(_)
         ) {
-            vault_ops::set_property_file(&c.abs, &cmp.property, &plain(&cmp.value, None), None)?;
+            text = patch::set_property(&text, &cmp.property, &plain(&cmp.value, None), None)
+                .map_err(vault_ops::VaultOpError::from)?;
             done.push(cmp.property.clone());
         }
     }
@@ -229,7 +231,9 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
         .map(|t| json!(t[0].trim_start_matches('#')))
         .collect();
     if !tags.is_empty() && !done.iter().any(|p| p == "tags") {
-        vault_ops::set_property_file(&c.abs, "tags", &Json::Array(tags), Some(ValueType::List))?;
+        text = patch::set_property(&text, "tags", &Json::Array(tags), Some(ValueType::List))
+            .map_err(vault_ops::VaultOpError::from)?;
     }
+    vault_ops::write_note(ctx.root()?, &c.rel, &text, vault_ops::Origin::Edit)?;
     Ok(format!("Created {}\n", c.rel))
 }

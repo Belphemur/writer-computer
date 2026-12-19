@@ -85,11 +85,13 @@ export const SETTINGS_SCHEMA: readonly SettingDef[] = [
 
 /** Does a setting apply on this OS? An entry's `platform` names a family, as Rust's
  *  `SettingPlatform`: `macos`, or `linux` for everything else (Windows counts as Linux). Every
- *  place that lists settings as rows asks this, so a Linux-only setting never shows on a Mac. */
+ *  place that lists settings as rows asks this, so a Linux-only setting never shows on a Mac. A
+ *  `hidden` setting (a switch that is not for users yet) is never listed. */
 export function appliesHere(
-  def: { platform?: string },
+  def: { platform?: string; hidden?: boolean },
   platform: Platform = detectPlatform(),
 ): boolean {
+  if (def.hidden) return false;
   if (!def.platform) return true;
   return def.platform === (platform === "macos" ? "macos" : "linux");
 }

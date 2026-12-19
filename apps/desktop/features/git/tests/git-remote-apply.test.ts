@@ -39,8 +39,10 @@ beforeEach(() => {
   merge.mockReset();
   record.mockReset();
   tauri.writeFile.mockReset();
-  tauri.writeFile.mockImplementation(async (_p: string, text: string) => {
+  tauri.writeFile.mockImplementation(async (path: string, text: string) => {
     disk = text;
+    // what the command answers (`WriteResult`): the save reads `written` from it
+    return { path, modified_at: 0 };
   });
   deps = {
     getOpenFile: () => file,

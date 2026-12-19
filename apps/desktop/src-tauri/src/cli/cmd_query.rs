@@ -768,7 +768,7 @@ pub fn property_set(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, C
     let held = patch::read_property(&text, name).map_err(|e| CliError::fail(e.to_string()))?;
     let res = set_type(ctx, args, held.as_ref(), name, &given)?;
     let (json, hint) = write_value(name, &res, &given)?;
-    vault_ops::set_property_file(&t.abs, name, &json, hint).map_err(|e| match e {
+    vault_ops::set_property_file(ctx.root()?, &t.abs, name, &json, hint).map_err(|e| match e {
         vault_ops::VaultOpError::Patch(patch::PatchError::InvalidValue(why)) => {
             type_error(name, &res, &why)
         }
@@ -837,7 +837,7 @@ pub fn property_remove(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
     let t = ctx.target(args)?;
     require_markdown(&t.rel)?;
     let name = &key_in(&vault_ops::read_text(&t.abs)?, args)?;
-    vault_ops::remove_property_file(&t.abs, name)?;
+    vault_ops::remove_property_file(ctx.root()?, &t.abs, name)?;
     Ok(format!("Removed {name} from {}\n", t.rel))
 }
 

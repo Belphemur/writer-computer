@@ -436,6 +436,15 @@
       "default": false
     },
     {
+      "key": "workspace.note-timestamps",
+      "label": "Note Timestamps",
+      "description": "Keep created_at and updated_at in every note's front matter. Stored in the vault's own config, so every device agrees.",
+      "category": "Files",
+      "type": "boolean",
+      "hidden": true,
+      "default": false
+    },
+    {
       "key": "workspace.sync-open-tabs",
       "label": "Share Open Tabs",
       "description": "List this device's open tabs in .writer/sessions in the vault so your other devices can open them. The list syncs with the vault, so a Git remote sees it. Turning this off deletes this device's list.",
