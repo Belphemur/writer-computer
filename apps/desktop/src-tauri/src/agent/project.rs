@@ -117,7 +117,7 @@ impl From<VaultOpError> for ProjectError {
     fn from(e: VaultOpError) -> Self {
         match e {
             VaultOpError::NotFound(m) => ProjectError::NotFound(m),
-            VaultOpError::Invalid(m) => ProjectError::Invalid(m),
+            VaultOpError::Invalid(m) | VaultOpError::Refused(m) => ProjectError::Invalid(m),
             VaultOpError::Io(m) => ProjectError::Io(m),
             VaultOpError::Patch(p) => ProjectError::Invalid(p.to_string()),
         }

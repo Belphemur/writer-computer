@@ -1104,7 +1104,7 @@ pub async fn git_merge_text<R: Runtime>(
             &base,
             &mine,
             &theirs,
-            &git::merge::Stamping::system(),
+            &crate::note_stamp::Stamping::system(),
         )
     })
     .await
@@ -1120,7 +1120,7 @@ pub(super) fn merged_text(
     base: &str,
     mine: &str,
     theirs: &str,
-    stamping: &git::merge::Stamping,
+    stamping: &crate::note_stamp::Stamping,
 ) -> Result<MergedText, AppError> {
     let rel = vault_ops::confine_unprotected(root, path)
         .map_err(|e| AppError::Refused(e.to_string()))?
@@ -1232,7 +1232,7 @@ pub async fn git_conflict_open<R: Runtime>(
             &root,
             &rel,
             mine.as_deref(),
-            &git::merge::Stamping::system(),
+            &crate::note_stamp::Stamping::system(),
         )
         .map_err(resolve_refused)?;
         Ok(ConflictViewRow {
@@ -1348,7 +1348,7 @@ pub async fn git_conflict_save<R: Runtime>(
                     final_path: final_path.as_deref(),
                 },
                 &device::name(),
-                &git::merge::Stamping::system(),
+                &crate::note_stamp::Stamping::system(),
                 Some(announce),
             )
         })
@@ -1375,7 +1375,7 @@ pub async fn git_conflict_take<R: Runtime>(
                 &rel,
                 side,
                 &device::name(),
-                &git::merge::Stamping::system(),
+                &crate::note_stamp::Stamping::system(),
                 Some(announce),
             )
         })
@@ -1407,7 +1407,7 @@ pub async fn git_conflict_record<R: Runtime>(
             &rel,
             &base,
             &mine,
-            &git::merge::Stamping::system(),
+            &crate::note_stamp::Stamping::system(),
         )
             .map_err(|e| AppError::Refused(super::sync::failure_line(&e)))?;
         log::info!(target: "git", "git: an open note kept its text over a synced change (conflict)");

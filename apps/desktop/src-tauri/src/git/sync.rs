@@ -35,12 +35,13 @@
 
 use super::conflicts::{self, Record};
 use super::lfs::{self, Pointer};
-use super::merge::{conflict_copy_name, merge_file, Merged, Note, Stamping};
+use super::merge::{conflict_copy_name, merge_file, Merged, Note};
 use super::plugin_scan::{self, Held};
 use super::renames::Similar;
 use super::repo::{self, Entry, Mode, Repo, TreeChange, TreeEdit};
 use super::transport::Exec;
 use super::transport::{Fetched, Helper, Kind, Transport, TransportError, REMOTE};
+use crate::note_stamp::Stamping;
 use crate::vault_ops::{self, Confined};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

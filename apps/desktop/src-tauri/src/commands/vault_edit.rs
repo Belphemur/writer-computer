@@ -16,6 +16,7 @@ pub(crate) fn op_err(e: VaultOpError) -> AppError {
     match e {
         VaultOpError::NotFound(m) => AppError::NotFound(m),
         VaultOpError::Invalid(m) => AppError::InvalidPath(m),
+        VaultOpError::Refused(m) => AppError::Refused(m),
         other => AppError::Io(other.to_string()),
     }
 }

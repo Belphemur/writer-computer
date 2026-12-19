@@ -30,14 +30,38 @@ describe("adoptStamp", () => {
   test("is the live text itself when nothing changes", () => {
     const live = "updated_at: 2026-12-18T19:42:07Z";
     expect(adoptStamp(live, written(live))).toBe(live);
-    // a save that was not stamped has no front matter to take from
-    expect(adoptStamp(live, "Body only\n")).toBe(live);
     expect(adoptStamp(null, written("title: A"))).toBeNull();
   });
 
-  test("keeps the buffer's own text for a key the patcher cannot write", () => {
+  test("keeps the buffer's own text when the block would not parse after the edit", () => {
     const live = "title: [unclosed";
     expect(adoptStamp(live, written("title: A\nupdated_at: 2026-12-18T19:42:07Z"))).toBe(live);
+  });
+
+  test("mirrors the written entry exactly: an empty or garbled value, and a removed key", () => {
+    const live = "title: A\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-10T09:00:00Z";
+    // a value that is empty on the disk is empty in the buffer
+    expect(
+      adoptStamp(live, written("title: A\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at:")),
+    ).toBe("title: A\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at:");
+    // a garbled one too, as written
+    expect(
+      adoptStamp(live, written("title: A\ncreated_at: soon\nupdated_at: 2026-12-10T09:00:00Z")),
+    ).toBe("title: A\ncreated_at: soon\nupdated_at: 2026-12-10T09:00:00Z");
+    // a key the disk does not have is not in the buffer
+    expect(adoptStamp(live, written("title: A\nupdated_at: 2026-12-10T09:00:00Z"))).toBe(
+      "title: A\nupdated_at: 2026-12-10T09:00:00Z",
+    );
+    expect(adoptStamp(live, written("title: A"))).toBe("title: A");
+    // a written text with no block at all has no keys
+    expect(adoptStamp(live, "Body\n")).toBe("title: A");
+  });
+
+  test("leaves a note whose front matter is in the document (CRLF, a BOM) as it is", () => {
+    const crlf = "---\r\nupdated_at: 2026-12-18T19:42:07Z\r\n---\r\nBody\r\n";
+    expect(adoptStamp(null, crlf)).toBeNull();
+    const bom = "\ufeff---\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n";
+    expect(adoptStamp(null, bom)).toBeNull();
   });
 });
 

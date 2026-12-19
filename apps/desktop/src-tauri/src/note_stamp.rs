@@ -19,7 +19,7 @@
 use crate::agent::memory::VAULT_MEMORY_REL;
 use crate::bases::datetime::{self, DateParts};
 use crate::code_files;
-use crate::index::frontmatter::fm_span;
+use crate::index::frontmatter::{self, fm_span};
 use crate::index::note::content_hash;
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::local_time::Zone;
@@ -32,6 +32,50 @@ pub const CREATED_AT: &str = "created_at";
 pub const UPDATED_AT: &str = "updated_at";
 /// Both keys, in the order Writer writes them.
 pub const KEYS: [&str; 2] = [CREATED_AT, UPDATED_AT];
+
+/// What settles the two stamp keys of a write or a merge: the zone a zone-less value is read in
+/// and the clock. Injected, so what stamps stays pure; [`Stamping::system`] is the one place that
+/// reads the system, once per write, sync or resolution.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamping {
+    /// The device's zone (`None` when the system's could not be read: a zone-less value then has
+    /// no instant, never a UTC one).
+    pub zone: Option<Zone>,
+    /// This device's clock, UTC epoch milliseconds.
+    pub now_ms: i64,
+}
+
+impl Stamping {
+    /// The system's zone and clock. An unreadable zone is logged once per process (no path, no
+    /// value) and leaves `zone` empty.
+    pub fn system() -> Stamping {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let zone = Zone::system()
+            .inspect_err(|_| {
+                WARNED.call_once(|| {
+                    log::warn!("the system time zone is unreadable: zone-less stamps do not read")
+                });
+            })
+            .ok();
+        Stamping {
+            zone,
+            now_ms: crate::index::now_ms(),
+        }
+    }
+
+    /// A fixed zone and clock for tests: UTC, 2026-12-18T12:00:00Z. Tests never read the system's.
+    #[cfg(test)]
+    pub(crate) const TEST: Stamping = Stamping {
+        zone: Some(Zone::UTC),
+        now_ms: 1_797_595_200_000,
+    };
+
+    /// `self` for a note of the vault the stamp keys apply to; `None` for any other file, whose
+    /// keys are ordinary properties. `path` is vault-relative.
+    pub fn for_path(&self, path: &str) -> Option<&Stamping> {
+        eligible(path).then_some(self)
+    }
+}
 
 /// The vault's switch (`.writer/config`, the workspace layer, `shared/settings.schema.json`): are
 /// the two keys kept in this vault? Hidden and off until the phases that make it safe have landed
@@ -270,6 +314,11 @@ pub fn stamp(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> S
 }
 
 fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Option<String> {
+    // a block that opens and never closes is no front matter the patcher can edit: it would put a
+    // second block in front of it
+    if frontmatter::is_unterminated(new) {
+        return None;
+    }
     let new_props = patch::read_properties(new).ok()?;
     let new_core = stamp_text(new, new_props.iter().any(|p| is_stamp_key(&p.name)))?;
     let now = format_instant(now_ms);
@@ -295,14 +344,24 @@ fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Opt
         .filter(|&at| plausible(at, now_ms));
     let at = before.map_or(now_ms, |b| now_ms.max(b + datetime::MS_PER_SECOND));
     let mut text = put(new, UPDATED_AT, &format_instant(at))?;
-    // `created_at` is set once: what the note had stays, whatever the new text says of it
-    let kept = old_props
-        .as_deref()
-        .and_then(|p| p.iter().find(|p| p.name == CREATED_AT))
-        .and_then(|p| p.value.as_str())
-        .filter(|v| datetime::parse_date_parts(v).is_some());
-    if let Some(created) = kept {
-        text = put(&text, CREATED_AT, created)?;
+    // `created_at` is set once: the entry the note had is the entry it keeps, whatever the new
+    // text says of it (its own value even when it is not a date, none when it had none)
+    if let Some(props) = old_props.as_deref() {
+        text = match props.iter().find(|p| p.name == CREATED_AT) {
+            Some(p) => match p
+                .value
+                .as_str()
+                .filter(|v| datetime::parse_date_parts(v).is_some())
+            {
+                Some(date) => put(&text, CREATED_AT, date)?,
+                None => patch::set_property(&text, CREATED_AT, &p.value, None).ok()?,
+            },
+            None => match patch::remove_property(&text, CREATED_AT) {
+                Ok(t) => t,
+                Err(PatchError::NotFound(_)) => text,
+                Err(_) => return None,
+            },
+        };
     }
     Some(text)
 }
@@ -811,6 +870,23 @@ mod tests {
         let old = "---\ncreated_at: 2026-12-01\n---\nBody\n";
         let out = stamp_at(Some(old), &old.replace("Body", "More"));
         assert_eq!(value_of(&out, CREATED_AT).as_deref(), Some("2026-12-01"));
+        // one that is not a date is kept as it was, and a note with none stays without, whatever
+        // the new text brings and whether or not the body changed
+        let old = "---\ncreated_at: soon\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let new = old
+            .replace("soon", "2030-01-01T00:00:00Z")
+            .replace("Body", "More");
+        assert_eq!(
+            value_of(&stamp_at(Some(old), &new), CREATED_AT).as_deref(),
+            Some("soon")
+        );
+        let old = "---\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let brought =
+            "---\ncreated_at: 2030-01-01T00:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\n";
+        for body in ["Body\n", "More\n"] {
+            let out = stamp_at(Some(old), &format!("{brought}{body}"));
+            assert_eq!(value_of(&out, CREATED_AT), None, "{body:?}");
+        }
     }
 
     #[test]
@@ -831,6 +907,13 @@ mod tests {
             stamp_at(Some(was_broken), fixed),
             format!("---\ntitle: A\nupdated_at: {NOW_TEXT}\n---\nBody\n")
         );
+    }
+
+    #[test]
+    fn a_block_that_never_closes_is_written_as_given() {
+        let open = "---\ntitle: A\nBody\n";
+        assert_eq!(stamp_at(Some("Body\n"), open), open);
+        assert_eq!(stamp_at(None, open), open);
     }
 
     #[test]

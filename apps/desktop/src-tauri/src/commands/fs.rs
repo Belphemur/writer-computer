@@ -482,7 +482,7 @@ pub fn save_file_impl(
 ) -> Result<WriteResult, AppError> {
     let rel = root.and_then(|r| {
         let root = r.canonicalize().ok()?;
-        Some((crate::vault_ops::rel_in(&root, resolved)?, root))
+        Some((crate::vault_events::rel_of(&root, resolved)?, root))
     });
     let Some((rel, root)) = rel else {
         return write_file_impl(path, content);
@@ -543,6 +543,46 @@ pub fn write_bytes_impl_no_follow(path: &str, content: &[u8]) -> Result<WriteRes
     write_bytes_atomic(Path::new(path), path, content)
 }
 
+/// The editor's save ([`save_file_impl`]) with the digest of what it did remembered for what may
+/// be trusted of a skill file (`features/skills`, `watcher::record_write_digest`): the bytes
+/// replaced, read just before the write, and the bytes that reached the disk, which are the
+/// stamped text when the save was stamped (`WriteResult.written`), not the text sent.
+fn save_recording(
+    state: &WorkspaceState,
+    root: Option<&Path>,
+    resolved: &Path,
+    path: &str,
+    content: &str,
+) -> Result<WriteResult, AppError> {
+    let mut before = None;
+    if path.contains("/.agents/skills/") {
+        before = match std::fs::read(path) {
+            Ok(b) => Some(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        };
+        // recorded before the write too, so the watcher's event never finds none
+        if let Some(before) = &before {
+            crate::watcher::record_write_digest(
+                state,
+                Path::new(path),
+                before.as_deref(),
+                content.as_bytes(),
+            );
+        }
+    }
+    let result = save_file_impl(root, resolved, path, content)?;
+    if let (Some(before), Some(written)) = (&before, &result.written) {
+        crate::watcher::record_write_digest(
+            state,
+            Path::new(path),
+            before.as_deref(),
+            written.as_bytes(),
+        );
+    }
+    Ok(result)
+}
+
 #[tauri::command]
 pub async fn write_file(
     path: String,
@@ -562,24 +602,7 @@ pub async fn write_file(
     let write_path = PathBuf::from(&path);
     let digest_state = state.clone();
     let result = blocking(move || {
-        // what the save replaces and what it writes, for what may be trusted of a skill file
-        // (`features/skills`): read here, just before the write, and only inside a skills folder
-        if path.contains("/.agents/skills/") {
-            let before = match std::fs::read(&path) {
-                Ok(b) => Some(Some(b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-                Err(_) => None,
-            };
-            if let Some(before) = before {
-                crate::watcher::record_write_digest(
-                    &digest_state,
-                    &PathBuf::from(&path),
-                    before.as_deref(),
-                    content.as_bytes(),
-                );
-            }
-        }
-        save_file_impl(root.as_deref(), &resolved, &path, &content)
+        save_recording(&digest_state, root.as_deref(), &resolved, &path, &content)
     })
     .await?;
     state.update_index_modified_at(&write_path, result.modified_at);
@@ -1943,6 +1966,41 @@ mod tests {
         assert!(fs::read_to_string(&entry.path)
             .unwrap()
             .starts_with("---\ncreated_at: 20"));
+    }
+
+    #[test]
+    fn a_failed_save_reads_as_a_failed_plain_write_and_a_refusal_as_it_stands() {
+        let (_d, root, _path) = stamping_vault("x");
+        let missing = root.join("no/such/dir/n.md");
+        let p = missing.to_string_lossy();
+        let plain = write_file_impl(&p, "x").unwrap_err().to_string();
+        let saved = save_file_impl(Some(&root), &missing, &p, "x")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(saved, plain);
+        assert_eq!(saved.matches("IO error").count(), 1, "{saved}");
+        let refused = crate::commands::vault_edit::op_err(crate::vault_ops::VaultOpError::Refused(
+            "Writer keeps updated_at".into(),
+        ));
+        assert_eq!(refused.to_string(), "Writer keeps updated_at");
+    }
+
+    #[test]
+    fn a_stamped_save_of_a_skill_file_records_the_bytes_on_disk_for_its_trust() {
+        let (_d, root, _path) = stamping_vault("x");
+        // a project's skill (a nested folder is eligible, the vault's own `.agents` is not)
+        let skill = root.join("Projects/p/.agents/skills/s/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "old\n").unwrap();
+        let state = WorkspaceState::default();
+        let p = skill.to_string_lossy().into_owned();
+        let result = save_recording(&state, Some(&root), &skill, &p, "new\n").unwrap();
+        assert!(result.written.is_some(), "the save was stamped");
+        let on_disk = fs::read(&skill).unwrap();
+        let own = crate::watcher::own_write(&state, &skill).unwrap();
+        assert_eq!(own.written, crate::plugin_store::digest32(&on_disk));
+        assert_ne!(own.written, crate::plugin_store::digest32(b"new\n"));
+        assert_eq!(own.before, Some(crate::plugin_store::digest32(b"old\n")));
     }
 
     #[test]

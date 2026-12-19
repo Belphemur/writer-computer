@@ -8,9 +8,9 @@
 //! writes of a sync or a merge) refuses device-local prefixes instead and never writes through a
 //! link.
 
-use crate::git::merge::Stamping;
 use crate::index::patch::{self, PatchError, ValueType};
 use crate::note_stamp;
+use crate::note_stamp::Stamping;
 use serde_json::Value as Json;
 use std::path::{Component, Path, PathBuf};
 
@@ -22,6 +22,9 @@ pub enum VaultOpError {
     NotFound(String),
     #[error("{0}")]
     Invalid(String),
+    /// A refusal the user reads as it stands (Writer keeps this value), not a bad path.
+    #[error("{0}")]
+    Refused(String),
     #[error("{0}")]
     Patch(#[from] PatchError),
 }
@@ -381,7 +384,18 @@ pub fn write_bytes(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
     let s = abs_str(abs)?;
     crate::commands::fs::write_bytes_impl(s, bytes)
         .map(|_| ())
-        .map_err(|e| VaultOpError::Io(e.to_string()))
+        .map_err(from_app)
+}
+
+/// An error of the app's atomic write as a vault operation's, keeping the inner message: the
+/// command that answers wraps it once (`commands::vault_edit::op_err`), never twice.
+fn from_app(e: crate::error::AppError) -> VaultOpError {
+    use crate::error::AppError;
+    match e {
+        AppError::Io(m) => VaultOpError::Io(m),
+        AppError::NotFound(m) => VaultOpError::NotFound(m),
+        other => VaultOpError::Io(other.to_string()),
+    }
 }
 
 /// [`write_bytes`] for a caller that confined the path and found no link on the way (the
@@ -391,7 +405,7 @@ pub fn write_bytes_no_follow(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpErro
     let s = abs_str(abs)?;
     crate::commands::fs::write_bytes_impl_no_follow(s, bytes)
         .map(|_| ())
-        .map_err(|e| VaultOpError::Io(e.to_string()))
+        .map_err(from_app)
 }
 
 /// [`write_bytes`] into a folder that is made first when missing.
@@ -447,13 +461,6 @@ pub enum Origin {
     Mechanical,
 }
 
-/// The vault-relative path of `abs` under `root` (forward slashes), `None` when it is not under it.
-pub fn rel_in(root: &Path, abs: &Path) -> Option<String> {
-    let rel = abs.strip_prefix(root).ok()?;
-    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
-    parts.map(|p| p.join("/")).filter(|r| !r.is_empty())
-}
-
 /// The system clock and zone when the note at `rel` is [`note_stamp::eligible`] and the vault at
 /// `root` keeps the two keys, else `None`: what an [`Origin::Edit`] write stamps with. Eligibility
 /// is asked first, so a plugin's data or a `.base` never costs a read of the vault's config.
@@ -463,7 +470,7 @@ pub fn stamping_for(root: &Path, rel: &str) -> Option<Stamping> {
 
 /// [`stamping_for`] a note given by its absolute path (`None` for one outside the vault).
 fn stamping_at(root: &Path, abs: &Path) -> Option<Stamping> {
-    stamping_for(root, &rel_in(root, abs)?)
+    stamping_for(root, &crate::vault_events::rel_of(root, abs)?)
 }
 
 /// The one write of a note: `text` at `rel` of the vault `root`, atomically (`write_text`).
@@ -526,7 +533,7 @@ pub fn write_note_at_with(
     origin: Origin,
     stamping: Option<&Stamping>,
 ) -> Result<Option<String>, VaultOpError> {
-    match rel_in(root, abs) {
+    match crate::vault_events::rel_of(root, abs) {
         Some(rel) => write_note_with(root, &rel, text, origin, stamping),
         None => write_text(abs, text).map(|()| None),
     }
@@ -557,6 +564,8 @@ pub fn edit_bytes<'a>(root: &Path, rel: &str, bytes: &'a [u8]) -> std::borrow::C
 /// stamped: conflicted (until its conflict is resolved), read-only or not text, or the stamp
 /// leaves the text as it is.
 fn stamped_text(root: &Path, rel: &str, abs: &Path, text: &str, s: &Stamping) -> Option<String> {
+    // The conflicts check stays a call into `git`, as the ADR names it (section 3); a point
+    // that lets the Git feature answer it is on the lead's list.
     if crate::git::conflicts::paths(root).iter().any(|p| p == rel) {
         return None;
     }
@@ -584,7 +593,7 @@ fn refuse_owned(
 ) -> Result<(), VaultOpError> {
     if rel.is_some_and(note_stamp::eligible) && stamping.is_some() && note_stamp::is_stamp_key(name)
     {
-        return Err(VaultOpError::Invalid(format!(
+        return Err(VaultOpError::Refused(format!(
             "Writer keeps {name}: it is set when the note changes and cannot be edited"
         )));
     }
@@ -655,7 +664,7 @@ pub fn set_property_file_with(
     hint: Option<ValueType>,
     stamping: Option<&Stamping>,
 ) -> Result<bool, VaultOpError> {
-    let rel = rel_in(root, abs);
+    let rel = crate::vault_events::rel_of(root, abs);
     edit_note_with(
         root,
         abs,
@@ -679,7 +688,7 @@ pub fn remove_property_file_with(
     name: &str,
     stamping: Option<&Stamping>,
 ) -> Result<bool, VaultOpError> {
-    let rel = rel_in(root, abs);
+    let rel = crate::vault_events::rel_of(root, abs);
     edit_note_with(
         root,
         abs,
@@ -1275,9 +1284,29 @@ mod tests {
             None
         );
         assert_eq!(std::fs::read_to_string(&abs).unwrap(), "new\n");
-        assert_eq!(rel_in(&r, &r.join("a/n.md")).as_deref(), Some("a/n.md"));
-        assert_eq!(rel_in(&r, &abs), None);
-        assert_eq!(rel_in(&r, &r), None);
+        assert_eq!(
+            crate::vault_events::rel_of(&r, &r.join("a/n.md")).as_deref(),
+            Some("a/n.md")
+        );
+        assert_eq!(crate::vault_events::rel_of(&r, &abs), None);
+        assert_eq!(crate::vault_events::rel_of(&r, &r), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_not_canonical_still_stamps_and_refuses() {
+        let (_d, r) = root();
+        let holder = TempDir::new().unwrap();
+        let lexical = holder.path().join("lexical");
+        std::os::unix::fs::symlink(&r, &lexical).unwrap();
+        put(&r, ".writer/config", "workspace.note-timestamps = true\n");
+        put(&r, "a/s.md", OLD);
+        let abs = r.join("a/s.md");
+        let w = write_note_at(&lexical, &abs, &OLD.replace("Body", "More"), Origin::Edit).unwrap();
+        assert!(w.is_some_and(|t| t.contains("updated_at: 20") && !t.contains("2026-12-10")));
+        let e = set_property_file(&lexical, &abs, "updated_at", &json!("2030-01-01"), None)
+            .unwrap_err();
+        assert!(e.to_string().contains("Writer keeps"), "{e}");
     }
 
     #[test]
@@ -1301,38 +1330,43 @@ mod tests {
     #[test]
     fn no_other_code_writes_a_notes_bytes_through_vault_ops() {
         use std::collections::BTreeMap;
-        // file -> (calls, why it is not a note write)
+        // file -> (calls, why it is not a note write). A note's bytes go through `write_note`
+        // (ADR "have Writer own created_at and updated_at", section 3); every other write names why.
         let allowed: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
-            (
-                "agent/permission_rules.rs",
-                (1, "a rules file, never a note"),
-            ),
-            (
-                "git/mod.rs",
-                (1, "device-local git files under .writer/git"),
-            ),
+            ("telemetry.rs", (1, "app data: the consent record")),
+            ("updater.rs", (1, "app data: the updater state")),
+            ("logging.rs", (1, "app log folder: a pid file")),
+            ("config.rs", (4, "settings files (global and `.writer/config`)")),
+            ("spellcheck/dictionaries.rs", (3, "app data: downloaded dictionaries")),
+            ("commands/recents.rs", (1, "app data: the recents list")),
+            ("commands/workspace.rs", (2, "app data: window and workspace state")),
+            ("managed_skills/user_dir.rs", (1, "the session bundle's plugin manifest")),
+            ("git/ignore.rs", (4, "`.gitignore`, never a note")),
+            ("agent/permission_rules.rs", (1, "a rules file, never a note")),
+            ("git/mod.rs", (1, "device-local git files under .writer/git")),
             (
                 "git/sync.rs",
-                (
-                    1,
-                    "a sync writes the other side's tree: Mechanical in phase 4",
-                ),
+                (1, "a sync writes the other side's tree: Mechanical in phase 4"),
             ),
+            ("git/resolve.rs", (1, "a merge result: Mechanical in phase 4")),
+            ("git/history.rs", (1, "restore from history: Mechanical in phase 4")),
+            ("git/repo.rs", (1, "checkout of a tree: Mechanical in phase 4")),
             (
-                "git/resolve.rs",
-                (1, "a merge result: Mechanical in phase 4"),
-            ),
-            (
-                "git/history.rs",
-                (1, "restore from history: Mechanical in phase 4"),
-            ),
-            (
-                "git/repo.rs",
-                (1, "checkout of a tree: Mechanical in phase 4"),
+                "relocate/mod.rs",
+                (2, "a link rewrite and its rollback: Mechanical in phase 4"),
             ),
             (
                 "pysandbox/writeback.rs",
                 (1, "a script's change, stamped through `edit_bytes`"),
+            ),
+            ("pysandbox/run.rs", (3, "the sandbox's own scratch folder")),
+            ("pysandbox/stage.rs", (3, "copies into the sandbox's scratch folder")),
+            (
+                "commands/fs.rs",
+                (
+                    2,
+                    "the plain file write itself (temp then rename) and its outside-the-vault fallback; a vault file goes through write_note first",
+                ),
             ),
         ]);
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1367,7 +1401,7 @@ mod tests {
             assert_eq!(
                 Some(*n),
                 want,
-                "{file}: {n} direct write(s) of vault bytes (vault_ops::write_text/write_bytes*); a note goes through write_note, anything else is listed with its reason"
+                "{file}: {n} direct write(s) (vault_ops::write_text/write_bytes*, fs::write, write_file_impl); a note goes through write_note, anything else is listed with its reason"
             );
         }
         for file in allowed.keys().chain(allowed_features.keys()) {
@@ -1400,18 +1434,41 @@ mod tests {
                 || name.ends_with("tests.rs")
                 || name.ends_with("_test.rs")
                 || name == "vault_ops.rs"
+                || name == "test_child.rs"
+                || name == "testkit.rs"
             {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let live = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            // Live code is what comes before the file's inline test module (a column-0
+            // `#[cfg(test)]` or `#[cfg(all(test, ..))]` followed by `mod name {`).
+            let live = text.lines().collect::<Vec<_>>();
+            let end = (0..live.len())
+                .find(|&i| {
+                    (live[i].starts_with("#[cfg(test)]") || live[i].starts_with("#[cfg(all(test"))
+                        && live[i + 1..]
+                            .iter()
+                            .find(|l| !l.starts_with("#["))
+                            .is_some_and(|l| {
+                                let l = l.strip_prefix("pub(crate) ").unwrap_or(l);
+                                l.starts_with("mod ") && l.ends_with('{')
+                            })
+                })
+                .unwrap_or(live.len());
+            let live = &live[..end];
             let n = live
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
+                .iter()
+                .map(|l| l.trim_start())
+                .filter(|l| !l.starts_with("//") && !l.starts_with("pub fn "))
                 .filter(|l| {
-                    ["vault_ops::write_text(", "vault_ops::write_bytes"]
-                        .iter()
-                        .any(|p| l.contains(p))
+                    [
+                        "vault_ops::write_text(",
+                        "vault_ops::write_bytes",
+                        "fs::write(",
+                        "write_file_impl(",
+                    ]
+                    .iter()
+                    .any(|p| l.contains(p))
                 })
                 .count();
             if n > 0 {

@@ -13,9 +13,10 @@
 //! Cancel is the absence of all of it: nothing is written, the file stays conflicted.
 
 use super::conflicts::{self, Record};
-use super::merge::{self, Part, PropertyConflict, Side, Stamping};
+use super::merge::{self, Part, PropertyConflict, Side};
 use super::message::{Change, Message, Scope};
 use super::repo::{self, Repo};
+use crate::note_stamp::Stamping;
 use crate::vault_ops;
 use std::path::Path;
 
