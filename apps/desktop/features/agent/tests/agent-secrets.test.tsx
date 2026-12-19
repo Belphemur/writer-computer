@@ -83,6 +83,7 @@ const ROW = {
   reason: "to update the sprint",
   hint: "Atlassian > Account settings",
   exists: false,
+  update: false,
   stored: false,
 };
 const REQUEST: SecretRequestView = { requestId: "r1", secrets: [ROW] };
@@ -145,6 +146,54 @@ describe("the request card", () => {
     expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "grant", "JIRA_TOKEN");
     await act(async () => button("Replace…").click());
     expect(hoisted.openEntry).toHaveBeenCalledWith("r1", "JIRA_TOKEN");
+  });
+
+  /** Issue #79: an update request for a secret the agent is already granted here offers Replace…
+   *  only (no Grant), says "Update a secret" and its value is still typed only in the entry
+   *  window; refusing leaves the old value untouched. */
+  it("an update request offers Replace… only and refusing it changes nothing", async () => {
+    await mount(withRow({ exists: true, update: true }));
+    expect(container.textContent).toContain("Update a secret");
+    expect(container.querySelector("[data-secret-row-status='open']")?.textContent).toContain(
+      "Stored",
+    );
+    expect(container.textContent).not.toContain("Stored, not granted");
+    expect(button("Replace…")).toBeDefined();
+    expect(button("Grant")).toBeUndefined();
+    expect(container.querySelector("input")).toBeNull();
+    expect(container.innerHTML).not.toContain(SENTINEL);
+    await act(async () => button("Replace…").click());
+    expect(hoisted.openEntry).toHaveBeenCalledWith("r1", "JIRA_TOKEN");
+    // the card stays open until the entry window stores the value; Not now changes nothing
+    await act(async () => button("Not now").click());
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now", undefined);
+    expect(hoisted.openEntry).toHaveBeenCalledTimes(1);
+  });
+
+  /** A mixed list (an add and an update) is one card with one row each: the add keeps Save… or
+   *  Replace…/Grant, the update keeps Replace… only. */
+  it("a mixed add and update card keeps each row's own action", async () => {
+    await mount({
+      requestId: "r1",
+      secrets: [
+        { ...ROW, name: "NEW_KEY", reason: "needed" },
+        { ...ROW, name: "OLD_KEY", exists: true, update: false },
+        { ...ROW, name: "JIRA_TOKEN", exists: true, update: true },
+      ],
+    });
+    expect(container.textContent).toContain("Add or update secrets");
+    const row = (name: string) => $("[data-secret-row='" + name + "']")!;
+    expect(row("NEW_KEY").textContent).toContain("Not stored");
+    expect(row("NEW_KEY").querySelector("button[aria-label='Save NEW_KEY']")).not.toBeNull();
+    expect(row("OLD_KEY").textContent).toContain("Stored, not granted");
+    expect(row("OLD_KEY").querySelector("button[aria-label='Replace OLD_KEY']")).not.toBeNull();
+    expect(row("OLD_KEY").querySelector("button[aria-label='Grant OLD_KEY']")).not.toBeNull();
+    expect(row("JIRA_TOKEN").textContent).toContain("Stored");
+    expect(row("JIRA_TOKEN").textContent).not.toContain("Stored, not granted");
+    expect(
+      row("JIRA_TOKEN").querySelector("button[aria-label='Replace JIRA_TOKEN']"),
+    ).not.toBeNull();
+    expect(row("JIRA_TOKEN").querySelector("button[aria-label='Grant JIRA_TOKEN']")).toBeNull();
   });
 
   it("has Don't ask again in this chat, which answers mute", async () => {
@@ -241,14 +290,18 @@ describe("the request reducer", () => {
         type: "secret-request",
         requestId: "r1",
         secrets: [
-          { name: "A_KEY", reason: "a", exists: false },
-          { name: "B_KEY", reason: "b", hint: "h", exists: true },
+          { name: "A_KEY", reason: "a", exists: false, update: false },
+          { name: "B_KEY", reason: "b", hint: "h", exists: true, update: true },
         ],
       }),
     );
     expect(chat.secretRequest?.secrets.map((r) => [r.name, r.stored, r.hint ?? null])).toEqual([
       ["A_KEY", false, null],
       ["B_KEY", false, "h"],
+    ]);
+    expect(chat.secretRequest?.secrets.map((r) => [r.name, r.update, r.exists])).toEqual([
+      ["A_KEY", false, false],
+      ["B_KEY", true, true],
     ]);
     chat = reduceEvent(
       chat,

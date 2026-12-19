@@ -74,7 +74,7 @@ pub static COMMANDS: &[IpcCommand] = &[
         tools: &[ToolBinding {
             tool: "ask_user_for_secret",
             selector: None,
-            keys: &["secrets", "name", "reason", "hint"],
+            keys: &["secrets", "name", "reason", "hint", "update"],
             normalize: ask_text,
             canonical: Some(ask_canonical),
         }],
@@ -105,15 +105,31 @@ fn ask_text(key: &str, text: String) -> String {
 }
 
 /// The ask canonicalized for its plugin digest (the binding's canonical form): the two
-/// forms a caller may use (the secrets list, or name+reason+hint) are one call, so both
-/// digest sides parse the asks (the one parser, asks::parse) and digest the validated list;
-/// an unparseable form falls back to its fields as normalized, on both sides alike.
+/// forms a caller may use (the secrets list, or name+reason+hint, each with or without the
+/// `update` flag) are one call, so both digest sides parse the asks (the one parser,
+/// asks::parse) and digest the validated list; an unparseable form falls back to its fields
+/// as normalized, on both sides alike.
 fn ask_canonical(texts: &std::collections::BTreeMap<String, String>) -> Value {
     let get = |key: &str| texts.get(key).map(String::as_str);
-    match super::asks::parse(get("secrets"), get("name"), get("reason"), get("hint")) {
-        Ok(asks) => serde_json::from_str(&super::asks::to_json(&asks))
+    let update = match get("update").map(str::trim) {
+        None | Some("false") => Some(false),
+        Some("true") => Some(true),
+        Some(_) => None,
+    };
+    let parsed = update.and_then(|update| {
+        super::asks::parse(
+            get("secrets"),
+            get("name"),
+            get("reason"),
+            get("hint"),
+            update,
+        )
+        .ok()
+    });
+    match parsed {
+        Some(asks) => serde_json::from_str(&super::asks::to_json(&asks))
             .unwrap_or_else(|_| Value::Object(Default::default())),
-        Err(_) => Value::Object(
+        None => Value::Object(
             texts
                 .iter()
                 .map(|(k, v)| (k.clone(), Value::String(ask_text(k, v.clone()))))
@@ -152,20 +168,26 @@ async fn list(call: Call) -> Result<Value, IpcError> {
     Ok(json!({ "secrets": rows }))
 }
 
-/// `chat` and `secrets` (a JSON list), or `name`, `reason`, `hint` for one. A secret the agent
-/// may already use in this chat's project is answered at once, with no card: asking for it again
-/// would prompt for a grant the project already has. The rest open one card in that chat, one row
-/// per secret, and wait for the user to close it (ADR 2026-12-02, addendum D8): the answer names
-/// the secrets that were added and the ones that were not. Past the wait's bound it answers
-/// `{ "asked": [...] }` alone: the card stays, and the agent hears the answer with its next message.
+/// `chat` and `secrets` (a JSON list), or `name`, `reason`, `hint` for one, with `update` for the
+/// single form or as the default of the list. A secret the agent may already use in this chat's
+/// project is answered at once, with no card: asking for it again would prompt for a grant the
+/// project already has (ADR 2026-12-13, point 3) — unless the ask is an explicit update request
+/// (`update: true`), which opens the card to replace its value (dated note on that ADR). An
+/// update request for a name the agent is not granted here is an ordinary ask (missing: Save…;
+/// stored but not granted: Replace…/Grant; the user decides whether to grant it). The rest open
+/// one card in that chat, one row per secret, and wait for the user to close it (ADR 2026-12-02,
+/// addendum D8): the answer names the secrets that were updated or added and the ones that were
+/// not. Past the wait's bound it answers `{ "asked": [...] }` alone: the card stays, and the agent
+/// hears the answer with its next message.
 async fn ask(call: Call) -> Result<Value, IpcError> {
-    call.only_args(&["chat", "secrets", "name", "reason", "hint"])?;
+    call.only_args(&["chat", "secrets", "name", "reason", "hint", "update"])?;
     let chat = call.chat()?;
     let asks = super::asks::parse(
         call.str_arg("secrets")?,
         call.str_arg("name")?,
         call.str_arg("reason")?,
         call.str_arg("hint")?,
+        call.bool_arg("update")?,
     )
     .map_err(IpcError::invalid_args)?;
     let host = call.host.clone();
@@ -181,12 +203,13 @@ async fn ask(call: Call) -> Result<Value, IpcError> {
     .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
     .map_err(store_error)?;
     let names: Vec<String> = asks.iter().map(|a| a.name.clone()).collect();
-    // already granted to the agent in this project: no card for them, ever
+    // already granted to the agent in this project: no card for an ordinary ask, ever; an
+    // explicit update request is not short-circuited (ADR 2026-12-13 dated note)
     let mut already: Vec<String> = Vec::new();
     let asks: Vec<_> = asks
         .into_iter()
         .filter(|a| {
-            if granted.contains(&a.name) {
+            if !a.update && granted.contains(&a.name) {
                 already.push(a.name.clone());
                 false
             } else {
@@ -213,11 +236,17 @@ async fn ask(call: Call) -> Result<Value, IpcError> {
     }
     let rows: Vec<SecretRow> = asks
         .into_iter()
-        .map(|a| SecretRow {
-            exists: stored.contains(&a.name),
-            name: a.name,
-            reason: a.reason,
-            hint: a.hint,
+        .map(|a| {
+            // an update request only updates what the agent is already granted in this project;
+            // any other name is asked as a normal request (add, or grant/replace the user allows)
+            let granted_here = granted.contains(&a.name) && stored.contains(&a.name);
+            SecretRow {
+                exists: stored.contains(&a.name),
+                update: a.update && granted_here,
+                name: a.name,
+                reason: a.reason,
+                hint: a.hint,
+            }
         })
         .collect();
     // what the card asks for: the pending answer names only these, never the already-granted

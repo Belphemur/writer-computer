@@ -1184,7 +1184,9 @@ mod tests {
     fn the_agent_is_told_only_with_the_feature_on_and_a_chat_named() {
         let note = crate::agent::card_note::CardNote::Secrets {
             added: vec!["K".into()],
+            updated: vec![],
             not_added: vec![],
+            not_updated: vec![],
             muted: false,
         };
         let none = super::super::review::Reviews::default();

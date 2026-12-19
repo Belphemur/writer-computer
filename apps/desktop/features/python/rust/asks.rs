@@ -1,8 +1,11 @@
 //! What a request for secrets (`ask_user_for_secret`) asks, parsed and checked once, for both
 //! halves of the call: the `writer` process before it asks the app, and the app before it opens a
-//! card (ADR 2026-12-02, addendum of 2026-12-03). One card asks for up to [`MAX_PER_CARD`]
-//! secrets, given as a JSON list `secrets` or, for one, as `name` + `reason` (+ `hint`). The
-//! reason and hint are the agent's words, read by the user: they reach the card as plain text.
+//! card (ADR 2026-12-02, addendum of 2026-12-03; ADR 2026-12-13 dated note on an explicit update
+//! request). One card asks for up to [`MAX_PER_CARD`] secrets, given as a JSON list `secrets` or,
+//! for one, as `name` + `reason` (+ `hint`). The reason and hint are the agent's words, read by
+//! the user: they reach the card as plain text. `update` marks a secret the agent asks to replace
+//! (one it is already granted in this chat's project): per item in `secrets` (`"update": true`),
+//! or the flag on the call for the one-secret form and as the default for items that do not say.
 
 use serde::Deserialize;
 
@@ -19,6 +22,9 @@ pub struct Ask {
     pub name: String,
     pub reason: String,
     pub hint: Option<String>,
+    /// The agent asks to replace the value of a secret it is already granted in this chat's
+    /// project, instead of adding one.
+    pub update: bool,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +35,9 @@ struct Item {
     reason: String,
     #[serde(default)]
     hint: Option<String>,
+    /// Per-item intent; `None` takes the call's `update` flag.
+    #[serde(default)]
+    update: Option<bool>,
 }
 
 /// Characters that change how text reads without showing: zero-width spaces and joiners, the
@@ -57,7 +66,7 @@ fn plain(text: &str, max: usize) -> String {
 
 const SHAPE: &str = "secrets is a JSON list like [{\"name\":\"DD_API_KEY\",\"reason\":\"what the script does with it\"}]";
 
-fn check(item: Item) -> Result<Ask, String> {
+fn check(item: Item, update: bool) -> Result<Ask, String> {
     let name = item.name.trim().to_string();
     if !crate::secret_consumers::is_env_name(&name) {
         return Err(format!(
@@ -78,16 +87,20 @@ fn check(item: Item) -> Result<Ask, String> {
             .hint
             .map(|h| plain(&h, MAX_HINT))
             .filter(|h| !h.is_empty()),
+        update: item.update.unwrap_or(update),
     })
 }
 
 /// The asks of a call, from either form. `secrets` (a JSON list) excludes `name`, `reason` and
-/// `hint`. The names are valid and appear once; there are one to [`MAX_PER_CARD`].
+/// `hint`. The names are valid and appear once; there are one to [`MAX_PER_CARD`]. `update` is
+/// the call's flag: the single-secret form takes it, and an item of `secrets` without its own
+/// `update` inherits it.
 pub fn parse(
     secrets: Option<&str>,
     name: Option<&str>,
     reason: Option<&str>,
     hint: Option<&str>,
+    update: bool,
 ) -> Result<Vec<Ask>, String> {
     let secrets = secrets.map(str::trim).filter(|s| !s.is_empty());
     let items: Vec<Item> = match secrets {
@@ -105,6 +118,7 @@ pub fn parse(
                 .ok_or("reason is required: one or two sentences the user reads")?
                 .to_string(),
             hint: hint.map(str::to_string),
+            update: Some(update),
         }],
     };
     if items.is_empty() {
@@ -118,7 +132,7 @@ pub fn parse(
     }
     let asks = items
         .into_iter()
-        .map(check)
+        .map(|item| check(item, update))
         .collect::<Result<Vec<_>, _>>()?;
     for (i, a) in asks.iter().enumerate() {
         if asks[..i].iter().any(|b| b.name == a.name) {
@@ -138,6 +152,9 @@ pub fn to_json(asks: &[Ask]) -> String {
                 if let Some(h) = &a.hint {
                     o["hint"] = serde_json::json!(h);
                 }
+                if a.update {
+                    o["update"] = serde_json::json!(true);
+                }
                 o
             })
             .collect(),
@@ -150,18 +167,26 @@ mod tests {
     use super::*;
 
     fn p(secrets: Option<&str>) -> Result<Vec<Ask>, String> {
-        parse(secrets, None, None, None)
+        parse(secrets, None, None, None, false)
     }
 
     #[test]
     fn the_one_secret_form_is_a_list_of_one() {
-        let one = parse(None, Some(" JIRA_TOKEN "), Some("to sync"), Some("Account")).unwrap();
+        let one = parse(
+            None,
+            Some(" JIRA_TOKEN "),
+            Some("to sync"),
+            Some("Account"),
+            false,
+        )
+        .unwrap();
         assert_eq!(
             one,
             [Ask {
                 name: "JIRA_TOKEN".into(),
                 reason: "to sync".into(),
-                hint: Some("Account".into())
+                hint: Some("Account".into()),
+                update: false,
             }]
         );
         let list = p(Some(
@@ -207,6 +232,7 @@ mod tests {
             Some("B_KEY"),
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(e.contains("not both"), "{e}");
@@ -223,6 +249,7 @@ mod tests {
             Some("JIRA_TOKEN"),
             Some(&reason),
             Some("go\u{2066}here\u{FEFF}"),
+            false,
         )
         .unwrap()
         .remove(0);
@@ -238,14 +265,42 @@ mod tests {
                 name: "A_KEY".into(),
                 reason: "why".into(),
                 hint: Some("where".into()),
+                update: false,
             },
             Ask {
                 name: "B_KEY".into(),
                 reason: "because".into(),
                 hint: None,
+                update: true,
             },
         ];
-        let text = r#"[{"name":"A_KEY","reason":"why","hint":"where"},{"name":"B_KEY","reason":"because"}]"#;
+        let text = r#"[{"name":"A_KEY","reason":"why","hint":"where"},{"name":"B_KEY","reason":"because","update":true}]"#;
         assert_eq!(p(Some(text)).unwrap(), asks);
+        // a normal ask writes no update key: the digest of an ordinary ask stays the same
+        assert!(!to_json(&asks[..1]).contains("update"));
+        assert!(to_json(&asks[1..]).contains("\"update\":true"));
+    }
+
+    #[test]
+    fn an_update_flag_marks_the_whole_call_and_each_item_can_override_it() {
+        // single form: the flag is the ask's
+        let one = parse(None, Some("JIRA_TOKEN"), Some("r"), None, true).unwrap();
+        assert!(one[0].update);
+        // list form: items inherit the flag; an item can say otherwise
+        let list =
+            r#"[{"name":"A_KEY","reason":"a"},{"name":"B_KEY","reason":"b","update":false}]"#;
+        let asks = parse(Some(list), None, None, None, true).unwrap();
+        assert_eq!(
+            asks.iter().map(|a| a.update).collect::<Vec<_>>(),
+            [true, false]
+        );
+        // no flag: only the item that says update is one
+        let mixed =
+            r#"[{"name":"A_KEY","reason":"a"},{"name":"B_KEY","reason":"b","update":true}]"#;
+        let asks = parse(Some(mixed), None, None, None, false).unwrap();
+        assert_eq!(
+            asks.iter().map(|a| a.update).collect::<Vec<_>>(),
+            [false, true]
+        );
     }
 }

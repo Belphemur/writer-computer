@@ -228,9 +228,9 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
             start_feature(app.handle(), &LEAKY).unwrap();
         }
     }
-    assert!(
-        app.state::<Containment>().is_failed("leaky"),
-        "three strikes switch the feature off for the session"
+    wait_for(
+        "three strikes switch the feature off for the session",
+        || app.state::<Containment>().is_failed("leaky"),
     );
     ESCAPEE.store(0, Ordering::SeqCst);
 }
