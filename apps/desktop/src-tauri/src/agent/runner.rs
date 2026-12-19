@@ -4532,7 +4532,11 @@ impl Session {
         name: &str,
     ) -> Result<String, String> {
         let g = self.inner.lock();
-        let Some(open) = g.secret_open.as_ref().filter(|o| o.request_id == request_id) else {
+        let Some(open) = g
+            .secret_open
+            .as_ref()
+            .filter(|o| o.request_id == request_id)
+        else {
             return Err("unknown or already answered request".into());
         };
         let Some(row) = open.rows.iter().find(|r| r.name == name && !r.stored) else {

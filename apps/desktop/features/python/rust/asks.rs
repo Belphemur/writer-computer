@@ -172,8 +172,14 @@ mod tests {
 
     #[test]
     fn the_one_secret_form_is_a_list_of_one() {
-        let one =
-            parse(None, Some(" JIRA_TOKEN "), Some("to sync"), Some("Account"), false).unwrap();
+        let one = parse(
+            None,
+            Some(" JIRA_TOKEN "),
+            Some("to sync"),
+            Some("Account"),
+            false,
+        )
+        .unwrap();
         assert_eq!(
             one,
             [Ask {
@@ -268,8 +274,7 @@ mod tests {
                 update: true,
             },
         ];
-        let text =
-            r#"[{"name":"A_KEY","reason":"why","hint":"where"},{"name":"B_KEY","reason":"because","update":true}]"#;
+        let text = r#"[{"name":"A_KEY","reason":"why","hint":"where"},{"name":"B_KEY","reason":"because","update":true}]"#;
         assert_eq!(p(Some(text)).unwrap(), asks);
         // a normal ask writes no update key: the digest of an ordinary ask stays the same
         assert!(!to_json(&asks[..1]).contains("update"));
@@ -282,14 +287,16 @@ mod tests {
         let one = parse(None, Some("JIRA_TOKEN"), Some("r"), None, true).unwrap();
         assert!(one[0].update);
         // list form: items inherit the flag; an item can say otherwise
-        let list = r#"[{"name":"A_KEY","reason":"a"},{"name":"B_KEY","reason":"b","update":false}]"#;
+        let list =
+            r#"[{"name":"A_KEY","reason":"a"},{"name":"B_KEY","reason":"b","update":false}]"#;
         let asks = parse(Some(list), None, None, None, true).unwrap();
         assert_eq!(
             asks.iter().map(|a| a.update).collect::<Vec<_>>(),
             [true, false]
         );
         // no flag: only the item that says update is one
-        let mixed = r#"[{"name":"A_KEY","reason":"a"},{"name":"B_KEY","reason":"b","update":true}]"#;
+        let mixed =
+            r#"[{"name":"A_KEY","reason":"a"},{"name":"B_KEY","reason":"b","update":true}]"#;
         let asks = parse(Some(mixed), None, None, None, false).unwrap();
         assert_eq!(
             asks.iter().map(|a| a.update).collect::<Vec<_>>(),

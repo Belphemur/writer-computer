@@ -7165,9 +7165,7 @@ fn an_update_request_reports_updated_or_not_updated_and_acts_once() {
         update,
     };
     // answered within the wait: the call takes the line, no separate note
-    let (id, w) = session
-        .ask_secrets(&[row("JIRA_TOKEN", true)])
-        .unwrap();
+    let (id, w) = session.ask_secrets(&[row("JIRA_TOKEN", true)]).unwrap();
     session.finish_secret_row(&id, "JIRA_TOKEN", SecretOutcome::Replaced);
     assert_eq!(
         waited(w, 2000),
@@ -7212,8 +7210,9 @@ fn a_refused_or_late_update_answer_is_told_once() {
     assert_eq!(
         waited(w, 2000),
         Waited::Answered(CardAnswer::Said {
-            text: "The user did not update `C_KEY`. Don't retry; ask the user what they want instead."
-                .into(),
+            text:
+                "The user did not update `C_KEY`. Don't retry; ask the user what they want instead."
+                    .into(),
             ok: true
         })
     );
@@ -7279,9 +7278,7 @@ fn grant_is_refused_for_an_update_row() {
         session.open_secret_row(&id, "JIRA_TOKEN").unwrap(),
         "JIRA_TOKEN"
     );
-    let e = session
-        .grantable_secret_row(&id, "JIRA_TOKEN")
-        .unwrap_err();
+    let e = session.grantable_secret_row(&id, "JIRA_TOKEN").unwrap_err();
     assert!(e.contains("already granted"), "{e}");
     session.finish_secret_row(&id, "JIRA_TOKEN", SecretOutcome::Replaced);
 }

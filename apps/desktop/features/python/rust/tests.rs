@@ -2466,15 +2466,14 @@ mod secrets {
             assert_eq!(out["asked"], json!([name]));
         }
         // the ungranted stored secret is still not granted to the agent (nothing was changed here)
-        assert!(
-            !h.store
-                .names_granted_in(
-                    &crate::pysandbox::secrets::CONSUMER,
-                    Some(&h.chat.root.join("P").to_string_lossy())
-                )
-                .unwrap()
-                .contains(&"UNGRANTED_KEY".to_string())
-        );
+        assert!(!h
+            .store
+            .names_granted_in(
+                &crate::pysandbox::secrets::CONSUMER,
+                Some(&h.chat.root.join("P").to_string_lossy())
+            )
+            .unwrap()
+            .contains(&"UNGRANTED_KEY".to_string()));
     }
 
     /// The update flag is part of the call's identity: every form that asks the same update
@@ -3203,7 +3202,8 @@ mod secrets {
             ),
             (
                 vec![
-                    r#"secrets=[{"name":"JIRA_TOKEN","reason":"rotated","update":true}]"#.to_string(),
+                    r#"secrets=[{"name":"JIRA_TOKEN","reason":"rotated","update":true}]"#
+                        .to_string(),
                 ],
                 true,
                 "The user updated `JIRA_TOKEN`.",
@@ -3211,7 +3211,10 @@ mod secrets {
         ] {
             let start = h.chat.asked.lock().unwrap().len();
             let argv = [
-                vec![format!("vault={}", h.vault.display()), "ask_user_for_secret".into()],
+                vec![
+                    format!("vault={}", h.vault.display()),
+                    "ask_user_for_secret".into(),
+                ],
                 extra,
             ]
             .concat();

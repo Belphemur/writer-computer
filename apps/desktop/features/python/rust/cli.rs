@@ -237,10 +237,7 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
     } else {
         from_reply.iter().map(String::as_str).collect()
     };
-    let what = match (
-        asks.iter().any(|a| a.update),
-        asks.iter().all(|a| a.update),
-    ) {
+    let what = match (asks.iter().any(|a| a.update), asks.iter().all(|a| a.update)) {
         (true, true) => "update",
         (true, false) => "add or update",
         _ => "add",
