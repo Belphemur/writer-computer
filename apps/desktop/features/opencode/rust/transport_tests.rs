@@ -176,6 +176,26 @@ impl Rig {
         })
     }
 
+    /// A start whose launch settings name `model` (and `effort`), as the composer does.
+    fn start_model(
+        &self,
+        gen: u64,
+        resume: bool,
+        session: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> Result<(), SpawnError> {
+        let mut l = launch(AgentPermissionMode::Manual);
+        l.settings.model = model.map(str::to_string);
+        l.settings.effort = effort;
+        self.t.start(&StartRequest {
+            gen,
+            session_id: session,
+            resume,
+            launch: &l,
+        })
+    }
+
     fn fake(&self) -> Arc<FakeServer> {
         Arc::clone(&self.h.launcher.current().server)
     }
@@ -1910,6 +1930,208 @@ fn a_live_model_and_mode_change_is_applied_on_the_session_and_not_before_it_exis
         r.fake().find("POST", "/model")[0].body["model"]["id"],
         "third"
     );
+}
+
+#[test]
+fn a_resumed_session_with_a_different_model_applies_it_before_the_first_prompt() {
+    let r = Rig::with(MIN_VERSION, |l| {
+        *l.session_model.lock() = Some(json!({"id": "old", "providerID": "fake"}));
+    });
+    r.start_model(1, true, SESSION, Some("fake/new"), None)
+        .unwrap();
+    send_first(&r);
+    wait_for("the prompt", 10, || {
+        !r.fake().find("POST", "/prompt").is_empty()
+    });
+    let fake = r.fake();
+    let log = fake.log();
+    let at = |needle: &str| log.iter().position(|l| l == needle).unwrap();
+    let get = at("GET /api/session/ses_fake0001");
+    let set = at("POST /api/session/ses_fake0001/model");
+    let prompt = at("POST /api/session/ses_fake0001/prompt");
+    assert!(get < set && set < prompt, "{log:?}");
+    assert_eq!(
+        fake.find("POST", "/model")[0].body,
+        json!({"model": {"id": "new", "providerID": "fake"}})
+    );
+    assert_eq!(
+        *fake.shared.session_model.lock(),
+        Some(json!({"id": "new", "providerID": "fake"}))
+    );
+    assert!(
+        fake.find("POST", "/api/session").is_empty(),
+        "no new session is made"
+    );
+    let events = r.events();
+    let model = events.iter().find_map(|e| match e {
+        AgentEvent::SessionStarted { model, .. } => Some(model.clone()),
+        _ => None,
+    });
+    assert_eq!(model, Some(Some("fake/new".into())));
+}
+
+#[test]
+fn a_resumed_session_already_on_the_configured_model_is_not_set_again() {
+    let r = Rig::with(MIN_VERSION, |l| {
+        *l.session_model.lock() =
+            Some(json!({"id": "same", "providerID": "fake", "variant": "default"}));
+    });
+    r.start_model(1, true, SESSION, Some("fake/same"), None)
+        .unwrap();
+    r.until("announced", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::SessionStarted { .. }))))
+    });
+    assert!(
+        r.fake().find("POST", "/model").is_empty(),
+        "a matching model is not set again"
+    );
+    let events = r.events();
+    let model = events.iter().find_map(|e| match e {
+        AgentEvent::SessionStarted { model, .. } => Some(model.clone()),
+        _ => None,
+    });
+    assert_eq!(model, Some(Some("fake/same".into())));
+}
+
+#[test]
+fn a_resumed_session_with_agent_default_sets_the_servers_default_model() {
+    let r = Rig::with(MIN_VERSION, |l| {
+        *l.session_model.lock() = Some(json!({"id": "retired", "providerID": "fake"}));
+    });
+    r.start_model(1, true, SESSION, None, None).unwrap();
+    send_first(&r);
+    wait_for("the prompt", 10, || {
+        !r.fake().find("POST", "/prompt").is_empty()
+    });
+    let fake = r.fake();
+    let defaults = fake.find("GET", "/model/default");
+    assert_eq!(defaults.len(), 1);
+    assert!(
+        defaults[0].query.contains("location[directory]="),
+        "{}",
+        defaults[0].query
+    );
+    assert_eq!(
+        fake.find("POST", "/model")[0].body,
+        json!({"model": {"id": "default", "providerID": "fake"}})
+    );
+    let log = fake.log();
+    let set = log
+        .iter()
+        .position(|l| l == "POST /api/session/ses_fake0001/model")
+        .unwrap();
+    let prompt = log
+        .iter()
+        .position(|l| l == "POST /api/session/ses_fake0001/prompt")
+        .unwrap();
+    assert!(set < prompt, "{log:?}");
+    let events = r.events();
+    let model = events.iter().find_map(|e| match e {
+        AgentEvent::SessionStarted { model, .. } => Some(model.clone()),
+        _ => None,
+    });
+    assert_eq!(model, Some(Some("fake/default".into())));
+}
+
+#[test]
+fn set_model_to_agent_default_resets_the_session_to_the_servers_default_model() {
+    let r = Rig::with(MIN_VERSION, |l| {
+        *l.session_model.lock() = Some(json!({"id": "first", "providerID": "fake"}));
+    });
+    r.start_model(1, false, "chat", Some("fake/first"), None)
+        .unwrap();
+    send_first(&r);
+    wait_for("the first prompt", 10, || {
+        r.fake().find("POST", "/prompt").len() == 1
+    });
+    r.t.set_model(&ModelChange {
+        model: None,
+        effort: None,
+        model_changed: true,
+        effort_changed: false,
+    });
+    wait_for("the model change", 10, || {
+        !r.fake().find("POST", "/model").is_empty()
+    });
+    let fake = r.fake();
+    assert_eq!(
+        fake.find("POST", "/model")[0].body,
+        json!({"model": {"id": "default", "providerID": "fake"}})
+    );
+    assert!(!fake.find("GET", "/model/default").is_empty());
+    assert!(fake
+        .find("POST", "/model")
+        .iter()
+        .all(|q| q.body["model"]["id"] != "first"));
+    // the next send runs after the reset model was applied
+    r.t.send(&Outbound {
+        text: "next",
+        files: &[],
+        delivery: Delivery::Queued { receipt: &new_id() },
+    });
+    wait_for("the second prompt", 10, || {
+        fake.find("POST", "/prompt").len() == 2
+    });
+    let log = fake.log();
+    let set = log
+        .iter()
+        .rposition(|l| l == "POST /api/session/ses_fake0001/model")
+        .unwrap();
+    let prompt = log
+        .iter()
+        .rposition(|l| l == "POST /api/session/ses_fake0001/prompt")
+        .unwrap();
+    assert!(set < prompt, "{log:?}");
+}
+
+#[test]
+fn a_refused_model_change_on_resume_fails_the_turn_and_never_prompts_on_the_old_model() {
+    let r = Rig::with(MIN_VERSION, |l| {
+        *l.session_model.lock() = Some(json!({"id": "old", "providerID": "fake"}));
+        // holds the POST /model long enough to script its refusal before it is answered
+        l.delays
+            .lock()
+            .push(("ses_fake0001/model".into(), Duration::from_millis(300)));
+    });
+    r.start_model(1, true, SESSION, Some("fake/new"), None)
+        .unwrap();
+    *r.fake().shared.handler.lock() = Some(Box::new(|q: &Req| {
+        (q.method == "POST" && q.path.ends_with("/model"))
+            .then(|| (400, json!({"_tag": "InvalidRequestError"})))
+    }));
+    send_first(&r);
+    r.until("the refused turn", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::TurnFinished { is_error: true, .. }))))
+    });
+    let events = r.events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error { message, retryable: false, .. }
+                if message.contains("fake/new") && message.contains("could not be applied")
+        )),
+        "{events:?}"
+    );
+    assert!(
+        r.fake().find("POST", "/prompt").is_empty(),
+        "nothing is prompted on the old model"
+    );
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::SessionStarted { .. })));
+    // the next send applies the model again; once the server takes it, the prompt goes
+    *r.fake().shared.handler.lock() = None;
+    send_first(&r);
+    wait_for("the prompt", 10, || {
+        !r.fake().find("POST", "/prompt").is_empty()
+    });
+    assert_eq!(r.fake().find("POST", "/model").len(), 3);
+    let events = r.events();
+    let model = events.iter().find_map(|e| match e {
+        AgentEvent::SessionStarted { model, .. } => Some(model.clone()),
+        _ => None,
+    });
+    assert_eq!(model, Some(Some("fake/new".into())));
 }
 
 #[test]

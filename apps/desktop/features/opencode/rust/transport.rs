@@ -810,14 +810,24 @@ impl Transport for OpencodeTransport {
     fn set_model(&self, change: &ModelChange) -> LiveChange {
         {
             let mut st = self.inner.st.lock();
-            if let Some(slug) = change.model.as_deref() {
-                if let Some(m) = ModelRef::parse(slug) {
-                    st.model = Some(m);
-                }
-            }
+            let effort = change.effort.map(|e| e.as_cli_arg().to_string());
             if change.model_changed || change.effort_changed {
+                st.effort = effort.clone();
+            }
+            if change.model_changed || change.model.is_none() {
+                // choosing "Agent default" clears the model: the server's default is resolved when
+                // the change is applied, never the old model kept
+                st.model = change
+                    .model
+                    .as_deref()
+                    .and_then(ModelRef::parse)
+                    .map(|m| ModelRef {
+                        variant: effort.clone().or(m.variant),
+                        ..m
+                    });
+            } else if change.effort_changed {
                 if let Some(m) = st.model.as_mut() {
-                    m.variant = change.effort.map(|e| e.as_cli_arg().to_string());
+                    m.variant = effort;
                 }
             }
         }
@@ -1847,21 +1857,12 @@ impl TInner {
             // no session yet: the create uses it
             return;
         };
-        let Some(model) = self.st.lock().model.clone() else {
-            return;
-        };
-        let refused = client
-            .send(
-                &api::MODEL_SET,
-                &[("sessionID", &session)],
-                &SetModelBody { model },
-                SHORT,
-            )
-            .await;
-        if let Err(e) = refused {
+        if let Err(e) = self.sync_model(&client, &session, None).await {
             if e.is_down() {
                 return self.gone(gen);
             }
+            // never go on prompting on the old model: the next send retries before it prompts
+            self.st.lock().model_pending = true;
             self.push(gen, Message::Refused);
         }
     }
