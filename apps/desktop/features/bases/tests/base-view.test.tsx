@@ -22,6 +22,7 @@ import { BaseView } from "../web/view";
 import { REQUERY_DEBOUNCE_MS } from "../web/view/use-base-query";
 import * as ipc from "../web/ipc";
 import { rawToCell, type EditKind } from "../web/lib/cells";
+import { formatWallDate } from "@/lib/stored-date";
 import type { BaseQueryResult, IndexChangedEvent, NoteProperties } from "../web/lib/types";
 import { open, optionNames, options, trigger } from "./helpers/view-switcher";
 import { useEditorStore } from "@/stores/editor-store";
@@ -377,7 +378,7 @@ describe("rendering", () => {
     expect(
       [...cell("Tasks/alpha.md", 4).querySelectorAll("[data-cell-chip]")].map((c) => c.textContent),
     ).toEqual(["x", "y"]);
-    expect(cell("Tasks/alpha.md", 5).textContent).toBe("2024-01-05");
+    expect(cell("Tasks/alpha.md", 5).textContent).toBe(formatWallDate("2024-01-05"));
     expect(cell("Tasks/alpha.md", 1).querySelector("[data-cell-link]")?.textContent).toBe("alpha");
   });
 

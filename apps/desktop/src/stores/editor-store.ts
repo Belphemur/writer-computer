@@ -2,6 +2,8 @@ import { create } from "zustand";
 import type { FileContent } from "@/types/fs";
 import * as tauri from "@/lib/tauri";
 import { getFrontmatterDisplayDate, inferTitle, type TitleSource } from "@/lib/frontmatter";
+import { dateFormatOptions } from "@/lib/stored-date";
+import { useSettingsStore } from "@/stores/settings-store";
 import { parseOpenedFile } from "@/lib/open-file-parse";
 import { noteTyping } from "@/lib/typing-idle";
 import { getDocumentStats, type DocumentStats } from "@/lib/document-stats";
@@ -327,7 +329,13 @@ function createLoadingFile(path: string): OpenFile {
 }
 
 function withDerivedDate<T extends { frontmatter: string | null }>(file: T) {
-  return { ...file, displayDate: getFrontmatterDisplayDate(file.frontmatter) };
+  return {
+    ...file,
+    displayDate: getFrontmatterDisplayDate(
+      file.frontmatter,
+      dateFormatOptions(useSettingsStore.getState().settings),
+    ),
+  };
 }
 
 // Word/character/paragraph counts are display-only (status bar) and cost a
@@ -359,7 +367,10 @@ function scheduleStatsRefresh(path: string, set: EditorStateSetter) {
 function withDerived<T extends { frontmatter: string | null; content: string }>(file: T) {
   return {
     ...file,
-    displayDate: getFrontmatterDisplayDate(file.frontmatter),
+    displayDate: getFrontmatterDisplayDate(
+      file.frontmatter,
+      dateFormatOptions(useSettingsStore.getState().settings),
+    ),
     stats: getDocumentStats(file.content),
   };
 }

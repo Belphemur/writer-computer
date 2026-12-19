@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import {
+  getFrontmatterDisplayDate,
   parseDocument,
   parseFrontmatter,
   serializeDocument,
@@ -119,6 +120,41 @@ describe("parseDocument", () => {
     expect(result.title).toBe("");
     expect(result.titleSource).toBe("none");
     expect(result.body).toBe("Body text.");
+  });
+});
+
+describe("getFrontmatterDisplayDate: the one display formatter", () => {
+  const NOW = new Date("2026-06-01T12:00:00Z");
+  const custom = { dateFormat: "custom", pattern: "DD/MM/YYYY" };
+
+  test("formats date then updated through appearance.date-format", () => {
+    expect(
+      getFrontmatterDisplayDate("title: T\ndate: 2026-12-18\nupdated: 2026-12-19", custom),
+    ).toBe("18/12/2026");
+    expect(getFrontmatterDisplayDate("updated: 2026-12-19", custom)).toBe("19/12/2026");
+    expect(getFrontmatterDisplayDate("title: T", custom)).toBeNull();
+    expect(getFrontmatterDisplayDate("date: not a date", custom)).toBe("not a date");
+  });
+
+  test("follows the year rule for iso and system and converts a zoned instant", () => {
+    const opts = { dateFormat: "iso", now: NOW, timeZone: "UTC" };
+    expect(getFrontmatterDisplayDate("date: 2026-12-18", opts)).toBe("12-18");
+    expect(getFrontmatterDisplayDate("date: 2025-01-05", opts)).toBe("2025-01-05");
+    expect(
+      getFrontmatterDisplayDate("date: 2026-12-18T14:30:00Z", {
+        dateFormat: "custom",
+        pattern: "YYYY-MM-DD HH:mm",
+        timeZone: "UTC",
+      }),
+    ).toBe("2026-12-18 14:30");
+    expect(
+      getFrontmatterDisplayDate("date: 2026-12-18", {
+        dateFormat: "system",
+        locale: "en-US",
+        now: NOW,
+        timeZone: "UTC",
+      }),
+    ).toBe("Dec 18");
   });
 });
 

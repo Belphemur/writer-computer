@@ -549,6 +549,17 @@ function renderDate(value: string, options: DateFormatOptions, convert: boolean)
   return systemText(f, d.hasTime, showYear, options.locale);
 }
 
+/** The display format options read from a settings record (`appearance.date-format` and its
+ *  custom pattern), for callers outside React that hold the settings map. */
+export function dateFormatOptions(settings: Record<string, unknown>): DateFormatOptions {
+  const dateFormat = settings["appearance.date-format"];
+  const pattern = settings["appearance.date-format-custom"];
+  return {
+    ...(typeof dateFormat === "string" ? { dateFormat } : {}),
+    ...(typeof pattern === "string" ? { pattern } : {}),
+  };
+}
+
 /** The display text of a stored date in the chosen format (`appearance.date-format`): `system`
  *  (the locale's short date, with the year only when it is not `now`'s year; a short time when
  *  the value has one), `iso` (`YYYY-MM-DD HH:mm`, or `MM-DD HH:mm` in the current year), or
