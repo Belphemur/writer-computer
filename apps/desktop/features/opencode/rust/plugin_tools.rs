@@ -410,7 +410,10 @@ mod tests {
                 "run_python",
                 "skill_create",
                 "skill_run",
-                "skill_update"
+                "skill_update",
+                "temp_list",
+                "temp_read",
+                "temp_write"
             ]
             .map(String::from)
             .into_iter()

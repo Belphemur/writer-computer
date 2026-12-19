@@ -282,6 +282,8 @@ mod tests {
                 "tag",
                 "tags",
                 "tasks",
+                "temp_list",
+                "temp_read",
                 "vault",
                 "vaults",
                 "wordcount",

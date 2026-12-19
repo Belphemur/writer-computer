@@ -215,6 +215,36 @@ fn collect(limit: usize, next: &mut dyn FnMut() -> Step) -> (Vec<CString>, bool,
     }
 }
 
+/// The names read from one directory by [`read_names`].
+pub struct Names {
+    pub names: Vec<CString>,
+    /// More names were there than `limit`.
+    pub cut: bool,
+    /// A read failed before the end of the directory: what follows was not listed.
+    pub failed: bool,
+}
+
+/// The names in the directory open as `fd` (`.` and `..` skipped), at most `limit`, the budget
+/// applied while reading (a directory of millions of names is never held whole). The descriptor
+/// stays the caller's (a duplicate is read). `None`: the directory stream could not be opened.
+/// The one directory reader of this walk and of the chat's temp storage tools.
+pub fn read_names(fd: libc::c_int, limit: usize) -> Option<Names> {
+    // SAFETY: `fdopendir` takes ownership of the duplicate and `closedir` closes it
+    let dup = unsafe { libc::dup(fd) };
+    if dup < 0 {
+        return None;
+    }
+    let dir = unsafe { libc::fdopendir(dup) };
+    if dir.is_null() {
+        unsafe { libc::close(dup) };
+        return None;
+    }
+    let (names, cut, failed) = collect(limit, &mut || read_one(dir));
+    // SAFETY: closing the stream (and its duplicate descriptor) opened above
+    unsafe { libc::closedir(dir) };
+    Some(Names { names, cut, failed })
+}
+
 fn descend(
     fd: libc::c_int,
     path: &Path,
@@ -224,28 +254,18 @@ fn descend(
     end: &mut End,
 ) {
     use std::os::unix::ffi::OsStrExt;
-    // SAFETY: `fdopendir` takes ownership of the duplicate and `closedir` closes it
-    let dup = unsafe { libc::dup(fd) };
-    if dup < 0 {
+    let Some(read) = read_names(fd, *left) else {
         end.unreadable = true;
         return;
-    }
-    let dir = unsafe { libc::fdopendir(dup) };
-    if dir.is_null() {
-        unsafe { libc::close(dup) };
-        end.unreadable = true;
-        return;
-    }
-    let (names, cut, failed) = collect(*left, &mut || read_one(dir));
-    // SAFETY: closing the stream (and its duplicate descriptor) opened above
-    unsafe { libc::closedir(dir) };
-    if failed {
+    };
+    if read.failed {
         // a read that failed part way: what follows was not listed
         end.unreadable = true;
     }
-    if cut {
+    if read.cut {
         end.cut = true;
     }
+    let names = read.names;
     for name in &names {
         if end.stopped {
             return;

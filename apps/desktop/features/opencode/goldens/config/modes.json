@@ -287,6 +287,16 @@
         "effect": "allow"
       },
       {
+        "action": "writer_temp_list",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "writer_temp_read",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
         "action": "writer_bases",
         "resource": "*",
         "effect": "allow"
@@ -490,6 +500,16 @@
       },
       {
         "action": "writer_active",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "writer_temp_list",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "writer_temp_read",
         "resource": "*",
         "effect": "allow"
       },

@@ -749,26 +749,10 @@ pub type Source = (PathBuf, String);
 /// and on every Linux kernel.
 #[cfg(unix)]
 pub fn open_source(base: &Path, rel: &str) -> std::io::Result<fs::File> {
-    use std::ffi::CString;
+    use super::nofollow;
     use std::io::{Error, ErrorKind};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::fd::AsRawFd;
     let bad = || Error::from(ErrorKind::InvalidInput);
-    let open = |dirfd: Option<&OwnedFd>, name: &std::ffi::OsStr, flags: libc::c_int| {
-        let c = CString::new(name.as_bytes()).map_err(|_| bad())?;
-        // SAFETY: `c` is a valid NUL-terminated string and `dirfd`, when given, an open descriptor.
-        let fd = unsafe {
-            match dirfd {
-                Some(d) => libc::openat(d.as_raw_fd(), c.as_ptr(), flags | libc::O_CLOEXEC),
-                None => libc::open(c.as_ptr(), flags | libc::O_CLOEXEC),
-            }
-        };
-        if fd < 0 {
-            return Err(Error::last_os_error());
-        }
-        // SAFETY: a fresh descriptor that only this call owns.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    };
     let comps: Vec<&str> = rel.split('/').collect();
     if comps
         .iter()
@@ -776,27 +760,13 @@ pub fn open_source(base: &Path, rel: &str) -> std::io::Result<fs::File> {
     {
         return Err(bad());
     }
-    let mut dir = open(
-        None,
-        base.as_os_str(),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-    )?;
     let (last, parents) = comps.split_last().ok_or_else(bad)?;
-    for c in parents {
-        dir = open(
-            Some(&dir),
-            std::ffi::OsStr::new(c),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        )?;
-    }
-    // non-blocking so a pipe planted in the name is refused below, not waited on
-    let fd = open(
-        Some(&dir),
-        std::ffi::OsStr::new(last),
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-    )?;
-    let file = fs::File::from(fd);
-    if !file.metadata()?.is_file() {
+    let root = nofollow::open_dir_path(base).map_err(Error::from_raw_os_error)?;
+    let dir = nofollow::open_dir_at(root.as_raw_fd(), parents, false)
+        .map_err(Error::from_raw_os_error)?;
+    let (file, st) =
+        nofollow::open_file_at(dir.as_raw_fd(), last).map_err(Error::from_raw_os_error)?;
+    if !nofollow::is_regular(&st) {
         return Err(bad());
     }
     Ok(file)
@@ -2890,6 +2860,62 @@ mod tests {
         // the exact value only is certain; a derived shape the scrubber knows is caught too
         assert!(scrub.contains(b"x sk-live-123456 y"));
         assert!(!scrub.contains(b"nothing here"));
+    }
+
+    /// A secret that is, or holds, a spelling of the chat's temp folder path is still a secret: the
+    /// path's redaction to `$TMPDIR` (ADR 2026-12-18) is no secret, but it never weakens a value the
+    /// run was given, in the scrubber's own detection or in the copy-back's refusal of a file.
+    #[test]
+    fn a_secret_equal_to_or_holding_a_temp_path_spelling_is_still_caught_and_refused() {
+        let spelling = "/var/folders/ab/T/chat-tmp/9f3c/room".to_string();
+        let holding = format!("{spelling}-tail-7731");
+        for (value, leak) in [
+            (spelling.clone(), format!("path: {spelling}\n")),
+            (holding.clone(), format!("key={holding}\n")),
+        ] {
+            let scrub =
+                super::super::secrets::Scrubber::new(&[("API_KEY".to_string(), value.clone())])
+                    .redacting("$TMPDIR", std::slice::from_ref(&spelling));
+            assert!(!scrub.is_empty(), "the value is a secret: {value}");
+            assert!(scrub.contains(leak.as_bytes()), "{leak}");
+            assert!(!scrub.text(&leak).contains(&value), "{}", scrub.text(&leak));
+            // the copy-back refuses a file that carries it
+            let v = vault();
+            let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "A")]);
+            fs::write(layer.join("Reports/a.md"), &leak).unwrap();
+            let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
+            let r = finish(
+                &v.root,
+                &source,
+                &[dir("Reports")],
+                tree_changes(&layer, &b).unwrap(),
+                &|r| start.get(r).copied(),
+                &|_| Vec::new(),
+                &|bytes| scrub.contains(bytes),
+            );
+            assert!(
+                r.refused
+                    .iter()
+                    .any(|(p, why)| p == "Reports/a.md" && why == SECRET_VALUE),
+                "{value}: {}",
+                r.render()
+            );
+            assert_eq!(
+                fs::read_to_string(v.root.join("Reports/a.md")).unwrap(),
+                "a"
+            );
+        }
+        // a path spelling that is no one's secret is only redacted, and no file is refused for it
+        let plain = super::super::secrets::Scrubber::new(&[(
+            "API_KEY".to_string(),
+            "other-value".to_string(),
+        )])
+        .redacting("$TMPDIR", std::slice::from_ref(&spelling));
+        assert!(!plain.contains(spelling.as_bytes()));
+        assert_eq!(
+            plain.text(&format!("{spelling}/out.csv")),
+            "$TMPDIR/out.csv"
+        );
     }
 
     #[test]
