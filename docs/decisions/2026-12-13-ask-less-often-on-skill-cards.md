@@ -69,3 +69,18 @@ Unchanged from 2026-12-09 for the project allowance and extended to the chat all
 - [ ] A run's card shows the name and arguments first, with reads, folders, files and secrets behind a closed Details spoiler; a write's card shows its diff with no spoiler.
 - [ ] ask_user_for_secret for a secret already granted in the chat's project returns at once with no card; a mixed list's card asks only for the rest.
 - [ ] The log names a shown run card and an all-granted ask (counts, never values).
+
+## Amendments
+
+- **2026-12-19 — an explicit update request is not short-circuited (issue #79).** Point 3's
+  short-circuit applies to ordinary `ask_user_for_secret` requests only. An item marked
+  `"update": true` (or the call's `update` flag) for a secret the agent is already granted in
+  this chat's project opens the request card with an update row: Replace… only (no Grant), the
+  answer says whether it was updated ("The user updated `A`." / "The user did not update `A`.
+  Don't retry; ask the user what they want instead."), and the value is still typed in Writer's
+  entry window and confirmed by the native dialog. An update request for a name the agent is not
+  granted in this project is handled as an ordinary request (missing → Save…; stored →
+  Replace…/Grant), so the user decides whether it is granted; replacing a value goes through the
+  same `save_from_card` path and never adds a consumer or widens a grant. The rule "no card for a
+  name already granted to the agent" stands for every ordinary ask. Decided in auto mode;
+  review.
