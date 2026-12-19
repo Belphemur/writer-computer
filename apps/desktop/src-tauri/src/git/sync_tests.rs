@@ -206,6 +206,7 @@ impl Device {
             device: &self.name,
             unlocked: None,
             announce: None,
+            stamping: crate::git::merge::Stamping::TEST,
         };
         sync(&self.root, &opts)
     }

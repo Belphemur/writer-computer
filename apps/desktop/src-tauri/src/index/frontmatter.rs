@@ -61,6 +61,14 @@ pub fn split(content: &str) -> Split<'_> {
     none
 }
 
+/// `content` opens a `---` block it never closes: [`split`] reads none, but the text is not a
+/// plain body either (a caller that rewrites front matter must leave it as it is).
+pub fn is_unterminated(content: &str) -> bool {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let first = text.split('\n').next().unwrap_or("");
+    is_fence(first, false) && split(content).fm.is_none()
+}
+
 /// Byte layout of a frontmatter block, for surgical edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FmSpan {

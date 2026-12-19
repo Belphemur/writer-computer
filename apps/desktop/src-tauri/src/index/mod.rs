@@ -64,7 +64,7 @@ pub(crate) const NESTED_TAG_NOTES: &[(&str, &str)] = &[
 ];
 
 pub use build::ScanStats;
-pub(crate) use build::{ms, walk_builder_with};
+pub(crate) use build::{ms, now_ms, walk_builder_with};
 pub use fts::{fts_size_bytes, FtsMaintenance, FTS_MAX_BODY_BYTES};
 pub use paths::{cli_app_data_dir, index_db_path, vault_key, INDEX_DIR_ENV, RELEASE_IDENTIFIER};
 pub use query::*;

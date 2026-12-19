@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Git sync: when two devices changed a note's `created_at` or `updated_at`, Writer settles them itself (the later `updated_at`, the earlier `created_at`) and no longer shows them as a conflict to resolve.
 - Agent: the agent now lists, reads and writes its chat's temp storage (the `$TMPDIR` of script and skill runs) with Writer's own tools, `temp_list`, `temp_read` and `temp_write`, with no approval needed and no way to reach another chat's storage. A run's output shows the temp folder as `$TMPDIR`, never its real path. In Claude chats an image comes back as an image; in OpenCode chats a binary file comes back as its type and size.
 - Bases and properties: a date with a time now reads in your time zone everywhere. A Bases result prints it as local time with its offset (table, list, CSV, JSON, the `writer` CLI), filters and sorts compare in local time, and a value written in UTC (`...Z`) or with an offset keeps its exact moment, including in the hour a clock change repeats. `created_at` and `updated_at` show as read-only date rows when they hold a date. A date written like `2026-12-18 10:30:00 +0100` is read as a date.
 - Agent pane: a chat that is slow to start can now always be stopped and closed. Stop answers even when nothing has started yet (the message is marked "Not sent" and is never sent late), closing the chat during its start sends nothing, and a commit waiting on your signing key (for example a 1Password prompt) no longer holds every message back.
