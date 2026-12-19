@@ -584,8 +584,15 @@ fn resolve_cmd(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErr
         Err(e) => return Err(e),
     }
     let side = resolve::Take::parse(take).expect("checked above");
-    resolve::take(&root, &rel, side, &device::name(), None)
-        .map_err(|e| CliError::fail(e.to_string()))?;
+    resolve::take(
+        &root,
+        &rel,
+        side,
+        &device::name(),
+        &crate::git::merge::Stamping::system(),
+        None,
+    )
+    .map_err(|e| CliError::fail(e.to_string()))?;
     Ok(format!("resolved {rel}\n"))
 }
 
@@ -688,6 +695,7 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
             device: &dev,
             unlocked: None,
             announce: None,
+            stamping: crate::git::merge::Stamping::system(),
         },
     );
     if let Some(e) = outcome.error {

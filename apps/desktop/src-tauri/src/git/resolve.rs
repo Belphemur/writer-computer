@@ -13,7 +13,7 @@
 //! Cancel is the absence of all of it: nothing is written, the file stays conflicted.
 
 use super::conflicts::{self, Record};
-use super::merge::{self, Part, PropertyConflict, Side};
+use super::merge::{self, Part, PropertyConflict, Side, Stamping};
 use super::message::{Change, Message, Scope};
 use super::repo::{self, Repo};
 use crate::vault_ops;
@@ -107,8 +107,9 @@ fn disk_text(root: &Path, path: &str) -> Result<String> {
 }
 
 /// The view of the conflicted file at `path`. `mine` is the user's buffer when the file is open
-/// in an editor (the view must show what they see); `None` reads the file.
-pub fn open(root: &Path, path: &str, mine: Option<&str>) -> Result<View> {
+/// in an editor (the view must show what they see); `None` reads the file. `stamping` settles the
+/// two stamp keys (never offered as a choice), read once per resolution by the caller.
+pub fn open(root: &Path, path: &str, mine: Option<&str>, stamping: &Stamping) -> Result<View> {
     let root = &root.canonicalize()?;
     let repo = Repo::open(root)?.ok_or(repo::Error::NotARepo)?;
     let v = versions(root, &repo, path)?;
@@ -116,7 +117,7 @@ pub fn open(root: &Path, path: &str, mine: Option<&str>) -> Result<View> {
         Some(m) => m.to_string(),
         None => disk_text(root, path)?,
     };
-    let parts = merge::view_parts(path, &v.base, &mine, &v.theirs);
+    let parts = merge::view_parts(path, &v.base, &mine, &v.theirs, stamping);
     Ok(View {
         path: path.to_string(),
         theirs_path: v.record.theirs_path,
@@ -213,6 +214,7 @@ pub fn save(
     path: &str,
     choice: &Choice<'_>,
     device: &str,
+    stamping: &Stamping,
     announce: Option<Announce<'_>>,
 ) -> Result<()> {
     let root = &root.canonicalize()?;
@@ -225,16 +227,24 @@ pub fn save(
             .find(|(n, _)| n == name)
             .map(|(_, side)| *side)
     };
-    let result = merge::compose(path, &v.base, choice.mine, &v.theirs, &pick, choice.body)
-        .map_err(|left| {
-            Error::Undecided(
-                left.into_iter()
-                    .map(|p| p.name)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-        })?;
-    let result = with_later_edits(root, path, choice.mine, result)?;
+    let result = merge::compose(
+        path,
+        &v.base,
+        choice.mine,
+        &v.theirs,
+        &pick,
+        choice.body,
+        stamping,
+    )
+    .map_err(|left| {
+        Error::Undecided(
+            left.into_iter()
+                .map(|p| p.name)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    })?;
+    let result = with_later_edits(root, path, choice.mine, result, stamping)?;
     let final_path = choice.final_path.unwrap_or(path);
     finish(
         root,
@@ -250,7 +260,13 @@ pub fn save(
 /// The note may have changed on disk since the view opened (the editor kept saving, an agent
 /// wrote it): those edits are merged into the result (`mine_at_open` the base, the disk now and
 /// the result the two sides); when they overlap what the user resolved, nothing is written.
-fn with_later_edits(root: &Path, path: &str, mine_at_open: &str, result: String) -> Result<String> {
+fn with_later_edits(
+    root: &Path,
+    path: &str,
+    mine_at_open: &str,
+    result: String,
+    stamping: &Stamping,
+) -> Result<String> {
     let now = match disk_text(root, path) {
         Ok(t) => t,
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
@@ -264,6 +280,7 @@ fn with_later_edits(root: &Path, path: &str, mine_at_open: &str, result: String)
         Some(mine_at_open.as_bytes()),
         Some(now.as_bytes()),
         Some(result.as_bytes()),
+        stamping,
     ) {
         merge::Merged::Clean { bytes: Some(b), .. } => text(b),
         _ => Err(Error::Changed),
@@ -292,12 +309,15 @@ impl Take {
 
 /// Settles `path` by taking a whole side: a text conflict takes mine (the file as it is, or its
 /// path in a rename) or theirs (the other device's version); a binary takes mine (the conflict
-/// copy goes over the file), theirs (the copy is dropped) or both (the copy stays).
+/// copy goes over the file), theirs (the copy is dropped) or both (the copy stays). A text note
+/// keeps the side's text whole except the two stamp keys, which settle over both sides as in every
+/// merge ([`merge::take_stamped`]; `path`, mine's, says whether the note has them).
 pub fn take(
     root: &Path,
     path: &str,
     side: Take,
     device: &str,
+    stamping: &Stamping,
     announce: Option<Announce<'_>>,
 ) -> Result<()> {
     let root = &root.canonicalize()?;
@@ -307,15 +327,22 @@ pub fn take(
         return match side {
             Take::Mine => {
                 let bytes = std::fs::read(place(root, path)?.abs)?;
+                let bytes = match String::from_utf8(bytes) {
+                    Ok(mine) => merge::take_stamped(path, &mine, &v.theirs, stamping).into_bytes(),
+                    Err(e) => e.into_bytes(),
+                };
                 finish(root, &repo, &record, &bytes, path, device, announce)
             }
             Take::Theirs => {
                 let at = record.theirs_path.as_deref().unwrap_or(path).to_string();
+                // mine, when it reads: a note deleted or not text has no stamp to keep
+                let mine = disk_text(root, path).unwrap_or_default();
+                let bytes = merge::take_stamped(path, &v.theirs, &mine, stamping);
                 finish(
                     root,
                     &repo,
                     &record,
-                    v.theirs.as_bytes(),
+                    bytes.as_bytes(),
                     &at,
                     device,
                     announce,

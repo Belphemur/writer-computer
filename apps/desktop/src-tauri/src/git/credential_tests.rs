@@ -404,6 +404,7 @@ fn a_planted_token_is_absent_from_argv_details_and_logs() {
             device: "T",
             unlocked: None,
             announce: None,
+            stamping: crate::git::merge::Stamping::TEST,
         },
     );
     let err = outcome.error.expect("the remote is unreachable");

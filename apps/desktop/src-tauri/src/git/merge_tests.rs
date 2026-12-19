@@ -16,6 +16,7 @@ fn merge(path: &str, b: &str, m: &str, t: &str) -> Merged {
         Some(b.as_bytes()),
         Some(m.as_bytes()),
         Some(t.as_bytes()),
+        &Stamping::TEST,
     )
 }
 
@@ -182,12 +183,12 @@ fn json_files_fall_back_to_a_merge_per_top_level_key() {
 fn binaries_keep_theirs_at_the_path_and_mine_beside_it() {
     let (b, m, t) = (&[0u8, 1][..], &[0u8, 2][..], &[0u8, 3][..]);
     assert_eq!(
-        merge_file("a.png", Some(b), Some(m), Some(t)),
+        merge_file("a.png", Some(b), Some(m), Some(t), &Stamping::TEST),
         Merged::BinaryCopy
     );
     // only one side changed: no copy
     assert_eq!(
-        merge_file("a.png", Some(b), Some(b), Some(t)),
+        merge_file("a.png", Some(b), Some(b), Some(t), &Stamping::TEST),
         Merged::Clean {
             bytes: Some(t.to_vec()),
             note: None
@@ -219,6 +220,7 @@ fn a_delete_against_an_edit_keeps_the_edit() {
             Some(b.as_bytes()),
             mine.map(str::as_bytes),
             theirs.map(str::as_bytes),
+            &Stamping::TEST,
         );
         assert_eq!(
             m,
@@ -230,14 +232,20 @@ fn a_delete_against_an_edit_keeps_the_edit() {
     }
     // both deleted, or deleted on one side and untouched on the other
     assert_eq!(
-        merge_file("a.md", Some(b.as_bytes()), None, None),
+        merge_file("a.md", Some(b.as_bytes()), None, None, &Stamping::TEST),
         Merged::Clean {
             bytes: None,
             note: None
         }
     );
     assert_eq!(
-        merge_file("a.md", Some(b.as_bytes()), None, Some(b.as_bytes())),
+        merge_file(
+            "a.md",
+            Some(b.as_bytes()),
+            None,
+            Some(b.as_bytes()),
+            &Stamping::TEST
+        ),
         Merged::Clean {
             bytes: None,
             note: None
@@ -248,11 +256,23 @@ fn a_delete_against_an_edit_keeps_the_edit() {
 #[test]
 fn two_new_files_with_different_text_conflict_and_equal_ones_do_not() {
     assert!(matches!(
-        merge_file("n.md", None, Some(b"mine\n"), Some(b"theirs\n")),
+        merge_file(
+            "n.md",
+            None,
+            Some(b"mine\n"),
+            Some(b"theirs\n"),
+            &Stamping::TEST
+        ),
         Merged::Conflict(_)
     ));
     assert_eq!(
-        clean(&merge_file("n.md", None, Some(b"same\n"), Some(b"same\n"))),
+        clean(&merge_file(
+            "n.md",
+            None,
+            Some(b"same\n"),
+            Some(b"same\n"),
+            &Stamping::TEST
+        )),
         "same\n"
     );
 }
@@ -275,20 +295,17 @@ fn a_conflict_never_comes_with_text_that_has_markers() {
 // ---- the two stamp keys (ADR 2026-12-18, phase 2) -----------------------------------------------
 
 /// This device's clock in the stamp tests: 2026-12-18T12:00:00Z, in UTC.
-const NOW: Stamping = Stamping {
-    zone: Some(Zone::UTC),
-    now_ms: 1_797_595_200_000,
-};
+const NOW: Stamping = Stamping::TEST;
 
 const STAMPED: &str = "---\nstatus: draft\ncreated_at: 2026-12-01T09:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\nl1\nl2\nl3\nl4\nl5\n";
 
 fn stamped(path: &str, b: &str, m: &str, t: &str) -> Merged {
-    merge_file_stamping(
+    merge_file(
         path,
         Some(b.as_bytes()),
         Some(m.as_bytes()),
         Some(t.as_bytes()),
-        Some(&NOW),
+        &NOW,
     )
 }
 
@@ -480,12 +497,12 @@ fn a_date_only_value_is_read_in_the_zone_against_an_instant() {
     assert!(out.contains("updated_at: 2026-12-12"), "{out}");
     // with no zone to read a date in, it has no instant: the instant wins, never a UTC guess
     let no_zone = Stamping { zone: None, ..NOW };
-    let out = clean(&merge_file_stamping(
+    let out = clean(&merge_file(
         "n.md",
         Some(STAMPED.as_bytes()),
         Some(later_date.as_bytes()),
         Some(instant.as_bytes()),
-        Some(&no_zone),
+        &no_zone,
     ));
     assert!(out.contains("updated_at: 2026-12-11T09:00:00Z"), "{out}");
 }
@@ -541,12 +558,12 @@ fn a_note_that_carries_no_stamp_keeps_today_s_conflict() {
     let m = with(STAMPED, "2026-12-10T09", "2026-12-11T09");
     let t = with(STAMPED, "2026-12-10T09", "2026-12-12T09");
     for path in ["Drawing.excalidraw.md", ".agents/skills/x.md", "n.base"] {
-        let merged = merge_file_stamping(
+        let merged = merge_file(
             path,
             Some(STAMPED.as_bytes()),
             Some(m.as_bytes()),
             Some(t.as_bytes()),
-            None,
+            &NOW,
         );
         match (path, merged) {
             ("n.base", Merged::Conflict(_)) => {}
@@ -563,15 +580,9 @@ fn a_note_that_carries_no_stamp_keeps_today_s_conflict() {
             (p, other) => panic!("{p}: {other:?}"),
         }
     }
-    // the public entry decides by the path itself: an excalidraw note still conflicts
-    assert!(matches!(
-        merge("Drawing.excalidraw.md", STAMPED, &m, &t),
-        Merged::Conflict(_)
-    ));
-    assert!(matches!(
-        merge("n.md", STAMPED, &m, &t),
-        Merged::Clean { .. }
-    ));
+    // the same texts at an eligible path settle cleanly: the path alone makes the difference
+    let out = clean(&stamped("n.md", STAMPED, &m, &t));
+    assert!(out.contains("updated_at: 2026-12-12T09:00:00Z"), "{out}");
 }
 
 #[test]
@@ -598,4 +609,182 @@ fn another_property_changed_on_both_sides_is_still_a_conflict() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// The two keys' lines of a note.
+fn key_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.starts_with("created_at:") || l.starts_with("updated_at:"))
+        .collect()
+}
+
+#[test]
+fn the_keys_settle_the_same_whichever_side_is_mine_except_in_a_tie() {
+    let edit = |key: &str, value: &str| {
+        let old = if key == "created_at" {
+            "2026-12-01T09:00:00Z"
+        } else {
+            "2026-12-10T09:00:00Z"
+        };
+        with(STAMPED, old, value)
+    };
+    let without = |key: &str| {
+        STAMPED
+            .lines()
+            .filter(|l| !l.starts_with(key))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    // (name, side one, side two): both ways round, the keys are the same
+    let cases = [
+        (
+            "both change updated_at",
+            edit("updated_at", "2026-12-11T09:00:00Z"),
+            edit("updated_at", "2026-12-12T09:00:00Z"),
+        ),
+        (
+            "both change created_at",
+            edit("created_at", "2026-11-20T09:00:00Z"),
+            edit("created_at", "2026-11-25T09:00:00Z"),
+        ),
+        (
+            "one value does not read",
+            edit("updated_at", "later"),
+            edit("updated_at", "2026-12-12T09:00:00Z"),
+        ),
+        (
+            "one value is a day ahead",
+            edit("updated_at", "2026-12-30T09:00:00Z"),
+            edit("updated_at", "2026-12-12T09:00:00Z"),
+        ),
+        (
+            "one side removed it, the other changed it",
+            without("updated_at"),
+            edit("updated_at", "2026-12-12T09:00:00Z"),
+        ),
+        (
+            "one side moved it back",
+            edit("updated_at", "2026-12-05T09:00:00Z"),
+            edit("updated_at", "2026-12-12T09:00:00Z"),
+        ),
+    ];
+    for (name, one, two) in &cases {
+        let keys = |m: &str, t: &str| key_lines(&clean(&stamped("n.md", STAMPED, m, t))).join("|");
+        assert_eq!(keys(one, two), keys(two, one), "{name}");
+    }
+    // the documented asymmetries keep this device's value: the same instant spelled two ways, and
+    // two values that neither read
+    let (z, off) = (
+        edit("updated_at", "2026-12-12T09:00:00Z"),
+        edit("updated_at", "2026-12-12T10:00:00+01:00"),
+    );
+    let kept = |m: &str, t: &str| key_lines(&clean(&stamped("n.md", STAMPED, m, t))).join("|");
+    assert!(kept(&z, &off).contains("2026-12-12T09:00:00Z"));
+    assert!(kept(&off, &z).contains("2026-12-12T10:00:00+01:00"));
+    let (a, b) = (edit("updated_at", "soon"), edit("updated_at", "later"));
+    assert!(kept(&a, &b).contains("soon"));
+    assert!(kept(&b, &a).contains("later"));
+}
+
+#[test]
+fn a_crlf_front_matter_still_parses_and_each_entry_keeps_its_line_endings() {
+    let crlf = STAMPED.replace('\n', "\r\n");
+    let m = with(STAMPED, "2026-12-10T09", "2026-12-11T09");
+    let t = with(&crlf, "2026-12-10T09", "2026-12-12T09");
+    // the base is the side that was LF; theirs was rewritten with CRLF and changed the key
+    let out = clean(&stamped("n.md", STAMPED, &m, &t));
+    let props = patch::read_properties(&out).expect("the merged front matter parses");
+    let at = |k: &str| props.iter().find(|p| p.name == k).map(|p| p.value.clone());
+    assert_eq!(
+        at("updated_at").and_then(|v| v.as_str().map(str::to_string)),
+        Some("2026-12-12T09:00:00Z".to_string()),
+        "{out:?}"
+    );
+    assert_eq!(out.matches("updated_at").count(), 1, "{out:?}");
+    assert!(
+        out.contains("updated_at: 2026-12-12T09:00:00Z\r\n"),
+        "{out:?}"
+    );
+    // and the other way round: mine is the CRLF one
+    let out = clean(&stamped("n.md", STAMPED, &t, &m));
+    patch::read_properties(&out).expect("the merged front matter parses");
+    assert!(
+        out.contains("updated_at: 2026-12-12T09:00:00Z\r\n"),
+        "{out:?}"
+    );
+    // a note that is CRLF on all three sides stays CRLF, entry by entry
+    let (m, t) = (
+        crlf.replace("2026-12-10T09", "2026-12-11T09"),
+        crlf.replace("2026-12-10T09", "2026-12-12T09"),
+    );
+    let out = clean(&stamped("n.md", &crlf, &m, &t));
+    patch::read_properties(&out).expect("the merged front matter parses");
+    assert_eq!(out, t, "{out:?}");
+}
+
+#[test]
+fn taking_a_side_keeps_its_text_and_settles_the_two_keys_by_the_rule() {
+    let theirs_later = with(
+        &with(STAMPED, "2026-12-10T09", "2026-12-14T09"),
+        "2026-12-01T09",
+        "2026-11-25T09",
+    );
+    let mine_earlier = with(
+        &with(STAMPED, "2026-12-10T09", "2026-12-12T09"),
+        "2026-12-01T09",
+        "2026-11-20T09",
+    );
+    let mine = with(&mine_earlier, "l3", "mine");
+    let theirs = with(&theirs_later, "l3", "theirs");
+    // take theirs: its text, with mine's earlier created_at and its own later updated_at
+    let out = take_stamped("n.md", &theirs, &mine, &NOW);
+    assert_eq!(
+        key_lines(&out),
+        [
+            "created_at: 2026-11-20T09:00:00Z",
+            "updated_at: 2026-12-14T09:00:00Z"
+        ]
+    );
+    assert!(out.contains("theirs") && !out.contains("mine"), "{out}");
+    // take mine: its text, with theirs' later updated_at and its own earlier created_at
+    let out = take_stamped("n.md", &mine, &theirs, &NOW);
+    assert_eq!(
+        key_lines(&out),
+        [
+            "created_at: 2026-11-20T09:00:00Z",
+            "updated_at: 2026-12-14T09:00:00Z"
+        ]
+    );
+    assert!(out.contains("mine") && !out.contains("theirs"), "{out}");
+    // a tie, or a value that does not read, keeps the taken side's
+    assert_eq!(take_stamped("n.md", &mine, &mine, &NOW), mine);
+    let unreadable = with(
+        &theirs,
+        "updated_at: 2026-12-14T09:00:00Z",
+        "updated_at: later",
+    );
+    assert!(
+        take_stamped("n.md", &mine, &unreadable, &NOW).contains("updated_at: 2026-12-12T09:00:00Z")
+    );
+    // a note that carries no stamp is taken byte for byte
+    for path in ["Drawing.excalidraw.md", ".agents/skills/x.md"] {
+        assert_eq!(take_stamped(path, &theirs, &mine, &NOW), theirs, "{path}");
+    }
+    // a side without front matter takes the other's keys with the other's fences
+    let bare = "just text\n";
+    let out = take_stamped("n.md", bare, &theirs, &NOW);
+    assert_eq!(
+        key_lines(&out),
+        [
+            "created_at: 2026-11-25T09:00:00Z",
+            "updated_at: 2026-12-14T09:00:00Z"
+        ]
+    );
+    assert!(
+        out.starts_with("---\n") && out.ends_with("just text\n"),
+        "{out}"
+    );
+    // and one without the other's stamp loses nothing
+    assert_eq!(take_stamped("n.md", &theirs, bare, &NOW), theirs);
 }

@@ -35,7 +35,7 @@
 
 use super::conflicts::{self, Record};
 use super::lfs::{self, Pointer};
-use super::merge::{conflict_copy_name, merge_file, Merged, Note};
+use super::merge::{conflict_copy_name, merge_file, Merged, Note, Stamping};
 use super::plugin_scan::{self, Held};
 use super::renames::Similar;
 use super::repo::{self, Entry, Mode, Repo, TreeChange, TreeEdit};
@@ -69,6 +69,9 @@ pub struct Options<'a> {
     /// Called with the vault-relative files about to be written in the working tree, before they
     /// are (the app tells the open editors, which claim the watcher's events for them).
     pub announce: Option<Announce<'a>>,
+    /// The zone and clock the merges settle `created_at` and `updated_at` with, read once for the
+    /// sync ([`Stamping::system`]; tests give a fixed one).
+    pub stamping: Stamping,
 }
 
 /// See [`Options::unlocked`].
@@ -214,6 +217,16 @@ pub fn recover(
     announce: Option<Announce<'_>>,
     device: &str,
 ) -> Result<Option<Report>, Error> {
+    recover_with(root, announce, device, &Stamping::system())
+}
+
+/// [`recover`] settling the stamp keys with `stamping` (the sync's, read once).
+fn recover_with(
+    root: &Path,
+    announce: Option<Announce<'_>>,
+    device: &str,
+    stamping: &Stamping,
+) -> Result<Option<Report>, Error> {
     let Some(p) = read_progress(root) else {
         return Ok(None);
     };
@@ -228,7 +241,7 @@ pub fn recover(
         let skip: BTreeSet<String> = p.skip.iter().cloned().collect();
         let changes = repo.tree_changes(p.old_head.as_deref(), Some(&p.new_head))?;
         tell(announce, &changes, &skip);
-        follow_worktree(&repo, root, &changes, &skip, device, &mut report)?;
+        follow_worktree(&repo, root, &changes, &skip, device, stamping, &mut report)?;
         repo.refresh_index(&report.written)?;
         record_conflicts(root, &report, Seen::default())?;
     }
@@ -280,6 +293,7 @@ fn follow_worktree(
     changes: &[TreeChange],
     skip: &BTreeSet<String>,
     device: &str,
+    stamping: &Stamping,
     report: &mut Report,
 ) -> Result<(), Error> {
     // a file already in conflict keeps the user's version until the merge view settles it
@@ -327,6 +341,7 @@ fn follow_worktree(
                 before.as_deref(),
                 disk.as_deref(),
                 after.as_deref(),
+                stamping,
             ) {
                 Merged::Clean { bytes, note } => {
                     if note == Some(Note::DeleteEdit) {
@@ -472,6 +487,7 @@ struct Replay<'a> {
     root: &'a Path,
     onto: Option<&'a str>,
     device: &'a str,
+    stamping: &'a Stamping,
     edits: BTreeMap<String, Option<Entry>>,
     /// Files the other side renamed, `old -> new`.
     remote_moves: BTreeMap<String, String>,
@@ -544,7 +560,13 @@ impl Replay<'_> {
             self.blob_of(&s.after)?,
             self.blob_of(&s.theirs)?,
         );
-        match merge_file(s.mine_path, b.as_deref(), m.as_deref(), t.as_deref()) {
+        match merge_file(
+            s.mine_path,
+            b.as_deref(),
+            m.as_deref(),
+            t.as_deref(),
+            self.stamping,
+        ) {
             Merged::Clean {
                 bytes: merged,
                 note,
@@ -718,6 +740,7 @@ fn replay(
     onto: Option<&str>,
     local: &[String],
     device: &str,
+    stamping: &Stamping,
 ) -> Result<Replayed, Error> {
     let read = |e: &Entry| repo.blob(&e.id).ok();
     // what the other side renamed since the first local commit's parent: only what its commits
@@ -745,6 +768,7 @@ fn replay(
         root,
         onto,
         device,
+        stamping,
         edits: BTreeMap::new(),
         remote_moves,
         alias: BTreeMap::new(),
@@ -881,6 +905,7 @@ pub fn record_editor_conflict(
     rel: &str,
     base: &str,
     mine: &str,
+    stamping: &Stamping,
 ) -> Result<Record, Error> {
     let root = &root.canonicalize()?;
     let at = vault_ops::confine_with(root, rel, PROTECTED).map_err(vault_error)?;
@@ -898,6 +923,7 @@ pub fn record_editor_conflict(
         Some(base.as_bytes()),
         Some(mine.as_bytes()),
         theirs.as_deref(),
+        stamping,
     ) {
         Merged::Conflict(c) => c,
         _ => super::merge::Conflict::default(),
@@ -1078,6 +1104,7 @@ fn adopt(
     new: &str,
     skip: &BTreeSet<String>,
     device: &str,
+    stamping: &Stamping,
     report: &mut Report,
     announce: Option<Announce<'_>>,
 ) -> Result<(), Error> {
@@ -1097,7 +1124,7 @@ fn adopt(
     tests::hooks::after_move_head(root)?;
     let changes = repo.tree_changes(old, Some(new))?;
     tell(announce, &changes, skip);
-    follow_worktree(repo, root, &changes, skip, device, report)?;
+    follow_worktree(repo, root, &changes, skip, device, stamping, report)?;
     repo.refresh_index(&report.written)?;
     clear_progress(root)?;
     Ok(())
@@ -1128,7 +1155,7 @@ fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error
     if let Some(op) = super::operation(root) {
         return Err(Error::Operation(op.label().into()));
     }
-    if let Some(r) = recover(root, opts.announce, opts.device)? {
+    if let Some(r) = recover_with(root, opts.announce, opts.device, &opts.stamping)? {
         report.written.extend(r.written);
         report.refused.extend(r.refused);
     }
@@ -1205,6 +1232,7 @@ fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error
                         r,
                         &BTreeSet::new(),
                         opts.device,
+                        &opts.stamping,
                         report,
                         opts.announce,
                     )?;
@@ -1218,6 +1246,7 @@ fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error
                         remote.as_deref(),
                         &oldest_first,
                         opts.device,
+                        &opts.stamping,
                     )?;
                     report.pulled += behind;
                     report.conflicts.extend(replayed.conflicts);
@@ -1240,6 +1269,7 @@ fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error
                             new,
                             &replayed.skip,
                             opts.device,
+                            &opts.stamping,
                             report,
                             opts.announce,
                         )?;

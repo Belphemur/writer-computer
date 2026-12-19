@@ -19,7 +19,7 @@ use crate::bases::datetime::{self, DateParts};
 use crate::code_files;
 use crate::index::frontmatter::fm_span;
 use crate::index::note::content_hash;
-use crate::index::patch::{self, PatchError};
+use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::local_time::Zone;
 
 /// The property holding the instant a note was created.
@@ -73,6 +73,10 @@ fn has_suffix_ci(name: &str, suffix: &str) -> bool {
 /// anything under `.agents/`, `.claude/`, `.obsidian/`, `.git/` or `.writer/` at the vault root,
 /// other than `.writer/memory/` and the notes of `.writer/chats/`.
 pub fn eligible(rel_path: &str) -> bool {
+    debug_assert!(
+        !rel_path.starts_with('/'),
+        "eligible takes a vault-relative path"
+    );
     if !has_suffix_ci(rel_path, ".md") || has_suffix_ci(rel_path, ".excalidraw.md") {
         return false;
     }
@@ -105,6 +109,24 @@ pub fn parse_stored(value: &str, zone: Option<Zone>) -> Option<i64> {
         Some(off) => Some(wall_ms - off as i64 * datetime::MS_PER_MINUTE),
         None => zone.map(|z| z.utc_of_local_ms(wall_ms)),
     }
+}
+
+/// The instant of the stamp key `key` among a note's `props`: `None` when it is absent, not a
+/// stored time or (a zone-less value, no `zone`) without an instant. The one reader of a stamp
+/// key's value: the index ([`facts`]) and the Git merge both read through it.
+pub fn instant_of(props: &[NoteProperty], key: &str, zone: Option<Zone>) -> Option<i64> {
+    let p = props.iter().find(|p| p.name == key)?;
+    parse_stored(p.value.as_str()?, zone)
+}
+
+/// How far ahead of the device's clock a stored instant may be before it is a broken clock's
+/// (ADR section 2): such a value never wins against one that reads.
+pub const MAX_AHEAD_MS: i64 = datetime::MS_PER_DAY;
+
+/// Is the stored instant `at` plausible against this device's clock `now_ms` (not more than
+/// [`MAX_AHEAD_MS`] ahead of it)?
+pub fn plausible(at: i64, now_ms: i64) -> bool {
+    at <= now_ms + MAX_AHEAD_MS
 }
 
 /// What the index keeps of a note's two keys (`files.created_at`, `files.updated_at`,
@@ -141,14 +163,10 @@ pub fn facts(rel_path: &str, text: &str, zone: Option<Zone>) -> Facts {
     let Ok(props) = patch::read_properties(text) else {
         return Facts::default();
     };
-    let instant = |key: &str| {
-        let p = props.iter().find(|p| p.name == key)?;
-        parse_stored(p.value.as_str()?, zone)
-    };
     let has_key = props.iter().any(|p| is_stamp_key(&p.name));
     Facts {
-        created_at: instant(CREATED_AT),
-        updated_at: instant(UPDATED_AT),
+        created_at: instant_of(&props, CREATED_AT, zone),
+        updated_at: instant_of(&props, UPDATED_AT, zone),
         stamp_hash: stamp_text(text, has_key).map(|t| content_hash(t.as_bytes())),
     }
 }
@@ -526,5 +544,35 @@ mod tests {
             .collect();
         assert_eq!(keys, KEYS);
         assert!(is_stamp_key(CREATED_AT) && is_stamp_key(UPDATED_AT) && !is_stamp_key("updated"));
+    }
+
+    #[test]
+    fn the_one_reader_gives_a_keys_instant_and_nothing_for_what_does_not_read() {
+        let props = |text: &str| patch::read_properties(text).unwrap();
+        let p = props("---\ncreated_at: 2026-12-18T09:00:00Z\nupdated_at: soon\n---\n");
+        assert_eq!(
+            instant_of(&p, CREATED_AT, None),
+            Some(utc(2026, 12, 18, 9, 0, 0))
+        );
+        assert_eq!(instant_of(&p, UPDATED_AT, None), None);
+        assert_eq!(instant_of(&p, "other", None), None);
+        let p = props("---\ncreated_at: 2026-12-18T09:00:00\n---\n");
+        assert_eq!(instant_of(&p, CREATED_AT, None), None);
+        assert!(instant_of(&p, CREATED_AT, Some(PARIS)).is_some());
+    }
+
+    #[test]
+    fn a_stored_instant_a_day_ahead_of_the_clock_is_a_broken_clocks() {
+        let now = utc(2026, 12, 18, 12, 0, 0);
+        assert!(plausible(now, now));
+        assert!(plausible(now + MAX_AHEAD_MS, now));
+        assert!(!plausible(now + MAX_AHEAD_MS + 1, now));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "vault-relative")]
+    fn an_absolute_path_is_refused_not_guessed() {
+        eligible("/vault/.agents/skills/x.md");
     }
 }

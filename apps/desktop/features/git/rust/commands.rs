@@ -1088,27 +1088,55 @@ pub struct MergedText {
 /// body by lines): how an open note takes a fetched change without losing what the user typed.
 #[tauri::command]
 pub async fn git_merge_text<R: Runtime>(
-    _app: tauri::AppHandle<R>,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
     path: String,
     base: String,
     mine: String,
     theirs: String,
 ) -> Result<MergedText, AppError> {
+    let label = webview.label().to_string();
     blocking(move || {
-        let merged = git::merge::merge_file(
+        let root = window_root(&app, &label)?;
+        merged_text(
+            &root,
             &path,
-            Some(base.as_bytes()),
-            Some(mine.as_bytes()),
-            Some(theirs.as_bytes()),
-        );
-        Ok(MergedText {
-            text: match merged {
-                git::merge::Merged::Clean { bytes: Some(b), .. } => String::from_utf8(b).ok(),
-                _ => None,
-            },
-        })
+            &base,
+            &mine,
+            &theirs,
+            &git::merge::Stamping::system(),
+        )
     })
     .await
+}
+
+/// The merge under [`git_merge_text`]. `path` (the editor sends an absolute one) is confined to
+/// the vault like every conflict path and the merge sees the vault-relative one: whether a note
+/// carries the two stamp keys depends on where it lives.
+pub(super) fn merged_text(
+    root: &std::path::Path,
+    path: &str,
+    base: &str,
+    mine: &str,
+    theirs: &str,
+    stamping: &git::merge::Stamping,
+) -> Result<MergedText, AppError> {
+    let rel = vault_ops::confine(root, path)
+        .map_err(|e| AppError::Refused(e.to_string()))?
+        .rel;
+    let merged = git::merge::merge_file(
+        &rel,
+        Some(base.as_bytes()),
+        Some(mine.as_bytes()),
+        Some(theirs.as_bytes()),
+        stamping,
+    );
+    Ok(MergedText {
+        text: match merged {
+            git::merge::Merged::Clean { bytes: Some(b), .. } => String::from_utf8(b).ok(),
+            _ => None,
+        },
+    })
 }
 
 // ---- the merge view ----------------------------------------------------------------------------
@@ -1199,7 +1227,13 @@ pub async fn git_conflict_open<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         let (root, rel) = conflict_target(&app, &label, &path)?;
-        let v = resolve::open(&root, &rel, mine.as_deref()).map_err(resolve_refused)?;
+        let v = resolve::open(
+            &root,
+            &rel,
+            mine.as_deref(),
+            &git::merge::Stamping::system(),
+        )
+        .map_err(resolve_refused)?;
         Ok(ConflictViewRow {
             path: v.path,
             theirs_path: v.theirs_path,
@@ -1313,6 +1347,7 @@ pub async fn git_conflict_save<R: Runtime>(
                     final_path: final_path.as_deref(),
                 },
                 &device::name(),
+                &git::merge::Stamping::system(),
                 Some(announce),
             )
         })
@@ -1334,7 +1369,14 @@ pub async fn git_conflict_take<R: Runtime>(
         let side = Take::parse(&side)
             .ok_or_else(|| AppError::Refused("Choose mine, theirs or both".into()))?;
         resolving(&app, &label, &root, |announce| {
-            resolve::take(&root, &rel, side, &device::name(), Some(announce))
+            resolve::take(
+                &root,
+                &rel,
+                side,
+                &device::name(),
+                &git::merge::Stamping::system(),
+                Some(announce),
+            )
         })
     })
     .await
@@ -1359,7 +1401,13 @@ pub async fn git_conflict_record<R: Runtime>(
         let _busy = v.as_ref().map(|v| v.busy_guard());
         let lock = v.as_ref().map(|v| v.write_lock(&root));
         let _write = lock.as_ref().map(|l| l.lock());
-        git::sync::record_editor_conflict(&root, &rel, &base, &mine)
+        git::sync::record_editor_conflict(
+            &root,
+            &rel,
+            &base,
+            &mine,
+            &git::merge::Stamping::system(),
+        )
             .map_err(|e| AppError::Refused(super::sync::failure_line(&e)))?;
         log::info!(target: "git", "git: an open note kept its text over a synced change (conflict)");
         let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());

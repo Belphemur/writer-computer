@@ -252,7 +252,8 @@ fn undecided(_: &str) -> Option<Side> {
 }
 
 /// What settles the two stamp keys of a note: the zone a zone-less value is read in and the clock.
-/// Injected, so the merge stays pure; [`Stamping::for_path`] is the one place that reads the system.
+/// Injected into every merge, so the merge stays pure; [`Stamping::system`] is the one place that
+/// reads the system, once per sync or per resolution.
 #[derive(Debug, Clone, Copy)]
 pub struct Stamping {
     /// The device's zone (`None` when the system's could not be read: a zone-less value then has
@@ -263,32 +264,45 @@ pub struct Stamping {
 }
 
 impl Stamping {
-    /// The system's zone and clock, for a note of the vault the stamp keys apply to; `None` for any
-    /// other file, whose keys are ordinary properties.
-    fn for_path(path: &str) -> Option<Stamping> {
-        note_stamp::eligible(path).then(|| Stamping {
-            zone: Zone::system().ok(),
-            now_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64),
-        })
+    /// The system's zone and clock. An unreadable zone is logged once per process (no path, no
+    /// value) and leaves `zone` empty.
+    pub fn system() -> Stamping {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let zone = Zone::system()
+            .inspect_err(|_| {
+                WARNED.call_once(|| {
+                    log::warn!("the system time zone is unreadable: zone-less stamps do not read")
+                });
+            })
+            .ok();
+        Stamping {
+            zone,
+            now_ms: crate::index::now_ms(),
+        }
+    }
+
+    /// A fixed zone and clock for tests: UTC, 2026-12-18T12:00:00Z. Tests never read the system's.
+    #[cfg(test)]
+    pub(crate) const TEST: Stamping = Stamping {
+        zone: Some(Zone::UTC),
+        now_ms: 1_797_595_200_000,
+    };
+
+    /// `self` for a note of the vault the stamp keys apply to; `None` for any other file, whose
+    /// keys are ordinary properties. `path` is vault-relative.
+    fn for_path(&self, path: &str) -> Option<&Stamping> {
+        note_stamp::eligible(path).then_some(self)
     }
 
     /// The instant a side's entry (`key: value` as written) stands for. `None` when the side has
     /// no such entry, holds the key twice, the value is not a stored time
-    /// ([`note_stamp::parse_stored`], the one parser) or is more than a day ahead of this clock
+    /// ([`note_stamp::instant_of`], the one reader) or is [`note_stamp::plausible`] no more
     /// (a broken clock's value, ADR section 2: it loses to the other side).
     fn instant(&self, key: &str, entry: Option<&str>) -> Option<i64> {
         let entry = with_newline(entry?.to_string());
         let props = patch::read_properties(&format!("---\n{entry}---\n")).ok()?;
-        let value = props
-            .iter()
-            .find(|p| p.name == key)?
-            .value
-            .as_str()?
-            .to_string();
-        let at = note_stamp::parse_stored(&value, self.zone)?;
-        (at <= self.now_ms + crate::bases::datetime::MS_PER_DAY).then_some(at)
+        note_stamp::instant_of(&props, key, self.zone)
+            .filter(|&at| note_stamp::plausible(at, self.now_ms))
     }
 
     /// The side that holds the value of `key` after a merge in which both sides changed it (or one
@@ -347,6 +361,16 @@ fn with_newline(mut s: String) -> String {
     s
 }
 
+/// A side's entry of `key` as far as it can be read: `None` when the side holds the key twice (it
+/// has no one value).
+fn readable<'a>(
+    spans: &[(String, std::ops::Range<usize>)],
+    key: &str,
+    entry: Option<&'a str>,
+) -> Option<&'a str> {
+    entry.filter(|_| spans.iter().filter(|(k, _)| k == key).count() <= 1)
+}
+
 /// The merged front matter text (between the fences), or the properties that conflict.
 fn merge_properties(
     base: &str,
@@ -377,12 +401,14 @@ fn merge_properties(
     // who settles a property both sides changed differently: the stamp rule for the two stamp keys
     // (a side that holds the key twice has no value to read), else the user's pick
     let settled = |key: &str, m: Option<&&str>, t: Option<&&str>| {
-        let once = |spans: &[(String, std::ops::Range<usize>)]| {
-            spans.iter().filter(|(k, _)| k == key).count() <= 1
-        };
-        let (m, t) = (m.filter(|_| once(&sm)), t.filter(|_| once(&st)));
         stamping
-            .and_then(|s| s.side(key, m.copied(), t.copied()))
+            .and_then(|s| {
+                s.side(
+                    key,
+                    readable(&sm, key, m.copied()),
+                    readable(&st, key, t.copied()),
+                )
+            })
             .or_else(|| picks(key))
     };
     let mut emitted = std::collections::BTreeSet::new();
@@ -550,7 +576,13 @@ pub fn is_markdown(path: &str) -> bool {
 }
 
 /// The pieces of the merge of `mine` and `theirs` over `base`, conflicts included.
-pub fn view_parts(path: &str, base: &str, mine: &str, theirs: &str) -> ViewParts {
+pub fn view_parts(
+    path: &str,
+    base: &str,
+    mine: &str,
+    theirs: &str,
+    stamping: &Stamping,
+) -> ViewParts {
     if is_markdown(path) {
         let (fb, fm, ft) = (split_note(base), split_note(mine), split_note(theirs));
         let body = merge_text(
@@ -558,7 +590,7 @@ pub fn view_parts(path: &str, base: &str, mine: &str, theirs: &str) -> ViewParts
             &body_of(mine, &fm),
             &body_of(theirs, &ft),
         );
-        let properties = merge_front(&fb, &fm, &ft, &undecided, Stamping::for_path(path).as_ref())
+        let properties = merge_front(&fb, &fm, &ft, &undecided, stamping.for_path(path))
             .err()
             .unwrap_or_default();
         return ViewParts {
@@ -594,16 +626,66 @@ pub fn compose(
     theirs: &str,
     picks: Picks<'_>,
     body: &str,
+    stamping: &Stamping,
 ) -> Result<String, Vec<PropertyConflict>> {
     if !is_markdown(path) {
         return Ok(body.to_string());
     }
     let (fb, fm, ft) = (split_note(base), split_note(mine), split_note(theirs));
-    let stamping = Stamping::for_path(path);
     Ok(format!(
         "{}{body}",
-        merge_front(&fb, &fm, &ft, picks, stamping.as_ref())?
+        merge_front(&fb, &fm, &ft, picks, stamping.for_path(path))?
     ))
+}
+
+/// A whole side taken (the merge view's "Take mine" and "Take theirs", `writer git:resolve`):
+/// `taken` as it is, except the two stamp keys, which `stamping` settles over both sides as in
+/// every merge (the earlier `created_at`, the later `updated_at`; a value that does not read loses,
+/// a tie or no value that reads keeps `taken`'s). Only for a note `path` names
+/// ([`note_stamp::eligible`]); any other file is `taken` byte for byte.
+pub fn take_stamped(path: &str, taken: &str, other: &str, stamping: &Stamping) -> String {
+    let (Some(stamping), Some(fo)) = (stamping.for_path(path), split_note(other)) else {
+        return taken.to_string();
+    };
+    let ft = split_note(taken);
+    let t_in = ft.as_ref().map_or("", |f| f.inner);
+    let (Ok(st), Ok(so)) = (patch::entry_spans(t_in), patch::entry_spans(fo.inner)) else {
+        return taken.to_string();
+    };
+    let (et, eo) = (entries(t_in, &st), entries(fo.inner, &so));
+    // the keys the other side's entry settles: `taken` stands for mine, so a tie keeps it
+    let wins: Vec<&str> = note_stamp::KEYS
+        .into_iter()
+        .filter(|&key| {
+            let (t, o) = (et.get(key).copied(), eo.get(key).copied());
+            stamping.side(key, readable(&st, key, t), readable(&so, key, o)) == Some(Side::Theirs)
+        })
+        .collect();
+    if wins.is_empty() {
+        return taken.to_string();
+    }
+    let mut inner = String::new();
+    let (mut cursor, mut emitted) = (0, std::collections::BTreeSet::new());
+    for (key, range) in &st {
+        inner.push_str(&t_in[cursor..range.start]);
+        cursor = range.end;
+        if !wins.contains(&key.as_str()) {
+            inner.push_str(&t_in[range.clone()]);
+        } else if emitted.insert(key.as_str()) {
+            // a key `taken` holds twice gets the other's entry once
+            inner.push_str(&with_newline(eo[key.as_str()].to_string()));
+        }
+    }
+    inner.push_str(&t_in[cursor..]);
+    for key in wins.iter().filter(|k| !et.contains_key(*k)) {
+        inner = with_newline(inner);
+        inner.push_str(&with_newline(eo[key].to_string()));
+    }
+    // the fences come from `taken`, else from the other side (as in a merge)
+    match ft {
+        Some(f) => format!("{}{inner}{}{}", f.open, f.close, f.body),
+        None => format!("{}{inner}{}{taken}", fo.open, fo.close),
+    }
 }
 
 // ---- JSON ---------------------------------------------------------------------------------------
@@ -685,23 +767,15 @@ fn extension(path: &str) -> String {
 }
 
 /// Merges one file: `base` is the version both sides started from (`None`: added on both), `mine`
-/// and `theirs` the two results (`None`: deleted).
+/// and `theirs` the two results (`None`: deleted). The stamp keys of a note `path` names
+/// ([`note_stamp::eligible`]) are settled by `stamping`; in any other file they are ordinary
+/// properties. `path` is `mine`'s, vault-relative: after a rename it decides.
 pub fn merge_file(
     path: &str,
     base: Option<&[u8]>,
     mine: Option<&[u8]>,
     theirs: Option<&[u8]>,
-) -> Merged {
-    merge_file_stamping(path, base, mine, theirs, Stamping::for_path(path).as_ref())
-}
-
-/// [`merge_file`] with the stamp keys settled by `stamping` (`None`: they are ordinary properties).
-pub fn merge_file_stamping(
-    path: &str,
-    base: Option<&[u8]>,
-    mine: Option<&[u8]>,
-    theirs: Option<&[u8]>,
-    stamping: Option<&Stamping>,
+    stamping: &Stamping,
 ) -> Merged {
     let clean = |bytes: Option<&[u8]>, note| Merged::Clean {
         bytes: bytes.map(<[u8]>::to_vec),
@@ -735,7 +809,7 @@ pub fn merge_file_stamping(
         && super::ignore::has_block(m)
         && super::ignore::has_block(t);
     let text = if matches!(ext.as_str(), "md" | "markdown") {
-        merge_markdown(b, m, t, stamping)
+        merge_markdown(b, m, t, stamping.for_path(path))
     } else if attributes {
         merge_attributes(b, m, t)
     } else {
