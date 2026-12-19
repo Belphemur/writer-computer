@@ -1942,7 +1942,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (live) {
         try {
           const { client } = await ensureRuntime();
-          await client.setModel({ chatId, ...choice });
+          // A blank model of a live backend is resolved by the one resolver before the live
+          // switch too (A22), so it matches the next start: the first enabled model, skipping
+          // the switched-off models and providers. Rust never picks a model.
+          const resolved = await resolveStartModel(backendOrDefault(chat?.backendId), choice);
+          // a newer selection owns the chat's choice now: leave it alone
+          if (get().chatModels[chatId] !== choice) return;
+          await client.setModel({
+            chatId,
+            model: resolved.model,
+            effort: resolved.effort as ChatModelChoice["effort"],
+          });
         } catch (e) {
           const { message } = classifyStartError(e);
           set((s) => {

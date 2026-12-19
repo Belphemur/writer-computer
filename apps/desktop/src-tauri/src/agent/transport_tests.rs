@@ -12,9 +12,9 @@ use super::permission_update::updated_permissions;
 use super::runner::Session;
 use super::session::{AgentSessions, Sink, Timing};
 use super::transport::{
-    Close, Delivery, Ended, Inbound, LiveChange, Mapped, Message, ModelChange, Outbound,
-    PermissionReply, Phrases, Receipt, SpawnError, StartRequest, Transport, TransportInit,
-    Unanswered,
+    Close, Delivery, Ended, Inbound, LaunchConfig, LiveChange, Mapped, Message, ModelChange,
+    Outbound, PermissionReply, Phrases, Receipt, SpawnError, StartRequest, Transport,
+    TransportInit, Unanswered,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -293,6 +293,30 @@ fn settings() -> AgentSettings {
         auto_reload: true,
         memory: AgentMemory::Default,
         tier_models: Default::default(),
+    }
+}
+
+fn launch_config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
+    let mut settings = settings();
+    settings.model = model.map(str::to_string);
+    settings.effort = effort;
+    LaunchConfig {
+        program: None,
+        cli_version: None,
+        system_prompt: None,
+        routes: Default::default(),
+        add_dirs: Vec::new(),
+        agents: None,
+        cli_dir: None,
+        memory_dir: None,
+        mcp: None,
+        skills: Vec::new(),
+        user_skills: None,
+        denied_skills: Vec::new(),
+        shell_gate: None,
+        settings,
+        restart_on_config_change: false,
+        hook_answer_wait: Duration::from_secs(10),
     }
 }
 
@@ -904,6 +928,23 @@ fn what_only_a_restart_can_apply_restarts_the_connection_when_idle() {
         assert!(Instant::now() < deadline, "no restart");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_start_with_a_new_model_on_a_live_ready_session_switches_it_live() {
+    let r = Rig::new();
+    r.send("work");
+    r.fake
+        .events(vec![started(), finished(TurnFinishReason::Completed)]);
+    r.idle();
+    r.session
+        .configure(launch_config(Some("other"), Some(Effort::High)));
+    assert!(r.fake.calls().contains(&Call::Model(Some("other".into()))));
+    // a live start with the same selection sends nothing again
+    r.fake.calls.lock().clear();
+    r.session
+        .configure(launch_config(Some("other"), Some(Effort::High)));
+    assert!(!r.fake.calls().iter().any(|c| matches!(c, Call::Model(_))));
 }
 
 #[test]
