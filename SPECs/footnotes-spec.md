@@ -41,8 +41,9 @@ Beyond the table, as built:
 - A footnote label in a heading is left out of the heading's text in the outline and in anchors (`stripReferences`).
 - Known cost: the model is rebuilt from the whole tree on every edit (as callouts are). An incremental rescan is not done.
 - Insert footnote writes `[^n]` after the main selection (several ranges: the main one only). The definition goes one line below definitions that end the note, otherwise after a blank line. It is one transaction, so one undo.
+- Rendered HTML (the `marked` extension, `lib/footnotes/marked-extension.ts`): references are superscript links (`fnref-N-k`) to an entry (`fn-N`), and one `<section class="footnotes">` at the end lists the numbered entries with their back arrows. The shared sanitiser admits only `section`, the classes `footnote-ref`, `footnotes`, `footnote-backref` and the `fn-…`/`fnref-…` ids. An unresolved reference stays as written. Unused and duplicate definitions follow the ordered entries, unnumbered, marked unused/duplicate.
 
-UI text: the section title is "Footnotes", the palette command is "Insert footnote" (the Insert menu shows it as "Footnote") and a duplicate definition is marked "duplicate". No other new UI text.
+UI text: the section title is "Footnotes", the palette command is "Insert footnote" (the Insert menu shows it as "Footnote"), a duplicate definition is marked "duplicate", and in rendered HTML an unused definition is marked "unused". No other new UI text.
 
 ## Edge cases
 
@@ -77,7 +78,7 @@ The list is in the ADR's Implementation Plan. Each row of the Behaviour table th
 - `tests/footnotes-commands.test.ts`: the palette entry, its hotkey entry without a default key, the Insert menu item.
 - Rust: `index/note.rs` (`links_inside_footnotes_are_body_links`), `lint/tests.rs` (MD066 findings and the table above).
 
-Phase 2 (the `marked` extension, the sanitiser allowlist, the agent pane, the Obsidian shim) has its tests with it.
+Phase 2, done for the agent pane: `tests/footnotes-marked.test.ts` (extension output, numbering, reuse, multi-paragraph, unused and broken references), `features/agent/tests/agent-footnotes.test.tsx` (agent rendering, the sanitiser allowlist, streaming a definition in), `features/agent/tests/agent-footnotes-links.test.tsx` (footnote anchors scroll within the chat's scroller; links inside footnote text and other anchors unchanged). Still to do: the Obsidian plugin renderer's call site and the shim's tests.
 
 ## Real-window checks
 
