@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import dateVectors from "../shared/date-vectors.json";
+import dateFormatVectors from "../shared/date-format-vectors.json";
 import stampKeys from "../shared/note-stamp.json";
 import { STAMP_KEYS, isStampKey } from "../src/lib/note-timestamps";
 import {
@@ -57,52 +58,140 @@ describe("formatWallDate: a value Rust already printed on the local wall clock",
   const value = "2026-03-29T02:30:00+01:00";
 
   it("shows the wall clock as written whatever zone the webview is in", () => {
-    for (const zone of [undefined, "UTC", "America/Los_Angeles", "Asia/Tokyo", "Europe/Paris"]) {
-      expect(formatWallDate(value, NOW_, zone)).toBe("Mar 29 02:30");
-      expect(formatWallDate("2026-12-18T14:42:07-05:00", NOW_, zone)).toBe("Dec 18 14:42");
+    for (const timeZone of [
+      undefined,
+      "UTC",
+      "America/Los_Angeles",
+      "Asia/Tokyo",
+      "Europe/Paris",
+    ]) {
+      expect(formatWallDate(value, { dateFormat: "iso", now: NOW_, timeZone })).toBe("03-29 02:30");
+      expect(
+        formatWallDate("2026-12-18T14:42:07-05:00", { dateFormat: "iso", now: NOW_, timeZone }),
+      ).toBe("12-18 14:42");
     }
     // the same text read as an instant is converted: that is `formatStoredDate`'s job
-    expect(formatStoredDate(value, NOW_, "Asia/Tokyo")).toBe("Mar 29 10:30");
+    expect(formatStoredDate(value, { dateFormat: "iso", now: NOW_, timeZone: "Asia/Tokyo" })).toBe(
+      "03-29 10:30",
+    );
   });
 
   it("returns what is not a date as written", () => {
-    expect(formatWallDate("nope", NOW_)).toBe("nope");
-    expect(formatWallDate("2025-01-05", NOW_)).toBe("Jan 5, 2025");
+    expect(formatWallDate("nope", { now: NOW_ })).toBe("nope");
+    expect(formatWallDate("2025-01-05", { locale: "en-US", now: NOW_ })).toBe("Jan 5, 2025");
   });
 });
 
 describe("formatStoredDate: one absolute formatter for a stored date", () => {
-  it("shows a value with a Z or an offset in the zone asked, each instant with its own offset", () => {
-    expect(formatStoredDate("2026-12-18T19:42:07Z", NOW, NY)).toBe("Dec 18 14:42");
-    // a summer instant read in winter time and the reverse
-    expect(formatStoredDate("2026-07-01T10:00:00Z", NOW, PARIS)).toBe("Jul 1 12:00");
-    expect(formatStoredDate("2026-01-15T10:00:00Z", NOW, PARIS)).toBe("Jan 15 11:00");
-    expect(formatStoredDate("2026-12-18T14:42:07-05:00", NOW, PARIS)).toBe("Dec 18 20:42");
-    // the day can change with the zone
-    expect(formatStoredDate("2026-12-18T04:42:07+09:00", NOW, NY)).toBe("Dec 17 14:42");
-    expect(formatStoredDate("2026-12-18T19:42:07.250Z", NOW, NY)).toBe("Dec 18 14:42");
+  it("system: shows the locale's short date and time, year only outside the current year", () => {
+    const at = (value: string, locale: string, timeZone = NY) =>
+      formatStoredDate(value, { locale, now: NOW, timeZone });
+    expect(at("2026-12-18T19:42:07Z", "en-US")).toBe("Dec 18, 2:42 PM");
+    expect(at("2026-12-18T19:42:07Z", "fr-FR")).toBe("18 déc., 14:42");
+    expect(at("2026-12-18T19:42:07Z", "de-DE")).toBe("18. Dez., 14:42");
+    // the year follows when it is not the current one
+    expect(at("2025-01-05T10:00:00Z", "en-US", PARIS)).toBe("Jan 5, 2025, 11:00 AM");
+    expect(at("2025-01-05T10:00:00Z", "fr-FR", PARIS)).toBe("5 janv. 2025, 11:00");
+    expect(at("2025-01-05T10:00:00Z", "de-DE", PARIS)).toBe("5. Jan. 2025, 11:00");
+    // a date alone has no time
+    expect(at("2026-12-18", "en-US")).toBe("Dec 18");
+    expect(at("2026-12-18", "fr-FR")).toBe("18 déc.");
+    expect(at("2026-12-18", "de-DE")).toBe("18. Dez.");
+    expect(formatStoredDate("2025-01-05", { locale: "en-US", now: NOW })).toBe("Jan 5, 2025");
   });
 
-  it("shows the year only when it is not the current one", () => {
-    expect(formatStoredDate("2025-01-05T10:00:00Z", NOW, PARIS)).toBe("Jan 5, 2025 11:00");
-    expect(formatStoredDate("2025-01-05", NOW)).toBe("Jan 5, 2025");
-    expect(formatStoredDate("2026-11-20", NOW)).toBe("Nov 20");
+  it("system: converts a value with a Z or an offset to the zone asked, a zone-less value stays", () => {
+    const fmt = (value: string, timeZone?: string) =>
+      formatStoredDate(value, { locale: "en-US", now: NOW, timeZone });
+    expect(fmt("2026-12-18T19:42:07Z", NY)).toBe("Dec 18, 2:42 PM");
+    expect(fmt("2026-07-01T10:00:00Z", PARIS)).toBe("Jul 1, 12:00 PM");
+    expect(fmt("2026-01-15T10:00:00Z", PARIS)).toBe("Jan 15, 11:00 AM");
+    expect(fmt("2026-12-18T14:42:07-05:00", PARIS)).toBe("Dec 18, 8:42 PM");
+    expect(fmt("2026-12-18T04:42:07+09:00", NY)).toBe("Dec 17, 2:42 PM");
+    expect(fmt("2026-12-18T19:42:07.250Z", NY)).toBe("Dec 18, 2:42 PM");
+    // a zone-less value and a date are already local
+    expect(fmt("2026-11-20T14:30", NY)).toBe("Nov 20, 2:30 PM");
+    expect(fmt("2026-11-20 14:30:05", PARIS)).toBe("Nov 20, 2:30 PM");
+    expect(fmt("2026-11-20", NY)).toBe("Nov 20");
   });
 
-  it("shows a date, or a time with no zone, as written: it is already local", () => {
-    expect(formatStoredDate("2026-11-20", NOW, NY)).toBe("Nov 20");
-    expect(formatStoredDate("2026-11-20T14:30", NOW, NY)).toBe("Nov 20 14:30");
-    expect(formatStoredDate("2026-11-20 14:30:05", NOW, PARIS)).toBe("Nov 20 14:30");
+  it("iso: YYYY-MM-DD HH:mm with leading zeros and 24 h, no year in the current year", () => {
+    const iso = (value: string, timeZone?: string) =>
+      formatStoredDate(value, { dateFormat: "iso", now: NOW, timeZone });
+    expect(iso("2026-12-18T19:42:07Z", NY)).toBe("12-18 14:42");
+    expect(iso("2026-12-18T19:42:07Z", PARIS)).toBe("12-18 20:42");
+    expect(iso("2025-01-05T10:00:00Z", PARIS)).toBe("2025-01-05 11:00");
+    expect(iso("2026-03-05T08:05", NY)).toBe("03-05 08:05");
+    expect(iso("2026-12-18", NY)).toBe("12-18");
+    expect(iso("2025-01-05", NY)).toBe("2025-01-05");
+  });
+
+  it("custom: every vector shared with Rust's bases::datetime::format_date", () => {
+    type Vector = { input: string; format: string; output: string; zone?: string };
+    const vectors = dateFormatVectors.vectors as Vector[];
+    expect(vectors.length).toBeGreaterThan(20);
+    for (const v of vectors) {
+      const options = {
+        dateFormat: "custom",
+        pattern: v.format,
+        timeZone: v.zone ?? "UTC",
+      };
+      expect(formatStoredDate(v.input, options), `${v.input} ${v.format}`).toBe(v.output);
+      expect(formatWallDate(v.input, options), `${v.input} ${v.format} (wall)`).toBe(v.output);
+    }
+  });
+
+  it("custom: renders the setting's pattern and says for itself whether the year shows", () => {
+    const custom = (pattern: string, value = "2026-12-18T19:42:07Z") =>
+      formatStoredDate(value, { dateFormat: "custom", pattern, now: NOW, timeZone: NY });
+    expect(custom("DD/MM/YYYY HH:mm")).toBe("18/12/2026 14:42");
+    expect(custom("YYYY-MM-DD HH:mm", "2025-01-05T10:00:00Z")).toBe("2025-01-05 05:00");
+    expect(custom("DD/MM HH:mm", "2025-01-05T10:00:00Z")).toBe("05/01 05:00");
+    // the default pattern from the schema
+    expect(
+      formatStoredDate("2026-12-18T19:42:07Z", { dateFormat: "custom", now: NOW, timeZone: NY }),
+    ).toBe("2026-12-18 14:42");
+  });
+
+  it("falls back to the default pattern for an empty or invalid custom pattern", () => {
+    const fallback = (pattern: unknown) =>
+      formatStoredDate("2026-12-18T19:42:07Z", {
+        dateFormat: "custom",
+        pattern: pattern as string,
+        now: NOW,
+        timeZone: NY,
+      });
+    for (const pattern of ["", "   ", undefined, null, 42])
+      expect(fallback(pattern), String(pattern)).toBe("2026-12-18 14:42");
+  });
+
+  it("falls back to system for an unknown setting value", () => {
+    for (const dateFormat of ["bogus", "", undefined]) {
+      expect(
+        formatStoredDate("2026-12-18T19:42:07Z", {
+          dateFormat,
+          locale: "en-US",
+          now: NOW,
+          timeZone: NY,
+        }),
+        String(dateFormat),
+      ).toBe("Dec 18, 2:42 PM");
+    }
   });
 
   it("returns anything that is not a date as written", () => {
-    for (const v of ["", "yesterday", "2026-13-01", "14:30"])
-      expect(formatStoredDate(v, NOW)).toBe(v);
+    for (const v of ["", "yesterday", "2026-13-01", "14:30"]) {
+      expect(formatStoredDate(v, { now: NOW })).toBe(v);
+      expect(formatStoredDate(v, { dateFormat: "iso", now: NOW })).toBe(v);
+      expect(formatStoredDate(v, { dateFormat: "custom", pattern: "YYYY", now: NOW })).toBe(v);
+    }
   });
 
   it("never leaves the offset or the Z in what it shows", () => {
     for (const v of ["2026-12-18T19:42:07Z", "2026-12-18T14:42:07-05:00", "2026-12-18T14:42:07"]) {
-      expect(formatStoredDate(v, NOW, NY)).not.toMatch(/[Z+]|:07|-05/);
+      expect(formatStoredDate(v, { locale: "en-US", now: NOW, timeZone: NY })).not.toMatch(
+        /[Z+]|:07|-05/,
+      );
     }
   });
 });

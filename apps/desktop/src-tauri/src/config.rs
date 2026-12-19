@@ -257,7 +257,11 @@ pub struct SettingDef {
     #[serde(rename = "showWhen", default, skip_serializing_if = "Option::is_none")]
     pub show_when: Option<SettingCondition>,
     /// Display labels for an enum's options (the stored value stays the option string).
-    #[serde(rename = "optionLabels", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "optionLabels",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub option_labels: Option<HashMap<String, String>>,
     pub default: ConfigValue,
 }

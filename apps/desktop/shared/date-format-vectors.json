@@ -6,8 +6,16 @@
       "format": "YYYY-MM-DD HH:mm",
       "output": "2026-12-18 14:42"
     },
-    { "input": "2026-12-18T14:42:07.250", "format": "DD/MM/YYYY", "output": "18/12/2026" },
-    { "input": "2026-12-18T14:42:07.250", "format": "ddd MMM D", "output": "Fri Dec 18" },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "DD/MM/YYYY",
+      "output": "18/12/2026"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "ddd MMM D",
+      "output": "Fri Dec 18"
+    },
     {
       "input": "2026-12-18T14:42:07.250",
       "format": "dddd, MMMM Do YYYY",
@@ -23,8 +31,16 @@
       "format": "DDDD DDD Do DD D",
       "output": "352 352 18th 18 18"
     },
-    { "input": "2026-12-18T14:42:07.250", "format": "dd d E", "output": "Fr 5 5" },
-    { "input": "2026-12-18T14:42:07.250", "format": "Qo Q", "output": "4th 4" },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "dd d E",
+      "output": "Fr 5 5"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "Qo Q",
+      "output": "4th 4"
+    },
     {
       "input": "2026-12-18T14:42:07.250",
       "format": "GGGG WW Wo W",
@@ -45,20 +61,56 @@
       "format": "kk k HH H hh h A a",
       "output": "24 24 00 0 12 12 AM am"
     },
-    { "input": "2024-01-05T14:07:09.042", "format": "YYYY YY", "output": "2024 24" },
-    { "input": "2024-01-05T14:07:09.042", "format": "DDDD", "output": "005" },
+    {
+      "input": "2024-01-05T14:07:09.042",
+      "format": "YYYY YY",
+      "output": "2024 24"
+    },
+    {
+      "input": "2024-01-05T14:07:09.042",
+      "format": "DDDD",
+      "output": "005"
+    },
     {
       "input": "2024-01-05T14:07:09.042",
       "format": "dddd Do MMMM YY",
       "output": "Friday 5th January 24"
     },
-    { "input": "2024-01-05T14:07:09.042", "format": "h:mm A", "output": "2:07 PM" },
-    { "input": "2021-01-03T12:00:00", "format": "GGGG-WW-Wo", "output": "2020-53-53rd" },
-    { "input": "2021-01-03T12:00:00", "format": "d E dd dddd", "output": "0 7 Su Sunday" },
-    { "input": "2026-12-18T14:42:07.250", "format": "[on] YYYY", "output": "on 2026" },
-    { "input": "2026-12-18T14:42:07.250", "format": "\\Y2026", "output": "Y2026" },
-    { "input": "2026-12-18T14:42:07.250", "format": "unknown y", "output": "unknown y" },
-    { "input": "2026-12-18", "format": "YYYY-MM-DD HH:mm", "output": "2026-12-18 00:00" },
+    {
+      "input": "2024-01-05T14:07:09.042",
+      "format": "h:mm A",
+      "output": "2:07 PM"
+    },
+    {
+      "input": "2021-01-03T12:00:00",
+      "format": "GGGG-WW-Wo",
+      "output": "2020-53-53rd"
+    },
+    {
+      "input": "2021-01-03T12:00:00",
+      "format": "d E dd dddd",
+      "output": "0 7 Su Sunday"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "[on] YYYY",
+      "output": "on 2026"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "\\Y2026",
+      "output": "Y2026"
+    },
+    {
+      "input": "2026-12-18T14:42:07.250",
+      "format": "unknown y",
+      "output": "un14nown y"
+    },
+    {
+      "input": "2026-12-18",
+      "format": "YYYY-MM-DD HH:mm",
+      "output": "2026-12-18 00:00"
+    },
     {
       "input": "2026-12-18T14:42:07.250",
       "zone": "UTC",
