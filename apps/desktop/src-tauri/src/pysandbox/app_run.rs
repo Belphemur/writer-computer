@@ -355,21 +355,23 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
     })
 }
 
-/// The largest answer line the socket carries is `protocol::MAX_MESSAGE_BYTES`; the
+/// The largest answer frame the socket carries is `protocol::MAX_MESSAGE_BYTES` (1 MiB); the
 /// run's text is capped well under it, after scrubbing, so a run that happened is never reported
 /// as "too large" once its approval was spent.
 const MAX_TEXT: usize = 40 * 1024;
-/// What the whole answer line may reach once JSON has escaped the text.
-const MAX_LINE: usize = 56 * 1024;
+/// What the JSON-escaped answer object may reach: a conservative legacy bound from the old
+/// JSON-line protocol (a MessagePack frame carries the text without escaping, so it is smaller).
+const MAX_ANSWER_JSON: usize = 56 * 1024;
 
-/// The report text of a run, capped so the answer carrying it stays under the socket limit (the
-/// cap is measured on the JSON-escaped text, the longest escape form).
+/// The report text of a run, capped so the answer frame carrying it stays well under the socket
+/// limit (the bound is measured on the JSON-escaped text, the longest escape form, so it stays
+/// conservative for the MessagePack frame).
 pub fn answer_text(text: &str) -> String {
     let mut budget = MAX_TEXT;
     loop {
         let capped = cap_ends(text, budget);
         let value = serde_json::json!({ "ok": true, "text": capped });
-        if value.to_string().len() <= MAX_LINE || budget <= 1024 {
+        if value.to_string().len() <= MAX_ANSWER_JSON || budget <= 1024 {
             return capped;
         }
         // escapes (`\n`, `\u00XX`) can make a text several times longer: try a smaller one

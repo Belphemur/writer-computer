@@ -1106,7 +1106,7 @@ async fn execute(
 }
 
 /// The answer of a run that happened (`Reply::Ran`): its report capped as every run's
-/// (`app_run::answer`) and the outcome its marker line holds. The one shape, for a skill's run and
+/// (`app_run::answer_text`) and the outcome its marker line holds. The one shape, for a skill's run and
 /// for an update's script that failed.
 fn ran_answer(ok: bool, text: &str, outcome: Outcome) -> Reply {
     Reply::Ran {
@@ -3492,7 +3492,7 @@ pub(crate) mod tests {
         assert_eq!(decoded.body.map(|b| b.len()), Some(body_len));
     }
 
-    /// A multi-file `skills:write` rides as a map field (not a JSON string inside JSON) in a
+    /// A multi-file `skills:write` rides as a named map field (never double-escaped) in a
     /// length-prefixed MessagePack frame: the large texts stay raw bytes on the wire and the
     /// decoded `files` map is exactly what was sent.
     #[test]

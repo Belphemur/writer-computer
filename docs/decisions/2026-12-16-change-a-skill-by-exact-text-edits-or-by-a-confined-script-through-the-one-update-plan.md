@@ -172,3 +172,7 @@ Chosen: **A**. `skill_update` gains two optional parameters, of which one is liv
 - **A script's result is kept with its card** in the review store (and with the approval it becomes), not in a cache of its own.
 - **`apply` compares each file with what the plan read before it writes anything.** This narrows the window between the plan and the write; it is not atomic.
 - **Bounds:** a failed script brings nothing back and returns its report; the walk of the copy has an entry budget; an edit whose result would pass the file's limit is refused before it is built.
+
+### 2026-12-20: the socket frame cap
+
+The "64 KiB for one socket line on the shell route" above is historical: ADR [2026-12-20](2026-12-20-move-the-cli-to-app-socket-to-length-prefixed-messagepack-with-one-typed-command-framework.md) moved the CLI-to-app socket to length-prefixed MessagePack frames of at most 1 MiB (`ipc::protocol::MAX_MESSAGE_BYTES`), refused before allocation (`too_large`), with `files` a named map rather than a JSON string inside JSON. The 256 KiB skill-write limit (`skills_store::MAX_WRITE_CALL_BYTES`) is unchanged.
