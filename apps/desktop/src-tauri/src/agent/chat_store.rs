@@ -1232,7 +1232,7 @@ pub fn save_with(
         }
     };
     on_write.wrote(&abs);
-    vault_ops::write_text(&abs, &text)?;
+    vault_ops::write_note_at(root, &abs, &text, vault_ops::Origin::Edit)?;
     remember(root, chat_id, &abs);
     // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
     set_baseline(root, chat_id, window, body_of(&markdown));
@@ -1490,7 +1490,7 @@ fn apply_action(
         ChatAction::Pin | ChatAction::Unpin => {
             let pinned = action == ChatAction::Pin;
             on_write.wrote(&abs);
-            vault_ops::edit_note(&abs, |t| {
+            vault_ops::edit_note(root, &abs, |t| {
                 patch::set_property(t, K_PINNED, &json!(pinned), None)
             })?;
             finish(root, &abs).map(done)
@@ -1502,7 +1502,7 @@ fn apply_action(
                 Value::Null
             };
             on_write.wrote(&abs);
-            vault_ops::edit_note(&abs, |t| {
+            vault_ops::edit_note(root, &abs, |t| {
                 patch::set_property(t, K_ARCHIVED_AT, &value, None)
             })?;
             finish(root, &abs).map(done)
@@ -1528,7 +1528,7 @@ fn set_title(
         ));
     }
     on_write.wrote(abs);
-    vault_ops::edit_note(abs, |t| {
+    vault_ops::edit_note(root, abs, |t| {
         let t = patch::set_property(t, K_TITLE, &json!(title), None)?;
         if source == TitleSource::User {
             return patch::set_property(&t, K_RENAMED, &json!(true), None);
@@ -1644,7 +1644,7 @@ fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: On
                 continue;
             }
             on_write.wrote(&path);
-            let written = vault_ops::edit_note(&path, |t| {
+            let written = vault_ops::rewrite_note(root, &path, |t| {
                 patch::set_property(t, PROP_BRANCHED_FROM, &value, None)
             });
             if written.is_err() {

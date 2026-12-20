@@ -208,7 +208,7 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, label: &str, mode: Mode) -> Ran {
             device: &dev,
             unlocked: Some(&unlock),
             announce: Some(&announce),
-            stamping: crate::git::merge::Stamping::system(),
+            stamping: crate::note_stamp::Stamping::system(),
         },
     );
     runtime::emit_applying(app, label, &outcome.report.written, true);

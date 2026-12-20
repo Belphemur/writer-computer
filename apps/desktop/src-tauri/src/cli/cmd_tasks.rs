@@ -170,7 +170,7 @@ pub fn done(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError>
 /// [clear=due,priority]`: set or clear fields of one task; the line changes by those tokens only.
 pub fn edit(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let s = settings(ctx)?;
-    let (t, line) = task_target(ctx, args)?;
+    let (t, mut line) = task_target(ctx, args)?;
     // resolved before anything is written, so a bad status leaves the task alone
     let status = match args.get("status") {
         None => None,
@@ -211,6 +211,8 @@ pub fn edit(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError>
         })
         .map_err(|e| CliError::fail(e.to_string()))?;
         path = c.path;
+        // the write may have grown the note's front matter (the stamp): the task is where it is now
+        line = c.lines.first().map_or(line, |l| *l as usize);
     }
     // the status change is the feature's one write path for statuses (done dates, recurrence)
     if let Some(symbol) = status {

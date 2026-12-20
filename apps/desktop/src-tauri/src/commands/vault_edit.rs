@@ -16,6 +16,7 @@ pub(crate) fn op_err(e: VaultOpError) -> AppError {
     match e {
         VaultOpError::NotFound(m) => AppError::NotFound(m),
         VaultOpError::Invalid(m) => AppError::InvalidPath(m),
+        VaultOpError::Refused(m) => AppError::Refused(m),
         other => AppError::Io(other.to_string()),
     }
 }
@@ -66,6 +67,7 @@ pub(crate) async fn edit_vault_file<R: Runtime, T: Send + 'static>(
             &crate::commands::fs::WriteResult {
                 path: c.abs.to_string_lossy().into_owned(),
                 modified_at,
+                written: None,
             },
         );
     }

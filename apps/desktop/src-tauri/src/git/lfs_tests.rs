@@ -114,7 +114,7 @@ fn sync_with(d: &Device, _lfs: Lfs) -> sync::Outcome {
             device: &d.name,
             unlocked: None,
             announce: None,
-            stamping: crate::git::merge::Stamping::TEST,
+            stamping: crate::note_stamp::Stamping::TEST,
         },
     )
 }
@@ -481,7 +481,7 @@ fn without_git_lfs_the_push_stops_before_a_pointer_reaches_the_remote() {
             device: "A",
             unlocked: None,
             announce: None,
-            stamping: crate::git::merge::Stamping::TEST,
+            stamping: crate::note_stamp::Stamping::TEST,
         },
     );
     match o.error {
@@ -904,7 +904,7 @@ fn an_overlap_outside_the_block_is_a_normal_conflict() {
         Some(base.as_bytes()),
         Some(m.as_bytes()),
         Some(t.as_bytes()),
-        &crate::git::merge::Stamping::TEST,
+        &crate::note_stamp::Stamping::TEST,
     ) {
         super::merge::Merged::Conflict(_) => {}
         other => panic!("{other:?}"),
@@ -1045,7 +1045,7 @@ fn the_lock_is_let_go_for_a_transfer_and_a_commit_that_lands_meanwhile_is_pushed
             device: "A",
             unlocked: Some(&unlock),
             announce: None,
-            stamping: crate::git::merge::Stamping::TEST,
+            stamping: crate::note_stamp::Stamping::TEST,
         },
     );
     assert!(o.error.is_none(), "{:?}", o.error);
@@ -1133,7 +1133,7 @@ fn files_written_from_pointers_are_announced() {
             device: "B",
             unlocked: None,
             announce: Some(&announce),
-            stamping: crate::git::merge::Stamping::TEST,
+            stamping: crate::note_stamp::Stamping::TEST,
         },
     );
     assert!(o.error.is_none(), "{:?}", o.error);

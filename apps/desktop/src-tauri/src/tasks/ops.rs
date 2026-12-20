@@ -24,10 +24,15 @@ impl From<EditError> for VaultOpError {
     }
 }
 
-fn change(path: String, e: &Edited) -> Change {
+/// The change `e` made, its lines as they are on disk: `written` is the text the stamp wrote when
+/// it is not `e.text` (`vault_ops::write_note`), whose front matter it grew or created, and the
+/// lines below it moved by as many as it gained (the stamp touches nothing else).
+fn change(path: String, e: &Edited, written: Option<&str>) -> Change {
+    let newlines = |t: &str| t.matches('\n').count();
+    let shift = written.map_or(0, |w| newlines(w).saturating_sub(newlines(&e.text)));
     Change {
         path,
-        lines: e.lines.iter().map(|l| *l as u32).collect(),
+        lines: e.lines.iter().map(|l| (*l + shift) as u32).collect(),
     }
 }
 
@@ -40,10 +45,12 @@ fn edit_file(
     let c = vault_ops::confine_markdown(root, rel)?;
     let old = vault_ops::read_text(&c.abs)?;
     let e = f(&old)?;
-    if e.text != old {
-        vault_ops::write_text(&c.abs, &e.text)?;
-    }
-    Ok(change(c.rel, &e))
+    let written = if e.text != old {
+        vault_ops::write_note(root, &c.rel, &e.text, vault_ops::Origin::Edit)?
+    } else {
+        None
+    };
+    Ok(change(c.rel, &e, written.as_deref()))
 }
 
 pub fn change_status(
@@ -117,8 +124,8 @@ pub fn add(
         Err(e) => return Err(e),
     };
     let e = edit::append_task(&old, &line);
-    vault_ops::write_text(&c.abs, &e.text)?;
-    Ok(change(c.rel, &e))
+    let written = vault_ops::write_note(root, &c.rel, &e.text, vault_ops::Origin::Edit)?;
+    Ok(change(c.rel, &e, written.as_deref()))
 }
 
 #[cfg(test)]

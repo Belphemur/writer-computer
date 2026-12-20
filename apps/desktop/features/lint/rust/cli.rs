@@ -156,7 +156,7 @@ fn fix_cmd(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> 
     let options = options(ctx, args)?;
     let fixed = lint::fix(&text, &options, scope).map_err(|e| lint_failed(&t.rel, e))?;
     if fixed.text != text {
-        vault_ops::write_text(&t.abs, &fixed.text)?;
+        vault_ops::write_note(ctx.root()?, &t.rel, &fixed.text, vault_ops::Origin::Edit)?;
     }
     let left = lint::check(&fixed.text, &options)
         .map_err(|e| lint_failed(&t.rel, e))?

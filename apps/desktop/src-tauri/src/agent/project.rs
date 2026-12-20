@@ -117,7 +117,7 @@ impl From<VaultOpError> for ProjectError {
     fn from(e: VaultOpError) -> Self {
         match e {
             VaultOpError::NotFound(m) => ProjectError::NotFound(m),
-            VaultOpError::Invalid(m) => ProjectError::Invalid(m),
+            VaultOpError::Invalid(m) | VaultOpError::Refused(m) => ProjectError::Invalid(m),
             VaultOpError::Io(m) => ProjectError::Io(m),
             VaultOpError::Patch(p) => ProjectError::Invalid(p.to_string()),
         }
@@ -709,8 +709,10 @@ fn list_within(
 
 /// Write `content` to `abs` only if nothing is there (temp file + hard link: atomic, and the
 /// link fails when the destination exists). Returns whether the file was created.
-fn create_new_file(abs: &Path, content: &str) -> Res<bool> {
+fn create_new_file(root: &Path, abs: &Path, content: &str) -> Res<bool> {
     use std::io::Write;
+    // a new note of the vault is stamped as a creation (`vault_ops::new_note_text`)
+    let content = &vault_ops::new_note_text(root, abs, content);
     let dir = abs
         .parent()
         .ok_or_else(|| ProjectError::Invalid("no parent folder".into()))?;
@@ -897,10 +899,11 @@ pub fn create(root: &Path, req: &NewProjectRequest, now_ms: i64) -> Res<WriteRep
     })?;
     let project_md = render_project_md(&new_id(), &name, &description, &inclusions, now_ms)?;
     let result = (|| -> Res<()> {
-        if !create_new_file(&c.abs.join(PROJECT_FILE), &project_md)? {
+        if !create_new_file(&root, &c.abs.join(PROJECT_FILE), &project_md)? {
             return Err(ProjectError::Exists(PROJECT_FILE.into()));
         }
         create_new_file(
+            &root,
             &c.abs.join(AGENTS_FILE),
             &agents_md_content(&name, &req.instructions),
         )?;
@@ -969,7 +972,7 @@ pub fn make_with(root: &Path, rel: &str, opts: &MakeOptions, now_ms: i64) -> Res
         None => {
             let text =
                 render_project_md(&new_id(), &folder_name, &description, &inclusions, now_ms)?;
-            if create_new_file(&project_file, &text)? {
+            if create_new_file(&root, &project_file, &text)? {
                 created_project_md = true;
                 filled_keys = vec![KEY_ID.into(), KEY_NAME.into(), KEY_CREATED.into()];
             }
@@ -1000,7 +1003,7 @@ pub fn make_with(root: &Path, rel: &str, opts: &MakeOptions, now_ms: i64) -> Res
                 }
             }
             if next != text {
-                vault_ops::write_text(&project_file, &next)?;
+                vault_ops::write_note_at(&root, &project_file, &next, vault_ops::Origin::Edit)?;
             }
         }
     }
@@ -1010,6 +1013,7 @@ pub fn make_with(root: &Path, rel: &str, opts: &MakeOptions, now_ms: i64) -> Res
             .map(|d| d.info.name)
             .unwrap_or(folder_name);
         created_agents = create_new_file(
+            &root,
             &c.abs.join(AGENTS_FILE),
             &agents_md_content(&name, &opts.instructions),
         )?;
@@ -1095,7 +1099,12 @@ pub fn update(root: &Path, rel: &str, up: &ProjectUpdate, now_ms: i64) -> Res<Pr
         next = set(&next, KEY_LAST_USED, Json::from(now_ms))?;
     }
     if next != text {
-        vault_ops::write_text(&c.abs.join(PROJECT_FILE), &next)?;
+        vault_ops::write_note_at(
+            &root,
+            &c.abs.join(PROJECT_FILE),
+            &next,
+            vault_ops::Origin::Edit,
+        )?;
     }
     read(&root, &c.rel)
 }
@@ -1176,7 +1185,7 @@ fn move_project(
         ));
     }
     let project_md = from.abs.join(PROJECT_FILE);
-    vault_ops::write_text(&project_md, next)?;
+    vault_ops::write_note_at(root, &project_md, next, vault_ops::Origin::Edit)?;
     // the one move of a vault folder (`relocate`): links to the notes in it follow
     let moved = std::fs::create_dir_all(&parent_abs)
         .map_err(ProjectError::from)
@@ -1197,7 +1206,9 @@ fn move_project(
         Ok(name) if dest_parent.is_empty() => Ok(name),
         Ok(name) => Ok(format!("{dest_parent}/{name}")),
         Err(e) => {
-            if let Err(restore) = vault_ops::write_text(&project_md, original) {
+            if let Err(restore) =
+                vault_ops::write_note_at(root, &project_md, original, vault_ops::Origin::Mechanical)
+            {
                 log::error!("archive: could not restore project.md after a failed move: {restore}");
             }
             Err(e)
@@ -1262,7 +1273,12 @@ pub fn archive(
         Some((parent, name)) => move_project(&root, index, &c, &text, &next, &parent, &name)?,
         None => {
             if next != text {
-                vault_ops::write_text(&c.abs.join(PROJECT_FILE), &next)?;
+                vault_ops::write_note_at(
+                    &root,
+                    &c.abs.join(PROJECT_FILE),
+                    &next,
+                    vault_ops::Origin::Edit,
+                )?;
             }
             c.rel.clone()
         }
@@ -2118,12 +2134,52 @@ custom: value\n---\nfree notes\n";
     }
 
     #[test]
+    fn a_project_is_created_with_the_two_keys_only_in_a_vault_that_keeps_them() {
+        let (_d, root) = vault();
+        create(&root, &req("Plain"), NOW).unwrap();
+        let plain =
+            std::fs::read_to_string(root.join("Projects/Plain").join(PROJECT_FILE)).unwrap();
+        assert!(!plain.contains("created_at"));
+        std::fs::create_dir_all(root.join(".writer")).unwrap();
+        std::fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        create(&root, &req("Kept"), NOW).unwrap();
+        for file in [PROJECT_FILE, AGENTS_FILE] {
+            let text = std::fs::read_to_string(root.join("Projects/Kept").join(file)).unwrap();
+            assert!(
+                text.contains("created_at: 20") && text.contains("updated_at: 20"),
+                "{file}"
+            );
+        }
+        // a later change of the project is an update: `updated_at` is set, `created_at` stays
+        let first = std::fs::read_to_string(root.join("Projects/Kept").join(PROJECT_FILE)).unwrap();
+        let up = ProjectUpdate {
+            description: Some("Another".into()),
+            ..Default::default()
+        };
+        update(&root, "Projects/Kept", &up, NOW).unwrap();
+        let after = std::fs::read_to_string(root.join("Projects/Kept").join(PROJECT_FILE)).unwrap();
+        let get = |t: &str, k: &str| {
+            patch::read_properties(t)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == k)
+                .and_then(|p| p.value.as_str().map(str::to_string))
+        };
+        assert_eq!(get(&after, "created_at"), get(&first, "created_at"));
+        assert!(get(&after, "updated_at") >= get(&first, "updated_at"));
+    }
+
+    #[test]
     fn write_preserves_when_agents_md_exists_race() {
         // create_new_file never replaces an existing file.
         let (_d, root) = vault();
         let f = root.join("x.md");
-        assert!(create_new_file(&f, "one").unwrap());
-        assert!(!create_new_file(&f, "two").unwrap());
+        assert!(create_new_file(&root, &f, "one").unwrap());
+        assert!(!create_new_file(&root, &f, "two").unwrap());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "one");
     }
 }

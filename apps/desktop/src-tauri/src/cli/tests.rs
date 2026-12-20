@@ -1599,6 +1599,125 @@ fn bases_commands_and_golden_query_outputs() {
     assert!(err.contains("status =="), "{err}");
 }
 
+/// The text of the two keys of a note as `(created_at, updated_at)`.
+fn stamps(t: &T, rel: &str) -> (Option<String>, Option<String>) {
+    let props = crate::index::patch::read_properties(&t.read(rel)).unwrap();
+    let get = |k: &str| {
+        props
+            .iter()
+            .find(|p| p.name == k)
+            .and_then(|p| p.value.as_str().map(str::to_string))
+    };
+    (get("created_at"), get("updated_at"))
+}
+
+#[test]
+fn the_cli_writes_stamp_in_a_vault_that_keeps_the_keys_and_refuse_the_two_keys() {
+    let t = T::new();
+    let kept =
+        "---\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+    t.write("Kept.md", kept);
+    // the switch is off: nothing is stamped and the keys are ordinary properties
+    t.ok(&["property:set", "file=Kept", "name=status", "value=a"]);
+    assert_eq!(
+        stamps(&t, "Kept.md").1.as_deref(),
+        Some("2026-12-10T09:00:00Z")
+    );
+    t.ok(&[
+        "property:set",
+        "file=Kept",
+        "name=updated_at",
+        "value=2026-12-11T00:00:00Z",
+    ]);
+    t.write("Kept.md", kept);
+    t.write(".writer/config", "workspace.note-timestamps = true\n");
+
+    // another property: updated_at moves on, created_at stays
+    t.ok(&["property:set", "file=Kept", "name=status", "value=a"]);
+    let (created, updated) = stamps(&t, "Kept.md");
+    assert_eq!(created.as_deref(), Some("2026-12-01T10:00:00Z"));
+    let updated = updated.unwrap();
+    assert!(updated.as_str() > "2026-12-10T09:00:00Z", "{updated}");
+    // the two keys are Writer's: refused with a message, the file untouched
+    let before = t.read("Kept.md");
+    for line in [
+        vec![
+            "property:set",
+            "file=Kept",
+            "name=updated_at",
+            "value=2030-01-01",
+        ],
+        vec![
+            "property:set",
+            "file=Kept",
+            "name=created_at",
+            "value=2030-01-01",
+        ],
+        vec!["property:remove", "file=Kept", "name=updated_at"],
+    ] {
+        let o = t.run(&line);
+        assert_eq!(o.code, 1, "{line:?}");
+        assert!(o.stderr.contains("Writer keeps"), "{}", o.stderr);
+    }
+    assert_eq!(t.read("Kept.md"), before);
+
+    // append and create stamp too: a new note has both keys, the same instant
+    t.ok(&["append", "file=Kept", "content=more"]);
+    assert!(stamps(&t, "Kept.md").1.unwrap() >= updated);
+    t.ok(&["create", "name=Fresh", "content=hello"]);
+    let (c, u) = stamps(&t, "Fresh.md");
+    assert!(c.is_some() && c == u, "{c:?} {u:?}");
+    assert!(t.read("Fresh.md").ends_with("---\nhello"));
+}
+
+#[test]
+fn base_create_stamps_the_new_note_once() {
+    let t = T::new();
+    t.write(".writer/config", "workspace.note-timestamps = true\n");
+    t.write(
+        "Inbox.base",
+        "filters:\n  and:\n    - file.inFolder(\"Projects\")\n    - status == \"planned\"\n    - file.hasTag(\"todo\")\nviews:\n  - type: table\n    name: T\n",
+    );
+    t.ok(&[
+        "base:create",
+        "file=Inbox",
+        "name=Stamped",
+        "content=Body\\n",
+    ]);
+    let (c, u) = stamps(&t, "Projects/Stamped.md");
+    // one write for the content and the two properties: one instant, not one per property
+    assert!(c.is_some() && c == u, "{c:?} {u:?}");
+    let text = t.read("Projects/Stamped.md");
+    assert!(
+        text.contains("status: planned") && text.contains("- todo"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_stamped_task_edit_keeps_every_step_on_the_same_task() {
+    let t = T::new();
+    t.write(".writer/config", "workspace.note-timestamps = true\n");
+    t.write(
+        "Tasks.md",
+        "- [ ] one\n- [ ] two\n- [ ] three\n- [ ] four\n",
+    );
+    // the due edit prepends the stamp's front matter: the status edit must still reach "four"
+    t.ok(&["task:edit", "ref=Tasks.md:4", "due=2024-05-01", "status=x"]);
+    let text = t.read("Tasks.md");
+    assert!(text.starts_with("---\n"), "{text}");
+    assert!(
+        text.contains("- [ ] one\n- [ ] two\n- [ ] three\n- [x] four"),
+        "{text}"
+    );
+    // the answer names the task where it is now, and so does an add to a new note
+    assert_eq!(
+        t.ok(&["task:add", "text=five", "path=New.md"]),
+        "Added New.md:5\n"
+    );
+    assert!(t.read("New.md").lines().nth(4).unwrap().contains("five"));
+}
+
 #[test]
 fn base_create_applies_the_view_filters() {
     let t = T::new();
