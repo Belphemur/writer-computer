@@ -12,15 +12,17 @@
 //! under it: no feature of the agent names `python` or `skills` here.
 
 use crate::cli::args::Args;
-use crate::cli::cmd_app::{call_app, with_agent_call};
+use crate::cli::cmd_app::call_app;
 use crate::cli::registry::{cmd, p, pvs, req, row, CommandSpec, Kind, NO_FLAGS, NO_FORMATS};
 use crate::cli::{CliError, Ctx, Media};
 use crate::ipc::{
-    boxed, identity, Call, ErrorCode, IpcCommand, IpcError, Origin, ToolBinding, VaultRule,
+    boxed, identity, Adapted, BoxFuture, Call, CommandDescriptor, ErrorCode, IpcCommand, IpcError,
+    Origin, Rpc, ToolBinding, VaultRule,
 };
 use crate::pysandbox::chat_tmp_files::{self as files, Read};
 use base64::Engine as _;
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::time::Duration;
 
 const FEATURE: Option<&str> = Some("agent");
@@ -140,14 +142,20 @@ fn temp_write(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
 /// answer as the tool's result: its text, and the image or bytes beside it where the route carries
 /// them (`Ctx::push_media`).
 fn ask(ctx: &Ctx, args: &Args, tool: &str, keys: &[&str]) -> Result<String, CliError> {
-    let mut call = Map::new();
-    call.insert("tool".into(), json!(tool));
-    for key in keys {
-        if let Some(value) = args.get(key) {
-            call.insert((*key).into(), json!(value));
-        }
-    }
-    let answer = match call_app(ctx, TEMP, Some(ctx.root()?), with_agent_call(ctx, call)) {
+    let get = |key: &str| {
+        keys.contains(&key)
+            .then(|| args.get(key).map(str::to_string))
+            .flatten()
+    };
+    let call = TempArgs {
+        tool: tool.to_string(),
+        path: get("path"),
+        offset: get("offset"),
+        limit: get("limit"),
+        text: get("text"),
+        base64: get("base64"),
+    };
+    let answer = match call_app(ctx, TEMP, Some(ctx.root()?), call) {
         Err(CliError::NotRunning) => return Err(CliError::fail("Writer is not running")),
         other => other?,
     };
@@ -174,16 +182,77 @@ fn ask(ctx: &Ctx, args: &Args, tool: &str, keys: &[&str]) -> Result<String, CliE
 
 // ---- the app's side: the socket command ----------------------------------------------------
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TempArgs {
+    pub tool: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub offset: Option<String>,
+    #[serde(default)]
+    pub limit: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub base64: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TempMedia {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TempReply {
+    pub ok: bool,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<TempMedia>>,
+}
+
+pub struct AgentTempRpc;
+
+impl Rpc for AgentTempRpc {
+    type Args = TempArgs;
+    type Reply = TempReply;
+
+    fn name(&self) -> &'static str {
+        TEMP
+    }
+
+    fn call(&self, call: Call, args: TempArgs) -> BoxFuture<'static, Result<TempReply, IpcError>> {
+        boxed(async move {
+            let value = temp(call, args).await?;
+            serde_json::from_value(value)
+                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
+        })
+    }
+}
+
+static TEMP_RPC: Adapted<AgentTempRpc> = Adapted::new(
+    AgentTempRpc,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        // a read or write of up to 5 MiB and one look at the storage's size
+        timeout: Duration::from_secs(30),
+        feature: Some("agent"),
+        tools: &[
+            binding(LIST, LIST_KEYS),
+            binding(READ, READ_KEYS),
+            binding(WRITE, WRITE_KEYS),
+        ],
+    },
+);
+
 pub static IPC: &[IpcCommand] = &[IpcCommand {
-    feature: Some("agent"),
-    // a read or write of up to 5 MiB and one look at the storage's size
-    timeout: Duration::from_secs(30),
-    tools: &[
-        binding(LIST, LIST_KEYS),
-        binding(READ, READ_KEYS),
-        binding(WRITE, WRITE_KEYS),
-    ],
-    ..IpcCommand::core(TEMP, VaultRule::MustBeOpen, |c| boxed(temp(c)))
+    endpoint: &TEMP_RPC,
 }];
 
 const fn binding(tool: &'static str, keys: &'static [&'static str]) -> ToolBinding {
@@ -203,20 +272,17 @@ fn refused(text: impl Into<String>) -> Value {
 
 /// The tool call as the chat it runs as: never an argument. A call that runs as no chat (no live
 /// chat, a key that is not a chat's) is refused by [`Call::chat`] in one line.
-async fn temp(call: Call) -> Result<Value, IpcError> {
-    // `chat` is the reserved name the CLI side adds for the socket routes, where the key proves it
-    // is the caller's own; the in-process route takes the chat from the channel and ignores it
-    call.only_args(&["chat", "tool", "path", "offset", "limit", "text", "base64"])?;
+async fn temp(call: Call, args: TempArgs) -> Result<Value, IpcError> {
     let chat = call.chat()?;
-    let tool = call.require_str("tool")?.to_string();
+    let tool = args.tool;
     let Some(root) = chat.temp_root() else {
         return Ok(refused(files::NO_CHAT));
     };
     // an image and bytes ride the in-process route only: the socket's line is 1 MiB
     let carries_media = matches!(call.origin, Origin::InApp(_));
-    let path = call.str_arg("path")?.unwrap_or_default().to_string();
-    let number = |key: &str| -> Result<Option<u64>, IpcError> {
-        call.str_arg(key)?
+    let path = args.path.unwrap_or_default();
+    let number = |key: &str, value: Option<String>| -> Result<Option<u64>, IpcError> {
+        value
             .map(|t| {
                 t.trim()
                     .parse::<u64>()
@@ -224,9 +290,10 @@ async fn temp(call: Call) -> Result<Value, IpcError> {
             })
             .transpose()
     };
-    let (offset, limit) = (number("offset")?, number("limit")?);
-    let text = call.str_arg("text")?.map(str::to_string);
-    let base64 = call.str_arg("base64")?.map(str::to_string);
+    let offset = number("offset", args.offset)?;
+    let limit = number("limit", args.limit)?;
+    let text = args.text;
+    let base64 = args.base64;
     let work = move || -> Value {
         match tool.as_str() {
             LIST => match files::list(&root, &path) {
@@ -455,7 +522,7 @@ mod tests {
             assert_eq!(declared, keys, "{name}");
         }
         assert_eq!(IPC.len(), 1);
-        assert_eq!(IPC[0].name, TEMP);
+        assert_eq!(IPC[0].name(), TEMP);
         assert_eq!(IPC[0].tools.len(), 3);
     }
 
@@ -1011,15 +1078,29 @@ mod tests {
                         root: rig.vault.clone(),
                         open: true,
                     }),
-                    args: serde_json::from_value(json!({"tool": "temp_list", "chat": "chat-b"}))
-                        .unwrap(),
-                    command: &IPC[0],
+                    routing: crate::ipc::protocol::Routing {
+                        chat: Some("chat-b".into()),
+                        ..Default::default()
+                    },
+                    args: crate::ipc::protocol::to_wire(&json!({"tool": "temp_list"})).unwrap(),
+                    command: IPC[0].endpoint,
                     origin: Origin::InApp(InAppCaller {
                         chat: "chat-a".into(),
                         tool_call: None,
                     }),
                 };
-                temp(call).await
+                temp(
+                    call,
+                    TempArgs {
+                        tool: LIST.into(),
+                        path: None,
+                        offset: None,
+                        limit: None,
+                        text: None,
+                        base64: None,
+                    },
+                )
+                .await
             })
             .unwrap();
         let listed = raw["text"].as_str().unwrap();

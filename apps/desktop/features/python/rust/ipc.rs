@@ -10,12 +10,13 @@
 use crate::agent::api::{SkillScriptAnswer, SkillScriptAsk, SkillScriptReply, SKILL_SCRIPT};
 use crate::ipc::SecretRow;
 use crate::ipc::{
-    boxed, finish_later, identity, late_run_note, Approval, Call, CardAnswer, CardWaiter,
-    ErrorCode, IpcCommand, IpcError, LateRun, LateWhy, RunApproval, ToolBinding, VaultRule, Waited,
-    CARD_COMMAND_TIMEOUT, CARD_HELD_TEXT,
+    boxed, finish_later, identity, late_run_note, Adapted, Approval, BoxFuture, Call, CardAnswer,
+    CardWaiter, CommandDescriptor, ErrorCode, IpcCommand, IpcError, LateRun, LateWhy, Rpc,
+    RunApproval, ToolBinding, VaultRule, Waited, CARD_COMMAND_TIMEOUT, CARD_HELD_TEXT,
 };
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{self as engine, Approver, Denied, RunCall, SecretPairs};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,23 +31,149 @@ pub const ASK: &str = "python:ask_user_for_secret";
 /// the app recomputes a plugin call's digest from.
 const RUN_KEYS: &[&str] = &["code", "dependencies", "files", "timeout", "secrets"];
 
-/// The request argument that makes the call only a question to the point: is it a skill's script?
-/// The app answers `{ "found": true, "ok", "text" }` (the result the agent reads) or
-/// `{ "found": false }`, and in neither case runs the code as plain Python. How an agent's offline
-/// call, which runs in the `writer` process, asks before it runs; it sends the arguments of
-/// [`RUN_KEYS`] and the chat, so the plugin route's digest and one-use call are this command's.
-pub(super) const SKILLS_ONLY: &str = "skills_only";
-
 /// The request argument that says whether the run has the network (`true`/`false`). Without it a
 /// call runs online, as it always has (an online run is what reaches the app), except a run of
 /// folders of the home folder with no secret (ADR 2026-12-04): that one is offline unless it says
 /// `online`. Never part of the digest a plugin call is bound to; the card says what the run has.
+#[cfg(test)]
 pub(super) const ONLINE: &str = "online";
 
-pub static COMMANDS: &[IpcCommand] = &[
-    IpcCommand {
-        feature: Some("python"),
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListSecretsArgs {}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SecretName {
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListSecretsReply {
+    pub secrets: Vec<SecretName>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskArgs {
+    #[serde(default)]
+    pub secrets: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub update: Option<bool>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct AskReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOnlineArgs {
+    pub code: String,
+    #[serde(default)]
+    pub dependencies: Option<String>,
+    #[serde(default)]
+    pub files: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub secrets: Option<String>,
+    #[serde(default)]
+    pub skills_only: Option<bool>,
+    #[serde(default)]
+    pub online: Option<bool>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RunOnlineReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<bool>,
+}
+
+pub struct RunOnlineRpc;
+pub struct ListSecretsRpc;
+pub struct AskUserForSecretRpc;
+
+impl Rpc for RunOnlineRpc {
+    type Args = RunOnlineArgs;
+    type Reply = RunOnlineReply;
+
+    fn name(&self) -> &'static str {
+        RUN_ONLINE
+    }
+
+    fn call(
+        &self,
+        call: Call,
+        args: RunOnlineArgs,
+    ) -> BoxFuture<'static, Result<RunOnlineReply, IpcError>> {
+        boxed(async move {
+            let value = run_online(call, args).await?;
+            serde_json::from_value(value)
+                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
+        })
+    }
+}
+
+impl Rpc for ListSecretsRpc {
+    type Args = ListSecretsArgs;
+    type Reply = ListSecretsReply;
+
+    fn name(&self) -> &'static str {
+        LIST
+    }
+
+    fn call(
+        &self,
+        call: Call,
+        args: ListSecretsArgs,
+    ) -> BoxFuture<'static, Result<ListSecretsReply, IpcError>> {
+        boxed(async move {
+            let value = list(call, args).await?;
+            serde_json::from_value(value)
+                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
+        })
+    }
+}
+
+impl Rpc for AskUserForSecretRpc {
+    type Args = AskArgs;
+    type Reply = AskReply;
+
+    fn name(&self) -> &'static str {
+        ASK
+    }
+
+    fn call(&self, call: Call, args: AskArgs) -> BoxFuture<'static, Result<AskReply, IpcError>> {
+        boxed(async move {
+            let value = ask(call, args).await?;
+            serde_json::from_value(value)
+                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
+        })
+    }
+}
+
+static RUN_ONLINE_RPC: Adapted<RunOnlineRpc> = Adapted::new(
+    RunOnlineRpc,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
         timeout: app_run::RUN_WAIT,
+        feature: Some("python"),
         tools: &[ToolBinding {
             tool: "run_python",
             selector: None,
@@ -54,9 +181,14 @@ pub static COMMANDS: &[IpcCommand] = &[
             normalize: run_text,
             canonical: None,
         }],
-        ..IpcCommand::core(RUN_ONLINE, VaultRule::MustBeOpen, |c| boxed(run_online(c)))
     },
-    IpcCommand {
+);
+
+static LIST_RPC: Adapted<ListSecretsRpc> = Adapted::new(
+    ListSecretsRpc,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: crate::ipc::protocol::DEFAULT_COMMAND_TIMEOUT,
         feature: Some("python"),
         tools: &[ToolBinding {
             tool: "list_secrets",
@@ -65,12 +197,15 @@ pub static COMMANDS: &[IpcCommand] = &[
             normalize: identity,
             canonical: None,
         }],
-        ..IpcCommand::core(LIST, VaultRule::MustBeOpen, |c| boxed(list(c)))
     },
-    IpcCommand {
-        feature: Some("python"),
-        // the user's answer, then a line: the wait and some room
+);
+
+static ASK_RPC: Adapted<AskUserForSecretRpc> = Adapted::new(
+    AskUserForSecretRpc,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
         timeout: CARD_COMMAND_TIMEOUT,
+        feature: Some("python"),
         tools: &[ToolBinding {
             tool: "ask_user_for_secret",
             selector: None,
@@ -78,8 +213,17 @@ pub static COMMANDS: &[IpcCommand] = &[
             normalize: ask_text,
             canonical: Some(ask_canonical),
         }],
-        ..IpcCommand::core(ASK, VaultRule::MustBeOpen, |c| boxed(ask(c)))
     },
+);
+
+pub static COMMANDS: &[IpcCommand] = &[
+    IpcCommand {
+        endpoint: &RUN_ONLINE_RPC,
+    },
+    IpcCommand {
+        endpoint: &LIST_RPC,
+    },
+    IpcCommand { endpoint: &ASK_RPC },
 ];
 
 /// What the online run does to its arguments before using them: the secret names are split, put in
@@ -148,8 +292,7 @@ fn store_error(_: String) -> IpcError {
 /// `chat` or `session`. The names the agent may use in this chat's project. Names only, never a
 /// value. A tool of the agent: the chat is always told (a chat or a session that is not live, or a
 /// key that is not the chat's, is refused), never guessed from a running turn.
-async fn list(call: Call) -> Result<Value, IpcError> {
-    call.only_args(&["chat"])?;
+async fn list(call: Call, _: ListSecretsArgs) -> Result<Value, IpcError> {
     let project = call.chat()?.project().to_string_lossy().into_owned();
     let host = call.host.clone();
     let rows = tokio::task::spawn_blocking(move || {
@@ -179,15 +322,14 @@ async fn list(call: Call) -> Result<Value, IpcError> {
 /// addendum D8): the answer names the secrets that were updated or added and the ones that were
 /// not. Past the wait's bound it answers `{ "asked": [...] }` alone: the card stays, and the agent
 /// hears the answer with its next message.
-async fn ask(call: Call) -> Result<Value, IpcError> {
-    call.only_args(&["chat", "secrets", "name", "reason", "hint", "update"])?;
+async fn ask(call: Call, args: AskArgs) -> Result<Value, IpcError> {
     let chat = call.chat()?;
     let asks = super::asks::parse(
-        call.str_arg("secrets")?,
-        call.str_arg("name")?,
-        call.str_arg("reason")?,
-        call.str_arg("hint")?,
-        call.bool_arg("update")?,
+        args.secrets.as_deref(),
+        args.name.as_deref(),
+        args.reason.as_deref(),
+        args.hint.as_deref(),
+        args.update.unwrap_or(false),
     )
     .map_err(IpcError::invalid_args)?;
     let host = call.host.clone();
@@ -414,18 +556,17 @@ impl Approver for AppApprover {
 /// the answer; denied, stopped or ended, the answer says so. Past the wait's bound it answers
 /// [`engine::WAITING`] (nothing was read, nothing ran) and the card stays; the agent then hears
 /// the answer as a note.
-async fn run_online(call: Call) -> Result<Value, IpcError> {
-    call.only_args(&[RUN_KEYS, &["chat", SKILLS_ONLY, ONLINE]].concat())?;
+async fn run_online(call: Call, args: RunOnlineArgs) -> Result<Value, IpcError> {
     let vault = call.vault()?.root.clone();
-    let code = call.require_str("code")?.to_string();
+    let code = args.code;
     if code.trim().is_empty() {
         return Err(IpcError::invalid_args("code= is empty"));
     }
-    let skills_only = call.bool_arg(SKILLS_ONLY)?;
+    let skills_only = args.skills_only.unwrap_or(false);
     // no secret is fine: an online run is the app's to approve with or without one
-    let names = engine::parse_names(call.str_arg("secrets")?.unwrap_or(""))
+    let names = engine::parse_names(args.secrets.as_deref().unwrap_or(""))
         .map_err(IpcError::invalid_args)?;
-    let timeout = crate::pysandbox::parse_timeout("timeout=", call.str_arg("timeout")?)
+    let timeout = crate::pysandbox::parse_timeout("timeout=", args.timeout.as_deref())
         .map_err(IpcError::invalid_args)?;
     let crate::ipc::Routed {
         chat,
@@ -442,7 +583,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     let reading = crate::pysandbox::grants::Reading::new(home.as_deref(), agent_results.as_deref())
         .in_vault(&vault);
     let (files, grants) =
-        crate::pysandbox::grants::split_files_with(call.str_arg("files")?.unwrap_or(""), &reading)
+        crate::pysandbox::grants::split_files_with(args.files.as_deref().unwrap_or(""), &reading)
             .map_err(IpcError::invalid_args)?;
     // where a script has a copy-on-write vault, a vault ` rw` line is a no-op (ADR 2026-12-11): it
     // is in no card, ticket or key, and the answer says it was ignored
@@ -456,10 +597,9 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
     };
     let (grants, ignored_vault_lines) = crate::pysandbox::grants::drop_vault_lines(grants, layered);
-    let network = match call.args.get(ONLINE) {
-        None | Some(Value::Null) => !had_folders || !names.is_empty(),
-        Some(Value::Bool(online)) => *online,
-        Some(_) => return Err(IpcError::invalid_args("online must be true or false")),
+    let network = match args.online {
+        None => !had_folders || !names.is_empty(),
+        Some(online) => online,
     };
     // a skill's script is `skill_run`'s, whatever route the call came by; its card is waited on
     // here, on the async side, like this tool's own
@@ -491,7 +631,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         staged_entry: None,
         skill_view: None,
         code,
-        dependencies: call.str_arg("dependencies")?.unwrap_or("").to_string(),
+        dependencies: args.dependencies.unwrap_or_default(),
         files,
         args: Vec::new(),
         staged_digest: None,
