@@ -856,6 +856,31 @@ mod tests {
         }
     }
 
+    /// The one display token grammar, as `shared/date-format-vectors.json` pins it (the
+    /// TypeScript side reads the same vectors).
+    #[test]
+    fn the_shared_date_format_vectors() {
+        use crate::local_time::fixtures::PARIS;
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/date-format-vectors.json")).unwrap();
+        let vectors = file["vectors"].as_array().unwrap();
+        assert!(vectors.len() > 20);
+        for v in vectors {
+            let input = v["input"].as_str().unwrap();
+            let format = v["format"].as_str().unwrap();
+            let want = v["output"].as_str().unwrap();
+            let zone = match v["zone"].as_str() {
+                None | Some("UTC") => Zone::Fixed(0),
+                Some("Europe/Paris") => PARIS,
+                Some(other) => panic!("unknown vector zone {other}"),
+            };
+            let parts =
+                parse_date_parts(input).unwrap_or_else(|| panic!("{input:?} is not a date"));
+            let got = format_date(parts.wall_ms, format, zone);
+            assert_eq!(got, want, "{input:?} with {format:?}");
+        }
+    }
+
     #[test]
     fn a_written_offset_is_range_checked() {
         for ok in ["+14:00", "-12:00", "+05:30", "+0000"] {

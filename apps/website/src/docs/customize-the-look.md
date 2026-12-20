@@ -49,6 +49,12 @@ In the **Editor** section:
 
 **Line Width** is how wide the column of text gets, in characters, so it grows with Font Size and Zoom: readable is about 80, wide about 120, full fills the window, and custom takes 40 to 240 characters. On a narrower window the column fits the window.
 
+## Dates
+
+**Appearance → Date Format** picks how dates and timestamps show in the properties panel, pinned chips and Bases cells: **System locale** (the default, following your computer's language), **ISO 8601** (`2026-12-18 14:42`), or **Custom** with a pattern such as `DD/MM/YYYY HH:mm` (default `YYYY-MM-DD HH:mm`). Tokens follow Moment's subset: `YYYY YY MMMM MMM MM Mo M DDDD DDD Do DD D dddd ddd dd d E Qo Q WW Wo W GGGG HH H hh h kk k mm m ss s SSS SS S A a ZZ Z X x`, with `[literal]` and `\` escapes.
+
+With System locale and ISO 8601 the year appears only for dates outside the current year; a custom pattern shows what its tokens say. The stored text, tooltips, Bases/CLI query output and native date inputs do not change.
+
 ## Sidebar and status bar
 
 - **Appearance → Sidebar File Label** shows each note's title or its filename in the sidebar. See [The sidebar](/docs/sidebar/) for the rest of its settings.

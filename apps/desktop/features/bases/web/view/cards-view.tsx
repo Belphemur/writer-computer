@@ -24,6 +24,7 @@ import { CellView } from "./cell-view";
 import { GroupHeader } from "./group-header";
 import { useGroupCollapse } from "./use-group-collapse";
 import { WindowedList } from "./windowed-list";
+import { useDateFormat } from "@/hooks/use-date-format";
 
 const NOOP = () => {};
 const READ_ONLY = "Edit cells in the table view";
@@ -173,6 +174,7 @@ const Card = memo(function Card({
 
 /** The registered `cards` view: a windowed grid of cards with optional cover images and groups. */
 export function CardsView({ result, shown, view, actions, label }: BaseViewProps) {
+  const format = useDateFormat();
   const options = useMemo(() => cardOptions(view), [view]);
   const [width, setWidth] = useState(800);
   const { collapsed, toggle } = useGroupCollapse(view?.name ?? "");
@@ -190,12 +192,12 @@ export function CardsView({ result, shown, view, actions, label }: BaseViewProps
 
   const layout = useMemo(() => {
     try {
-      const sections = sectionsOf(result);
+      const sections = sectionsOf(result, format);
       return { items: cardItems(sections, perRow, collapsed) };
     } catch (e) {
       return { error: e instanceof Error ? e.message : String(e) };
     }
-  }, [result, perRow, collapsed]);
+  }, [result, perRow, collapsed, format]);
 
   if ("error" in layout)
     return (

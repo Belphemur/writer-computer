@@ -2,6 +2,7 @@
 // column widths, row heights and sort indicators. No React, no IPC.
 import { canonicalPropertyKey, cellShownText } from "./cells";
 import type { BaseQueryResult, BaseView, Cell, Column, Group, SortDirection } from "./types";
+import type { DateFormatOptions } from "@/lib/stored-date";
 
 export const DEFAULT_COLUMN_WIDTH = 180;
 export const MIN_COLUMN_WIDTH = 60;
@@ -43,9 +44,9 @@ export function groupKey(group: Group): string {
   return `${group.key.type}:${group.key.display}`;
 }
 
-export function groupLabel(group: Group): string {
+export function groupLabel(group: Group, format: DateFormatOptions = {}): string {
   if (group.key.type === "null" || group.key.display === "") return "No value";
-  return cellShownText(group.key);
+  return cellShownText(group.key, format);
 }
 
 /**
@@ -60,6 +61,7 @@ export function buildGridLayout(
   collapsed: ReadonlySet<string>,
   /** Draw a summary row per group even though no summary has a value (a search is on). */
   summaryRows = false,
+  format: DateFormatOptions = {},
 ): GridLayout {
   const { rows, groups } = result;
   const items: GridItem[] = [];
@@ -88,7 +90,7 @@ export function buildGridLayout(
       kind: "group",
       groupIndex,
       key,
-      label: groupLabel(group),
+      label: groupLabel(group, format),
       count: group.len,
       collapsed: isCollapsed,
     });
