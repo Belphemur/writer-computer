@@ -81,31 +81,42 @@ pub fn canonical_json_text(text: String) -> String {
     }
 }
 
+/// A wire value that cannot be projected onto the digest without losing information (bytes,
+/// extensions, invalid UTF-8, or a container holding one). Unlike an absent or null argument, it
+/// makes the whole request un-digestable instead of dropping the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unrepresentable;
+
 /// A wire argument as the text a parameter holds: a string left verbatim (byte-exact, never JSON
 /// normalized), a number or boolean, or a non-scalar value (the CLI sends `files` as a map) as the
-/// canonical JSON of its lossless projection; `None` for anything else, or a shape that cannot be
-/// represented faithfully.
-fn wire_scalar(v: &rmpv::Value) -> Option<String> {
+/// canonical JSON of its lossless projection; `Ok(None)` for an absent or null value,
+/// `Err(Unrepresentable)` for a shape that cannot be represented faithfully.
+fn wire_scalar(v: &rmpv::Value) -> Result<Option<String>, Unrepresentable> {
     match v {
-        rmpv::Value::String(s) => Some(s.as_str()?.to_string()),
-        rmpv::Value::Integer(i) => Some(i.to_string()),
-        rmpv::Value::F32(f) => Some(f.to_string()),
-        rmpv::Value::F64(f) => Some(f.to_string()),
-        rmpv::Value::Boolean(b) => Some(b.to_string()),
-        rmpv::Value::Map(_) | rmpv::Value::Array(_) => {
-            super::protocol::value_to_json(v).map(|json| canonical_json(&json))
-        }
-        _ => None,
+        rmpv::Value::Nil => Ok(None),
+        rmpv::Value::String(s) => s
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or(Unrepresentable),
+        rmpv::Value::Integer(i) => Ok(Some(i.to_string())),
+        rmpv::Value::F32(f) => Ok(Some(f.to_string())),
+        rmpv::Value::F64(f) => Ok(Some(f.to_string())),
+        rmpv::Value::Boolean(b) => Ok(Some(b.to_string())),
+        rmpv::Value::Map(_) | rmpv::Value::Array(_) => super::protocol::value_to_json(v)
+            .map(|json| Some(canonical_json(&json)))
+            .ok_or(Unrepresentable),
+        rmpv::Value::Binary(_) | rmpv::Value::Ext(_, _) => Err(Unrepresentable),
     }
 }
 
-fn wire_field(args: &rmpv::Value, key: &str) -> Option<String> {
+fn wire_field(args: &rmpv::Value, key: &str) -> Result<Option<String>, Unrepresentable> {
     let rmpv::Value::Map(entries) = args else {
-        return None;
+        return Err(Unrepresentable);
     };
-    entries
-        .iter()
-        .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| wire_scalar(v)).flatten())
+    let Some((_, value)) = entries.iter().find(|(k, _)| k.as_str() == Some(key)) else {
+        return Ok(None);
+    };
+    wire_scalar(value)
 }
 
 /// The binding the registered commands declare for the tool `tool`.
@@ -130,12 +141,20 @@ fn scalar_text(v: &Value) -> Option<String> {
 }
 
 /// The digest of the tool of `binding` with the argument text of each of its `keys` that `field`
-/// gives, as the binding's own `normalize` leaves it.
-fn digest_of(binding: &ToolBinding, field: impl Fn(&str) -> Option<String>) -> String {
+/// gives, after the binding's own `normalize` and then its `canonical` (when set). `None` when a
+/// present argument cannot be projected faithfully.
+fn digest_of(
+    binding: &ToolBinding,
+    field: impl Fn(&str) -> Result<Option<String>, Unrepresentable>,
+) -> Option<String> {
     let mut texts = std::collections::BTreeMap::new();
     for key in binding.keys {
-        if let Some(text) = field(key) {
-            texts.insert((*key).to_string(), text);
+        match field(key) {
+            Ok(Some(text)) => {
+                texts.insert((*key).to_string(), (binding.normalize)(key, text));
+            }
+            Ok(None) => {}
+            Err(Unrepresentable) => return None,
         }
     }
     let value = match binding.canonical {
@@ -143,20 +162,18 @@ fn digest_of(binding: &ToolBinding, field: impl Fn(&str) -> Option<String>) -> S
         None => Value::Object(
             texts
                 .into_iter()
-                .map(|(k, v)| {
-                    let v = (binding.normalize)(&k, v);
-                    (k, Value::String(v))
-                })
+                .map(|(k, v)| (k, Value::String(v)))
                 .collect(),
         ),
     };
-    call_digest(binding.tool, &value)
+    Some(call_digest(binding.tool, &value))
 }
 
 /// The digest of the call the model asked for: the `input` of the tool part the app's own event
 /// stream showed.
 pub fn digest_of_input(binding: &ToolBinding, input: &Value) -> String {
-    digest_of(binding, |key| input.get(key).and_then(scalar_text))
+    digest_of(binding, |key| Ok(input.get(key).and_then(scalar_text)))
+        .expect("a JSON tool input projects onto the digest")
 }
 
 /// [`digest_of_input`] for the tool named `tool`; `None` when no registered command declares it.
@@ -175,7 +192,7 @@ pub fn digest_of_request(
         return None;
     }
     let binding = binding_of(command, args)?;
-    let digest = digest_of(binding, |key| wire_field(args, key));
+    let digest = digest_of(binding, |key| wire_field(args, key))?;
     Some((binding.tool, digest))
 }
 
@@ -338,14 +355,74 @@ mod tests {
     }
 
     #[test]
-    fn a_map_with_a_non_string_key_or_invalid_utf8_yields_no_scalar() {
+    fn a_map_with_a_non_string_key_or_invalid_utf8_is_unrepresentable() {
         let non_string_key =
             rmpv::Value::Map(vec![(rmpv::Value::Integer(1.into()), rmpv::Value::Nil)]);
-        assert_eq!(wire_scalar(&non_string_key), None);
+        assert_eq!(wire_scalar(&non_string_key), Err(Unrepresentable));
         let invalid = rmpv::decode::read_value(&mut &[0xa1u8, 0xff][..]).unwrap();
-        assert_eq!(wire_scalar(&invalid), None);
+        assert_eq!(wire_scalar(&invalid), Err(Unrepresentable));
         let map_with_invalid = rmpv::Value::Map(vec![(rmpv::Value::String("a".into()), invalid)]);
-        assert_eq!(wire_scalar(&map_with_invalid), None);
+        assert_eq!(wire_scalar(&map_with_invalid), Err(Unrepresentable));
+        // an absent or null argument is skipped, not unrepresentable
+        assert_eq!(wire_scalar(&rmpv::Value::Nil), Ok(None));
+    }
+
+    /// A present value the digest cannot project makes the request un-digestable instead of
+    /// dropping the key like an absent one (finding: fail-closed projection).
+    #[test]
+    fn an_unrepresentable_value_under_a_binding_key_makes_the_request_digest_none() {
+        let args = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("code".into()),
+                rmpv::Value::String("x".into()),
+            ),
+            (
+                rmpv::Value::String("timeout".into()),
+                rmpv::Value::Binary(vec![1, 2]),
+            ),
+        ]);
+        assert!(digest_of_request(&RUN_DESC, &args).is_none());
+        let null = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("code".into()),
+                rmpv::Value::String("x".into()),
+            ),
+            (rmpv::Value::String("timeout".into()), rmpv::Value::Nil),
+        ]);
+        assert!(digest_of_request(&RUN_DESC, &null).is_some());
+    }
+
+    fn upper(_key: &str, text: String) -> String {
+        text.to_uppercase()
+    }
+
+    fn canonical_after_normalize(texts: &std::collections::BTreeMap<String, String>) -> Value {
+        let mut value = serde_json::Map::new();
+        for (k, v) in texts {
+            value.insert(k.clone(), Value::String(format!("seen:{v}")));
+        }
+        Value::Object(value)
+    }
+
+    /// `normalize` runs on both sides' texts before `canonical` receives them, even when a
+    /// binding sets both.
+    #[test]
+    fn normalize_applies_before_canonical() {
+        static BOTH_TOOLS: &[ToolBinding] = &[ToolBinding {
+            tool: "demo_both",
+            selector: None,
+            keys: &["name"],
+            normalize: upper,
+            canonical: Some(canonical_after_normalize),
+        }];
+        let desc = descriptor(BOTH_TOOLS);
+        let from_input = digest_of_input(&BOTH_TOOLS[0], &json!({"name": "abc"}));
+        let from_request = digest_of_request(&desc, &wire(json!({"name": "abc"})))
+            .unwrap()
+            .1;
+        let expected = call_digest("demo_both", &json!({"name": "seen:ABC"}));
+        assert_eq!(from_input, expected);
+        assert_eq!(from_request, expected);
     }
 
     /// A non-map `args` has no digest, even for a selector-less binding: the plugin route

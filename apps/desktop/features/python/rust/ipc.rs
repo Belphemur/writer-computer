@@ -240,7 +240,7 @@ fn ask_text(key: &str, text: String) -> String {
 /// forms a caller may use (the secrets list, or name+reason+hint, each with or without the
 /// `update` flag) are one call, so both digest sides parse the asks (the one parser,
 /// asks::parse) and digest the validated list; an unparseable form falls back to its fields
-/// as normalized, on both sides alike.
+/// (already normalized by [`ask_text`]), on both sides alike.
 fn ask_canonical(texts: &std::collections::BTreeMap<String, String>) -> Value {
     let get = |key: &str| texts.get(key).map(String::as_str);
     let update = match get("update").map(str::trim) {
@@ -264,7 +264,7 @@ fn ask_canonical(texts: &std::collections::BTreeMap<String, String>) -> Value {
         None => Value::Object(
             texts
                 .iter()
-                .map(|(k, v)| (k.clone(), Value::String(ask_text(k, v.clone()))))
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
                 .collect(),
         ),
     }

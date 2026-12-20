@@ -2089,6 +2089,14 @@ fn a_wrong_protocol_version_maps_to_a_restart_message() {
     }
 }
 
+/// Both transports classify an expired wait by whether any answer byte arrived: nothing is the
+/// restart hint, a partial frame is a plain timeout.
+#[test]
+fn a_timed_out_wait_is_the_restart_hint_only_when_no_byte_arrived() {
+    assert_eq!(client::timed_out(false), ClientError::NoAnswer);
+    assert_eq!(client::timed_out(true), ClientError::Timeout);
+}
+
 /// The CLI's own error text for no answer names the restart; a plain timeout keeps its wording,
 /// both from the one `ClientError::Display`.
 #[test]

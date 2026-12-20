@@ -404,7 +404,8 @@ pub struct ToolBinding {
     /// The tool's arguments the command forwards, in a fixed order.
     pub keys: &'static [&'static str],
     /// What the command does to an argument's text before using it (trimming a name, ordering a
-    /// list of names), applied to both sides of the comparison: `identity` when nothing.
+    /// list of names), applied once to both sides of the comparison before `canonical` (when set):
+    /// `identity` when nothing.
     pub normalize: fn(&str, String) -> String,
     /// How the call arguments canonicalize before digesting, for a tool whose several forms
     /// mean the same call (ask_user_for_secret name form vs secrets list): given the argument

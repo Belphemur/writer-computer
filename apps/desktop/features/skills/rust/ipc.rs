@@ -147,17 +147,17 @@ fn write_text(key: &str, text: String) -> String {
     }
 }
 
-/// The canonical digest value of a skills write: every key's text through [`write_text`], with a
-/// blank `files` left out — the same rule the CLI's `write_args` applies when it maps blank
-/// `files` to `None`, so a tool input's `files: ""` digests like a request without the key.
+/// The canonical digest value of a skills write over the texts already normalized by
+/// [`write_text`], with a blank `files` left out — the same rule the CLI's `write_args` applies
+/// when it maps blank `files` to `None`, so a tool input's `files: ""` digests like a request
+/// without the key.
 fn write_digest(texts: &BTreeMap<String, String>) -> serde_json::Value {
     let mut value = serde_json::Map::new();
     for (key, text) in texts {
-        let text = write_text(key, text.clone());
         if key == "files" && text.trim().is_empty() {
             continue;
         }
-        value.insert(key.clone(), serde_json::Value::String(text));
+        value.insert(key.clone(), serde_json::Value::String(text.clone()));
     }
     serde_json::Value::Object(value)
 }

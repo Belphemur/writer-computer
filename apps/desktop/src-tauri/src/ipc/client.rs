@@ -136,6 +136,17 @@ fn wire_version(value: &rmpv::Value) -> Option<u64> {
         .find_map(|(k, v)| (k.as_str() == Some("v")).then(|| v.as_u64()).flatten())
 }
 
+/// The error of a wait that expired before the answer frame finished: the restart hint only
+/// when no byte arrived at all, a plain timeout once the answer started arriving. Shared by both
+/// transports (`read_answer` on Unix, the progress flag on Windows).
+pub(super) fn timed_out(got_bytes: bool) -> ClientError {
+    if got_bytes {
+        ClientError::Timeout
+    } else {
+        ClientError::NoAnswer
+    }
+}
+
 /// Read one answer frame of at most [`super::protocol::MAX_MESSAGE_BYTES`].
 fn read_answer<R: Read>(mut reader: R) -> Result<rmpv::Value, ClientError> {
     let io = |e: std::io::Error| match e.kind() {
@@ -161,11 +172,7 @@ fn read_answer<R: Read>(mut reader: R) -> Result<rmpv::Value, ClientError> {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err(if got == 0 {
-                    ClientError::NoAnswer
-                } else {
-                    ClientError::Timeout
-                })
+                return Err(timed_out(got > 0))
             }
             Err(e) => return Err(io(e)),
         }
@@ -209,10 +216,30 @@ mod transport {
 #[cfg(windows)]
 mod transport {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Marks that the answer started arriving, so a wait that expires after a partial frame is a
+    /// plain timeout (as on Unix) and only an empty wait is [`ClientError::NoAnswer`].
+    struct SawBytes<'a, R: Read> {
+        inner: &'a mut R,
+        got: &'a AtomicBool,
+    }
+
+    impl<R: Read> Read for SawBytes<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            if n > 0 {
+                self.got.store(true, Ordering::SeqCst);
+            }
+            Ok(n)
+        }
+    }
 
     /// A pipe handle has no read timeout, so the exchange runs on a thread that is abandoned when
-    /// the wait is over (the process exits right after). A wait that expires before the thread
-    /// sends anything is [`ClientError::NoAnswer`] (the restart hint, as on an empty socket).
+    /// the wait is over (the process exits right after). A wait that expires with no byte read is
+    /// [`ClientError::NoAnswer`] (the restart hint, as on an empty socket); one that expires after
+    /// bytes arrived is [`ClientError::Timeout`], decided by the shared [`timed_out`].
     pub fn roundtrip(
         _dir: &Path,
         request: &[u8],
@@ -226,14 +253,23 @@ mod transport {
             .open(&name)
             .map_err(|_| ClientError::NotRunning)?;
         let request = request.to_vec();
+        let progress = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&progress);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = pipe
                 .write_all(&request)
                 .map_err(|e| ClientError::Protocol(e.to_string()))
-                .and_then(|()| read_answer(&mut pipe));
+                .and_then(|()| {
+                    let mut reader = SawBytes {
+                        inner: &mut pipe,
+                        got: &seen,
+                    };
+                    read_answer(&mut reader)
+                });
             let _ = tx.send(result);
         });
-        rx.recv_timeout(wait).unwrap_or(Err(ClientError::NoAnswer))
+        rx.recv_timeout(wait)
+            .unwrap_or_else(|_| Err(timed_out(progress.load(Ordering::SeqCst))))
     }
 }
