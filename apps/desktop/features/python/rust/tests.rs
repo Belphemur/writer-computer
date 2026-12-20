@@ -2968,20 +2968,27 @@ mod secrets {
     /// result; anything else runs the call as asked.
     #[test]
     fn the_cli_takes_a_result_only_from_a_found_answer() {
+        let reply = |found: Option<bool>, ok: Option<bool>, text: Option<&str>| {
+            super::ipc::RunOnlineReply {
+                ok,
+                text: text.map(str::to_string),
+                found,
+            }
+        };
         assert_eq!(
-            cli::found_of(&json!({"found": true, "ok": false, "text": "no"})),
+            cli::found_of(&reply(Some(true), Some(false), Some("no"))),
             Some((false, "no".to_string()))
         );
         assert_eq!(
-            cli::found_of(&json!({"found": true, "ok": true, "text": "yes"})),
+            cli::found_of(&reply(Some(true), Some(true), Some("yes"))),
             Some((true, "yes".to_string()))
         );
         for other in [
-            json!({"found": false}),
-            json!({"ok": true, "text": "a run"}),
-            json!({"found": "yes", "ok": true}),
+            reply(Some(false), Some(true), Some("no")),
+            reply(None, Some(true), Some("a run")),
+            reply(None, None, None),
         ] {
-            assert_eq!(cli::found_of(&other), None, "{other}");
+            assert_eq!(cli::found_of(&other), None, "{other:?}");
         }
     }
 
@@ -3757,16 +3764,28 @@ mod secrets {
         };
         let too_large = || remote(crate::ipc::ErrorCode::TooLarge.as_str());
         // the app's answer is the result either way
-        let ok = json!({"ok": true, "text": "fine"});
+        let ok = || super::ipc::RunOnlineReply {
+            ok: Some(true),
+            text: Some("fine".into()),
+            found: None,
+        };
         assert_eq!(
-            cli::from_app(Ok(ok.clone()), true).unwrap().as_deref(),
+            cli::from_app(Ok(ok()), true).unwrap().as_deref(),
             Some("fine")
         );
         assert_eq!(
-            cli::from_app(Ok(ok), false).unwrap().as_deref(),
+            cli::from_app(Ok(ok()), false).unwrap().as_deref(),
             Some("fine")
         );
-        assert!(cli::from_app(Ok(json!({"ok": false, "text": "bad"})), true).is_err());
+        assert!(cli::from_app(
+            Ok(super::ipc::RunOnlineReply {
+                ok: Some(false),
+                text: Some("bad".into()),
+                found: None,
+            }),
+            true
+        )
+        .is_err());
         // no app, or a script past its socket: here when it asks for nothing
         assert_eq!(
             cli::from_app(Err(ClientError::NotRunning), true).unwrap(),

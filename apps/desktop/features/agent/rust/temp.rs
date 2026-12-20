@@ -12,7 +12,7 @@
 //! under it: no feature of the agent names `python` or `skills` here.
 
 use crate::cli::args::Args;
-use crate::cli::cmd_app::call_app;
+use crate::cli::cmd_app::call_app_typed;
 use crate::cli::registry::{cmd, p, pvs, req, row, CommandSpec, Kind, NO_FLAGS, NO_FORMATS};
 use crate::cli::{CliError, Ctx, Media};
 use crate::ipc::{
@@ -154,12 +154,10 @@ fn ask(ctx: &Ctx, args: &Args, tool: &str, keys: &[&str]) -> Result<String, CliE
         text: get("text"),
         base64: get("base64"),
     };
-    let answer = match call_app(ctx, TEMP, Some(ctx.root()?), call) {
+    let answer: TempReply = match call_app_typed(ctx, TEMP, Some(ctx.root()?), call) {
         Err(CliError::NotRunning) => return Err(CliError::fail("Writer is not running")),
         other => other?,
     };
-    let answer: TempReply = serde_json::from_value(answer)
-        .map_err(|_| CliError::fail("Writer answered in a shape this version does not know"))?;
     let text = answer.text;
     if !answer.ok {
         return Err(CliError::fail(text));

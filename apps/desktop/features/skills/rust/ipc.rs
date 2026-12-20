@@ -22,7 +22,6 @@ use crate::ipc::{
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{Approver, Denied, RunCall, SecretPairs};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -1188,11 +1187,6 @@ impl Reply {
     }
 }
 
-pub(crate) fn reply_of(v: &Value) -> Result<Reply, String> {
-    serde_json::from_value(v.clone())
-        .map_err(|_| "Writer answered in a shape this version does not know".into())
-}
-
 /// The store the app wires for the secrets seam; one place for `start` and the commands.
 pub(crate) fn secrets_for<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<dyn AgentSecrets> {
     secrets::of(app)
@@ -1201,7 +1195,27 @@ pub(crate) fn secrets_for<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<d
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    /// Decodes the JSON-view answer of `call_endpoint_json` into the typed reply (tests only).
+    fn typed_reply(v: &Value) -> Result<Reply, String> {
+        serde_json::from_value(v.clone())
+            .map_err(|_| "Writer answered in a shape this version does not know".into())
+    }
+
+    /// The CLI decodes the wire answer straight into the command's `Reply` type.
+    #[test]
+    fn a_reply_deserializes_from_the_wire_value_directly() {
+        use crate::ipc::protocol;
+        let reply = Reply::Said {
+            ok: true,
+            text: "written".into(),
+        };
+        let wire = protocol::to_wire(&reply).unwrap();
+        let decoded: Reply = protocol::from_wire(wire).unwrap();
+        let (ok, text) = decoded.rendered();
+        assert!(ok && text == "written", "{text}");
+    }
 
     /// The app the handlers are wired to in tests that need them to work: one process-wide value,
     /// set once (`wire_for_tests`) and read before the real one, which every test that starts the
@@ -1226,19 +1240,19 @@ pub(crate) mod tests {
     fn a_reply_is_an_outcome_or_a_run_that_happened() {
         let o = json!({"status":"review","tool":"skill_create","name":"x","place":"vault","reviewId":"r"});
         assert!(matches!(
-            reply_of(&json!({ "outcome": o })).unwrap(),
+            typed_reply(&json!({ "outcome": o })).unwrap(),
             Reply::Outcome(_)
         ));
-        assert!(reply_of(&json!({})).is_err());
+        assert!(typed_reply(&json!({})).is_err());
         // the line of a wait that ended without a write or a run (a denial, a stop)
         match said(false, "denied") {
             Reply::Said { ok, text } => assert!(!ok && text == "denied"),
             _ => panic!("a line"),
         }
-        assert!(reply_of(&json!({"said": {"ok": true}})).is_err());
-        assert!(reply_of(&json!({"ran": {"ok": true}})).is_err());
+        assert!(typed_reply(&json!({"said": {"ok": true}})).is_err());
+        assert!(typed_reply(&json!({"ran": {"ok": true}})).is_err());
         let ran = json!({"ran": {"ok": false, "text": "boom", "outcome": {"status":"ran","tool":"skill_run","name":"x","place":"vault"}}});
-        match reply_of(&ran).unwrap() {
+        match typed_reply(&ran).unwrap() {
             Reply::Ran { ok, text, .. } => assert!(!ok && text == "boom"),
             Reply::Outcome(_) | Reply::Said { .. } => panic!("a run"),
         }
@@ -1729,7 +1743,7 @@ pub(crate) mod tests {
             assert!(!skill.join("scripts/helper.py").exists());
             answer(&h.wait, &id, true, CardAnswer::Approved);
             let v = call.join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             assert_eq!(o.status, Status::Written);
@@ -1758,7 +1772,7 @@ pub(crate) mod tests {
                     .join()
                     .unwrap()
                     .unwrap();
-                let (ok, text) = reply_of(&v).unwrap().rendered();
+                let (ok, text) = typed_reply(&v).unwrap().rendered();
                 assert!(!ok, "{text}");
                 assert!(
                     text.contains("nothing to review") && text.contains(says),
@@ -1780,7 +1794,7 @@ pub(crate) mod tests {
                 .join()
                 .unwrap()
                 .unwrap();
-            let (ok, text) = reply_of(&v).unwrap().rendered();
+            let (ok, text) = typed_reply(&v).unwrap().rendered();
             assert!(!ok);
             assert!(text.contains(forged), "the script's line stays: {text}");
             let real = super::super::super::outcome::parse(&text).expect("the app's marker");
@@ -1819,7 +1833,7 @@ pub(crate) mod tests {
             let call = update_call_within(&h, json!({ "code": code, "timeout": "2" }), limit);
             let v = call.join().unwrap().expect("answered before the deadline");
             assert!(started.elapsed() < limit, "{:?}", started.elapsed());
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             assert_eq!(o.status, Status::Review);
@@ -1887,7 +1901,7 @@ pub(crate) mod tests {
             std::fs::write(skill.join("references/notes.md"), "the user's\n").unwrap();
             answer(&h.wait, &id, true, CardAnswer::Approved);
             let text = match first.join().unwrap() {
-                Ok(v) => match reply_of(&v).unwrap() {
+                Ok(v) => match typed_reply(&v).unwrap() {
                     Reply::Said { ok, text } => {
                         assert!(!ok, "{text}");
                         text
@@ -1909,7 +1923,7 @@ pub(crate) mod tests {
             assert_ne!(id_again, id, "a new card");
             answer(&h.wait, &id_again, true, CardAnswer::Approved);
             let v = again.join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome, not the held-card answer");
             };
             assert_eq!(o.status, Status::Written);
@@ -1930,7 +1944,7 @@ pub(crate) mod tests {
                 .join()
                 .unwrap()
                 .unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             let id = o.review_id.expect("a card");
@@ -1957,7 +1971,7 @@ pub(crate) mod tests {
                 .join()
                 .unwrap()
                 .unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             let id = o.review_id.expect("a card");
@@ -1977,7 +1991,7 @@ pub(crate) mod tests {
                 .join()
                 .unwrap()
                 .unwrap();
-            let Reply::Outcome(o) = reply_of(&again).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&again).unwrap() else {
                 panic!("an outcome");
             };
             assert_eq!(o.status, Status::Written);
@@ -1996,7 +2010,7 @@ pub(crate) mod tests {
                 .join()
                 .unwrap()
                 .unwrap();
-            let Reply::Said { ok, text } = reply_of(&v).unwrap() else {
+            let Reply::Said { ok, text } = typed_reply(&v).unwrap() else {
                 panic!("a line");
             };
             assert!(!ok && text.contains("assets/big"), "{text}");
@@ -2024,7 +2038,7 @@ pub(crate) mod tests {
             let code = "mkdir -p references\necho 'print(2)' > references/x.py";
             let e = update_call(&h, json!({ "code": code })).join().unwrap();
             let text = match e {
-                Ok(v) => match reply_of(&v).unwrap() {
+                Ok(v) => match typed_reply(&v).unwrap() {
                     Reply::Said { text, .. } => text,
                     _ => panic!("a line"),
                 },
@@ -2064,7 +2078,7 @@ pub(crate) mod tests {
                 .join()
                 .unwrap()
                 .expect("an answer, not an error");
-            let Reply::Said { ok, text } = reply_of(&v).unwrap() else {
+            let Reply::Said { ok, text } = typed_reply(&v).unwrap() else {
                 panic!("a line");
             };
             assert!(!ok, "{text}");
@@ -2093,7 +2107,7 @@ pub(crate) mod tests {
                 count.display()
             );
             let id_of = |v: Value| {
-                let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                     panic!("an outcome");
                 };
                 o.review_id.expect("a card")
@@ -2146,7 +2160,7 @@ pub(crate) mod tests {
             *h.wait.chat.limit_ms.lock().unwrap() = 20;
             let card = |extra: Value| {
                 let v = update_call(&h, extra).join().unwrap().unwrap();
-                let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                     panic!("an outcome");
                 };
                 let id = o.review_id.expect("a card");
@@ -2590,7 +2604,7 @@ pub(crate) mod tests {
             );
             answer(&h, &id, true, CardAnswer::Approved);
             let v = call.join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             assert_eq!(o.status, Status::Written, "{v}");
@@ -2621,7 +2635,7 @@ pub(crate) mod tests {
             std::fs::write(dir.join("scripts/run.py"), "print('other')\n").unwrap();
             answer(&h, &id, true, CardAnswer::Approved);
             let v = call.join().unwrap().unwrap();
-            let Reply::Said { ok, text } = reply_of(&v).unwrap() else {
+            let Reply::Said { ok, text } = typed_reply(&v).unwrap() else {
                 panic!("a line: {v}");
             };
             assert!(!ok && text == CHANGED_SINCE_TEXT);
@@ -2717,7 +2731,7 @@ pub(crate) mod tests {
                 },
             );
             let v = call.join().unwrap().unwrap();
-            let Reply::Said { ok, text } = reply_of(&v).unwrap() else {
+            let Reply::Said { ok, text } = typed_reply(&v).unwrap() else {
                 panic!("a line");
             };
             assert!(!ok && text == line);
@@ -2730,7 +2744,7 @@ pub(crate) mod tests {
         fn past_the_bound_the_call_answers_with_the_review_and_it_stays_open() {
             let (_d, h) = fixture(30);
             let v = create(&h, "wait-late").join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             assert_eq!(o.status, Status::Review);
@@ -2754,7 +2768,7 @@ pub(crate) mod tests {
         fn a_review_approved_after_the_wait_writes_the_skill_once_and_tells_the_agent() {
             let (_d, h) = fixture(30);
             let v = create(&h, "wait-later").join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             let id = o.review_id.expect("a review id");
@@ -2781,7 +2795,7 @@ pub(crate) mod tests {
         fn a_review_denied_after_the_wait_is_told_and_writes_nothing() {
             let (_d, h) = fixture(30);
             let v = create(&h, "wait-later-no").join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             let line = "The user denied skill_create of `wait-later-no`; don't retry it, ask them what they want instead.";
@@ -2805,7 +2819,7 @@ pub(crate) mod tests {
         fn a_retry_between_the_answer_and_the_continuation_gives_one_write_and_one_note() {
             let (_d, h) = fixture(30);
             let v = create(&h, "wait-held").join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             let id = o.review_id.expect("a review id");
@@ -2823,7 +2837,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             let retry = create(&h, "wait-held").join().unwrap().unwrap();
-            let Reply::Said { ok, text } = reply_of(&retry).unwrap() else {
+            let Reply::Said { ok, text } = typed_reply(&retry).unwrap() else {
                 panic!("a line, not a review");
             };
             assert!(ok && text == crate::ipc::CARD_HELD_TEXT, "{text}");
@@ -2839,7 +2853,7 @@ pub(crate) mod tests {
             assert_eq!(h.chat.late.lock().unwrap().len(), 1);
             // the answer path releases a ticket nobody took: the agent's own retry spends it
             let v = create(&h, "wait-released").join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
                 panic!("an outcome");
             };
             let id = o.review_id.expect("a review id");
@@ -2856,7 +2870,7 @@ pub(crate) mod tests {
                 .unwrap();
             review::global().release(&id);
             let again = create(&h, "wait-released").join().unwrap().unwrap();
-            let Reply::Outcome(o) = reply_of(&again).unwrap() else {
+            let Reply::Outcome(o) = typed_reply(&again).unwrap() else {
                 panic!("an outcome");
             };
             assert_eq!(o.status, Status::Written);
@@ -2918,7 +2932,7 @@ pub(crate) mod tests {
             let (_d, h) = fixture(30);
             let first = create(&h, "wait-twice").join().unwrap().unwrap();
             let second = create(&h, "wait-twice").join().unwrap().unwrap();
-            let id = |v: &Value| match reply_of(v).unwrap() {
+            let id = |v: &Value| match typed_reply(v).unwrap() {
                 Reply::Outcome(o) => o.review_id,
                 _ => None,
             };

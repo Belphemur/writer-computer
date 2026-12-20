@@ -15,7 +15,7 @@
 //! What a call answers is an [`Outcome`] (`outcome.rs`): text for the model and one marker line
 //! the card reads.
 
-use super::ipc::{reply_of, Reply, SkillRunArgs, WriteArgs};
+use super::ipc::{Reply, SkillRunArgs, WriteArgs};
 use crate::agent::skills;
 use crate::cli::args::Args;
 use crate::cli::cmd_app;
@@ -302,7 +302,7 @@ fn write_args(tool: &str, args: &Args, keys: &[&str]) -> Result<WriteArgs, CliEr
 
 fn from_app(ctx: &Ctx, cmd: &str, args: impl serde::Serialize) -> Result<Reply, CliError> {
     let root = ctx.root()?.canonicalize()?;
-    let v = cmd_app::call_app(ctx, cmd, Some(&root), args).map_err(|e| match e {
+    cmd_app::call_app_typed(ctx, cmd, Some(&root), args).map_err(|e| match e {
         // a request over the socket's limit cannot be sent at all: say the limit for
         // this command (ADR 2026-12-12-...-write-limit), from the one constants, never literals
         CliError::Fail(m) if m.contains("too large") => CliError::fail(if cmd == "skills:run" {
@@ -317,8 +317,7 @@ fn from_app(ctx: &Ctx, cmd: &str, args: impl serde::Serialize) -> Result<Reply, 
             )
         }),
         other => other,
-    })?;
-    reply_of(&v).map_err(CliError::fail)
+    })
 }
 
 /// The names of `params`, in order: what a tool forwards is what it declares.

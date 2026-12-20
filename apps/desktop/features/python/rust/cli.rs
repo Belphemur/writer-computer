@@ -153,37 +153,28 @@ fn sandbox_gate(env: &Env) -> Option<String> {
     (!live).then(|| "the Python sandbox is not available, so there are no secrets tools".into())
 }
 
-fn to_app<A: serde::Serialize>(
+fn to_app<R: serde::de::DeserializeOwned, A: serde::Serialize>(
     ctx: &Ctx,
     command: &str,
     args: A,
-) -> Result<serde_json::Value, CliError> {
-    match crate::cli::cmd_app::call_app(ctx, command, Some(ctx.root()?), args) {
+) -> Result<R, CliError> {
+    match crate::cli::cmd_app::call_app_typed(ctx, command, Some(ctx.root()?), args) {
         Err(CliError::NotRunning) => Err(CliError::fail("Writer is not running")),
         other => other,
     }
 }
 
 fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    let answer = to_app(ctx, super::ipc::LIST, super::ipc::ListSecretsArgs {})?;
-    let rows = answer
-        .get("secrets")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if rows.is_empty() {
+    let reply: super::ipc::ListSecretsReply =
+        to_app(ctx, super::ipc::LIST, super::ipc::ListSecretsArgs {})?;
+    if reply.secrets.is_empty() {
         return Ok(format!(
             "No secret is granted to the agent. {NEVER_SEES} Use ask_user_for_secret to ask the user to add one\n"
         ));
     }
     let mut out = format!("{NEVER_SEES}\n");
-    for r in rows {
-        out.push_str(&format!(
-            "{}\n",
-            r.get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-        ));
+    for r in reply.secrets {
+        out.push_str(&format!("{}\n", r.name));
     }
     Ok(out)
 }
@@ -207,11 +198,11 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
         hint: None,
         update: None,
     };
-    let reply = to_app(ctx, super::ipc::ASK, call)?;
+    let reply: super::ipc::AskReply = to_app(ctx, super::ipc::ASK, call)?;
     // the app waited for the user: their answer is the result (a stop or the chat's end is a
     // failed call, a line the agent reads)
-    if let Some(text) = reply.get("answer").and_then(serde_json::Value::as_str) {
-        return if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+    if let Some(text) = reply.answer {
+        return if reply.ok == Some(false) {
             Err(CliError::fail(text))
         } else {
             Ok(format!("{text}\n"))
@@ -219,15 +210,7 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
     }
     // the app's pending names: a mixed request's already-granted secrets were never asked
     // for, so the wait is not about them (falling back to the full list only if it sent none)
-    let from_reply: Vec<String> = reply
-        .get("asked")
-        .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let from_reply = reply.asked.unwrap_or_default();
     let names: Vec<&str> = if from_reply.is_empty() {
         asks.iter().map(|a| a.name.as_str()).collect()
     } else {
@@ -426,7 +409,7 @@ fn ask_skill_script(ctx: &Ctx, args: &Args) -> Result<Option<(bool, String)>, Cl
         &routing,
         args.get("code").unwrap_or(""),
         |call, routing| {
-            crate::cli::cmd_app::send_routed(
+            crate::cli::cmd_app::send_routed_typed(
                 ctx,
                 super::ipc::RUN_ONLINE,
                 Some(root),
@@ -453,7 +436,7 @@ pub(super) fn look_for_skill_script(
     send: impl Fn(
         super::ipc::RunOnlineArgs,
         &crate::ipc::protocol::Routing,
-    ) -> Result<serde_json::Value, ClientError>,
+    ) -> Result<super::ipc::RunOnlineReply, ClientError>,
 ) -> Result<Option<(bool, String)>, CliError> {
     use crate::cli::cmd_app::map_error;
     let too_large = |e: &ClientError| matches!(e, ClientError::Remote(r) if r.code == ErrorCode::TooLarge.as_str());
@@ -483,17 +466,13 @@ pub(super) fn look_for_skill_script(
 
 /// The result an answer of the app carries when it found a skill's script (`{ "found": true, "ok",
 /// "text" }`), `None` for any other answer.
-pub(super) fn found_of(answer: &serde_json::Value) -> Option<(bool, String)> {
-    if answer.get("found").and_then(serde_json::Value::as_bool) != Some(true) {
+pub(super) fn found_of(answer: &super::ipc::RunOnlineReply) -> Option<(bool, String)> {
+    if answer.found != Some(true) {
         return None;
     }
     Some((
-        answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-        answer
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        answer.ok == Some(true),
+        answer.text.clone().unwrap_or_default(),
     ))
 }
 
@@ -512,9 +491,9 @@ fn send_run(
     args: &Args,
     names: &[String],
     online: bool,
-) -> Result<Result<serde_json::Value, ClientError>, CliError> {
+) -> Result<Result<super::ipc::RunOnlineReply, ClientError>, CliError> {
     let call = app_call(args, names, online);
-    Ok(crate::cli::cmd_app::send(
+    Ok(crate::cli::cmd_app::send_typed(
         ctx,
         super::ipc::RUN_ONLINE,
         Some(ctx.root()?),
@@ -535,21 +514,13 @@ fn too_large() -> String {
 /// is not running or a call too large for its socket. A call that needs the app is told why it did
 /// not run, so nothing runs without the approval or the record it needs.
 pub(super) fn from_app(
-    sent: Result<serde_json::Value, ClientError>,
+    sent: Result<super::ipc::RunOnlineReply, ClientError>,
     here: bool,
 ) -> Result<Option<String>, CliError> {
     match sent {
         Ok(answer) => {
-            let text = answer
-                .get("text")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            render(
-                answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-                text,
-            )
-            .map(Some)
+            let text = answer.text.unwrap_or_default();
+            render(answer.ok == Some(true), text).map(Some)
         }
         Err(ClientError::NotRunning) if here => Ok(None),
         Err(ClientError::NotRunning) => Err(CliError::fail(NOT_RUNNING)),
@@ -571,4 +542,54 @@ pub(super) fn from_app(
 /// answers at once that it is waiting, and nothing runs.
 fn run_in_app(ctx: &Ctx, args: &Args, names: &[String], online: bool) -> Result<String, CliError> {
     from_app(send_run(ctx, args, names, online)?, false).map(Option::unwrap_or_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::protocol;
+    use std::path::Path;
+
+    struct AskLink;
+
+    impl crate::cli::AppLink for AskLink {
+        fn call(
+            &self,
+            _: &Env,
+            cmd: &str,
+            _: Option<&Path>,
+            _: protocol::Routing,
+            _: rmpv::Value,
+        ) -> Result<rmpv::Value, ClientError> {
+            assert_eq!(cmd, super::super::ipc::ASK);
+            Ok(protocol::to_wire(&super::super::ipc::AskReply {
+                asked: Some(vec!["JIRA_TOKEN".into()]),
+                answer: None,
+                ok: None,
+            })
+            .unwrap())
+        }
+    }
+
+    /// `ask_user_for_secret` decodes the app's typed `AskReply` and reads its fields directly.
+    #[test]
+    fn the_ask_cli_decodes_its_typed_reply() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let env = Env {
+            app: std::sync::Arc::new(AskLink),
+            ..Env::for_tests(Some(data.path().to_path_buf()))
+        };
+        let ctx = Ctx::new(&env, vault.path(), None);
+        let args = Args::new(
+            vec![("name", "JIRA_TOKEN"), ("reason", "to call the API")],
+            vec![],
+        );
+        let spec = crate::cli::registry::find("ask_user_for_secret").unwrap();
+        let out = ask_user_for_secret(&ctx, &args, spec).unwrap();
+        assert!(
+            out.contains("JIRA_TOKEN") && out.contains("not answered yet"),
+            "{out}"
+        );
+    }
 }

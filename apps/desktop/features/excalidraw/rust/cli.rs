@@ -403,11 +403,9 @@ fn render(ctx: &Ctx, args: &Args, command: &str) -> Result<String, CliError> {
         format,
         scale,
     };
-    let v = cmd_app::call_app(ctx, command, Some(ctx.root()?), call)?;
-    v["path"]
-        .as_str()
-        .map(|p| format!("{p}\n"))
-        .ok_or_else(|| CliError::fail("Writer did not say where it wrote the image"))
+    let reply: super::ipc::RenderReply =
+        cmd_app::call_app_typed(ctx, command, Some(ctx.root()?), call)?;
+    Ok(format!("{}\n", reply.path))
 }
 
 pub fn export(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
