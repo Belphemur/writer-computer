@@ -342,7 +342,11 @@ fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Opt
         .as_deref()
         .and_then(|p| instant_of(p, UPDATED_AT, zone))
         .filter(|&at| plausible(at, now_ms));
-    let at = before.map_or(now_ms, |b| now_ms.max(b + datetime::MS_PER_SECOND));
+    // the bump past a stored value just inside the limit stays inside it: the next edit must not
+    // read Writer's own value as a broken clock and write a smaller one
+    let at = before
+        .map_or(now_ms, |b| now_ms.max(b + datetime::MS_PER_SECOND))
+        .min(now_ms + MAX_AHEAD_MS);
     let mut text = put(new, UPDATED_AT, &format_instant(at))?;
     // `created_at` is set once: the entry the note had is the entry it keeps, whatever the new
     // text says of it (its own value even when it is not a date, none when it had none)
@@ -810,6 +814,22 @@ mod tests {
         assert_eq!(
             value_of(&out, UPDATED_AT).as_deref(),
             Some("2026-12-19T11:00:01Z")
+        );
+    }
+
+    #[test]
+    fn the_bump_stays_inside_the_limit_so_the_next_edit_reads_it_as_its_own() {
+        // a stored value at the limit is plausible; one second past it would not be
+        let old = keyed("2026-12-01T10:00:00Z", "2026-12-19T12:00:00Z", "Body\n");
+        let first = stamp_at(Some(&old), &old.replace("Body", "More"));
+        assert_eq!(
+            value_of(&first, UPDATED_AT).as_deref(),
+            Some("2026-12-19T12:00:00Z")
+        );
+        let second = stamp_at(Some(&first), &first.replace("More", "Again"));
+        assert_eq!(
+            value_of(&second, UPDATED_AT).as_deref(),
+            Some("2026-12-19T12:00:00Z")
         );
     }
 

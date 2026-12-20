@@ -500,15 +500,7 @@ pub fn write_note_with(
     origin: Origin,
     stamping: Option<&Stamping>,
 ) -> Result<Option<String>, VaultOpError> {
-    let abs = root.join(rel);
-    let stamped = match (origin, stamping) {
-        (Origin::Edit, Some(s)) if note_stamp::eligible(rel) => {
-            stamped_text(root, rel, &abs, text, s)
-        }
-        _ => None,
-    };
-    write_text(&abs, stamped.as_deref().unwrap_or(text))?;
-    Ok(stamped)
+    write_note_over(root, rel, &root.join(rel), text, origin, stamping)
 }
 
 /// [`write_note`] for a caller that holds the absolute path (a confined one, or a note found by
@@ -534,9 +526,39 @@ pub fn write_note_at_with(
     stamping: Option<&Stamping>,
 ) -> Result<Option<String>, VaultOpError> {
     match crate::vault_events::rel_of(root, abs) {
-        Some(rel) => write_note_with(root, &rel, text, origin, stamping),
+        Some(rel) => write_note_over(root, &rel, abs, text, origin, stamping),
         None => write_text(abs, text).map(|()| None),
     }
+}
+
+/// Serialises the read of a note, its stamp and its replacement across the app's threads (two
+/// windows, the agent, the CLI's in-app calls), so a save that read the note before another one
+/// committed cannot put its older `updated_at` over the newer one. It cannot order another
+/// process (the `writer` CLI run from a shell): that stays last writer wins, as note text always
+/// was.
+static STAMPED_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The one write behind every `write_note*`: `rel` says which note it is (eligibility, conflicts),
+/// `dest` is where the bytes go, exactly the path the caller was authorised for. `rel` is a
+/// normalised name (`rel_of` reads a backslash as a separator), never the destination: on Unix a
+/// file named `a\b.md` is not `a/b.md`.
+pub fn write_note_over(
+    root: &Path,
+    rel: &str,
+    dest: &Path,
+    text: &str,
+    origin: Origin,
+    stamping: Option<&Stamping>,
+) -> Result<Option<String>, VaultOpError> {
+    let stamping = stamping.filter(|_| origin == Origin::Edit && note_stamp::eligible(rel));
+    let Some(s) = stamping else {
+        write_text(dest, text)?;
+        return Ok(None);
+    };
+    let _held = STAMPED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let stamped = stamped_text(root, rel, dest, text, s);
+    write_text(dest, stamped.as_deref().unwrap_or(text))?;
+    Ok(stamped)
 }
 
 /// What a new note at `abs` is created with by a caller that creates it exclusively (it never
@@ -1290,6 +1312,69 @@ mod tests {
         );
         assert_eq!(crate::vault_events::rel_of(&r, &abs), None);
         assert_eq!(crate::vault_events::rel_of(&r, &r), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_with_a_backslash_is_written_where_it_is_not_where_its_normal_form_points() {
+        let (_d, r) = root();
+        // `draft\..\..\victim.md` is one file name on Unix; as a path it would be outside the vault
+        std::fs::create_dir_all(r.join("draft")).unwrap();
+        let odd = r.join("draft\\..\\..\\victim-ops.md");
+        std::fs::write(&odd, "old\n").unwrap();
+        let victim = r.parent().unwrap().join("victim-ops.md");
+        assert!(!victim.exists());
+        write_note_at(&r, &odd, "new\n", Origin::Edit).unwrap();
+        assert_eq!(std::fs::read_to_string(&odd).unwrap(), "new\n");
+        assert!(!victim.exists(), "wrote outside the vault");
+        put(&r, ".writer/config", "workspace.note-timestamps = true\n");
+        std::fs::write(r.join("a\\b.md"), "old\n").unwrap();
+        std::fs::create_dir_all(r.join("a")).unwrap();
+        std::fs::write(r.join("a/b.md"), "sibling\n").unwrap();
+        let w = write_note_at(&r, &r.join("a\\b.md"), "new\n", Origin::Edit).unwrap();
+        assert!(w.is_some());
+        assert_eq!(
+            std::fs::read_to_string(r.join("a/b.md")).unwrap(),
+            "sibling\n"
+        );
+        assert!(std::fs::read_to_string(r.join("a\\b.md"))
+            .unwrap()
+            .ends_with("new\n"));
+    }
+
+    #[test]
+    fn stamped_writes_from_many_threads_never_move_updated_at_back() {
+        let (_d, r) = root();
+        put(&r, ".writer/config", "workspace.note-timestamps = true\n");
+        put(&r, "a/race.md", OLD);
+        let base = Stamping::TEST.now_ms;
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let r = r.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25i64 {
+                        // a clock that is older for the later threads: its stamp must still go on
+                        let s = Stamping {
+                            now_ms: base + (7 - t) * 1000,
+                            ..Stamping::TEST
+                        };
+                        let text = OLD.replace("Body", &format!("t{t} i{i}"));
+                        write_note_with(&r, "a/race.md", &text, Origin::Edit, Some(&s)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        // 200 edits each at least a second past the one before: nothing was lost to a stale read
+        let at = note_stamp::instant_of(
+            &patch::read_properties(&get(&r, "a/race.md")).unwrap(),
+            note_stamp::UPDATED_AT,
+            None,
+        )
+        .unwrap();
+        assert!(at >= base + 199 * 1000, "{at} vs {base}");
     }
 
     #[cfg(unix)]

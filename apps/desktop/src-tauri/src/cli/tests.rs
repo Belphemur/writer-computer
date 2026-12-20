@@ -1695,6 +1695,30 @@ fn base_create_stamps_the_new_note_once() {
 }
 
 #[test]
+fn a_stamped_task_edit_keeps_every_step_on_the_same_task() {
+    let t = T::new();
+    t.write(".writer/config", "workspace.note-timestamps = true\n");
+    t.write(
+        "Tasks.md",
+        "- [ ] one\n- [ ] two\n- [ ] three\n- [ ] four\n",
+    );
+    // the due edit prepends the stamp's front matter: the status edit must still reach "four"
+    t.ok(&["task:edit", "ref=Tasks.md:4", "due=2024-05-01", "status=x"]);
+    let text = t.read("Tasks.md");
+    assert!(text.starts_with("---\n"), "{text}");
+    assert!(
+        text.contains("- [ ] one\n- [ ] two\n- [ ] three\n- [x] four"),
+        "{text}"
+    );
+    // the answer names the task where it is now, and so does an add to a new note
+    assert_eq!(
+        t.ok(&["task:add", "text=five", "path=New.md"]),
+        "Added New.md:5\n"
+    );
+    assert!(t.read("New.md").lines().nth(4).unwrap().contains("five"));
+}
+
+#[test]
 fn base_create_applies_the_view_filters() {
     let t = T::new();
     t.write(

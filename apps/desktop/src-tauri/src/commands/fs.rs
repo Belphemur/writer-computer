@@ -487,9 +487,17 @@ pub fn save_file_impl(
     let Some((rel, root)) = rel else {
         return write_file_impl(path, content);
     };
-    let written =
-        crate::vault_ops::write_note(&root, &rel, content, crate::vault_ops::Origin::Edit)
-            .map_err(crate::commands::vault_edit::op_err)?;
+    // the bytes go to the path that was authorised, never to the normalised name `rel`
+    let stamping = crate::vault_ops::stamping_for(&root, &rel);
+    let written = crate::vault_ops::write_note_over(
+        &root,
+        &rel,
+        Path::new(path),
+        content,
+        crate::vault_ops::Origin::Edit,
+        stamping.as_ref(),
+    )
+    .map_err(crate::commands::vault_edit::op_err)?;
     Ok(WriteResult {
         path: path.to_string(),
         modified_at: modified_time(resolved),
@@ -1904,6 +1912,21 @@ mod tests {
         // what the editor sends back once it holds the values is written as it is
         let again = save_file_impl(Some(&root), &path, &path.to_string_lossy(), &written).unwrap();
         assert_eq!(again.written, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_goes_to_the_authorised_path_not_to_its_normalised_name() {
+        // one file name on Unix; read as a path it would climb out of the vault
+        let (_d, root, _path) = stamping_vault("x\n");
+        fs::write(root.join(".writer/config"), "").unwrap();
+        fs::create_dir_all(root.join("draft")).unwrap();
+        let odd = root.join("draft\\..\\..\\victim-save.md");
+        fs::write(&odd, "old\n").unwrap();
+        let victim = root.parent().unwrap().join("victim-save.md");
+        save_file_impl(Some(&root), &odd, &odd.to_string_lossy(), "new\n").unwrap();
+        assert_eq!(fs::read_to_string(&odd).unwrap(), "new\n");
+        assert!(!victim.exists(), "a save wrote outside the vault");
     }
 
     #[test]
