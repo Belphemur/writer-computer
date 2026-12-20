@@ -171,6 +171,9 @@ pub fn digest_of_request(
     command: &CommandDescriptor,
     args: &rmpv::Value,
 ) -> Option<(&'static str, String)> {
+    if !matches!(args, rmpv::Value::Map(_)) {
+        return None;
+    }
     let binding = binding_of(command, args)?;
     let digest = digest_of(binding, |key| wire_field(args, key));
     Some((binding.tool, digest))
@@ -343,6 +346,27 @@ mod tests {
         assert_eq!(wire_scalar(&invalid), None);
         let map_with_invalid = rmpv::Value::Map(vec![(rmpv::Value::String("a".into()), invalid)]);
         assert_eq!(wire_scalar(&map_with_invalid), None);
+    }
+
+    /// A non-map `args` has no digest, even for a selector-less binding: the plugin route
+    /// refuses instead of hashing an empty object; positional arrays do not decode as `Args`.
+    #[test]
+    fn non_map_args_has_no_digest_and_positional_args_do_not_decode() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct SampleArgs {
+            tool: String,
+            #[serde(default)]
+            files: Option<String>,
+        }
+        let positional = rmpv::Value::Array(vec![
+            rmpv::Value::String("skill_create".into()),
+            rmpv::Value::Nil,
+        ]);
+        assert!(digest_of_request(&RUN_DESC, &positional).is_none());
+        assert!(digest_of_request(&WRITE_DESC, &positional).is_none());
+        assert!(protocol::from_value::<SampleArgs>(positional).is_err());
     }
 
     /// Pinned: a change here is a protocol change between the stream's side and the request's.

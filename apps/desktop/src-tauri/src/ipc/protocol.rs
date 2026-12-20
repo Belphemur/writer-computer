@@ -153,6 +153,58 @@ fn empty_args() -> rmpv::Value {
     rmpv::Value::Map(Vec::new())
 }
 
+/// Serde helper: a nested typed field is a named MessagePack map, never a positional array
+/// (serde-derived structs and externally tagged enums otherwise accept `visit_seq` too).
+fn named_map_value<'de, D>(deserializer: D) -> Result<rmpv::Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = rmpv::Value::deserialize(deserializer)
+        .map_err(|e| serde::de::Error::custom(e.to_string()))?;
+    match value {
+        rmpv::Value::Map(_) => Ok(value),
+        _ => Err(serde::de::Error::custom("expected a named map")),
+    }
+}
+
+/// [`Request::routing`] decodes only from its named map.
+fn named_routing<'de, D>(deserializer: D) -> Result<Routing, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = named_map_value(deserializer)?;
+    rmpv::ext::from_value(value).map_err(serde::de::Error::custom)
+}
+
+/// [`Response::outcome`] decodes only from its named externally tagged map (`{"Ok": ...}` or
+/// `{"Err": {...}}`), with the `Err` payload a named map too.
+fn named_outcome<'de, D>(deserializer: D) -> Result<Result<rmpv::Value, Error>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = named_map_value(deserializer)?;
+    let rmpv::Value::Map(entries) = value else {
+        unreachable!("named_map_value checked the map")
+    };
+    let [(key, body)] = entries.as_slice() else {
+        return Err(serde::de::Error::custom(
+            "expected a single-variant outcome map",
+        ));
+    };
+    match key.as_str() {
+        Some("Ok") => Ok(Ok(body.clone())),
+        Some("Err") => {
+            if !matches!(body, rmpv::Value::Map(_)) {
+                return Err(serde::de::Error::custom("expected a named map"));
+            }
+            let error: Error =
+                rmpv::ext::from_value(body.clone()).map_err(serde::de::Error::custom)?;
+            Ok(Err(error))
+        }
+        _ => Err(serde::de::Error::custom("unknown outcome variant")),
+    }
+}
+
 /// One request frame's value. `id` is echoed back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -165,7 +217,7 @@ pub struct Request {
     pub cmd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "named_routing")]
     pub routing: Routing,
     #[serde(default = "empty_args")]
     pub args: rmpv::Value,
@@ -176,6 +228,7 @@ pub struct Request {
 pub struct Response {
     pub v: u32,
     pub id: String,
+    #[serde(deserialize_with = "named_outcome")]
     pub outcome: Result<rmpv::Value, Error>,
 }
 
@@ -211,6 +264,9 @@ pub fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
 /// `rmpv::ext` reads enum variants only as `[variant, value]` arrays. Prefer [`from_value`] for
 /// plain structs (no intermediate re-encode).
 pub fn from_wire<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
+    if !matches!(value, rmpv::Value::Map(_)) {
+        return Err("expected a named map".to_string());
+    }
     let bytes = rmp_serde::to_vec_named(&value).map_err(|e| e.to_string())?;
     rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
 }
@@ -220,6 +276,9 @@ pub fn from_wire<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
 /// accepts those only as `[variant, value]` arrays while `rmp_serde::to_vec_named` writes them as
 /// `{"Ok": ...}` maps — use [`from_wire`] for those.
 pub fn from_value<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
+    if !matches!(value, rmpv::Value::Map(_)) {
+        return Err("expected a named map".to_string());
+    }
     rmpv::ext::from_value(value).map_err(|e| e.to_string())
 }
 

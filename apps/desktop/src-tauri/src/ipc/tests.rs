@@ -446,6 +446,10 @@ fn a_foreign_answer_is_not_trusted_by_the_client() {
     let _ = std::fs::create_dir_all(endpoint::ipc_dir(dir.path()));
     std::fs::write(endpoint::token_path(dir.path()), TOKEN).unwrap();
     let not_a_response = protocol::encode_frame(&json!([1, 2, 3])).unwrap();
+    // a positional Response envelope and a positional outcome are both refused
+    let positional_response = protocol::encode_frame(&json!([1, "1", { "Ok": {} }])).unwrap();
+    let positional_outcome =
+        protocol::encode_frame(&json!({ "v": 1, "id": "1", "outcome": ["Ok", {}] })).unwrap();
     // a v=2 whose envelope changed: the version is read before `Response` is decoded
     let foreign_shape = protocol::encode_frame(&json!({ "v": 2, "id": "1", "ok": true })).unwrap();
     let v2_result = protocol::encode_frame(&json!({ "v": 2, "id": "1", "result": {} })).unwrap();
@@ -461,6 +465,14 @@ fn a_foreign_answer_is_not_trusted_by_the_client() {
             "the answer is too large".to_string(),
         ),
         (not_a_response, "the answer is not a response".to_string()),
+        (
+            positional_response,
+            "the answer is not a response".to_string(),
+        ),
+        (
+            positional_outcome,
+            "the answer is not a response".to_string(),
+        ),
         (
             br#"{"v":1,"id":"1","ok":true}"#.to_vec(),
             "different version of the protocol".to_string(),
@@ -1073,6 +1085,43 @@ fn a_wrong_typed_routing_field_is_a_bad_request() {
         let refused = admit(&s, value).expect_err("an integer routing key");
         assert_eq!(refused.error.code, ErrorCode::BadRequest);
         assert_eq!(refused.id, "");
+    });
+}
+
+/// Named maps only (ADR 2026-12-20): positional arrays are refused at the envelope, at the
+/// nested `routing` struct and at the command's `Args` boundary.
+#[test]
+fn positional_arrays_are_refused_at_the_envelope_routing_and_args_boundaries() {
+    rt().block_on(async {
+        let s = shared(Arc::new(FakeHost::default()));
+        let positional = protocol::encode_frame(&json!([
+            protocol::VERSION,
+            "1",
+            TOKEN,
+            "status",
+            null,
+            {},
+            {}
+        ]))
+        .unwrap();
+        let (answer, _) = exchange_bytes(&s, &positional).await;
+        assert_eq!(code_of(&answer), "bad_request");
+        let args = request_frame(TOKEN, "1", "status", None, Routing::default(), json!([]));
+        let (answer, _) = exchange_bytes(&s, &args).await;
+        assert_eq!(code_of(&answer), "invalid_args");
+        let routing = wire(json!({
+            "v": protocol::VERSION,
+            "id": "1",
+            "token": TOKEN,
+            "cmd": "status",
+            "routing": ["chat-a"],
+            "args": {},
+        }));
+        let frame = protocol::encode_frame(&routing).unwrap();
+        let (answer, _) = exchange_bytes(&s, &frame).await;
+        assert_eq!(code_of(&answer), "bad_request");
+        let refused = admit(&s, routing).expect_err("a positional routing");
+        assert_eq!(refused.error.code, ErrorCode::BadRequest);
     });
 }
 
