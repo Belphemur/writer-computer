@@ -14,7 +14,7 @@
 //! - a reference to the file or its folder: refused with the redirect, nothing runs;
 //! - a skill that is switched off or invalid: refused with that reason, before either.
 
-use super::ipc::{reply_of, run_checked, Reply};
+use super::ipc::{run_checked, Reply};
 use super::write::{listed, place_of, RunArgs};
 use crate::agent::api::{SkillScriptAnswer, SkillScriptAsk, SkillScriptReply};
 use crate::agent::skills::DiskSkill;
@@ -141,7 +141,7 @@ async fn finish(
     )
     .await;
     let first = |line: String, text: &str| format!("{line}\n{text}");
-    match ran.map_err(|e| e.message).and_then(|v| reply_of(&v)) {
+    match ran.map_err(|e| e.message) {
         Err(message) => SkillScriptAnswer {
             ok: false,
             text: skills_run::refused_by_skill_run(&name, &script, &message),
@@ -186,7 +186,6 @@ pub(crate) mod tests {
     use crate::ipc::{ChatHandle, RunApproval, ToolRoute};
     use crate::plugin_secrets::PluginSecrets;
     use crate::pysandbox::testkit::Keychain;
-    use serde_json::json;
     use std::fs;
     use std::sync::{Arc, OnceLock};
     use std::time::Instant;
@@ -775,11 +774,13 @@ pub(crate) mod tests {
         let h = host(false, true);
         skill(&h.vault, "", SCRIPT);
         let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
-        let args = RunArgs::parse(
-            json!({"skill": "echoer", "script": "scripts/run.py"})
-                .as_object()
-                .unwrap(),
-        )
+        let args = RunArgs::parse(&crate::features::skills::ipc::SkillRunArgs {
+            skill: "echoer".into(),
+            script: "scripts/run.py".into(),
+            args: None,
+            place: None,
+            files: None,
+        })
         .unwrap();
         let (host, root, handle): (Arc<dyn crate::ipc::Host>, _, Arc<dyn ChatHandle>) =
             (h.clone(), h.vault.clone(), chat.clone());
@@ -794,9 +795,9 @@ pub(crate) mod tests {
             ))
         });
         approve_during_the_wait(&h, &chat);
-        let v = call.join().unwrap().unwrap();
-        let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
-            panic!("a run: {v}");
+        let reply = call.join().unwrap().unwrap();
+        let Reply::Ran { ok, text, .. } = reply else {
+            panic!("a run");
         };
         assert!(ok && text.contains("hello"), "{text}");
         assert_eq!(
@@ -818,11 +819,13 @@ pub(crate) mod tests {
             &format!("touch {}; sleep 2\n", marker.display()),
         );
         let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
-        let args = RunArgs::parse(
-            json!({"skill": "echoer", "script": "scripts/run.py"})
-                .as_object()
-                .unwrap(),
-        )
+        let args = RunArgs::parse(&crate::features::skills::ipc::SkillRunArgs {
+            skill: "echoer".into(),
+            script: "scripts/run.py".into(),
+            args: None,
+            place: None,
+            files: None,
+        })
         .unwrap();
         let (host, root, handle): (Arc<dyn crate::ipc::Host>, _, Arc<dyn ChatHandle>) =
             (h.clone(), h.vault.clone(), chat.clone());
@@ -871,11 +874,13 @@ pub(crate) mod tests {
         let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
         // id() is asked by the first decision, the wait, then the second decision
         chat.hold_at.store(3, SeqCst);
-        let args = RunArgs::parse(
-            json!({"skill": "echoer", "script": "scripts/run.py"})
-                .as_object()
-                .unwrap(),
-        )
+        let args = RunArgs::parse(&crate::features::skills::ipc::SkillRunArgs {
+            skill: "echoer".into(),
+            script: "scripts/run.py".into(),
+            args: None,
+            place: None,
+            files: None,
+        })
         .unwrap();
         let (host, root, handle): (Arc<dyn crate::ipc::Host>, _, Arc<dyn ChatHandle>) =
             (h.clone(), h.vault.clone(), chat.clone());

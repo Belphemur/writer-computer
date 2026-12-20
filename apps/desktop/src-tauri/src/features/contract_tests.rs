@@ -778,22 +778,27 @@ fn a_contribution_id_must_be_namespaced_and_unique() {
 /// so two features and the core never share a name, and tied to the feature's own switch.
 fn check_ipc_commands(def: &dyn Feature<Wry>) -> Result<(), String> {
     let m = def.manifest().map_err(|e| e.to_string())?;
-    let core: Vec<&str> = crate::ipc::commands::CORE.iter().map(|c| c.name).collect();
+    let core: Vec<&str> = crate::ipc::commands::CORE
+        .iter()
+        .map(|c| c.name())
+        .collect();
     for c in def.ipc_commands() {
-        if !c.name.starts_with(&format!("{}:", m.id)) {
+        if !c.name().starts_with(&format!("{}:", m.id)) {
             return Err(format!(
                 "ipc command {} must be named {}:<name>",
-                c.name, m.id
+                c.name(),
+                m.id
             ));
         }
         if c.feature != Some(m.id.as_str()) {
             return Err(format!(
                 "ipc command {} must name its feature {}",
-                c.name, m.id
+                c.name(),
+                m.id
             ));
         }
-        if core.contains(&c.name) {
-            return Err(format!("ipc command {} replaces a core command", c.name));
+        if core.contains(&c.name()) {
+            return Err(format!("ipc command {} replaces a core command", c.name()));
         }
     }
     Ok(())
@@ -808,7 +813,7 @@ fn every_feature_socket_command_is_namespaced_unique_and_tied_to_its_feature() {
     {
         check_ipc_commands(def).unwrap();
         for c in def.ipc_commands() {
-            assert!(seen.insert(c.name), "duplicate ipc command {}", c.name);
+            assert!(seen.insert(c.name()), "duplicate ipc command {}", c.name());
         }
     }
     assert!(
@@ -830,21 +835,42 @@ fn a_socket_command_that_is_not_namespaced_or_names_another_feature_fails_the_co
             self.0
         }
     }
-    const fn cmd(name: &'static str, feature: Option<&'static str>) -> IpcCommand {
-        IpcCommand {
-            name,
-            vault: VaultRule::Optional,
-            timeout: Duration::from_secs(5),
-            feature,
-            tools: &[],
-            run: |_| boxed(async { Ok(Value::Null) }),
+    struct Named {
+        name: &'static str,
+    }
+    impl crate::ipc::Rpc for Named {
+        type Args = ();
+        type Reply = ();
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn call(
+            &self,
+            _: crate::ipc::Call,
+            _: (),
+        ) -> crate::ipc::BoxFuture<'static, Result<(), crate::ipc::IpcError>> {
+            boxed(async { Ok(()) })
         }
     }
-    static GOOD: &[IpcCommand] = &[cmd("bad:ok", Some("bad"))];
-    static NOT_NAMESPACED: &[IpcCommand] = &[cmd("export", Some("bad"))];
-    static OTHER_FEATURE: &[IpcCommand] = &[cmd("bad:x", Some("other"))];
-    static NO_FEATURE: &[IpcCommand] = &[cmd("bad:y", None)];
-    static CORE_NAME: &[IpcCommand] = &[cmd("status", Some("bad"))];
+    macro_rules! one_command {
+        ($ep:ident, $arr:ident, $name:literal, $feature:expr) => {
+            static $ep: crate::ipc::Adapted<Named> = crate::ipc::Adapted::new(
+                Named { name: $name },
+                crate::ipc::CommandDescriptor {
+                    vault: VaultRule::Optional,
+                    timeout: Duration::from_secs(5),
+                    feature: $feature,
+                    tools: &[],
+                },
+            );
+            static $arr: &[IpcCommand] = &[IpcCommand { endpoint: &$ep }];
+        };
+    }
+    one_command!(GOOD_EP, GOOD, "bad:ok", Some("bad"));
+    one_command!(NOT_NAMESPACED_EP, NOT_NAMESPACED, "export", Some("bad"));
+    one_command!(OTHER_FEATURE_EP, OTHER_FEATURE, "bad:x", Some("other"));
+    one_command!(NO_FEATURE_EP, NO_FEATURE, "bad:y", None);
+    one_command!(CORE_NAME_EP, CORE_NAME, "status", Some("bad"));
     assert!(check_ipc_commands(&Bad(GOOD)).is_ok());
     for bad in [NOT_NAMESPACED, OTHER_FEATURE, NO_FEATURE, CORE_NAME] {
         assert!(check_ipc_commands(&Bad(bad)).is_err());

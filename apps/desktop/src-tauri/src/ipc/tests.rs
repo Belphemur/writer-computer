@@ -1,19 +1,22 @@
-//! Tests of the CLI-to-app socket (ADR 2026-11-18, "Tests"). The protocol and the guards run
-//! through `handle_connection` over an in-memory duplex stream and a fake `Host`; the endpoint
-//! (permissions, stale socket, token rotation) and the client over a real Unix socket. Fixture
-//! vaults live in temp dirs; nothing touches a real vault or the real app data dir. The Windows
-//! pipe (`windows.rs`) has no test: it cannot run here.
+//! Tests of the CLI-to-app socket (ADR 2026-11-18, "Tests"; MessagePack frames ADR 2026-12-20).
+//! The protocol and the guards run through `handle_connection` over an in-memory duplex stream and
+//! a fake `Host`; the endpoint (permissions, stale socket, token rotation) and the client over a
+//! real Unix socket. Fixture vaults live in temp dirs; nothing touches a real vault or the real
+//! app data dir. The Windows pipe (`windows.rs`) has no test: it cannot run here.
 
 use super::bridge::WindowBridge;
 use super::client::{self, ClientError};
 use super::endpoint;
 use super::host::BoxFuture;
-use super::protocol::{self, ErrorCode, IpcError};
-use super::registry::{boxed, IpcCommand, Registry, VaultRule};
+use super::protocol::{self, ErrorCode, IpcError, Request, Response, Routing};
+use super::registry::{
+    boxed, Adapted, Call, CommandDescriptor, IpcCommand, Registry, Rpc, VaultRule,
+};
 use super::server::{self, admit, handle_connection, Shared};
 use super::Host;
 use parking_lot::Mutex;
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +27,56 @@ const TOKEN: &str = "T0KEN-0123456789";
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("../../../shared/ipc-vectors.json")).unwrap()
+}
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn wire(json: Value) -> rmpv::Value {
+    protocol::to_wire(&json).unwrap()
+}
+
+fn wire_json(value: rmpv::Value) -> Value {
+    crate::cli::cmd_app::wire_to_json(value)
+}
+
+fn response_json(response: &Response) -> Value {
+    let mut out = json!({ "v": response.v, "id": response.id });
+    match &response.outcome {
+        Ok(result) => {
+            out["ok"] = json!(true);
+            out["result"] = wire_json(result.clone());
+        }
+        Err(e) => {
+            out["ok"] = json!(false);
+            out["error"] = json!({ "code": e.code, "message": e.message });
+        }
+    }
+    out
+}
+
+fn request_frame(
+    token: &str,
+    id: &str,
+    cmd: &str,
+    vault: Option<&str>,
+    routing: Routing,
+    args: Value,
+) -> Vec<u8> {
+    let request = Request {
+        v: protocol::VERSION,
+        id: id.to_string(),
+        token: token.to_string(),
+        cmd: cmd.to_string(),
+        vault: vault.map(str::to_string),
+        routing,
+        args: wire(args),
+    };
+    protocol::encode_frame(&request).unwrap()
 }
 
 // ---------- a fake app ----------
@@ -98,44 +151,100 @@ impl Host for FakeHost {
 
 // ---------- extra commands: the fixture feature's contribution, a slow one, a panicking one ----------
 
-use crate::features::fixture::{ipc_greet as greet, IPC_COMMANDS as FEATURE_COMMANDS};
+use crate::features::fixture::IPC_COMMANDS as FEATURE_COMMANDS;
 
 static GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static TEST_COMMANDS: &[IpcCommand] = &[
-    IpcCommand {
-        name: "test:slow",
-        vault: VaultRule::Optional,
-        timeout: Duration::from_millis(100),
-        feature: None,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+struct Slow;
+impl Rpc for Slow {
+    type Args = EmptyArgs;
+    type Reply = Value;
+    fn name(&self) -> &'static str {
+        "test:slow"
+    }
+    fn call(&self, _: Call, _: EmptyArgs) -> BoxFuture<'static, Result<Value, IpcError>> {
+        boxed(std::future::pending())
+    }
+}
+
+struct Holds;
+impl Rpc for Holds {
+    type Args = EmptyArgs;
+    type Reply = Value;
+    fn name(&self) -> &'static str {
+        "test:holds"
+    }
+    fn call(&self, _: Call, _: EmptyArgs) -> BoxFuture<'static, Result<Value, IpcError>> {
+        boxed(async {
+            let (_tx, waiter) = super::CardWaiter::new(Box::new(|| {
+                GONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let _ = waiter.wait(Duration::from_secs(60)).await;
+            Ok(json!({}))
+        })
+    }
+}
+
+struct Panic;
+impl Rpc for Panic {
+    type Args = EmptyArgs;
+    type Reply = Value;
+    fn name(&self) -> &'static str {
+        "test:panic"
+    }
+    fn call(&self, _: Call, _: EmptyArgs) -> BoxFuture<'static, Result<Value, IpcError>> {
+        boxed(async { panic!("boom") })
+    }
+}
+
+struct Big;
+impl Rpc for Big {
+    type Args = EmptyArgs;
+    type Reply = String;
+    fn name(&self) -> &'static str {
+        "test:big"
+    }
+    fn call(&self, _: Call, _: EmptyArgs) -> BoxFuture<'static, Result<String, IpcError>> {
+        boxed(async { Ok("x".repeat(protocol::MAX_MESSAGE_BYTES)) })
+    }
+}
+
+const fn test_descriptor(
+    vault: VaultRule,
+    timeout_ms: u64,
+    feature: Option<&'static str>,
+) -> CommandDescriptor {
+    CommandDescriptor {
+        vault,
+        timeout: Duration::from_millis(timeout_ms),
+        feature,
         tools: &[],
-        run: |_| boxed(std::future::pending()),
-    },
-    // holds a card's wait the way a waiting call does; `GONE` counts the waits dropped unanswered
-    IpcCommand {
-        name: "test:holds",
-        vault: VaultRule::Optional,
+    }
+}
+
+static SLOW: Adapted<Slow> = Adapted::new(Slow, test_descriptor(VaultRule::Optional, 100, None));
+static HOLDS: Adapted<Holds> = Adapted::new(
+    Holds,
+    CommandDescriptor {
         timeout: Duration::from_secs(60),
-        feature: None,
-        tools: &[],
-        run: |_| {
-            boxed(async {
-                let (_tx, waiter) = super::CardWaiter::new(Box::new(|| {
-                    GONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }));
-                let _ = waiter.wait(Duration::from_secs(60)).await;
-                Ok(json!({}))
-            })
-        },
+        ..test_descriptor(VaultRule::Optional, 60_000, None)
     },
-    IpcCommand {
-        name: "test:panic",
-        vault: VaultRule::Optional,
-        timeout: Duration::from_secs(5),
-        feature: Some("fixture-hello"),
-        tools: &[],
-        run: |_| boxed(async { panic!("boom") }),
-    },
+);
+static PANIC: Adapted<Panic> = Adapted::new(
+    Panic,
+    test_descriptor(VaultRule::Optional, 5_000, Some("fixture-hello")),
+);
+static BIG: Adapted<Big> = Adapted::new(Big, test_descriptor(VaultRule::Optional, 5_000, None));
+
+static TEST_COMMANDS: &[IpcCommand] = &[
+    IpcCommand { endpoint: &SLOW },
+    IpcCommand { endpoint: &HOLDS },
+    IpcCommand { endpoint: &PANIC },
+    IpcCommand { endpoint: &BIG },
 ];
 
 fn shared_with(host: Arc<FakeHost>, extra: &'static [IpcCommand]) -> Arc<Shared> {
@@ -155,15 +264,24 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// Send `bytes` as one connection and return the answer line, parsed, and the bytes after it.
+fn decode_response_bytes(out: &[u8]) -> (Value, Vec<u8>) {
+    assert!(out.len() >= 4, "an answer frame");
+    let header: [u8; 4] = out[..4].try_into().unwrap();
+    let len = u32::from_le_bytes(header) as usize;
+    assert!(out.len() >= 4 + len, "a complete answer frame");
+    let value = protocol::decode_frame_bytes(&out[..4 + len]).expect("a valid answer frame");
+    let response: Response = protocol::from_wire(value).expect("a response");
+    (response_json(&response), out[4 + len..].to_vec())
+}
+
+/// Send `bytes` as one connection and return the answer frame as JSON, and any bytes after it.
 async fn exchange_bytes(shared: &Arc<Shared>, bytes: &[u8]) -> (Value, Vec<u8>) {
     exchange(shared, bytes, false).await
 }
 
-/// [`exchange_bytes`] where the client closes its end after the bytes (a request that never
-/// completes its line has nothing else to say).
+/// [`exchange_bytes`] where the client closes its end after the bytes.
 async fn exchange(shared: &Arc<Shared>, bytes: &[u8], close: bool) -> (Value, Vec<u8>) {
-    let (mut client, server) = tokio::io::duplex(1 << 20);
+    let (mut client, server) = tokio::io::duplex(2 << 20);
     let task = tokio::spawn(handle_connection(server, shared.clone(), None));
     client.write_all(bytes).await.unwrap();
     // a client keeps its end open until it has the answer: the server reads a close as "gone"
@@ -173,25 +291,19 @@ async fn exchange(shared: &Arc<Shared>, bytes: &[u8], close: bool) -> (Value, Ve
     let mut out = Vec::new();
     client.read_to_end(&mut out).await.unwrap();
     task.await.unwrap();
-    let end = out
-        .iter()
-        .position(|b| *b == b'\n')
-        .expect("an answer line");
-    let line: Value = serde_json::from_slice(&out[..end]).unwrap();
-    (line, out[end + 1..].to_vec())
+    decode_response_bytes(&out)
 }
 
 async fn ask(shared: &Arc<Shared>, cmd: &str, vault: Option<&Path>, args: Value) -> Value {
-    let mut line = serde_json::to_vec(&protocol::request_json(
-        "1",
+    let frame = request_frame(
         TOKEN,
+        "1",
         cmd,
         vault.map(|v| v.to_str().unwrap()),
-        args.as_object().unwrap(),
-    ))
-    .unwrap();
-    line.push(b'\n');
-    exchange_bytes(shared, &line).await.0
+        Routing::default(),
+        args,
+    );
+    exchange_bytes(shared, &frame).await.0
 }
 
 fn code_of(answer: &Value) -> &str {
@@ -230,24 +342,74 @@ fn fixture() -> Fixture {
 // ---------- the shared vectors ----------
 
 #[test]
-fn the_server_admits_every_vector_request_and_refuses_every_vector_refusal() {
+fn the_server_admits_every_vector_request_and_the_client_encodes_it_exactly() {
     let v = vectors();
     assert_eq!(v["version"], protocol::VERSION);
     assert_eq!(v["maxMessageBytes"], protocol::MAX_MESSAGE_BYTES);
     let s = shared(Arc::new(FakeHost::default()));
     assert_eq!(s.token, v["token"].as_str().unwrap());
     for case in v["requests"].as_array().unwrap() {
-        let line = serde_json::to_vec(&case["line"]).unwrap();
-        let admitted = admit(&s, &line).unwrap_or_else(|r| panic!("{}: {:?}", case["name"], r));
-        assert_eq!(admitted.command.name, case["cmd"].as_str().unwrap());
-        assert_eq!(admitted.request.vault.as_deref(), case["vault"].as_str());
-    }
-    for case in v["refusals"].as_array().unwrap() {
-        let refused = admit(&s, case["raw"].as_str().unwrap().as_bytes())
-            .expect_err(case["name"].as_str().unwrap());
+        let frame = hex_bytes(case["frameHex"].as_str().unwrap());
+        let value = protocol::decode_frame_bytes(&frame).expect("a frame");
+        let request: Request = protocol::from_wire(value.clone()).unwrap();
+        let admitted =
+            admit(&s, value).unwrap_or_else(|r| panic!("{}: {:?}", case["name"], r.error));
+        assert_eq!(admitted.command.name(), case["cmd"].as_str().unwrap());
         assert_eq!(
-            refused.error.code.as_str(),
-            case["code"].as_str().unwrap(),
+            admitted.request.vault,
+            case["vault"].as_str().map(str::to_string)
+        );
+        assert_eq!(
+            request.routing,
+            serde_json::from_value::<Routing>(case.get("routing").cloned().unwrap_or(json!({})))
+                .unwrap()
+        );
+        // the client's own encoder produces the same bytes for the same fields
+        let args = match &request.args {
+            rmpv::Value::Map(_) => request.args.clone(),
+            _ => unreachable!(),
+        };
+        let encoded = client::encode_request(
+            TOKEN,
+            case["cmd"].as_str().unwrap(),
+            case["vault"].as_str(),
+            &request.routing,
+            args,
+        )
+        .unwrap();
+        assert_eq!(encoded, frame, "{}", case["name"]);
+    }
+}
+
+#[test]
+fn the_server_encodes_every_vector_response_and_the_client_decodes_it() {
+    for case in vectors()["responses"].as_array().unwrap() {
+        let frame = hex_bytes(case["frameHex"].as_str().unwrap());
+        let value = protocol::decode_frame_bytes(&frame).expect("a frame");
+        let response: Response = protocol::from_wire(value).unwrap();
+        assert_eq!(response.id, case["id"].as_str().unwrap());
+        match (&response.outcome, case["ok"].as_bool().unwrap()) {
+            (Ok(result), true) => assert_eq!(wire_json(result.clone()), case["result"]),
+            (Err(e), false) => {
+                assert_eq!(e.code, case["code"].as_str().unwrap());
+                assert_eq!(e.message, case["message"].as_str().unwrap());
+            }
+            _ => panic!("{}: ok does not match", case["name"]),
+        }
+        let outcome = match &response.outcome {
+            Ok(r) => Ok(r.clone()),
+            Err(e) => Err(IpcError::new(
+                match e.code.as_str() {
+                    "unauthorized" => ErrorCode::Unauthorized,
+                    other => panic!("add {other} to the test"),
+                },
+                e.message.clone(),
+            )),
+        };
+        let rebuilt = Response::from_outcome(&response.id, outcome);
+        assert_eq!(
+            protocol::encode_frame(&rebuilt).unwrap(),
+            frame,
             "{}",
             case["name"]
         );
@@ -255,61 +417,161 @@ fn the_server_admits_every_vector_request_and_refuses_every_vector_refusal() {
 }
 
 #[test]
-fn the_server_encodes_every_vector_response_and_the_client_decodes_it() {
-    for case in vectors()["responses"].as_array().unwrap() {
-        let expect = &case["expect"];
-        let id = expect["id"].as_str().unwrap();
-        let outcome = if expect["ok"].as_bool().unwrap() {
-            Ok(expect["result"].clone())
-        } else {
-            Err(IpcError::new(
-                match expect["code"].as_str().unwrap() {
-                    "unauthorized" => ErrorCode::Unauthorized,
-                    "bad_request" => ErrorCode::BadRequest,
-                    other => panic!("add {other} to the test"),
-                },
-                expect["message"].as_str().unwrap(),
-            ))
-        };
-        let line = protocol::response_line(id, &outcome);
-        assert_eq!(*line.last().unwrap(), b'\n');
-        let sent: Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(sent, case["line"], "{}", case["name"]);
-
-        let parsed = protocol::parse_response(&serde_json::to_vec(&case["line"]).unwrap()).unwrap();
-        assert_eq!(parsed.id, id);
-        match (parsed.outcome, expect["ok"].as_bool().unwrap()) {
-            (Ok(result), true) => assert_eq!(result, expect["result"]),
-            (Err(e), false) => {
-                assert_eq!(e.code, expect["code"].as_str().unwrap());
-                assert_eq!(e.message, expect["message"].as_str().unwrap());
+fn the_vector_refusals_are_refused_with_their_codes() {
+    let v = vectors();
+    rt().block_on(async {
+        let s = shared(Arc::new(FakeHost::default()));
+        for case in v["refusals"].as_array().unwrap() {
+            let code = case["code"].as_str().unwrap();
+            let name = case["name"].as_str().unwrap();
+            if let Some(hex) = case["frameHex"].as_str() {
+                let bytes = hex_bytes(hex);
+                let value = protocol::decode_frame_bytes(&bytes).unwrap();
+                let refused = admit(&s, value).expect_err(name);
+                assert_eq!(refused.error.code.as_str(), code, "{name}");
+            } else {
+                let raw = hex_bytes(case["rawHex"].as_str().unwrap());
+                let (answer, _) = exchange_bytes(&s, &raw).await;
+                assert_eq!(code_of(&answer), code, "{name}");
             }
-            _ => panic!("{}: ok does not match", case["name"]),
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_foreign_answer_is_not_trusted_by_the_client() {
+    let dir = tempfile::tempdir().unwrap();
+    // a socket that answers with garbage, an older JSON answer, or another version
+    let _ = std::fs::create_dir_all(endpoint::ipc_dir(dir.path()));
+    std::fs::write(endpoint::token_path(dir.path()), TOKEN).unwrap();
+    let not_a_response = protocol::encode_frame(&json!([1, 2, 3])).unwrap();
+    // a positional Response envelope and a positional outcome are both refused
+    let positional_response = protocol::encode_frame(&json!([1, "1", { "Ok": {} }])).unwrap();
+    let positional_outcome =
+        protocol::encode_frame(&json!({ "v": 1, "id": "1", "outcome": ["Ok", {}] })).unwrap();
+    // a v=2 whose envelope changed: the version is read before `Response` is decoded
+    let foreign_shape = protocol::encode_frame(&json!({ "v": 2, "id": "1", "ok": true })).unwrap();
+    let v2_result = protocol::encode_frame(&json!({ "v": 2, "id": "1", "result": {} })).unwrap();
+    let other_version = protocol::encode_frame(&Response {
+        v: 2,
+        id: "1".into(),
+        outcome: Ok(wire(json!({}))),
+    })
+    .unwrap();
+    for (bytes, expect) in [
+        (
+            b"not a frame".to_vec(),
+            "the answer is too large".to_string(),
+        ),
+        (not_a_response, "the answer is not a response".to_string()),
+        (
+            positional_response,
+            "the answer is not a response".to_string(),
+        ),
+        (
+            positional_outcome,
+            "the answer is not a response".to_string(),
+        ),
+        (
+            br#"{"v":1,"id":"1","ok":true}"#.to_vec(),
+            "different version of the protocol".to_string(),
+        ),
+        (
+            foreign_shape,
+            "different version of the protocol".to_string(),
+        ),
+        (v2_result, "different version of the protocol".to_string()),
+        (
+            other_version,
+            "different version of the protocol".to_string(),
+        ),
+    ] {
+        let socket = endpoint::socket_path(dir.path());
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let bytes2 = bytes.clone();
+        let t = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = std::io::Read::read(&mut conn, &mut req);
+            let _ = std::io::Write::write_all(&mut conn, &bytes2);
+        });
+        let err = client::call(
+            dir.path(),
+            "status",
+            None,
+            &Routing::default(),
+            wire(json!({})),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        t.join().unwrap();
+        let text = err.to_string();
+        assert!(text.contains(&expect), "{expect}: {err:?}");
+        if expect.contains("different version") {
+            assert!(matches!(err, ClientError::VersionMismatch), "{err:?}");
+            assert!(text.contains("restart the app"), "{text}");
+        } else {
+            assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
         }
     }
 }
 
+/// A valid answer whose payload length low byte is `{` (0x7b) is not an older JSON answer.
+#[cfg(unix)]
 #[test]
-fn the_client_encodes_every_vector_request_exactly() {
-    for case in vectors()["requests"].as_array().unwrap() {
-        let args = case["args"].as_object().unwrap();
-        let line = client::encode_request(
-            TOKEN,
-            case["cmd"].as_str().unwrap(),
-            case["vault"].as_str(),
-            args,
+fn a_valid_answer_whose_length_low_byte_is_a_brace_is_accepted() {
+    // the exact payload length whose low byte is 0x7b (`{`)
+    let response_frame = |len: usize| {
+        let build = |pad: usize| {
+            let response = Response {
+                v: protocol::VERSION,
+                id: "1".into(),
+                outcome: Ok(wire(json!({ "pad": "x".repeat(pad) }))),
+            };
+            protocol::encode_frame_unchecked(&response).unwrap()
+        };
+        let mut pad = len;
+        loop {
+            let frame = build(pad);
+            let got = frame.len() - 4;
+            if got == len {
+                return frame;
+            }
+            pad = if got < len {
+                pad + (len - got)
+            } else {
+                pad.saturating_sub(got - len)
+            };
+            assert!(pad > 0, "cannot reach payload length {len}");
+        }
+    };
+    for len in [123usize, 379] {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = std::fs::create_dir_all(endpoint::ipc_dir(dir.path()));
+        std::fs::write(endpoint::token_path(dir.path()), TOKEN).unwrap();
+        let bytes = response_frame(len);
+        assert_eq!(bytes[0], b'{', "the low length byte is 0x7b at {len}");
+        let socket = endpoint::socket_path(dir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = std::io::Read::read(&mut conn, &mut req);
+            let _ = std::io::Write::write_all(&mut conn, &bytes);
+        });
+        let ok = client::call(
+            dir.path(),
+            "status",
+            None,
+            &Routing::default(),
+            wire(json!({})),
+            Duration::from_secs(1),
         );
-        assert_eq!(*line.last().unwrap(), b'\n');
-        let sent: Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(sent, case["line"], "{}", case["name"]);
+        t.join().unwrap();
+        assert!(ok.is_ok(), "{len}: {ok:?}");
     }
-}
-
-#[test]
-fn a_foreign_answer_is_not_trusted_by_the_client() {
-    assert!(protocol::parse_response(b"not json").is_err());
-    assert!(protocol::parse_response(br#"{"v":2,"id":"1","ok":true}"#).is_err());
-    assert!(protocol::parse_response(br#"{"v":1,"id":"1"}"#).is_err());
 }
 
 // ---------- the guards ----------
@@ -318,12 +580,9 @@ fn a_foreign_answer_is_not_trusted_by_the_client() {
 fn a_wrong_or_missing_token_gets_one_generic_error_and_the_connection_closes() {
     rt().block_on(async {
         let s = shared(Arc::new(FakeHost::default()));
-        let wrong = json!({"v":1,"id":"5","token":"nope","cmd":"status","args":{}});
-        let missing = json!({"v":1,"id":"6","cmd":"status","args":{}});
-        for (req, id) in [(wrong, "5"), (missing, "6")] {
-            let mut line = serde_json::to_vec(&req).unwrap();
-            line.push(b'\n');
-            let (answer, rest) = exchange_bytes(&s, &line).await;
+        for (token, id) in [("nope", "5"), ("", "6")] {
+            let frame = request_frame(token, id, "status", None, Routing::default(), json!({}));
+            let (answer, rest) = exchange_bytes(&s, &frame).await;
             assert_eq!(code_of(&answer), "unauthorized");
             assert_eq!(answer["id"], id);
             assert_eq!(answer["error"]["message"], "unauthorized", "no detail");
@@ -333,28 +592,42 @@ fn a_wrong_or_missing_token_gets_one_generic_error_and_the_connection_closes() {
 }
 
 #[test]
-fn an_oversized_message_is_refused_and_one_at_the_limit_is_read() {
+fn an_oversized_frame_is_refused_before_allocation_and_one_at_the_limit_is_read() {
     rt().block_on(async {
         let s = shared(Arc::new(FakeHost::default()));
-        let line_of = |len: usize| {
-            let base = json!({"v":1,"id":"1","token":TOKEN,"cmd":"status","args":{"pad":""}});
-            let base_len = serde_json::to_vec(&base).unwrap().len();
-            let mut v = base;
-            v["args"]["pad"] = json!("x".repeat(len - base_len));
-            let mut bytes = serde_json::to_vec(&v).unwrap();
-            assert_eq!(bytes.len(), len);
-            bytes.push(b'\n');
-            bytes
+        let make = |payload_len: usize| {
+            let mut pad = String::new();
+            // solve the MessagePack string length by growing until the whole frame fits exactly
+            let build = |pad: String| {
+                let request = Request {
+                    v: protocol::VERSION,
+                    id: "1".into(),
+                    token: TOKEN.into(),
+                    cmd: "status".into(),
+                    vault: None,
+                    routing: Routing::default(),
+                    args: wire(json!({ "pad": pad })),
+                };
+                protocol::encode_frame_unchecked(&request)
+            };
+            let overhead = build(String::new()).unwrap().len();
+            assert!(payload_len > overhead);
+            pad.push_str(&"x".repeat(payload_len - overhead));
+            let frame = build(pad).unwrap();
+            assert_eq!(frame.len(), 4 + payload_len, "exact payload length");
+            frame
         };
         // exactly at the limit: past the size check; `status` takes no `pad`, so refused for that
-        let (answer, _) = exchange_bytes(&s, &line_of(protocol::MAX_MESSAGE_BYTES)).await;
+        let (answer, _) = exchange_bytes(&s, &make(protocol::MAX_MESSAGE_BYTES)).await;
         assert_eq!(code_of(&answer), "invalid_args");
-        // one byte more
-        let (answer, _) = exchange_bytes(&s, &line_of(protocol::MAX_MESSAGE_BYTES + 1)).await;
+        // one byte more: the declared length is refused before a buffer is allocated
+        let (answer, _) = exchange_bytes(&s, &make(protocol::MAX_MESSAGE_BYTES + 1)).await;
         assert_eq!(code_of(&answer), "too_large");
-        // a line that never ends
-        let endless = vec![b'a'; protocol::MAX_MESSAGE_BYTES * 2];
-        let (answer, _) = exchange_bytes(&s, &endless).await;
+        // a declared length over the cap with no payload at all is refused too
+        let header = ((protocol::MAX_MESSAGE_BYTES + 1) as u32)
+            .to_le_bytes()
+            .to_vec();
+        let (answer, _) = exchange_bytes(&s, &header).await;
         assert_eq!(code_of(&answer), "too_large");
     });
 }
@@ -369,18 +642,18 @@ fn a_request_that_does_not_arrive_in_time_times_out() {
         let mut out = Vec::new();
         client.read_to_end(&mut out).await.unwrap();
         task.await.unwrap();
-        let answer: Value = serde_json::from_slice(&out).unwrap();
+        let (answer, _) = decode_response_bytes(&out);
         assert_eq!(code_of(&answer), "timeout");
     });
 }
 
 #[test]
-fn a_line_without_a_newline_or_with_garbage_is_a_bad_request() {
+fn garbage_is_a_bad_request() {
     rt().block_on(async {
         let s = shared(Arc::new(FakeHost::default()));
-        let (answer, _) = exchange(&s, b"{\"v\":1", true).await;
+        let (answer, _) = exchange(&s, &[1, 0, 0, 0], true).await;
         assert_eq!(code_of(&answer), "bad_request");
-        let (answer, _) = exchange_bytes(&s, b"hello\n").await;
+        let (answer, _) = exchange(&s, &[0xff; 3], true).await;
         assert_eq!(code_of(&answer), "bad_request");
         assert_eq!(answer["id"], "");
     });
@@ -397,16 +670,15 @@ fn a_caller_that_closes_during_a_wait_ends_the_wait() {
         let before = GONE.load(std::sync::atomic::Ordering::SeqCst);
         let (mut client, server) = tokio::io::duplex(1 << 20);
         let task = tokio::spawn(handle_connection(server, s.clone(), None));
-        let mut line = serde_json::to_vec(&protocol::request_json(
-            "1",
+        let frame = request_frame(
             TOKEN,
+            "1",
             "test:holds",
             None,
-            &serde_json::Map::new(),
-        ))
-        .unwrap();
-        line.push(b'\n');
-        client.write_all(&line).await.unwrap();
+            Routing::default(),
+            json!({}),
+        );
+        client.write_all(&frame).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!task.is_finished(), "the call is waiting");
         drop(client);
@@ -494,16 +766,25 @@ fn the_in_app_link_dispatches_like_the_socket_and_a_gone_chat_ends_its_wait() {
         crate::features::scope::Spawner::detached(),
         Arc::new(crate::cli::SocketLink),
     );
-    let v = link
-        .call(&env, "status", Some(&f.root), Map::new())
-        .unwrap();
+    let v = wire_json(
+        link.call(
+            &env,
+            "status",
+            Some(&f.root),
+            Routing::default(),
+            wire(json!({})),
+        )
+        .unwrap(),
+    );
     assert_eq!(v["version"], "9.9.9");
     assert_eq!(v["vaultOpen"], true);
     let remote = |e: ClientError| match e {
         ClientError::Remote(r) => r.code,
         other => panic!("{other:?}"),
     };
-    let unknown = link.call(&env, "test:nope", None, Map::new()).unwrap_err();
+    let unknown = link
+        .call(&env, "test:nope", None, Routing::default(), wire(json!({})))
+        .unwrap_err();
     assert_eq!(remote(unknown), ErrorCode::UnknownCommand.as_str());
     // a wait of a minute ends as soon as the chat's process is gone
     let flip = Arc::clone(&alive);
@@ -512,7 +793,15 @@ fn the_in_app_link_dispatches_like_the_socket_and_a_gone_chat_ends_its_wait() {
         flip.store(false, Ordering::SeqCst);
     });
     let started = std::time::Instant::now();
-    let e = link.call(&env, "test:holds", None, Map::new()).unwrap_err();
+    let e = link
+        .call(
+            &env,
+            "test:holds",
+            None,
+            Routing::default(),
+            wire(json!({})),
+        )
+        .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(remote(e), ErrorCode::Unavailable.as_str());
 }
@@ -553,7 +842,7 @@ fn open_confines_the_path_and_asks_the_window_through_its_open_path() {
 }
 
 #[test]
-fn open_refuses_both_line_and_anchor_and_unknown_arguments() {
+fn open_refuses_both_line_and_anchor_and_unknown_or_missing_arguments() {
     rt().block_on(async {
         let f = fixture();
         let s = shared(FakeHost::with_vault(&f.root));
@@ -667,7 +956,7 @@ fn active_returns_the_path_kind_and_line_and_never_text() {
         assert_eq!(answer["ok"], true, "{answer}");
         let result = answer["result"].as_object().unwrap();
         let mut keys: Vec<_> = result.keys().cloned().collect();
-        keys.sort(); // order is the insertion order (a dependency enables serde_json's preserve_order)
+        keys.sort();
         assert_eq!(keys, ["kind", "line", "path"], "exactly these fields");
         assert_eq!(result["path"], "Projects/Alpha.md");
         assert_eq!(result["kind"], "markdown");
@@ -691,48 +980,195 @@ fn active_returns_the_path_kind_and_line_and_never_text() {
 fn a_feature_command_is_registered_with_its_feature_and_gone_without_it() {
     rt().block_on(async {
         let host = Arc::new(FakeHost::default());
-        let line = |cmd: &str| {
-            let mut m = Map::new();
-            m.insert("name".into(), json!("Ada"));
-            let mut l =
-                serde_json::to_vec(&protocol::request_json("1", TOKEN, cmd, None, &m)).unwrap();
-            l.push(b'\n');
-            l
-        };
+        let frame = request_frame(
+            TOKEN,
+            "1",
+            "fixture-hello:greet",
+            None,
+            Routing::default(),
+            json!({"name": "Ada"}),
+        );
         // the feature is running and live: it works and uses the shared plumbing
         let with = shared_with(host.clone(), FEATURE_COMMANDS);
         host.live.lock().push("fixture-hello".into());
-        let (answer, _) = exchange_bytes(&with, &line("fixture-hello:greet")).await;
+        let (answer, _) = exchange_bytes(&with, &frame).await;
         assert_eq!(answer["result"]["greeting"], "hello Ada");
         // its switch is off or it failed: the command says so
         host.live.lock().clear();
-        let (answer, _) = exchange_bytes(&with, &line("fixture-hello:greet")).await;
+        let (answer, _) = exchange_bytes(&with, &frame).await;
         assert_eq!(code_of(&answer), "feature_off");
         // the feature is not running at all: the command does not exist
         let without = shared(host.clone());
-        let (answer, _) = exchange_bytes(&without, &line("fixture-hello:greet")).await;
+        let (answer, _) = exchange_bytes(&without, &frame).await;
         assert_eq!(code_of(&answer), "unknown_command");
     });
 }
 
 #[test]
 fn a_contributed_command_cannot_replace_a_core_one() {
+    struct Clash;
+    impl Rpc for Clash {
+        type Args = EmptyArgs;
+        type Reply = String;
+        fn name(&self) -> &'static str {
+            "status"
+        }
+        fn call(&self, _: Call, _: EmptyArgs) -> BoxFuture<'static, Result<String, IpcError>> {
+            boxed(async { Ok("clash".into()) })
+        }
+    }
+    static CLASH_EP: Adapted<Clash> = Adapted::new(
+        Clash,
+        test_descriptor(VaultRule::Optional, 5_000, Some("fixture-hello")),
+    );
     static CLASH: &[IpcCommand] = &[IpcCommand {
-        name: "status",
-        vault: VaultRule::Optional,
-        timeout: Duration::from_secs(5),
-        feature: Some("fixture-hello"),
-        tools: &[],
-        run: greet,
+        endpoint: &CLASH_EP,
     }];
     let registry = Registry::new(CLASH.iter());
     let status = registry.find("status").unwrap();
-    assert_eq!(status.feature, None, "the core command stays");
+    assert_eq!(status.descriptor().feature, None, "the core command stays");
     assert_eq!(
         registry.names().iter().filter(|n| **n == "status").count(),
         1
     );
     assert_eq!(registry.names(), ["status", "open", "reveal", "active"]);
+}
+
+/// Every command's `Args` derives `deny_unknown_fields`, and every `ToolBinding.keys` entry is a
+/// field of that command's `Args` (ADR 2026-12-20).
+#[test]
+fn every_commands_args_denies_unknown_fields_and_its_tool_bindings_name_its_fields() {
+    let registry = Registry::new(crate::features::ipc_commands());
+    let mut checked = 0;
+    for endpoint in registry
+        .commands()
+        .chain(FEATURE_COMMANDS.iter().map(|c| c.endpoint))
+    {
+        endpoint
+            .check_arg_keys(&[])
+            .unwrap_or_else(|e| panic!("{}", e));
+        for binding in endpoint.descriptor().tools {
+            endpoint
+                .check_arg_keys(binding.keys)
+                .unwrap_or_else(|e| panic!("{}", e));
+            checked += 1;
+        }
+    }
+    assert!(checked >= 5, "the agent's tools are checked too: {checked}");
+}
+
+#[test]
+fn a_missing_required_argument_is_invalid_args() {
+    rt().block_on(async {
+        let host = Arc::new(FakeHost::default());
+        host.live.lock().push("fixture-hello".into());
+        let s = shared_with(host, FEATURE_COMMANDS);
+        let answer = ask(&s, "fixture-hello:greet", None, json!({})).await;
+        assert_eq!(code_of(&answer), "invalid_args");
+        let answer = ask(&s, "fixture-hello:greet", None, json!({"name": 7})).await;
+        assert_eq!(code_of(&answer), "invalid_args");
+    });
+}
+
+/// The raw token and version are checked before the typed `Request` decode, so a future
+/// version whose envelope shape changed still gets `unsupported_version`, a bad token gets
+/// `unauthorized` (token first), and only a valid-shape request reaches the command checks.
+#[test]
+fn admit_checks_the_raw_token_and_version_before_decoding_the_request() {
+    let s = shared(Arc::new(FakeHost::default()));
+    for (value, code) in [
+        (json!({"v": 2, "token": TOKEN}), "unsupported_version"),
+        (json!({"v": 1, "token": "wrong"}), "unauthorized"),
+        (
+            json!({"v": 2, "id": "1", "token": TOKEN, "cmd": "status", "routing": {}, "args": {}}),
+            "unsupported_version",
+        ),
+        (json!({"v": 2, "token": "wrong"}), "unauthorized"),
+        (
+            json!({"v": 1, "id": "1", "token": "wrong", "cmd": "status", "routing": {}, "args": {}}),
+            "unauthorized",
+        ),
+    ] {
+        let refused = admit(&s, wire(value.clone())).expect_err(&value.to_string());
+        assert_eq!(refused.error.code.as_str(), code, "{value}");
+    }
+}
+
+#[test]
+fn a_wrong_typed_routing_field_is_a_bad_request() {
+    rt().block_on(async {
+        let s = shared(Arc::new(FakeHost::default()));
+        let value = wire(json!({
+            "v": protocol::VERSION,
+            "id": "1",
+            "token": TOKEN,
+            "cmd": "status",
+            "routing": {"chat_key": 7},
+            "args": {},
+        }));
+        let refused = admit(&s, value).expect_err("an integer routing key");
+        assert_eq!(refused.error.code, ErrorCode::BadRequest);
+        assert_eq!(refused.id, "");
+    });
+}
+
+/// Named maps only (ADR 2026-12-20): positional arrays are refused at the envelope, at the
+/// nested `routing` struct and at the command's `Args` boundary.
+#[test]
+fn positional_arrays_are_refused_at_the_envelope_routing_and_args_boundaries() {
+    rt().block_on(async {
+        let s = shared(Arc::new(FakeHost::default()));
+        let positional = protocol::encode_frame(&json!([
+            protocol::VERSION,
+            "1",
+            TOKEN,
+            "status",
+            null,
+            {},
+            {}
+        ]))
+        .unwrap();
+        let (answer, _) = exchange_bytes(&s, &positional).await;
+        assert_eq!(code_of(&answer), "bad_request");
+        let args = request_frame(TOKEN, "1", "status", None, Routing::default(), json!([]));
+        let (answer, _) = exchange_bytes(&s, &args).await;
+        assert_eq!(code_of(&answer), "invalid_args");
+        let routing = wire(json!({
+            "v": protocol::VERSION,
+            "id": "1",
+            "token": TOKEN,
+            "cmd": "status",
+            "routing": ["chat-a"],
+            "args": {},
+        }));
+        let frame = protocol::encode_frame(&routing).unwrap();
+        let (answer, _) = exchange_bytes(&s, &frame).await;
+        assert_eq!(code_of(&answer), "bad_request");
+        let refused = admit(&s, routing).expect_err("a positional routing");
+        assert_eq!(refused.error.code, ErrorCode::BadRequest);
+    });
+}
+
+#[test]
+fn a_reserved_routing_key_in_arguments_is_refused_for_a_core_and_a_feature_command() {
+    rt().block_on(async {
+        let host = Arc::new(FakeHost::default());
+        host.live.lock().push("fixture-hello".into());
+        let s = shared_with(host.clone(), &[]);
+        let answer = ask(&s, "status", None, json!({"chat": "chat-a"})).await;
+        assert_eq!(code_of(&answer), "invalid_args");
+        assert_eq!(answer["id"], "1");
+        let s = shared_with(host, FEATURE_COMMANDS);
+        let answer = ask(
+            &s,
+            "fixture-hello:greet",
+            None,
+            json!({"name": "Ada", "session": "ses_1"}),
+        )
+        .await;
+        assert_eq!(code_of(&answer), "invalid_args");
+        assert_eq!(answer["id"], "1");
+    });
 }
 
 // ---------- logging ----------
@@ -775,14 +1211,30 @@ fn the_log_has_the_command_name_outcome_and_duration_and_never_args_paths_or_the
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
                 rt().block_on(async {
-                    ask(&s, "open", Some(&f.root), json!({"path":"Quiet secret title.md","anchor":"private-heading"})).await;
-                    ask(&s, "open", Some(&f.root), json!({"path":"../outside/secret.md"})).await;
+                    ask(
+                        &s,
+                        "open",
+                        Some(&f.root),
+                        json!({"path":"Quiet secret title.md","anchor":"private-heading"}),
+                    )
+                    .await;
+                    ask(
+                        &s,
+                        "open",
+                        Some(&f.root),
+                        json!({"path":"../outside/secret.md"}),
+                    )
+                    .await;
                     // an unauthorized request that names a command of its own invention
-                    let line = format!(
-                        "{}\n",
-                        json!({"v":1,"id":"9","token":"guess-1234","cmd":"evil-command-name","args":{}})
+                    let frame = request_frame(
+                        "guess-1234",
+                        "9",
+                        "evil-command-name",
+                        None,
+                        Routing::default(),
+                        json!({}),
                     );
-                    exchange_bytes(&s, line.as_bytes()).await;
+                    exchange_bytes(&s, &frame).await;
                 });
             });
             let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
@@ -907,11 +1359,46 @@ fn tokens_compare_whole_and_in_constant_shape() {
 
 #[test]
 fn an_answer_too_large_for_the_wire_becomes_an_error_not_a_truncation() {
-    let big = Ok(json!({"x": "y".repeat(protocol::MAX_MESSAGE_BYTES)}));
-    let line = protocol::response_line("1", &big);
-    let v: Value = serde_json::from_slice(&line).unwrap();
-    assert_eq!(v["error"]["code"], "too_large");
-    assert!(line.len() <= protocol::MAX_MESSAGE_BYTES);
+    rt().block_on(async {
+        let host = Arc::new(FakeHost::default());
+        let s = shared_with(host, TEST_COMMANDS);
+        let answer = ask(&s, "test:big", None, json!({})).await;
+        assert_eq!(code_of(&answer), "too_large");
+    });
+}
+
+/// A near-limit request whose `id` holds most of its bytes still gets its `too_large` refusal: the
+/// fallback uses an empty id so its own frame cannot exceed the cap and panic the connection.
+#[test]
+fn an_answer_too_large_with_a_huge_request_id_answers_too_large_not_a_panic() {
+    rt().block_on(async {
+        let host = Arc::new(FakeHost::default());
+        let s = shared_with(host, TEST_COMMANDS);
+        let build = |id_len: usize| Request {
+            v: protocol::VERSION,
+            id: "x".repeat(id_len),
+            token: TOKEN.into(),
+            cmd: "test:big".into(),
+            vault: None,
+            routing: Routing::default(),
+            args: wire(json!({})),
+        };
+        let sample = protocol::encode_frame_unchecked(&build(70_000)).unwrap();
+        let overhead = sample.len() - 4 - 70_000;
+        let id_len = protocol::MAX_MESSAGE_BYTES - overhead;
+        let frame = protocol::encode_frame_unchecked(&build(id_len)).unwrap();
+        assert_eq!(
+            frame.len(),
+            4 + protocol::MAX_MESSAGE_BYTES,
+            "the request is at the cap"
+        );
+        let (answer, _) = exchange_bytes(&s, &frame).await;
+        assert_eq!(code_of(&answer), "too_large");
+        assert_eq!(
+            answer["id"], "",
+            "the refusal does not echo a near-limit id"
+        );
+    });
 }
 
 // ---------- the endpoint and the client, over a real Unix socket ----------
@@ -1088,24 +1575,57 @@ mod unix {
         let vault = f.root.to_str().unwrap();
         let wait = Duration::from_secs(5);
 
-        let status = client::call(data.path(), "status", Some(vault), &Map::new(), wait).unwrap();
+        let status = wire_json(
+            client::call(
+                data.path(),
+                "status",
+                Some(vault),
+                &Routing::default(),
+                wire(json!({})),
+                wait,
+            )
+            .unwrap(),
+        );
         assert_eq!(status["version"], "9.9.9");
         assert_eq!(status["vaultOpen"], true);
 
-        let mut args = Map::new();
-        args.insert("path".into(), json!("Note.md"));
-        let opened = client::call(data.path(), "open", Some(vault), &args, wait).unwrap();
+        let opened = wire_json(
+            client::call(
+                data.path(),
+                "open",
+                Some(vault),
+                &Routing::default(),
+                wire(json!({"path": "Note.md"})),
+                wait,
+            )
+            .unwrap(),
+        );
         assert_eq!(opened["path"], "Note.md");
 
-        let active = client::call(data.path(), "active", Some(vault), &Map::new(), wait).unwrap();
+        let active = wire_json(
+            client::call(
+                data.path(),
+                "active",
+                Some(vault),
+                &Routing::default(),
+                wire(json!({})),
+                wait,
+            )
+            .unwrap(),
+        );
         assert_eq!(
             active,
             json!({"path": "Note.md", "kind": "markdown", "line": 3})
         );
 
-        let mut bad = Map::new();
-        bad.insert("path".into(), json!("../outside/secret.md"));
-        match client::call(data.path(), "open", Some(vault), &bad, wait) {
+        match client::call(
+            data.path(),
+            "open",
+            Some(vault),
+            &Routing::default(),
+            wire(json!({"path": "../outside/secret.md"})),
+            wait,
+        ) {
             Err(ClientError::Remote(e)) => assert_eq!(e.code, "invalid_path"),
             other => panic!("{other:?}"),
         }
@@ -1113,7 +1633,14 @@ mod unix {
         // the token the app rotated is picked up: a stale one is re-read once
         std::fs::write(endpoint::token_path(data.path()), "stale").unwrap();
         assert!(matches!(
-            client::call(data.path(), "status", None, &Map::new(), wait),
+            client::call(
+                data.path(),
+                "status",
+                None,
+                &Routing::default(),
+                wire(json!({})),
+                wait
+            ),
             Err(ClientError::Remote(e)) if e.code == "unauthorized"
         ));
 
@@ -1121,7 +1648,14 @@ mod unix {
         assert!(!endpoint::socket_path(data.path()).exists());
         assert!(!endpoint::token_path(data.path()).exists());
         assert_eq!(
-            client::call(data.path(), "status", None, &Map::new(), wait),
+            client::call(
+                data.path(),
+                "status",
+                None,
+                &Routing::default(),
+                wire(json!({})),
+                wait
+            ),
             Err(ClientError::NotRunning)
         );
     }
@@ -1131,7 +1665,14 @@ mod unix {
         let data = tempfile::tempdir().unwrap();
         let wait = Duration::from_secs(1);
         assert_eq!(
-            client::call(data.path(), "status", None, &Map::new(), wait),
+            client::call(
+                data.path(),
+                "status",
+                None,
+                &Routing::default(),
+                wire(json!({})),
+                wait
+            ),
             Err(ClientError::NotRunning),
             "no token file"
         );
@@ -1139,20 +1680,34 @@ mod unix {
         std::fs::create_dir_all(endpoint::ipc_dir(data.path())).unwrap();
         std::fs::write(endpoint::token_path(data.path()), TOKEN).unwrap();
         assert_eq!(
-            client::call(data.path(), "status", None, &Map::new(), wait),
+            client::call(
+                data.path(),
+                "status",
+                None,
+                &Routing::default(),
+                wire(json!({})),
+                wait
+            ),
             Err(ClientError::NotRunning),
             "no socket"
         );
         drop(std::os::unix::net::UnixListener::bind(endpoint::socket_path(data.path())).unwrap());
         assert_eq!(
-            client::call(data.path(), "status", None, &Map::new(), wait),
+            client::call(
+                data.path(),
+                "status",
+                None,
+                &Routing::default(),
+                wire(json!({})),
+                wait
+            ),
             Err(ClientError::NotRunning),
             "a stale socket"
         );
     }
 
     #[test]
-    fn a_server_that_never_answers_makes_the_client_time_out() {
+    fn a_server_that_never_answers_makes_the_client_report_the_restart_hint() {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(endpoint::ipc_dir(data.path())).unwrap();
         std::fs::write(endpoint::token_path(data.path()), TOKEN).unwrap();
@@ -1167,11 +1722,45 @@ mod unix {
             data.path(),
             "status",
             None,
-            &Map::new(),
+            &Routing::default(),
+            wire(json!({})),
+            Duration::from_millis(200),
+        );
+        assert_eq!(r, Err(ClientError::NoAnswer));
+        let text = r.unwrap_err().to_string();
+        assert!(
+            text.contains("did not answer in time") && text.contains("restart the app"),
+            "{text}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(550));
+        keep.join().unwrap();
+    }
+
+    /// A frame that started arriving and then stalls is a plain timeout, never the restart hint.
+    #[test]
+    fn a_stalled_answer_after_one_byte_is_a_plain_timeout() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(endpoint::ipc_dir(data.path())).unwrap();
+        std::fs::write(endpoint::token_path(data.path()), TOKEN).unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(endpoint::socket_path(data.path())).unwrap();
+        let keep = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.write_all(b"{");
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        let r = client::call(
+            data.path(),
+            "status",
+            None,
+            &Routing::default(),
+            wire(json!({})),
             Duration::from_millis(200),
         );
         assert_eq!(r, Err(ClientError::Timeout));
-        assert!(started.elapsed() < Duration::from_millis(550));
+        let text = r.unwrap_err().to_string();
+        assert!(!text.contains("restart"), "{text}");
         keep.join().unwrap();
     }
 
@@ -1191,11 +1780,14 @@ mod unix {
         use std::io::{Read, Write};
         let mut s =
             std::os::unix::net::UnixStream::connect(endpoint::socket_path(data.path())).unwrap();
-        s.write_all(&client::encode_request(&old, "status", None, &Map::new()))
-            .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        assert!(out.contains("\"unauthorized\""), "{out}");
+        let frame =
+            client::encode_request(&old, "status", None, &Routing::default(), wire(json!({})))
+                .unwrap();
+        s.write_all(&frame).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let (answer, _) = decode_response_bytes(&out);
+        assert_eq!(code_of(&answer), "unauthorized");
     }
 }
 
@@ -1481,5 +2073,70 @@ mod cli {
             all.contains("App:") && all.contains("status") && all.contains("active"),
             "{all}"
         );
+    }
+}
+
+#[test]
+fn a_collection_typed_as_bytes_rides_as_messagepack_bin() {
+    #[derive(Serialize, Deserialize)]
+    struct Blob {
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    }
+    let blob = Blob {
+        bytes: vec![0, 0xff, b'\n', b'"'],
+    };
+    let value = protocol::to_wire(&blob).unwrap();
+    let rmpv::Value::Map(entries) = &value else {
+        panic!("a named map");
+    };
+    assert!(matches!(
+        entries.iter().find(|(k, _)| k.as_str() == Some("bytes")),
+        Some((_, rmpv::Value::Binary(b))) if b == &vec![0, 0xff, b'\n', b'"']
+    ));
+    let decoded: Blob = protocol::from_wire(value).unwrap();
+    assert_eq!(decoded.bytes, blob.bytes);
+}
+
+#[test]
+fn a_wrong_protocol_version_maps_to_a_restart_message() {
+    let e = crate::cli::cmd_app::map_error(ClientError::Remote(protocol::Error {
+        code: ErrorCode::UnsupportedVersion.as_str().into(),
+        message: "unsupported protocol version".into(),
+    }));
+    match e {
+        crate::cli::CliError::Fail(m) => {
+            assert!(m.contains("different version of the protocol"), "{m}");
+            assert!(m.contains("restart the app"), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Both transports classify an expired wait by whether any answer byte arrived: nothing is the
+/// restart hint, a partial frame is a plain timeout.
+#[test]
+fn a_timed_out_wait_is_the_restart_hint_only_when_no_byte_arrived() {
+    assert_eq!(client::timed_out(false), ClientError::NoAnswer);
+    assert_eq!(client::timed_out(true), ClientError::Timeout);
+}
+
+/// The CLI's own error text for no answer names the restart; a plain timeout keeps its wording,
+/// both from the one `ClientError::Display`.
+#[test]
+fn the_cli_error_text_for_no_answer_names_the_restart() {
+    match crate::cli::cmd_app::map_error(ClientError::NoAnswer) {
+        crate::cli::CliError::Fail(m) => {
+            assert!(m.contains("restart the app"), "{m}");
+            assert_eq!(m, ClientError::NoAnswer.to_string());
+        }
+        other => panic!("{other:?}"),
+    }
+    match crate::cli::cmd_app::map_error(ClientError::Timeout) {
+        crate::cli::CliError::Fail(m) => {
+            assert_eq!(m, "Writer did not answer in time");
+            assert_eq!(m, ClientError::Timeout.to_string());
+        }
+        other => panic!("{other:?}"),
     }
 }

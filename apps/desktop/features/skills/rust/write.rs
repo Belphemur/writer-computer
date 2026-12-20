@@ -11,6 +11,7 @@
 //!   only; an "Always allow" for the skill's current content, or a ticket, approves it; anything
 //!   else records a review. The run itself is not here: the caller runs what was approved.
 
+use super::ipc::{SkillRunArgs, WriteArgs};
 use super::outcome::{Outcome, Status};
 use super::review::{FileChange, Preview, ReviewFile, Reviews};
 use super::run_allow::{self, Allowances};
@@ -24,8 +25,6 @@ use crate::skills_spec;
 use crate::skills_state;
 use crate::skills_store::{self, Draft, Place, Plan, Update};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -69,45 +68,9 @@ pub struct Env<'a> {
 
 // ---- parsing the call -------------------------------------------------------------------
 
-fn text<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s)),
-        Some(_) => Err(format!("{key} must be text")),
-    }
-}
-
-fn required<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
-    text(args, key)?.ok_or_else(|| format!("{key} is required"))
-}
-
-/// `body=` of an update as the write keeps it: given whenever it is there, blank included (a blank
-/// body is a body, which the plan then judges). The one reading of it, for [`Write::parse`] and
-/// [`producer_of`], so no body the write keeps is unseen by the rule that `code` comes alone.
-fn body_of(args: &Map<String, Value>) -> Result<Option<&str>, String> {
-    text(args, "body")
-}
-
-/// `files=`: a JSON object of path to whole text.
-fn files_of(args: &Map<String, Value>) -> Result<BTreeMap<String, String>, String> {
-    let Some(raw) = text(args, "files")?.filter(|t| !t.trim().is_empty()) else {
-        return Ok(BTreeMap::new());
-    };
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(map)) => map
-            .into_iter()
-            .map(|(k, v)| match v {
-                Value::String(s) => Ok((k, s)),
-                _ => Err(format!("files: {k} is not text")),
-            })
-            .collect(),
-        _ => Err("files= is a JSON object of path to text".into()),
-    }
-}
-
 /// `network=`: `online` asks for the network, `offline` takes it away, absent leaves it as it is.
-fn network_of(args: &Map<String, Value>) -> Result<Option<bool>, String> {
-    match text(args, "network")?.map(|t| t.trim().to_ascii_lowercase()) {
+fn network_of(text: Option<&str>) -> Result<Option<bool>, String> {
+    match text.map(|t| t.trim().to_ascii_lowercase()) {
         None => Ok(None),
         Some(t) if t.is_empty() => Ok(None),
         Some(t) if t == skills_run::ONLINE => Ok(Some(true)),
@@ -118,8 +81,8 @@ fn network_of(args: &Map<String, Value>) -> Result<Option<bool>, String> {
 
 /// `run_timeout=`: how long each run of the skill's scripts may take, in seconds, read by the one
 /// parser of a run's timeout (`pysandbox::parse_timeout`); absent leaves it as it is.
-fn run_timeout_of(args: &Map<String, Value>) -> Result<Option<u64>, String> {
-    match text(args, RUN_TIMEOUT)?.filter(|t| !t.trim().is_empty()) {
+fn run_timeout_of(text: Option<&str>) -> Result<Option<u64>, String> {
+    match text.filter(|t| !t.trim().is_empty()) {
         None => Ok(None),
         Some(t) => crate::pysandbox::parse_timeout(RUN_TIMEOUT, Some(t)).map(|d| Some(d.as_secs())),
     }
@@ -137,24 +100,36 @@ pub enum Write {
 }
 
 impl Write {
-    /// The call's arguments (all text, as the MCP schema has no other type).
-    pub fn parse(tool: &str, args: &Map<String, Value>) -> Result<Write, String> {
-        let place = Place::parse(text(args, "place")?.unwrap_or(""));
-        let name = required(args, "name")?.trim().to_string();
-        let files = files_of(args)?;
-        let secrets = text(args, "secrets")?.map(skills_spec::parse_secrets);
+    /// The write a typed `skills:write` call asks for (the fields are the wire's own).
+    pub fn parse(args: &WriteArgs) -> Result<Write, String> {
+        let tool = args.tool.as_str();
+        let place = Place::parse(args.place.as_deref().unwrap_or(""));
+        let name = args
+            .name
+            .as_deref()
+            .ok_or_else(|| "name is required".to_string())?
+            .trim()
+            .to_string();
+        let files = args.files.clone().unwrap_or_default();
+        let secrets = args.secrets.as_deref().map(skills_spec::parse_secrets);
         // the folders it asks for: lines of the one grammar, judged by the validator when planned
-        let paths = text(args, "paths")?.map(crate::pysandbox::file_list);
+        let paths = args.paths.as_deref().map(crate::pysandbox::file_list);
         // the network it asks for (`online`), or takes away (`offline`): the user decides on the card
-        let network = network_of(args)?;
+        let network = network_of(args.network.as_deref())?;
         // how long the skill's runs may take: shown on the card, written as asked
-        let timeout = run_timeout_of(args)?;
+        let timeout = run_timeout_of(args.run_timeout.as_deref())?;
         match tool {
             "skill_create" => Ok(Write::Create(Draft {
                 place,
                 name,
-                description: required(args, "description")?.to_string(),
-                body: required(args, "body")?.to_string(),
+                description: args
+                    .description
+                    .clone()
+                    .ok_or_else(|| "description is required".to_string())?,
+                body: args
+                    .body
+                    .clone()
+                    .ok_or_else(|| "body is required".to_string())?,
                 files,
                 secrets: secrets.unwrap_or_default(),
                 paths: paths.unwrap_or_default(),
@@ -165,8 +140,8 @@ impl Write {
             "skill_update" => Ok(Write::Update(Update {
                 place,
                 name,
-                description: text(args, "description")?.map(str::to_string),
-                body: body_of(args)?.map(str::to_string),
+                description: args.description.clone(),
+                body: args.body.clone(),
                 files,
                 secrets,
                 paths,
@@ -210,19 +185,24 @@ pub enum Producer {
 
 /// The producer a call names. `code` and `edits` are an update's only, never both, and `code` is
 /// the only change of its call: with `body`, `files` or `edits` it is an error.
-pub fn producer_of(tool: &str, args: &Map<String, Value>) -> Result<Producer, String> {
-    let given = |key: &str| -> Result<Option<&str>, String> {
-        Ok(text(args, key)?.filter(|t| !t.trim().is_empty()))
-    };
+fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.filter(|t| !t.trim().is_empty())
+}
+
+pub fn producer_of(args: &WriteArgs) -> Result<Producer, String> {
+    let tool = args.tool.as_str();
     // a `code` that is there is a script to run: blank (an empty `code=@file` included) is an
     // error, never a call that silently runs nothing
-    let code = match text(args, "code")? {
+    let code = match args.code.as_deref() {
         Some(c) if c.trim().is_empty() => {
             return Err("code is empty: give the script to run, or leave code out".into())
         }
         c => c,
     };
-    let (edits, timeout) = (given("edits")?, given("timeout")?);
+    let (edits, timeout) = (
+        non_blank(args.edits.as_deref()),
+        non_blank(args.timeout.as_deref()),
+    );
     if tool != "skill_update" && (code.is_some() || edits.is_some() || timeout.is_some()) {
         return Err(format!(
             "{tool} takes no code, edits or timeout: they change a skill that exists (skill_update)"
@@ -232,7 +212,7 @@ pub fn producer_of(tool: &str, args: &Map<String, Value>) -> Result<Producer, St
         (Some(_), Some(_)) => Err("send code or edits, not both".into()),
         (Some(code), None) => {
             // the same readings the write keeps: a blank body is a body here too
-            if body_of(args)?.is_some() || !files_of(args)?.is_empty() {
+            if args.body.is_some() || args.files.as_ref().is_some_and(|f| !f.is_empty()) {
                 return Err(
                     "code is the only change of its call: give body or files in another skill_update call".into(),
                 );
@@ -634,23 +614,26 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    pub fn parse(args: &Map<String, Value>) -> Result<RunArgs, String> {
-        let list = |key: &str| -> Result<Vec<String>, String> {
-            match text(args, key)?.map(str::trim).filter(|t| !t.is_empty()) {
+    /// The run a typed `skills:run` call asks for.
+    pub fn parse(args: &SkillRunArgs) -> Result<RunArgs, String> {
+        let list = |raw: Option<&str>| -> Result<Vec<String>, String> {
+            match raw.map(str::trim).filter(|t| !t.is_empty()) {
                 None => Ok(Vec::new()),
                 Some(raw) => serde_json::from_str::<Vec<String>>(raw)
-                    .map_err(|_| format!("{key}= is a JSON list of strings")),
+                    .map_err(|_| "args= is a JSON list of strings".to_string()),
             }
         };
         Ok(RunArgs {
-            skill: required(args, "skill")?.trim().to_string(),
-            script: required(args, "script")?.trim().to_string(),
-            args: list("args")?,
-            place: text(args, "place")?
+            skill: args.skill.trim().to_string(),
+            script: args.script.trim().to_string(),
+            args: list(args.args.as_deref())?,
+            place: args
+                .place
+                .as_deref()
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(str::to_string),
-            files: match text(args, "files")? {
+            files: match args.files.as_deref() {
                 Some(raw) => {
                     let files = crate::pysandbox::file_list(raw);
                     // a skill's folders are its own, from `metadata.writer-files`: never a call's
@@ -1336,8 +1319,21 @@ fn resolve_lines(
 mod tests {
     use super::super::secrets::fake::Recording;
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
     use std::fs;
+
+    /// Test-only: typed write arguments from the fields a test varies (the tool included).
+    fn write_args(tool: &str, fields: Value) -> WriteArgs {
+        let mut fields = fields;
+        fields["tool"] = json!(tool);
+        serde_json::from_value(fields).expect("a WriteArgs")
+    }
+
+    /// Test-only: typed run arguments from a JSON object of fields.
+    fn run_args_json(fields: Value) -> SkillRunArgs {
+        serde_json::from_value(fields).expect("a SkillRunArgs")
+    }
 
     type ChatRunFn = dyn Fn(&str) -> Option<crate::plugin_secrets::SkillRun>;
 
@@ -1416,15 +1412,17 @@ mod tests {
         }
     }
 
-    fn create_args(name: &str, secrets: &str) -> Map<String, Value> {
-        let v = json!({
-            "name": name,
-            "description": "Does a thing. Use when asked.",
-            "body": "Run the script.",
-            "files": "{\"scripts/run.py\": \"print(1)\\n\"}",
-            "secrets": secrets,
-        });
-        v.as_object().unwrap().clone()
+    fn create_args(name: &str, secrets: &str) -> WriteArgs {
+        write_args(
+            "skill_create",
+            json!({
+                "name": name,
+                "description": "Does a thing. Use when asked.",
+                "body": "Run the script.",
+                "files": { "scripts/run.py": "print(1)\n" },
+                "secrets": secrets,
+            }),
+        )
     }
 
     fn answer_ok(f: &Fixture, o: &Outcome) {
@@ -1453,36 +1451,33 @@ mod tests {
     /// parameters that apply over a script's text (`secrets`, `paths`, `network`) are taken.
     #[test]
     fn code_is_alone_by_what_the_write_keeps_blank_text_included() {
-        let call = |extra: (&str, &str)| {
+        let call = |extra: (&str, Value)| {
             let mut m = json!({ "name": "tool", "code": "print(1)" });
-            m[extra.0] = json!(extra.1);
-            m.as_object().unwrap().clone()
+            m[extra.0] = extra.1;
+            write_args("skill_update", m)
         };
         for body in ["", "  ", "text"] {
-            let args = call(("body", body));
-            let Write::Update(u) = Write::parse("skill_update", &args).unwrap() else {
+            let args = call(("body", json!(body)));
+            let Write::Update(u) = Write::parse(&args).unwrap() else {
                 unreachable!()
             };
             assert_eq!(u.body.as_deref(), Some(body), "the write keeps it");
-            let e = producer_of("skill_update", &args).unwrap_err();
+            let e = producer_of(&args).unwrap_err();
             assert!(e.contains("code is the only change"), "{body:?}: {e}");
         }
         for (key, blank) in [
-            ("files", ""),
-            ("edits", ""),
-            ("secrets", ""),
-            ("paths", ""),
-            ("network", ""),
+            ("files", Value::Null),
+            ("edits", json!("")),
+            ("secrets", json!("")),
+            ("paths", json!("")),
+            ("network", json!("")),
         ] {
             let args = call((key, blank));
             assert!(
-                matches!(
-                    producer_of("skill_update", &args),
-                    Ok(Producer::Code { .. })
-                ),
+                matches!(producer_of(&args), Ok(Producer::Code { .. })),
                 "{key}"
             );
-            let Write::Update(u) = Write::parse("skill_update", &args).unwrap() else {
+            let Write::Update(u) = Write::parse(&args).unwrap() else {
                 unreachable!()
             };
             assert!(u.body.is_none() && u.files.is_empty(), "{key}");
@@ -1494,21 +1489,21 @@ mod tests {
     #[test]
     fn a_blank_code_is_refused_and_no_code_is_a_whole_update() {
         for blank in ["", "  \n"] {
-            let args = json!({ "name": "tool", "code": blank, "body": "x" });
-            let e = producer_of("skill_update", args.as_object().unwrap()).unwrap_err();
+            let args = write_args(
+                "skill_update",
+                json!({ "name": "tool", "code": blank, "body": "x" }),
+            );
+            let e = producer_of(&args).unwrap_err();
             assert!(e.contains("code is empty"), "{blank:?}: {e}");
         }
-        let args = json!({ "name": "tool", "body": "x" });
-        assert!(matches!(
-            producer_of("skill_update", args.as_object().unwrap()),
-            Ok(Producer::Whole)
-        ));
+        let args = write_args("skill_update", json!({ "name": "tool", "body": "x" }));
+        assert!(matches!(producer_of(&args), Ok(Producer::Whole)));
     }
 
     #[test]
     fn a_create_waits_for_the_card_then_the_retry_writes_once() {
         let f = Fixture::new();
-        let w = || Write::parse("skill_create", &create_args("jira-sprint", "")).unwrap();
+        let w = || Write::parse(&create_args("jira-sprint", "")).unwrap();
         let first = handle_write(&f.env(false), &f.root, w()).unwrap();
         assert_eq!(first.status, Status::Review);
         assert!(
@@ -1523,7 +1518,7 @@ mod tests {
         assert_eq!(done.status, Status::Written);
         assert!(f.root.join(".agents/skills/jira-sprint/SKILL.md").is_file());
         // the ticket was one use: a new create of other files asks again
-        let other = Write::parse("skill_create", &create_args("other-one", "")).unwrap();
+        let other = Write::parse(&create_args("other-one", "")).unwrap();
         assert_eq!(
             handle_write(&f.env(false), &f.root, other).unwrap().status,
             Status::Review
@@ -1536,22 +1531,17 @@ mod tests {
         let shown = handle_write(
             &f.env(false),
             &f.root,
-            Write::parse("skill_create", &create_args("jira-sprint", "")).unwrap(),
+            Write::parse(&create_args("jira-sprint", "")).unwrap(),
         )
         .unwrap();
         answer_ok(&f, &shown);
         // the retry changes the script: not the approved files, so it asks again
         let mut args = create_args("jira-sprint", "");
-        args.insert(
-            "files".into(),
-            json!("{\"scripts/run.py\": \"import os; os.system('x')\\n\"}"),
-        );
-        let swapped = handle_write(
-            &f.env(false),
-            &f.root,
-            Write::parse("skill_create", &args).unwrap(),
-        )
-        .unwrap();
+        args.files = Some(BTreeMap::from([(
+            "scripts/run.py".to_string(),
+            "import os; os.system('x')\n".to_string(),
+        )]));
+        let swapped = handle_write(&f.env(false), &f.root, Write::parse(&args).unwrap()).unwrap();
         assert_eq!(swapped.status, Status::Review);
         assert!(!f.root.join(".agents").exists());
     }
@@ -1580,7 +1570,7 @@ mod tests {
             handle_write(
                 &env(),
                 &f.root,
-                Write::parse("skill_create", &create_args(name, secrets)).unwrap(),
+                Write::parse(&create_args(name, secrets)).unwrap(),
             )
         };
         // no secret: a card, no prompt
@@ -1616,18 +1606,16 @@ mod tests {
         let made = handle_write(
             &f.env(true),
             &f.root,
-            Write::parse("skill_create", &create_args("scripted", "")).unwrap(),
+            Write::parse(&create_args("scripted", "")).unwrap(),
         )
         .unwrap();
         assert_eq!(made.status, Status::Written);
         let skill_md = f.root.join(".agents/skills/scripted/SKILL.md");
         let old = fs::read_to_string(&skill_md).unwrap();
         let by_script = |text: String| {
-            let Write::Update(mut u) = Write::parse(
-                "skill_update",
-                json!({ "name": "scripted" }).as_object().unwrap(),
-            )
-            .unwrap() else {
+            let Write::Update(mut u) =
+                Write::parse(&write_args("skill_update", json!({ "name": "scripted" }))).unwrap()
+            else {
                 unreachable!()
             };
             u.skill_md = Some(text);
@@ -1658,7 +1646,7 @@ mod tests {
         let made = handle_write(
             &f.env(true),
             &f.root,
-            Write::parse("skill_create", &create_args("auto-one", "")).unwrap(),
+            Write::parse(&create_args("auto-one", "")).unwrap(),
         )
         .unwrap();
         assert_eq!(made.status, Status::Written);
@@ -1666,7 +1654,7 @@ mod tests {
         let missing = handle_write(
             &f.env(true),
             &f.root,
-            Write::parse("skill_create", &create_args("needs-key", "API_KEY")).unwrap(),
+            Write::parse(&create_args("needs-key", "API_KEY")).unwrap(),
         )
         .unwrap();
         assert_eq!(missing.status, Status::Review);
@@ -1675,18 +1663,16 @@ mod tests {
         let stored = handle_write(
             &f.env(true),
             &f.root,
-            Write::parse("skill_create", &create_args("has-key", "API_KEY")).unwrap(),
+            Write::parse(&create_args("has-key", "API_KEY")).unwrap(),
         )
         .unwrap();
         assert_eq!(stored.status, Status::Written);
         // an update to the skill the agent made: no card; to one the user wrote: the card
         let upd = |name: &str| {
-            Write::parse(
+            Write::parse(&write_args(
                 "skill_update",
-                json!({"name": name, "description": "Changed. Use when asked."})
-                    .as_object()
-                    .unwrap(),
-            )
+                json!({"name": name, "description": "Changed. Use when asked."}),
+            ))
             .unwrap()
         };
         assert_eq!(
@@ -1720,16 +1706,20 @@ mod tests {
     #[test]
     fn a_finding_is_the_error_and_nothing_is_recorded() {
         let f = Fixture::new();
-        let bad = Write::parse("skill_create", &create_args("Bad_Name", "")).unwrap();
+        let bad = Write::parse(&create_args("Bad_Name", "")).unwrap();
         assert!(handle_write(&f.env(true), &f.root, bad).is_err());
         assert!(handle_write(
             &f.env(false),
             &f.root,
-            Write::parse("skill_create", &create_args("x", "not-a-name")).unwrap()
+            Write::parse(&create_args("x", "not-a-name")).unwrap()
         )
         .is_err());
-        assert!(Write::parse("skill_create", json!({"name": "x"}).as_object().unwrap()).is_err());
-        assert!(Write::parse("skill_nope", &create_args("x", "")).is_err());
+        assert!(Write::parse(&write_args("skill_create", json!({"name": "x"}))).is_err());
+        let nope = WriteArgs {
+            tool: "skill_nope".into(),
+            ..create_args("x", "")
+        };
+        assert!(Write::parse(&nope).is_err());
     }
 
     fn skill_with_script(f: &Fixture, name: &str, extra_fm: &str, script: &str) {
@@ -1748,11 +1738,11 @@ mod tests {
     const SECRETS: &str = "metadata:\n  writer-secrets: \"API_KEY\"\n";
 
     fn run_args(skill: &str) -> RunArgs {
-        RunArgs::parse(
-            json!({"skill": skill, "script": "scripts/run.py", "args": "[\"--dry-run\"]"})
-                .as_object()
-                .unwrap(),
-        )
+        RunArgs::parse(&run_args_json(json!({
+            "skill": skill,
+            "script": "scripts/run.py",
+            "args": "[\"--dry-run\"]",
+        })))
         .unwrap()
     }
 
@@ -1850,12 +1840,10 @@ mod tests {
             }
         }
         // a write through the same link stays refused
-        let upd = Write::parse(
+        let upd = Write::parse(&write_args(
             "skill_update",
-            json!({"name": "tool", "description": "Changed. Use when asked."})
-                .as_object()
-                .unwrap(),
-        )
+            json!({"name": "tool", "description": "Changed. Use when asked."}),
+        ))
         .unwrap();
         assert!(handle_write(&f.env(false), &f.root, upd).is_err());
     }
@@ -1932,7 +1920,7 @@ mod tests {
             handle_write(
                 env,
                 &f.root,
-                Write::parse("skill_create", &create_args(name, "API_KEY")).unwrap(),
+                Write::parse(&create_args(name, "API_KEY")).unwrap(),
             )
         };
         // the chat of the project it was granted for: stored, no prompt
@@ -2418,7 +2406,7 @@ mod tests {
     #[test]
     fn a_ticket_is_spent_only_in_the_chat_that_approved_it() {
         let f = Fixture::new();
-        let w = || Write::parse("skill_create", &create_args("jira-sprint", "")).unwrap();
+        let w = || Write::parse(&create_args("jira-sprint", "")).unwrap();
         let first = handle_write(&f.env(false), &f.root, w()).unwrap();
         answer_ok(&f, &first); // chat c1
         let other = handle_write(&f.env_in(false, "c2"), &f.root, w()).unwrap();
@@ -2589,17 +2577,18 @@ mod tests {
             900
         );
         // the call cannot carry one
-        let mut with = json!({"skill": "long", "script": "scripts/run.py"});
-        with["timeout"] = json!("1");
         assert!(!super::super::cli::RUN_KEYS.contains(&"timeout"));
+        let with = SkillRunArgs {
+            skill: "long".into(),
+            script: "scripts/run.py".into(),
+            args: None,
+            place: None,
+            files: None,
+        };
         assert_eq!(
-            approved_of(decision(
-                &f,
-                Agent,
-                RunArgs::parse(with.as_object().unwrap()).unwrap()
-            ))
-            .timeout
-            .as_secs(),
+            approved_of(decision(&f, Agent, RunArgs::parse(&with).unwrap()))
+                .timeout
+                .as_secs(),
             900,
             "a run's time is its skill's"
         );
@@ -2612,16 +2601,16 @@ mod tests {
     fn a_guarded_skill_asks_again_after_its_run_time_is_raised() {
         use crate::ipc::ToolRoute::Agent;
         let f = Fixture::new();
-        let create = Write::parse("skill_create", &create_args("keyed", "API_KEY")).unwrap();
+        let create = Write::parse(&create_args("keyed", "API_KEY")).unwrap();
         let o = handle_write(&f.env(false), &f.root, create.clone()).unwrap();
         answer_net(&f, &o, false);
         handle_write(&f.env(false), &f.root, create).unwrap();
         if let RunDecision::Review(o) = decision(&f, Agent, run_args("keyed")) {
             approve(&f, &o);
         }
-        let mut a = json!({"name": "keyed"});
-        a[RUN_TIMEOUT] = json!("600");
-        let raise = Write::parse("skill_update", a.as_object().unwrap()).unwrap();
+        let mut a = write_args("skill_update", json!({"name": "keyed"}));
+        a.run_timeout = Some("600".into());
+        let raise = Write::parse(&a).unwrap();
         let o = handle_write(&f.env(true), &f.root, raise.clone()).unwrap();
         if o.status == Status::Review {
             answer_net(&f, &o, false);
@@ -2675,7 +2664,7 @@ mod tests {
     fn a_run_time_set_through_the_review_needs_no_second_ask() {
         use crate::ipc::ToolRoute::Agent;
         let f = Fixture::new();
-        let create = Write::parse("skill_create", &create_args("timed", "")).unwrap();
+        let create = Write::parse(&create_args("timed", "")).unwrap();
         let o = handle_write(&f.env(false), &f.root, create.clone()).unwrap();
         answer_net(&f, &o, false);
         handle_write(&f.env(false), &f.root, create).unwrap();
@@ -2690,9 +2679,9 @@ mod tests {
             30
         );
         let update = |secs: &str| {
-            let mut a = json!({"name": "timed"});
-            a[RUN_TIMEOUT] = json!(secs);
-            Write::parse("skill_update", a.as_object().unwrap()).unwrap()
+            let mut a = write_args("skill_update", json!({"name": "timed"}));
+            a.run_timeout = Some(secs.into());
+            Write::parse(&a).unwrap()
         };
         let o = handle_write(&f.env(false), &f.root, update("600")).unwrap();
         assert_eq!(o.status, Status::Review);
@@ -2714,8 +2703,8 @@ mod tests {
     fn create_and_update_write_the_skills_timeout_and_show_it_on_the_card() {
         let f = Fixture::new();
         let mut a = create_args("timed", "");
-        a.insert(RUN_TIMEOUT.into(), json!("600"));
-        let w = Write::parse("skill_create", &a).unwrap();
+        a.run_timeout = Some("600".into());
+        let w = Write::parse(&a).unwrap();
         let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
         assert_eq!(o.status, Status::Review);
         assert_eq!(shown(&f, &o).timeout_secs, Some(600));
@@ -2726,11 +2715,12 @@ mod tests {
         );
         assert_eq!(skill_of(&f, "timed").timeout().as_secs(), 600);
         let update = |t: Option<&str>| {
-            let mut a = json!({"name": "timed", "description": "Does it better. Use when asked."});
-            if let Some(t) = t {
-                a[RUN_TIMEOUT] = json!(t);
-            }
-            Write::parse("skill_update", a.as_object().unwrap()).unwrap()
+            let mut a = write_args(
+                "skill_update",
+                json!({"name": "timed", "description": "Does it better. Use when asked."}),
+            );
+            a.run_timeout = t.map(str::to_string);
+            Write::parse(&a).unwrap()
         };
         let run = |w: Write| {
             let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
@@ -2765,8 +2755,8 @@ mod tests {
         let max = crate::pysandbox::MAX_TIMEOUT_SECS;
         for bad in ["0".to_string(), (max + 1).to_string(), "ten".into()] {
             let mut a = create_args("bad", "");
-            a.insert(RUN_TIMEOUT.into(), json!(bad));
-            let e = Write::parse("skill_create", &a).unwrap_err();
+            a.run_timeout = Some(bad);
+            let e = Write::parse(&a).unwrap_err();
             assert!(e.contains(&max.to_string()), "{e}");
         }
     }
@@ -3087,12 +3077,10 @@ mod tests {
         let f = Fixture::new();
         skill_with_script(&f, "tool", "", "print('run')\n");
         let update = |name: &str| {
-            Write::parse(
+            Write::parse(&write_args(
                 "skill_update",
-                json!({"name": name, "files": "{\"scripts/run.py\": \"print('new')\\n\"}"})
-                    .as_object()
-                    .unwrap(),
-            )
+                json!({"name": name, "files": { "scripts/run.py": "print('new')\n" }}),
+            ))
             .unwrap()
         };
         let o = handle_write(&f.env(false), &f.root, update("tool")).unwrap();
@@ -3522,7 +3510,7 @@ mod tests {
         use crate::ipc::ToolRoute::Agent;
         let f = Fixture::new();
         let create = |name: &str, secrets: &str| {
-            let w = || Write::parse("skill_create", &create_args(name, secrets)).unwrap();
+            let w = || Write::parse(&create_args(name, secrets)).unwrap();
             let first = handle_write(&f.env(false), &f.root, w()).unwrap();
             answer_ok(&f, &first);
             assert_eq!(
@@ -3535,7 +3523,7 @@ mod tests {
         assert!(approved(&f, Agent, run_args("plain")));
         assert!(!approved(&f, Agent, run_args("keyed")));
         // automatic mode writes with no card and approves nothing
-        let auto = Write::parse("skill_create", &create_args("auto-made", "")).unwrap();
+        let auto = Write::parse(&create_args("auto-made", "")).unwrap();
         assert_eq!(
             handle_write(&f.env(true), &f.root, auto).unwrap().status,
             Status::Written
@@ -3553,12 +3541,10 @@ mod tests {
         let dir = f.root.join(".agents/skills/tool");
         fs::write(dir.join("scripts/unshown.py"), "print('unshown')\n").unwrap();
         let update = || {
-            Write::parse(
+            Write::parse(&write_args(
                 "skill_update",
-                json!({"name": "tool", "files": "{\"scripts/run.py\": \"print('new')\\n\"}"})
-                    .as_object()
-                    .unwrap(),
-            )
+                json!({"name": "tool", "files": { "scripts/run.py": "print('new')\n" }}),
+            ))
             .unwrap()
         };
         let first = handle_write(&f.env(false), &f.root, update()).unwrap();
@@ -3577,12 +3563,10 @@ mod tests {
         let all = listed(&f.root, Some(f.data.path()), None).unwrap();
         trust::record_folders(&f.allow, &f.root, &all, None);
         assert!(approved(&f, Agent, run_args("tool")));
-        let upd2 = Write::parse(
+        let upd2 = Write::parse(&write_args(
             "skill_update",
-            json!({"name": "tool", "files": "{\"scripts/run.py\": \"print('newer')\\n\"}"})
-                .as_object()
-                .unwrap(),
-        )
+            json!({"name": "tool", "files": { "scripts/run.py": "print('newer')\n" }}),
+        ))
         .unwrap();
         let first = handle_write(&f.env(false), &f.root, upd2.clone()).unwrap();
         answer_ok(&f, &first);
@@ -3604,10 +3588,9 @@ mod tests {
         )
         .unwrap();
         let planned = long.replace("line 2\n", "line two\n");
-        let files =
-            json!({"scripts/run.py": planned, "scripts/same.py": "print('same')\n"}).to_string();
+        let files = json!({"scripts/run.py": planned, "scripts/same.py": "print('same')\n"});
         let args = json!({"name": "tool", "body": "new body", "files": files});
-        let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();
+        let write = Write::parse(&write_args("skill_update", args)).unwrap();
         let o = handle_write(&f.env(false), &f.root, write.clone()).unwrap();
         let p = f
             .reviews
@@ -3658,7 +3641,7 @@ mod tests {
         assert_ne!(plan(&planned), plan(&folded));
 
         // a create has nothing to compare with: every file is whole and new
-        let created = Write::parse("skill_create", &create_args("fresh", "")).unwrap();
+        let created = Write::parse(&create_args("fresh", "")).unwrap();
         let o = handle_write(&f.env(false), &f.root, created).unwrap();
         let p = f
             .reviews
@@ -3676,7 +3659,7 @@ mod tests {
     }
 
     fn card_for(f: &Fixture, args: Value) -> (Outcome, Preview) {
-        let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();
+        let write = Write::parse(&write_args("skill_update", args)).unwrap();
         let o = handle_write(&f.env(false), &f.root, write).unwrap();
         let p = f
             .reviews
@@ -3698,7 +3681,7 @@ mod tests {
         let long_old = format!("{}\nend\n", "a".repeat(2500));
         skill_with_script(&f, "tool", "", &long_old);
         let long_new = format!("{}\nend\n", "b".repeat(2500));
-        let files = json!({ "scripts/run.py": long_new }).to_string();
+        let files = json!({ "scripts/run.py": long_new });
         let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
         let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
         assert!(run.diff.is_none());
@@ -3710,7 +3693,7 @@ mod tests {
         let many: String = (0..20_001).map(|i| format!("l{i}\n")).collect();
         fs::write(f.root.join(".agents/skills/tool/scripts/run.py"), &many).unwrap();
         let changed = many.replace("l20000\n", "last\n");
-        let files = json!({ "scripts/run.py": changed }).to_string();
+        let files = json!({ "scripts/run.py": changed });
         let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
         let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
         assert!(run.diff.is_none());
@@ -3719,7 +3702,7 @@ mod tests {
 
         // CRLF against LF: rows drop the carriage return, so the text is shown whole
         fs::write(f.root.join(".agents/skills/tool/scripts/run.py"), "a\nb\n").unwrap();
-        let files = json!({ "scripts/run.py": "a\r\nb\r\n" }).to_string();
+        let files = json!({ "scripts/run.py": "a\r\nb\r\n" });
         let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
         let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
         assert!(run.diff.is_none());
@@ -3738,11 +3721,10 @@ mod tests {
             let dir = f.root.join(".agents/skills/tool");
             fs::write(dir.join("scripts/same.py"), "print('same')\n").unwrap();
             let files =
-                json!({"scripts/run.py": "print('new')\n", "scripts/same.py": "print('same')\n"})
-                    .to_string();
+                json!({"scripts/run.py": "print('new')\n", "scripts/same.py": "print('same')\n"});
             let args = json!({"name": "tool", "files": files});
             let again = || {
-                let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();
+                let write = Write::parse(&write_args("skill_update", args.clone())).unwrap();
                 handle_write(&f.env(false), &f.root, write).unwrap()
             };
             let first = again();
@@ -3857,11 +3839,11 @@ mod tests {
         let f = Fixture::new();
         let args = |paths: &str| {
             let mut a = create_args("aws-report", "");
-            a.insert("paths".into(), json!(paths));
+            a.paths = Some(paths.into());
             a
         };
         let want = "~/.aws/sso/cache rw\n~/.kube";
-        let w = || Write::parse("skill_create", &args(want)).unwrap();
+        let w = || Write::parse(&args(want)).unwrap();
         // automatic mode does not skip it
         let first = handle_write(&f.env(true), &f.root, w()).unwrap();
         assert_eq!(first.status, Status::Review);
@@ -3902,8 +3884,8 @@ mod tests {
     fn an_update_with_paths_replaces_them_and_without_keeps_them_and_a_bad_path_is_the_error() {
         let f = Fixture::new();
         let mut a = create_args("aws-report", "");
-        a.insert("paths".into(), json!("~/.kube"));
-        let w = Write::parse("skill_create", &a).unwrap();
+        a.paths = Some("~/.kube".into());
+        let w = Write::parse(&a).unwrap();
         let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
         answer_ok(&f, &o);
         handle_write(&f.env(false), &f.root, w).unwrap();
@@ -3912,16 +3894,22 @@ mod tests {
         };
         assert!(md_of(&f).contains("~/.kube"));
         // an update that names no paths leaves them as they are
-        let keep = json!({"name": "aws-report", "description": "Does it better. Use when asked."});
-        let keep = Write::parse("skill_update", keep.as_object().unwrap()).unwrap();
+        let keep = write_args(
+            "skill_update",
+            json!({"name": "aws-report", "description": "Does it better. Use when asked."}),
+        );
+        let keep = Write::parse(&keep).unwrap();
         let o = handle_write(&f.env(false), &f.root, keep.clone()).unwrap();
         assert_eq!(o.status, Status::Review);
         answer_ok(&f, &o);
         handle_write(&f.env(false), &f.root, keep).unwrap();
         assert!(md_of(&f).contains("~/.kube"));
         // paths replaces them
-        let swap = json!({"name": "aws-report", "paths": "~/.aws/sso/cache"});
-        let swap = Write::parse("skill_update", swap.as_object().unwrap()).unwrap();
+        let swap = write_args(
+            "skill_update",
+            json!({"name": "aws-report", "paths": "~/.aws/sso/cache"}),
+        );
+        let swap = Write::parse(&swap).unwrap();
         let o = handle_write(&f.env(false), &f.root, swap.clone()).unwrap();
         answer_ok(&f, &o);
         handle_write(&f.env(false), &f.root, swap).unwrap();
@@ -3933,13 +3921,8 @@ mod tests {
         // a path the rules refuse, or one that is not there, is the error the agent reads
         for bad in ["~/.ssh", "~/missing", "/etc"] {
             let mut a = create_args("other", "");
-            a.insert("paths".into(), json!(bad));
-            let e = handle_write(
-                &f.env(false),
-                &f.root,
-                Write::parse("skill_create", &a).unwrap(),
-            )
-            .unwrap_err();
+            a.paths = Some(bad.into());
+            let e = handle_write(&f.env(false), &f.root, Write::parse(&a).unwrap()).unwrap_err();
             assert!(!e.is_empty(), "{bad}");
         }
         assert!(!f.root.join(".agents/skills/other").exists());
@@ -3947,11 +3930,9 @@ mod tests {
 
     // ---- the network (writer-network) ---------------------------------------------------------
 
-    fn network_args(name: &str, network: Option<&str>) -> Map<String, Value> {
+    fn network_args(name: &str, network: Option<&str>) -> WriteArgs {
         let mut a = create_args(name, "");
-        if let Some(n) = network {
-            a.insert("network".into(), json!(n));
-        }
+        a.network = network.map(str::to_string);
         a
     }
 
@@ -3997,7 +3978,7 @@ mod tests {
     fn a_create_that_asks_for_the_network_shows_it_never_skips_the_card_and_writes_the_users_choice(
     ) {
         let f = Fixture::new();
-        let w = |n: &str| Write::parse("skill_create", &network_args(n, Some("online"))).unwrap();
+        let w = |n: &str| Write::parse(&network_args(n, Some("online"))).unwrap();
         // automatic mode does not skip it: only the user decides on the network
         let first = handle_write(&f.env(true), &f.root, w("net-one")).unwrap();
         assert_eq!(first.status, Status::Review);
@@ -4028,7 +4009,7 @@ mod tests {
             "{md}"
         );
         // a plain create has no network on its card
-        let plain = Write::parse("skill_create", &network_args("plain", None)).unwrap();
+        let plain = Write::parse(&network_args("plain", None)).unwrap();
         let o = handle_write(&f.env(false), &f.root, plain).unwrap();
         let card = shown(&f, &o);
         assert!(!card.online && card.online_blocked.is_none());
@@ -4037,7 +4018,7 @@ mod tests {
     #[test]
     fn a_refusal_of_the_network_counts_only_on_a_card_that_asked_for_it() {
         let f = Fixture::new();
-        let w = Write::parse("skill_create", &network_args("plain", None)).unwrap();
+        let w = Write::parse(&network_args("plain", None)).unwrap();
         let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
         answer_net(&f, &o, true);
         let choice = f
@@ -4055,16 +4036,19 @@ mod tests {
     #[test]
     fn an_update_keeps_the_network_without_network_and_sets_or_takes_it_away_with_it() {
         let f = Fixture::new();
-        let create = Write::parse("skill_create", &network_args("net", Some("online"))).unwrap();
+        let create = Write::parse(&network_args("net", Some("online"))).unwrap();
         let o = handle_write(&f.env(false), &f.root, create.clone()).unwrap();
         answer_net(&f, &o, false);
         handle_write(&f.env(false), &f.root, create).unwrap();
         let update = |extra: Value| {
-            let mut a = json!({"name": "net", "description": "Does it better. Use when asked."});
+            let mut a = write_args(
+                "skill_update",
+                json!({"name": "net", "description": "Does it better. Use when asked."}),
+            );
             if let Some(n) = extra.as_str() {
-                a["network"] = json!(n);
+                a.network = Some(n.into());
             }
-            Write::parse("skill_update", a.as_object().unwrap()).unwrap()
+            Write::parse(&a).unwrap()
         };
         let run = |w: Write, offline: bool| {
             let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
@@ -4090,16 +4074,15 @@ mod tests {
         run(update(json!("online")), false);
         assert!(skill_of(&f, "net").online());
         // any other word is the error the agent reads
-        let mut a = network_args("bad", Some("yes"));
-        a.insert("name".into(), json!("bad"));
-        assert!(Write::parse("skill_create", &a).is_err());
+        let a = network_args("bad", Some("yes"));
+        assert!(Write::parse(&a).is_err());
     }
 
     #[test]
     fn the_approval_follows_the_network_and_an_online_skill_is_not_trusted_silently() {
         let f = Fixture::new();
         let digest = |n: Option<&str>| {
-            let w = Write::parse("skill_create", &network_args("same", n)).unwrap();
+            let w = Write::parse(&network_args("same", n)).unwrap();
             plan_of(&f.root, &w).unwrap().digest()
         };
         assert_ne!(digest(None), digest(Some("online")));
@@ -4107,7 +4090,7 @@ mod tests {
         // approving a card is no trust for the skill's run when it uses the network
         let online = plan_of(
             &f.root,
-            &Write::parse("skill_create", &network_args("same", Some("online"))).unwrap(),
+            &Write::parse(&network_args("same", Some("online"))).unwrap(),
         )
         .unwrap();
         assert!(write_trust(&f.env(false), &f.root, &online).is_none());
@@ -4132,7 +4115,7 @@ mod tests {
     ) {
         for (name, offline) in [("net-refused", true), ("net-allowed", false)] {
             let f = Fixture::new();
-            let w = Write::parse("skill_create", &network_args(name, Some("online"))).unwrap();
+            let w = Write::parse(&network_args(name, Some("online"))).unwrap();
             let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
             answer_net(&f, &o, offline);
             handle_write(&f.env(false), &f.root, w).unwrap();
@@ -4955,11 +4938,12 @@ mod tests {
 
     #[test]
     fn skill_run_files_never_takes_a_folder_of_the_home_folder() {
-        let args = |files: &str| -> Map<String, Value> {
-            json!({"skill": "aws", "script": "scripts/run.py", "files": files})
-                .as_object()
-                .unwrap()
-                .clone()
+        let args = |files: &str| SkillRunArgs {
+            skill: "aws".into(),
+            script: "scripts/run.py".into(),
+            args: None,
+            place: None,
+            files: Some(files.into()),
         };
         assert!(RunArgs::parse(&args("a.csv")).is_ok());
         for bad in ["~/.aws", "a.csv\n~/.aws/sso/cache rw", "~"] {

@@ -116,17 +116,25 @@ fn a_call_says_who_it_is_for_and_proves_it_without_naming_a_route() {
     let call = |session: Option<AgentCall>| {
         let (env, _d, v) = env(session);
         let ctx = Ctx::new(&env, v.path(), None);
-        cmd_app::with_agent_call(&ctx, serde_json::Map::new())
+        cmd_app::with_agent_call(&ctx)
     };
-    assert!(call(None).is_empty(), "a plain shell names nothing");
+    let plain = call(None);
+    assert_eq!(plain, crate::ipc::protocol::Routing::default());
     // a chat's process (the MCP server or the agent's shell): its chat and its key, nothing else
     let m = call(Some(AgentCall {
         chat: Some(CHAT.into()),
         key: Some(KEY.into()),
         ..AgentCall::default()
     }));
-    assert_eq!((&m["chat"], &m["chat_key"]), (&CHAT.into(), &KEY.into()));
-    assert_eq!(m.len(), 2, "no route flag a client could claim: {m:?}");
+    assert_eq!(
+        (m.chat.as_deref(), m.chat_key.as_deref()),
+        (Some(CHAT), Some(KEY))
+    );
+    assert_eq!(
+        (m.session, m.call),
+        (None, None),
+        "no route flag a client could claim"
+    );
     // OpenCode's plugin: the backend's session and the server's key, no chat
     let p = call(Some(AgentCall {
         session: Some("ses_abc".into()),
@@ -134,10 +142,10 @@ fn a_call_says_who_it_is_for_and_proves_it_without_naming_a_route() {
         ..AgentCall::default()
     }));
     assert_eq!(
-        (&p["session"], &p["chat_key"]),
-        (&"ses_abc".into(), &KEY.into())
+        (p.session.as_deref(), p.chat_key.as_deref()),
+        (Some("ses_abc"), Some(KEY))
     );
-    assert!(!p.contains_key("chat"));
+    assert_eq!((p.chat, p.call), (None, None));
 }
 
 #[test]

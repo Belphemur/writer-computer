@@ -3,11 +3,17 @@
 //! `Feature::ipc_commands`, and [`Registry`] is the union of the two for the features that are
 //! running. A name outside the registry is refused, so no feature (and no request) can reach code
 //! that was not put in the table on purpose.
+//!
+//! Every command is one `Rpc` implementation (`Args` + `Reply` structs and a `call`) wrapped in
+//! the one [`Adapted`] adapter, which implements the object-safe [`Endpoint`] the server, the
+//! in-app link and the tests dispatch through (ADR 2026-12-20).
 
 use super::host::{BoxFuture, Host};
-use super::protocol::{ErrorCode, IpcError, DEFAULT_COMMAND_TIMEOUT};
+use super::protocol::{ErrorCode, IpcError, Routing, DEFAULT_COMMAND_TIMEOUT};
+
 use crate::vault_ops::{self, Confined};
-use serde_json::{Map, Value};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,15 +45,43 @@ pub struct Vault {
     pub open: bool,
 }
 
-/// Everything a handler gets. Arguments are untrusted JSON; the accessors validate.
+/// What every call shares before its arguments are decoded: the app, the vault, the registered
+/// command and who the request says it is for.
+pub struct Ctx {
+    pub host: Arc<dyn Host>,
+    pub vault: Option<Vault>,
+    /// The socket command being run (the registry's own entry, never the client's string).
+    pub command: &'static dyn Endpoint,
+    /// Who the request says it is for (the envelope's `routing`, never an argument).
+    pub routing: Routing,
+}
+
+/// Everything a handler gets: the shared context, the typed arguments as their wire value (for
+/// the call digest) and where the call came from.
 pub struct Call {
     pub host: Arc<dyn Host>,
     pub vault: Option<Vault>,
-    pub args: Map<String, Value>,
     /// The socket command being run (the registry's own entry, never the client's string).
-    pub command: &'static IpcCommand,
+    pub command: &'static dyn Endpoint,
+    /// Who the request says it is for (the envelope's `routing`, never an argument).
+    pub routing: Routing,
+    /// The typed arguments as the named wire map (the call digest reads this).
+    pub args: rmpv::Value,
     /// Who made the call: a process on the socket, or a tool the app serves in-process.
     pub origin: Origin,
+}
+
+impl Call {
+    pub fn from_ctx(ctx: Ctx, args: rmpv::Value, origin: Origin) -> Self {
+        Call {
+            host: ctx.host,
+            vault: ctx.vault,
+            command: ctx.command,
+            routing: ctx.routing,
+            args,
+            origin,
+        }
+    }
 }
 
 /// Where a call came from: told by the path it took, never by an argument (a socket client owns
@@ -138,11 +172,16 @@ impl Call {
             }
         };
         let key = self
-            .str_arg(super::CHAT_KEY_ARG)?
+            .routing
+            .chat_key
+            .as_deref()
             .filter(|k| !k.is_empty())
             .ok_or_else(|| refused("no chat key"))?;
-        let session = self.str_arg(super::SESSION_ARG)?.filter(|s| !s.is_empty());
-        let chat = match (self.str_arg("chat")?.filter(|c| !c.is_empty()), session) {
+        let session = self.routing.session.as_deref().filter(|s| !s.is_empty());
+        let chat = match (
+            self.routing.chat.as_deref().filter(|c| !c.is_empty()),
+            session,
+        ) {
             (Some(id), None) => self
                 .host
                 .chat(id)
@@ -185,12 +224,15 @@ impl Call {
         let mut tool_call = None;
         if let Some(session) = session {
             let call = self
-                .str_arg(super::CALL_ARG)?
+                .routing
+                .call
+                .as_deref()
                 .filter(|c| !c.is_empty())
                 .ok_or_else(|| refused("the plugin call is unnamed"))?;
             // what the call IS, recomputed here from the request's own command and arguments (a
             // client's claim decides nothing): the part's tool and input must give the same
-            let matched = super::call_digest::digest_of_request(self.command, &self.args);
+            let matched =
+                super::call_digest::digest_of_request(self.command.descriptor(), &self.args);
             tool_call = matched
                 .and_then(|(tool, digest)| chat.serve_plugin_call(session, call, tool, &digest));
             if tool_call.is_none() {
@@ -206,63 +248,17 @@ impl Call {
         })
     }
 
-    /// Refuse an argument the command does not take.
-    pub fn only_args(&self, allowed: &[&str]) -> Result<(), IpcError> {
-        // the reserved arguments belong to every command (`Call::chat` reads them)
-        let reserved = [super::CHAT_KEY_ARG, super::SESSION_ARG, super::CALL_ARG];
-        match self
-            .args
-            .keys()
-            .find(|k| !allowed.contains(&k.as_str()) && !reserved.contains(&k.as_str()))
-        {
-            Some(k) => Err(IpcError::invalid_args(format!("unknown argument {k}"))),
-            None => Ok(()),
-        }
-    }
-
-    pub fn str_arg(&self, key: &str) -> Result<Option<&str>, IpcError> {
-        match self.args.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s)),
-            Some(_) => Err(IpcError::invalid_args(format!("{key} must be a string"))),
-        }
-    }
-
-    pub fn require_str(&self, key: &str) -> Result<&str, IpcError> {
-        self.str_arg(key)?
-            .ok_or_else(|| IpcError::invalid_args(format!("{key} is required")))
-    }
-
-    pub fn bool_arg(&self, key: &str) -> Result<bool, IpcError> {
-        match self.args.get(key) {
-            None | Some(Value::Null) => Ok(false),
-            Some(Value::Bool(b)) => Ok(*b),
-            Some(_) => Err(IpcError::invalid_args(format!(
-                "{key} must be true or false"
-            ))),
-        }
-    }
-
-    /// A 1-based line number.
-    pub fn line_arg(&self, key: &str) -> Result<Option<u64>, IpcError> {
-        match self.args.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => match v.as_u64() {
-                Some(n) if n >= 1 => Ok(Some(n)),
-                _ => Err(IpcError::invalid_args(format!(
-                    "{key} must be a whole number from 1"
-                ))),
-            },
-        }
-    }
-
-    /// The vault-relative path in `key`, confined to the vault by `vault_ops::confine` (no `..`,
+    /// The vault-relative path `input`, confined to the vault by `vault_ops::confine` (no `..`,
     /// no absolute path outside, no symlink out, no `.obsidian`/`.git`) and required to exist
     /// (and to be a file when `file_only`). The one confinement every path argument goes through;
     /// it touches the disk, so it runs on the blocking pool.
-    pub async fn confine_existing(&self, key: &str, file_only: bool) -> Result<Confined, IpcError> {
+    pub async fn confine_existing(
+        &self,
+        input: &str,
+        file_only: bool,
+    ) -> Result<Confined, IpcError> {
         let root = self.vault()?.root.clone();
-        let input = self.require_str(key)?.to_string();
+        let input = input.to_string();
         tokio::task::spawn_blocking(move || {
             let c = vault_ops::confine(&root, &input)?;
             let ok = if file_only {
@@ -284,12 +280,22 @@ impl Call {
     }
 }
 
-pub type Handler = fn(Call) -> BoxFuture<'static, Result<Value, IpcError>>;
+/// The typed contract a command author writes once.
+pub trait Rpc: Send + Sync + 'static {
+    type Args: Serialize + DeserializeOwned + Send + 'static;
+    type Reply: Serialize + Send + 'static;
+    fn name(&self) -> &'static str;
+    fn call(
+        &self,
+        ctx: Call,
+        args: Self::Args,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>>;
+}
 
-/// One command of the allowlist.
+/// What a command is beside its handler: its vault rule, deadline, owning feature and the
+/// chat-bound tools that end in it. The name lives on [`Rpc::name`] only.
 #[derive(Debug)]
-pub struct IpcCommand {
-    pub name: &'static str,
+pub struct CommandDescriptor {
     pub vault: VaultRule,
     /// The server's deadline and the client's wait.
     pub timeout: Duration,
@@ -300,11 +306,93 @@ pub struct IpcCommand {
     /// forwards: what the app recomputes a plugin call's digest from (ADR 2026-12-02 D6, G1). The
     /// feature that declares the command declares this; core only reads it. Empty for any other.
     pub tools: &'static [ToolBinding],
-    pub run: Handler,
+}
+
+/// The ONE object-safe shape every caller (socket, in-app, tool) dispatches through.
+pub trait Endpoint: Send + Sync + 'static {
+    fn name(&self) -> &'static str;
+    fn descriptor(&self) -> &CommandDescriptor;
+    fn call_dyn(
+        &self,
+        ctx: Ctx,
+        raw: rmpv::Value,
+        origin: Origin,
+    ) -> BoxFuture<'static, Result<rmpv::Value, IpcError>>;
+
+    /// Contract-test seam: prove every binding key is a field of `Args` and that `Args` refuses
+    /// unknown fields. Never called in production.
+    #[cfg(test)]
+    fn check_arg_keys(&self, keys: &[&'static str]) -> Result<(), String>;
+}
+
+/// The ONE adapter: decode args once, call the typed handler, encode the reply named.
+pub struct Adapted<T: Rpc>(pub T, pub CommandDescriptor);
+
+impl<T: Rpc> Adapted<T> {
+    pub const fn new(rpc: T, descriptor: CommandDescriptor) -> Self {
+        Self(rpc, descriptor)
+    }
+}
+
+impl<T: Rpc> Endpoint for Adapted<T> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.1
+    }
+
+    fn call_dyn(
+        &self,
+        ctx: Ctx,
+        raw: rmpv::Value,
+        origin: Origin,
+    ) -> BoxFuture<'static, Result<rmpv::Value, IpcError>> {
+        let args: T::Args = match super::protocol::from_value(raw.clone()) {
+            Ok(a) => a,
+            Err(e) => return boxed(async move { Err(IpcError::invalid_args(e)) }),
+        };
+        // the request's own wire value: what the call digest reads, never re-encoded
+        let call = Call::from_ctx(ctx, raw, origin);
+        let fut = self.0.call(call, args);
+        boxed(async move {
+            let reply = fut.await?;
+            super::protocol::to_wire(&reply)
+        })
+    }
+
+    #[cfg(test)]
+    fn check_arg_keys(&self, keys: &[&'static str]) -> Result<(), String> {
+        for key in keys {
+            let raw =
+                rmpv::Value::Map(vec![(rmpv::Value::String((*key).into()), rmpv::Value::Nil)]);
+            if let Err(message) = super::protocol::from_value::<T::Args>(raw) {
+                if message.contains(&format!("unknown field `{key}`")) {
+                    return Err(format!(
+                        "{}: ToolBinding key `{key}` is not a field of Args",
+                        self.name()
+                    ));
+                }
+            }
+        }
+        let sentinel = "__not_a_field__";
+        let raw = rmpv::Value::Map(vec![(
+            rmpv::Value::String(sentinel.into()),
+            rmpv::Value::Nil,
+        )]);
+        match super::protocol::from_value::<T::Args>(raw) {
+            Err(message) if message.contains(&format!("unknown field `{sentinel}`")) => Ok(()),
+            _ => Err(format!(
+                "{}: Args does not deny unknown fields",
+                self.name()
+            )),
+        }
+    }
 }
 
 /// How a tool's argument texts canonicalize before digesting (see ToolBinding::canonical).
-pub type CanonicalDigest = fn(&std::collections::BTreeMap<String, String>) -> Value;
+pub type CanonicalDigest = fn(&std::collections::BTreeMap<String, String>) -> serde_json::Value;
 
 /// What one chat-bound tool is, as the socket command it ends in sees it.
 #[derive(Debug)]
@@ -316,7 +404,8 @@ pub struct ToolBinding {
     /// The tool's arguments the command forwards, in a fixed order.
     pub keys: &'static [&'static str],
     /// What the command does to an argument's text before using it (trimming a name, ordering a
-    /// list of names), applied to both sides of the comparison: `identity` when nothing.
+    /// list of names), applied once to both sides of the comparison before `canonical` (when set):
+    /// `identity` when nothing.
     pub normalize: fn(&str, String) -> String,
     /// How the call arguments canonicalize before digesting, for a tool whose several forms
     /// mean the same call (ask_user_for_secret name form vs secrets list): given the argument
@@ -329,16 +418,27 @@ pub fn identity(_key: &str, text: String) -> String {
     text
 }
 
+/// One entry in a feature's or core's command table: the endpoint plus the descriptor access it
+/// carries. `Feature::ipc_commands` keeps returning `&'static [IpcCommand]`.
+#[derive(Clone, Copy)]
+pub struct IpcCommand {
+    pub endpoint: &'static dyn Endpoint,
+}
+
 impl IpcCommand {
-    pub const fn core(name: &'static str, vault: VaultRule, run: Handler) -> Self {
-        Self {
-            name,
-            vault,
-            timeout: DEFAULT_COMMAND_TIMEOUT,
-            feature: None,
-            tools: &[],
-            run,
-        }
+    pub fn name(&self) -> &'static str {
+        self.endpoint.name()
+    }
+
+    pub fn descriptor(&self) -> &CommandDescriptor {
+        self.endpoint.descriptor()
+    }
+}
+
+impl std::ops::Deref for IpcCommand {
+    type Target = CommandDescriptor;
+    fn deref(&self) -> &CommandDescriptor {
+        self.endpoint.descriptor()
     }
 }
 
@@ -352,38 +452,39 @@ where
 
 /// The commands the server answers: the core table plus what the running features contributed.
 pub struct Registry {
-    commands: Vec<&'static IpcCommand>,
+    commands: Vec<&'static dyn Endpoint>,
 }
 
 impl Registry {
     /// The core commands followed by `contributed`. A contributed name that is already taken
     /// is dropped and logged: a feature cannot replace a core command or another feature's.
     pub fn new(contributed: impl IntoIterator<Item = &'static IpcCommand>) -> Self {
-        let mut commands: Vec<&'static IpcCommand> = super::commands::CORE.iter().collect();
+        let mut commands: Vec<&'static dyn Endpoint> =
+            super::commands::CORE.iter().map(|c| c.endpoint).collect();
         for c in contributed {
-            if commands.iter().any(|k| k.name == c.name) {
+            if commands.iter().any(|k| k.name() == c.name()) {
                 log::error!(
                     "ipc command {} is already taken; the duplicate is ignored",
-                    c.name
+                    c.name()
                 );
             } else {
-                commands.push(c);
+                commands.push(c.endpoint);
             }
         }
         Self { commands }
     }
 
-    /// Every command, core first.
-    pub fn commands(&self) -> impl Iterator<Item = &'static IpcCommand> + '_ {
+    /// Every command endpoint, core first.
+    pub fn commands(&self) -> impl Iterator<Item = &'static dyn Endpoint> + '_ {
         self.commands.iter().copied()
     }
 
-    pub fn find(&self, name: &str) -> Option<&'static IpcCommand> {
-        self.commands.iter().find(|c| c.name == name).copied()
+    pub fn find(&self, name: &str) -> Option<&'static dyn Endpoint> {
+        self.commands.iter().copied().find(|c| c.name() == name)
     }
 
     pub fn names(&self) -> Vec<&'static str> {
-        self.commands.iter().map(|c| c.name).collect()
+        self.commands.iter().map(|c| c.name()).collect()
     }
 }
 
@@ -392,5 +493,59 @@ impl Registry {
 pub fn client_timeout(name: &str) -> Duration {
     Registry::new(crate::features::ipc_commands())
         .find(name)
-        .map_or(DEFAULT_COMMAND_TIMEOUT, |c| c.timeout)
+        .map_or(DEFAULT_COMMAND_TIMEOUT, |c| c.descriptor().timeout)
+}
+
+/// Test-only dispatch of a command with its arguments as a JSON value (the tests' historical
+/// shape): the reserved routing keys are moved out into the envelope's routing, the rest
+/// becomes the named wire value, and the typed reply comes back as JSON for assertions.
+#[cfg(test)]
+pub fn call_endpoint_json(
+    endpoint: &'static dyn Endpoint,
+    host: Arc<dyn Host>,
+    vault: Option<Vault>,
+    origin: Origin,
+    mut args: serde_json::Value,
+) -> BoxFuture<'static, Result<serde_json::Value, IpcError>> {
+    let routing = take_routing(&mut args);
+    let raw = match super::protocol::to_wire(&args) {
+        Ok(v) => v,
+        Err(e) => return boxed(async move { Err(e) }),
+    };
+    let ctx = Ctx {
+        host,
+        vault,
+        command: endpoint,
+        routing,
+    };
+    boxed(async move {
+        endpoint
+            .call_dyn(ctx, raw, origin)
+            .await
+            .map(crate::cli::cmd_app::wire_to_json)
+    })
+}
+
+#[cfg(test)]
+pub fn take_routing(args: &mut serde_json::Value) -> Routing {
+    let mut routing = Routing::default();
+    if let Some(map) = args.as_object_mut() {
+        for (key, slot) in [
+            ("chat", &mut routing.chat),
+            ("session", &mut routing.session),
+            ("call", &mut routing.call),
+            ("chat_key", &mut routing.chat_key),
+        ] {
+            match map.remove(key) {
+                None => {}
+                Some(serde_json::Value::String(s)) => *slot = Some(s),
+                // a wrong-typed routing key is not silently dropped: left in args, the command's
+                // `deny_unknown_fields` refuses it (production refuses it decoding `Request`)
+                Some(other) => {
+                    map.insert(key.to_string(), other);
+                }
+            }
+        }
+    }
+    routing
 }

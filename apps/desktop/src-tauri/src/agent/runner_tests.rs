@@ -9465,8 +9465,9 @@ impl crate::cli::AppLink for ProbeLink {
         env: &crate::cli::Env,
         cmd: &str,
         _: Option<&Path>,
-        _: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
+        _: crate::ipc::protocol::Routing,
+        _: rmpv::Value,
+    ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
         use std::sync::atomic::Ordering;
         self.app.in_app.lock().push(env.in_app());
         self.app
@@ -9497,7 +9498,10 @@ impl crate::cli::AppLink for ProbeLink {
                 "probe"
             }
         };
-        Ok(serde_json::json!({"version": version, "vaults": []}))
+        Ok(
+            crate::ipc::protocol::to_wire(&serde_json::json!({"version": version, "vaults": []}))
+                .unwrap(),
+        )
     }
 }
 

@@ -221,8 +221,9 @@ impl crate::cli::AppLink for NoAppLink {
         _: &crate::cli::Env,
         _: &str,
         _: Option<&Path>,
-        _: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
+        _: crate::ipc::protocol::Routing,
+        _: rmpv::Value,
+    ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
         Err(crate::ipc::client::ClientError::NotRunning)
     }
 }

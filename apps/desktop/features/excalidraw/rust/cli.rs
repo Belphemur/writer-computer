@@ -14,7 +14,7 @@ use crate::cli::registry::{
 };
 use crate::cli::{CliError, Ctx, Target};
 use crate::vault_ops;
-use serde_json::{json, Map};
+use serde_json::json;
 
 const FEATURE: Option<&str> = Some("excalidraw");
 const GROUP: &str = "Excalidraw";
@@ -386,25 +386,26 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
 /// Ask the running app to draw the drawing as `format` and print the path it answers with.
 fn render(ctx: &Ctx, args: &Args, command: &str) -> Result<String, CliError> {
     let (t, _) = drawing(ctx, args)?;
-    let mut call = Map::new();
-    call.insert("path".into(), json!(t.rel));
-    if let Some(f) = args.get("format") {
-        if !matches!(f, "png" | "svg") {
-            return Err(CliError::Usage("format= is png or svg".into()));
-        }
-        call.insert("format".into(), json!(f));
-    }
-    if let Some(s) = args.get("scale") {
-        let n: f64 = s
-            .parse()
-            .map_err(|_| CliError::Usage("scale= is a number from 0.5 to 4".into()))?;
-        call.insert("scale".into(), json!(n));
-    }
-    let v = cmd_app::call_app(ctx, command, Some(ctx.root()?), call)?;
-    v["path"]
-        .as_str()
-        .map(|p| format!("{p}\n"))
-        .ok_or_else(|| CliError::fail("Writer did not say where it wrote the image"))
+    let format = match args.get("format") {
+        Some(f) if matches!(f, "png" | "svg") => Some(f.to_string()),
+        Some(_) => return Err(CliError::Usage("format= is png or svg".into())),
+        None => None,
+    };
+    let scale = match args.get("scale") {
+        Some(s) => Some(
+            s.parse::<f64>()
+                .map_err(|_| CliError::Usage("scale= is a number from 0.5 to 4".into()))?,
+        ),
+        None => None,
+    };
+    let call = super::ipc::RenderArgs {
+        path: t.rel,
+        format,
+        scale,
+    };
+    let reply: super::ipc::RenderReply =
+        cmd_app::call_app_typed(ctx, command, Some(ctx.root()?), call)?;
+    Ok(format!("{}\n", reply.path))
 }
 
 pub fn export(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {

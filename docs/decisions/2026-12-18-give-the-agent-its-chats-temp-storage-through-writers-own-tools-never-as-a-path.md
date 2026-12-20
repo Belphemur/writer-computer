@@ -131,3 +131,7 @@ No backend-specific code: Claude gets the tools in-process, OpenCode through `wr
 - Open, for the maintainer:
   - **OpenCode gets text only.** Its tool results carry text and file links, no inline bytes, so an image or other binary file comes back there as one line with its type and size; Claude gets the image and the bytes. Carrying them needs a probe of what OpenCode accepts.
   - **A full folder (2 GiB) can only be emptied by closing the chat**: there is no delete tool and a run is refused at the cap.
+
+## Addendum (2026-12-20): the socket frame is 1 MiB MessagePack
+
+The "1 MiB line" of the 2026-12-18 bounds above is now a length-prefixed MessagePack frame of at most 1 MiB (`ipc::protocol::MAX_MESSAGE_BYTES`), per ADR [2026-12-20](2026-12-20-move-the-cli-to-app-socket-to-length-prefixed-messagepack-with-one-typed-command-framework.md).

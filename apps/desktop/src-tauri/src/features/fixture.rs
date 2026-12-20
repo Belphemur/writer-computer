@@ -4,8 +4,10 @@
 //! turns it into a real plugin.
 
 use super::{Feature, InvokeHandler};
-use crate::ipc::{boxed, BoxFuture, Call, IpcCommand, IpcError, VaultRule};
-use serde_json::{json, Value};
+use crate::ipc::{
+    boxed, Adapted, BoxFuture, Call, CommandDescriptor, IpcCommand, IpcError, Rpc, VaultRule,
+};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tauri::Runtime;
 
@@ -27,22 +29,52 @@ pub async fn hello_shout(name: String) -> Result<String, String> {
     Ok(greeting(&name).to_uppercase())
 }
 
-/// The feature's contribution to the CLI-to-app socket (`Feature::ipc_commands`): the same plain
-/// async handler over `ipc::Call` a real feature writes.
-pub fn ipc_greet(call: Call) -> BoxFuture<'static, Result<Value, IpcError>> {
-    boxed(async move {
-        call.only_args(&["name"])?;
-        Ok(json!({ "greeting": greeting(call.require_str("name")?) }))
-    })
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GreetArgs {
+    pub name: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GreetReply {
+    pub greeting: String,
+}
+
+pub struct GreetRpc;
+
+impl Rpc for GreetRpc {
+    type Args = GreetArgs;
+    type Reply = GreetReply;
+
+    fn name(&self) -> &'static str {
+        "fixture-hello:greet"
+    }
+
+    fn call(
+        &self,
+        _call: Call,
+        args: GreetArgs,
+    ) -> BoxFuture<'static, Result<GreetReply, IpcError>> {
+        boxed(async move {
+            Ok(GreetReply {
+                greeting: greeting(&args.name),
+            })
+        })
+    }
+}
+
+static GREET_RPC: Adapted<GreetRpc> = Adapted::new(
+    GreetRpc,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: Duration::from_secs(5),
+        feature: Some("fixture-hello"),
+        tools: &[],
+    },
+);
+
 pub static IPC_COMMANDS: &[IpcCommand] = &[IpcCommand {
-    name: "fixture-hello:greet",
-    vault: VaultRule::Optional,
-    timeout: Duration::from_secs(5),
-    feature: Some("fixture-hello"),
-    tools: &[],
-    run: ipc_greet,
+    endpoint: &GREET_RPC,
 }];
 
 pub fn handler<R: Runtime>() -> InvokeHandler<R> {

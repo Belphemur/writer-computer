@@ -2,8 +2,8 @@
 //! connection. A connection carries exactly one request and one answer, then closes.
 //!
 //! The guards, in the order a request meets them: owner-only endpoint (see [`super::endpoint`]) and
-//! peer uid check, at most [`MAX_CONNECTIONS`] at once, a line of at most [`MAX_MESSAGE_BYTES`] read within 5 s,
-//! a well-formed request, the token, the protocol version, an allowlisted command, its feature
+//! peer uid check, at most [`MAX_CONNECTIONS`] at once, a frame of at most [`super::protocol::MAX_MESSAGE_BYTES`]
+//! read within 5 s, a well-formed request, the token, the protocol version, an allowlisted command, its feature
 //! being live, the vault, then the command under its own deadline. Every refusal before the
 //! command is one generic error; none of them says which check failed beyond its code.
 //!
@@ -19,16 +19,15 @@ use super::endpoint;
 use super::host::Host;
 use super::peer::{Peer, PeerId, Processes, SystemProcesses};
 use super::protocol::{
-    parse_request, response_line, token_matches, ErrorCode, IpcError, Request, MAX_MESSAGE_BYTES,
-    READ_TIMEOUT, VERSION,
+    encode_frame, from_value, read_frame, token_matches, ErrorCode, IpcError, Request, Response,
+    Routing, READ_TIMEOUT, VERSION,
 };
-use super::registry::{Call, InAppCaller, IpcCommand, Origin, Registry, Vault, VaultRule};
-use serde_json::{Map, Value};
+use super::registry::{Ctx, Endpoint, InAppCaller, Origin, Registry, Vault, VaultRule};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, Semaphore};
 
 /// Connections served at once; a further one is dropped.
@@ -48,11 +47,11 @@ impl Dispatcher {
 
     /// The allowlisted command `name`, while its feature is live: the last step of the admission,
     /// for both paths.
-    fn command(&self, name: &str) -> Result<&'static IpcCommand, IpcError> {
+    fn command(&self, name: &str) -> Result<&'static dyn Endpoint, IpcError> {
         let Some(command) = self.registry.find(name) else {
             return Err(IpcError::new(ErrorCode::UnknownCommand, "unknown command"));
         };
-        if let Some(feature) = command.feature {
+        if let Some(feature) = command.descriptor().feature {
             if !self.host.feature_live(feature) {
                 return Err(IpcError::new(
                     ErrorCode::FeatureOff,
@@ -72,22 +71,23 @@ impl Dispatcher {
         &self,
         cmd: &str,
         vault: Option<String>,
-        args: Map<String, Value>,
+        routing: Routing,
+        args: rmpv::Value,
         caller: InAppCaller,
         gone: impl Future<Output = ()>,
-    ) -> Result<Value, IpcError> {
+    ) -> Result<rmpv::Value, IpcError> {
         let command = self.command(cmd)?;
         let outcome = tokio::select! {
             biased;
-            outcome = self.dispatch(command, vault, args, Origin::InApp(caller)) => outcome,
+            outcome = self.dispatch(command, vault, routing, args, Origin::InApp(caller)) => outcome,
             () = gone => Err(IpcError::new(ErrorCode::Unavailable, "the chat's agent is gone")),
         };
         tracing::info!(
             target: "ipc",
-            command = command.name,
+            command = command.name(),
             outcome = outcome.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok"),
             "ipc in-app {}",
-            command.name
+            command.name()
         );
         outcome
     }
@@ -97,19 +97,18 @@ impl Dispatcher {
     /// caller down silently, and a deadline overrun aborts the task.
     async fn dispatch(
         &self,
-        command: &'static IpcCommand,
+        command: &'static dyn Endpoint,
         vault: Option<String>,
-        args: Map<String, Value>,
+        routing: Routing,
+        args: rmpv::Value,
         origin: Origin,
-    ) -> Result<Value, IpcError> {
-        let vault = resolve_vault(&self.host, command.vault, vault).await?;
+    ) -> Result<rmpv::Value, IpcError> {
+        let descriptor = command.descriptor();
+        let vault = resolve_vault(&self.host, descriptor.vault, vault).await?;
         // a plugin call: give the backend's event stream a moment to show the tool call, off any
         // thread (the check itself, `Call::chat_routed`, never waits)
-        if let (Some(session), Some(call)) = (
-            args.get(super::SESSION_ARG).and_then(Value::as_str),
-            args.get(super::CALL_ARG).and_then(Value::as_str),
-        ) {
-            let presented = super::call_digest::digest_of_request(command, &args);
+        if let (Some(session), Some(call)) = (routing.session.as_deref(), routing.call.as_deref()) {
+            let presented = super::call_digest::digest_of_request(descriptor, &args);
             self.host
                 .wait_plugin_call(
                     session,
@@ -120,18 +119,16 @@ impl Dispatcher {
                 )
                 .await;
         }
-        let call = Call {
+        let ctx = Ctx {
             host: self.host.clone(),
             vault,
-            args,
             command,
-            origin,
+            routing,
         };
-        let run = command.run;
         // aborted when this future is dropped (the caller closed: `serve_one`; the chat's process
         // is gone: `call_in_app`), so a wait the command holds ends with it
-        let mut task = AbortOnDrop(tokio::spawn(async move { run(call).await }));
-        match tokio::time::timeout(command.timeout, &mut task.0).await {
+        let mut task = AbortOnDrop(tokio::spawn(command.call_dyn(ctx, args, origin)));
+        match tokio::time::timeout(descriptor.timeout, &mut task.0).await {
             Err(_) => {
                 task.0.abort();
                 Err(IpcError::new(
@@ -142,7 +139,7 @@ impl Dispatcher {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(join)) => {
                 if join.is_panic() {
-                    self.host.command_panicked(command.feature);
+                    self.host.command_panicked(descriptor.feature);
                 }
                 Err(IpcError::new(ErrorCode::Internal, "the command failed"))
             }
@@ -154,7 +151,7 @@ impl Dispatcher {
 pub struct Shared {
     pub dispatcher: Arc<Dispatcher>,
     pub token: String,
-    /// How long a request line may take to arrive ([`READ_TIMEOUT`]; shorter in tests).
+    /// How long a request frame may take to arrive ([`READ_TIMEOUT`]; shorter in tests).
     pub read_timeout: Duration,
     /// The machine's process table, for the peer of a chat-bound call (`super::peer`).
     pub procs: Arc<dyn Processes>,
@@ -189,27 +186,73 @@ impl Shared {
 }
 
 /// A request that passed the checks that need no IO.
-#[derive(Debug)]
 pub struct Admitted {
     pub request: Request,
-    pub command: &'static IpcCommand,
+    pub command: &'static dyn Endpoint,
 }
 
-/// A refusal, with the request id when the line parsed far enough to have one.
+impl std::fmt::Debug for Admitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admitted")
+            .field("request", &self.request)
+            .field("command", &self.command.name())
+            .finish()
+    }
+}
+
+/// A refusal, with the request id when the frame parsed far enough to have one.
 #[derive(Debug)]
 pub struct Refused {
     pub id: String,
     pub error: IpcError,
 }
 
-/// The synchronous checks in order: parse, token, version, then the command and its feature (the
-/// step the app's in-process tools share, [`Dispatcher::command`]). Pure apart from
-/// `host.feature_live`, so the shared vectors run through it without a socket.
-pub fn admit(shared: &Shared, line: &[u8]) -> Result<Admitted, Refused> {
-    let request = parse_request(line).map_err(|error| Refused {
-        id: String::new(),
-        error,
-    })?;
+/// The synchronous checks in order: named map, raw token, raw version, decode, then the command
+/// and its feature (the step the app's in-process tools share, [`Dispatcher::command`]). Pure
+/// apart from `host.feature_live`, so the shared vectors run through it without a socket.
+pub fn admit(shared: &Shared, frame: rmpv::Value) -> Result<Admitted, Refused> {
+    let malformed = |id: String| Refused {
+        id,
+        error: IpcError::new(ErrorCode::BadRequest, "malformed request"),
+    };
+    let rmpv::Value::Map(entries) = &frame else {
+        return Err(malformed(String::new()));
+    };
+    let raw = |key: &str| {
+        entries
+            .iter()
+            .find_map(|(k, v)| (k.as_str() == Some(key)).then_some(v))
+    };
+    let raw_id = || {
+        raw("id")
+            .and_then(rmpv::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    // The token and the version are read from the raw envelope before the typed decode, so a
+    // wrong token or a future version whose envelope shape changed still gets its own code.
+    let token = raw("token").and_then(rmpv::Value::as_str).unwrap_or("");
+    if !token_matches(&shared.token, token) {
+        return Err(Refused {
+            id: raw_id(),
+            error: IpcError::new(ErrorCode::Unauthorized, "unauthorized"),
+        });
+    }
+    if let Some(rmpv::Value::Integer(v)) = raw("v") {
+        let current =
+            v.as_u64() == Some(u64::from(VERSION)) || v.as_i64() == Some(i64::from(VERSION));
+        if !current {
+            return Err(Refused {
+                id: raw_id(),
+                error: IpcError::new(
+                    ErrorCode::UnsupportedVersion,
+                    "unsupported protocol version",
+                ),
+            });
+        }
+    }
+    // `Request` has no externally tagged enum: decode it straight from the value, no re-encode.
+    let request: Request = from_value(frame).map_err(|_| malformed(String::new()))?;
     let refuse = |code, message: &str| Refused {
         id: request.id.clone(),
         error: IpcError::new(code, message),
@@ -272,13 +315,18 @@ async fn resolve_vault(
 }
 
 /// Run an admitted socket request: the one dispatch, with the peer as the call's origin.
-async fn run(shared: &Shared, admitted: Admitted, peer: Option<PeerId>) -> Result<Value, IpcError> {
+async fn run(
+    shared: &Shared,
+    admitted: Admitted,
+    peer: Option<PeerId>,
+) -> Result<rmpv::Value, IpcError> {
     let Admitted { request, command } = admitted;
     shared
         .dispatcher
         .dispatch(
             command,
             request.vault,
+            request.routing,
             request.args,
             shared.peer(peer).into(),
         )
@@ -294,45 +342,12 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// One request line: at most [`MAX_MESSAGE_BYTES`] before the newline.
-async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, IpcError> {
-    let mut buf = Vec::new();
-    // The line, its newline, and one byte more to tell "exactly at the limit" from "over".
-    let mut limited = reader.take(MAX_MESSAGE_BYTES as u64 + 2);
-    let n = tokio::io::AsyncBufReadExt::read_until(&mut limited, b'\n', &mut buf)
-        .await
-        .map_err(|_| IpcError::new(ErrorCode::BadRequest, "malformed request"))?;
-    if n == 0 {
-        return Err(IpcError::new(ErrorCode::BadRequest, "empty request"));
-    }
-    let complete = buf.last() == Some(&b'\n');
-    if complete {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-    }
-    if buf.len() > MAX_MESSAGE_BYTES {
-        return Err(IpcError::new(
-            ErrorCode::TooLarge,
-            "the request is too large",
-        ));
-    }
-    if !complete {
-        return Err(IpcError::new(
-            ErrorCode::BadRequest,
-            "the request is not a full line",
-        ));
-    }
-    Ok(buf)
-}
-
 /// What one connection ended with, for the log line: the command's name (a registered one, never
 /// the client's string) and the outcome.
 struct Finished {
     id: String,
     command: &'static str,
-    outcome: Result<Value, IpcError>,
+    outcome: Result<rmpv::Value, IpcError>,
 }
 
 async fn serve_one<R: AsyncBufRead + Unpin>(
@@ -340,28 +355,28 @@ async fn serve_one<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     peer: Option<PeerId>,
 ) -> Finished {
-    let line = match tokio::time::timeout(shared.read_timeout, read_line(reader)).await {
+    let frame = match tokio::time::timeout(shared.read_timeout, read_frame(reader)).await {
         Err(_) => Err(IpcError::new(
             ErrorCode::Timeout,
             "no request arrived in time",
         )),
-        Ok(line) => line,
+        Ok(frame) => frame,
     };
     let refused = |error: IpcError, id: String| Finished {
         id,
         command: "-",
         outcome: Err(error),
     };
-    let line = match line {
-        Ok(line) => line,
+    let frame = match frame {
+        Ok(frame) => frame,
         Err(e) => return refused(e, String::new()),
     };
-    match admit(shared, &line) {
+    match admit(shared, frame) {
         Err(Refused { id, error }) => refused(error, id),
         Ok(admitted) => {
             let id = admitted.request.id.clone();
-            let command = admitted.command.name;
-            // The caller sends one line and then only waits. A call that waits on a card (ADR
+            let command = admitted.command.name();
+            // The caller sends one request frame and then only waits. A call that waits on a card (ADR
             // 2026-12-02, addendum D8) must not outlive the caller: when the peer closes (the
             // client's read timed out, the shell command was killed) the command's future is
             // dropped, so its card wait ends and a later answer reaches the agent as a note
@@ -384,7 +399,7 @@ async fn serve_one<R: AsyncBufRead + Unpin>(
     }
 }
 
-/// Ends when the peer has closed its side: after the request line it sends nothing, so any read
+/// Ends when the peer has closed its side: after the request frame it sends nothing, so any read
 /// that returns is end of stream or an error. Bytes that do arrive are dropped.
 async fn peer_closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
     use tokio::io::AsyncBufReadExt;
@@ -409,18 +424,32 @@ where
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let done = serve_one(&shared, &mut reader, peer).await;
-    let delivered = write
-        .write_all(&response_line(&done.id, &done.outcome))
-        .await;
+    let outcome = match &done.outcome {
+        Ok(_) => "ok",
+        Err(e) => e.code.as_str(),
+    };
+    let response = Response::from_outcome(&done.id, done.outcome);
+    let frame = match encode_frame(&response) {
+        Ok(frame) => frame,
+        Err(e) => {
+            // an empty id keeps the refusal small whatever id the request carried: a near-limit
+            // request whose id is most of its bytes must not push the fallback over the cap too.
+            // Keep the encoder's own error code; only `too_large` needs the shortened message.
+            let error = if e.code == ErrorCode::TooLarge {
+                IpcError::new(e.code, "the answer is too large")
+            } else {
+                IpcError::new(e.code, e.message)
+            };
+            let fallback = Response::error("", error);
+            encode_frame(&fallback).expect("a small error response always encodes")
+        }
+    };
+    let delivered = write.write_all(&frame).await;
     let _ = write.shutdown().await;
     if delivered.is_err() {
         // the command is named, nothing of the answer
         tracing::warn!(target: "ipc", command = done.command, "the answer was not delivered");
     }
-    let outcome = match &done.outcome {
-        Ok(_) => "ok",
-        Err(e) => e.code.as_str(),
-    };
     tracing::info!(
         target: "ipc",
         command = done.command,
@@ -608,8 +637,9 @@ impl crate::cli::AppLink for DirectLink {
         _: &crate::cli::Env,
         cmd: &str,
         vault: Option<&Path>,
-        args: Map<String, Value>,
-    ) -> Result<Value, super::client::ClientError> {
+        routing: Routing,
+        args: rmpv::Value,
+    ) -> Result<rmpv::Value, super::client::ClientError> {
         let vault = vault.map(|v| v.to_string_lossy().into_owned());
         let alive = Arc::clone(&self.alive);
         let gone = async move {
@@ -618,10 +648,14 @@ impl crate::cli::AppLink for DirectLink {
             }
         };
         self.runtime
-            .block_on(
-                self.dispatcher
-                    .call_in_app(cmd, vault, args, self.caller.clone(), gone),
-            )
+            .block_on(self.dispatcher.call_in_app(
+                cmd,
+                vault,
+                routing,
+                args,
+                self.caller.clone(),
+                gone,
+            ))
             .map_err(|e| super::client::ClientError::Remote(e.into()))
     }
 

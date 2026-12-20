@@ -4,7 +4,7 @@
 //! rules, the Keychain). `python:run_online` (a call that names secrets, approved on a
 //! `SecretRunCard`) and `skills:run` (a skill's script, approved on the skill's card) both run
 //! here, so a run is built, owned, capped and scrubbed one way. No value leaves this module but
-//! inside the run: the answer is the scrubbed, capped report ([`answer`]).
+//! inside the run: the answer is the scrubbed, capped report ([`answer_text`]).
 
 use super::secrets::{self as engine, Approver, Denied, SecretPairs};
 use super::{Engine, Report, Request};
@@ -355,27 +355,33 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
     })
 }
 
-/// The largest answer line the socket carries is `protocol::MAX_MESSAGE_BYTES`; the
+/// The largest answer frame the socket carries is `protocol::MAX_MESSAGE_BYTES` (1 MiB); the
 /// run's text is capped well under it, after scrubbing, so a run that happened is never reported
 /// as "too large" once its approval was spent.
 const MAX_TEXT: usize = 40 * 1024;
-/// What the whole answer line may reach once JSON has escaped the text.
-const MAX_LINE: usize = 56 * 1024;
+/// What the JSON-escaped answer object may reach: a conservative legacy bound from the old
+/// JSON-line protocol (a MessagePack frame carries the text without escaping, so it is smaller).
+const MAX_ANSWER_JSON: usize = 56 * 1024;
 
-pub fn answer(ok: bool, text: &str) -> serde_json::Value {
+/// The report text of a run, capped so the answer frame carrying it stays well under the socket
+/// limit (the bound is measured on the JSON-escaped text, the longest escape form, so it stays
+/// conservative for the MessagePack frame).
+pub fn answer_text(text: &str) -> String {
     let mut budget = MAX_TEXT;
     loop {
-        let value = serde_json::json!({ "ok": ok, "text": cap_ends(text, budget) });
-        if value.to_string().len() <= MAX_LINE || budget <= 1024 {
-            return value;
+        let capped = cap_ends(text, budget);
+        let value = serde_json::json!({ "ok": true, "text": capped });
+        if value.to_string().len() <= MAX_ANSWER_JSON || budget <= 1024 {
+            return capped;
         }
         // escapes (`\n`, `\u00XX`) can make a text several times longer: try a smaller one
         budget /= 2;
     }
 }
 
-/// The text of a note the agent hears for a run that finished after its call ended: capped like
-/// an in-call answer (`answer`), the one cap.
+/// The text of a note the agent hears for a run that finished after its call ended: cut to
+/// [`MAX_TEXT`] bytes in the middle, the same size cap as [`answer_text`]'s first pass without
+/// its JSON-escape reduction loop.
 pub fn capped(text: &str) -> String {
     cap_ends(text, MAX_TEXT)
 }
@@ -417,7 +423,7 @@ mod cap_tests {
             "{}",
             note.len()
         );
-        assert_eq!(note, answer(true, &big)["text"].as_str().unwrap());
+        assert_eq!(note, answer_text(&big));
         assert_eq!(capped("small"), "small");
     }
 }

@@ -21,7 +21,7 @@ fn the_manifest_names_exactly_what_the_feature_contributes() {
     assert_eq!(names("cliCommands"), cli);
     assert_eq!(
         names("ipcCommands"),
-        ipc::COMMANDS.iter().map(|c| c.name.to_string()).collect()
+        ipc::COMMANDS.iter().map(|c| c.name().to_string()).collect()
     );
     assert_eq!(
         names("skills"),
@@ -960,28 +960,28 @@ mod secrets {
         h: &Arc<FakeHost>,
         cmd: &'static crate::ipc::IpcCommand,
         vault: &Path,
-        args: Value,
+        mut args: Value,
     ) -> BoxFuture<'static, Result<Value, IpcError>> {
-        let mut args: Map<String, Value> = args.as_object().unwrap().clone();
         // the key of the chat's own process, unless the test sends another
-        args.entry(crate::ipc::CHAT_KEY_ARG)
-            .or_insert(json!(TEST_KEY));
+        if let Some(map) = args.as_object_mut() {
+            map.entry(crate::ipc::CHAT_KEY_ARG)
+                .or_insert(json!(TEST_KEY));
+        }
         let host: Arc<dyn Host> = h.clone();
-        let c = Call {
+        crate::ipc::registry::call_endpoint_json(
+            cmd.endpoint,
             host,
-            vault: Some(crate::ipc::registry::Vault {
+            Some(crate::ipc::registry::Vault {
                 root: vault.to_path_buf(),
                 open: true,
             }),
+            crate::ipc::peer::testkit::agent_peer().into(),
             args,
-            command: cmd,
-            origin: crate::ipc::peer::testkit::agent_peer().into(),
-        };
-        (cmd.run)(c)
+        )
     }
 
     fn call(h: &Arc<FakeHost>, name: &str, args: Value) -> Result<Value, IpcError> {
-        let cmd = ipc::COMMANDS.iter().find(|c| c.name == name).unwrap();
+        let cmd = ipc::COMMANDS.iter().find(|c| c.name() == name).unwrap();
         call_in(h, cmd, &h.vault.clone(), args)
     }
 
@@ -1386,14 +1386,19 @@ mod secrets {
                 _: &Env,
                 cmd: &str,
                 _: Option<&Path>,
-                args: Map<String, Value>,
-            ) -> Result<Value, crate::ipc::client::ClientError> {
+                _: crate::ipc::protocol::Routing,
+                args: rmpv::Value,
+            ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
                 assert_eq!(cmd, ipc::RUN_ONLINE);
+                let args = crate::cli::cmd_app::wire_to_json(args);
                 self.0
                     .lock()
                     .unwrap()
                     .push(args["files"].as_str().unwrap_or("").to_string());
-                Ok(json!({"ok": true, "text": "ran in the app"}))
+                Ok(
+                    crate::ipc::protocol::to_wire(&json!({"ok": true, "text": "ran in the app"}))
+                        .unwrap(),
+                )
             }
         }
         let results = "files=~/.claude/projects/-h-V/S/tool-results";
@@ -1652,12 +1657,12 @@ mod secrets {
         let other = other.path().canonicalize().unwrap();
         let cmd = ipc::COMMANDS
             .iter()
-            .find(|c| c.name == ipc::RUN_ONLINE)
+            .find(|c| c.name() == ipc::RUN_ONLINE)
             .unwrap();
         let e = call_in(&h, cmd, &other, run_args("echo hi")).unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
         assert!(h.chat.runs.lock().unwrap().is_empty());
-        let ask = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+        let ask = ipc::COMMANDS.iter().find(|c| c.name() == ipc::ASK).unwrap();
         let e = call_in(
             &h,
             ask,
@@ -2039,7 +2044,7 @@ mod secrets {
         rt.block_on(async {
             let cmd = ipc::COMMANDS
                 .iter()
-                .find(|c| c.name == ipc::RUN_ONLINE)
+                .find(|c| c.name() == ipc::RUN_ONLINE)
                 .unwrap();
             let mut set = tokio::task::JoinSet::new();
             set.spawn(call_future(&h, cmd, &h.vault.clone(), run_args(&code)));
@@ -2479,7 +2484,7 @@ mod secrets {
     /// digests the same, and an update ask differs from an add of the same name.
     #[test]
     fn the_update_flag_digests_with_the_ask() {
-        let cmd = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+        let cmd = ipc::COMMANDS.iter().find(|c| c.name() == ipc::ASK).unwrap();
         let updated = super::asks::parse(
             Some(r#"[{"name":"K","reason":"r","update":true}]"#),
             None,
@@ -2490,7 +2495,11 @@ mod secrets {
         .unwrap();
         let mut compact = serde_json::Map::new();
         compact.insert("secrets".into(), json!(super::asks::to_json(&updated)));
-        let req = crate::ipc::call_digest::digest_of_request(cmd, &compact).unwrap();
+        let req = crate::ipc::call_digest::digest_of_request(
+            cmd.descriptor(),
+            &crate::ipc::protocol::to_wire(&compact).unwrap(),
+        )
+        .unwrap();
         for model in [
             json!({"name": "K", "reason": "r", "update": true}),
             json!({"secrets": "[{\"name\":\"K\",\"reason\":\"r\"}]", "update": true}),
@@ -2504,7 +2513,11 @@ mod secrets {
         let added = super::asks::parse(None, Some("K"), Some("r"), None, false).unwrap();
         let mut plain = serde_json::Map::new();
         plain.insert("secrets".into(), json!(super::asks::to_json(&added)));
-        let plain = crate::ipc::call_digest::digest_of_request(cmd, &plain).unwrap();
+        let plain = crate::ipc::call_digest::digest_of_request(
+            cmd.descriptor(),
+            &crate::ipc::protocol::to_wire(&plain).unwrap(),
+        )
+        .unwrap();
         assert_ne!(plain.1, req.1, "an update is not an add");
     }
 
@@ -2513,7 +2526,7 @@ mod secrets {
         // the binding canonicalizes the ask (ipc call_digest): every form the model may use
         // digests as the compact request the CLI forwards, whatever the whitespace, trimming
         // or blank fields around it
-        let cmd = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+        let cmd = ipc::COMMANDS.iter().find(|c| c.name() == ipc::ASK).unwrap();
         let compact = |asks: &[super::asks::Ask]| {
             let mut m = serde_json::Map::new();
             m.insert("secrets".into(), json!(super::asks::to_json(asks)));
@@ -2538,7 +2551,11 @@ mod secrets {
             let stream =
                 crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model)
                     .unwrap();
-            let req = crate::ipc::call_digest::digest_of_request(cmd, &compact(&asks)).unwrap();
+            let req = crate::ipc::call_digest::digest_of_request(
+                cmd.descriptor(),
+                &crate::ipc::protocol::to_wire(&compact(&asks)).unwrap(),
+            )
+            .unwrap();
             assert_eq!(req.0, "ask_user_for_secret");
             assert_eq!(req.1, stream, "{model}");
         }
@@ -2549,7 +2566,11 @@ mod secrets {
         let asks = super::asks::parse(Some(&padded), None, None, None, false).unwrap();
         let stream =
             crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model).unwrap();
-        let req = crate::ipc::call_digest::digest_of_request(cmd, &compact(&asks)).unwrap();
+        let req = crate::ipc::call_digest::digest_of_request(
+            cmd.descriptor(),
+            &crate::ipc::protocol::to_wire(&compact(&asks)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(req.1, stream);
     }
 
@@ -2566,7 +2587,7 @@ mod secrets {
         rt.block_on(async {
             let mut set = tokio::task::JoinSet::new();
             for i in 0..200 {
-                let cmd = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+                let cmd = ipc::COMMANDS.iter().find(|c| c.name() == ipc::ASK).unwrap();
                 let args = json!({"chat": "chat-1", "name": format!("K{i}_KEY"), "reason": "r"});
                 set.spawn(call_future(&h, cmd, &h.vault.clone(), args));
             }
@@ -2602,7 +2623,7 @@ mod secrets {
         rt.block_on(async {
             let cmd = ipc::COMMANDS
                 .iter()
-                .find(|c| c.name == ipc::RUN_ONLINE)
+                .find(|c| c.name() == ipc::RUN_ONLINE)
                 .unwrap();
             let mut set = tokio::task::JoinSet::new();
             set.spawn(call_future(&h, cmd, &h.vault.clone(), run_args("echo hi")));
@@ -2672,7 +2693,7 @@ mod secrets {
             for i in 0..200 {
                 let cmd = ipc::COMMANDS
                     .iter()
-                    .find(|c| c.name == ipc::RUN_ONLINE)
+                    .find(|c| c.name() == ipc::RUN_ONLINE)
                     .unwrap();
                 let args = json!({"code": format!("echo {i}"), "chat": "chat-1"});
                 set.spawn(call_future(&h, cmd, &h.vault.clone(), args));
@@ -2701,10 +2722,10 @@ mod secrets {
         });
     }
 
-    /// A run with a lot of output answers under the socket's line limit, with both ends kept and a
+    /// A run with a lot of output answers under the socket's frame limit, with both ends kept and a
     /// marker, and no value in it (the answer is built after scrubbing).
     #[test]
-    fn a_run_with_a_lot_of_output_answers_under_the_line_limit() {
+    fn a_run_with_a_lot_of_output_answers_under_the_frame_limit() {
         let (h, _) = host();
         *h.chat.approved.lock().unwrap() = true;
         // 70 KiB on each stream, the value straddling the half-way byte of stdout
@@ -2724,7 +2745,10 @@ mod secrets {
         assert!(!line.contains(SENTINEL) && !line.contains("sentinel-"));
         // a text full of characters JSON escapes still fits
         let escapes = ipc::answer(true, &"\n".repeat(200_000));
-        assert!(escapes.to_string().len() < crate::ipc::protocol::MAX_MESSAGE_BYTES);
+        assert!(
+            serde_json::to_string(&escapes).unwrap().len()
+                < crate::ipc::protocol::MAX_MESSAGE_BYTES
+        );
     }
 
     /// Stopping the Python feature kills a run's process group: nothing is left running and the
@@ -2801,18 +2825,18 @@ mod secrets {
             let cmd = registry.find(name).unwrap();
             for shape in &shapes {
                 let host: Arc<dyn Host> = h.clone();
-                let c = Call {
+                let fut = crate::ipc::registry::call_endpoint_json(
+                    cmd,
                     host,
-                    vault: Some(crate::ipc::registry::Vault {
+                    Some(crate::ipc::registry::Vault {
                         root: h.vault.clone(),
                         open: true,
                     }),
-                    args: shape.as_object().unwrap().clone(),
-                    command: cmd,
-                    origin: crate::ipc::peer::testkit::agent_peer().into(),
-                };
+                    crate::ipc::peer::testkit::agent_peer().into(),
+                    shape.clone(),
+                );
                 let answer = tauri::async_runtime::block_on(async {
-                    tokio::time::timeout(timeout, (cmd.run)(c)).await
+                    tokio::time::timeout(timeout, fut).await
                 });
                 let text = match answer {
                     Ok(Ok(v)) => v.to_string(),
@@ -2944,20 +2968,27 @@ mod secrets {
     /// result; anything else runs the call as asked.
     #[test]
     fn the_cli_takes_a_result_only_from_a_found_answer() {
+        let reply = |found: Option<bool>, ok: Option<bool>, text: Option<&str>| {
+            super::ipc::RunOnlineReply {
+                ok,
+                text: text.map(str::to_string),
+                found,
+            }
+        };
         assert_eq!(
-            cli::found_of(&json!({"found": true, "ok": false, "text": "no"})),
+            cli::found_of(&reply(Some(true), Some(false), Some("no"))),
             Some((false, "no".to_string()))
         );
         assert_eq!(
-            cli::found_of(&json!({"found": true, "ok": true, "text": "yes"})),
+            cli::found_of(&reply(Some(true), Some(true), Some("yes"))),
             Some((true, "yes".to_string()))
         );
         for other in [
-            json!({"found": false}),
-            json!({"ok": true, "text": "a run"}),
-            json!({"found": "yes", "ok": true}),
+            reply(Some(false), Some(true), Some("no")),
+            reply(None, Some(true), Some("a run")),
+            reply(None, None, None),
         ] {
-            assert_eq!(cli::found_of(&other), None, "{other}");
+            assert_eq!(cli::found_of(&other), None, "{other:?}");
         }
     }
 
@@ -3028,31 +3059,49 @@ mod secrets {
     /// An app that answers like the real command would: a request whose code is over 4 KiB is too
     /// large for its socket; a code that names `FOUND` is a skill's script, refused; another is no
     /// skill's.
-    fn fake_run_online(call: Call) -> BoxFuture<'static, Result<Value, IpcError>> {
-        Box::pin(async move {
-            let code = call.args["code"].as_str().unwrap_or("").to_string();
-            SEEN.lock().unwrap().push(code.clone());
-            if code.len() > 4096 {
-                return Err(IpcError::new(
-                    ErrorCode::TooLarge,
-                    "the request is too large",
-                ));
-            }
-            if code.contains("FOUND") {
-                return Ok(json!({"found": true, "ok": false, "text": "the app refused it"}));
-            }
-            if code.contains("APP-RUNS-IT") {
-                return Ok(json!({"ok": true, "text": "the app ran it"}));
-            }
-            Ok(json!({"found": false}))
-        })
+    struct FakeRunOnline;
+    impl crate::ipc::Rpc for FakeRunOnline {
+        type Args = super::ipc::RunOnlineArgs;
+        type Reply = Value;
+        fn name(&self) -> &'static str {
+            ipc::RUN_ONLINE
+        }
+        fn call(
+            &self,
+            _: Call,
+            args: super::ipc::RunOnlineArgs,
+        ) -> BoxFuture<'static, Result<Value, IpcError>> {
+            Box::pin(async move {
+                let code = args.code;
+                SEEN.lock().unwrap().push(code.clone());
+                if code.len() > 4096 {
+                    return Err(IpcError::new(
+                        ErrorCode::TooLarge,
+                        "the request is too large",
+                    ));
+                }
+                if code.contains("FOUND") {
+                    return Ok(json!({"found": true, "ok": false, "text": "the app refused it"}));
+                }
+                if code.contains("APP-RUNS-IT") {
+                    return Ok(json!({"ok": true, "text": "the app ran it"}));
+                }
+                Ok(json!({"found": false}))
+            })
+        }
     }
-
-    static FAKE_RUN_ONLINE: crate::ipc::IpcCommand = crate::ipc::IpcCommand::core(
-        ipc::RUN_ONLINE,
-        crate::ipc::VaultRule::MustBeOpen,
-        fake_run_online,
+    static FAKE_RUN_ONLINE_EP: crate::ipc::Adapted<FakeRunOnline> = crate::ipc::Adapted::new(
+        FakeRunOnline,
+        crate::ipc::CommandDescriptor {
+            vault: crate::ipc::VaultRule::MustBeOpen,
+            timeout: std::time::Duration::from_secs(5),
+            feature: None,
+            tools: &[],
+        },
     );
+    static FAKE_RUN_ONLINE: crate::ipc::IpcCommand = crate::ipc::IpcCommand {
+        endpoint: &FAKE_RUN_ONLINE_EP,
+    };
 
     /// An agent's offline `run_python` against a running fake app: the result, and whether the
     /// script ran in this process (it writes a marker).
@@ -3324,13 +3373,21 @@ mod secrets {
                 _: &Env,
                 cmd: &str,
                 _: Option<&Path>,
-                args: Map<String, Value>,
-            ) -> Result<Value, crate::ipc::client::ClientError> {
-                self.0.lock().unwrap().push((cmd.to_string(), args));
+                _: crate::ipc::protocol::Routing,
+                args: rmpv::Value,
+            ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
+                let args = crate::cli::cmd_app::wire_to_json(args);
+                self.0.lock().unwrap().push((
+                    cmd.to_string(),
+                    args.as_object().cloned().unwrap_or_default(),
+                ));
                 if !self.1 {
                     return Err(crate::ipc::client::ClientError::NotRunning);
                 }
-                Ok(json!({"ok": true, "text": "ran in the app"}))
+                Ok(
+                    crate::ipc::protocol::to_wire(&json!({"ok": true, "text": "ran in the app"}))
+                        .unwrap(),
+                )
             }
         }
         let vault = tempfile::tempdir().unwrap();
@@ -3450,20 +3507,31 @@ mod secrets {
     #[test]
     fn a_too_large_plugin_call_is_not_asked_again_with_other_code() {
         let ask = |extra: &[(&str, &str)]| {
-            let mut call = serde_json::Map::new();
-            call.insert(
-                "code".into(),
-                json!("exec(open('a/scripts/run.py').read())"),
-            );
+            let call = super::ipc::RunOnlineArgs {
+                code: "exec(open('a/scripts/run.py').read())".into(),
+                dependencies: None,
+                files: None,
+                timeout: None,
+                secrets: None,
+                skills_only: None,
+                online: Some(false),
+            };
+            let mut routing = crate::ipc::protocol::Routing::default();
             for (k, v) in extra {
-                call.insert((*k).into(), json!(v));
+                match *k {
+                    "chat" => routing.chat = Some((*v).into()),
+                    "session" => routing.session = Some((*v).into()),
+                    "call" => routing.call = Some((*v).into()),
+                    "chat_key" => routing.chat_key = Some((*v).into()),
+                    _ => {}
+                }
             }
-            let first = call["code"].clone();
+            let first = call.code.clone();
             let sent = Mutex::new(0);
-            let out = cli::look_for_skill_script(call, "x = 'y'", |c| {
+            let out = cli::look_for_skill_script(call, &routing, "x = 'y'", |c, _| {
                 *sent.lock().unwrap() += 1;
                 // like the chat proof: a changed request is another call
-                if *sent.lock().unwrap() > 1 && c["code"] != first {
+                if *sent.lock().unwrap() > 1 && c.code != first {
                     return Err(crate::ipc::client::ClientError::Remote(
                         crate::ipc::protocol::RemoteError {
                             code: "unavailable".into(),
@@ -3696,16 +3764,28 @@ mod secrets {
         };
         let too_large = || remote(crate::ipc::ErrorCode::TooLarge.as_str());
         // the app's answer is the result either way
-        let ok = json!({"ok": true, "text": "fine"});
+        let ok = || super::ipc::RunOnlineReply {
+            ok: Some(true),
+            text: Some("fine".into()),
+            found: None,
+        };
         assert_eq!(
-            cli::from_app(Ok(ok.clone()), true).unwrap().as_deref(),
+            cli::from_app(Ok(ok()), true).unwrap().as_deref(),
             Some("fine")
         );
         assert_eq!(
-            cli::from_app(Ok(ok), false).unwrap().as_deref(),
+            cli::from_app(Ok(ok()), false).unwrap().as_deref(),
             Some("fine")
         );
-        assert!(cli::from_app(Ok(json!({"ok": false, "text": "bad"})), true).is_err());
+        assert!(cli::from_app(
+            Ok(super::ipc::RunOnlineReply {
+                ok: Some(false),
+                text: Some("bad".into()),
+                found: None,
+            }),
+            true
+        )
+        .is_err());
         // no app, or a script past its socket: here when it asks for nothing
         assert_eq!(
             cli::from_app(Err(ClientError::NotRunning), true).unwrap(),

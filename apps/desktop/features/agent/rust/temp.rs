@@ -12,15 +12,16 @@
 //! under it: no feature of the agent names `python` or `skills` here.
 
 use crate::cli::args::Args;
-use crate::cli::cmd_app::{call_app, with_agent_call};
+use crate::cli::cmd_app::call_app_typed;
 use crate::cli::registry::{cmd, p, pvs, req, row, CommandSpec, Kind, NO_FLAGS, NO_FORMATS};
 use crate::cli::{CliError, Ctx, Media};
 use crate::ipc::{
-    boxed, identity, Call, ErrorCode, IpcCommand, IpcError, Origin, ToolBinding, VaultRule,
+    boxed, identity, Adapted, BoxFuture, Call, CommandDescriptor, ErrorCode, IpcCommand, IpcError,
+    Origin, Rpc, ToolBinding, VaultRule,
 };
 use crate::pysandbox::chat_tmp_files::{self as files, Read};
 use base64::Engine as _;
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const FEATURE: Option<&str> = Some("agent");
@@ -114,7 +115,7 @@ pub const TEMP_WRITE: CommandSpec = CommandSpec {
     ..cmd!(
         WRITE,
         "Agent",
-        "Write a file in this chat's temp storage (the `$TMPDIR` of run_python and skill_run): text, or base64 for bytes, up to 5 MiB (about 1 MiB of text or 700 KiB of base64 where the call goes over the socket, as a shell or a plugin does: the request line is the bound); created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
+        "Write a file in this chat's temp storage (the `$TMPDIR` of run_python and skill_run): text, or base64 for bytes, up to 5 MiB (about 1 MiB of text or 700 KiB of base64 where the call goes over the socket, as a shell or a plugin does: the 1 MiB frame is the bound); created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
         WRITE_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
@@ -140,32 +141,36 @@ fn temp_write(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
 /// answer as the tool's result: its text, and the image or bytes beside it where the route carries
 /// them (`Ctx::push_media`).
 fn ask(ctx: &Ctx, args: &Args, tool: &str, keys: &[&str]) -> Result<String, CliError> {
-    let mut call = Map::new();
-    call.insert("tool".into(), json!(tool));
-    for key in keys {
-        if let Some(value) = args.get(key) {
-            call.insert((*key).into(), json!(value));
-        }
-    }
-    let answer = match call_app(ctx, TEMP, Some(ctx.root()?), with_agent_call(ctx, call)) {
+    let get = |key: &str| {
+        keys.contains(&key)
+            .then(|| args.get(key).map(str::to_string))
+            .flatten()
+    };
+    let call = TempArgs {
+        tool: tool.to_string(),
+        path: get("path"),
+        offset: get("offset"),
+        limit: get("limit"),
+        text: get("text"),
+        base64: get("base64"),
+    };
+    let answer: TempReply = match call_app_typed(ctx, TEMP, Some(ctx.root()?), call) {
         Err(CliError::NotRunning) => return Err(CliError::fail("Writer is not running")),
         other => other?,
     };
-    let text = answer["text"].as_str().unwrap_or_default().to_string();
-    if answer["ok"] != json!(true) {
+    let text = answer.text;
+    if !answer.ok {
         return Err(CliError::fail(text));
     }
-    for part in answer["media"].as_array().into_iter().flatten() {
-        let field = |k: &str| part[k].as_str().unwrap_or_default().to_string();
-        ctx.push_media(match part["kind"].as_str() {
-            Some("image") => Media::Image {
-                mime: field("mime"),
-                base64: field("base64"),
-            },
+    for part in answer.media.unwrap_or_default() {
+        let mime = part.mime.unwrap_or_default();
+        let base64 = part.base64.unwrap_or_default();
+        ctx.push_media(match part.kind.as_str() {
+            "image" => Media::Image { mime, base64 },
             _ => Media::Resource {
-                uri: field("uri"),
-                mime: field("mime"),
-                base64: field("base64"),
+                uri: part.uri.unwrap_or_default(),
+                mime,
+                base64,
             },
         });
     }
@@ -174,16 +179,73 @@ fn ask(ctx: &Ctx, args: &Args, tool: &str, keys: &[&str]) -> Result<String, CliE
 
 // ---- the app's side: the socket command ----------------------------------------------------
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TempArgs {
+    pub tool: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub offset: Option<String>,
+    #[serde(default)]
+    pub limit: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub base64: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TempMedia {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TempReply {
+    pub ok: bool,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<TempMedia>>,
+}
+
+pub struct AgentTempRpc;
+
+impl Rpc for AgentTempRpc {
+    type Args = TempArgs;
+    type Reply = TempReply;
+
+    fn name(&self) -> &'static str {
+        TEMP
+    }
+
+    fn call(&self, call: Call, args: TempArgs) -> BoxFuture<'static, Result<TempReply, IpcError>> {
+        boxed(async move { temp(call, args).await })
+    }
+}
+
+static TEMP_RPC: Adapted<AgentTempRpc> = Adapted::new(
+    AgentTempRpc,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        // a read or write of up to 5 MiB and one look at the storage's size
+        timeout: Duration::from_secs(30),
+        feature: Some("agent"),
+        tools: &[
+            binding(LIST, LIST_KEYS),
+            binding(READ, READ_KEYS),
+            binding(WRITE, WRITE_KEYS),
+        ],
+    },
+);
+
 pub static IPC: &[IpcCommand] = &[IpcCommand {
-    feature: Some("agent"),
-    // a read or write of up to 5 MiB and one look at the storage's size
-    timeout: Duration::from_secs(30),
-    tools: &[
-        binding(LIST, LIST_KEYS),
-        binding(READ, READ_KEYS),
-        binding(WRITE, WRITE_KEYS),
-    ],
-    ..IpcCommand::core(TEMP, VaultRule::MustBeOpen, |c| boxed(temp(c)))
+    endpoint: &TEMP_RPC,
 }];
 
 const fn binding(tool: &'static str, keys: &'static [&'static str]) -> ToolBinding {
@@ -197,26 +259,36 @@ const fn binding(tool: &'static str, keys: &'static [&'static str]) -> ToolBindi
 }
 
 /// An answer that is the tool's own refusal: one line, the call failed.
-fn refused(text: impl Into<String>) -> Value {
-    json!({ "ok": false, "text": text.into() })
+fn refused(text: impl Into<String>) -> TempReply {
+    TempReply {
+        ok: false,
+        text: text.into(),
+        media: None,
+    }
+}
+
+/// A successful answer with no media beside its text.
+fn said(text: String) -> TempReply {
+    TempReply {
+        ok: true,
+        text,
+        media: None,
+    }
 }
 
 /// The tool call as the chat it runs as: never an argument. A call that runs as no chat (no live
 /// chat, a key that is not a chat's) is refused by [`Call::chat`] in one line.
-async fn temp(call: Call) -> Result<Value, IpcError> {
-    // `chat` is the reserved name the CLI side adds for the socket routes, where the key proves it
-    // is the caller's own; the in-process route takes the chat from the channel and ignores it
-    call.only_args(&["chat", "tool", "path", "offset", "limit", "text", "base64"])?;
+async fn temp(call: Call, args: TempArgs) -> Result<TempReply, IpcError> {
     let chat = call.chat()?;
-    let tool = call.require_str("tool")?.to_string();
+    let tool = args.tool;
     let Some(root) = chat.temp_root() else {
         return Ok(refused(files::NO_CHAT));
     };
-    // an image and bytes ride the in-process route only: the socket's line is 1 MiB
+    // an image and bytes ride the in-process route only: the socket's frame is 1 MiB
     let carries_media = matches!(call.origin, Origin::InApp(_));
-    let path = call.str_arg("path")?.unwrap_or_default().to_string();
-    let number = |key: &str| -> Result<Option<u64>, IpcError> {
-        call.str_arg(key)?
+    let path = args.path.unwrap_or_default();
+    let number = |key: &str, value: Option<String>| -> Result<Option<u64>, IpcError> {
+        value
             .map(|t| {
                 t.trim()
                     .parse::<u64>()
@@ -224,13 +296,14 @@ async fn temp(call: Call) -> Result<Value, IpcError> {
             })
             .transpose()
     };
-    let (offset, limit) = (number("offset")?, number("limit")?);
-    let text = call.str_arg("text")?.map(str::to_string);
-    let base64 = call.str_arg("base64")?.map(str::to_string);
-    let work = move || -> Value {
+    let offset = number("offset", args.offset)?;
+    let limit = number("limit", args.limit)?;
+    let text = args.text;
+    let base64 = args.base64;
+    let work = move || -> TempReply {
         match tool.as_str() {
             LIST => match files::list(&root, &path) {
-                Ok(listing) => json!({ "ok": true, "text": render_list(&listing) }),
+                Ok(listing) => said(render_list(&listing)),
                 Err(e) => refused(e),
             },
             READ => match files::read(&root, &path, offset, limit) {
@@ -240,7 +313,7 @@ async fn temp(call: Call) -> Result<Value, IpcError> {
             WRITE => match bytes_to_write(text.as_deref(), base64.as_deref())
                 .and_then(|bytes| files::write(&root, &path, &bytes))
             {
-                Ok(done) => json!({ "ok": true, "text": render_written(&path, done) }),
+                Ok(done) => said(render_written(&path, done)),
                 Err(e) => refused(e),
             },
             _ => refused("not a tool of the temp storage"),
@@ -339,8 +412,18 @@ fn render_list(listing: &files::Listing) -> String {
 
 /// A file as the tool's answer: its text, or a line about it with the image or bytes beside it
 /// where the route carries them (`media`), else a line that says they are not shown.
-fn render_read(path: &str, read: Read, carries_media: bool) -> Value {
+fn render_read(path: &str, read: Read, carries_media: bool) -> TempReply {
     let name = files::relative(path).unwrap_or_default();
+    let media = |kind: &str, mime: String, bytes: &[u8], uri: Option<String>| TempReply {
+        ok: true,
+        text: format!("{name}: {mime}, {} bytes", bytes.len()),
+        media: Some(vec![TempMedia {
+            kind: kind.into(),
+            mime: Some(mime),
+            base64: Some(encode(bytes)),
+            uri,
+        }]),
+    };
     match read {
         Read::Text(page) => {
             let mut text = page.text;
@@ -360,30 +443,22 @@ fn render_read(path: &str, read: Read, carries_media: bool) -> Value {
                     ),
                 });
             }
-            json!({ "ok": true, "text": text })
+            said(text)
         }
-        Read::Image { mime, bytes } | Read::Binary { mime, bytes } if !carries_media => json!({
-            "ok": true,
-            "text": format!(
+        Read::Image { mime, bytes } | Read::Binary { mime, bytes } if !carries_media => said(
+            format!(
                 "{name}: {mime}, {} bytes: this route carries text only, so the file is not shown; a run_python script can read it from $TMPDIR and print what you need",
                 bytes.len()
             ),
-        }),
-        Read::Image { mime, bytes } => json!({
-            "ok": true,
-            "text": format!("{name}: {mime}, {} bytes", bytes.len()),
-            "media": [{ "kind": "image", "mime": mime, "base64": encode(&bytes) }],
-        }),
-        Read::Binary { mime, bytes } => json!({
-            "ok": true,
-            "text": format!("{name}: {mime}, {} bytes, as a resource", bytes.len()),
-            "media": [{
-                "kind": "resource",
-                "uri": resource_uri(&name),
-                "mime": mime,
-                "base64": encode(&bytes),
-            }],
-        }),
+        ),
+        Read::Image { mime, bytes } => media("image", mime, &bytes, None),
+        Read::Binary { mime, bytes } => {
+            let rendered = format!("{name}: {mime}, {} bytes, as a resource", bytes.len());
+            TempReply {
+                text: rendered,
+                ..media("resource", mime, &bytes, Some(resource_uri(&name)))
+            }
+        }
     }
 }
 
@@ -409,6 +484,7 @@ mod tests {
         Approval, BoxFuture, ChatHandle, Host, InAppCaller, Registry, RunApproval, SecretRow,
     };
     use crate::pysandbox::chat_tmp::{ChatTemp, TMPDIR_NAME};
+    use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -455,7 +531,7 @@ mod tests {
             assert_eq!(declared, keys, "{name}");
         }
         assert_eq!(IPC.len(), 1);
-        assert_eq!(IPC[0].name, TEMP);
+        assert_eq!(IPC[0].name(), TEMP);
         assert_eq!(IPC[0].tools.len(), 3);
     }
 
@@ -519,10 +595,7 @@ mod tests {
         };
         assert_eq!(page.text.len(), 5);
         let said = render_read("a", Read::Text(page), true);
-        assert!(said["text"]
-            .as_str()
-            .unwrap()
-            .contains("[bytes 10-13 of 100;"));
+        assert!(said.text.contains("[bytes 10-13 of 100;"));
     }
 
     /// Each limit a tool's text names is the constant that enforces it, in the unit the text uses.
@@ -576,15 +649,9 @@ mod tests {
             next,
         };
         let said = render_read("$TMPDIR/a.txt", Read::Text(page(Some(13))), true);
-        assert!(said["text"]
-            .as_str()
-            .unwrap()
-            .contains("next page starts at offset 13"));
+        assert!(said.text.contains("next page starts at offset 13"));
         let said = render_read("a.txt", Read::Text(page(None)), true);
-        assert!(said["text"]
-            .as_str()
-            .unwrap()
-            .contains("the end of the file"));
+        assert!(said.text.contains("the end of the file"));
         // a whole small file is given as it is, with no line of ours
         let whole = files::Page {
             text: "x\n".into(),
@@ -593,17 +660,18 @@ mod tests {
             total: 2,
             next: None,
         };
-        assert_eq!(render_read("a", Read::Text(whole), true)["text"], "x\n");
+        assert_eq!(render_read("a", Read::Text(whole), true).text, "x\n");
         let image = Read::Image {
             mime: "image/png".into(),
             bytes: vec![1, 2, 3],
         };
         let carried = render_read("p.png", image.clone(), true);
-        assert_eq!(carried["media"][0]["kind"], "image");
-        assert_eq!(carried["media"][0]["base64"], "AQID");
+        let media = carried.media.unwrap();
+        assert_eq!(media[0].kind, "image");
+        assert_eq!(media[0].base64.as_deref(), Some("AQID"));
         let degraded = render_read("p.png", image, false);
-        assert!(degraded["media"].is_null());
-        let line = degraded["text"].as_str().unwrap();
+        assert!(degraded.media.is_none());
+        let line = degraded.text;
         assert!(
             line.contains("image/png") && line.contains("3 bytes"),
             "{line}"
@@ -616,8 +684,9 @@ mod tests {
             },
             true,
         );
-        assert_eq!(blob["media"][0]["kind"], "resource");
-        assert_eq!(blob["media"][0]["uri"], "temp:///d.bin");
+        let media = blob.media.unwrap();
+        assert_eq!(media[0].kind, "resource");
+        assert_eq!(media[0].uri.as_deref(), Some("temp:///d.bin"));
     }
 
     #[test]
@@ -1011,18 +1080,32 @@ mod tests {
                         root: rig.vault.clone(),
                         open: true,
                     }),
-                    args: serde_json::from_value(json!({"tool": "temp_list", "chat": "chat-b"}))
-                        .unwrap(),
-                    command: &IPC[0],
+                    routing: crate::ipc::protocol::Routing {
+                        chat: Some("chat-b".into()),
+                        ..Default::default()
+                    },
+                    args: crate::ipc::protocol::to_wire(&json!({"tool": "temp_list"})).unwrap(),
+                    command: IPC[0].endpoint,
                     origin: Origin::InApp(InAppCaller {
                         chat: "chat-a".into(),
                         tool_call: None,
                     }),
                 };
-                temp(call).await
+                temp(
+                    call,
+                    TempArgs {
+                        tool: LIST.into(),
+                        path: None,
+                        offset: None,
+                        limit: None,
+                        text: None,
+                        base64: None,
+                    },
+                )
+                .await
             })
             .unwrap();
-        let listed = raw["text"].as_str().unwrap();
+        let listed = raw.text;
         assert!(
             listed.contains("mine.txt") && !listed.contains("theirs.txt"),
             "{listed}"

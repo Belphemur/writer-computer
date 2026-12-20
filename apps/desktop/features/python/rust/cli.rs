@@ -153,43 +153,28 @@ fn sandbox_gate(env: &Env) -> Option<String> {
     (!live).then(|| "the Python sandbox is not available, so there are no secrets tools".into())
 }
 
-use crate::cli::cmd_app::with_agent_call;
-
-fn to_app(
+fn to_app<R: serde::de::DeserializeOwned, A: serde::Serialize>(
     ctx: &Ctx,
     command: &str,
-    args: serde_json::Map<String, serde_json::Value>,
-) -> Result<serde_json::Value, CliError> {
-    match crate::cli::cmd_app::call_app(ctx, command, Some(ctx.root()?), args) {
+    args: A,
+) -> Result<R, CliError> {
+    match crate::cli::cmd_app::call_app_typed(ctx, command, Some(ctx.root()?), args) {
         Err(CliError::NotRunning) => Err(CliError::fail("Writer is not running")),
         other => other,
     }
 }
 
 fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    let answer = to_app(
-        ctx,
-        super::ipc::LIST,
-        with_agent_call(ctx, serde_json::Map::new()),
-    )?;
-    let rows = answer
-        .get("secrets")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if rows.is_empty() {
+    let reply: super::ipc::ListSecretsReply =
+        to_app(ctx, super::ipc::LIST, super::ipc::ListSecretsArgs {})?;
+    if reply.secrets.is_empty() {
         return Ok(format!(
             "No secret is granted to the agent. {NEVER_SEES} Use ask_user_for_secret to ask the user to add one\n"
         ));
     }
     let mut out = format!("{NEVER_SEES}\n");
-    for r in rows {
-        out.push_str(&format!(
-            "{}\n",
-            r.get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-        ));
+    for r in reply.secrets {
+        out.push_str(&format!("{}\n", r.name));
     }
     Ok(out)
 }
@@ -204,18 +189,20 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
         args.flag("update"),
     )
     .map_err(CliError::Usage)?;
-    let mut call = with_agent_call(ctx, serde_json::Map::new());
     // the validated asks compactly: the plugin digest canonicalizes both ask forms at the
     // binding (ipc call_digest), so this request digests as the model's call either way
-    call.insert(
-        "secrets".into(),
-        serde_json::json!(super::asks::to_json(&asks)),
-    );
-    let reply = to_app(ctx, super::ipc::ASK, call)?;
+    let call = super::ipc::AskArgs {
+        secrets: Some(super::asks::to_json(&asks)),
+        name: None,
+        reason: None,
+        hint: None,
+        update: None,
+    };
+    let reply: super::ipc::AskReply = to_app(ctx, super::ipc::ASK, call)?;
     // the app waited for the user: their answer is the result (a stop or the chat's end is a
     // failed call, a line the agent reads)
-    if let Some(text) = reply.get("answer").and_then(serde_json::Value::as_str) {
-        return if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+    if let Some(text) = reply.answer {
+        return if reply.ok == Some(false) {
             Err(CliError::fail(text))
         } else {
             Ok(format!("{text}\n"))
@@ -223,15 +210,7 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
     }
     // the app's pending names: a mixed request's already-granted secrets were never asked
     // for, so the wait is not about them (falling back to the full list only if it sent none)
-    let from_reply: Vec<String> = reply
-        .get("asked")
-        .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let from_reply = reply.asked.unwrap_or_default();
     let names: Vec<&str> = if from_reply.is_empty() {
         asks.iter().map(|a| a.name.as_str()).collect()
     } else {
@@ -402,25 +381,18 @@ fn secret_names(args: &Args, spec: &CommandSpec) -> Result<Vec<String>, CliError
 
 /// The call as the app takes it (`python:run_online`, to run it or only to look): the
 /// script, dependencies, files, timeout and secret names, for the chat that asked.
-fn app_call(
-    ctx: &Ctx,
-    args: &Args,
-    names: &[String],
-    online: bool,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut call = with_agent_call(ctx, serde_json::Map::new());
-    for key in ["code", "dependencies", "files", "timeout"] {
-        if let Some(v) = args.get(key) {
-            call.insert(key.into(), serde_json::json!(v));
-        }
+fn app_call(args: &Args, names: &[String], online: bool) -> super::ipc::RunOnlineArgs {
+    super::ipc::RunOnlineArgs {
+        code: args.get("code").unwrap_or("").to_string(),
+        dependencies: args.get("dependencies").map(str::to_string),
+        files: args.get("files").map(str::to_string),
+        timeout: args.get("timeout").map(str::to_string),
+        secrets: (!names.is_empty()).then(|| names.join("\n")),
+        skills_only: None,
+        // what the call asked for, said outright (`ONLINE`; not part of the digest a plugin call
+        // is bound to): a run of folders without it is offline, one without folders online
+        online: Some(online),
     }
-    if !names.is_empty() {
-        call.insert("secrets".into(), serde_json::json!(names.join("\n")));
-    }
-    // what the call asked for, said outright (`ONLINE`; not part of the digest a plugin call is
-    // bound to): a run of folders without it is offline, one without folders online
-    call.insert(super::ipc::ONLINE.into(), serde_json::json!(online));
-    call
 }
 
 /// Asks the app whether the call is a skill's script (it asks the Skills feature, which this side
@@ -431,47 +403,57 @@ fn app_call(
 /// text).
 fn ask_skill_script(ctx: &Ctx, args: &Args) -> Result<Option<(bool, String)>, CliError> {
     let root = ctx.root()?;
-    let send = |call| crate::cli::cmd_app::send(ctx, super::ipc::RUN_ONLINE, Some(root), call);
+    let routing = crate::cli::cmd_app::with_agent_call(ctx);
     look_for_skill_script(
-        app_call(ctx, args, &[], false),
+        app_call(args, &[], false),
+        &routing,
         args.get("code").unwrap_or(""),
-        send,
+        |call, routing| {
+            crate::cli::cmd_app::send_routed_typed(
+                ctx,
+                super::ipc::RUN_ONLINE,
+                Some(root),
+                routing,
+                &call,
+            )
+        },
     )
 }
 
-/// Does the request carry a plugin session and call (`writer tool`, OpenCode's plugin)?
-fn is_plugin_call(call: &serde_json::Map<String, serde_json::Value>) -> bool {
-    call.contains_key(crate::ipc::SESSION_ARG) && call.contains_key(crate::ipc::CALL_ARG)
+/// Does the routing carry a plugin session and call (`writer tool`, OpenCode's plugin)?
+fn is_plugin_call(routing: &crate::ipc::protocol::Routing) -> bool {
+    routing.session.is_some() && routing.call.is_some()
 }
 
-/// The most bytes of literals a large call is reduced to (well under the socket line limit).
+/// The most bytes of literals a large call is reduced to (well under the socket frame limit).
 const LITERALS_MAX: usize = 32 * 1024;
 
 /// [`ask_skill_script`] over `send`, the one request of a call to the app.
 pub(super) fn look_for_skill_script(
-    mut call: serde_json::Map<String, serde_json::Value>,
+    mut call: super::ipc::RunOnlineArgs,
+    routing: &crate::ipc::protocol::Routing,
     code: &str,
-    send: impl Fn(serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, ClientError>,
+    send: impl Fn(
+        super::ipc::RunOnlineArgs,
+        &crate::ipc::protocol::Routing,
+    ) -> Result<super::ipc::RunOnlineReply, ClientError>,
 ) -> Result<Option<(bool, String)>, CliError> {
     use crate::cli::cmd_app::map_error;
     let too_large = |e: &ClientError| matches!(e, ClientError::Remote(r) if r.code == ErrorCode::TooLarge.as_str());
-    call.insert(super::ipc::SKILLS_ONLY.into(), serde_json::json!(true));
-    match send(call.clone()) {
+    call.skills_only = Some(true);
+    match send(call.clone(), routing) {
         Ok(a) => Ok(found_of(&a)),
         Err(ClientError::NotRunning) => Ok(None),
         // a plugin call (a session and its call id) is bound to the digest of what it sent: a
         // reduced request would be refused as another call, so the run goes on unlooked-at (a gap
         // of the OpenCode route for a call over the socket's size, named in the spec)
-        Err(e) if too_large(&e) && is_plugin_call(&call) => {
+        Err(e) if too_large(&e) && is_plugin_call(routing) => {
             let _ = e;
             Ok(None)
         }
         Err(e) if too_large(&e) => {
-            call.insert(
-                "code".into(),
-                serde_json::json!(crate::agent::api::literals_of_call(code, LITERALS_MAX)),
-            );
-            match send(call) {
+            call.code = crate::agent::api::literals_of_call(code, LITERALS_MAX);
+            match send(call, routing) {
                 Ok(a) => Ok(found_of(&a)),
                 Err(ClientError::NotRunning) => Ok(None),
                 Err(e) if too_large(&e) => Ok(None),
@@ -484,17 +466,13 @@ pub(super) fn look_for_skill_script(
 
 /// The result an answer of the app carries when it found a skill's script (`{ "found": true, "ok",
 /// "text" }`), `None` for any other answer.
-pub(super) fn found_of(answer: &serde_json::Value) -> Option<(bool, String)> {
-    if answer.get("found").and_then(serde_json::Value::as_bool) != Some(true) {
+pub(super) fn found_of(answer: &super::ipc::RunOnlineReply) -> Option<(bool, String)> {
+    if answer.found != Some(true) {
         return None;
     }
     Some((
-        answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-        answer
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        answer.ok == Some(true),
+        answer.text.clone().unwrap_or_default(),
     ))
 }
 
@@ -513,13 +491,13 @@ fn send_run(
     args: &Args,
     names: &[String],
     online: bool,
-) -> Result<Result<serde_json::Value, ClientError>, CliError> {
-    let call = app_call(ctx, args, names, online);
-    Ok(crate::cli::cmd_app::send(
+) -> Result<Result<super::ipc::RunOnlineReply, ClientError>, CliError> {
+    let call = app_call(args, names, online);
+    Ok(crate::cli::cmd_app::send_typed(
         ctx,
         super::ipc::RUN_ONLINE,
         Some(ctx.root()?),
-        call,
+        &call,
     ))
 }
 
@@ -536,21 +514,13 @@ fn too_large() -> String {
 /// is not running or a call too large for its socket. A call that needs the app is told why it did
 /// not run, so nothing runs without the approval or the record it needs.
 pub(super) fn from_app(
-    sent: Result<serde_json::Value, ClientError>,
+    sent: Result<super::ipc::RunOnlineReply, ClientError>,
     here: bool,
 ) -> Result<Option<String>, CliError> {
     match sent {
         Ok(answer) => {
-            let text = answer
-                .get("text")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            render(
-                answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-                text,
-            )
-            .map(Some)
+            let text = answer.text.unwrap_or_default();
+            render(answer.ok == Some(true), text).map(Some)
         }
         Err(ClientError::NotRunning) if here => Ok(None),
         Err(ClientError::NotRunning) => Err(CliError::fail(NOT_RUNNING)),
@@ -572,4 +542,54 @@ pub(super) fn from_app(
 /// answers at once that it is waiting, and nothing runs.
 fn run_in_app(ctx: &Ctx, args: &Args, names: &[String], online: bool) -> Result<String, CliError> {
     from_app(send_run(ctx, args, names, online)?, false).map(Option::unwrap_or_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::protocol;
+    use std::path::Path;
+
+    struct AskLink;
+
+    impl crate::cli::AppLink for AskLink {
+        fn call(
+            &self,
+            _: &Env,
+            cmd: &str,
+            _: Option<&Path>,
+            _: protocol::Routing,
+            _: rmpv::Value,
+        ) -> Result<rmpv::Value, ClientError> {
+            assert_eq!(cmd, super::super::ipc::ASK);
+            Ok(protocol::to_wire(&super::super::ipc::AskReply {
+                asked: Some(vec!["JIRA_TOKEN".into()]),
+                answer: None,
+                ok: None,
+            })
+            .unwrap())
+        }
+    }
+
+    /// `ask_user_for_secret` decodes the app's typed `AskReply` and reads its fields directly.
+    #[test]
+    fn the_ask_cli_decodes_its_typed_reply() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let env = Env {
+            app: std::sync::Arc::new(AskLink),
+            ..Env::for_tests(Some(data.path().to_path_buf()))
+        };
+        let ctx = Ctx::new(&env, vault.path(), None);
+        let args = Args::new(
+            vec![("name", "JIRA_TOKEN"), ("reason", "to call the API")],
+            vec![],
+        );
+        let spec = crate::cli::registry::find("ask_user_for_secret").unwrap();
+        let out = ask_user_for_secret(&ctx, &args, spec).unwrap();
+        assert!(
+            out.contains("JIRA_TOKEN") && out.contains("not answered yet"),
+            "{out}"
+        );
+    }
 }

@@ -15,10 +15,10 @@
 //! What a call answers is an [`Outcome`] (`outcome.rs`): text for the model and one marker line
 //! the card reads.
 
-use super::ipc::{reply_of, Reply};
+use super::ipc::{Reply, SkillRunArgs, WriteArgs};
 use crate::agent::skills;
 use crate::cli::args::Args;
-use crate::cli::cmd_app::{call_app, with_agent_call};
+use crate::cli::cmd_app;
 use crate::cli::registry::{
     cmd, p, pj, pv, reqs, reqv, row, CommandSpec, Kind, ParamSpec, Show, NO_FLAGS, NO_FORMATS,
     NO_PARAMS,
@@ -26,7 +26,7 @@ use crate::cli::registry::{
 use crate::cli::{CliError, Ctx, Env};
 use crate::skills_spec::Severity;
 use crate::skills_state;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 const FEATURE: Option<&str> = Some("skills");
 
@@ -268,24 +268,42 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
 ];
 
-/// The arguments a call forwards to the app, as text (the socket's request is JSON of strings).
-fn forwarded(tool: Option<&str>, args: &Args, keys: &[&str]) -> Map<String, Value> {
-    let mut map = Map::new();
-    if let Some(tool) = tool {
-        map.insert("tool".into(), json!(tool));
-    }
-    for key in keys {
-        if let Some(v) = args.get(key) {
-            map.insert((*key).into(), json!(v));
-        }
-    }
-    map
+/// The typed arguments a tool call forwards to the app: every field comes through `only`, so the
+/// forwarded set is exactly `keys` (`ToolBinding.keys`).
+fn write_args(tool: &str, args: &Args, keys: &[&str]) -> Result<WriteArgs, CliError> {
+    let only = |key: &str| {
+        keys.contains(&key)
+            .then(|| args.get(key).map(str::to_string))
+            .flatten()
+    };
+    let files = match only("files") {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+                .map_err(|_| CliError::fail("files= is a JSON object of path to text"))?,
+        ),
+        _ => None,
+    };
+    Ok(WriteArgs {
+        tool: tool.to_string(),
+        name: only("name"),
+        description: only("description"),
+        body: only("body"),
+        place: only("place"),
+        files,
+        secrets: only("secrets"),
+        paths: only("paths"),
+        network: only("network"),
+        run_timeout: only("run_timeout"),
+        code: only("code"),
+        timeout: only("timeout"),
+        edits: only("edits"),
+    })
 }
 
-fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliError> {
+fn from_app(ctx: &Ctx, cmd: &str, args: impl serde::Serialize) -> Result<Reply, CliError> {
     let root = ctx.root()?.canonicalize()?;
-    let v = call_app(ctx, cmd, Some(&root), with_agent_call(ctx, map)).map_err(|e| match e {
-        // a request over the socket's line limit cannot be sent at all: say the limit for
+    cmd_app::call_app_typed(ctx, cmd, Some(&root), args).map_err(|e| match e {
+        // a request over the socket's limit cannot be sent at all: say the limit for
         // this command (ADR 2026-12-12-...-write-limit), from the one constants, never literals
         CliError::Fail(m) if m.contains("too large") => CliError::fail(if cmd == "skills:run" {
             format!(
@@ -299,8 +317,7 @@ fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliE
             )
         }),
         other => other,
-    })?;
-    reply_of(&v).map_err(CliError::fail)
+    })
 }
 
 /// The names of `params`, in order: what a tool forwards is what it declares.
@@ -338,7 +355,7 @@ fn write_tool(ctx: &Ctx, args: &Args, tool: &str) -> Result<String, CliError> {
     answered(from_app(
         ctx,
         "skills:write",
-        forwarded(Some(tool), args, keys),
+        write_args(tool, args, keys)?,
     )?)
 }
 
@@ -375,9 +392,15 @@ fn skill_update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliEr
 /// the Python feature's scope with the skill's own secrets, and answers the scrubbed report. This
 /// side only forwards the call and renders the answer.
 fn skill_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    let map = forwarded(None, args, RUN_KEYS);
+    let call = SkillRunArgs {
+        skill: args.require("skill")?.to_string(),
+        script: args.require("script")?.to_string(),
+        args: args.get("args").map(str::to_string),
+        place: args.get("place").map(str::to_string),
+        files: args.get("files").map(str::to_string),
+    };
     // a failed script is a failed tool call: the whole report is the error text
-    answered(from_app(ctx, "skills:run", map)?)
+    answered(from_app(ctx, "skills:run", call)?)
 }
 
 fn skill_list(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
@@ -463,7 +486,13 @@ mod tests {
             assert!(c.flags.iter().all(|f| f.0 != "network"), "{n}");
         }
         let a = Args::new(vec![("name", "x"), ("network", "online")], vec![]);
-        assert_eq!(forwarded(None, &a, WRITE_KEYS)["network"], "online");
+        assert_eq!(
+            write_args("skill_create", &a, WRITE_KEYS)
+                .unwrap()
+                .network
+                .as_deref(),
+            Some("online")
+        );
     }
 
     /// The summaries are literals (a `&'static str`), so a test holds them to the one constant
@@ -591,12 +620,151 @@ mod tests {
         assert!(!keys_after.contains(&"code".to_string()), "{keys_after:?}");
     }
 
+    /// R1: a blank `files` is dropped on both sides: `write_args` maps it to `None` (the request
+    /// omits the key) and the tool input's `files: ""` or whitespace digests like that request.
+    #[test]
+    fn blank_files_is_dropped_by_write_args_and_digests_like_the_request() {
+        use crate::ipc::call_digest::{digest_of_input, digest_of_request, digest_of_tool_input};
+        use crate::ipc::protocol;
+        let binding = crate::ipc::call_digest::binding_for_tool("skill_update").unwrap();
+        let registry = crate::ipc::registry::Registry::new(crate::features::ipc_commands());
+        let desc = registry.find("skills:write").unwrap().descriptor();
+        for raw in ["", "   "] {
+            let a = Args::new(vec![("name", "demo"), ("files", raw)], vec![]);
+            let args = write_args("skill_update", &a, UPDATE_KEYS).unwrap();
+            assert!(args.files.is_none(), "{raw:?}");
+            let wire = protocol::to_wire(&args).unwrap();
+            let (tool, from_request) = digest_of_request(desc, &wire).unwrap();
+            assert_eq!(tool, "skill_update");
+            let input = json!({"tool": "skill_update", "name": "demo", "files": raw});
+            assert_eq!(from_request, digest_of_input(binding, &input), "{raw:?}");
+            assert_eq!(
+                digest_of_tool_input("skill_update", &input),
+                Some(from_request),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// Every key a tool's binding names is forwarded by `write_args` and reaches the wire map:
+    /// the hand-written literal and the key table cannot drift apart silently.
+    #[test]
+    fn write_args_forwards_every_key_its_binding_names() {
+        use crate::ipc::protocol;
+        for (tool, keys) in [("skill_create", WRITE_KEYS), ("skill_update", UPDATE_KEYS)] {
+            for key in keys {
+                let marker = format!("value-for-{key}");
+                let value: &str = if *key == "files" {
+                    "{\"a.txt\":\"x\"}"
+                } else {
+                    &marker
+                };
+                let a = Args::new(vec![(*key, value)], vec![]);
+                let wire = protocol::to_wire(&write_args(tool, &a, keys).unwrap()).unwrap();
+                let rmpv::Value::Map(entries) = wire else {
+                    panic!("{tool} {key}: WriteArgs is a named map");
+                };
+                let carried = entries
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some(*key))
+                    .unwrap_or_else(|| panic!("{tool} {key}: not on the wire"));
+                if *key == "files" {
+                    assert!(matches!(carried.1, rmpv::Value::Map(_)), "{tool} {key}");
+                } else {
+                    assert_eq!(carried.1.as_str(), Some(value), "{tool} {key}");
+                }
+            }
+        }
+    }
+
+    /// The fields of `WriteArgs` (besides `tool`) are exactly the `skill_update` binding's keys,
+    /// so a key added to one without the other fails here.
+    #[test]
+    fn write_args_fields_match_update_keys() {
+        use crate::ipc::protocol;
+        let all = WriteArgs {
+            tool: "skill_update".into(),
+            name: Some("n".into()),
+            description: Some("d".into()),
+            body: Some("b".into()),
+            place: Some("vault".into()),
+            files: Some(std::collections::BTreeMap::new()),
+            secrets: Some("S".into()),
+            paths: Some("~".into()),
+            network: Some("online".into()),
+            run_timeout: Some("30".into()),
+            code: Some("print(1)".into()),
+            timeout: Some("30".into()),
+            edits: Some("[]".into()),
+        };
+        let rmpv::Value::Map(entries) = protocol::to_wire(&all).unwrap() else {
+            panic!("WriteArgs is a named map");
+        };
+        let mut fields: Vec<&str> = entries
+            .iter()
+            .filter_map(|(k, _)| k.as_str())
+            .filter(|k| *k != "tool")
+            .collect();
+        fields.sort_unstable();
+        let mut keys = UPDATE_KEYS.to_vec();
+        keys.sort_unstable();
+        assert_eq!(fields, keys);
+    }
+
     #[test]
     fn a_call_forwards_only_the_arguments_it_names() {
-        let a = Args::new(vec![("name", "x"), ("body", "b")], vec![]);
-        let m = forwarded(Some("skill_create"), &a, WRITE_KEYS);
-        assert_eq!(m["tool"], "skill_create");
-        assert_eq!(m["name"], "x");
-        assert!(!m.contains_key("description") && !m.contains_key("files"));
+        let a = Args::new(
+            vec![
+                ("name", "x"),
+                ("description", "d"),
+                ("body", "b"),
+                ("place", "vault"),
+                ("files", "{\"a.txt\":\"x\"}"),
+                ("secrets", "S"),
+                ("paths", "~"),
+                ("network", "online"),
+                ("run_timeout", "30"),
+                ("code", "print(1)"),
+                ("timeout", "30"),
+                ("edits", "[]"),
+                ("other", "ignored"),
+            ],
+            vec![],
+        );
+        let m = write_args("skill_create", &a, WRITE_KEYS).unwrap();
+        assert_eq!(m.tool, "skill_create");
+        assert_eq!(m.name.as_deref(), Some("x"));
+        assert_eq!(m.description.as_deref(), Some("d"));
+        assert_eq!(m.body.as_deref(), Some("b"));
+        assert_eq!(m.place.as_deref(), Some("vault"));
+        assert_eq!(
+            m.files
+                .as_ref()
+                .and_then(|f| f.get("a.txt"))
+                .map(String::as_str),
+            Some("x")
+        );
+        assert_eq!(m.secrets.as_deref(), Some("S"));
+        assert_eq!(m.paths.as_deref(), Some("~"));
+        assert_eq!(m.network.as_deref(), Some("online"));
+        assert_eq!(m.run_timeout.as_deref(), Some("30"));
+        // the create binding does not name the update-only partial-change keys
+        assert!(m.code.is_none() && m.timeout.is_none() && m.edits.is_none());
+        // a key not in `keys` is not forwarded even when the call carries it
+        let m = write_args("skill_create", &a, &["name"]).unwrap();
+        assert_eq!(m.name.as_deref(), Some("x"));
+        assert!(
+            m.description.is_none()
+                && m.body.is_none()
+                && m.place.is_none()
+                && m.files.is_none()
+                && m.secrets.is_none()
+                && m.paths.is_none()
+                && m.network.is_none()
+                && m.run_timeout.is_none()
+                && m.code.is_none()
+                && m.timeout.is_none()
+                && m.edits.is_none()
+        );
     }
 }

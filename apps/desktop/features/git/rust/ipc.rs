@@ -6,8 +6,10 @@
 //! conflict with the merge view's own command (its editors are told, its lock held), headless when
 //! the vault is not open.
 
-use crate::ipc::{boxed, BoxFuture, Call, IpcCommand, IpcError, VaultRule};
-use serde_json::{json, Value};
+use crate::ipc::protocol::IpcError;
+use crate::ipc::registry::{boxed, Adapted, Call, CommandDescriptor, IpcCommand, Rpc, VaultRule};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// A sync with a slow remote.
@@ -16,50 +18,136 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(150);
 /// Settling a conflict: local work only.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub static COMMANDS: &[IpcCommand] = &[
-    IpcCommand {
-        name: "git:sync",
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncArgs {}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncReply {
+    pub open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pulled: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflicted: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveArgs {
+    pub path: String,
+    pub take: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResolveReply {
+    pub open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub struct GitSync;
+pub struct GitResolve;
+
+impl Rpc for GitSync {
+    type Args = SyncArgs;
+    type Reply = SyncReply;
+
+    fn name(&self) -> &'static str {
+        "git:sync"
+    }
+
+    fn call(
+        &self,
+        call: Call,
+        _: SyncArgs,
+    ) -> crate::ipc::BoxFuture<'static, Result<SyncReply, IpcError>> {
+        boxed(async move { in_window(call, "git:sync", serde_json::json!({})).await })
+    }
+}
+
+impl Rpc for GitResolve {
+    type Args = ResolveArgs;
+    type Reply = ResolveReply;
+
+    fn name(&self) -> &'static str {
+        "git:resolve"
+    }
+
+    fn call(
+        &self,
+        call: Call,
+        args: ResolveArgs,
+    ) -> crate::ipc::BoxFuture<'static, Result<ResolveReply, IpcError>> {
+        boxed(async move {
+            in_window(
+                call,
+                "git:resolve",
+                serde_json::json!({ "path": args.path, "take": args.take }),
+            )
+            .await
+        })
+    }
+}
+
+/// Asks the vault's window to run `topic` with `args`; `{"open": false}` when it is not open.
+async fn in_window<R: DeserializeOwned>(
+    call: Call,
+    topic: &str,
+    args: serde_json::Value,
+) -> Result<R, IpcError> {
+    let vault = call.vault()?.clone();
+    if !vault.open {
+        let value = serde_json::json!({ "open": false });
+        return serde_json::from_value(value).map_err(|_| {
+            IpcError::new(
+                crate::ipc::ErrorCode::Internal,
+                "could not encode the answer",
+            )
+        });
+    }
+    let mut answer = call.host.ask_window(&vault.root, topic, args).await?;
+    if let Some(map) = answer.as_object_mut() {
+        map.insert("open".into(), serde_json::json!(true));
+    }
+    serde_json::from_value(answer).map_err(|_| {
+        IpcError::new(
+            crate::ipc::ErrorCode::Internal,
+            "the window answered in an unknown shape",
+        )
+    })
+}
+
+static SYNC: Adapted<GitSync> = Adapted::new(
+    GitSync,
+    CommandDescriptor {
         vault: VaultRule::Optional,
         timeout: SYNC_TIMEOUT,
         feature: Some(super::runtime::ID),
         tools: &[],
-        run: sync_handler,
     },
-    IpcCommand {
-        name: "git:resolve",
+);
+
+static RESOLVE: Adapted<GitResolve> = Adapted::new(
+    GitResolve,
+    CommandDescriptor {
         vault: VaultRule::Optional,
         timeout: RESOLVE_TIMEOUT,
         feature: Some(super::runtime::ID),
         tools: &[],
-        run: resolve_handler,
     },
+);
+
+pub static COMMANDS: &[IpcCommand] = &[
+    IpcCommand { endpoint: &SYNC },
+    IpcCommand { endpoint: &RESOLVE },
 ];
-
-/// Asks the vault's window to run `topic` with `args`; `{"open": false}` when it is not open.
-async fn in_window(call: Call, topic: &str, args: Value) -> Result<Value, IpcError> {
-    let vault = call.vault()?.clone();
-    if !vault.open {
-        return Ok(json!({ "open": false }));
-    }
-    let mut answer = call.host.ask_window(&vault.root, topic, args).await?;
-    if let Some(map) = answer.as_object_mut() {
-        map.insert("open".into(), json!(true));
-    }
-    Ok(answer)
-}
-
-fn resolve_handler(call: Call) -> BoxFuture<'static, Result<Value, IpcError>> {
-    boxed(async move {
-        call.only_args(&["path", "take"])?;
-        let path = call.require_str("path")?.to_string();
-        let take = call.require_str("take")?.to_string();
-        in_window(call, "git:resolve", json!({ "path": path, "take": take })).await
-    })
-}
-
-fn sync_handler(call: Call) -> BoxFuture<'static, Result<Value, IpcError>> {
-    boxed(async move {
-        call.only_args(&[])?;
-        in_window(call, "git:sync", json!({})).await
-    })
-}
