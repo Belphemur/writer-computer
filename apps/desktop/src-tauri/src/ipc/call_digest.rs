@@ -72,27 +72,29 @@ fn wire_string<'a>(args: &'a rmpv::Value, key: &str) -> Option<&'a str> {
 
 /// The canonical text of a text that may be a JSON object/array string on the tool's schema side
 /// (the tool's input has only text for a map field such as `files`): both sides hash the same
-/// sorted-key JSON text whatever the key order or spacing. Anything else stays as it is.
-fn canonical_json_text(text: String) -> String {
+/// sorted-key JSON text whatever the key order or spacing. Anything else stays as it is. A binding
+/// applies this to the one map-shaped key (`files`), never to ordinary text fields.
+pub fn canonical_json_text(text: String) -> String {
     match serde_json::from_str::<Value>(&text) {
         Ok(value @ (Value::Object(_) | Value::Array(_))) => canonical_json(&value),
         _ => text,
     }
 }
 
-/// A wire argument as the text a parameter holds: string, number or boolean, or a non-scalar
-/// value (the CLI sends `files` as a map) as the canonical JSON of its JSON projection; `None`
-/// for anything else.
+/// A wire argument as the text a parameter holds: a string left verbatim (byte-exact, never JSON
+/// normalized), a number or boolean, or a non-scalar value (the CLI sends `files` as a map) as the
+/// canonical JSON of its lossless projection; `None` for anything else, or a shape that cannot be
+/// represented faithfully.
 fn wire_scalar(v: &rmpv::Value) -> Option<String> {
     match v {
-        rmpv::Value::String(s) => Some(canonical_json_text(s.as_str()?.to_string())),
+        rmpv::Value::String(s) => Some(s.as_str()?.to_string()),
         rmpv::Value::Integer(i) => Some(i.to_string()),
         rmpv::Value::F32(f) => Some(f.to_string()),
         rmpv::Value::F64(f) => Some(f.to_string()),
         rmpv::Value::Boolean(b) => Some(b.to_string()),
-        rmpv::Value::Map(_) | rmpv::Value::Array(_) => Some(canonical_json(
-            &crate::cli::cmd_app::wire_to_json(v.clone()),
-        )),
+        rmpv::Value::Map(_) | rmpv::Value::Array(_) => {
+            super::protocol::value_to_json(v).map(|json| canonical_json(&json))
+        }
         _ => None,
     }
 }
@@ -114,12 +116,12 @@ pub fn binding_for_tool(tool: &str) -> Option<&'static ToolBinding> {
         .find(|b| b.tool == tool)
 }
 
-/// A tool input value as the text a parameter holds (a string, canonicalized when it is a JSON
-/// object/array so it matches the wire map; a number or boolean as written; a JSON
-/// object/array as canonical JSON), `None` for anything else.
+/// A tool input value as the text a parameter holds: a string verbatim (byte-exact; a binding's
+/// `normalize` canonicalizes a map-shaped key such as `files`), a number or boolean as written, or
+/// a JSON object/array as canonical JSON; `None` for anything else.
 fn scalar_text(v: &Value) -> Option<String> {
     match v {
-        Value::String(s) => Some(canonical_json_text(s.clone())),
+        Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
         Value::Object(_) | Value::Array(_) => Some(canonical_json(v)),
@@ -244,6 +246,17 @@ mod tests {
         protocol::to_wire(&v).unwrap()
     }
 
+    /// The model's tool input carries `files` as JSON text while the socket request carries a map:
+    /// the binding's normalizer canonicalizes only that key, so a map and its JSON string digest
+    /// alike, and its content is bound.
+    fn files_text(key: &str, text: String) -> String {
+        if key == "files" {
+            canonical_json_text(text)
+        } else {
+            text
+        }
+    }
+
     /// A non-scalar wire value (a map like `files`) digests the same as the JSON-object string the
     /// tool schema carries, and its content is bound: changing a file changes the digest.
     #[test]
@@ -252,7 +265,7 @@ mod tests {
             tool: "demo_files",
             selector: None,
             keys: &["name", "files"],
-            normalize: identity,
+            normalize: files_text,
             canonical: None,
         }];
         let desc = descriptor(FILES_TOOLS);
@@ -284,6 +297,52 @@ mod tests {
             canonical_json(&json!(["b", "a\n\"q\""])),
             r#"["b","a\n\"q\""]"#
         );
+    }
+
+    #[test]
+    fn string_fields_are_byte_exact_and_never_json_normalized() {
+        let input = |code: &str| json!({"code": code, "timeout": 30, "names": "A"});
+        let request = |code: &str| wire(json!({"code": code, "timeout": "30", "names": "A"}));
+        // key order inside a JSON-looking string is part of the value on both sides
+        let reordered = (input("{\"a\":1,\"b\":2}"), input("{\"b\":2,\"a\":1}"));
+        assert_ne!(
+            digest_of_input(&RUN_TOOLS[0], &reordered.0),
+            digest_of_input(&RUN_TOOLS[0], &reordered.1)
+        );
+        let req = (
+            digest_of_request(&RUN_DESC, &request("{\"a\":1,\"b\":2}"))
+                .unwrap()
+                .1,
+            digest_of_request(&RUN_DESC, &request("{\"b\":2,\"a\":1}"))
+                .unwrap()
+                .1,
+        );
+        assert_ne!(req.0, req.1);
+        // spacing too
+        let spaced = (input("{ \"a\": 1 }"), input("{\"a\":1}"));
+        assert_ne!(
+            digest_of_input(&RUN_TOOLS[0], &spaced.0),
+            digest_of_input(&RUN_TOOLS[0], &spaced.1)
+        );
+        assert_ne!(
+            digest_of_request(&RUN_DESC, &request("{ \"a\": 1 }"))
+                .unwrap()
+                .1,
+            digest_of_request(&RUN_DESC, &request("{\"a\":1}"))
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn a_map_with_a_non_string_key_or_invalid_utf8_yields_no_scalar() {
+        let non_string_key =
+            rmpv::Value::Map(vec![(rmpv::Value::Integer(1.into()), rmpv::Value::Nil)]);
+        assert_eq!(wire_scalar(&non_string_key), None);
+        let invalid = rmpv::decode::read_value(&mut &[0xa1u8, 0xff][..]).unwrap();
+        assert_eq!(wire_scalar(&invalid), None);
+        let map_with_invalid = rmpv::Value::Map(vec![(rmpv::Value::String("a".into()), invalid)]);
+        assert_eq!(wire_scalar(&map_with_invalid), None);
     }
 
     /// Pinned: a change here is a protocol change between the stream's side and the request's.

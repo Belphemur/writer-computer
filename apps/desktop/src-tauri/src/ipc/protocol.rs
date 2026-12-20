@@ -212,6 +212,39 @@ pub fn from_wire<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
+/// Lossless projection of a wire value onto JSON for the call digest: string map keys and
+/// valid-UTF-8 strings only. `None` when the shape cannot be represented faithfully, so a digest
+/// over two different wire values can never collapse them.
+pub fn value_to_json(value: &rmpv::Value) -> Option<serde_json::Value> {
+    use rmpv::Value as W;
+    use serde_json::Value as J;
+    match value {
+        W::Nil => Some(J::Null),
+        W::Boolean(b) => Some(J::Bool(*b)),
+        W::Integer(i) => i
+            .as_i64()
+            .map(|n| J::Number(n.into()))
+            .or_else(|| i.as_u64().map(|n| J::Number(n.into()))),
+        W::F32(f) => serde_json::Number::from_f64(f64::from(*f)).map(J::Number),
+        W::F64(f) => serde_json::Number::from_f64(*f).map(J::Number),
+        W::String(s) => s.as_str().map(|s| J::String(s.to_string())),
+        W::Array(items) => items
+            .iter()
+            .map(value_to_json)
+            .collect::<Option<Vec<_>>>()
+            .map(J::Array),
+        W::Map(entries) => {
+            let mut map = serde_json::Map::new();
+            for (key, value) in entries {
+                let key = key.as_str()?.to_string();
+                map.insert(key, value_to_json(value)?);
+            }
+            Some(J::Object(map))
+        }
+        W::Binary(_) | W::Ext(_, _) => None,
+    }
+}
+
 /// The declared payload length of a frame header, refused before any buffer is allocated when it
 /// is over [`MAX_MESSAGE_BYTES`].
 pub fn declared_len(header: [u8; FRAME_HEADER_BYTES]) -> Result<usize, IpcError> {
@@ -315,4 +348,46 @@ pub fn token_matches(expected: &str, given: &str) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmpv::Value as W;
+
+    #[test]
+    fn value_to_json_projects_nested_maps_and_arrays_losslessly() {
+        let value = W::Map(vec![
+            (
+                W::String("a".into()),
+                W::Array(vec![
+                    W::Integer(1.into()),
+                    W::Nil,
+                    W::Boolean(true),
+                    W::String("héllo".into()),
+                ]),
+            ),
+            (
+                W::String("m".into()),
+                W::Map(vec![(W::String("k".into()), W::F64(0.5))]),
+            ),
+        ]);
+        assert_eq!(
+            value_to_json(&value),
+            Some(serde_json::json!({"a": [1, null, true, "héllo"], "m": {"k": 0.5}}))
+        );
+    }
+
+    #[test]
+    fn value_to_json_refuses_non_string_keys_and_non_json_shapes() {
+        assert_eq!(
+            value_to_json(&W::Map(vec![(W::Integer(1.into()), W::Nil)])),
+            None
+        );
+        assert_eq!(value_to_json(&W::Binary(vec![1, 2])), None);
+        assert_eq!(value_to_json(&W::Ext(1, vec![1])), None);
+        let invalid = rmpv::decode::read_value(&mut &[0xa1u8, 0xff][..]).unwrap();
+        assert_eq!(value_to_json(&invalid), None);
+        assert_eq!(value_to_json(&W::F64(f64::NAN)), None);
+    }
 }

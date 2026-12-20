@@ -137,6 +137,17 @@ impl Rpc for SkillsRunRpc {
     }
 }
 
+/// `skill_create` / `skill_update` carry `files` as a map on the socket while the tool schema
+/// gives it as JSON text: canonicalize only that key's JSON text so both sides digest alike.
+/// Every other key (`body`, `description`, `code`, ...) stays byte-for-byte.
+fn write_text(key: &str, text: String) -> String {
+    if key == "files" {
+        crate::ipc::call_digest::canonical_json_text(text)
+    } else {
+        text
+    }
+}
+
 static WRITE_RPC: Adapted<SkillsWriteRpc> = Adapted::new(
     SkillsWriteRpc,
     CommandDescriptor {
@@ -150,14 +161,14 @@ static WRITE_RPC: Adapted<SkillsWriteRpc> = Adapted::new(
                 tool: "skill_create",
                 selector: Some("skill_create"),
                 keys: super::cli::WRITE_KEYS,
-                normalize: identity,
+                normalize: write_text,
                 canonical: None,
             },
             ToolBinding {
                 tool: "skill_update",
                 selector: Some("skill_update"),
                 keys: super::cli::UPDATE_KEYS,
-                normalize: identity,
+                normalize: write_text,
                 canonical: None,
             },
         ],
@@ -2913,6 +2924,44 @@ pub(crate) mod tests {
             };
             assert!(id(&first).is_some());
             assert_eq!(id(&first), id(&second));
+        }
+
+        /// A `code` update's repeat identity is over its exact bytes: two JSON-looking scripts
+        /// that differ only in key order are different programs and do not share a repeat key.
+        #[test]
+        fn differently_ordered_json_like_code_scripts_do_not_share_a_repeat_key() {
+            let (_d, h) = fixture(30);
+            let command = COMMANDS
+                .iter()
+                .find(|c| c.name() == "skills:write")
+                .unwrap();
+            let call = |code: &str| {
+                let args = crate::ipc::protocol::to_wire(&json!({
+                    "tool": "skill_update",
+                    "name": "tool",
+                    "code": code,
+                }))
+                .unwrap();
+                Call {
+                    host: h.clone(),
+                    vault: Some(crate::ipc::registry::Vault {
+                        root: h.vault.clone(),
+                        open: true,
+                    }),
+                    command: command.endpoint,
+                    routing: crate::ipc::protocol::Routing::default(),
+                    args,
+                    origin: crate::ipc::Origin::InApp(crate::ipc::InAppCaller {
+                        chat: "chat-w".into(),
+                        tool_call: None,
+                    }),
+                }
+            };
+            let a = repeat_key(&call("{'a': 1}"), "chat-w", &h.vault);
+            let b = repeat_key(&call("{\"a\":1,\"b\":2}"), "chat-w", &h.vault);
+            let c = repeat_key(&call("{\"b\":2,\"a\":1}"), "chat-w", &h.vault);
+            assert!(a.is_some() && b.is_some());
+            assert_ne!(b, c, "key order is part of the script");
         }
     }
 
