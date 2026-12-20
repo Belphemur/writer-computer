@@ -425,10 +425,6 @@ pub struct IpcCommand {
 }
 
 impl IpcCommand {
-    pub const fn new(endpoint: &'static dyn Endpoint) -> Self {
-        Self { endpoint }
-    }
-
     pub fn name(&self) -> &'static str {
         self.endpoint.name()
     }

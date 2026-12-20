@@ -206,22 +206,28 @@ pub fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
         .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
 }
 
-/// The one way a dynamic wire value becomes a typed value, through the named codec: used for the
-/// envelope (whose externally tagged `Result` needs it) and the binary-carrying tests.
+/// The one decoder for envelopes and for values that may contain externally tagged enums (the
+/// envelope's `Result`, the skills `Reply`): re-encodes the value with the named codec, because
+/// `rmpv::ext` reads enum variants only as `[variant, value]` arrays. Prefer [`from_value`] for
+/// plain structs (no intermediate re-encode).
 pub fn from_wire<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     let bytes = rmp_serde::to_vec_named(&value).map_err(|e| e.to_string())?;
     rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
-/// Decode a plain typed value (a command's `Args` or `Reply`) straight from its wire value: no
-/// intermediate re-encode. The envelope keeps [`from_wire`] for its externally tagged `Result`.
+/// Decode plain struct values (a command's `Args`) straight from their wire value with no
+/// intermediate re-encode. Never use for an externally tagged enum such as a `Reply`: `rmpv::ext`
+/// accepts those only as `[variant, value]` arrays while `rmp_serde::to_vec_named` writes them as
+/// `{"Ok": ...}` maps — use [`from_wire`] for those.
 pub fn from_value<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     rmpv::ext::from_value(value).map_err(|e| e.to_string())
 }
 
 /// Lossless projection of a wire value onto JSON for the call digest: string map keys and
 /// valid-UTF-8 strings only. `None` when the shape cannot be represented faithfully, so a digest
-/// over two different wire values can never collapse them.
+/// over two different wire values can never collapse them. `cli::cmd_app::wire_to_json` is the
+/// separate lossy display projection for `format=json`; never dedupe them, this one must stay
+/// lossless.
 pub fn value_to_json(value: &rmpv::Value) -> Option<serde_json::Value> {
     use rmpv::Value as W;
     use serde_json::Value as J;

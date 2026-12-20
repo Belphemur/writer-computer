@@ -90,6 +90,8 @@ impl AppLink for SocketLink {
 
 /// The dynamic MessagePack value of an answer as the JSON value the CLI handlers print for
 /// `format=json`. The socket's wire is MessagePack only; this is the CLI's own result view.
+/// Lossy display only (`ipc::protocol::value_to_json` is the separate lossless projection the
+/// call digest requires; never dedupe them, the digest projection must stay lossless).
 pub(crate) fn wire_to_json(value: rmpv::Value) -> Value {
     use rmpv::Value as W;
     match value {
@@ -134,7 +136,9 @@ fn wire_of<A: Serialize>(args: &A) -> Result<rmpv::Value, ClientError> {
 }
 
 /// One wire request whose answer is decoded straight into the command's own `Reply` type: the
-/// one place the CLI turns a wire answer into a typed reply.
+/// one place the CLI turns a wire answer into a typed reply. Replies go through `from_wire`, not
+/// `from_value`: a `Reply` can be an externally tagged enum (the skills `Reply`), which only the
+/// named codec reads from its map form.
 fn call_wire<R: DeserializeOwned>(
     ctx: &Ctx,
     cmd: &str,

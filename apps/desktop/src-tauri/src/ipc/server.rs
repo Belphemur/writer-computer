@@ -19,7 +19,7 @@ use super::endpoint;
 use super::host::Host;
 use super::peer::{Peer, PeerId, Processes, SystemProcesses};
 use super::protocol::{
-    encode_frame, from_wire, read_frame, token_matches, ErrorCode, IpcError, Request, Response,
+    encode_frame, from_value, read_frame, token_matches, ErrorCode, IpcError, Request, Response,
     Routing, READ_TIMEOUT, VERSION,
 };
 use super::registry::{Ctx, Endpoint, InAppCaller, Origin, Registry, Vault, VaultRule};
@@ -211,7 +211,8 @@ pub struct Refused {
 /// step the app's in-process tools share, [`Dispatcher::command`]). Pure apart from
 /// `host.feature_live`, so the shared vectors run through it without a socket.
 pub fn admit(shared: &Shared, frame: rmpv::Value) -> Result<Admitted, Refused> {
-    let request: Request = from_wire(frame).map_err(|_| Refused {
+    // `Request` has no externally tagged enum: decode it straight from the value, no re-encode.
+    let request: Request = from_value(frame).map_err(|_| Refused {
         id: String::new(),
         error: IpcError::new(ErrorCode::BadRequest, "malformed request"),
     })?;
