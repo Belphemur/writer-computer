@@ -1,7 +1,7 @@
 // Pure helpers for table cells: which editor a cell gets, how text maps to a
 // property value (and back), and why a cell may be read-only. No React, no IPC.
 import { joinList, splitList } from "@/lib/property-conversion";
-import { formatWallDate, parseStoredDate } from "@/lib/stored-date";
+import { formatWallDate, parseStoredDate, type DateFormatOptions } from "@/lib/stored-date";
 import { isWikiLink, parseWikiLinkValue } from "@/lib/wiki-links";
 import type { Cell, CellValue, Column, PropertyJson, PropertyValueType, Row } from "./types";
 
@@ -170,19 +170,25 @@ export function editTargetFor(
 // Text <-> property value
 // ---------------------------------------------------------------------------
 
-/** What a table shows for a cell: its `display`, except a date with a time, which is shown without
- *  the offset the query prints it with (`Dec 18 14:42`). Rust printed the local wall clock already,
- *  so the clock is shown as written, never converted again in the webview's zone. */
-export function cellShownText(cell: Cell, now?: Date, timeZone?: string): string {
-  return cell.type === "date" && cell.hasTime
-    ? formatWallDate(cell.value, now, timeZone)
-    : cell.display;
+/** What a table shows for a cell: its `display`, except a date, which is shown in the configured
+ *  display format without the offset the query prints it with. Rust printed the local wall clock
+ *  already, so the clock is shown as written, never converted again in the webview's zone. */
+export function cellShownText(cell: Cell, format: DateFormatOptions = {}): string {
+  return cell.type === "date" ? formatWallDate(cell.value, format) : cell.display;
 }
 
-/** Text of a copied TSV cell: what the table displays, but a list as list text that pastes back
- *  as the same items (`joinList`); the cell itself shows the items as the base does. */
+/** Text of a copied TSV cell: the cell's stored text, so a copied date pastes back unchanged
+ *  (`parseCellText` reads the stored grammar, not the display format); a list as list text that
+ *  pastes back as the same items (`joinList`), its dates in stored text too. The table still
+ *  shows the configured display format through `cellShownText`. */
 export function cellCopyText(cell: Cell): string {
-  return cell.type === "list" ? joinList(cell.value.map(itemText)) : cell.display;
+  return cell.type === "list" ? joinList(cell.value.map(copyItemText)) : cell.display;
+}
+
+function copyItemText(item: CellValue): string {
+  if (item.type === "date") return item.value;
+  if (item.type === "list") return item.value.map(copyItemText).join(", ");
+  return itemText(item);
 }
 
 export type ParsedCellText =
@@ -303,7 +309,7 @@ export function valueTypeOfRaw(raw: unknown): EditKind | undefined {
 }
 
 /** Text of an item inside a list or other nested value (no display string is sent for those). */
-export function itemText(item: CellValue): string {
+export function itemText(item: CellValue, format: DateFormatOptions = {}): string {
   switch (item.type) {
     case "string":
     case "html":
@@ -312,7 +318,7 @@ export function itemText(item: CellValue): string {
     case "file":
       return item.value;
     case "date":
-      return item.hasTime ? formatWallDate(item.value) : item.value;
+      return formatWallDate(item.value, format);
     case "number":
       return item.value == null ? "NaN" : String(item.value);
     case "boolean":
@@ -324,7 +330,7 @@ export function itemText(item: CellValue): string {
     case "error":
       return item.value.message;
     case "list":
-      return item.value.map(itemText).join(", ");
+      return item.value.map((child) => itemText(child, format)).join(", ");
     default:
       return item.type;
   }
@@ -359,7 +365,7 @@ export function rawToCell(raw: unknown, kind: EditKind | undefined): Cell {
   if (typeof raw === "number") return { type: "number", value: raw, display: String(raw) };
   if (Array.isArray(raw)) {
     const items = raw.map((x) => rawItemToValue(rawItemText(x)));
-    return { type: "list", value: items, display: items.map(itemText).join(", ") };
+    return { type: "list", value: items, display: items.map((item) => itemText(item)).join(", ") };
   }
   const text = rawItemText(raw);
   if (kind === "date" || kind === "datetime")

@@ -426,14 +426,23 @@ struct OpenSecret {
     asked: Vec<AskedRow>,
 }
 
-/// A row of a request as the agent wrote it, with whether a secret of that name is stored (the
-/// card shows it): a request asked again after that changed is a new card.
-type AskedRow = (String, String, Option<String>, bool);
+/// A row of a request as the agent wrote it, with whether a secret of that name is stored and
+/// whether it is an update request (the card shows both): a request asked again after either
+/// changed is a new card.
+type AskedRow = (String, String, Option<String>, bool, bool);
 
 /// The identity of a request: its rows as the agent wrote them and as the card shows them.
 fn asked_key(rows: &[SecretRow]) -> Vec<AskedRow> {
     rows.iter()
-        .map(|r| (r.name.clone(), r.reason.clone(), r.hint.clone(), r.exists))
+        .map(|r| {
+            (
+                r.name.clone(),
+                r.reason.clone(),
+                r.hint.clone(),
+                r.exists,
+                r.update,
+            )
+        })
         .collect()
 }
 
@@ -441,21 +450,26 @@ struct OpenRow {
     name: String,
     /// Stored, or an existing secret granted.
     stored: bool,
+    /// The agent asked for this secret's stored value to be replaced (an update request).
+    update: bool,
 }
 
 impl OpenSecret {
-    /// What the agent is told when the card closes: the rows stored and the rows not.
+    /// What the agent is told when the card closes: the rows added, the rows updated and the
+    /// ones that were neither.
     fn note(&self, muted: bool) -> CardNote {
-        let names = |stored| {
+        let names = |stored: bool, update: bool| {
             self.rows
                 .iter()
-                .filter(|r| r.stored == stored)
+                .filter(|r| r.stored == stored && r.update == update)
                 .map(|r| r.name.clone())
                 .collect::<Vec<_>>()
         };
         CardNote::Secrets {
-            added: names(true),
-            not_added: names(false),
+            added: names(true, false),
+            updated: names(true, true),
+            not_added: names(false, false),
+            not_updated: names(false, true),
             muted,
         }
     }
@@ -1067,17 +1081,31 @@ impl Session {
 
     // ---------------------------------------------------------------- start
 
-    /// Refresh the next spawn's configuration. A running process keeps its own.
+    /// Refresh the next spawn's configuration. A running process keeps its own, except for the
+    /// model and effort: a live start (a retry after a refused model) applies the new selection
+    /// through the same live switch the chip uses (`set_model`).
     pub(crate) fn configure(&self, config: LaunchConfig) {
         let config = with_chat_rules(config, self.me.clone());
-        let mut g = self.inner.lock();
-        // read live by the config watch: a running chat follows the setting too
-        g.launch.settings.auto_reload = config.settings.auto_reload;
-        g.launch.restart_on_config_change = config.restart_on_config_change;
-        if g.live_gen.is_some() || g.spawning {
-            return;
+        let model = config.settings.model.clone().filter(|m| !m.is_empty());
+        let effort = config.settings.effort;
+        let live_change = {
+            let mut g = self.inner.lock();
+            // read live by the config watch: a running chat follows the setting too
+            g.launch.settings.auto_reload = config.settings.auto_reload;
+            g.launch.restart_on_config_change = config.restart_on_config_change;
+            if g.live_gen.is_some() || g.spawning {
+                (g.live_gen.is_some()
+                    && g.ready
+                    && (g.launch.settings.model != model || g.launch.settings.effort != effort))
+                    .then_some((model, effort))
+            } else {
+                g.launch = config;
+                None
+            }
+        };
+        if let Some((model, effort)) = live_change {
+            self.set_model(model, effort);
         }
-        g.launch = config;
     }
 
     /// The shell gate the next start carries (tests).
@@ -4038,6 +4066,7 @@ impl Session {
                 .map(|r| OpenRow {
                     name: r.name.clone(),
                     stored: false,
+                    update: r.update,
                 })
                 .collect(),
             asked,
@@ -4506,6 +4535,33 @@ impl Session {
             .and_then(|o| o.rows.iter().find(|r| r.name == name && !r.stored))
             .map(|r| r.name.clone())
             .ok_or_else(|| "unknown or already answered request".to_string())
+    }
+
+    /// The name of an open row that "Grant" may answer: a row asking for an existing secret to
+    /// be granted. An update row is for a secret the agent is already granted in this project,
+    /// so it offers only Replace…; refusing here keeps a command call from granting one.
+    pub(crate) fn grantable_secret_row(
+        &self,
+        request_id: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        let g = self.inner.lock();
+        let Some(open) = g
+            .secret_open
+            .as_ref()
+            .filter(|o| o.request_id == request_id)
+        else {
+            return Err("unknown or already answered request".into());
+        };
+        let Some(row) = open.rows.iter().find(|r| r.name == name && !r.stored) else {
+            return Err("unknown or already answered request".into());
+        };
+        if row.update {
+            return Err(format!(
+                "{name} is already granted to the agent in this project: it can only be replaced, not granted"
+            ));
+        }
+        Ok(row.name.clone())
     }
 
     /// A prompt for a secret's value that is not a request card (the entry window a skill's review

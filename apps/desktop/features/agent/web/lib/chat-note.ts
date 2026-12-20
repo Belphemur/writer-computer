@@ -103,6 +103,10 @@ export type ChatNoteMeta = {
   projectPath: string | null;
   cliVersion: string | null;
   model: string | null;
+  /** The chat explicitly chose the backend's default ("Agent default"): `writer-chat-model` is
+   *  written empty, which also clears a previously saved model. Absent: no chat choice (a note
+   *  without the property) — the settings' default applies. */
+  modelDefault?: true;
   createdAt: number;
   updatedAt: number;
   turns: number;
@@ -351,7 +355,8 @@ function fmLines(meta: ChatNoteMeta): string[] {
   str("writer-chat-project", meta.project);
   str("writer-chat-project-path", meta.projectPath);
   str("writer-chat-cli-version", meta.cliVersion);
-  str("writer-chat-model", meta.model);
+  if (meta.modelDefault) out.push('writer-chat-model: ""');
+  else str("writer-chat-model", meta.model);
   out.push(`writer-chat-created: ${meta.createdAt}`);
   out.push(`writer-chat-updated: ${meta.updatedAt}`);
   out.push(`writer-chat-turns: ${meta.turns}`);
@@ -510,6 +515,8 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
         }
       : null;
   const bool = (v: unknown) => v === true || (typeof v === "string" && v.toLowerCase() === "true");
+  const rawModel = fm["writer-chat-model"];
+  const modelDefault = rawModel === "";
   return {
     chatId,
     title: str(fm["writer-chat-title"]) ?? "New chat",
@@ -520,7 +527,8 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
     project: str(fm["writer-chat-project"]),
     projectPath: str(fm["writer-chat-project-path"]),
     cliVersion: str(fm["writer-chat-cli-version"]),
-    model: str(fm["writer-chat-model"]),
+    model: str(rawModel),
+    ...(modelDefault ? { modelDefault: true as const } : {}),
     createdAt: num(fm["writer-chat-created"]) ?? 0,
     updatedAt: num(fm["writer-chat-updated"]) ?? 0,
     turns: Math.max(0, num(fm["writer-chat-turns"]) ?? 0),

@@ -133,7 +133,11 @@ function hostMarkdown(host: Element, range: Range): string | null {
   ) {
     return source;
   }
-  const blocks = [...host.children].filter((c) => c.hasAttribute(MD_RANGE_ATTR));
+  // Outermost ranged blocks: top-level blocks, plus each generated footnote entry (the section
+  // itself has no range because its entries come from different places in the source).
+  const blocks = [...host.querySelectorAll(`[${MD_RANGE_ATTR}]`)].filter(
+    (b) => !b.parentElement?.closest(`[${MD_RANGE_ATTR}]`),
+  );
   if (blocks.length === 0) return mdText(part.cloneContents()) || null;
   const pieces = blocks.flatMap((b) => blockPiece(b, range, source) ?? []);
   if (pieces.length === 0) return null;

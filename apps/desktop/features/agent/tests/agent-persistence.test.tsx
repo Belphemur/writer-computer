@@ -251,6 +251,28 @@ describe("chat-persist: what the note holds", () => {
     expect(meta({})).toBeNull();
   });
 
+  it("saves an explicit Agent default as no model, not the reported or session model", () => {
+    let note = newNoteState("c", null, 0);
+    note = recordSend(note, { messageId: "m", text: "hello", context: [], ts: 1 });
+    const chat = {
+      chatId: "c",
+      title: "t",
+      projectPath: null,
+      session: null,
+      resumeSessionId: null,
+      reportedModel: "claude-haiku-5-5",
+    };
+    const markdown = buildNote(chat, note, 2, null).markdown;
+    expect(markdown).toContain('writer-chat-model: ""');
+    const doc = parseChatNote(markdown);
+    expect(doc.meta.model).toBeNull();
+    expect(doc.meta.modelDefault).toBe(true);
+    // no chat choice at all still falls back to what the backend reported
+    const fallback = parseChatNote(buildNote(chat, note, 2).markdown);
+    expect(fallback.meta.model).toBe("claude-haiku-5-5");
+    expect(fallback.meta.modelDefault).toBeUndefined();
+  });
+
   it("detects a lost CLI session like the Rust matcher", () => {
     expect(isSessionMissing("No conversation found with session ID: x")).toBe(true);
     expect(isSessionMissing("Session abc not found")).toBe(true);
@@ -505,6 +527,26 @@ describe("autosave from the store", () => {
     expect(saves.length).toBeLessThanOrEqual(3);
     // the note is reloaded in an editor tab when open
     expect(reload).toHaveBeenCalledWith(SUMMARY.path);
+  });
+
+  it("a live switch to Agent default is saved as the default, not the old session model", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const setModel = vi.spyOn(mock, "setModel").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("hi");
+    await mock.idle(id);
+    expect(get().chats[id]!.session?.model).toBe("claude-sonnet-5-5");
+    await get().setChatModel(null, "high");
+    expect(setModel).toHaveBeenCalled();
+    await flushAgentChats();
+    const doc = parseChatNote(saves[saves.length - 1]!.markdown);
+    expect(doc.meta.model).toBeNull();
+    expect(doc.meta.modelDefault).toBe(true);
   });
 
   it("a failed save is shown on the chat, not swallowed", async () => {
@@ -1222,6 +1264,23 @@ describe("openSavedChat", () => {
     expect(get().chatModels["saved-1"]).toMatchObject({ model: "claude-haiku-5-5" });
     await get().sendMessage("go on");
     expect(start.mock.calls[0]![0].settings.model).toBe("claude-haiku-5-5");
+  });
+
+  it("restores an explicit Agent default choice, not the agent.model setting", async () => {
+    useSettingsStore.setState({
+      settings: { "agent.model": "opus", "agent.effort": "high" },
+    } as never);
+    const { client } = fakeHistory({
+      load: vi.fn(async () => ({
+        summary: SUMMARY,
+        markdown: serializeChatNote(NOTE_DOC({ model: null, modelDefault: true })),
+      })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    await get().openSavedChat("saved-1");
+    expect(get().chatModels["saved-1"]).toEqual({ model: null, effort: "high" });
   });
 
   it("session missing at start: replays the note into a new session, one exchange in the transcript", async () => {

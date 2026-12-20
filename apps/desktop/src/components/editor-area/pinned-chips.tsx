@@ -8,6 +8,7 @@ import { AnchoredPopover } from "./anchored-popover";
 import { PropertyEnumSelect } from "./enum-select";
 import { chipText, PINNED_VISIBLE } from "./pinned-properties";
 import { PropertyValue, type PropertyActions } from "./property-value";
+import { useDateFormat } from "@/hooks/use-date-format";
 
 const CHIP_BUTTON =
   "inline-flex max-w-[12rem] items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2 py-0.5 text-[12px] leading-[1.3] text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover,var(--surface-subtle))] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-border)]";
@@ -128,8 +129,9 @@ interface PinnedChipsProps {
 /** The pinned properties of the note after its tags in the collapsed header; those with no value
  *  show nothing, and past `PINNED_VISIBLE` the rest collapse to `+n`. */
 export function PinnedChips({ rows, typeOf, actions }: PinnedChipsProps) {
+  const format = useDateFormat();
   const shown = rows.flatMap((row) => {
-    const text = chipText(row);
+    const text = chipText(row, format);
     return text === null ? [] : [{ row, text }];
   });
   if (shown.length === 0) return null;

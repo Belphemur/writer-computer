@@ -16,6 +16,7 @@ import { CellView } from "./cell-view";
 import { GroupHeader } from "./group-header";
 import { useGroupCollapse } from "./use-group-collapse";
 import { WindowedList } from "./windowed-list";
+import { useDateFormat } from "@/hooks/use-date-format";
 
 const NOOP = () => {};
 const READ_ONLY = "Edit cells in the table view";
@@ -116,6 +117,7 @@ function Row({
 
 /** The registered `list` view: one line per file, properties inline or indented, with groups. */
 export function ListView({ result, shown, view, actions, label }: BaseViewProps) {
+  const format = useDateFormat();
   const options = useMemo(() => listOptions(view), [view]);
   const { collapsed, toggle } = useGroupCollapse(view?.name ?? "");
   const columns = useMemo(
@@ -125,7 +127,7 @@ export function ListView({ result, shown, view, actions, label }: BaseViewProps)
 
   const layout = useMemo(() => {
     try {
-      const sections = sectionsOf(result);
+      const sections = sectionsOf(result, format);
       const linesOf = (row: number) => {
         const cells = result.rows[row]!.cells;
         let others = 0;
@@ -136,7 +138,7 @@ export function ListView({ result, shown, view, actions, label }: BaseViewProps)
     } catch (e) {
       return { error: e instanceof Error ? e.message : String(e) };
     }
-  }, [result, columns.length, options, collapsed]);
+  }, [result, columns.length, options, collapsed, format]);
 
   if ("error" in layout)
     return (

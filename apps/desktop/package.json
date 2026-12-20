@@ -63,7 +63,7 @@
     "@vitejs/plugin-react": "6.3.1",
     "@welldone-software/why-did-you-render": "catalog:",
     "jsdom": "catalog:",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vite": "catalog:"
   }
 }

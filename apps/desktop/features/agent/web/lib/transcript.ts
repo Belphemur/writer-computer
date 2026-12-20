@@ -231,6 +231,9 @@ export type SecretRowView = {
   hint?: string | null;
   /** A secret of this name is stored: the row offers to grant or replace it. */
   exists: boolean;
+  /** The agent asks to replace the value of a secret it is already granted in this project: the
+   *  row offers Replace… only (no Grant), and the answer says "updated". */
+  update: boolean;
   /** Stored (or granted) while the card is open: shown as stored. */
   stored: boolean;
 };

@@ -84,7 +84,8 @@ import * as tauri from "../src/lib/tauri";
 import { PropertiesPanel } from "../src/components/editor-area/properties-panel";
 import { chipText, orderRows } from "../src/components/editor-area/pinned-properties";
 import { formatStoredDate } from "../src/lib/stored-date";
-const shortDate = formatStoredDate;
+const shortDate = (value: string, now: Date) =>
+  formatStoredDate(value, { dateFormat: "system", locale: "en-US", now, timeZone: "UTC" });
 import { parseProperties } from "../src/lib/frontmatter-properties";
 import { useEditorStore } from "../src/stores/editor-store";
 import { usePropertiesPanelStore } from "../src/stores/properties-panel-store";
@@ -1424,8 +1425,24 @@ describe("pinned properties", () => {
     };
     expect(shortDate("2026-11-20", new Date("2026-06-01"))).toBe("Nov 20");
     expect(shortDate("2025-01-05", new Date("2026-06-01"))).toBe("Jan 5, 2025");
-    expect(shortDate("2026-11-20T14:30", new Date("2026-06-01"))).toBe("Nov 20 14:30");
-    expect(chipText(parseRows("due: 2026-11-20")[0], new Date("2026-06-01"))).toBe("Nov 20");
+    expect(shortDate("2026-11-20T14:30", new Date("2026-06-01"))).toBe("Nov 20, 2:30 PM");
+    const due = parseRows("due: 2026-11-20")[0];
+    expect(
+      chipText(due, {
+        dateFormat: "system",
+        locale: "en-US",
+        now: new Date("2026-06-01"),
+        timeZone: "UTC",
+      }),
+    ).toBe("Nov 20");
+    expect(chipText(due, { dateFormat: "custom", pattern: "DD/MM/YYYY" })).toBe("20/11/2026");
+    expect(
+      chipText(parseRows("updated_at: 2026-12-18T19:42:07Z")[0], {
+        dateFormat: "custom",
+        pattern: "YYYY-MM-DD",
+        timeZone: "UTC",
+      }),
+    ).toBe("2026-12-18");
     expect(text('project: "[[Plans/Roadmap|The plan]]"')).toBe("The plan");
     expect(text("t: [a, b, c, d]")).toBe("a, b +2");
     expect(text("t: [[[x]], b]")).toBe("x, b");
@@ -1567,6 +1584,27 @@ describe("pinned properties", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it("date chips follow the date format setting and re-render when it changes", async () => {
+    pin("updated_at", "due");
+    useSettingsStore.setState({
+      settings: {
+        "appearance.date-format": "custom",
+        "appearance.date-format-custom": "DD/MM/YYYY",
+      },
+    });
+    await mountAndLoad(COLLAPSED("due: 2026-11-20\nupdated_at: 2026-12-18T19:42"));
+    expect(chipLabels()).toEqual(["updated_at: 18/12/2026", "due: 20/11/2026"]);
+    await act(async () => {
+      useSettingsStore.setState({
+        settings: {
+          "appearance.date-format": "custom",
+          "appearance.date-format-custom": "YYYY-MM-DD",
+        },
+      });
+    });
+    expect(chipLabels()).toEqual(["updated_at: 2026-12-18", "due: 2026-11-20"]);
+  });
+
   it("a pinned timestamp chip shows the local date and opens a row with no editor", async () => {
     pin("updated_at");
     await mountAndLoad(COLLAPSED("updated_at: 2026-12-18T19:42:07Z"));
@@ -1705,5 +1743,38 @@ describe("Writer's own timestamps", () => {
     await mountAndLoad("updated_at: 2026-12-18\ncreated_at: 2026-12-01");
     expect(q('[role="status"]')).toBeNull();
     expect(rowOf("updated_at").textContent).toContain(formatStoredDate("2026-12-18"));
+  });
+
+  it("shows stamps in the configured format, re-renders live, and keeps the stored tooltip", async () => {
+    useSettingsStore.setState({
+      settings: {
+        "appearance.date-format": "custom",
+        "appearance.date-format-custom": "DD/MM/YYYY HH:mm",
+      },
+    });
+    await mountAndLoad("created_at: 2026-12-01T10:00\nupdated_at: 2026-12-18T14:42");
+    const shown = (key: string, stored: string) =>
+      rowOf(key).querySelector<HTMLElement>(`[title="${stored}"]`)!;
+    expect(shown("updated_at", "2026-12-18T14:42").textContent).toBe("18/12/2026 14:42");
+    expect(shown("created_at", "2026-12-01T10:00").textContent).toBe("01/12/2026 10:00");
+    await act(async () => {
+      useSettingsStore.setState({
+        settings: {
+          "appearance.date-format": "custom",
+          "appearance.date-format-custom": "YYYY/MM/DD HH:mm",
+        },
+      });
+    });
+    expect(shown("updated_at", "2026-12-18T14:42").textContent).toBe("2026/12/18 14:42");
+    expect(shown("updated_at", "2026-12-18T14:42").title).toBe("2026-12-18T14:42");
+    await act(async () => {
+      useSettingsStore.setState({
+        settings: {
+          "appearance.date-format": "custom",
+          "appearance.date-format-custom": "",
+        },
+      });
+    });
+    expect(shown("updated_at", "2026-12-18T14:42").textContent).toBe("2026-12-18 14:42");
   });
 });

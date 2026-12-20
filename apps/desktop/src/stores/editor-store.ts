@@ -3,6 +3,8 @@ import type { FileContent } from "@/types/fs";
 import * as tauri from "@/lib/tauri";
 import { getFrontmatterDisplayDate, inferTitle, type TitleSource } from "@/lib/frontmatter";
 import { adoptStamp } from "@/lib/note-timestamps";
+import { dateFormatOptions } from "@/lib/stored-date";
+import { useSettingsStore } from "@/stores/settings-store";
 import { parseOpenedFile } from "@/lib/open-file-parse";
 import { noteTyping } from "@/lib/typing-idle";
 import { getDocumentStats, type DocumentStats } from "@/lib/document-stats";
@@ -336,7 +338,13 @@ function createLoadingFile(path: string): OpenFile {
 }
 
 function withDerivedDate<T extends { frontmatter: string | null }>(file: T) {
-  return { ...file, displayDate: getFrontmatterDisplayDate(file.frontmatter) };
+  return {
+    ...file,
+    displayDate: getFrontmatterDisplayDate(
+      file.frontmatter,
+      dateFormatOptions(useSettingsStore.getState().settings),
+    ),
+  };
 }
 
 // Word/character/paragraph counts are display-only (status bar) and cost a
@@ -368,7 +376,10 @@ function scheduleStatsRefresh(path: string, set: EditorStateSetter) {
 function withDerived<T extends { frontmatter: string | null; content: string }>(file: T) {
   return {
     ...file,
-    displayDate: getFrontmatterDisplayDate(file.frontmatter),
+    displayDate: getFrontmatterDisplayDate(
+      file.frontmatter,
+      dateFormatOptions(useSettingsStore.getState().settings),
+    ),
     stats: getDocumentStats(file.content),
   };
 }
@@ -2045,3 +2056,30 @@ export function getEditorSessionSnapshot(state: Pick<EditorState, "tabs" | "acti
   }
   return { tabs, activeIndex };
 }
+
+/** `displayDate` is formatted with `appearance.date-format`: keep every open note's header date in
+ *  step with the setting instead of freezing the format the file was loaded with (ADR 2026-12-19
+ *  §5). */
+useSettingsStore.subscribe((state, previous) => {
+  if (
+    state.settings["appearance.date-format"] === previous.settings["appearance.date-format"] &&
+    state.settings["appearance.date-format-custom"] ===
+      previous.settings["appearance.date-format-custom"]
+  ) {
+    return;
+  }
+  const format = dateFormatOptions(state.settings);
+  useEditorStore.setState((editor) => {
+    let changed = false;
+    const files = new Map(editor.openFiles);
+    for (const [path, file] of files) {
+      if (file.isLoading) continue;
+      const displayDate = getFrontmatterDisplayDate(file.frontmatter, format);
+      if (displayDate !== file.displayDate) {
+        files.set(path, { ...file, displayDate });
+        changed = true;
+      }
+    }
+    return changed ? { openFiles: files } : editor;
+  });
+});

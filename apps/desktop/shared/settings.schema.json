@@ -188,6 +188,27 @@
       "default": true
     },
     {
+      "key": "appearance.date-format",
+      "label": "Date Format",
+      "description": "How dates and timestamps show in the properties panel, pinned chips and Bases cells. System locale follows this computer's language; the year shows only for dates outside the current year unless the custom pattern says otherwise.",
+      "category": "Appearance",
+      "type": "enum",
+      "options": ["system", "iso", "custom"],
+      "optionLabels": { "system": "System locale", "iso": "ISO 8601", "custom": "Custom" },
+      "scope": "global",
+      "default": "system"
+    },
+    {
+      "key": "appearance.date-format-custom",
+      "label": "Date Format Pattern",
+      "description": "Pattern used when Date Format is Custom (YYYY, MM, DD, HH, mm, [literal]).",
+      "category": "Appearance",
+      "type": "string",
+      "default": "YYYY-MM-DD HH:mm",
+      "scope": "global",
+      "showWhen": { "key": "appearance.date-format", "equals": "custom" }
+    },
+    {
       "key": "fonts.ui",
       "label": "UI font",
       "description": "Font family and fallback stack used throughout the app",

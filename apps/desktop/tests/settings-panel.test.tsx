@@ -14,6 +14,7 @@ import { SettingsPanel } from "../src/components/settings-panel";
 import { pluginSectionId } from "../src/components/settings-panel/settings-sections";
 import { syncSettingsPages } from "../features/obsidian-host/web/settings-pages";
 import { SETTINGS_SCHEMA } from "../src/lib/settings-schema";
+import { dropdownOptions, dropdownText, openDropdown } from "./helpers/dropdown";
 import { usePluginsStore } from "../features/obsidian-host/web/stores/plugins-store";
 import { useSettingsStore } from "../src/stores/settings-store";
 import { useUIStore } from "../src/stores/ui-store";
@@ -112,6 +113,53 @@ describe("Auto-reveal current file row", () => {
     expect(JSON.stringify(vi.mocked(invoke).mock.calls)).toContain(
       '"key":"sidebar.auto-reveal-active-file","value":false',
     );
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("Date format setting", () => {
+  it("offers the three labelled options, shows the pattern row only for custom, and writes globally", async () => {
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (...args: unknown[]) => {
+      const [cmd, payload] = args;
+      if (cmd === "set_setting") return (payload as { value?: unknown } | undefined)?.value;
+      return [];
+    });
+    vi.mocked(invoke).mockClear();
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    useUIStore.setState({ settingsSection: "appearance" });
+    await mount();
+    expect(container.textContent).toContain("Date Format");
+    expect(dropdownText("Date Format", container)).toBe("System locale");
+    expect(container.textContent).not.toContain("Date Format Pattern");
+    openDropdown("Date Format", container);
+    expect(dropdownOptions().map((o) => o.textContent?.trim())).toEqual([
+      "System locale",
+      "ISO 8601",
+      "Custom",
+    ]);
+    await act(async () => {
+      dropdownOptions()
+        .find((o) => o.textContent?.trim() === "Custom")!
+        .click();
+      await Promise.resolve();
+    });
+    expect(useSettingsStore.getState().settings["appearance.date-format"]).toBe("custom");
+    expect(container.textContent).toContain("Date Format Pattern");
+    expect(
+      [...container.querySelectorAll<HTMLInputElement>("input")].some(
+        (i) => i.value === "YYYY-MM-DD HH:mm",
+      ),
+    ).toBe(true);
+    expect(vi.mocked(invoke).mock.calls).toContainEqual([
+      "set_setting",
+      { key: "appearance.date-format", value: "custom", scope: "global" },
+    ]);
+    vi.mocked(invoke).mockImplementation(original);
     vi.unstubAllGlobals();
   });
 });

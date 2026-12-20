@@ -271,19 +271,27 @@ export function buildNote(
     Partial<Pick<Chat, "reportedModel" | "backendId">>,
   note: NoteState,
   now: number,
-  /** The model the user picked in the composer; wins over what the CLI reported. */
+  /** The model the user picked in the composer; wins over what the CLI reported. `undefined`: no
+   *  chat choice (falls back to what the backend reported); `null`: the explicit Agent default
+   *  (never falls back to an old reported or session model). */
   chosenModel?: string | null,
 ): { markdown: string; titleHint: string } {
   const firstUser = note.messages.find((m) => m.role === "user");
   const titleHint = titleFromMessage(firstUser?.text ?? chat.title);
+  const explicitDefault =
+    chosenModel === null || (chosenModel === undefined && note.meta.modelDefault === true);
+  const { modelDefault: _priorModelDefault, ...baseMeta } = note.meta;
   const meta: ChatNoteMeta = {
-    ...note.meta,
+    ...baseMeta,
     title: titleSourceOf(note.meta) === "none" ? titleHint : note.meta.title,
     projectPath: chat.projectPath,
     backend: chat.backendId ?? note.meta.backend,
     sessionId: chat.session?.sessionId ?? chat.resumeSessionId ?? note.meta.sessionId,
     cliVersion: chat.session?.cliVersion ?? note.meta.cliVersion,
-    model: chosenModel ?? chat.reportedModel ?? chat.session?.model ?? note.meta.model,
+    model: explicitDefault
+      ? null
+      : (chosenModel ?? chat.reportedModel ?? chat.session?.model ?? note.meta.model),
+    ...(explicitDefault ? { modelDefault: true as const } : {}),
     updatedAt: now,
     turns: note.messages.filter((m) => m.role === "user").length,
     preview: firstUser ? previewOf(firstUser.text) : null,
