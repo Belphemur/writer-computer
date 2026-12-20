@@ -646,6 +646,71 @@ mod tests {
         }
     }
 
+    /// Every key a tool's binding names is forwarded by `write_args` and reaches the wire map:
+    /// the hand-written literal and the key table cannot drift apart silently.
+    #[test]
+    fn write_args_forwards_every_key_its_binding_names() {
+        use crate::ipc::protocol;
+        for (tool, keys) in [("skill_create", WRITE_KEYS), ("skill_update", UPDATE_KEYS)] {
+            for key in keys {
+                let marker = format!("value-for-{key}");
+                let value: &str = if *key == "files" {
+                    "{\"a.txt\":\"x\"}"
+                } else {
+                    &marker
+                };
+                let a = Args::new(vec![(*key, value)], vec![]);
+                let wire = protocol::to_wire(&write_args(tool, &a, keys).unwrap()).unwrap();
+                let rmpv::Value::Map(entries) = wire else {
+                    panic!("{tool} {key}: WriteArgs is a named map");
+                };
+                let carried = entries
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some(*key))
+                    .unwrap_or_else(|| panic!("{tool} {key}: not on the wire"));
+                if *key == "files" {
+                    assert!(matches!(carried.1, rmpv::Value::Map(_)), "{tool} {key}");
+                } else {
+                    assert_eq!(carried.1.as_str(), Some(value), "{tool} {key}");
+                }
+            }
+        }
+    }
+
+    /// The fields of `WriteArgs` (besides `tool`) are exactly the `skill_update` binding's keys,
+    /// so a key added to one without the other fails here.
+    #[test]
+    fn write_args_fields_match_update_keys() {
+        use crate::ipc::protocol;
+        let all = WriteArgs {
+            tool: "skill_update".into(),
+            name: Some("n".into()),
+            description: Some("d".into()),
+            body: Some("b".into()),
+            place: Some("vault".into()),
+            files: Some(std::collections::BTreeMap::new()),
+            secrets: Some("S".into()),
+            paths: Some("~".into()),
+            network: Some("online".into()),
+            run_timeout: Some("30".into()),
+            code: Some("print(1)".into()),
+            timeout: Some("30".into()),
+            edits: Some("[]".into()),
+        };
+        let rmpv::Value::Map(entries) = protocol::to_wire(&all).unwrap() else {
+            panic!("WriteArgs is a named map");
+        };
+        let mut fields: Vec<&str> = entries
+            .iter()
+            .filter_map(|(k, _)| k.as_str())
+            .filter(|k| *k != "tool")
+            .collect();
+        fields.sort_unstable();
+        let mut keys = UPDATE_KEYS.to_vec();
+        keys.sort_unstable();
+        assert_eq!(fields, keys);
+    }
+
     #[test]
     fn a_call_forwards_only_the_arguments_it_names() {
         let a = Args::new(

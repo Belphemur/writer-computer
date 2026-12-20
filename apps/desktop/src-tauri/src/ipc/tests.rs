@@ -1070,6 +1070,30 @@ fn a_missing_required_argument_is_invalid_args() {
     });
 }
 
+/// The raw token and version are checked before the typed `Request` decode, so a future
+/// version whose envelope shape changed still gets `unsupported_version`, a bad token gets
+/// `unauthorized` (token first), and only a valid-shape request reaches the command checks.
+#[test]
+fn admit_checks_the_raw_token_and_version_before_decoding_the_request() {
+    let s = shared(Arc::new(FakeHost::default()));
+    for (value, code) in [
+        (json!({"v": 2, "token": TOKEN}), "unsupported_version"),
+        (json!({"v": 1, "token": "wrong"}), "unauthorized"),
+        (
+            json!({"v": 2, "id": "1", "token": TOKEN, "cmd": "status", "routing": {}, "args": {}}),
+            "unsupported_version",
+        ),
+        (json!({"v": 2, "token": "wrong"}), "unauthorized"),
+        (
+            json!({"v": 1, "id": "1", "token": "wrong", "cmd": "status", "routing": {}, "args": {}}),
+            "unauthorized",
+        ),
+    ] {
+        let refused = admit(&s, wire(value.clone())).expect_err(&value.to_string());
+        assert_eq!(refused.error.code.as_str(), code, "{value}");
+    }
+}
+
 #[test]
 fn a_wrong_typed_routing_field_is_a_bad_request() {
     rt().block_on(async {

@@ -4,7 +4,7 @@
 //! rules, the Keychain). `python:run_online` (a call that names secrets, approved on a
 //! `SecretRunCard`) and `skills:run` (a skill's script, approved on the skill's card) both run
 //! here, so a run is built, owned, capped and scrubbed one way. No value leaves this module but
-//! inside the run: the answer is the scrubbed, capped report ([`answer`]).
+//! inside the run: the answer is the scrubbed, capped report ([`answer_text`]).
 
 use super::secrets::{self as engine, Approver, Denied, SecretPairs};
 use super::{Engine, Report, Request};
@@ -379,8 +379,9 @@ pub fn answer_text(text: &str) -> String {
     }
 }
 
-/// The text of a note the agent hears for a run that finished after its call ended: capped like
-/// an in-call answer (`answer`), the one cap.
+/// The text of a note the agent hears for a run that finished after its call ended: cut to
+/// [`MAX_TEXT`] bytes in the middle, the same size cap as [`answer_text`]'s first pass without
+/// its JSON-escape reduction loop.
 pub fn capped(text: &str) -> String {
     cap_ends(text, MAX_TEXT)
 }

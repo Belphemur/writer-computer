@@ -207,15 +207,52 @@ pub struct Refused {
     pub error: IpcError,
 }
 
-/// The synchronous checks in order: decode, token, version, then the command and its feature (the
-/// step the app's in-process tools share, [`Dispatcher::command`]). Pure apart from
-/// `host.feature_live`, so the shared vectors run through it without a socket.
+/// The synchronous checks in order: named map, raw token, raw version, decode, then the command
+/// and its feature (the step the app's in-process tools share, [`Dispatcher::command`]). Pure
+/// apart from `host.feature_live`, so the shared vectors run through it without a socket.
 pub fn admit(shared: &Shared, frame: rmpv::Value) -> Result<Admitted, Refused> {
-    // `Request` has no externally tagged enum: decode it straight from the value, no re-encode.
-    let request: Request = from_value(frame).map_err(|_| Refused {
-        id: String::new(),
+    let malformed = |id: String| Refused {
+        id,
         error: IpcError::new(ErrorCode::BadRequest, "malformed request"),
-    })?;
+    };
+    let rmpv::Value::Map(entries) = &frame else {
+        return Err(malformed(String::new()));
+    };
+    let raw = |key: &str| {
+        entries
+            .iter()
+            .find_map(|(k, v)| (k.as_str() == Some(key)).then_some(v))
+    };
+    let raw_id = || {
+        raw("id")
+            .and_then(rmpv::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    // The token and the version are read from the raw envelope before the typed decode, so a
+    // wrong token or a future version whose envelope shape changed still gets its own code.
+    let token = raw("token").and_then(rmpv::Value::as_str).unwrap_or("");
+    if !token_matches(&shared.token, token) {
+        return Err(Refused {
+            id: raw_id(),
+            error: IpcError::new(ErrorCode::Unauthorized, "unauthorized"),
+        });
+    }
+    if let Some(rmpv::Value::Integer(v)) = raw("v") {
+        let current =
+            v.as_u64() == Some(u64::from(VERSION)) || v.as_i64() == Some(i64::from(VERSION));
+        if !current {
+            return Err(Refused {
+                id: raw_id(),
+                error: IpcError::new(
+                    ErrorCode::UnsupportedVersion,
+                    "unsupported protocol version",
+                ),
+            });
+        }
+    }
+    // `Request` has no externally tagged enum: decode it straight from the value, no re-encode.
+    let request: Request = from_value(frame).map_err(|_| malformed(String::new()))?;
     let refuse = |code, message: &str| Refused {
         id: request.id.clone(),
         error: IpcError::new(code, message),
