@@ -10,6 +10,11 @@ use super::protocol::{
     declared_len, decode_value, encode_frame, from_wire, Error, ErrorCode, Request, Response,
     Routing, FRAME_HEADER_BYTES, VERSION,
 };
+
+/// The one wording for a peer on another protocol version: an older app's JSON answer, or a
+/// MessagePack response with a different `v`.
+pub const VERSION_MISMATCH: &str =
+    "Writer is running a different version of the protocol — restart the app";
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -22,6 +27,9 @@ pub enum ClientError {
     Timeout,
     /// The app answered with an error.
     Remote(Error),
+    /// The app speaks another protocol version (a JSON answer from an older Writer, or a
+    /// MessagePack response with another `v`).
+    VersionMismatch,
     /// The exchange itself went wrong (a broken or foreign answer).
     Protocol(String),
 }
@@ -32,6 +40,7 @@ impl std::fmt::Display for ClientError {
             Self::NotRunning => write!(f, "Writer is not running"),
             Self::Timeout => write!(f, "Writer did not answer in time"),
             Self::Remote(e) => write!(f, "{}", e.message),
+            Self::VersionMismatch => write!(f, "{VERSION_MISMATCH}"),
             Self::Protocol(m) => write!(f, "{m}"),
         }
     }
@@ -95,9 +104,7 @@ fn exchange(dir: &Path, request: &[u8], wait: Duration) -> Result<rmpv::Value, C
     let response: Response = from_wire(value)
         .map_err(|_| ClientError::Protocol("the answer is not a response".into()))?;
     if response.v != VERSION {
-        return Err(ClientError::Protocol(
-            "the app speaks another protocol version".into(),
-        ));
+        return Err(ClientError::VersionMismatch);
     }
     if response.id != REQUEST_ID && !response.id.is_empty() {
         return Err(ClientError::Protocol(
@@ -118,7 +125,12 @@ fn read_answer<R: Read>(mut reader: R) -> Result<rmpv::Value, ClientError> {
     };
     let mut header = [0u8; FRAME_HEADER_BYTES];
     reader.read_exact(&mut header).map_err(io)?;
-    let len = declared_len(header).map_err(|e| ClientError::Protocol(e.message))?;
+    // Only an older Writer's JSON protocol starts an answer with `{`.
+    if header[0] == b'{' {
+        return Err(ClientError::VersionMismatch);
+    }
+    let len = declared_len(header)
+        .map_err(|_| ClientError::Protocol("the answer is too large".into()))?;
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).map_err(io)?;
     decode_value(&payload).map_err(|e| ClientError::Protocol(e.message))

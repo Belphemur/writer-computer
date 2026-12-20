@@ -394,8 +394,10 @@ where
     let frame = match encode_frame(&response) {
         Ok(frame) => frame,
         Err(_) => {
+            // an empty id keeps the refusal small whatever id the request carried: a near-limit
+            // request whose id is most of its bytes must not push the fallback over the cap too
             let too_large = Response::error(
-                &done.id,
+                "",
                 IpcError::new(ErrorCode::TooLarge, "the answer is too large"),
             );
             encode_frame(&too_large).expect("a small error response always encodes")

@@ -598,6 +598,65 @@ fn a_running_part_of_another_session_does_not_authorise_b() {
     assert_eq!(refused(&c).message, PLUGIN_CALL_UNMATCHED);
 }
 
+/// D6: a plugin `skill_create` whose `files` map rides as a map on the wire matches the running
+/// tool part whose input carries the same files as the JSON string the tool schema declares.
+#[test]
+fn a_plugin_skill_write_with_files_is_served_once_from_its_json_string_part() {
+    let dir = launcher_file();
+    let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let (a, b) = (chat("chat-a", &root, false), chat("chat-b", &root, false));
+    let endpoint = super::registry::Registry::new(crate::features::ipc_commands())
+        .find("skills:write")
+        .expect("skills:write is registered");
+    let binding = endpoint
+        .descriptor()
+        .tools
+        .iter()
+        .find(|b| b.tool == "skill_create")
+        .expect("skill_create binding");
+    b.running_tool(
+        "ses_b",
+        "call-7",
+        binding,
+        &json!({
+            "name": "demo",
+            "description": "does a thing",
+            "body": "# Demo",
+            "files": "{\"scripts/run.py\":\"print(1)\"}",
+        }),
+    );
+    let key = b.keys.agent.clone().unwrap();
+    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let make = || {
+        let mut args = json!({
+            SESSION_ARG: "ses_b", CALL_ARG: "call-7", CHAT_KEY_ARG: key,
+            "tool": "skill_create",
+            "name": "demo",
+            "description": "does a thing",
+            "body": "# Demo",
+            "files": {"scripts/run.py": "print(1)"},
+        });
+        let routing = super::registry::take_routing(&mut args);
+        Call {
+            host: host.clone(),
+            vault: Some(Vault {
+                root: root.clone(),
+                open: true,
+            }),
+            args: super::protocol::to_wire(&args).unwrap(),
+            command: endpoint,
+            routing,
+            origin: testkit::peer(Some(testkit::OTHER_AGENT_PEER), &dir).into(),
+        }
+    };
+    assert_eq!(make().chat().unwrap().id(), "chat-b");
+    assert_eq!(
+        refused(&make()).message,
+        PLUGIN_CALL_UNMATCHED,
+        "one use per call id"
+    );
+}
+
 /// A refusal elsewhere (the vault, the route) never spends the call.
 #[test]
 fn a_call_refused_for_another_reason_is_not_spent() {

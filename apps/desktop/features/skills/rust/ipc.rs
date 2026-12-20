@@ -3479,4 +3479,52 @@ pub(crate) mod tests {
             escaped.len()
         );
     }
+
+    /// D6: the wire `files` map digests the same as the JSON-object string the tool schema carries,
+    /// so a plugin skill write carrying files matches its running tool part; the content is bound.
+    #[test]
+    fn the_files_map_and_the_tools_json_string_digest_alike() {
+        use crate::ipc::call_digest::{digest_of_input, digest_of_request};
+        use crate::ipc::protocol;
+        let mut files = BTreeMap::new();
+        files.insert("scripts/run.py".to_string(), "print(1)".to_string());
+        let args = WriteArgs {
+            tool: "skill_create".into(),
+            name: Some("demo".into()),
+            description: Some("does things".into()),
+            body: Some("# Demo".into()),
+            place: None,
+            files: Some(files),
+            secrets: None,
+            paths: None,
+            network: None,
+            run_timeout: None,
+            code: None,
+            timeout: None,
+            edits: None,
+        };
+        let wire = protocol::to_wire(&args).unwrap();
+        let (tool, from_request) = digest_of_request(&WRITE_RPC.1, &wire).unwrap();
+        assert_eq!(tool, "skill_create");
+        let binding = WRITE_RPC
+            .1
+            .tools
+            .iter()
+            .find(|b| b.tool == "skill_create")
+            .unwrap();
+        let input = json!({
+            "tool": "skill_create",
+            "name": "demo",
+            "description": "does things",
+            "body": "# Demo",
+            "files": "{\"scripts/run.py\":\"print(1)\"}",
+        });
+        assert_eq!(from_request, digest_of_input(binding, &input));
+        let mut reordered = input.clone();
+        reordered["files"] = json!("{ \"scripts/run.py\" : \"print(1)\" }");
+        assert_eq!(from_request, digest_of_input(binding, &reordered));
+        let mut changed = input.clone();
+        changed["files"] = json!("{\"scripts/run.py\":\"print(2)\"}");
+        assert_ne!(from_request, digest_of_input(binding, &changed));
+    }
 }

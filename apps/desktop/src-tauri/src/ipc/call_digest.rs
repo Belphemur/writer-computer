@@ -70,14 +70,29 @@ fn wire_string<'a>(args: &'a rmpv::Value, key: &str) -> Option<&'a str> {
         .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.as_str()).flatten())
 }
 
-/// A wire scalar as the text a parameter holds: string, number or boolean; `None` otherwise.
+/// The canonical text of a text that may be a JSON object/array string on the tool's schema side
+/// (the tool's input has only text for a map field such as `files`): both sides hash the same
+/// sorted-key JSON text whatever the key order or spacing. Anything else stays as it is.
+fn canonical_json_text(text: String) -> String {
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value @ (Value::Object(_) | Value::Array(_))) => canonical_json(&value),
+        _ => text,
+    }
+}
+
+/// A wire argument as the text a parameter holds: string, number or boolean, or a non-scalar
+/// value (the CLI sends `files` as a map) as the canonical JSON of its JSON projection; `None`
+/// for anything else.
 fn wire_scalar(v: &rmpv::Value) -> Option<String> {
     match v {
-        rmpv::Value::String(s) => Some(s.as_str()?.to_string()),
+        rmpv::Value::String(s) => Some(canonical_json_text(s.as_str()?.to_string())),
         rmpv::Value::Integer(i) => Some(i.to_string()),
         rmpv::Value::F32(f) => Some(f.to_string()),
         rmpv::Value::F64(f) => Some(f.to_string()),
         rmpv::Value::Boolean(b) => Some(b.to_string()),
+        rmpv::Value::Map(_) | rmpv::Value::Array(_) => Some(canonical_json(
+            &crate::cli::cmd_app::wire_to_json(v.clone()),
+        )),
         _ => None,
     }
 }
@@ -99,13 +114,15 @@ pub fn binding_for_tool(tool: &str) -> Option<&'static ToolBinding> {
         .find(|b| b.tool == tool)
 }
 
-/// A value as the text a parameter holds (a string as it is, a number or boolean as written),
-/// `None` for anything else, which no command takes.
+/// A tool input value as the text a parameter holds (a string, canonicalized when it is a JSON
+/// object/array so it matches the wire map; a number or boolean as written; a JSON
+/// object/array as canonical JSON), `None` for anything else.
 fn scalar_text(v: &Value) -> Option<String> {
     match v {
-        Value::String(s) => Some(s.clone()),
+        Value::String(s) => Some(canonical_json_text(s.clone())),
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
+        Value::Object(_) | Value::Array(_) => Some(canonical_json(v)),
         _ => None,
     }
 }
@@ -225,6 +242,32 @@ mod tests {
 
     fn wire(v: Value) -> rmpv::Value {
         protocol::to_wire(&v).unwrap()
+    }
+
+    /// A non-scalar wire value (a map like `files`) digests the same as the JSON-object string the
+    /// tool schema carries, and its content is bound: changing a file changes the digest.
+    #[test]
+    fn a_map_wire_value_digests_like_its_json_string_form() {
+        static FILES_TOOLS: &[ToolBinding] = &[ToolBinding {
+            tool: "demo_files",
+            selector: None,
+            keys: &["name", "files"],
+            normalize: identity,
+            canonical: None,
+        }];
+        let desc = descriptor(FILES_TOOLS);
+        let request = wire(json!({"name": "n", "files": {"scripts/run.py": "print(1)"}}));
+        let input = json!({"name": "n", "files": "{\"scripts/run.py\":\"print(1)\"}"});
+        let (_, from_request) = digest_of_request(&desc, &request).unwrap();
+        assert_eq!(
+            from_request,
+            digest_of_input(&FILES_TOOLS[0], &input),
+            "a map and its JSON string"
+        );
+        let reordered = json!({"name": "n", "files": "{ \"scripts/run.py\" : \"print(1)\" }"});
+        assert_eq!(from_request, digest_of_input(&FILES_TOOLS[0], &reordered));
+        let changed = json!({"name": "n", "files": "{\"scripts/run.py\":\"print(2)\"}"});
+        assert_ne!(from_request, digest_of_input(&FILES_TOOLS[0], &changed));
     }
 
     #[test]

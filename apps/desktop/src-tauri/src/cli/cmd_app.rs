@@ -28,10 +28,9 @@ pub(crate) fn map_error(e: ClientError) -> CliError {
     match e {
         ClientError::NotRunning => CliError::NotRunning,
         ClientError::Timeout => CliError::fail("Writer did not answer in time"),
+        ClientError::VersionMismatch => CliError::fail(client::VERSION_MISMATCH),
         ClientError::Remote(r) if r.code == ErrorCode::UnsupportedVersion.as_str() => {
-            CliError::fail(
-                "Writer is running a different version of the protocol — restart the app",
-            )
+            CliError::fail(client::VERSION_MISMATCH)
         }
         ClientError::Remote(r) => CliError::Fail(r.message),
         ClientError::Protocol(m) => CliError::Fail(m),

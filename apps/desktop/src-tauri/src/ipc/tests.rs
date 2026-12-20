@@ -438,17 +438,33 @@ fn the_vector_refusals_are_refused_with_their_codes() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_foreign_answer_is_not_trusted_by_the_client() {
     let dir = tempfile::tempdir().unwrap();
-    // a socket that answers with garbage or another version
+    // a socket that answers with garbage, an older JSON answer, or another version
     let _ = std::fs::create_dir_all(endpoint::ipc_dir(dir.path()));
     std::fs::write(endpoint::token_path(dir.path()), TOKEN).unwrap();
+    let foreign_shape = protocol::encode_frame(&json!({ "v": 2, "id": "1", "ok": true })).unwrap();
+    let other_version = protocol::encode_frame(&Response {
+        v: 2,
+        id: "1".into(),
+        outcome: Ok(wire(json!({}))),
+    })
+    .unwrap();
     for (bytes, expect) in [
-        (b"not a frame".to_vec(), "closed"),
         (
-            protocol::encode_frame(&json!({ "v": 2, "id": "1", "ok": true })).unwrap(),
-            "response",
+            b"not a frame".to_vec(),
+            "the answer is too large".to_string(),
+        ),
+        (
+            br#"{"v":1,"id":"1","ok":true}"#.to_vec(),
+            "different version of the protocol".to_string(),
+        ),
+        (foreign_shape, "the answer is not a response".to_string()),
+        (
+            other_version,
+            "different version of the protocol".to_string(),
         ),
     ] {
         let socket = endpoint::socket_path(dir.path());
@@ -471,7 +487,14 @@ fn a_foreign_answer_is_not_trusted_by_the_client() {
         )
         .unwrap_err();
         t.join().unwrap();
-        assert!(matches!(err, ClientError::Protocol(_)), "{expect}: {err:?}");
+        let text = err.to_string();
+        assert!(text.contains(&expect), "{expect}: {err:?}");
+        if expect.contains("different version") {
+            assert!(matches!(err, ClientError::VersionMismatch), "{err:?}");
+            assert!(text.contains("restart the app"), "{text}");
+        } else {
+            assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+        }
     }
 }
 
@@ -1164,6 +1187,40 @@ fn an_answer_too_large_for_the_wire_becomes_an_error_not_a_truncation() {
         let s = shared_with(host, TEST_COMMANDS);
         let answer = ask(&s, "test:big", None, json!({})).await;
         assert_eq!(code_of(&answer), "too_large");
+    });
+}
+
+/// A near-limit request whose `id` holds most of its bytes still gets its `too_large` refusal: the
+/// fallback uses an empty id so its own frame cannot exceed the cap and panic the connection.
+#[test]
+fn an_answer_too_large_with_a_huge_request_id_answers_too_large_not_a_panic() {
+    rt().block_on(async {
+        let host = Arc::new(FakeHost::default());
+        let s = shared_with(host, TEST_COMMANDS);
+        let build = |id_len: usize| Request {
+            v: protocol::VERSION,
+            id: "x".repeat(id_len),
+            token: TOKEN.into(),
+            cmd: "test:big".into(),
+            vault: None,
+            routing: Routing::default(),
+            args: wire(json!({})),
+        };
+        let sample = protocol::encode_frame_unchecked(&build(70_000)).unwrap();
+        let overhead = sample.len() - 4 - 70_000;
+        let id_len = protocol::MAX_MESSAGE_BYTES - overhead;
+        let frame = protocol::encode_frame_unchecked(&build(id_len)).unwrap();
+        assert_eq!(
+            frame.len(),
+            4 + protocol::MAX_MESSAGE_BYTES,
+            "the request is at the cap"
+        );
+        let (answer, _) = exchange_bytes(&s, &frame).await;
+        assert_eq!(code_of(&answer), "too_large");
+        assert_eq!(
+            answer["id"], "",
+            "the refusal does not echo a near-limit id"
+        );
     });
 }
 
