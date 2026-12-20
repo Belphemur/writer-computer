@@ -371,10 +371,21 @@ fn a_call_without_a_key_or_with_a_wrong_or_empty_one_is_refused() {
         let c = call(true, |_, _| json!({"chat": "chat-a", CHAT_KEY_ARG: key}));
         assert_eq!(refused(&c).code, ErrorCode::NotFound, "{key:?}");
     }
-    // a wrong type in the routing envelope is refused when the envelope decodes (typed Routing);
-    // here, with no key, the call is refused the same way as a missing key
-    let wrong_type = call(true, |_, _| json!({"chat": "chat-a", CHAT_KEY_ARG: 7}));
-    assert_eq!(refused(&wrong_type).code, ErrorCode::NotFound);
+    // A wrong type in the routing envelope is refused when the request decodes (typed `Routing`);
+    // `ipc::tests::a_wrong_typed_routing_field_is_a_bad_request` pins the over-socket
+    // `bad_request`.
+    let full = json!({
+        "v": crate::ipc::protocol::VERSION,
+        "id": "1",
+        "token": "t",
+        "cmd": "status",
+        "routing": { CHAT_KEY_ARG: 7 },
+        "args": {},
+    });
+    let decoded = super::protocol::from_wire::<super::protocol::Request>(
+        super::protocol::to_wire(&full).unwrap(),
+    );
+    assert!(decoded.is_err(), "an integer routing key does not decode");
 }
 
 #[test]

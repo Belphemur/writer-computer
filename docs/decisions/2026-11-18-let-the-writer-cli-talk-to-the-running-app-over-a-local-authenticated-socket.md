@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by 2026-12-20 ADR (protocol point only)
 date: 2026-11-18
 decision-makers: Writer maintainers
 ---

@@ -25,7 +25,6 @@ use crate::skills_spec;
 use crate::skills_state;
 use crate::skills_store::{self, Draft, Place, Plan, Update};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -1321,6 +1320,7 @@ mod tests {
     use super::super::secrets::fake::Recording;
     use super::*;
     use serde_json::{json, Value};
+    use std::collections::BTreeMap;
     use std::fs;
 
     /// Test-only: typed write arguments from the fields a test varies (the tool included).

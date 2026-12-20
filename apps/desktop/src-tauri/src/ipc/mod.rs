@@ -5,7 +5,8 @@
 //! implementation over windows and features, start and stop) and the web half is
 //! `src/lib/ipc-requests.ts`.
 //!
-//! * `protocol.rs` — the newline-JSON messages, the error codes, the line-size and 5 s limits
+//! * `protocol.rs` — the length-prefixed MessagePack frames, the error codes, the 1 MiB payload and
+//!   5 s limits
 //! * `endpoint.rs` / `windows.rs` — the owner-only socket or pipe and the per-launch token
 //! * `registry.rs` / `commands.rs` — the allowlist of commands; features extend it through
 //!   `Feature::ipc_commands`

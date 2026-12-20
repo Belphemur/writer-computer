@@ -370,8 +370,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
         for key in keys {
             let raw =
                 rmpv::Value::Map(vec![(rmpv::Value::String((*key).into()), rmpv::Value::Nil)]);
-            if let Err(e) = rmpv::ext::from_value::<T::Args>(raw) {
-                let message = e.to_string();
+            if let Err(message) = super::protocol::from_wire::<T::Args>(raw) {
                 if message.contains(&format!("unknown field `{key}`")) {
                     return Err(format!(
                         "{}: ToolBinding key `{key}` is not a field of Args",
@@ -385,13 +384,8 @@ impl<T: Rpc> Endpoint for Adapted<T> {
             rmpv::Value::String(sentinel.into()),
             rmpv::Value::Nil,
         )]);
-        match rmpv::ext::from_value::<T::Args>(raw) {
-            Err(e)
-                if e.to_string()
-                    .contains(&format!("unknown field `{sentinel}`")) =>
-            {
-                Ok(())
-            }
+        match super::protocol::from_wire::<T::Args>(raw) {
+            Err(message) if message.contains(&format!("unknown field `{sentinel}`")) => Ok(()),
             _ => Err(format!(
                 "{}: Args does not deny unknown fields",
                 self.name()
@@ -542,18 +536,22 @@ pub fn call_endpoint_json(
 pub fn take_routing(args: &mut serde_json::Value) -> Routing {
     let mut routing = Routing::default();
     if let Some(map) = args.as_object_mut() {
-        routing.chat = map
-            .remove("chat")
-            .and_then(|v| v.as_str().map(str::to_string));
-        routing.session = map
-            .remove("session")
-            .and_then(|v| v.as_str().map(str::to_string));
-        routing.call = map
-            .remove("call")
-            .and_then(|v| v.as_str().map(str::to_string));
-        routing.chat_key = map
-            .remove("chat_key")
-            .and_then(|v| v.as_str().map(str::to_string));
+        for (key, slot) in [
+            ("chat", &mut routing.chat),
+            ("session", &mut routing.session),
+            ("call", &mut routing.call),
+            ("chat_key", &mut routing.chat_key),
+        ] {
+            match map.remove(key) {
+                None => {}
+                Some(serde_json::Value::String(s)) => *slot = Some(s),
+                // a wrong-typed routing key is not silently dropped: left in args, the command's
+                // `deny_unknown_fields` refuses it (production refuses it decoding `Request`)
+                Some(other) => {
+                    map.insert(key.to_string(), other);
+                }
+            }
+        }
     }
     routing
 }

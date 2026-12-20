@@ -151,7 +151,7 @@ impl Dispatcher {
 pub struct Shared {
     pub dispatcher: Arc<Dispatcher>,
     pub token: String,
-    /// How long a request line may take to arrive ([`READ_TIMEOUT`]; shorter in tests).
+    /// How long a request frame may take to arrive ([`READ_TIMEOUT`]; shorter in tests).
     pub read_timeout: Duration,
     /// The machine's process table, for the peer of a chat-bound call (`super::peer`).
     pub procs: Arc<dyn Processes>,
@@ -200,7 +200,7 @@ impl std::fmt::Debug for Admitted {
     }
 }
 
-/// A refusal, with the request id when the line parsed far enough to have one.
+/// A refusal, with the request id when the frame parsed far enough to have one.
 #[derive(Debug)]
 pub struct Refused {
     pub id: String,
@@ -338,7 +338,7 @@ async fn serve_one<R: AsyncBufRead + Unpin>(
         Ok(admitted) => {
             let id = admitted.request.id.clone();
             let command = admitted.command.name();
-            // The caller sends one line and then only waits. A call that waits on a card (ADR
+            // The caller sends one request frame and then only waits. A call that waits on a card (ADR
             // 2026-12-02, addendum D8) must not outlive the caller: when the peer closes (the
             // client's read timed out, the shell command was killed) the command's future is
             // dropped, so its card wait ends and a later answer reaches the agent as a note
@@ -361,7 +361,7 @@ async fn serve_one<R: AsyncBufRead + Unpin>(
     }
 }
 
-/// Ends when the peer has closed its side: after the request line it sends nothing, so any read
+/// Ends when the peer has closed its side: after the request frame it sends nothing, so any read
 /// that returns is end of stream or an error. Bytes that do arrive are dropped.
 async fn peer_closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
     use tokio::io::AsyncBufReadExt;

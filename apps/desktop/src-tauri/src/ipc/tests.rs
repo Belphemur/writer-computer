@@ -594,7 +594,7 @@ fn a_caller_that_closes_during_a_wait_ends_the_wait() {
         let before = GONE.load(std::sync::atomic::Ordering::SeqCst);
         let (mut client, server) = tokio::io::duplex(1 << 20);
         let task = tokio::spawn(handle_connection(server, s.clone(), None));
-        let line = request_frame(
+        let frame = request_frame(
             TOKEN,
             "1",
             "test:holds",
@@ -602,7 +602,7 @@ fn a_caller_that_closes_during_a_wait_ends_the_wait() {
             Routing::default(),
             json!({}),
         );
-        client.write_all(&line).await.unwrap();
+        client.write_all(&frame).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!task.is_finished(), "the call is waiting");
         drop(client);
@@ -991,6 +991,46 @@ fn a_missing_required_argument_is_invalid_args() {
         assert_eq!(code_of(&answer), "invalid_args");
         let answer = ask(&s, "fixture-hello:greet", None, json!({"name": 7})).await;
         assert_eq!(code_of(&answer), "invalid_args");
+    });
+}
+
+#[test]
+fn a_wrong_typed_routing_field_is_a_bad_request() {
+    rt().block_on(async {
+        let s = shared(Arc::new(FakeHost::default()));
+        let value = wire(json!({
+            "v": protocol::VERSION,
+            "id": "1",
+            "token": TOKEN,
+            "cmd": "status",
+            "routing": {"chat_key": 7},
+            "args": {},
+        }));
+        let refused = admit(&s, value).expect_err("an integer routing key");
+        assert_eq!(refused.error.code, ErrorCode::BadRequest);
+        assert_eq!(refused.id, "");
+    });
+}
+
+#[test]
+fn a_reserved_routing_key_in_arguments_is_refused_for_a_core_and_a_feature_command() {
+    rt().block_on(async {
+        let host = Arc::new(FakeHost::default());
+        host.live.lock().push("fixture-hello".into());
+        let s = shared_with(host.clone(), &[]);
+        let answer = ask(&s, "status", None, json!({"chat": "chat-a"})).await;
+        assert_eq!(code_of(&answer), "invalid_args");
+        assert_eq!(answer["id"], "1");
+        let s = shared_with(host, FEATURE_COMMANDS);
+        let answer = ask(
+            &s,
+            "fixture-hello:greet",
+            None,
+            json!({"name": "Ada", "session": "ses_1"}),
+        )
+        .await;
+        assert_eq!(code_of(&answer), "invalid_args");
+        assert_eq!(answer["id"], "1");
     });
 }
 

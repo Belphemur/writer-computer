@@ -83,7 +83,12 @@ Chosen option: **1**.
   (`{"v":`) read as a length far over `MAX_MESSAGE_BYTES`, so its frame is refused (`too_large`)
   before anything is parsed. One version number, one wire.
 - **Rules**: removing/renaming/retyping a field or a command, or changing an error code, bumps
-  `v`. Adding an optional field (`#[serde(default)]`) or a new command does not.
+  `v`. Adding an optional field to the envelope or a reply (`#[serde(default)]`) or a new command
+  does not: a newer reader accepts the missing field and an older reader ignores the unknown reply
+  field. Adding an argument to an existing command is a compatibility change and bumps `v` when
+  older peers must accept it: every command's `Args` has `deny_unknown_fields`, so an older app
+  refuses the new argument as `invalid_args` (`#[serde(default)]` only lets a newer reader accept
+  a missing field from an older CLI).
 - **Binary payloads**: byte fields use `serde_bytes` (`#[serde(with = "serde_bytes")]` or
   `serde_bytes::ByteBuf`) so they ride as MessagePack `bin`, not a `Vec<u64>` array. Verified: a
   `Vec<u8>` with `serde_bytes` produces a `Value::Binary` on the wire.
@@ -214,14 +219,14 @@ fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
 ### Verification
 
 - [ ] `cargo test` in `apps/desktop/src-tauri` passes with the frame vectors and every ported `ipc` test; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` clean.
-- [ ] No `serde_json` encode/decode remains in `src/ipc/` (grep), and no `rmpv::ext::to_value` is called on a typed message; `rmp_serde::to_vec_named` is the only encoder in `protocol.rs`.
+- [ ] No `serde_json` encode/decode remains on this socket (the frame envelope and each command's `Args`/`Reply`); the window bridge (`host`/`bridge`/`commands`) and the canonical call digest JSON are different channels, and no `rmpv::ext::to_value` is called on a typed message; `rmp_serde::to_vec_named` is the only encoder in `protocol.rs`.
 - [ ] `ipc-vectors.json` holds golden MessagePack frames; a test decodes each and round-trips request/ok/error exactly; a JSON line or wrong `v` is refused (`bad_request` / `unsupported_version`).
 - [ ] A frame whose declared length exceeds `MAX_MESSAGE_BYTES` is refused before allocation; a 1 MiB-exact frame is accepted.
 - [ ] Every socket command's `Args` has `deny_unknown_fields`; a test sends an unknown field and gets `invalid_args`; a missing required field is `invalid_args`.
 - [ ] `skills:write` with a multi-file `files` map over a `bin` payload round-trips and is not double-escaped (assert the wire frame size and the decoded map).
 - [ ] Each `ToolBinding.keys` entry is a field of its command's `Args` (one contract test fails on drift).
 - [ ] The registry is `&'static` (no runtime allocation in the table); `Endpoint::call_dyn` serves socket, in-app and tool calls through `Adapted<T>` only.
-- [ ] `writer status`, `open`, `reveal`, `active` and one feature command (`git:sync`) work against the app; a stale JSON client gets a refusal mapped to a clear version message.
+- [ ] `writer status`, `open`, `reveal`, `active` and one feature command (`git:sync`) work against the app; a new CLI talking to an older JSON app reports the protocol version mismatch and asks to restart the app (an older CLI talking to the new app cannot decode the MessagePack refusal).
 
 ## Pros and Cons of the Options
 
@@ -260,7 +265,7 @@ fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
 
 ## More Information
 
-- Partly supersedes the protocol point (3) of [ADR 2026-11-18 "Let the writer CLI talk to the running app over a local, authenticated socket"](2026-11-18-let-the-writer-cli-talk-to-the-running-app-over-a-local-authenticated-socket.md). The endpoint, token, allowlist, vault confinement, deadlines, panic containment, logging rules and non-goals of that ADR stand. On acceptance, set that ADR's status to `superseded by` this ADR for the protocol point only (metadata + addendum), and keep the rest.
+- Partly supersedes the protocol point (3) of [ADR 2026-11-18 "Let the writer CLI talk to the running app over a local, authenticated socket"](2026-11-18-let-the-writer-cli-talk-to-the-running-app-over-a-local-authenticated-socket.md). The endpoint, token, allowlist, vault confinement, deadlines, panic containment, logging rules and non-goals of that ADR stand. That ADR's status records `superseded by 2026-12-20 ADR (protocol point only)`; the rest stands.
 - Codec facts verified in a scratch crate against `rmp-serde 1.3.1`, `rmpv 1.3.1`, `serde_bytes 0.11`: named encoding puts field names on the wire; `deny_unknown_fields` refuses extras; `serde_bytes` yields `Value::Binary`; `rmpv::ext::to_value` is positional and is not used for typed messages; a static `&[Cmd { endpoint: &'static dyn Endpoint }]` table compiles.
 - Library survey (Brave search + crates.io/GitHub metadata, 2026-12-20): `rmp-serde` 1.3.1 (2025-12-23, ~38M recent downloads, MIT, repo `3Hren/msgpack-rust` 1.4k★, open "Maintainer wanted" issue #255), `rmpv` 1.3.1, `ciborium` 0.2.2 (2024-01-24), `postcard` 2.0.0-rc.5, `bincode` 3.0.0 (repo archived), `serde_cbor` unmaintained (RUSTSEC-2021-0127).
 - Revisit if `rmp-serde` goes unmaintained/unpatched (a `ciborium` swap stays inside `ipc/protocol.rs`), or if streaming/subscriptions become a real requirement on this socket.

@@ -398,8 +398,7 @@ fn secret_names(args: &Args, spec: &CommandSpec) -> Result<Vec<String>, CliError
 
 /// The call as the app takes it (`python:run_online`, to run it or only to look): the
 /// script, dependencies, files, timeout and secret names, for the chat that asked.
-fn app_call(ctx: &Ctx, args: &Args, names: &[String], online: bool) -> super::ipc::RunOnlineArgs {
-    let _ = ctx;
+fn app_call(args: &Args, names: &[String], online: bool) -> super::ipc::RunOnlineArgs {
     super::ipc::RunOnlineArgs {
         code: args.get("code").unwrap_or("").to_string(),
         dependencies: args.get("dependencies").map(str::to_string),
@@ -423,7 +422,7 @@ fn ask_skill_script(ctx: &Ctx, args: &Args) -> Result<Option<(bool, String)>, Cl
     let root = ctx.root()?;
     let routing = crate::cli::cmd_app::with_agent_call(ctx);
     look_for_skill_script(
-        app_call(ctx, args, &[], false),
+        app_call(args, &[], false),
         &routing,
         args.get("code").unwrap_or(""),
         |call, routing| {
@@ -443,7 +442,7 @@ fn is_plugin_call(routing: &crate::ipc::protocol::Routing) -> bool {
     routing.session.is_some() && routing.call.is_some()
 }
 
-/// The most bytes of literals a large call is reduced to (well under the socket line limit).
+/// The most bytes of literals a large call is reduced to (well under the socket frame limit).
 const LITERALS_MAX: usize = 32 * 1024;
 
 /// [`ask_skill_script`] over `send`, the one request of a call to the app.
@@ -514,7 +513,7 @@ fn send_run(
     names: &[String],
     online: bool,
 ) -> Result<Result<serde_json::Value, ClientError>, CliError> {
-    let call = app_call(ctx, args, names, online);
+    let call = app_call(args, names, online);
     Ok(crate::cli::cmd_app::send(
         ctx,
         super::ipc::RUN_ONLINE,

@@ -115,7 +115,7 @@ pub const TEMP_WRITE: CommandSpec = CommandSpec {
     ..cmd!(
         WRITE,
         "Agent",
-        "Write a file in this chat's temp storage (the `$TMPDIR` of run_python and skill_run): text, or base64 for bytes, up to 5 MiB (about 1 MiB of text or 700 KiB of base64 where the call goes over the socket, as a shell or a plugin does: the request line is the bound); created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
+        "Write a file in this chat's temp storage (the `$TMPDIR` of run_python and skill_run): text, or base64 for bytes, up to 5 MiB (about 1 MiB of text or 700 KiB of base64 where the call goes over the socket, as a shell or a plugin does: the 1 MiB frame is the bound); created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
         WRITE_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
@@ -286,7 +286,7 @@ async fn temp(call: Call, args: TempArgs) -> Result<TempReply, IpcError> {
     let Some(root) = chat.temp_root() else {
         return Ok(refused(files::NO_CHAT));
     };
-    // an image and bytes ride the in-process route only: the socket's line is 1 MiB
+    // an image and bytes ride the in-process route only: the socket's frame is 1 MiB
     let carries_media = matches!(call.origin, Origin::InApp(_));
     let path = args.path.unwrap_or_default();
     let number = |key: &str, value: Option<String>| -> Result<Option<u64>, IpcError> {
