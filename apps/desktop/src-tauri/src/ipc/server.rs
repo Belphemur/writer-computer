@@ -393,14 +393,17 @@ where
     let response = Response::from_outcome(&done.id, done.outcome);
     let frame = match encode_frame(&response) {
         Ok(frame) => frame,
-        Err(_) => {
+        Err(e) => {
             // an empty id keeps the refusal small whatever id the request carried: a near-limit
-            // request whose id is most of its bytes must not push the fallback over the cap too
-            let too_large = Response::error(
-                "",
-                IpcError::new(ErrorCode::TooLarge, "the answer is too large"),
-            );
-            encode_frame(&too_large).expect("a small error response always encodes")
+            // request whose id is most of its bytes must not push the fallback over the cap too.
+            // Keep the encoder's own error code; only `too_large` needs the shortened message.
+            let error = if e.code == ErrorCode::TooLarge {
+                IpcError::new(e.code, "the answer is too large")
+            } else {
+                IpcError::new(e.code, e.message)
+            };
+            let fallback = Response::error("", error);
+            encode_frame(&fallback).expect("a small error response always encodes")
         }
     };
     let delivered = write.write_all(&frame).await;

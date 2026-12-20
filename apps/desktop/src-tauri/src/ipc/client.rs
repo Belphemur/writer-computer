@@ -101,6 +101,11 @@ pub fn call(
 
 fn exchange(dir: &Path, request: &[u8], wait: Duration) -> Result<rmpv::Value, ClientError> {
     let value = transport::roundtrip(dir, request, wait)?;
+    // Inspect `v` before decoding the envelope, so a future version whose envelope changed still
+    // reports the version mismatch instead of a malformed response.
+    if wire_version(&value).is_some_and(|v| v != u64::from(VERSION)) {
+        return Err(ClientError::VersionMismatch);
+    }
     let response: Response = from_wire(value)
         .map_err(|_| ClientError::Protocol("the answer is not a response".into()))?;
     if response.v != VERSION {
@@ -114,6 +119,16 @@ fn exchange(dir: &Path, request: &[u8], wait: Duration) -> Result<rmpv::Value, C
     response.outcome.map_err(ClientError::Remote)
 }
 
+/// The raw `v` field of an answer map, before the envelope is decoded.
+fn wire_version(value: &rmpv::Value) -> Option<u64> {
+    let rmpv::Value::Map(entries) = value else {
+        return None;
+    };
+    entries
+        .iter()
+        .find_map(|(k, v)| (k.as_str() == Some("v")).then(|| v.as_u64()).flatten())
+}
+
 /// Read one answer frame of at most [`super::protocol::MAX_MESSAGE_BYTES`].
 fn read_answer<R: Read>(mut reader: R) -> Result<rmpv::Value, ClientError> {
     let io = |e: std::io::Error| match e.kind() {
@@ -125,8 +140,9 @@ fn read_answer<R: Read>(mut reader: R) -> Result<rmpv::Value, ClientError> {
     };
     let mut header = [0u8; FRAME_HEADER_BYTES];
     reader.read_exact(&mut header).map_err(io)?;
-    // Only an older Writer's JSON protocol starts an answer with `{`.
-    if header[0] == b'{' {
+    // An older Writer's JSON protocol answers with `{"v":`, whose first 4 bytes as a
+    // little-endian length are 0x2276227b (578,167,419 > 1 MiB): no valid frame can collide.
+    if header == *b"{\"v\"" {
         return Err(ClientError::VersionMismatch);
     }
     let len = declared_len(header)

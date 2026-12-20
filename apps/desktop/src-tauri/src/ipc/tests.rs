@@ -445,7 +445,10 @@ fn a_foreign_answer_is_not_trusted_by_the_client() {
     // a socket that answers with garbage, an older JSON answer, or another version
     let _ = std::fs::create_dir_all(endpoint::ipc_dir(dir.path()));
     std::fs::write(endpoint::token_path(dir.path()), TOKEN).unwrap();
+    let not_a_response = protocol::encode_frame(&json!([1, 2, 3])).unwrap();
+    // a v=2 whose envelope changed: the version is read before `Response` is decoded
     let foreign_shape = protocol::encode_frame(&json!({ "v": 2, "id": "1", "ok": true })).unwrap();
+    let v2_result = protocol::encode_frame(&json!({ "v": 2, "id": "1", "result": {} })).unwrap();
     let other_version = protocol::encode_frame(&Response {
         v: 2,
         id: "1".into(),
@@ -457,11 +460,16 @@ fn a_foreign_answer_is_not_trusted_by_the_client() {
             b"not a frame".to_vec(),
             "the answer is too large".to_string(),
         ),
+        (not_a_response, "the answer is not a response".to_string()),
         (
             br#"{"v":1,"id":"1","ok":true}"#.to_vec(),
             "different version of the protocol".to_string(),
         ),
-        (foreign_shape, "the answer is not a response".to_string()),
+        (
+            foreign_shape,
+            "different version of the protocol".to_string(),
+        ),
+        (v2_result, "different version of the protocol".to_string()),
         (
             other_version,
             "different version of the protocol".to_string(),
@@ -495,6 +503,62 @@ fn a_foreign_answer_is_not_trusted_by_the_client() {
         } else {
             assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
         }
+    }
+}
+
+/// A valid answer whose payload length low byte is `{` (0x7b) is not an older JSON answer.
+#[cfg(unix)]
+#[test]
+fn a_valid_answer_whose_length_low_byte_is_a_brace_is_accepted() {
+    // the exact payload length whose low byte is 0x7b (`{`)
+    let response_frame = |len: usize| {
+        let build = |pad: usize| {
+            let response = Response {
+                v: protocol::VERSION,
+                id: "1".into(),
+                outcome: Ok(wire(json!({ "pad": "x".repeat(pad) }))),
+            };
+            protocol::encode_frame_unchecked(&response).unwrap()
+        };
+        let mut pad = len;
+        loop {
+            let frame = build(pad);
+            let got = frame.len() - 4;
+            if got == len {
+                return frame;
+            }
+            pad = if got < len {
+                pad + (len - got)
+            } else {
+                pad.saturating_sub(got - len)
+            };
+            assert!(pad > 0, "cannot reach payload length {len}");
+        }
+    };
+    for len in [123usize, 379] {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = std::fs::create_dir_all(endpoint::ipc_dir(dir.path()));
+        std::fs::write(endpoint::token_path(dir.path()), TOKEN).unwrap();
+        let bytes = response_frame(len);
+        assert_eq!(bytes[0], b'{', "the low length byte is 0x7b at {len}");
+        let socket = endpoint::socket_path(dir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = std::io::Read::read(&mut conn, &mut req);
+            let _ = std::io::Write::write_all(&mut conn, &bytes);
+        });
+        let ok = client::call(
+            dir.path(),
+            "status",
+            None,
+            &Routing::default(),
+            wire(json!({})),
+            Duration::from_secs(1),
+        );
+        t.join().unwrap();
+        assert!(ok.is_ok(), "{len}: {ok:?}");
     }
 }
 
