@@ -362,12 +362,15 @@ const MAX_TEXT: usize = 40 * 1024;
 /// What the whole answer line may reach once JSON has escaped the text.
 const MAX_LINE: usize = 56 * 1024;
 
-pub fn answer(ok: bool, text: &str) -> serde_json::Value {
+/// The report text of a run, capped so the answer carrying it stays under the socket limit (the
+/// cap is measured on the JSON-escaped text, the longest escape form).
+pub fn answer_text(text: &str) -> String {
     let mut budget = MAX_TEXT;
     loop {
-        let value = serde_json::json!({ "ok": ok, "text": cap_ends(text, budget) });
+        let capped = cap_ends(text, budget);
+        let value = serde_json::json!({ "ok": true, "text": capped });
         if value.to_string().len() <= MAX_LINE || budget <= 1024 {
-            return value;
+            return capped;
         }
         // escapes (`\n`, `\u00XX`) can make a text several times longer: try a smaller one
         budget /= 2;
@@ -417,7 +420,7 @@ mod cap_tests {
             "{}",
             note.len()
         );
-        assert_eq!(note, answer(true, &big)["text"].as_str().unwrap());
+        assert_eq!(note, answer_text(&big));
         assert_eq!(capped("small"), "small");
     }
 }

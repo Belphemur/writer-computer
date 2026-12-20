@@ -22,7 +22,7 @@ use crate::ipc::{
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{Approver, Denied, RunCall, SecretPairs};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -108,18 +108,6 @@ pub struct SkillRunArgs {
     pub files: Option<String>,
 }
 
-fn args_map<T: Serialize>(args: &T) -> Result<Map<String, Value>, IpcError> {
-    let value = serde_json::to_value(args).map_err(|_| {
-        IpcError::new(
-            crate::ipc::ErrorCode::Internal,
-            "could not encode the arguments",
-        )
-    })?;
-    let mut map = value.as_object().cloned().unwrap_or_default();
-    map.retain(|_, v| !v.is_null());
-    Ok(map)
-}
-
 pub struct SkillsWriteRpc;
 pub struct SkillsRunRpc;
 
@@ -132,15 +120,7 @@ impl Rpc for SkillsWriteRpc {
     }
 
     fn call(&self, call: Call, args: WriteArgs) -> BoxFuture<'static, Result<Reply, IpcError>> {
-        boxed(async move {
-            let value = write_waiting(call, args).await?;
-            reply_of(&value).map_err(|_| {
-                IpcError::new(
-                    crate::ipc::ErrorCode::Internal,
-                    "could not encode the answer",
-                )
-            })
-        })
+        boxed(async move { write_waiting(call, args).await })
     }
 }
 
@@ -153,15 +133,7 @@ impl Rpc for SkillsRunRpc {
     }
 
     fn call(&self, call: Call, args: SkillRunArgs) -> BoxFuture<'static, Result<Reply, IpcError>> {
-        boxed(async move {
-            let value = run(call, args).await?;
-            reply_of(&value).map_err(|_| {
-                IpcError::new(
-                    crate::ipc::ErrorCode::Internal,
-                    "could not encode the answer",
-                )
-            })
-        })
+        boxed(async move { run(call, args).await })
     }
 }
 
@@ -349,8 +321,7 @@ fn review_of(outcome: &Outcome) -> Option<&str> {
 
 /// `skills:write`: written, or a review the call WAITS on (ADR 2026-12-02, addendum D8): approved
 /// during the wait, the write happens in this same call and its outcome is the answer.
-async fn write_waiting(call: Call, write_args: WriteArgs) -> Result<Value, IpcError> {
-    let write_args = args_map(&write_args)?;
+async fn write_waiting(call: Call, write_args: WriteArgs) -> Result<Reply, IpcError> {
     // resolved once: a plugin call is spent by the check
     let crate::ipc::Routed {
         chat: handle,
@@ -384,7 +355,7 @@ async fn write_waiting(call: Call, write_args: WriteArgs) -> Result<Value, IpcEr
         other => other?,
     };
     let Some(id) = review_of(&first).map(str::to_string) else {
-        return Ok(json!({ "outcome": first }));
+        return Ok(Reply::Outcome(Box::new(first)));
     };
     // what the call has left after a script it ran: the card waits no longer
     match wait_for_review(&handle, &root, &id, &first.tool, tool_call, budget.left()).await {
@@ -404,7 +375,7 @@ async fn write_waiting(call: Call, write_args: WriteArgs) -> Result<Value, IpcEr
             if review_of(&outcome).is_some() {
                 return Ok(said(false, CHANGED_SINCE_TEXT));
             }
-            Ok(json!({ "outcome": outcome }))
+            Ok(Reply::Outcome(Box::new(outcome)))
         }
         Reviewed::Said { text, ok } => Ok(said(ok, &text)),
         Reviewed::Pending(waiter) => {
@@ -426,7 +397,7 @@ async fn write_waiting(call: Call, write_args: WriteArgs) -> Result<Value, IpcEr
                     Some(late_write_text(&tool, &name, wrote))
                 },
             );
-            Ok(json!({ "outcome": first }))
+            Ok(Reply::Outcome(Box::new(first)))
         }
     }
 }
@@ -446,19 +417,14 @@ struct Asked {
 /// the call's answer when there is nothing to review (a script that failed or changed nothing).
 async fn asked_of(
     call: &Call,
-    args: &Map<String, Value>,
+    args: &WriteArgs,
     handle: &Arc<dyn ChatHandle>,
     budget: &crate::ipc::Budget,
-) -> Result<Result<Arc<Asked>, Value>, IpcError> {
+) -> Result<Result<Arc<Asked>, Reply>, IpcError> {
     let chat_id = handle.id();
     let chat = chat_id.as_str();
-    let tool = args
-        .get("tool")
-        .and_then(Value::as_str)
-        .ok_or_else(|| IpcError::invalid_args("tool is required"))?
-        .to_string();
-    let w = Write::parse(&tool, args).map_err(refused)?;
-    let producer = write::producer_of(&tool, args).map_err(refused)?;
+    let w = Write::parse(args).map_err(refused)?;
+    let producer = write::producer_of(args).map_err(refused)?;
     if matches!(producer, write::Producer::Whole) {
         return Ok(Ok(Arc::new(Asked {
             write: w,
@@ -576,7 +542,7 @@ async fn run_update_script(
     code: String,
     timeout: Duration,
     repeat: Option<String>,
-) -> Result<Result<Arc<Asked>, Value>, IpcError> {
+) -> Result<Result<Arc<Asked>, Reply>, IpcError> {
     // what a skill run stages, by the one rule: a hidden, secret-named or binary file under
     // `scripts/` refuses before any code runs
     let files = {
@@ -676,8 +642,11 @@ fn not_written_after_approval(why: &str) -> String {
 pub(crate) const CHANGED_SINCE_TEXT: &str = "Not written: the skill's files changed since the user approved. Writer asked again in a new review. Don't retry; wait for the user's answer.";
 
 /// A call's answer that is a line, not an outcome (`Reply::Said`).
-fn said(ok: bool, text: &str) -> Value {
-    json!({ "said": { "ok": ok, "text": text } })
+fn said(ok: bool, text: &str) -> Reply {
+    Reply::Said {
+        ok,
+        text: text.to_string(),
+    }
 }
 
 fn write(
@@ -723,10 +692,9 @@ fn write(
 ///
 /// A script that is not approved opens a review the call WAITS on (ADR 2026-12-02, addendum D8):
 /// approved during the wait, the run happens in this same call and its report is the answer.
-async fn run(call: Call, typed: SkillRunArgs) -> Result<Value, IpcError> {
+async fn run(call: Call, typed: SkillRunArgs) -> Result<Reply, IpcError> {
     // a run's time is its skill's, never the call's
-    let map = args_map(&typed)?;
-    let run = RunArgs::parse(&map).map_err(refused)?;
+    let run = RunArgs::parse(&typed).map_err(refused)?;
     let root = call.vault()?.root.clone();
     let host = call.host.clone();
     // resolved once: a plugin call is spent by the check
@@ -750,7 +718,7 @@ pub(crate) async fn run_checked(
     route: crate::ipc::ToolRoute,
     tool_call: Option<String>,
     run: RunArgs,
-) -> Result<Value, IpcError> {
+) -> Result<Reply, IpcError> {
     let app = running()?;
     // the project the run is in: a secret limited to other projects is refused here
     let project = handle.project();
@@ -770,7 +738,7 @@ pub(crate) async fn run_checked(
     // leaves a run that cannot be stopped and an output that has nowhere to go, and the chat is
     // told once
     let mut late: Option<crate::ipc::LateRun> = None;
-    let outcome: Result<Value, IpcError> = async {
+    let outcome: Result<Reply, IpcError> = async {
         let mut decided = match decide(false).await {
             // a call that waited holds this approval and runs it: this one is told so
             Err(e) if e.message == crate::ipc::CARD_HELD_TEXT => return Ok(said(true, &e.message)),
@@ -842,7 +810,7 @@ pub(crate) async fn run_checked(
             }
         }
         match decided {
-            RunDecision::Review(o) => Ok(json!({ "outcome": *o })),
+            RunDecision::Review(o) => Ok(Reply::Outcome(Box::new(*o))),
             RunDecision::Approved(approved) => {
                 // a run approved with no card that may ask "Keep these changes?" needs room for
                 // that card too: without it, it runs after this call and the agent hears it
@@ -982,16 +950,13 @@ async fn late_run_text(
 
 /// What the agent hears about a late run of `skill`, wherever it was decided (`late_run_note`:
 /// one text, nothing for a run that was stopped).
-fn late_ran_text(skill: &str, ran: Result<Value, IpcError>) -> Option<String> {
+fn late_ran_text(skill: &str, ran: Result<Reply, IpcError>) -> Option<String> {
     let what = format!("`{skill}`");
-    match ran.map(|v| reply_of(&v)) {
-        Ok(Ok(reply)) => {
+    match ran {
+        Ok(reply) => {
             let (ok, text) = reply.rendered();
             crate::ipc::late_run_note(&what, Ok((ok, text)))
         }
-        Ok(Err(_)) => Some(format!(
-            "The run of {what} finished in a shape this version does not know."
-        )),
         Err(e) => crate::ipc::late_run_note(&what, Err(e)),
     }
 }
@@ -1022,7 +987,7 @@ async fn execute(
     approved: Approved,
     chat: Option<Arc<dyn crate::ipc::ChatHandle>>,
     deadline: Option<Instant>,
-) -> Result<Value, IpcError> {
+) -> Result<Reply, IpcError> {
     let data = super::keep::DataAsk::of(&approved, &root, deadline);
     let request = crate::pysandbox::Request {
         // the whole staged skill folder from the one read (ADR 2026-12-12-..., addendum
@@ -1118,10 +1083,12 @@ async fn execute(
 /// The answer of a run that happened (`Reply::Ran`): its report capped as every run's
 /// (`app_run::answer`) and the outcome its marker line holds. The one shape, for a skill's run and
 /// for an update's script that failed.
-fn ran_answer(ok: bool, text: &str, outcome: Outcome) -> Value {
-    let mut line = app_run::answer(ok, text);
-    line["outcome"] = json!(outcome);
-    json!({ "ran": line })
+fn ran_answer(ok: bool, text: &str, outcome: Outcome) -> Reply {
+    Reply::Ran {
+        outcome: Box::new(outcome),
+        ok,
+        text: app_run::answer_text(text),
+    }
 }
 
 /// What a run of a skill asks for its secrets: only their values. The approval was the skill's
@@ -1176,7 +1143,7 @@ impl Approver for SkillApprover {
 }
 
 /// What the CLI half reads back.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Reply {
     Outcome(Box<Outcome>),
@@ -1211,35 +1178,8 @@ impl Reply {
 }
 
 pub(crate) fn reply_of(v: &Value) -> Result<Reply, String> {
-    if let Some(said) = v.get("said") {
-        if let (Some(ok), Some(text)) = (
-            said.get("ok").and_then(Value::as_bool),
-            said.get("text").and_then(Value::as_str),
-        ) {
-            return Ok(Reply::Said {
-                ok,
-                text: text.to_string(),
-            });
-        }
-    }
-    if let Some(r) = v.get("ran") {
-        let unknown = || "Writer answered a run in a shape this version does not know".to_string();
-        let outcome = serde_json::from_value(r.get("outcome").cloned().ok_or_else(unknown)?)
-            .map_err(|_| unknown())?;
-        return Ok(Reply::Ran {
-            outcome: Box::new(outcome),
-            ok: r.get("ok").and_then(Value::as_bool).ok_or_else(unknown)?,
-            text: r
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(unknown)?
-                .to_string(),
-        });
-    }
-    v.get("outcome")
-        .and_then(|o| serde_json::from_value(o.clone()).ok())
-        .map(|o| Reply::Outcome(Box::new(o)))
-        .ok_or_else(|| "Writer answered in a shape this version does not know".into())
+    serde_json::from_value(v.clone())
+        .map_err(|_| "Writer answered in a shape this version does not know".into())
 }
 
 /// The store the app wires for the secrets seam; one place for `start` and the commands.
@@ -1250,6 +1190,7 @@ pub(crate) fn secrets_for<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<d
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::json;
 
     /// The app the handlers are wired to in tests that need them to work: one process-wide value,
     /// set once (`wire_for_tests`) and read before the real one, which every test that starts the
@@ -1279,7 +1220,7 @@ pub(crate) mod tests {
         ));
         assert!(reply_of(&json!({})).is_err());
         // the line of a wait that ended without a write or a run (a denial, a stop)
-        match reply_of(&said(false, "denied")).unwrap() {
+        match said(false, "denied") {
             Reply::Said { ok, text } => assert!(!ok && text == "denied"),
             _ => panic!("a line"),
         }
@@ -3094,7 +3035,7 @@ pub(crate) mod tests {
             crate::pysandbox::inputs_digest(&h.vault, files).unwrap()
         }
 
-        fn go(h: &Arc<SkillHost>, mut a: Approved) -> Result<Value, IpcError> {
+        fn go(h: &Arc<SkillHost>, mut a: Approved) -> Result<Reply, IpcError> {
             if a.staged.is_empty() {
                 a.staged = digest_of(h, &a.files);
             }
@@ -3159,7 +3100,7 @@ pub(crate) mod tests {
             let chat: Arc<dyn crate::ipc::ChatHandle> = Arc::new(ResultsChat(h.vault.clone()));
             let mut a = approved("echo hello", &[], false);
             a.staged = digest_of(&h, &[]);
-            let v = tauri::async_runtime::block_on(execute(
+            let reply = tauri::async_runtime::block_on(execute(
                 &host,
                 h.vault.clone(),
                 PathBuf::from("/vault"),
@@ -3168,7 +3109,7 @@ pub(crate) mod tests {
                 None,
             ))
             .unwrap();
-            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+            let Reply::Ran { ok, text, .. } = reply else {
                 panic!("a run");
             };
             assert!(ok && text.contains("hello"), "{text}");
@@ -3185,8 +3126,8 @@ pub(crate) mod tests {
                 "--end".into(),
                 "a b".into(),
             ];
-            let v = go(&h, a).unwrap();
-            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+            let reply = go(&h, a).unwrap();
+            let Reply::Ran { ok, text, .. } = reply else {
                 panic!("a run");
             };
             assert!(
@@ -3198,8 +3139,8 @@ pub(crate) mod tests {
         #[test]
         fn an_offline_skill_runs_in_the_app_and_answers_a_ran_outcome() {
             let h = host(false, true);
-            let v = go(&h, approved("echo hello", &[], false)).unwrap();
-            let Reply::Ran { outcome, ok, text } = reply_of(&v).unwrap() else {
+            let reply = go(&h, approved("echo hello", &[], false)).unwrap();
+            let Reply::Ran { outcome, ok, text } = reply else {
                 panic!("a run");
             };
             assert!(ok && text.contains("hello"), "{text}");
@@ -3229,7 +3170,7 @@ pub(crate) mod tests {
             let h = host(false, true);
             let host: Arc<dyn Host> = h.clone();
             let root = h.vault.clone();
-            let v = tauri::async_runtime::block_on(async {
+            let reply = tauri::async_runtime::block_on(async {
                 tokio::time::timeout(
                     run.timeout,
                     execute(
@@ -3249,7 +3190,7 @@ pub(crate) mod tests {
             })
             .expect("not cut off")
             .unwrap();
-            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+            let Reply::Ran { ok, text, .. } = reply else {
                 panic!("a run");
             };
             assert!(ok && text.contains("late"), "{text}");
@@ -3311,7 +3252,7 @@ pub(crate) mod tests {
             let h = host(false, true);
             let host: Arc<dyn Host> = h.clone();
             let root = h.vault.clone();
-            let v = tauri::async_runtime::block_on(execute(
+            let reply = tauri::async_runtime::block_on(execute(
                 &host,
                 root,
                 PathBuf::from("/vault"),
@@ -3325,7 +3266,7 @@ pub(crate) mod tests {
                 None,
             ))
             .unwrap();
-            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+            let Reply::Ran { ok, text, .. } = reply else {
                 panic!("a run");
             };
             assert!(!ok, "{text}");
@@ -3345,8 +3286,10 @@ pub(crate) mod tests {
             a.files = vec!["data.txt".into()];
             a.staged = digest_of(&h, &a.files);
             // the same bytes: it runs on them
-            let v = go(&h, a.clone()).unwrap();
-            assert!(v.to_string().contains("approved"), "{v}");
+            let Reply::Ran { text, .. } = go(&h, a.clone()).unwrap() else {
+                panic!("a run");
+            };
+            assert!(text.contains("approved"), "{text}");
             // the file changed between the card and the run: nothing executes
             std::fs::write(h.vault.join("data.txt"), "changed").unwrap();
             std::fs::write(h.vault.join("extra.txt"), "new").unwrap();
@@ -3362,12 +3305,13 @@ pub(crate) mod tests {
         #[test]
         fn the_skills_own_secret_is_in_the_run_and_never_in_the_answer() {
             let h = host(true, true);
-            let v = go(
+            let Reply::Ran { text: line, .. } = go(
                 &h,
                 approved("echo \"token=$JIRA_TOKEN\"", &["JIRA_TOKEN"], true),
             )
-            .unwrap();
-            let line = v.to_string();
+            .unwrap() else {
+                panic!("a run");
+            };
             assert!(!line.contains(SENTINEL), "the value never leaves the run");
             assert!(
                 line.contains("[JIRA_TOKEN]"),
@@ -3382,15 +3326,15 @@ pub(crate) mod tests {
             let h = host(false, true);
             let mut a = approved("echo hello", &[], false);
             a.ignored_vault_lines = vec!["Reports/ rw".into()];
-            let v = go(&h, a).unwrap();
-            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+            let reply = go(&h, a).unwrap();
+            let Reply::Ran { ok, text, .. } = reply else {
                 panic!("a run");
             };
             assert!(ok, "{text}");
             assert!(text.contains("`Reports/ rw` was ignored"), "{text}");
             // none declared, none said
-            let v = go(&h, approved("echo hello", &[], false)).unwrap();
-            let Reply::Ran { text, .. } = reply_of(&v).unwrap() else {
+            let reply = go(&h, approved("echo hello", &[], false)).unwrap();
+            let Reply::Ran { text, .. } = reply else {
                 panic!("a run");
             };
             assert!(!text.contains("was ignored"), "{text}");

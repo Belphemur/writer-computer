@@ -22,7 +22,6 @@ use crate::ipc::{
 use crate::pysandbox::chat_tmp_files::{self as files, Read};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::time::Duration;
 
 const FEATURE: Option<&str> = Some("agent");
@@ -159,21 +158,21 @@ fn ask(ctx: &Ctx, args: &Args, tool: &str, keys: &[&str]) -> Result<String, CliE
         Err(CliError::NotRunning) => return Err(CliError::fail("Writer is not running")),
         other => other?,
     };
-    let text = answer["text"].as_str().unwrap_or_default().to_string();
-    if answer["ok"] != json!(true) {
+    let answer: TempReply = serde_json::from_value(answer)
+        .map_err(|_| CliError::fail("Writer answered in a shape this version does not know"))?;
+    let text = answer.text;
+    if !answer.ok {
         return Err(CliError::fail(text));
     }
-    for part in answer["media"].as_array().into_iter().flatten() {
-        let field = |k: &str| part[k].as_str().unwrap_or_default().to_string();
-        ctx.push_media(match part["kind"].as_str() {
-            Some("image") => Media::Image {
-                mime: field("mime"),
-                base64: field("base64"),
-            },
+    for part in answer.media.unwrap_or_default() {
+        let mime = part.mime.unwrap_or_default();
+        let base64 = part.base64.unwrap_or_default();
+        ctx.push_media(match part.kind.as_str() {
+            "image" => Media::Image { mime, base64 },
             _ => Media::Resource {
-                uri: field("uri"),
-                mime: field("mime"),
-                base64: field("base64"),
+                uri: part.uri.unwrap_or_default(),
+                mime,
+                base64,
             },
         });
     }
@@ -228,11 +227,7 @@ impl Rpc for AgentTempRpc {
     }
 
     fn call(&self, call: Call, args: TempArgs) -> BoxFuture<'static, Result<TempReply, IpcError>> {
-        boxed(async move {
-            let value = temp(call, args).await?;
-            serde_json::from_value(value)
-                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
-        })
+        boxed(async move { temp(call, args).await })
     }
 }
 
@@ -266,13 +261,26 @@ const fn binding(tool: &'static str, keys: &'static [&'static str]) -> ToolBindi
 }
 
 /// An answer that is the tool's own refusal: one line, the call failed.
-fn refused(text: impl Into<String>) -> Value {
-    json!({ "ok": false, "text": text.into() })
+fn refused(text: impl Into<String>) -> TempReply {
+    TempReply {
+        ok: false,
+        text: text.into(),
+        media: None,
+    }
+}
+
+/// A successful answer with no media beside its text.
+fn said(text: String) -> TempReply {
+    TempReply {
+        ok: true,
+        text,
+        media: None,
+    }
 }
 
 /// The tool call as the chat it runs as: never an argument. A call that runs as no chat (no live
 /// chat, a key that is not a chat's) is refused by [`Call::chat`] in one line.
-async fn temp(call: Call, args: TempArgs) -> Result<Value, IpcError> {
+async fn temp(call: Call, args: TempArgs) -> Result<TempReply, IpcError> {
     let chat = call.chat()?;
     let tool = args.tool;
     let Some(root) = chat.temp_root() else {
@@ -294,10 +302,10 @@ async fn temp(call: Call, args: TempArgs) -> Result<Value, IpcError> {
     let limit = number("limit", args.limit)?;
     let text = args.text;
     let base64 = args.base64;
-    let work = move || -> Value {
+    let work = move || -> TempReply {
         match tool.as_str() {
             LIST => match files::list(&root, &path) {
-                Ok(listing) => json!({ "ok": true, "text": render_list(&listing) }),
+                Ok(listing) => said(render_list(&listing)),
                 Err(e) => refused(e),
             },
             READ => match files::read(&root, &path, offset, limit) {
@@ -307,7 +315,7 @@ async fn temp(call: Call, args: TempArgs) -> Result<Value, IpcError> {
             WRITE => match bytes_to_write(text.as_deref(), base64.as_deref())
                 .and_then(|bytes| files::write(&root, &path, &bytes))
             {
-                Ok(done) => json!({ "ok": true, "text": render_written(&path, done) }),
+                Ok(done) => said(render_written(&path, done)),
                 Err(e) => refused(e),
             },
             _ => refused("not a tool of the temp storage"),
@@ -406,8 +414,18 @@ fn render_list(listing: &files::Listing) -> String {
 
 /// A file as the tool's answer: its text, or a line about it with the image or bytes beside it
 /// where the route carries them (`media`), else a line that says they are not shown.
-fn render_read(path: &str, read: Read, carries_media: bool) -> Value {
+fn render_read(path: &str, read: Read, carries_media: bool) -> TempReply {
     let name = files::relative(path).unwrap_or_default();
+    let media = |kind: &str, mime: String, bytes: &[u8], uri: Option<String>| TempReply {
+        ok: true,
+        text: format!("{name}: {mime}, {} bytes", bytes.len()),
+        media: Some(vec![TempMedia {
+            kind: kind.into(),
+            mime: Some(mime),
+            base64: Some(encode(bytes)),
+            uri,
+        }]),
+    };
     match read {
         Read::Text(page) => {
             let mut text = page.text;
@@ -427,30 +445,22 @@ fn render_read(path: &str, read: Read, carries_media: bool) -> Value {
                     ),
                 });
             }
-            json!({ "ok": true, "text": text })
+            said(text)
         }
-        Read::Image { mime, bytes } | Read::Binary { mime, bytes } if !carries_media => json!({
-            "ok": true,
-            "text": format!(
+        Read::Image { mime, bytes } | Read::Binary { mime, bytes } if !carries_media => said(
+            format!(
                 "{name}: {mime}, {} bytes: this route carries text only, so the file is not shown; a run_python script can read it from $TMPDIR and print what you need",
                 bytes.len()
             ),
-        }),
-        Read::Image { mime, bytes } => json!({
-            "ok": true,
-            "text": format!("{name}: {mime}, {} bytes", bytes.len()),
-            "media": [{ "kind": "image", "mime": mime, "base64": encode(&bytes) }],
-        }),
-        Read::Binary { mime, bytes } => json!({
-            "ok": true,
-            "text": format!("{name}: {mime}, {} bytes, as a resource", bytes.len()),
-            "media": [{
-                "kind": "resource",
-                "uri": resource_uri(&name),
-                "mime": mime,
-                "base64": encode(&bytes),
-            }],
-        }),
+        ),
+        Read::Image { mime, bytes } => media("image", mime, &bytes, None),
+        Read::Binary { mime, bytes } => {
+            let rendered = format!("{name}: {mime}, {} bytes, as a resource", bytes.len());
+            TempReply {
+                text: rendered,
+                ..media("resource", mime, &bytes, Some(resource_uri(&name)))
+            }
+        }
     }
 }
 
@@ -476,6 +486,7 @@ mod tests {
         Approval, BoxFuture, ChatHandle, Host, InAppCaller, Registry, RunApproval, SecretRow,
     };
     use crate::pysandbox::chat_tmp::{ChatTemp, TMPDIR_NAME};
+    use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -586,10 +597,7 @@ mod tests {
         };
         assert_eq!(page.text.len(), 5);
         let said = render_read("a", Read::Text(page), true);
-        assert!(said["text"]
-            .as_str()
-            .unwrap()
-            .contains("[bytes 10-13 of 100;"));
+        assert!(said.text.contains("[bytes 10-13 of 100;"));
     }
 
     /// Each limit a tool's text names is the constant that enforces it, in the unit the text uses.
@@ -643,15 +651,9 @@ mod tests {
             next,
         };
         let said = render_read("$TMPDIR/a.txt", Read::Text(page(Some(13))), true);
-        assert!(said["text"]
-            .as_str()
-            .unwrap()
-            .contains("next page starts at offset 13"));
+        assert!(said.text.contains("next page starts at offset 13"));
         let said = render_read("a.txt", Read::Text(page(None)), true);
-        assert!(said["text"]
-            .as_str()
-            .unwrap()
-            .contains("the end of the file"));
+        assert!(said.text.contains("the end of the file"));
         // a whole small file is given as it is, with no line of ours
         let whole = files::Page {
             text: "x\n".into(),
@@ -660,17 +662,18 @@ mod tests {
             total: 2,
             next: None,
         };
-        assert_eq!(render_read("a", Read::Text(whole), true)["text"], "x\n");
+        assert_eq!(render_read("a", Read::Text(whole), true).text, "x\n");
         let image = Read::Image {
             mime: "image/png".into(),
             bytes: vec![1, 2, 3],
         };
         let carried = render_read("p.png", image.clone(), true);
-        assert_eq!(carried["media"][0]["kind"], "image");
-        assert_eq!(carried["media"][0]["base64"], "AQID");
+        let media = carried.media.unwrap();
+        assert_eq!(media[0].kind, "image");
+        assert_eq!(media[0].base64.as_deref(), Some("AQID"));
         let degraded = render_read("p.png", image, false);
-        assert!(degraded["media"].is_null());
-        let line = degraded["text"].as_str().unwrap();
+        assert!(degraded.media.is_none());
+        let line = degraded.text;
         assert!(
             line.contains("image/png") && line.contains("3 bytes"),
             "{line}"
@@ -683,8 +686,9 @@ mod tests {
             },
             true,
         );
-        assert_eq!(blob["media"][0]["kind"], "resource");
-        assert_eq!(blob["media"][0]["uri"], "temp:///d.bin");
+        let media = blob.media.unwrap();
+        assert_eq!(media[0].kind, "resource");
+        assert_eq!(media[0].uri.as_deref(), Some("temp:///d.bin"));
     }
 
     #[test]
@@ -1103,7 +1107,7 @@ mod tests {
                 .await
             })
             .unwrap();
-        let listed = raw["text"].as_str().unwrap();
+        let listed = raw.text;
         assert!(
             listed.contains("mine.txt") && !listed.contains("theirs.txt"),
             "{listed}"

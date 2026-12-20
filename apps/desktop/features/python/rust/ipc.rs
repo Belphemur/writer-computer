@@ -122,11 +122,7 @@ impl Rpc for RunOnlineRpc {
         call: Call,
         args: RunOnlineArgs,
     ) -> BoxFuture<'static, Result<RunOnlineReply, IpcError>> {
-        boxed(async move {
-            let value = run_online(call, args).await?;
-            serde_json::from_value(value)
-                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
-        })
+        boxed(async move { run_online(call, args).await })
     }
 }
 
@@ -143,11 +139,7 @@ impl Rpc for ListSecretsRpc {
         call: Call,
         args: ListSecretsArgs,
     ) -> BoxFuture<'static, Result<ListSecretsReply, IpcError>> {
-        boxed(async move {
-            let value = list(call, args).await?;
-            serde_json::from_value(value)
-                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
-        })
+        boxed(async move { list(call, args).await })
     }
 }
 
@@ -160,11 +152,7 @@ impl Rpc for AskUserForSecretRpc {
     }
 
     fn call(&self, call: Call, args: AskArgs) -> BoxFuture<'static, Result<AskReply, IpcError>> {
-        boxed(async move {
-            let value = ask(call, args).await?;
-            serde_json::from_value(value)
-                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
-        })
+        boxed(async move { ask(call, args).await })
     }
 }
 
@@ -292,23 +280,23 @@ fn store_error(_: String) -> IpcError {
 /// `chat` or `session`. The names the agent may use in this chat's project. Names only, never a
 /// value. A tool of the agent: the chat is always told (a chat or a session that is not live, or a
 /// key that is not the chat's, is refused), never guessed from a running turn.
-async fn list(call: Call, _: ListSecretsArgs) -> Result<Value, IpcError> {
+async fn list(call: Call, _: ListSecretsArgs) -> Result<ListSecretsReply, IpcError> {
     let project = call.chat()?.project().to_string_lossy().into_owned();
     let host = call.host.clone();
-    let rows = tokio::task::spawn_blocking(move || {
+    let secrets = tokio::task::spawn_blocking(move || {
         let store = host.secrets().ok_or_else(|| "no store".to_string())?;
         Ok::<_, String>(
             store
                 .names_granted_in(&engine::CONSUMER, Some(project.as_str()))?
                 .into_iter()
-                .map(|name| json!({ "name": name }))
+                .map(|name| SecretName { name })
                 .collect::<Vec<_>>(),
         )
     })
     .await
     .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
     .map_err(store_error)?;
-    Ok(json!({ "secrets": rows }))
+    Ok(ListSecretsReply { secrets })
 }
 
 /// `chat` and `secrets` (a JSON list), or `name`, `reason`, `hint` for one, with `update` for the
@@ -322,7 +310,7 @@ async fn list(call: Call, _: ListSecretsArgs) -> Result<Value, IpcError> {
 /// addendum D8): the answer names the secrets that were updated or added and the ones that were
 /// not. Past the wait's bound it answers `{ "asked": [...] }` alone: the card stays, and the agent
 /// hears the answer with its next message.
-async fn ask(call: Call, args: AskArgs) -> Result<Value, IpcError> {
+async fn ask(call: Call, args: AskArgs) -> Result<AskReply, IpcError> {
     let chat = call.chat()?;
     let asks = super::asks::parse(
         args.secrets.as_deref(),
@@ -374,7 +362,11 @@ async fn ask(call: Call, args: AskArgs) -> Result<Value, IpcError> {
         )
     };
     if asks.is_empty() {
-        return Ok(json!({ "asked": names, "answer": already_text, "ok": true }));
+        return Ok(AskReply {
+            asked: Some(names),
+            answer: Some(already_text),
+            ok: Some(true),
+        });
     }
     let rows: Vec<SecretRow> = asks
         .into_iter()
@@ -397,13 +389,17 @@ async fn ask(call: Call, args: AskArgs) -> Result<Value, IpcError> {
         .ask_secrets(&rows)
         .map_err(|m| IpcError::new(ErrorCode::NotFound, m))?;
     Ok(match waiter.wait(chat.card_wait()).await {
-        Waited::Answered(CardAnswer::Said { text, ok }) => {
-            json!({ "asked": names, "answer": format!("{already_text}{text}"), "ok": ok })
-        }
+        Waited::Answered(CardAnswer::Said { text, ok }) => AskReply {
+            asked: Some(names),
+            answer: Some(format!("{already_text}{text}")),
+            ok: Some(ok),
+        },
         // a request card has no approval: its close is always a line
-        Waited::Answered(CardAnswer::Approved) | Waited::StillWaiting => {
-            json!({ "asked": pending })
-        }
+        Waited::Answered(CardAnswer::Approved) | Waited::StillWaiting => AskReply {
+            asked: Some(pending),
+            answer: None,
+            ok: None,
+        },
     })
 }
 
@@ -556,7 +552,7 @@ impl Approver for AppApprover {
 /// the answer; denied, stopped or ended, the answer says so. Past the wait's bound it answers
 /// [`engine::WAITING`] (nothing was read, nothing ran) and the card stays; the agent then hears
 /// the answer as a note.
-async fn run_online(call: Call, args: RunOnlineArgs) -> Result<Value, IpcError> {
+async fn run_online(call: Call, args: RunOnlineArgs) -> Result<RunOnlineReply, IpcError> {
     let vault = call.vault()?.root.clone();
     let code = args.code;
     if code.trim().is_empty() {
@@ -615,12 +611,17 @@ async fn run_online(call: Call, args: RunOnlineArgs) -> Result<Value, IpcError> 
         secrets: names.clone(),
     };
     if let Some(a) = ask_skill_script(ask).await? {
-        let mut line = answer(a.ok, &a.text);
-        line["found"] = json!(true);
-        return Ok(line);
+        return Ok(RunOnlineReply {
+            ok: Some(a.ok),
+            text: Some(app_run::answer_text(&a.text)),
+            found: Some(true),
+        });
     }
     if skills_only {
-        return Ok(json!({ "found": false }));
+        return Ok(RunOnlineReply {
+            found: Some(false),
+            ..Default::default()
+        });
     }
     // the chat's saved tool results are the run's fixed read-only reach (decided 2026-12-16): a
     // line that names them asks nothing and is no grant (a skill's script above got it as named,
@@ -690,7 +691,7 @@ async fn run_online(call: Call, args: RunOnlineArgs) -> Result<Value, IpcError> 
     // held from the user's approval to the answer: a caller that goes away in between leaves a run
     // that cannot be stopped and an output that has nowhere to go, and the chat is told once
     let mut late: Option<LateRun> = None;
-    let outcome: Result<Value, IpcError> = async {
+    let outcome: Result<RunOnlineReply, IpcError> = async {
         // two passes at most: the first may park on the card, the second runs what was approved. A
         // second park (the files changed between the passes, so it is another call) is not waited for
         for attempt in 0..2 {
@@ -860,7 +861,14 @@ async fn ask_skill_script(ask: SkillScriptAsk) -> Result<Option<SkillScriptAnswe
     })
 }
 
-pub(super) use app_run::answer;
+/// The typed answer of a run: the scrubbed report, capped once (`app_run::answer_text`).
+pub(super) fn answer(ok: bool, text: &str) -> RunOnlineReply {
+    RunOnlineReply {
+        ok: Some(ok),
+        text: Some(app_run::answer_text(text)),
+        found: None,
+    }
+}
 
 /// The longest `request` can take once it starts (`app_run::worst_case`): its timeout, and the
 /// install when it would install anything, a `dependencies` argument or inline PEP 723

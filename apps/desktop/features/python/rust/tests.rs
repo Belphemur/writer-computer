@@ -2745,7 +2745,10 @@ mod secrets {
         assert!(!line.contains(SENTINEL) && !line.contains("sentinel-"));
         // a text full of characters JSON escapes still fits
         let escapes = ipc::answer(true, &"\n".repeat(200_000));
-        assert!(escapes.to_string().len() < crate::ipc::protocol::MAX_MESSAGE_BYTES);
+        assert!(
+            serde_json::to_string(&escapes).unwrap().len()
+                < crate::ipc::protocol::MAX_MESSAGE_BYTES
+        );
     }
 
     /// Stopping the Python feature kills a run's process group: nothing is left running and the
