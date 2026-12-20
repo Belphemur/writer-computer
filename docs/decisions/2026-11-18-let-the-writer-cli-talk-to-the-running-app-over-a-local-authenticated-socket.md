@@ -91,3 +91,5 @@ Chosen option: **A**.
 ## More Information
 
 Related: [writer CLI spec](../../SPECs/writer-cli-spec.md), the CLI ADR, the Excalidraw ADR of the same day, [local logging spec](../../SPECs/local-logging-spec.md).
+
+Addendum 2026-12-20: point 3 (Protocol: newline-delimited JSON) is superseded by [Move the CLI-to-app socket to length-prefixed MessagePack with one typed command framework](2026-12-20-move-the-cli-to-app-socket-to-length-prefixed-messagepack-with-one-typed-command-framework.md) — length-prefixed MessagePack frames (`v = 1` for the new wire) with one typed `Rpc`/`Endpoint` framework per command. The endpoint, token, allowlist, vault confinement, deadlines, panic containment, logging rules and non-goals of this ADR stand.
