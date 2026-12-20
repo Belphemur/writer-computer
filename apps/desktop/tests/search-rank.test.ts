@@ -16,7 +16,7 @@ const DAY = 86_400_000;
 interface Entry {
   path: string;
   opened_days_ago?: number;
-  modified_days_ago?: number;
+  updated_days_ago?: number;
 }
 interface Vector {
   name: string;
@@ -32,7 +32,7 @@ function candidates(entries: Entry[]): Candidate<string>[] {
     path: e.path,
     recency: {
       openedMs: e.opened_days_ago === undefined ? null : NOW - e.opened_days_ago * DAY,
-      mtimeMs: NOW - (e.modified_days_ago ?? 10_000) * DAY,
+      updatedMs: NOW - (e.updated_days_ago ?? 10_000) * DAY,
     },
   }));
 }
@@ -56,10 +56,10 @@ describe("search ranking: extras", () => {
   test("empty query lists opened files first, then newest modified, deterministically", () => {
     const got = rank(
       [
-        { path: "z.md", modified_days_ago: 1 },
-        { path: "b.md", modified_days_ago: 50, opened_days_ago: 2 },
-        { path: "a.md", modified_days_ago: 50, opened_days_ago: 0.5 },
-        { path: "m.md", modified_days_ago: 1 },
+        { path: "z.md", updated_days_ago: 1 },
+        { path: "b.md", updated_days_ago: 50, opened_days_ago: 2 },
+        { path: "a.md", updated_days_ago: 50, opened_days_ago: 0.5 },
+        { path: "m.md", updated_days_ago: 1 },
       ],
       "",
     );
@@ -74,9 +74,9 @@ describe("search ranking: extras", () => {
   });
 
   test("recency boost halves per half-life and is bounded", () => {
-    expect(recencyBoost(NOW, { openedMs: NOW, mtimeMs: NOW })).toBeCloseTo(0.8);
+    expect(recencyBoost(NOW, { openedMs: NOW, updatedMs: NOW })).toBeCloseTo(0.8);
     expect(recencyBoost(NOW, { openedMs: NOW - 3 * DAY })).toBeCloseTo(0.25);
-    expect(recencyBoost(NOW, { mtimeMs: NOW - 400 * DAY })).toBeLessThan(0.001);
+    expect(recencyBoost(NOW, { updatedMs: NOW - 400 * DAY })).toBeLessThan(0.001);
   });
 
   // 3 queries x 6 rankings of up to 10k names: seconds of CPU when the machine is busy.
@@ -111,7 +111,7 @@ describe("search ranking: extras", () => {
 });
 
 describe("title override as a second name", () => {
-  const rec = { openedMs: null, mtimeMs: 0 };
+  const rec = { openedMs: null, updatedMs: 0 };
 
   test("a candidate matches by its file name or its title, never by neither", () => {
     const items = [

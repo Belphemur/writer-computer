@@ -22,7 +22,7 @@ pub mod inline_fields;
 pub mod kinds;
 pub(crate) mod markdown;
 pub mod names;
-mod note;
+pub(crate) mod note;
 pub mod patch;
 pub mod paths;
 mod query;
@@ -43,6 +43,8 @@ mod kinds_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]
+mod stamp_tests;
+#[cfg(test)]
 mod task_rows_tests;
 #[cfg(test)]
 mod tests;
@@ -62,7 +64,7 @@ pub(crate) const NESTED_TAG_NOTES: &[(&str, &str)] = &[
 ];
 
 pub use build::ScanStats;
-pub(crate) use build::{ms, walk_builder_with};
+pub(crate) use build::{ms, now_ms, walk_builder_with};
 pub use fts::{fts_size_bytes, FtsMaintenance, FTS_MAX_BODY_BYTES};
 pub use paths::{cli_app_data_dir, index_db_path, vault_key, INDEX_DIR_ENV, RELEASE_IDENTIFIER};
 pub use query::*;
@@ -142,6 +144,10 @@ pub(crate) struct Shared {
     /// A listing policy for this index only (tests): the process-wide one is shared by every test.
     #[cfg(test)]
     pub(crate) policy_override: Mutex<Option<crate::code_files::Policy>>,
+    /// The time zone a scan reads zone-less `created_at` / `updated_at` values in (tests): `None`
+    /// is the operating system's. The outer option is "set".
+    #[cfg(test)]
+    pub(crate) zone_override: Mutex<Option<Option<crate::local_time::Zone>>>,
 }
 
 impl Shared {
@@ -153,6 +159,25 @@ impl Shared {
             return p;
         }
         crate::code_files::policy()
+    }
+
+    /// The zone a scan or an update reads a zone-less `created_at` / `updated_at` in: the
+    /// operating system's, read once per scan (`None` when it cannot be read: such a value is then
+    /// not a time, the file's own time stands, never UTC).
+    pub fn zone(&self) -> Option<crate::local_time::Zone> {
+        #[cfg(test)]
+        if let Some(z) = *self.zone_override.lock() {
+            return z;
+        }
+        match crate::local_time::Zone::system() {
+            Ok(z) => Some(z),
+            Err(e) => {
+                log::warn!(
+                    "vault index: {e}; created_at and updated_at without a zone use the file times"
+                );
+                None
+            }
+        }
     }
 
     pub fn cancelled(&self) -> bool {
@@ -252,6 +277,8 @@ impl Index {
             fts_disabled: AtomicBool::new(false),
             #[cfg(test)]
             policy_override: Mutex::new(None),
+            #[cfg(test)]
+            zone_override: Mutex::new(None),
         });
         let conn = opened.conn;
         let paths = build::load_path_index(&conn)?;

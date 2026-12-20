@@ -13,6 +13,7 @@ use super::query::{run_view, BaseQueryResult, QueryErrorKind, QueryOptions};
 use super::testkit::*;
 use super::value::{compare_for_sort, ErrorKind, Value};
 use crate::bases::choices::FilterErrorPolicy;
+use crate::local_time::Zone;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -326,7 +327,7 @@ fn explicit_offset_in_date_strings_uses_the_clock_offset() {
     let mut e = Env::new();
     e.clock = FixedClock {
         utc_ms: d("2024-03-15T10:30:00"),
-        offset_minutes: 120,
+        zone: Zone::Fixed(120),
     };
     // now() is local: UTC 10:30 at +02:00 => 12:30
     assert_eq!(e.disp("now()"), "2024-03-15T12:30:00");
@@ -339,6 +340,125 @@ fn explicit_offset_in_date_strings_uses_the_clock_offset() {
         "2024-03-15T10:00:00"
     );
     assert_eq!(e.disp("now().format(\"Z\")"), "+02:00");
+}
+
+#[test]
+fn the_two_instants_of_a_repeated_hour_stay_two_values() {
+    use crate::local_time::fixtures::PARIS;
+    // Paris, 2026-10-25: 03:00 +02:00 falls back to 02:00 +01:00, so 02:30 happens twice
+    let mut e = Env::new();
+    e.clock = FixedClock {
+        utc_ms: d("2026-10-25T12:00:00"),
+        zone: PARIS,
+    };
+    let later = e.ev("date(\"2026-10-25T01:30:00Z\")");
+    let earlier = e.ev("date(\"2026-10-25T00:30:00Z\")");
+    // printed with the offset each was written with, not the one a wall clock alone would read
+    assert_eq!(later.display_in(PARIS), "2026-10-25T02:30:00+01:00");
+    assert_eq!(earlier.display_in(PARIS), "2026-10-25T02:30:00+02:00");
+    assert_eq!(
+        later.to_json_in(PARIS)["value"],
+        "2026-10-25T02:30:00+01:00"
+    );
+    // number() and X / x are the instants
+    let ms_of = |src: &str| match e.ev(src) {
+        Value::Number(n) => n as i64,
+        v => panic!("{v:?}"),
+    };
+    let at = |h: i64, m: i64| {
+        crate::bases::datetime::days_from_civil(2026, 10, 25) * crate::bases::datetime::MS_PER_DAY
+            + h * 3_600_000
+            + m * 60_000
+    };
+    assert_eq!(ms_of("number(date(\"2026-10-25T01:30:00Z\"))"), at(1, 30));
+    assert_eq!(ms_of("number(date(\"2026-10-25T00:30:00Z\"))"), at(0, 30));
+    assert_eq!(
+        e.disp("date(\"2026-10-25T01:30:00Z\").format(\"x\")"),
+        at(1, 30).to_string()
+    );
+    assert_eq!(
+        e.disp("date(\"2026-10-25T01:30:00Z\").format(\"X Z\")"),
+        format!("{} +01:00", at(1, 30) / 1000)
+    );
+    // they are not equal, and they order by instant
+    assert_eq!(
+        e.ev("date(\"2026-10-25T01:30:00Z\") == date(\"2026-10-25T00:30:00Z\")")
+            .display(),
+        "false"
+    );
+    assert_eq!(
+        e.ev("date(\"2026-10-25T01:30:00Z\") > date(\"2026-10-25T00:30:00Z\")")
+            .display(),
+        "true"
+    );
+    assert_eq!(
+        compare_for_sort(&later, &earlier),
+        std::cmp::Ordering::Greater
+    );
+    assert_eq!(
+        e.disp("date(\"2026-10-25T01:30:00Z\") - date(\"2026-10-25T00:30:00Z\")"),
+        "1h"
+    );
+    // a zone-less time of that hour is the earlier instant (the zone's rule)
+    assert_eq!(
+        e.ev("date(\"2026-10-25T02:30:00\")").display_in(PARIS),
+        "2026-10-25T02:30:00+02:00"
+    );
+    // concatenation prints a date like toString(), the offset included
+    assert_eq!(
+        e.disp("\"at \" + date(\"2026-10-25T01:30:00Z\")"),
+        "at 2026-10-25T02:30:00+01:00"
+    );
+}
+
+#[test]
+fn elapsed_time_is_one_rule_that_add_gives_back() {
+    use crate::local_time::fixtures::PARIS;
+    let mut e = Env::new();
+    e.clock = FixedClock {
+        utc_ms: d("2026-10-25T12:00:00"),
+        zone: PARIS,
+    };
+    let eq = |a: &str, b: &str| {
+        let src = format!("date(\"{a}\") + (date(\"{b}\") - date(\"{a}\")) == date(\"{b}\")");
+        (
+            e.disp(&src),
+            e.disp(&format!("date(\"{a}\") + (date(\"{b}\") - date(\"{a}\"))")),
+        )
+    };
+    // offset values on each side of the change, inside the repeated hour, and a zone-less pair (a zone-less value shifts on the wall clock)
+    for (a, b) in [
+        ("2026-10-24T20:00:00+02:00", "2026-10-25T05:00:00+01:00"),
+        ("2026-10-25T05:00:00+01:00", "2026-10-24T20:00:00+02:00"),
+        ("2026-10-25T00:30:00Z", "2026-10-25T01:30:00Z"),
+        ("2026-10-24T10:00:00", "2026-10-25T10:00:00"),
+    ] {
+        let (same, shifted) = eq(a, b);
+        assert_eq!(same, "true", "{a} -> {b}: {shifted}");
+    }
+    // the Range summary is the same rule
+    let two = [
+        e.ev("date(\"2026-10-24T20:00:00+02:00\")"),
+        e.ev("date(\"2026-10-25T05:00:00+01:00\")"),
+    ];
+    assert_eq!(
+        super::query::summarize_builtin("Range", &two, PARIS)
+            .unwrap()
+            .display(),
+        e.disp("date(\"2026-10-25T05:00:00+01:00\") - date(\"2026-10-24T20:00:00+02:00\")")
+    );
+    // now() keeps its instant: in the repeated hour it prints the offset of that instant
+    e.clock = FixedClock {
+        utc_ms: d("2026-10-25T01:30:00"),
+        zone: PARIS,
+    };
+    assert_eq!(e.ev("now()").display_in(PARIS), "2026-10-25T02:30:00+01:00");
+    // a shift by nothing keeps the offset the value was written with
+    assert_eq!(
+        e.ev("date(\"2026-10-25T01:30:00Z\") + \"0h\"")
+            .display_in(PARIS),
+        "2026-10-25T02:30:00+01:00"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1556,7 +1676,8 @@ views:
     assert_eq!(sum("due"), "2024-03-20");
     assert_eq!(sum("status"), "3"); // active, done, planned
     assert_eq!(sum("mood"), "20");
-    assert_eq!(sum("stamp"), "2024-03-01T07:00:00");
+    // a cell prints a time with its offset in the clock's zone (UTC here)
+    assert_eq!(sum("stamp"), "2024-03-01T07:00:00+00:00");
     assert_eq!(sum("weekly"), "4");
     // tags: empty list on one note, missing on many
     let empty: usize = sum("tags").parse().unwrap();
@@ -1568,7 +1689,7 @@ views:
 
 #[test]
 fn builtin_summary_semantics() {
-    use super::query::summarize_builtin as sb;
+    let sb = |name: &str, v: &[Value]| super::query::summarize_builtin(name, v, Zone::UTC);
     let v = |xs: &[f64]| xs.iter().map(|x| n(*x)).collect::<Vec<_>>();
     assert_eq!(sb("Sum", &v(&[1.0, 2.0, 3.5])).unwrap().display(), "6.5");
     assert_eq!(sb("Average", &v(&[1.0, 2.0])).unwrap().display(), "1.5");

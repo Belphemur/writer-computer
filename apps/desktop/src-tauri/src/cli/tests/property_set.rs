@@ -1112,6 +1112,8 @@ fn errors_name_the_problem_not_the_value() {
         code: crate::cli::EXIT_FAIL,
         stdout: String::new(),
         stderr: "writer: SECRET-VALUE\n".into(),
+
+        media: Vec::new(),
     };
     let line = crate::cli::failure_line(Some("property:set"), &out);
     assert!(!line.contains("SECRET"), "{line}");

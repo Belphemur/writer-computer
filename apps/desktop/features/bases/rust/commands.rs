@@ -18,6 +18,7 @@ use crate::error::AppError;
 use crate::index::bases_source::{eval_expression, run_base_view};
 use crate::index::patch::{self, ValueType};
 use crate::index::{FileFilter, Index};
+use crate::local_time::Zone;
 use crate::vault_ops::{self, Confined, VaultOpError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -139,13 +140,20 @@ fn parse_text(text: &str) -> BaseParsed {
     BaseParsed { document, error }
 }
 
+/// The wall clock in the operating system's time zone, read in Rust (never sent by the webview);
+/// an error when the system cannot tell it.
+fn system_clock() -> Result<SystemClock, AppError> {
+    Zone::system()
+        .map(|zone| SystemClock { zone })
+        .map_err(|e| AppError::Io(e.to_string()))
+}
+
 /// Shared by `base_query` and `base_query_text`.
 fn run_query(
     index: &Arc<Index>,
     text: &str,
     view: Option<&str>,
     this: Option<&str>,
-    offset: Option<i32>,
 ) -> Result<BaseQueryResult, AppError> {
     ensure_ready(index)?;
     let doc = match Document::parse(text) {
@@ -156,9 +164,7 @@ fn run_query(
         Some(t) => Some(vault_ops::confine(index.root(), t).map_err(op_err)?.rel),
         None => None,
     };
-    let clock = SystemClock {
-        offset_minutes: offset.unwrap_or(0),
-    };
+    let clock = system_clock()?;
     run_base_view(index, &doc, view, this_rel.as_deref(), &clock).map_err(app_err)
 }
 
@@ -167,7 +173,6 @@ pub async fn base_query<R: Runtime>(
     path: String,
     view: Option<String>,
     this_path: Option<String>,
-    now_offset_minutes: Option<i32>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<BaseQueryResult, AppError> {
@@ -178,13 +183,7 @@ pub async fn base_query<R: Runtime>(
         let text = vault_ops::read_text(&c.abs).map_err(op_err)?;
         // `this` defaults to the base file itself (U15).
         let this = this_path.unwrap_or_else(|| c.rel.clone());
-        run_query(
-            &index,
-            &text,
-            view.as_deref(),
-            Some(&this),
-            now_offset_minutes,
-        )
+        run_query(&index, &text, view.as_deref(), Some(&this))
     })
     .await
 }
@@ -195,19 +194,12 @@ pub async fn base_query_text<R: Runtime>(
     text: String,
     view: Option<String>,
     this_path: Option<String>,
-    now_offset_minutes: Option<i32>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<BaseQueryResult, AppError> {
     blocking(move || {
         let (_, index) = window_index(&app, &webview)?;
-        run_query(
-            &index,
-            &text,
-            view.as_deref(),
-            this_path.as_deref(),
-            now_offset_minutes,
-        )
+        run_query(&index, &text, view.as_deref(), this_path.as_deref())
     })
     .await
 }
@@ -220,7 +212,6 @@ pub async fn base_query_text<R: Runtime>(
 pub async fn base_eval<R: Runtime>(
     expression: String,
     this_path: String,
-    now_offset_minutes: Option<i32>,
     text: Option<String>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -239,9 +230,7 @@ pub async fn base_eval<R: Runtime>(
             }
             None => Vec::new(),
         };
-        let clock = SystemClock {
-            offset_minutes: now_offset_minutes.unwrap_or(0),
-        };
+        let clock = system_clock()?;
         eval_expression(&index, &expression, &formulas, &this, &clock).map_err(app_err)
     })
     .await

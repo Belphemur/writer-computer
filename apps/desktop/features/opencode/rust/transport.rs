@@ -248,6 +248,16 @@ const SKIPPED: &str = "The user skipped this question.";
 /// What a declined request tells the model when the user wrote nothing.
 const DECLINED: &str = "The user declined this request.";
 
+/// How [`TInner::ready`] reconciles the session's model.
+#[derive(Clone, Copy)]
+enum ModelSync<'a> {
+    /// A session just created with the model in its create body: nothing to set.
+    Created,
+    /// A resumed session: the model `GET /api/session/{id}` reported it runs, reconciled with
+    /// Writer's configured model before anything prompts or is announced.
+    Resumed(Option<&'a ModelRef>),
+}
+
 enum Cmd {
     /// A resumed chat: check the session still exists and read back what the stream missed.
     Open {
@@ -312,7 +322,18 @@ struct TState {
     map: Option<MapState>,
     key: u64,
     mode: Option<AgentPermissionMode>,
+    /// The model Writer asks for (`None`: the server's own default).
     model: Option<ModelRef>,
+    /// The model the session is known to run: what `SessionStarted` reports, never a request the
+    /// server did not take.
+    server_model: Option<ModelRef>,
+    /// The session's model is not known to be Writer's choice on this session (a resume before
+    /// it was read or set, or a refused live change): no prompt goes before it is.
+    model_pending: bool,
+    /// A resume whose `ready` failed owes the held ids, the seed or the resync and the pending
+    /// requests: `Some(fresh)` where `fresh` is the transport's first look at the session (seed,
+    /// not resync). The next send that gets past the gates runs it before its prompt.
+    recovery_pending: Option<bool>,
     system_prompt: Option<String>,
     memory: Option<PathBuf>,
     /// What the user allowed for this chat only (`{action, resource}`): Writer answers a matching
@@ -610,15 +631,10 @@ impl Transport for OpencodeTransport {
             st.system_prompt = req.launch.system_prompt.clone();
             st.memory = req.launch.memory_dir.clone();
             st.gate = req.launch.shell_gate.clone();
-            if let Some(m) = s.model.as_deref().and_then(ModelRef::parse) {
-                st.model = Some(ModelRef {
-                    variant: s
-                        .effort
-                        .map(|e| e.as_cli_arg().to_string())
-                        .or(m.variant.clone()),
-                    ..m
-                });
-            }
+            st.model = model_from_config(s.model.as_deref(), s.effort);
+            st.server_model = None;
+            st.model_pending = false;
+            st.recovery_pending = None;
             st.resume = (req.resume && st.session.is_none()).then(|| req.session_id.to_string());
         }
         self.inner.push(req.gen, Message::Started { pid: None });
@@ -788,14 +804,13 @@ impl Transport for OpencodeTransport {
     fn set_model(&self, change: &ModelChange) -> LiveChange {
         {
             let mut st = self.inner.st.lock();
-            if let Some(slug) = change.model.as_deref() {
-                if let Some(m) = ModelRef::parse(slug) {
-                    st.model = Some(m);
-                }
-            }
-            if change.model_changed || change.effort_changed {
+            if change.model_changed || change.model.is_none() {
+                // a blank model ("Agent default") is resolved by the web before a live switch
+                // (spec A22); the transport never picks one itself
+                st.model = model_from_config(change.model.as_deref(), change.effort);
+            } else if change.effort_changed {
                 if let Some(m) = st.model.as_mut() {
-                    m.variant = change.effort.map(|e| e.as_cli_arg().to_string());
+                    m.variant = effort_arg(change.effort);
                 }
             }
         }
@@ -1058,6 +1073,46 @@ impl TInner {
         Some((self.client()?, session))
     }
 
+    /// Makes the session run `wanted`, the model Writer resolved for the chat (spec A22: the
+    /// web resolves a blank model to Writer's first enabled one before a start or live switch;
+    /// Rust never picks a model). `actual` is the model the server reported on the session when
+    /// it was just read; `None` when it is not known (a retry), so the model is set without
+    /// guessing. A model the server refuses is an error that says it could not be applied: the
+    /// session never goes on silently on another.
+    async fn sync_model(
+        &self,
+        client: &Client,
+        session: &str,
+        wanted: &ModelRef,
+        actual: Option<&ModelRef>,
+    ) -> Result<(), ApiError> {
+        if actual.is_none_or(|a| !same_model(a, wanted)) {
+            client
+                .send(
+                    &api::MODEL_SET,
+                    &[("sessionID", session)],
+                    &SetModelBody {
+                        model: wanted.clone(),
+                    },
+                    SHORT,
+                )
+                .await
+                .map_err(|e| match e {
+                    ApiError::Status { .. } => ApiError::Refused(format!(
+                        "The model {} could not be applied to this chat",
+                        wanted.slug()
+                    )),
+                    other => other,
+                })?;
+        }
+        let mut st = self.st.lock();
+        st.server_model = Some(wanted.clone());
+        // a model selected while the request was in flight is not on the session yet: the next
+        // send (or the queued live switch) sets it before any prompt
+        st.model_pending = st.model.as_ref() != Some(wanted);
+        Ok(())
+    }
+
     /// Sets the session's rules and agent of the current mode (no prompt may go before this
     /// worked: Plan must hold from the first prompt, also for a session resumed after a mode
     /// change made while the server was away).
@@ -1092,11 +1147,18 @@ impl TInner {
         Ok(())
     }
 
-    /// The session exists: own it, start its mapper, set its rules, tell the pane. An error means
-    /// the rules are not set or the agents are not Writer's: the caller refuses the turn
-    /// (`rules_pending` stays, so a later send tries again before it prompts, and announces the
+    /// The session exists: own it, start its mapper, set its rules, reconcile its model on a
+    /// resume, tell the pane. An error means the rules are not set, the agents are not Writer's
+    /// or the model could not be applied: the caller refuses the turn (`rules_pending` or
+    /// `model_pending` stays, so a later send tries again before it prompts, and announces the
     /// session then; the agent check is made again too, it is a gate every prompt passes).
-    async fn ready(&self, gen: u64, client: &Client, session: &str) -> Result<(), ApiError> {
+    async fn ready(
+        &self,
+        gen: u64,
+        client: &Client,
+        session: &str,
+        sync: ModelSync<'_>,
+    ) -> Result<(), ApiError> {
         let key = {
             let mut st = self.st.lock();
             st.session = Some(session.to_string());
@@ -1110,7 +1172,29 @@ impl TInner {
             st.key
         };
         self.server.own(key, session);
+        let resumed_actual = match sync {
+            ModelSync::Resumed(actual) => Some(actual),
+            ModelSync::Created => None,
+        };
+        let wanted = {
+            let mut st = self.st.lock();
+            let wanted = st.model.clone();
+            if let Some(actual) = resumed_actual {
+                if wanted.is_some() {
+                    st.model_pending = true;
+                } else {
+                    // nothing configured (e.g. a blank model never resolved by the web): the
+                    // transport does not pick one (spec A22); report the session's own model
+                    st.server_model = actual.cloned();
+                    st.model_pending = false;
+                }
+            }
+            wanted
+        };
         self.apply_mode(client, session).await?;
+        if let (Some(actual), Some(wanted)) = (resumed_actual, wanted) {
+            self.sync_model(client, session, &wanted, actual).await?;
+        }
         self.announce(gen, client, session).await;
         Ok(())
     }
@@ -1332,7 +1416,10 @@ impl TInner {
                 m.set_limits(limits);
             }
             (
-                st.model.as_ref().map(ModelRef::slug),
+                st.server_model
+                    .as_ref()
+                    .or(st.model.as_ref())
+                    .map(ModelRef::slug),
                 st.mode,
                 self.server.connection().map(|c| c.version),
             )
@@ -1377,10 +1464,19 @@ impl TInner {
             return;
         };
         match client.get(&api::SESSION_GET, &[("sessionID", &id)]).await {
-            Ok(_) => {
+            Ok(v) => {
+                let actual = serde_json::from_value::<Data<SessionInfo>>(v)
+                    .ok()
+                    .and_then(|d| d.data.model);
                 let fresh = self.st.lock().map.is_none();
-                if let Err(e) = self.ready(gen, &client, &id).await {
-                    // the session is ours but its rules are not set: nothing is prompted
+                if let Err(e) = self
+                    .ready(gen, &client, &id, ModelSync::Resumed(actual.as_ref()))
+                    .await
+                {
+                    // the session is ours but its rules or model are not set: nothing is prompted
+                    // and what the resume still owes (held ids, seed or resync, pending requests)
+                    // runs on the send that gets past the gates
+                    self.st.lock().recovery_pending = Some(fresh);
                     return self.failed(gen, e, false);
                 }
                 self.read_held(&client, &id).await;
@@ -1461,7 +1557,7 @@ impl TInner {
         let created: Data<SessionInfo> = serde_json::from_value(v)
             .map_err(|_| ApiError::Transport("unreadable reply".into()))?;
         let id = created.data.id;
-        self.ready(gen, client, &id).await?;
+        self.ready(gen, client, &id, ModelSync::Created).await?;
         log::info!(target: "opencode", "opencode: the session is ready after {} ms", began.elapsed().as_millis());
         Ok(id)
     }
@@ -1502,13 +1598,43 @@ impl TInner {
                 Err(e) => return self.refuse(&s, e),
             },
         };
-        // Plan (or any mode) is on the session before the first prompt, or the turn is refused
-        let pending = self.st.lock().rules_pending;
-        if pending {
-            if let Err(e) = self.apply_mode(&client, &session).await {
-                return self.refuse(&s, e);
+        // Plan (or any mode) is on the session before the first prompt, or the turn is refused;
+        // a model a resume could not apply is tried again before any prompt too
+        let (rules_pending, model_pending) = {
+            let st = self.st.lock();
+            (st.rules_pending, st.model_pending)
+        };
+        if rules_pending || model_pending {
+            if rules_pending {
+                if let Err(e) = self.apply_mode(&client, &session).await {
+                    return self.refuse(&s, e);
+                }
+            }
+            if model_pending {
+                let Some(wanted) = self.st.lock().model.clone() else {
+                    return self.refuse(
+                        &s,
+                        ApiError::Refused(
+                            "No model is selected for this chat; choose one to continue".into(),
+                        ),
+                    );
+                };
+                if let Err(e) = self.sync_model(&client, &session, &wanted, None).await {
+                    return self.refuse(&s, e);
+                }
             }
             self.announce(gen, &client, &session).await;
+        }
+        // a resume whose ready failed finishes here, before its prompt: what the server holds,
+        // the history (or the stream's resync) and the requests still waiting
+        let recovery = self.st.lock().recovery_pending.take();
+        if let Some(fresh) = recovery {
+            self.read_held(&client, &session).await;
+            if fresh {
+                self.seed(gen, &client, &session).await;
+            } else {
+                self.resync(gen).await;
+            }
         }
         // the id as of now: an earlier send of this receipt may have been given a fresh one
         let wire = self.wire_id(&s.receipt);
@@ -1719,23 +1845,24 @@ impl TInner {
             // no session yet: the create uses it
             return;
         };
-        let Some(model) = self.st.lock().model.clone() else {
+        let Some(wanted) = self.st.lock().model.clone() else {
+            // a blank model is resolved by the web before a live switch (spec A22): the
+            // transport never picks one, and never keeps the old model silently
+            self.st.lock().model_pending = true;
+            self.push(gen, Message::Refused);
             return;
         };
-        let refused = client
-            .send(
-                &api::MODEL_SET,
-                &[("sessionID", &session)],
-                &SetModelBody { model },
-                SHORT,
-            )
-            .await;
-        if let Err(e) = refused {
+        if let Err(e) = self.sync_model(&client, &session, &wanted, None).await {
             if e.is_down() {
                 return self.gone(gen);
             }
+            // never go on prompting on the old model: the next send retries before it prompts
+            self.st.lock().model_pending = true;
             self.push(gen, Message::Refused);
+            return;
         }
+        // clearing the last pending gate must not lose this generation's one announcement
+        self.announce(gen, &client, &session).await;
     }
 
     async fn mode(&self, gen: u64) {
@@ -2104,6 +2231,31 @@ async fn interrupt(client: &Client, session: &str, resume: bool) -> Result<Value
             SHORT,
         )
         .await
+}
+
+/// The effort as the CLI's own argument string.
+fn effort_arg(effort: Option<Effort>) -> Option<String> {
+    effort.map(|e| e.as_cli_arg().to_string())
+}
+
+/// The model a launch or live switch selects: `provider/model[#variant]`, with an explicit
+/// effort taking precedence over the slug's variant (spec A22).
+pub(super) fn model_from_config(slug: Option<&str>, effort: Option<Effort>) -> Option<ModelRef> {
+    slug.and_then(ModelRef::parse).map(|m| ModelRef {
+        variant: effort_arg(effort).or(m.variant),
+        ..m
+    })
+}
+
+/// Does the model the server reports already run what Writer wants? The server normalises a
+/// model without an effort to its `default` variant, so that counts as no effort.
+pub(super) fn same_model(actual: &ModelRef, wanted: &ModelRef) -> bool {
+    actual.providerID == wanted.providerID
+        && actual.id == wanted.id
+        && match wanted.variant.as_deref() {
+            Some(v) => actual.variant.as_deref() == Some(v),
+            None => actual.variant.as_deref().is_none_or(|v| v == "default"),
+        }
 }
 
 /// `provider/model` -> context window, out of `GET /api/model`.

@@ -251,7 +251,7 @@ mod tests {
 
     /// The registry's own walk: every chat-bound tool of the CLI registry is declared by exactly one
     /// registered command (a new one cannot be forgotten), and the arguments it forwards are
-    /// parameters of the tool.
+    /// parameters or flags of the tool.
     #[test]
     fn every_chat_bound_tool_is_declared_by_a_registered_command_with_its_parameters() {
         let registry = Registry::new(crate::features::ipc_commands());
@@ -273,7 +273,8 @@ mod tests {
             assert!(registry.find(command.name).is_some(), "{}", command.name);
             for key in binding.keys {
                 assert!(
-                    spec.params.iter().any(|p| p.name == *key),
+                    spec.params.iter().any(|p| p.name == *key)
+                        || spec.flags.iter().any(|(f, _)| f == key),
                     "{}: {key}",
                     spec.name
                 );

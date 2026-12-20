@@ -145,3 +145,7 @@ Decision: [ADR](../docs/decisions/2026-11-19-pin-properties-vault-wide-and-show-
 - More than two editable levels, lists of objects, a type per nested key; `writer` CLI commands for property types; the sidebar/tag views do not use types yet (nothing there needs one).
 - A second window sees a type change after its next fetch (30 s cache), not live.
 - No custom date picker beyond the browser's native inputs.
+
+## Amendment 2026-12-18 (note timestamps)
+
+`created_at` and `updated_at` are always `datetime`: they override any recorded or pinned type, and a legacy date-only value fits `datetime` for these two keys without a mismatch. Their rows are read-only in the panel; see [note-timestamps-spec](./note-timestamps-spec.md). The keys match exactly: `Updated_At` is an ordinary property. A `Z` or an offset datetime of any key is a `datetime` value in the index and the panel (one date grammar, `shared/date-vectors.json`). _Amended again 2026-12-18._

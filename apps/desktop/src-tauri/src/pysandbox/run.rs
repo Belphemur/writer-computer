@@ -1,5 +1,6 @@
 //! One run, from the request to the report (module doc in `mod.rs`).
 
+use super::chat_tmp::SecretScan;
 use super::grants::{self, Grant, GrantLine, Resolver};
 use super::policy::{Layer, Policy, Reads, Sandbox, Wrapped};
 use super::stage::{self, Work};
@@ -1202,8 +1203,40 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         )));
     }
 
-    // Built once: every text this run returns, a report or an error, goes through it.
+    // Built once: every text this run returns, a report or an error, goes through it. The secrets'
+    // values become `[NAME]`; the chat's temp folder path, in every spelling, becomes `$TMPDIR`
+    // (ADR 2026-12-18: the agent reaches the folder through its tools and is not given the path).
+    // The path is a redaction, never a secret: the scans for a leaked value skip it.
     let scrub = super::secrets::Scrubber::new(&values.0);
+    let scrub = match &req.chat_tmp {
+        Some(tmp) => scrub.redacting(super::chat_tmp::TMPDIR_NAME, &tmp.spellings()),
+        None => scrub,
+    };
+    // Held until the function returns, which is after the scan of the chat's temp folder for the
+    // value below, so it drops on every path (an error, a panic too): until then the agent's
+    // tools do not read the folder (`TempRoot::secret_run_in_flight`).
+    let secret_run = req
+        .chat_tmp
+        .as_ref()
+        .filter(|_| !scrub.is_empty())
+        .map(|tmp| tmp.begin_secret_run());
+    // The scan of the chat's temp folder for the value (ADR 2026-12-17, "secrets"): a value the run
+    // was given, written there where its other runs and the agent read it with no card of their own,
+    // is removed. From when the script began (set where it does), once, on EVERY way out: a run that
+    // is stopped or fails after its script wrote the value is scanned too, never handed back to
+    // reads unscanned. Nothing to scan before the script began.
+    let scan_since = std::cell::Cell::new(None::<std::time::SystemTime>);
+    let scanned = std::cell::OnceCell::new();
+    let scan_secrets = || -> SecretScan {
+        *scanned.get_or_init(|| match (&req.chat_tmp, scan_since.get()) {
+            (Some(tmp), Some(since)) => {
+                tmp.remove_files_with_secrets(since, scrub.scan_overlap(), &|bytes| {
+                    scrub.contains(bytes)
+                })
+            }
+            _ => SecretScan::default(),
+        })
+    };
     let launch = || -> Result<Report, Error> {
         let (python, mut roots, installed) = match &chosen {
             Toolchain::Uv(uv) => {
@@ -1401,6 +1434,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         let began_at = std::time::SystemTime::now()
             .checked_sub(Duration::from_secs(2))
             .unwrap_or(std::time::UNIX_EPOCH);
+        // only a run given the shared folder and a secret can have written a value there
+        scan_since.set((chat_tmp.is_some() && !scrub.is_empty()).then_some(began_at));
         let unswept = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = exec(
             ctx.spawner,
@@ -1583,7 +1618,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         duration.as_millis()
     );
         let [out, err] = &done.raw;
-        let (stdout, stderr) = if scrub.is_empty() {
+        let (stdout, stderr) = if scrub.is_idle() {
             (done.output.stdout.clone(), done.output.stderr.clone())
         } else {
             (scrub.stream(out), scrub.stream(err))
@@ -1604,16 +1639,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             // a script written for the old `vault/<path>` layout
             (failed && names_vault_prefix(&stderr)).then_some(VAULT_PREFIX_HINT)
         };
-        // a value the run was given, written to the chat's temp folder where its other runs and
-        // its other runs read it with no card of their own: the file goes (ADR 2026-12-17, "secrets")
-        let secret_files = match (&req.chat_tmp, chat_tmp.is_some(), scrub.is_empty()) {
-            (Some(tmp), true, false) => {
-                tmp.remove_files_with_secrets(began_at, scrub.scan_overlap(), &|bytes| {
-                    scrub.contains(bytes)
-                })
-            }
-            _ => Default::default(),
-        };
+        let secret_files = scan_secrets();
         Ok(Report {
             exit: done.output.code,
             timed_out: done.timed_out,
@@ -1640,6 +1666,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                         "{} file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
                         secret_files.removed
                     ));
+                }
+                if secret_files.clear_failed {
+                    notes.push(
+                        "this chat's temp folder could not be fully checked for the secret or cleared, so it is closed to reads for the rest of this chat"
+                            .into(),
+                    );
                 }
                 if secret_files.cleared {
                     notes.push(
@@ -1695,7 +1727,13 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             },
         })
     };
-    launch().map_err(|e| e.scrubbed(&scrub))
+    let outcome = launch();
+    // an error or a stop returns before the scan above: it runs now, and only then the folder reads
+    scan_secrets();
+    if let Some(run) = &secret_run {
+        run.settle();
+    }
+    outcome.map_err(|e| e.scrubbed(&scrub))
 }
 
 #[cfg(test)]

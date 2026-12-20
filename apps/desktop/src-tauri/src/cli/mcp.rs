@@ -41,7 +41,7 @@ pub const NATIVE_ENV: &str = "WRITER_MCP_NATIVE";
 /// The largest message the loop accepts, in bytes (a tool call carrying a whole note fits).
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The most bytes of a tool's text one result carries; the rest is cut with a note.
-const MAX_RESULT_BYTES: usize = 200 * 1024;
+pub(crate) const MAX_RESULT_BYTES: usize = 200 * 1024;
 /// Protocol revisions the server speaks, newest first; a client's request is answered with the
 /// same revision when listed, else the newest.
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -296,6 +296,22 @@ fn text_content(text: String) -> Value {
     json!({ "type": "text", "text": text })
 }
 
+/// A part of the result that is not text, as MCP names it: an `image` content block, or an
+/// embedded `resource` with its bytes as a `blob` (both base64, the protocol's own way to carry
+/// bytes). Only this route can: the route that returns a string (OpenCode's plugin tool, `run_tool`)
+/// shows the handler's text, which says what the part was.
+fn media_content(media: &super::Media) -> Value {
+    match media {
+        super::Media::Image { mime, base64 } => {
+            json!({ "type": "image", "data": base64, "mimeType": mime })
+        }
+        super::Media::Resource { uri, mime, base64 } => json!({
+            "type": "resource",
+            "resource": { "uri": uri, "mimeType": mime, "blob": base64 },
+        }),
+    }
+}
+
 /// What `tools/call` answers: the handler's stdout as text, or an `isError` result with its error
 /// line. A rejected argument is an `isError` result too (the model reads it and retries).
 fn call_result(
@@ -319,6 +335,7 @@ fn call_result(
     if !out.stderr.trim().is_empty() {
         content.push(text_content(capped(out.stderr)));
     }
+    content.extend(out.media.iter().map(media_content));
     json!({ "content": content, "isError": false })
 }
 

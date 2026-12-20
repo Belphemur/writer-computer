@@ -8,6 +8,9 @@ import { useWikiSuggest, WikiLinkButton } from "./property-wikilink";
 import { RelationshipsField } from "./relationships-field";
 import { UrlField } from "./url-field";
 import { isUrlRow } from "@/lib/url-property";
+import { isStampRow } from "@/lib/note-timestamps";
+import { formatStoredDate } from "@/lib/stored-date";
+import { useDateFormat } from "@/hooks/use-date-format";
 import { PropertyEnumSelect } from "./enum-select";
 import type { SearchResult } from "@/types/fs";
 import type { PropertyType } from "@/lib/property-types";
@@ -424,12 +427,28 @@ export function PropertyValue({
   );
 }
 
+/** `created_at` and `updated_at`: Writer's own UTC instants, shown in local time with no editor
+ *  (the stored text is the tooltip). */
+function StampField({ row }: { row: PropertyRow }) {
+  const stored = String(row.value);
+  const format = useDateFormat();
+  return (
+    <span
+      title={stored}
+      className="min-w-0 flex-1 truncate text-[13px] leading-[1.4] text-[var(--text-primary)]"
+    >
+      {formatStoredDate(stored, format)}
+    </span>
+  );
+}
+
 function PropertyField({
   row,
   actions,
   type,
   afterChips,
 }: FieldProps & { type?: PropertyType; afterChips?: ReactNode }) {
+  if (actions.path.length === 0 && isStampRow(row)) return <StampField row={row} />;
   if (
     type === "relationships" &&
     (row.kind === "link" || row.kind === "empty" || (row.kind === "list" && row.editable))

@@ -64,21 +64,11 @@ export async function baseParseText(text: string): Promise<BaseParsedResult> {
 }
 
 export function baseQuery(args: BaseQueryArgs): Promise<BaseQueryResult> {
-  return commands.baseQuery(
-    args.path,
-    args.view ?? null,
-    args.thisPath ?? null,
-    args.nowOffsetMinutes ?? null,
-  );
+  return commands.baseQuery(args.path, args.view ?? null, args.thisPath ?? null);
 }
 
 export function baseQueryText(args: BaseQueryTextArgs): Promise<BaseQueryResult> {
-  return commands.baseQueryText(
-    args.text,
-    args.view ?? null,
-    args.thisPath ?? null,
-    args.nowOffsetMinutes ?? null,
-  );
+  return commands.baseQueryText(args.text, args.view ?? null, args.thisPath ?? null);
 }
 
 export function noteProperties(path: string): Promise<NoteProperties> {
@@ -100,12 +90,7 @@ export function onIndexChanged(handler: (event: IndexChangedEvent) => void): Pro
 
 /** Evaluate one expression with `thisPath` as the current row and `this`. */
 export function baseEval(args: BaseEvalArgs): Promise<Cell> {
-  return commands.baseEval(
-    args.expression,
-    args.thisPath,
-    args.nowOffsetMinutes ?? null,
-    args.text ?? null,
-  );
+  return commands.baseEval(args.expression, args.thisPath, args.text ?? null);
 }
 
 /** Every frontmatter property of the vault, for the property pickers (a core command). */

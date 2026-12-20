@@ -10,6 +10,7 @@ const ipc = vi.hoisted(() => ({
 vi.mock("../src/lib/property-types-ipc", () => ipc);
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
+import stampShared from "../shared/note-stamp.json";
 import { parseProperties, type PropertyRow } from "../src/lib/frontmatter-properties";
 import {
   menuTypes,
@@ -276,4 +277,14 @@ describe("plugin host metadataTypeManager", () => {
     await expect(m.setType("Mood", "fancy")).rejects.toThrow("Unknown property type");
     expect(ipc.propertyTypeSet).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("a stamp key's legacy date (shared/note-stamp.json, twin of property_types::fits_value)", () => {
+  for (const c of stampShared.legacyDateFits) {
+    test(`${c.key}: ${c.value} ${c.fits ? "fits" : "does not fit"} datetime`, () => {
+      const row = rows(`${c.key}: ${c.value}`)[c.key];
+      expect(row.kind).toBe(c.kind);
+      expect(rowFitsType(row, "datetime")).toBe(c.fits);
+    });
+  }
 });

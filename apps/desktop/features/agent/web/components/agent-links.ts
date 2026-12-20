@@ -5,8 +5,10 @@ import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { wikilinkTarget } from "@features/agent/web/lib/markdown";
 import { isExternalHref } from "@/lib/external-url";
 import { watchLinkIcon } from "@/lib/file-icons";
+import { footnoteFragment } from "@/lib/footnotes/html";
 import { fillIconElement } from "@/lib/icon-picker/icon-dom";
 import { LINK_ICON_CLASS } from "@/lib/link-dom";
+import { scrollIntoScroller } from "@/lib/scroll-into";
 import {
   bindLinkActivation,
   linkHandlers,
@@ -56,16 +58,34 @@ export function vaultLineHandlers(relative: string, line: number) {
 
 const SWALLOW: LinkTarget = { kind: "custom", open: () => {} };
 
+/** The target of a footnote anchor (`#fn-N` / `#fnref-N-k`) inside the message that holds it: ids
+ *  repeat from message to message, so the lookup stays inside the anchor's own markdown host. */
+function footnoteTarget(anchor: Element, id: string): HTMLElement | null {
+  const host = anchor.closest("[data-md-host]") ?? anchor.closest(".agent-markdown");
+  return host?.querySelector<HTMLElement>(`#${id}`) ?? null;
+}
+
 /** What an anchor in rendered agent markdown opens: `[[wikilinks]]` resolve through the vault
- *  index, `http(s)`/`mailto` go to the system browser, any other anchor is swallowed so the
- *  webview never navigates. */
+ *  index, `http(s)`/`mailto` go to the system browser, a footnote anchor scrolls inside the chat's
+ *  own scroller, any other anchor is swallowed so the webview never navigates. */
 function markdownLinkTarget(el: Element): LinkTarget | null {
   const anchor = el.closest("a");
   if (!anchor) return null;
   const href = anchor.getAttribute("href");
   const wiki = wikilinkTarget(href);
   if (wiki) return wikiLinkTarget(wiki, getActiveFilePath);
-  return isExternalHref(href) ? { kind: "url", href } : SWALLOW;
+  if (isExternalHref(href)) return { kind: "url", href };
+  const footnote = footnoteFragment(href);
+  if (footnote) {
+    return {
+      kind: "custom",
+      open: () => {
+        const target = footnoteTarget(anchor, footnote);
+        if (target) scrollIntoScroller(target, { block: "center" });
+      },
+    };
+  }
+  return SWALLOW;
 }
 
 /** The icon of the note each `[[wikilink]]` anchor inside `el` points to (`lib/file-icons.ts`),

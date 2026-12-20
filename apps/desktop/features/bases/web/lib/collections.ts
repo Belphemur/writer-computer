@@ -4,6 +4,7 @@
 import { isWikiLink, parseWikiLinkValue } from "@/lib/wiki-links";
 import { groupKey, groupLabel } from "./grid";
 import type { BaseQueryResult, BaseView, CellValue } from "./types";
+import type { DateFormatOptions } from "@/lib/stored-date";
 
 // ---------------------------------------------------------------------------
 // Sections
@@ -18,7 +19,10 @@ export interface Section {
 }
 
 /** The groups of a result as sections. Throws when the ranges do not tile `rows` (a backend bug). */
-export function sectionsOf(result: Pick<BaseQueryResult, "rows" | "groups">): Section[] {
+export function sectionsOf(
+  result: Pick<BaseQueryResult, "rows" | "groups">,
+  format: DateFormatOptions = {},
+): Section[] {
   const { rows, groups } = result;
   if (!groups) return [{ key: null, label: null, start: 0, len: rows.length }];
   let expected = 0;
@@ -28,7 +32,7 @@ export function sectionsOf(result: Pick<BaseQueryResult, "rows" | "groups">): Se
         `Invalid group range ${g.start}+${g.len} for ${rows.length} rows (group ${i})`,
       );
     expected = g.start + g.len;
-    return { key: groupKey(g), label: groupLabel(g), start: g.start, len: g.len };
+    return { key: groupKey(g), label: groupLabel(g, format), start: g.start, len: g.len };
   });
   if (expected !== rows.length) throw new Error(`Groups cover ${expected} of ${rows.length} rows`);
   return sections;

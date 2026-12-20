@@ -37,6 +37,8 @@ A sub-agent has no memory of the conversation, so the brief carries everything:
 - **Tests expected** and the validation commands, plus the list of known flaky tests.
 - **The report**: files, design choices (which principle won where), deviations, what only a real window can verify, open questions.
 
+The lead applies `.agents/skills/engineering-philosophy/SKILL.md` too, not only the sub-agents: when deciding a design, when reading a report (a report that does not say it read the skill, or that adds a second copy of a rule, goes back), and when choosing what a fix pass covers. With one review round per lane, a DRY or SOLID finding of that review is fixed before landing, never moved to `TODOS.md`.
+
 ## Running several at once
 
 - Independent lanes run in parallel. Overlapping lanes either share one agent (send it the follow-up) or get separate worktrees (`git worktree add -b <lane> .claude/worktrees/<lane> <base>`, then its own `pnpm install --offline --frozen-lockfile`; see [worktrees.md](./worktrees.md)).

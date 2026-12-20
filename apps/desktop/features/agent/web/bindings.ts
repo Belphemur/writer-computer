@@ -1276,6 +1276,11 @@ export type SecretRow = {
 	hint?: string | null,
 	/**  A secret of this name is already stored: the row offers to grant or replace it. */
 	exists: boolean,
+	/**
+	 *  The agent asks to replace the value of a secret it is already granted in this chat's
+	 *  project: the row offers Replace… only (no Grant), and the answer says "updated".
+	 */
+	update: boolean,
 };
 
 /**

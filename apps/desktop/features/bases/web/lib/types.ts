@@ -131,8 +131,6 @@ export interface BaseQueryArgs {
   view?: string;
   /** The `this` file (the base itself when opened in a tab). */
   thisPath?: string;
-  /** Minutes east of UTC of the viewer's clock, for `today()` / `now()`. */
-  nowOffsetMinutes?: number;
 }
 
 export interface BaseQueryTextArgs extends Omit<BaseQueryArgs, "path"> {
@@ -177,7 +175,6 @@ export interface BaseEvalArgs {
   expression: string;
   /** The `this` file (and current row). */
   thisPath: string;
-  nowOffsetMinutes?: number;
   /** `.base` source whose `formulas` the expression may reference. */
   text?: string;
 }

@@ -19,6 +19,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { IconSvgElement } from "@hugeicons/react";
 import { type PropertyKind, type PropertyRow } from "./frontmatter-properties";
+import { isStampKey } from "./note-timestamps";
 import { isUrlRow } from "./url-property";
 import { isUrl } from "./url-value";
 import { isWikiLink } from "./wiki-links";
@@ -222,6 +223,8 @@ const FITS: Record<PropertyType, readonly PropertyKind[]> = {
  *  the panel cannot interpret (an alias) fits none. */
 export function rowFitsType(row: PropertyRow, type: PropertyType): boolean {
   if (row.kind === "empty") return true;
+  // Writer's own timestamps are datetimes, a legacy date alone included (spec rule 1)
+  if (type === "datetime" && row.kind === "date" && isStampKey(row.key)) return true;
   if (type === "relationships" && row.kind === "list") return row.items.every(isWikiLink);
   if (type === "url") {
     if (row.kind === "list") return row.items.every(isUrl);

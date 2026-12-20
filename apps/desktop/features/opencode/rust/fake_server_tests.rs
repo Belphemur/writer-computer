@@ -49,6 +49,8 @@ pub(super) struct Shared {
     /// Permission ids that are gone (a reject settled them): replying is a 404.
     pub gone: Mutex<HashSet<String>>,
     pub messages: Mutex<Value>,
+    /// The model `GET /api/session/{id}` reports (`Session.Info.model`); `POST .../model` updates it.
+    pub session_model: Mutex<Option<Value>>,
     /// The sessions `GET /api/session/active` lists (a turn is running in each).
     pub active: Mutex<Vec<String>>,
     /// Path fragments whose answer is held for this long.
@@ -339,8 +341,16 @@ fn default_route(req: &Req, s: &Arc<Shared>) -> (u16, Value) {
             if s.unknown_session.load(Ordering::SeqCst) {
                 (404, recorded("session-get-404"))
             } else {
-                (200, json!({"data": {"id": id}}))
+                let mut data = json!({"id": id});
+                if let Some(m) = s.session_model.lock().clone() {
+                    data["model"] = m;
+                }
+                (200, json!({"data": data}))
             }
+        }
+        ("POST", ["api", "session", _, "model"]) => {
+            *s.session_model.lock() = Some(req.body["model"].clone());
+            (204, Value::Null)
         }
         ("POST", ["api", "session", _, "prompt"]) => {
             let id = req.body["id"].as_str().unwrap_or("").to_string();
@@ -565,6 +575,8 @@ pub(super) struct FakeLauncher {
     pub unknown_session: AtomicBool,
     /// The message list the next process serves.
     pub messages: Mutex<Option<Value>>,
+    /// The model `GET /api/session/{id}` reports of the next process.
+    pub session_model: Mutex<Option<Value>>,
     /// The `GET /api/mcp` answer of the next process, when a test needs a fixed one.
     pub mcp_reply: Mutex<Option<Value>>,
     /// The `GET /api/config` answer of the next process: the user's config documents.
@@ -610,6 +622,7 @@ impl Launcher for FakeLauncher {
         if let Some(m) = self.messages.lock().clone() {
             *server.shared.messages.lock() = m;
         }
+        *server.shared.session_model.lock() = self.session_model.lock().clone();
         *server.shared.delays.lock() = self.delays.lock().clone();
         *server.shared.mcp_reply.lock() = self.mcp_reply.lock().clone();
         *server.shared.config_reply.lock() = self.config_reply.lock().clone();

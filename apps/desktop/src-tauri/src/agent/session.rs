@@ -1323,6 +1323,19 @@ impl AgentSessions {
             .map_err(Rejected)
     }
 
+    /// The name of an open row "Grant" may answer (not an update row: that is already granted).
+    pub fn grantable_secret_row(
+        &self,
+        label: &str,
+        chat_id: &str,
+        request_id: &str,
+        name: &str,
+    ) -> Result<String, Rejected> {
+        self.get(label, chat_id)?
+            .grantable_secret_row(request_id, name)
+            .map_err(Rejected)
+    }
+
     /// The project folder (canonical) a chat works in: what a secret granted from its card is
     /// limited to.
     pub fn project_of(&self, label: &str, chat_id: &str) -> Result<PathBuf, Rejected> {

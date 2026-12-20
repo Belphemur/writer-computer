@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { PropertyEnumSelect } from "@/components/editor-area/enum-select";
 import { typeKey } from "@/lib/property-types";
+import { storedToInputValue } from "@/lib/stored-date";
 import { usePropertyTypesStore } from "@/stores/property-types-store";
 import { rawToEditText, rawToListItems, type EditKind } from "../lib/cells";
 
@@ -27,9 +28,7 @@ function inputTypeOf(kind: EditKind): string {
 /** Initial text of a single-line editor; native date inputs need `YYYY-MM-DD[THH:mm]`. */
 function initialText(kind: EditKind, raw: unknown): string {
   const text = rawToEditText(kind, raw);
-  if (kind === "date") return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : "";
-  if (kind === "datetime")
-    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text) ? text.slice(0, 16) : "";
+  if (kind === "date" || kind === "datetime") return storedToInputValue(text, kind) ?? "";
   return text;
 }
 

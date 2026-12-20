@@ -18,6 +18,7 @@ use super::interp::{Dialect, FormulaSet, Interp, Scope};
 use super::lexer::ParseError;
 use super::parser;
 use super::value::{compare_for_sort, ErrorKind, ErrorValue, Value};
+use crate::local_time::Zone;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -113,12 +114,18 @@ fn doc_dialect(doc: &Document) -> Dialect {
 pub struct Cell {
     pub value: Value,
     pub display: String,
+    /// The zone a date with a time prints its offset in (`display` and the JSON form).
+    pub zone: Zone,
 }
 
 impl Cell {
-    pub fn new(value: Value) -> Cell {
-        let display = value.display();
-        Cell { value, display }
+    pub fn new(value: Value, zone: Zone) -> Cell {
+        let display = value.display_in(zone);
+        Cell {
+            value,
+            display,
+            zone,
+        }
     }
 }
 
@@ -132,7 +139,7 @@ impl specta::Type for Cell {
 
 impl Serialize for Cell {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let j = self.value.to_json();
+        let j = self.value.to_json_in(self.zone);
         let mut m = s.serialize_map(None)?;
         if let serde_json::Value::Object(o) = &j {
             for (k, v) in o {
@@ -835,7 +842,7 @@ fn execute(
         for (ci, (_, pid)) in cols.iter().enumerate() {
             let v = m.interp.eval_property(pid);
             col_values[ci].push(v.clone());
-            cells.push(Cell::new(v));
+            cells.push(Cell::new(v, clock.zone()));
         }
         result.rows.push(Row {
             path: m.path.clone(),
@@ -851,12 +858,10 @@ fn execute(
             .enumerate()
             .map(|(ci, (c, _))| {
                 c.summary.as_ref().map(|name| {
-                    Cell::new(summarize(
-                        name,
-                        &col_values[ci][start..start + len],
-                        &customs,
-                        clock,
-                    ))
+                    Cell::new(
+                        summarize(name, &col_values[ci][start..start + len], &customs, clock),
+                        clock.zone(),
+                    )
                 })
             })
             .collect()
@@ -867,7 +872,7 @@ fn execute(
             group_spans
                 .into_iter()
                 .map(|(key, start, len)| Group {
-                    key: Cell::new(key),
+                    key: Cell::new(key, clock.zone()),
                     start,
                     len,
                     summaries: summarize_range(start, len),
@@ -1028,7 +1033,7 @@ fn dates_of(values: &[Value]) -> Vec<super::value::DateValue> {
 }
 
 /// Compute summary `name` over a column's values.
-pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
+pub fn summarize_builtin(name: &str, values: &[Value], zone: Zone) -> Option<Value> {
     let name = canonical_builtin(name)?;
     let nums = numbers_of(values);
     let num = |f: fn(&[f64]) -> f64| -> Value {
@@ -1064,9 +1069,12 @@ pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
                 Value::Number(max - min)
             } else {
                 let d = dates_of(values);
-                match (d.iter().map(|x| x.ms).min(), d.iter().map(|x| x.ms).max()) {
+                match (
+                    d.iter().min_by(|a, b| a.order(b)),
+                    d.iter().max_by(|a, b| a.order(b)),
+                ) {
                     (Some(a), Some(b)) => Value::Duration(
-                        super::datetime::DurationValue::from_millis(b.saturating_sub(a)),
+                        super::datetime::DurationValue::from_millis(b.elapsed_since(a, zone)),
                     ),
                     _ => Value::Null,
                 }
@@ -1075,9 +1083,9 @@ pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
         "Earliest" | "Latest" => {
             let d = dates_of(values);
             let pick = if name == "Earliest" {
-                d.iter().min_by_key(|x| x.ms)
+                d.iter().min_by(|a, b| a.order(b))
             } else {
-                d.iter().max_by_key(|x| x.ms)
+                d.iter().max_by(|a, b| a.order(b))
             };
             pick.map(|x| Value::Date(*x)).unwrap_or(Value::Null)
         }
@@ -1110,7 +1118,7 @@ pub fn summarize_builtin(name: &str, values: &[Value]) -> Option<Value> {
 }
 
 fn summarize(name: &str, values: &[Value], customs: &CustomSummaries, clock: &dyn Clock) -> Value {
-    if let Some(v) = summarize_builtin(name, values) {
+    if let Some(v) = summarize_builtin(name, values, clock.zone()) {
         return v;
     }
     let Some((_, def)) = customs.defs.iter().find(|(n, _)| n == name) else {
@@ -1445,7 +1453,7 @@ fn group_rows<'a>(
             line: None,
             cells: cols
                 .iter()
-                .map(|(_, pid)| Cell::new(it.eval_property(pid)))
+                .map(|(_, pid)| Cell::new(it.eval_property(pid), it.zone()))
                 .collect(),
         })
         .collect();

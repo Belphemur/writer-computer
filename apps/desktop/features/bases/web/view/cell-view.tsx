@@ -5,9 +5,11 @@ import { UrlChip } from "@/components/url-chip";
 import { linkHandlers } from "@/lib/link-activation";
 import { typeKey } from "@/lib/property-types";
 import { usePropertyTypesStore } from "@/stores/property-types-store";
-import { itemText, notePropertyName, propertyNamespace } from "../lib/cells";
+import { cellShownText, itemText, notePropertyName, propertyNamespace } from "../lib/cells";
 import type { Cell, CellValue } from "../lib/types";
 import type { ViewActions } from "../lib/view-registry";
+import { useDateFormat } from "@/hooks/use-date-format";
+import type { DateFormatOptions } from "@/lib/stored-date";
 
 /** What opening a link or file cell does; the one shape every view takes (`ViewActions`). */
 export type CellActions = ViewActions;
@@ -113,7 +115,15 @@ function useIsUrlColumn(columnKey: string): boolean {
   );
 }
 
-function ListItem({ item, actions }: { item: CellValue; actions: CellActions }) {
+function ListItem({
+  item,
+  actions,
+  format,
+}: {
+  item: CellValue;
+  actions: CellActions;
+  format: DateFormatOptions;
+}) {
   if (item.type === "link") {
     return (
       <Chip>
@@ -135,7 +145,7 @@ function ListItem({ item, actions }: { item: CellValue; actions: CellActions }) 
       </Chip>
     );
   }
-  return <Chip>{itemText(item)}</Chip>;
+  return <Chip>{itemText(item, format)}</Chip>;
 }
 
 interface Props {
@@ -151,6 +161,7 @@ interface Props {
 
 /** Display renderer of one cell. Never injects raw HTML: `html` values show their text. */
 export function CellView({ cell, columnKey, rowPath, readOnlyReason, actions, onToggle }: Props) {
+  const format = useDateFormat();
   const isUrl = useIsUrlColumn(columnKey);
   if (isUrl && isUrlCell(cell)) return <UrlCell cell={cell} />;
   switch (cell.type) {
@@ -195,12 +206,14 @@ export function CellView({ cell, columnKey, rowPath, readOnlyReason, actions, on
       return (
         <span className="flex min-w-0 items-center gap-1 overflow-hidden">
           {cell.value.map((item, i) => (
-            <ListItem key={i} item={item} actions={actions} />
+            <ListItem key={i} item={item} actions={actions} format={format} />
           ))}
         </span>
       );
     case "number":
       return <span className="truncate tabular-nums">{cell.display}</span>;
+    case "date":
+      return <span className="truncate">{cellShownText(cell, format)}</span>;
     default:
       if (columnKey === "file.name")
         return (

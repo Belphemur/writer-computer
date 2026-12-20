@@ -59,12 +59,16 @@ pub enum CardNote {
     /// The call that asked for a run ended after the user approved it (its caller went away; a
     /// running sandbox cannot be stopped): the run may have gone on and its output was lost.
     RunLost,
-    /// A request card for secrets closed (ADR 2026-12-02, addendum of 2026-12-03): the names that
-    /// were stored (or an existing secret granted) and the ones that were not, in the card's
-    /// order. `muted`: the user also asked not to be asked again in this chat.
+    /// A request card for secrets closed (ADR 2026-12-02, addendum of 2026-12-03; ADR
+    /// 2026-12-13 dated note on update requests): the names that were added (stored, or an
+    /// existing secret granted), the ones updated (a stored value replaced on an update
+    /// request), and the ones that were neither, in the card's order. `muted`: the user also
+    /// asked not to be asked again in this chat.
     Secrets {
         added: Vec<String>,
+        updated: Vec<String>,
         not_added: Vec<String>,
+        not_updated: Vec<String>,
         muted: bool,
     },
 }
@@ -79,22 +83,59 @@ pub fn quoted<S: AsRef<str>>(names: &[S]) -> String {
         .join(", ")
 }
 
-/// "The user added `A`, `B`." / "The user added `A`; `B` was not added." / "The user did not add
-/// `A`."; a muted card ends with what that means.
-fn secrets_text(added: &[String], not_added: &[String], muted: bool) -> String {
-    let mut out = match (added.is_empty(), not_added.is_empty()) {
+/// "The user added `A`, `B`." / "The user updated `A`." / "The user added `A` and updated `B`." /
+/// "The user added `A`; `B` was not added." / "The user did not add `A`."; any refusal tells the
+/// agent not to retry; a muted card ends with what that means.
+fn secrets_text(
+    added: &[String],
+    updated: &[String],
+    not_added: &[String],
+    not_updated: &[String],
+    muted: bool,
+) -> String {
+    let was_were = |names: &[String]| if names.len() == 1 { "was" } else { "were" };
+    let mut out = match (added.is_empty(), updated.is_empty()) {
         (false, true) => format!("The user added {}.", quoted(added)),
+        (true, false) => format!("The user updated {}.", quoted(updated)),
         (false, false) => format!(
-            "The user added {}; {} {} not added.",
+            "The user added {} and updated {}.",
             quoted(added),
-            quoted(not_added),
-            if not_added.len() == 1 { "was" } else { "were" }
+            quoted(updated)
         ),
-        _ => format!("The user did not add {}.", quoted(not_added)),
+        (true, true) if !not_added.is_empty() && !not_updated.is_empty() => format!(
+            "The user did not add {} or update {}.",
+            quoted(not_added),
+            quoted(not_updated)
+        ),
+        (true, true) if !not_added.is_empty() => {
+            format!("The user did not add {}.", quoted(not_added))
+        }
+        (true, true) => format!("The user did not update {}.", quoted(not_updated)),
     };
+    if !added.is_empty() || !updated.is_empty() {
+        if !not_added.is_empty() {
+            out.pop();
+            out.push_str(&format!(
+                "; {} {} not added.",
+                quoted(not_added),
+                was_were(not_added)
+            ));
+        }
+        if !not_updated.is_empty() {
+            out.pop();
+            out.push_str(&format!(
+                "; {} {} not updated.",
+                quoted(not_updated),
+                was_were(not_updated)
+            ));
+        }
+    }
     if muted {
         out.pop();
         out.push_str(" and asked not to be asked for secrets in this chat.");
+    }
+    if !not_updated.is_empty() || !not_added.is_empty() {
+        out.push_str(" Don't retry; ask the user what they want instead.");
     }
     out
 }
@@ -186,9 +227,11 @@ impl CardNote {
             CardNote::RunLost => "Your call ended after the user approved its run, so the run was stopped with it and wrote nothing to the vault.".into(),
             CardNote::Secrets {
                 added,
+                updated,
                 not_added,
+                not_updated,
                 muted,
-            } => secrets_text(added, not_added, *muted),
+            } => secrets_text(added, updated, not_added, not_updated, *muted),
         }
     }
 }
@@ -270,7 +313,9 @@ mod tests {
         let secrets = |added: &[&str], not_added: &[&str], muted| {
             CardNote::Secrets {
                 added: names(added),
+                updated: vec![],
                 not_added: names(not_added),
+                not_updated: vec![],
                 muted,
             }
             .text()
@@ -285,21 +330,75 @@ mod tests {
             "{line}"
         );
         assert!(
-            secrets(&["A"], &["B"], false) == "The user added `A`; `B` was not added.",
+            secrets(&["A"], &["B"], false)
+                == "The user added `A`; `B` was not added. Don't retry; ask the user what they want instead.",
             "{line}"
         );
         assert!(
-            secrets(&["A"], &["B", "C"], false) == "The user added `A`; `B`, `C` were not added.",
+            secrets(&["A"], &["B", "C"], false)
+                == "The user added `A`; `B`, `C` were not added. Don't retry; ask the user what they want instead.",
             "{line}"
         );
         assert!(
-            secrets(&[], &["K"], false) == "The user did not add `K`.",
+            secrets(&[], &["K"], false)
+                == "The user did not add `K`. Don't retry; ask the user what they want instead.",
             "{line}"
         );
         assert!(
             secrets(&[], &["K"], true)
-                == "The user did not add `K` and asked not to be asked for secrets in this chat.",
+                == "The user did not add `K` and asked not to be asked for secrets in this chat. Don't retry; ask the user what they want instead.",
             "{line}"
         );
+        // update requests: an update the user made or didn't, and the plain "don't retry"
+        let update =
+            |added: &[&str], updated: &[&str], not_added: &[&str], not_updated: &[&str], muted| {
+                CardNote::Secrets {
+                    added: names(added),
+                    updated: names(updated),
+                    not_added: names(not_added),
+                    not_updated: names(not_updated),
+                    muted,
+                }
+                .text()
+            };
+        assert_eq!(
+            update(&[], &["K"], &[], &[], false),
+            "The user updated `K`."
+        );
+        assert_eq!(
+            update(&[], &["A", "B"], &[], &[], false),
+            "The user updated `A`, `B`."
+        );
+        assert_eq!(
+            update(&["A"], &["B"], &[], &[], false),
+            "The user added `A` and updated `B`."
+        );
+        assert_eq!(
+            update(&[], &["A"], &[], &["B"], false),
+            "The user updated `A`; `B` was not updated. Don't retry; ask the user what they want instead."
+        );
+        assert_eq!(
+            update(&[], &[], &["B"], &["C"], false),
+            "The user did not add `B` or update `C`. Don't retry; ask the user what they want instead."
+        );
+        assert_eq!(
+            update(&[], &[], &["K"], &[], true),
+            "The user did not add `K` and asked not to be asked for secrets in this chat. Don't retry; ask the user what they want instead."
+        );
+        // a mixed card whose update succeeds and whose add row is declined also tells not to retry
+        assert_eq!(
+            update(&["A"], &["B"], &["C"], &[], false),
+            "The user added `A` and updated `B`; `C` was not added. Don't retry; ask the user what they want instead."
+        );
+        assert_eq!(
+            update(&[], &[], &[], &["K"], false),
+            "The user did not update `K`. Don't retry; ask the user what they want instead."
+        );
+        assert_eq!(
+            update(&[], &[], &[], &["K"], true),
+            "The user did not update `K` and asked not to be asked for secrets in this chat. Don't retry; ask the user what they want instead."
+        );
+        // never a value, whichever wording is picked
+        assert!(!update(&["A"], &["B"], &["C"], &["D"], false).contains("value"));
     }
 }

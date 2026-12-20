@@ -11,6 +11,7 @@ use super::functions;
 use super::lexer::ParseError;
 use super::parser;
 use super::value::{DateValue, ErrorKind, ErrorValue, FileValue, LinkValue, RegexpValue, Value};
+use crate::local_time::Zone;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -153,8 +154,9 @@ impl<'a> Interp<'a> {
         (r >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    pub fn offset(&self) -> i32 {
-        self.clock.utc_offset_minutes()
+    /// The local time zone of this evaluation.
+    pub fn zone(&self) -> Zone {
+        self.clock.zone()
     }
 
     /// Parse and evaluate; a syntax error becomes an error value.
@@ -588,7 +590,7 @@ impl<'a> Interp<'a> {
                 if let Value::Error(_) = b {
                     return b;
                 }
-                apply_binary(op, a, b)
+                apply_binary(op, a, b, self.zone())
             }
         }
     }
@@ -645,9 +647,30 @@ fn has_time_after(ms: i64, was_time: bool) -> bool {
     was_time || ms.rem_euclid(datetime::MS_PER_DAY) != 0
 }
 
-fn shift_date(d: &DateValue, dur: &DurationValue) -> Value {
-    match dur.add_to(d.ms) {
-        Some(ms) => Value::date(ms, has_time_after(ms, d.has_time)),
+/// `d` moved by `dur`. A zone-less date shifts on the wall clock. A date with an instant keeps
+/// it: the months move on the wall clock under the offset it was written with, the milliseconds
+/// on the instant.
+fn shift_date(d: &DateValue, dur: &DurationValue, zone: Zone) -> Value {
+    let Some(utc) = d.utc_ms else {
+        return match dur.add_to(d.ms) {
+            Some(ms) => Value::date(ms, has_time_after(ms, d.has_time)),
+            None => Value::err(ErrorKind::Runtime, "date out of range"),
+        };
+    };
+    let offset = d.ms - utc;
+    let months_only = DurationValue {
+        months: dur.months,
+        millis: 0,
+    };
+    let shifted = months_only
+        .add_to(d.ms)
+        .and_then(|wall| (wall - offset).checked_add(dur.millis));
+    match shifted {
+        Some(utc_ms) => Value::Date(DateValue {
+            ms: zone.local_of_utc_ms(utc_ms),
+            has_time: true,
+            utc_ms: Some(utc_ms),
+        }),
         None => Value::err(ErrorKind::Runtime, "date out of range"),
     }
 }
@@ -665,7 +688,7 @@ fn duration_arg(v: &Value) -> Result<DurationValue, Value> {
 }
 
 /// Arithmetic and comparison on two evaluated, non-error operands.
-pub fn apply_binary(op: BinaryOp, a: Value, b: Value) -> Value {
+pub fn apply_binary(op: BinaryOp, a: Value, b: Value, zone: Zone) -> Value {
     use BinaryOp::*;
     match op {
         Eq => Value::Bool(a.equals(&b)),
@@ -688,28 +711,28 @@ pub fn apply_binary(op: BinaryOp, a: Value, b: Value) -> Value {
         Add => match (&a, &b) {
             (Value::Number(x), Value::Number(y)) => Value::Number(x + y),
             (Value::Date(d), Value::Duration(u)) | (Value::Duration(u), Value::Date(d)) => {
-                shift_date(d, u)
+                shift_date(d, u, zone)
             }
             (Value::Date(d), Value::String(_)) => match duration_arg(&b) {
-                Ok(u) => shift_date(d, &u),
+                Ok(u) => shift_date(d, &u, zone),
                 Err(e) => e,
             },
             (Value::Duration(x), Value::Duration(y)) => Value::Duration(x.add(y)),
             (Value::String(x), other) if concat_ok(other) => {
-                Value::String(format!("{x}{}", other.display()))
+                Value::String(format!("{x}{}", other.display_in(zone)))
             }
             (other, Value::String(y)) if concat_ok(other) => {
-                Value::String(format!("{}{y}", other.display()))
+                Value::String(format!("{}{y}", other.display_in(zone)))
             }
             _ => type_error(op, &a, &b),
         },
         Sub => match (&a, &b) {
             (Value::Number(x), Value::Number(y)) => Value::Number(x - y),
             (Value::Date(x), Value::Date(y)) => {
-                Value::Duration(DurationValue::from_millis(x.ms.saturating_sub(y.ms)))
+                Value::Duration(DurationValue::from_millis(x.elapsed_since(y, zone)))
             }
             (Value::Date(d), Value::Duration(_) | Value::String(_)) => match duration_arg(&b) {
-                Ok(u) => shift_date(d, &u.neg()),
+                Ok(u) => shift_date(d, &u.neg(), zone),
                 Err(e) => e,
             },
             (Value::Duration(x), Value::Duration(y)) => Value::Duration(x.add(&y.neg())),

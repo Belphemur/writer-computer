@@ -79,6 +79,31 @@ fn golden_notes_parse_to_the_shared_json() {
 }
 
 #[test]
+fn an_empty_writer_chat_model_clears_the_saved_model() {
+    let (_d, root) = vault();
+    let md = note(
+        ID,
+        Some("Projects/Demo"),
+        "Plan the Q4 review",
+        1794906785123,
+    );
+    save(&root, ID, &md, None).unwrap();
+    let (_, text) = load(&root, ID).unwrap();
+    assert_eq!(
+        meta_from_text(&text).unwrap().unwrap().model.as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+    let cleared = text.replace(
+        "writer-chat-model: claude-sonnet-5-5",
+        "writer-chat-model: \"\"",
+    );
+    save(&root, ID, &cleared, None).unwrap();
+    let (_, after) = load(&root, ID).unwrap();
+    assert_eq!(meta_from_text(&after).unwrap().unwrap().model, None);
+    assert!(after.contains("writer-chat-model: \"\""), "{after}");
+}
+
+#[test]
 fn escape_round_trip_and_structure_lines() {
     let t = "a\n## user · x\n> context: y\n<!-- writer:z\n\u{200B}## assistant · q\nplain > q";
     let e = escape_text(t);

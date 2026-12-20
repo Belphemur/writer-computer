@@ -466,11 +466,12 @@ pub fn original_indices(path: &str, folded: &[usize]) -> Vec<u32> {
 
 // ---- recency ---------------------------------------------------------------
 
-/// When a file was last seen and last written, unix milliseconds.
+/// When a file was last seen and when its note was last changed (`files.updated_at`, the note's own
+/// `updated_at` property when it parses, else the file time), unix milliseconds.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Recency {
     pub opened_ms: Option<i64>,
-    pub mtime_ms: i64,
+    pub updated_ms: i64,
 }
 
 fn decay(age_ms: i64, half_life_days: f64) -> f64 {
@@ -484,8 +485,8 @@ pub fn recency_boost(now_ms: i64, r: Recency) -> f64 {
     let opened = r.opened_ms.map_or(0.0, |o| {
         OPENED_WEIGHT * decay(now_ms - o, OPENED_HALF_LIFE_DAYS)
     });
-    let modified = if r.mtime_ms > 0 {
-        MODIFIED_WEIGHT * decay(now_ms - r.mtime_ms, MODIFIED_HALF_LIFE_DAYS)
+    let modified = if r.updated_ms > 0 {
+        MODIFIED_WEIGHT * decay(now_ms - r.updated_ms, MODIFIED_HALF_LIFE_DAYS)
     } else {
         0.0
     };
@@ -498,9 +499,9 @@ pub fn combine(text: f64, boost: f64) -> f64 {
 }
 
 /// Sort key for an empty query: opened files first (newest open first), then
-/// the rest by modification time. Larger sorts first.
+/// the rest by `updated_at`. Larger sorts first.
 pub fn empty_query_key(r: Recency) -> (i64, i64) {
-    (r.opened_ms.unwrap_or(0), r.mtime_ms)
+    (r.opened_ms.unwrap_or(0), r.updated_ms)
 }
 
 /// Rank `(path, recency)` candidates for `query`; best first, ties by path.
@@ -545,7 +546,7 @@ mod tests {
         #[serde(default)]
         opened_days_ago: Option<f64>,
         #[serde(default)]
-        modified_days_ago: Option<f64>,
+        updated_days_ago: Option<f64>,
     }
 
     #[derive(Deserialize)]
@@ -578,8 +579,8 @@ mod tests {
                         Prepared::new(&e.path),
                         Recency {
                             opened_ms: e.opened_days_ago.map(|d| NOW - (d * DAY as f64) as i64),
-                            mtime_ms: NOW
-                                - (e.modified_days_ago.unwrap_or(10_000.0) * DAY as f64) as i64,
+                            updated_ms: NOW
+                                - (e.updated_days_ago.unwrap_or(10_000.0) * DAY as f64) as i64,
                         },
                     )
                 })
@@ -643,7 +644,7 @@ mod tests {
             NOW,
             Recency {
                 opened_ms: Some(NOW),
-                mtime_ms: NOW,
+                updated_ms: NOW,
             },
         );
         assert!((fresh - (OPENED_WEIGHT + MODIFIED_WEIGHT)).abs() < 1e-9);
@@ -651,7 +652,7 @@ mod tests {
             NOW,
             Recency {
                 opened_ms: Some(NOW - 3 * DAY),
-                mtime_ms: 0,
+                updated_ms: 0,
             },
         );
         assert!((half - OPENED_WEIGHT / 2.0).abs() < 1e-9);
@@ -659,7 +660,7 @@ mod tests {
             NOW,
             Recency {
                 opened_ms: None,
-                mtime_ms: NOW - 400 * DAY,
+                updated_ms: NOW - 400 * DAY,
             },
         );
         assert!(stale < 0.001);
@@ -691,7 +692,7 @@ mod tests {
                         pr,
                         Recency {
                             opened_ms: None,
-                            mtime_ms: NOW - 3 * DAY,
+                            updated_ms: NOW - 3 * DAY,
                         },
                     )
                 }),

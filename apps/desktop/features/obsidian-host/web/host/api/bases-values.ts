@@ -4,6 +4,7 @@
 // `ErrorValue`, ...). Plugins receive instances from `BasesEntry.getValue(id)`; they are built
 // here from the engine's tagged values (`CellValue`), so plugin code and the built-in views read
 // one model: the display text is the engine's, never recomputed.
+import { parseStoredDate } from "@/lib/stored-date";
 import type { CellValue } from "@features/bases/web/api";
 
 export abstract class Value {
@@ -211,19 +212,12 @@ export class ErrorValue extends Value {
   }
 }
 
-/** Local-naive date from the engine's ISO string (`YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss...`). */
+/** Local-naive date from the engine's ISO string: the wall clock as written, the offset suffix
+ *  ignored (Rust printed the local time already). */
 function parseLocalDate(iso: string): Date {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?/.exec(iso);
-  if (!m) return new Date(iso);
-  return new Date(
-    Number(m[1]),
-    Number(m[2]) - 1,
-    Number(m[3]),
-    Number(m[4] ?? 0),
-    Number(m[5] ?? 0),
-    Number(m[6] ?? 0),
-    m[7] ? Number(m[7].padEnd(3, "0").slice(0, 3)) : 0,
-  );
+  const d = parseStoredDate(iso);
+  if (!d) return new Date(iso);
+  return new Date(d.year, d.month - 1, d.day, d.hour, d.minute, d.second, d.millis);
 }
 
 /** The plugin-facing `Value` of an engine value; `display` is the engine's display string. */

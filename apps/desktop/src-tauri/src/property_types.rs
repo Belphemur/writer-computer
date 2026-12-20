@@ -472,8 +472,14 @@ impl TypeTable {
         self.pins.get(&normalize(name)).copied()
     }
 
-    /// The recorded type of `name`, if any, and whose record it is.
+    /// The recorded type of `name`, if any, and whose record it is. Writer's own `created_at` and
+    /// `updated_at` (`note_stamp`) are `datetime` whatever a record says: they are UTC instants
+    /// Writer keeps, never a date or text.
     pub fn recorded(&self, name: &str) -> Option<(PropertyType, TypeSource)> {
+        // the keys match exactly: `Updated_At` is an ordinary property
+        if crate::note_stamp::is_stamp_key(name) {
+            return Some((PropertyType::Datetime, TypeSource::Writer));
+        }
         let key = normalize(name);
         self.writer
             .get(&key)
@@ -653,33 +659,57 @@ pub struct PropertyTypeInfo {
     pub pinned: Option<u32>,
 }
 
+/// Whether a value of index type `vtype` is valid for the property `name` of type `ty`: the type's
+/// own rule, and for Writer's `created_at` / `updated_at` a legacy date without a time too (read as
+/// the start of that day, `note_stamp::parse_stored`), which raises no mismatch.
+pub fn fits_value(name: &str, ty: PropertyType, vtype: &str) -> bool {
+    ty.fits(vtype)
+        || (ty == PropertyType::Datetime
+            && vtype == "date"
+            && crate::note_stamp::is_stamp_key(name))
+}
+
 /// The vault's properties (from the index counts, merged case-insensitively) plus every recorded
 /// name no note uses yet, each with its effective type.
 pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> {
     let table = TypeTable::load(root);
-    let mut merged: BTreeMap<String, (String, i64, BTreeMap<String, i64>)> = BTreeMap::new();
+    // normalized name -> (first-seen spelling, count, observed types of each spelling)
+    type Spellings = BTreeMap<String, BTreeMap<String, i64>>;
+    let mut merged: BTreeMap<String, (String, i64, Spellings)> = BTreeMap::new();
     for c in counts {
         let e = merged
             .entry(normalize(&c.key))
-            .or_insert_with(|| (c.key.clone(), 0, BTreeMap::new()));
+            .or_insert_with(|| (c.key.clone(), 0, Spellings::new()));
         e.1 += c.count;
+        let seen = e.2.entry(c.key).or_default();
         for (t, n) in c.types {
-            *e.2.entry(t).or_insert(0) += n;
+            *seen.entry(t).or_insert(0) += n;
         }
     }
     for name in table.names() {
         merged
             .entry(name.clone())
-            .or_insert_with(|| (name.clone(), 0, BTreeMap::new()));
+            .or_insert_with(|| (name.clone(), 0, Spellings::new()));
     }
     merged
-        .into_iter()
-        .map(|(norm, (key, count, types))| {
-            let (ty, source) = table.resolve(&norm, &types);
-            let mismatched = types
+        .into_values()
+        .map(|(key, count, spellings)| {
+            let mut types: BTreeMap<String, i64> = BTreeMap::new();
+            for (t, n) in spellings.values().flatten() {
+                *types.entry(t.clone()).or_insert(0) += n;
+            }
+            // the stamp keys match by their exact spelling: `Updated_At` is an ordinary property
+            let name = spellings
+                .keys()
+                .find(|k| crate::note_stamp::is_stamp_key(k))
+                .unwrap_or(&key)
+                .clone();
+            let (ty, source) = table.resolve(&name, &types);
+            let mismatched = spellings
                 .iter()
-                .filter(|(t, _)| !ty.fits(t))
-                .map(|(_, n)| n)
+                .flat_map(|(spelling, seen)| seen.iter().map(move |(t, n)| (spelling, t, n)))
+                .filter(|(spelling, t, _)| !fits_value(spelling, ty, t))
+                .map(|(_, _, n)| n)
                 .sum();
             let multi = holds_lists(&types);
             PropertyTypeInfo {
@@ -690,9 +720,9 @@ pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> 
                 source,
                 mismatched,
                 obsidian_type: ty.obsidian_name(multi),
-                values: table.values(&norm).to_vec(),
-                icons: table.icons(&norm),
-                pinned: table.pinned(&norm),
+                values: table.values(&name).to_vec(),
+                icons: table.icons(&name),
+                pinned: table.pinned(&name),
             }
         })
         .collect()
@@ -2107,5 +2137,118 @@ mod tests {
             std::fs::read_to_string(v.path().join(WRITER_FILE)).unwrap(),
             "{not json"
         );
+    }
+
+    #[test]
+    fn writers_two_timestamps_are_datetime_and_a_legacy_date_is_no_mismatch() {
+        let v = tempfile::tempdir().unwrap();
+        // a record that says otherwise does not win: the keys are Writer's
+        write(
+            v.path(),
+            ".obsidian/types.json",
+            r#"{"types":{"updated_at":"date","created_at":"text"}}"#,
+        );
+        write(
+            v.path(),
+            ".writer/property-types.json",
+            r#"{"types":{"Updated_At":{"pinned":0}}}"#,
+        );
+        let r = report(
+            v.path(),
+            vec![
+                count("updated_at", &[("datetime", 5), ("date", 3), ("text", 1)]),
+                count("created_at", &[("date", 4)]),
+                count("modified_at", &[("datetime", 2), ("date", 1)]),
+            ],
+        );
+        let info = |k: &str| r.iter().find(|p| p.key == k).unwrap();
+        let updated = info("updated_at");
+        assert_eq!(updated.ty, PropertyType::Datetime);
+        assert_eq!(updated.source, TypeSource::Writer);
+        // the legacy date-only values fit; only the text one is a mismatch
+        assert_eq!(updated.mismatched, 1);
+        // a pin recorded for the key is kept
+        assert_eq!(updated.pinned, Some(0));
+        let created = info("created_at");
+        assert_eq!(
+            (created.ty, created.mismatched),
+            (PropertyType::Datetime, 0)
+        );
+        // any other datetime property keeps the type's own rule: a date is a mismatch
+        let other = info("modified_at");
+        assert_eq!((other.ty, other.mismatched), (PropertyType::Datetime, 1));
+        assert_eq!(
+            recorded_type(v.path(), "updated_at"),
+            Some(PropertyType::Datetime)
+        );
+    }
+
+    #[test]
+    fn a_case_variant_of_a_stamp_key_is_an_ordinary_property() {
+        let v = tempfile::tempdir().unwrap();
+        let t = TypeTable::load(v.path());
+        assert_eq!(
+            t.recorded("updated_at"),
+            Some((PropertyType::Datetime, TypeSource::Writer))
+        );
+        // the keys match exactly: nothing is recorded for another case
+        for name in ["Updated_At", "UPDATED_AT", "Created_At"] {
+            assert_eq!(t.recorded(name), None, "{name}");
+            assert!(!fits_value(name, PropertyType::Datetime, "date"), "{name}");
+        }
+        assert!(fits_value("updated_at", PropertyType::Datetime, "date"));
+        assert_eq!(recorded_type(v.path(), "Updated_At"), None);
+    }
+
+    #[test]
+    fn a_case_variant_with_a_legacy_date_is_a_mismatch_in_the_report() {
+        let v = tempfile::tempdir().unwrap();
+        let of = |counts: Vec<PropertyCount>, key: &str| {
+            report(v.path(), counts)
+                .into_iter()
+                .find(|i| i.key == key)
+                .unwrap()
+        };
+        let variant = of(vec![count("Updated_At", &[("date", 2)])], "Updated_At");
+        assert_eq!((variant.ty, variant.mismatched), (PropertyType::Date, 0));
+        // typed datetime by a record, the variant's date-only value is a mismatch
+        write(
+            v.path(),
+            ".writer/property-types.json",
+            r#"{"types":{"updated_at":"datetime"}}"#,
+        );
+        let variant = of(vec![count("Updated_At", &[("date", 2)])], "Updated_At");
+        assert_eq!(
+            (variant.ty, variant.mismatched),
+            (PropertyType::Datetime, 2)
+        );
+        let exact = of(vec![count("updated_at", &[("date", 2)])], "updated_at");
+        assert_eq!((exact.ty, exact.mismatched), (PropertyType::Datetime, 0));
+        // both spellings in one entry: the exception covers the exact one only
+        let both = of(
+            vec![
+                count("Updated_At", &[("date", 2)]),
+                count("updated_at", &[("date", 3)]),
+            ],
+            "Updated_At",
+        );
+        assert_eq!((both.ty, both.mismatched), (PropertyType::Datetime, 2));
+    }
+
+    #[test]
+    fn the_legacy_date_rule_is_the_shared_vectors() {
+        // `tests/property-types.test.ts` reads the same file for `rowFitsType`
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../shared/note-stamp.json")).unwrap();
+        let cases = shared["legacyDateFits"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let (key, kind) = (c["key"].as_str().unwrap(), c["kind"].as_str().unwrap());
+            assert_eq!(
+                fits_value(key, PropertyType::Datetime, kind),
+                c["fits"].as_bool().unwrap(),
+                "{key} {kind}"
+            );
+        }
     }
 }

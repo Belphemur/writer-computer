@@ -1418,6 +1418,86 @@
       ],
       "flags": []
     },
+    "temp_list": {
+      "tool": "temp_list",
+      "kind": "search",
+      "past": "Listed temp files",
+      "present": "Listing temp files",
+      "noun": [
+        "temp listing",
+        "temp listings"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "path",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "temp_read": {
+      "tool": "temp_read",
+      "kind": "read",
+      "past": "Read temp file",
+      "present": "Reading temp file",
+      "noun": [
+        "temp file",
+        "temp files"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "path",
+          "show": "text"
+        },
+        {
+          "name": "offset",
+          "show": "text"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "temp_write": {
+      "tool": "temp_write",
+      "kind": "other",
+      "past": "Wrote temp file",
+      "present": "Writing temp file",
+      "noun": [
+        "temp file",
+        "temp files"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "text"
+        },
+        {
+          "name": "text",
+          "show": "code"
+        },
+        {
+          "name": "base64",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
     "bases": {
       "tool": "bases",
       "kind": "search",
@@ -2238,7 +2318,9 @@
           "show": "text"
         }
       ],
-      "flags": []
+      "flags": [
+        "update"
+      ]
     },
     "skill_list": {
       "tool": "skill_list",

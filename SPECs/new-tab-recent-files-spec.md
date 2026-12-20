@@ -51,3 +51,7 @@ Extend the existing launcher page (the `New tab` surface shipped in the workspac
 - Clicking a recent file opens it in the current launcher tab (reusing the existing reuse rule).
 - The list survives app restart.
 - Stale entries (deleted files) are filtered out automatically.
+
+## Amendment 2026-12-18
+
+Where the app lists recent files from the index (`read_recent_files`, quick open's empty query, `NameCache::recent`), "recent" means most recently **updated**: the note's own `updated_at` (UTC, normalised in the index as `files.updated_at`) **where Writer keeps it current in the vault** (`note_stamp::STAMPING_LIVE`, false until Writer stamps edits; the rule is `note_stamp::index_updated_at`), else the file's mtime. Until then the property orders nothing, so a note edited in the app is never sunk by an old value; once stamping is live a note that has the property is never ordered by its mtime (a clone or a sync resets mtime on every device). _Amended again 2026-12-18._ `NameCache::touch` brings a just-saved file forward to the save time until the watcher feed re-reads the row. See [note-timestamps-spec](note-timestamps-spec.md), [ADR 2026-12-18](../docs/decisions/2026-12-18-have-writer-own-created-at-and-updated-at-on-every-note-stored-in-utc-and-read-in-the-devices-time-zone.md).

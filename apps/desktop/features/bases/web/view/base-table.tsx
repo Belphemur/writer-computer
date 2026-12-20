@@ -11,7 +11,9 @@ import {
   type GridItem,
   type GridLayout,
 } from "../lib/grid";
-import { canonicalPropertyKey, notePropertyName, type EditKind } from "../lib/cells";
+import { canonicalPropertyKey, cellShownText, notePropertyName, type EditKind } from "../lib/cells";
+import { useDateFormat } from "@/hooks/use-date-format";
+import type { DateFormatOptions } from "@/lib/stored-date";
 import { EnumValueIcon } from "@/components/icon-picker/enum-value-icon";
 import type { BaseQueryResult, BaseView, Cell, Column } from "../lib/types";
 import { MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from "../lib/grid";
@@ -80,12 +82,14 @@ function SummaryCells({
   widths,
   summaries,
   masked,
+  format,
 }: {
   columns: readonly Column[];
   widths: readonly number[];
   summaries: readonly (Cell | null)[];
   /** A search is on: a configured summary shows a muted dash (see `summariesMasked`). */
   masked: boolean;
+  format: DateFormatOptions;
 }) {
   return (
     <>
@@ -106,7 +110,7 @@ function SummaryCells({
               <>
                 <span>{column.summary}</span>
                 <span className="font-medium tabular-nums text-text-secondary">
-                  {summary.type === "error" ? "Error" : summary.display}
+                  {summary.type === "error" ? "Error" : cellShownText(summary, format)}
                 </span>
               </>
             ) : dash ? (
@@ -197,6 +201,7 @@ const GridCell = memo(function GridCell(p: GridCellProps) {
  */
 export function BaseTable({ result, view, edits, actions, config, label }: Props) {
   const gridId = useId();
+  const format = useDateFormat();
   const scrollRef = useRef<HTMLDivElement>(null);
   const { collapsed, toggle: toggleGroup } = useGroupCollapse(view?.name ?? "");
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -217,11 +222,11 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
   const maskedRows = masked && columns.some((c) => c.summary);
   const layout = useMemo<GridLayout | { error: string }>(() => {
     try {
-      return buildGridLayout(result, collapsed, maskedRows);
+      return buildGridLayout(result, collapsed, maskedRows, format);
     } catch (e) {
       return { error: e instanceof Error ? e.message : String(e) };
     }
-  }, [result, collapsed, maskedRows]);
+  }, [result, collapsed, maskedRows, format]);
   const grid = "error" in layout ? null : layout;
 
   const rowIndexByPath = useMemo(() => new Map(rows.map((r, i) => [r.path, i])), [rows]);
@@ -255,7 +260,7 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
     if (!grid_ || !column) return;
     const values: string[] = [];
     const addSummary = (cell: Cell | null | undefined) => {
-      if (cell) values.push(cell.type === "error" ? "Error" : cell.display);
+      if (cell) values.push(cell.type === "error" ? "Error" : cellShownText(cell, format));
     };
     if (showFooter) addSummary(result.summaries[c]);
     for (const item of items) if (item.kind === "group-summary") addSummary(item.summaries[c]);
@@ -271,6 +276,7 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
       })(),
       summary: values.length > 0 ? { label: column.summary ?? "", values } : undefined,
       measure: createMeasure(grid_),
+      format,
     });
     if (width === widths[c]) return;
     setDragged((d) => ({
@@ -751,6 +757,7 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
                       widths={widths}
                       summaries={item.summaries}
                       masked={masked}
+                      format={format}
                     />
                   </div>
                 );
@@ -821,6 +828,7 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
               widths={widths}
               summaries={result.summaries}
               masked={masked}
+              format={format}
             />
           </div>
         ) : null}

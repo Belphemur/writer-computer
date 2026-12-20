@@ -1,4 +1,5 @@
 import { parse } from "yaml";
+import { formatStoredDate, parseStoredDate, type DateFormatOptions } from "@/lib/stored-date";
 
 const FRONTMATTER_RE = /^---\n([\s\S]*?\n)?---(?:\n|$)/;
 
@@ -59,18 +60,15 @@ export function serializeDocument(frontmatter: string | null, body: string): str
   return serializeFile(frontmatter, body);
 }
 
-const displayDateFormatter = new Intl.DateTimeFormat(undefined, {
-  month: "long",
-  day: "numeric",
-  year: "numeric",
-});
-
-export function getFrontmatterDisplayDate(frontmatter: string | null): string | null {
+export function getFrontmatterDisplayDate(
+  frontmatter: string | null,
+  format: DateFormatOptions = {},
+): string | null {
   const parsed = parseFrontmatterObject(frontmatter);
   if (parsed === null) return null;
 
   for (const key of ["date", "updated"]) {
-    const formatted = formatFrontmatterDateValue(parsed[key]);
+    const formatted = formatFrontmatterDateValue(parsed[key], format);
     if (formatted !== null) return formatted;
   }
 
@@ -110,23 +108,20 @@ function getFrontmatterTitle(frontmatter: string | null): string | null {
   return normalized === "" ? null : normalized;
 }
 
-function formatFrontmatterDateValue(value: unknown): string | null {
+function formatFrontmatterDateValue(value: unknown, format: DateFormatOptions): string | null {
   if (value instanceof Date) {
-    return Number.isNaN(value.valueOf()) ? null : displayDateFormatter.format(value);
+    return Number.isNaN(value.valueOf()) ? null : formatStoredDate(value.toISOString(), format);
   }
 
   if (typeof value === "string") {
     const trimmed = value.trim();
     if (trimmed === "") return null;
-
-    const timestamp = Date.parse(trimmed);
-    if (Number.isNaN(timestamp)) return trimmed;
-    return displayDateFormatter.format(new Date(timestamp));
+    return parseStoredDate(trimmed) ? formatStoredDate(trimmed, format) : trimmed;
   }
 
   if (typeof value === "number" && Number.isFinite(value)) {
     const date = new Date(value > 1_000_000_000_000 ? value : value * 1000);
-    return Number.isNaN(date.valueOf()) ? null : displayDateFormatter.format(date);
+    return Number.isNaN(date.valueOf()) ? null : formatStoredDate(date.toISOString(), format);
   }
 
   return null;

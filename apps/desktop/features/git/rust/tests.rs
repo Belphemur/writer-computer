@@ -2217,3 +2217,71 @@ fn a_late_start_of_an_older_turn_overwrites_nothing_of_the_newer_one() {
     assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_some());
     assert!(ask_turn(&app, &root, "chat-1", 1, "a.md").is_none());
 }
+
+/// The editor's apply sends an absolute path: the merge must still see the vault-relative one, so a
+/// note of a tool folder is the same case in the editor and in the sync.
+#[test]
+fn merging_text_for_the_editor_reads_the_vault_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let stamped = |updated: &str| {
+        format!("---\ncreated_at: 2026-12-01T09:00:00Z\nupdated_at: {updated}\n---\nbody\n")
+    };
+    let (base, mine, theirs) = (
+        stamped("2026-12-10T09:00:00Z"),
+        stamped("2026-12-11T09:00:00Z"),
+        stamped("2026-12-12T09:00:00Z"),
+    );
+    let merge = |rel: &str| {
+        let path = root.join(rel).to_string_lossy().into_owned();
+        commands::merged_text(
+            &root,
+            &path,
+            &base,
+            &mine,
+            &theirs,
+            &crate::git::merge::Stamping::TEST,
+        )
+        .unwrap()
+        .text
+    };
+    // a note of the vault: the later updated_at, no conflict
+    assert_eq!(merge("Note.md"), Some(theirs.clone()));
+    // a skill under `.agents/`: the keys are ordinary properties, both changed: a conflict
+    assert_eq!(merge(".agents/skills/x.md"), None);
+    // a tool folder's note is merged, as the sync does; its keys are ordinary properties
+    assert_eq!(merge(".obsidian/plugins/x/Note.md"), None);
+    let one_side = |rel: &str| {
+        let path = root.join(rel).to_string_lossy().into_owned();
+        commands::merged_text(
+            &root,
+            &path,
+            &base,
+            &base,
+            &theirs,
+            &crate::git::merge::Stamping::TEST,
+        )
+        .unwrap()
+        .text
+    };
+    assert_eq!(one_side(".obsidian/Note.md"), Some(theirs.clone()));
+    // `.git` and outside the vault: refused
+    assert!(commands::merged_text(
+        &root,
+        &root.join(".git/Note.md").to_string_lossy(),
+        &base,
+        &mine,
+        &theirs,
+        &crate::git::merge::Stamping::TEST,
+    )
+    .is_err());
+    let outside = commands::merged_text(
+        &root,
+        "/elsewhere/Note.md",
+        &base,
+        &mine,
+        &theirs,
+        &crate::git::merge::Stamping::TEST,
+    );
+    assert!(outside.is_err());
+}

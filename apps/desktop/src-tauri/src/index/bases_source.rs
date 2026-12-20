@@ -25,6 +25,7 @@ use crate::bases::query::{
     QueryOptions, RowSource,
 };
 use crate::bases::value::{LinkValue, Value};
+use crate::local_time::Zone;
 use crate::tasks::date::Day;
 use crate::tasks::grammar::{Priority, TaskFields};
 use crate::tasks::status::StatusTable;
@@ -40,7 +41,7 @@ type Res<T> = Result<T, IndexError>;
 
 struct Env {
     index: Arc<Index>,
-    offset: i32,
+    zone: Zone,
     /// "Today" for `task.urgency`: the clock's local day.
     today: Cell<Day>,
     /// The vault's task statuses (custom ones included), read on first use.
@@ -132,13 +133,13 @@ struct IndexRow {
     items: OnceCell<Vec<Value>>,
 }
 
-fn typed_date(text: &str, offset: i32) -> Option<Value> {
-    datetime::parse_date(text, offset).map(|(ms, has_time)| Value::date(ms, has_time))
+fn typed_date(text: &str, zone: Zone) -> Option<Value> {
+    datetime::place_date(text, zone).map(Value::placed)
 }
 
 impl IndexRow {
     fn load_props(&self) -> Res<Vec<(String, Value)>> {
-        let offset = self.env.offset;
+        let zone = self.env.zone;
         self.env.index.read(|c| {
             type PropRec = (String, String, Option<String>, Option<f64>);
             let mut st = c.prepare_cached(
@@ -195,7 +196,7 @@ impl IndexRow {
                     "bool" => Value::Bool(v_text.as_deref() == Some("true")),
                     "date" | "datetime" => {
                         let t = v_text.unwrap_or_default();
-                        typed_date(&t, offset).unwrap_or(Value::String(t))
+                        typed_date(&t, zone).unwrap_or(Value::String(t))
                     }
                     "list" => {
                         let items = match json.get(&key) {
@@ -210,18 +211,18 @@ impl IndexRow {
                                 .map(|(i, item)| {
                                     match types.and_then(|t| t.get(i)) {
                                         Some((ty, Some(text))) if ty == "date" || ty == "datetime" => {
-                                            typed_date(text, offset)
+                                            typed_date(text, zone)
                                         }
                                         _ => None,
                                     }
-                                    .unwrap_or_else(|| Value::from_json(item, false, offset))
+                                    .unwrap_or_else(|| Value::from_json(item, false, zone))
                                 })
                                 .collect(),
                         )
                     }
                     "object" => json
                         .get(&key)
-                        .map_or(Value::Null, |v| Value::from_json(v, false, offset)),
+                        .map_or(Value::Null, |v| Value::from_json(v, false, zone)),
                     // text and link (the engine turns whole-wikilink strings into links)
                     _ => Value::String(v_text.unwrap_or_default()),
                 };
@@ -276,7 +277,7 @@ impl IndexRow {
 
     /// The note's Dataview inline fields (`key:: value`), the raw key and its canonical form.
     fn load_inline(&self) -> Res<Vec<(String, Value)>> {
-        let offset = self.env.offset;
+        let zone = self.env.zone;
         self.env.index.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT key, canonical_key, raw FROM inline_fields WHERE file_id = ?1 ORDER BY rowid",
@@ -284,7 +285,7 @@ impl IndexRow {
             let rows: Vec<(String, String, String)> = st
                 .query_map([self.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?;
-            Ok(super::inline_fields::merge_fields(&rows, offset))
+            Ok(super::inline_fields::merge_fields(&rows, zone))
         })
     }
 
@@ -343,11 +344,12 @@ impl RowContext for IndexRow {
     }
 
     fn meta(&self) -> FileMeta {
-        let shift = self.env.offset as i64 * 60_000;
+        // each file time takes the offset in force at its own instant
+        let zone = self.env.zone;
         FileMeta {
             size: self.size.max(0) as u64,
-            ctime_ms: self.ctime + shift,
-            mtime_ms: self.mtime + shift,
+            ctime_ms: zone.local_of_utc_ms(self.ctime),
+            mtime_ms: zone.local_of_utc_ms(self.mtime),
         }
     }
 
@@ -506,7 +508,7 @@ pub struct IndexSource {
 impl IndexSource {
     /// `this_path` is the `this` row (base file, embedding note); it must be in
     /// the index.
-    pub fn new(index: Arc<Index>, utc_offset_minutes: i32, this_path: Option<String>) -> Res<Self> {
+    pub fn new(index: Arc<Index>, zone: Zone, this_path: Option<String>) -> Res<Self> {
         if let Some(p) = &this_path {
             if index.get_file(p)?.is_none() {
                 return Err(IndexError::Invalid(format!(
@@ -516,15 +518,10 @@ impl IndexSource {
         }
         Ok(IndexSource {
             env: Rc::new(Env {
-                today: Cell::new(Day::from_local_ms(
-                    SystemClock {
-                        offset_minutes: utc_offset_minutes,
-                    }
-                    .now_local_ms(),
-                )),
+                today: Cell::new(Day::from_local_ms(SystemClock { zone }.now_local_ms())),
                 statuses: OnceCell::new(),
                 index,
-                offset: utc_offset_minutes,
+                zone,
                 rows: RefCell::new(HashMap::new()),
                 error: RefCell::new(None),
             }),
@@ -816,7 +813,7 @@ pub fn run_base_view(
 ) -> Res<BaseQueryResult> {
     let source = IndexSource::new(
         Arc::clone(index),
-        clock.utc_offset_minutes(),
+        clock.zone(),
         this_path.map(str::to_string),
     )?;
     let source = source.with_today(Day::from_local_ms(clock.now_local_ms()));
@@ -838,11 +835,7 @@ pub fn eval_expression(
     this_path: &str,
     clock: &dyn Clock,
 ) -> Res<QueryCell> {
-    let source = IndexSource::new(
-        Arc::clone(index),
-        clock.utc_offset_minutes(),
-        Some(this_path.to_string()),
-    )?;
+    let source = IndexSource::new(Arc::clone(index), clock.zone(), Some(this_path.to_string()))?;
     let this = source.this_row().ok_or_else(|| {
         IndexError::Invalid(format!("`this` file is not in the index: {this_path}"))
     })?;
@@ -851,7 +844,7 @@ pub fn eval_expression(
     let value = interp.eval_source(expression);
     match source.take_error() {
         Some(e) => Err(IndexError::Internal(e)),
-        None => Ok(QueryCell::new(value)),
+        None => Ok(QueryCell::new(value, clock.zone())),
     }
 }
 
@@ -923,7 +916,7 @@ mod tests {
 
     fn query(v: &Vault, base: &str, narrow: bool, this: Option<&str>) -> (BaseQueryResult, usize) {
         let doc = Document::parse(base).unwrap();
-        let source = IndexSource::new(Arc::clone(&v.index), 0, this.map(str::to_string))
+        let source = IndexSource::new(Arc::clone(&v.index), Zone::UTC, this.map(str::to_string))
             .unwrap()
             .with_pushdown(narrow);
         let r = run_view(&doc, None, &source, &clock(), &QueryOptions::default());
@@ -1052,7 +1045,7 @@ mod tests {
             .find(|x| x.path == "Projects/Task 00.md")
             .unwrap();
         assert_eq!(task.cells[1].display, "lead");
-        assert!(IndexSource::new(Arc::clone(&v.index), 0, Some("nope.md".into())).is_err());
+        assert!(IndexSource::new(Arc::clone(&v.index), Zone::UTC, Some("nope.md".into())).is_err());
     }
 
     #[test]
@@ -1067,7 +1060,9 @@ mod tests {
             assert_eq!(row.cells[2].display, "");
         }
         // a given host that is missing still fails
-        assert!(IndexSource::new(Arc::clone(&v.index), 0, Some("Tasks.md".into())).is_err());
+        assert!(
+            IndexSource::new(Arc::clone(&v.index), Zone::UTC, Some("Tasks.md".into())).is_err()
+        );
     }
 
     #[test]
@@ -1141,6 +1136,187 @@ mod tests {
             let (fast, _) = query(&v, &base, true, None);
             assert_eq!(full, fast, "{tag}");
             assert_eq!(full.rows.len(), want, "{tag}");
+        }
+    }
+
+    // ---- dates and the time zone (ADR 2026-12-18) -------------------------------------------
+
+    use crate::local_time::fixtures::{NEW_YORK, PARIS, TOKYO};
+
+    /// A vault of notes with the given front matter lines, and its index.
+    fn notes(files: &[(&str, &str)]) -> Vault {
+        let v = TempDir::new().unwrap();
+        for (name, fm) in files {
+            write(v.path(), name, &format!("---\n{fm}\n---\nBody\n"));
+        }
+        let data = TempDir::new().unwrap();
+        let index = Arc::new(Index::open_for_cli(v.path(), Some(data.path())).unwrap());
+        Vault {
+            _vault: v,
+            _data: data,
+            index,
+        }
+    }
+
+    /// The `display` of each cell of the first column, per row, in row order.
+    fn run(v: &Vault, base: &str, clock: &FixedClock) -> Vec<Vec<String>> {
+        let doc = Document::parse(base).unwrap();
+        let r = run_base_view(&v.index, &doc, None, None, clock).unwrap();
+        assert!(r.error.is_none(), "{:?}", r.error);
+        r.rows
+            .iter()
+            .map(|row| row.cells.iter().map(|c| c.display.clone()).collect())
+            .collect()
+    }
+
+    const UPDATED_TODAY: &str = "filters:\n  and:\n    - 'updated_at >= today()'\nviews:\n  - type: table\n    name: T\n    order: [file.name, updated_at]\n";
+
+    /// Three notes whose `updated_at` (UTC) fall either side of local midnight, by zone.
+    fn stamped() -> Vault {
+        notes(&[
+            ("n1.md", "updated_at: 2026-12-18T03:30:00Z"),
+            ("n2.md", "updated_at: 2026-12-18T16:00:00Z"),
+            ("n3.md", "updated_at: 2026-12-17T22:00:00Z"),
+        ])
+    }
+
+    #[test]
+    fn updated_at_since_today_is_the_local_day_west_of_utc() {
+        // 2026-12-18 07:00 in New York (UTC-5): today began at 05:00 UTC
+        let c = FixedClock::at_in("2026-12-18T07:00:00", NEW_YORK);
+        assert_eq!(
+            c.now_utc_ms(),
+            crate::note_stamp::parse_stored("2026-12-18T12:00:00Z", None).unwrap()
+        );
+        let rows = run(&stamped(), UPDATED_TODAY, &c);
+        // only n2 (11:00 local); n1 is 22:30 the evening before, n3 17:00
+        assert_eq!(rows, [["n2.md", "2026-12-18T11:00:00-05:00"]]);
+    }
+
+    #[test]
+    fn updated_at_since_today_is_the_local_day_east_of_utc() {
+        // the same instant, 21:00 in Tokyo (UTC+9): today began at 15:00 UTC the day before
+        let c = FixedClock::at_in("2026-12-18T21:00:00", TOKYO);
+        assert_eq!(
+            c.now_utc_ms(),
+            crate::note_stamp::parse_stored("2026-12-18T12:00:00Z", None).unwrap()
+        );
+        let mut rows = run(&stamped(), UPDATED_TODAY, &c);
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ["n1.md", "2026-12-18T12:30:00+09:00"],
+                ["n2.md", "2026-12-19T01:00:00+09:00"],
+                ["n3.md", "2026-12-18T07:00:00+09:00"],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_summer_instant_is_read_with_its_own_offset_while_the_clock_is_in_winter() {
+        let v = notes(&[
+            ("s.md", "at: 2026-07-01T10:00:00Z"),
+            ("w.md", "at: 2026-01-15T10:00:00Z"),
+        ]);
+        // now is mid-winter in Paris (+01:00)
+        let c = FixedClock::at_in("2026-12-18T12:00:00", PARIS);
+        let base = "views:\n  - type: table\n    name: T\n    order: [file.name, at, formula.f, formula.n]\nformulas:\n  f: 'at.format(\"HH:mm Z\")'\n  n: 'number(at)'\n";
+        let mut rows = run(&v, base, &c);
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                // 10:00Z is 12:00 in summer time, not 11:00 with today's offset
+                [
+                    "s.md",
+                    "2026-07-01T12:00:00+02:00",
+                    "12:00 +02:00",
+                    "1782900000000"
+                ],
+                [
+                    "w.md",
+                    "2026-01-15T11:00:00+01:00",
+                    "11:00 +01:00",
+                    "1768471200000"
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_local_time_in_a_gap_or_an_overlap_prints_the_offset_the_rules_give() {
+        let v = notes(&[
+            ("gap.md", "at: 2026-03-29T02:30:00"),
+            ("twice.md", "at: 2026-10-25T02:30:00"),
+            ("plain.md", "at: 2026-06-01T09:00:00"),
+        ]);
+        let c = FixedClock::at_in("2026-12-18T12:00:00", PARIS);
+        let base = "views:\n  - type: table\n    name: T\n    order: [file.name, at]\n";
+        let mut rows = run(&v, base, &c);
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                // does not exist: the offset before the change; exists twice: the earlier instant
+                ["gap.md", "2026-03-29T02:30:00+01:00"],
+                ["plain.md", "2026-06-01T09:00:00+02:00"],
+                ["twice.md", "2026-10-25T02:30:00+02:00"],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_date_without_a_time_prints_unchanged_in_any_zone() {
+        let v = notes(&[("d.md", "due: 2026-12-18")]);
+        let base = "views:\n  - type: table\n    name: T\n    order: [due, formula.lit, formula.day]\nformulas:\n  lit: 'date(\"2026-12-18\")'\n  day: 'due.date()'\n";
+        for zone in [NEW_YORK, TOKYO, PARIS] {
+            let c = FixedClock::at_in("2026-12-18T12:00:00", zone);
+            assert_eq!(
+                run(&v, base, &c),
+                [["2026-12-18", "2026-12-18", "2026-12-18"]],
+                "{zone:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_files_times_take_the_offset_in_force_at_their_own_instant() {
+        let v = notes(&[("f.md", "x: 1")]);
+        let summer = std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis(
+                crate::note_stamp::parse_stored("2026-07-01T10:00:00Z", None).unwrap() as u64,
+            );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(v._vault.path().join("f.md"))
+            .unwrap()
+            .set_modified(summer)
+            .unwrap();
+        v.index.refresh_blocking().unwrap();
+        let c = FixedClock::at_in("2026-12-18T12:00:00", PARIS);
+        let base = "views:\n  - type: table\n    name: T\n    order: [formula.m]\nformulas:\n  m: 'file.mtime.format(\"YYYY-MM-DD HH:mm\")'\n";
+        // 10:00Z in July is 12:00 in Paris, though the clock's own offset is +01:00
+        assert_eq!(run(&v, base, &c), [["2026-07-01 12:00"]]);
+    }
+
+    #[test]
+    fn pushdown_equals_the_full_scan_for_a_utc_stamp_in_any_zone() {
+        let v = stamped();
+        let doc = Document::parse(UPDATED_TODAY).unwrap();
+        for zone in [NEW_YORK, TOKYO, PARIS] {
+            let c = FixedClock::at_in("2026-12-18T12:00:00", zone);
+            let rows = |narrow: bool| {
+                let source = IndexSource::new(Arc::clone(&v.index), zone, None)
+                    .unwrap()
+                    .with_pushdown(narrow);
+                let r = run_view(&doc, None, &source, &c, &QueryOptions::default());
+                assert_eq!(source.take_error(), None);
+                let mut p: Vec<String> = r.rows.iter().map(|r| r.path.clone()).collect();
+                p.sort();
+                p
+            };
+            assert_eq!(rows(true), rows(false), "{zone:?}");
         }
     }
 }
