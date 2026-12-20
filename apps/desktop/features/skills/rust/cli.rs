@@ -620,6 +620,32 @@ mod tests {
         assert!(!keys_after.contains(&"code".to_string()), "{keys_after:?}");
     }
 
+    /// R1: a blank `files` is dropped on both sides: `write_args` maps it to `None` (the request
+    /// omits the key) and the tool input's `files: ""` or whitespace digests like that request.
+    #[test]
+    fn blank_files_is_dropped_by_write_args_and_digests_like_the_request() {
+        use crate::ipc::call_digest::{digest_of_input, digest_of_request, digest_of_tool_input};
+        use crate::ipc::protocol;
+        let binding = crate::ipc::call_digest::binding_for_tool("skill_update").unwrap();
+        let registry = crate::ipc::registry::Registry::new(crate::features::ipc_commands());
+        let desc = registry.find("skills:write").unwrap().descriptor();
+        for raw in ["", "   "] {
+            let a = Args::new(vec![("name", "demo"), ("files", raw)], vec![]);
+            let args = write_args("skill_update", &a, UPDATE_KEYS).unwrap();
+            assert!(args.files.is_none(), "{raw:?}");
+            let wire = protocol::to_wire(&args).unwrap();
+            let (tool, from_request) = digest_of_request(desc, &wire).unwrap();
+            assert_eq!(tool, "skill_update");
+            let input = json!({"tool": "skill_update", "name": "demo", "files": raw});
+            assert_eq!(from_request, digest_of_input(binding, &input), "{raw:?}");
+            assert_eq!(
+                digest_of_tool_input("skill_update", &input),
+                Some(from_request),
+                "{raw:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_call_forwards_only_the_arguments_it_names() {
         let a = Args::new(

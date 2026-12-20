@@ -147,6 +147,21 @@ fn write_text(key: &str, text: String) -> String {
     }
 }
 
+/// The canonical digest value of a skills write: every key's text through [`write_text`], with a
+/// blank `files` left out — the same rule the CLI's `write_args` applies when it maps blank
+/// `files` to `None`, so a tool input's `files: ""` digests like a request without the key.
+fn write_digest(texts: &BTreeMap<String, String>) -> serde_json::Value {
+    let mut value = serde_json::Map::new();
+    for (key, text) in texts {
+        let text = write_text(key, text.clone());
+        if key == "files" && text.trim().is_empty() {
+            continue;
+        }
+        value.insert(key.clone(), serde_json::Value::String(text));
+    }
+    serde_json::Value::Object(value)
+}
+
 static WRITE_RPC: Adapted<SkillsWriteRpc> = Adapted::new(
     SkillsWriteRpc,
     CommandDescriptor {
@@ -161,14 +176,14 @@ static WRITE_RPC: Adapted<SkillsWriteRpc> = Adapted::new(
                 selector: Some("skill_create"),
                 keys: super::cli::WRITE_KEYS,
                 normalize: write_text,
-                canonical: None,
+                canonical: Some(write_digest),
             },
             ToolBinding {
                 tool: "skill_update",
                 selector: Some("skill_update"),
                 keys: super::cli::UPDATE_KEYS,
                 normalize: write_text,
-                canonical: None,
+                canonical: Some(write_digest),
             },
         ],
     },
@@ -3587,5 +3602,50 @@ pub(crate) mod tests {
         let mut changed = input.clone();
         changed["files"] = json!("{\"scripts/run.py\":\"print(2)\"}");
         assert_ne!(from_request, digest_of_input(binding, &changed));
+    }
+
+    /// A blank `files` on the tool input and a request whose `files` is absent (nil or omitted)
+    /// digest the same: both sides drop it, so blank `files` never causes `PLUGIN_CALL_UNMATCHED`.
+    #[test]
+    fn a_blank_files_input_digests_like_a_request_without_the_key() {
+        use crate::ipc::call_digest::{digest_of_input, digest_of_request};
+        use crate::ipc::protocol;
+        let binding = WRITE_RPC
+            .1
+            .tools
+            .iter()
+            .find(|b| b.tool == "skill_update")
+            .unwrap();
+        let absent = WriteArgs {
+            tool: "skill_update".into(),
+            name: Some("demo".into()),
+            description: None,
+            body: None,
+            place: None,
+            files: None,
+            secrets: None,
+            paths: None,
+            network: None,
+            run_timeout: None,
+            code: None,
+            timeout: None,
+            edits: None,
+        };
+        let wire = protocol::to_wire(&absent).unwrap();
+        let omitted = protocol::to_wire(&json!({"tool": "skill_update", "name": "demo"})).unwrap();
+        for blank in ["", "   "] {
+            let input = json!({"tool": "skill_update", "name": "demo", "files": blank});
+            let want = digest_of_input(binding, &input);
+            assert_eq!(
+                digest_of_request(&WRITE_RPC.1, &wire).unwrap().1,
+                want,
+                "{blank:?}"
+            );
+            assert_eq!(
+                digest_of_request(&WRITE_RPC.1, &omitted).unwrap().1,
+                want,
+                "{blank:?}"
+            );
+        }
     }
 }

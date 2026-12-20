@@ -28,15 +28,16 @@ use std::time::{Duration, Instant};
 const LAUNCH_POLL: Duration = Duration::from_millis(200);
 
 pub(crate) fn map_error(e: ClientError) -> CliError {
-    match e {
+    match &e {
         ClientError::NotRunning => CliError::NotRunning,
-        ClientError::Timeout => CliError::fail("Writer did not answer in time"),
+        // one wording with `Display`: plain timeout, or the restart hint when nothing arrived
+        ClientError::Timeout | ClientError::NoAnswer => CliError::fail(e.to_string()),
         ClientError::VersionMismatch => CliError::fail(client::VERSION_MISMATCH),
         ClientError::Remote(r) if r.code == ErrorCode::UnsupportedVersion.as_str() => {
             CliError::fail(client::VERSION_MISMATCH)
         }
-        ClientError::Remote(r) => CliError::Fail(r.message),
-        ClientError::Protocol(m) => CliError::Fail(m),
+        ClientError::Remote(r) => CliError::Fail(r.message.clone()),
+        ClientError::Protocol(m) => CliError::Fail(m.clone()),
     }
 }
 

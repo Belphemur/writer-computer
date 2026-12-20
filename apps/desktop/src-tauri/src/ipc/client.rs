@@ -23,8 +23,11 @@ use std::time::Duration;
 pub enum ClientError {
     /// No token, no socket, or nobody behind it.
     NotRunning,
-    /// The app did not answer within the wait.
+    /// The app did not answer within the wait (some bytes of the frame arrived, then it stalled).
     Timeout,
+    /// Nothing arrived before the wait ended: an older app waits for a newline on its JSON line,
+    /// or one is still starting, so a restart is the likely remedy.
+    NoAnswer,
     /// The app answered with an error.
     Remote(Error),
     /// The app speaks another protocol version (a JSON answer from an older Writer, or a
@@ -39,6 +42,10 @@ impl std::fmt::Display for ClientError {
         match self {
             Self::NotRunning => write!(f, "Writer is not running"),
             Self::Timeout => write!(f, "Writer did not answer in time"),
+            Self::NoAnswer => write!(
+                f,
+                "Writer did not answer in time — if it was already open before an upgrade, restart the app"
+            ),
             Self::Remote(e) => write!(f, "{}", e.message),
             Self::VersionMismatch => write!(f, "{VERSION_MISMATCH}"),
             Self::Protocol(m) => write!(f, "{m}"),
@@ -139,7 +146,30 @@ fn read_answer<R: Read>(mut reader: R) -> Result<rmpv::Value, ClientError> {
         _ => ClientError::Protocol(e.to_string()),
     };
     let mut header = [0u8; FRAME_HEADER_BYTES];
-    reader.read_exact(&mut header).map_err(io)?;
+    // A timeout before the first byte is no answer at all (an older app waits for a newline on
+    // its JSON line, so it normally never starts answering): name the restart there. Once any
+    // byte arrived, a stalled frame stays a plain timeout.
+    let mut got = 0;
+    while got < header.len() {
+        match reader.read(&mut header[got..]) {
+            Ok(0) => return Err(ClientError::Protocol("Writer closed the connection".into())),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(if got == 0 {
+                    ClientError::NoAnswer
+                } else {
+                    ClientError::Timeout
+                })
+            }
+            Err(e) => return Err(io(e)),
+        }
+    }
     // An older Writer's JSON protocol answers with `{"v":`, whose first 4 bytes as a
     // little-endian length are 0x2276227b (578,167,419 > 1 MiB): no valid frame can collide.
     if header == *b"{\"v\"" {
@@ -181,7 +211,8 @@ mod transport {
     use super::*;
 
     /// A pipe handle has no read timeout, so the exchange runs on a thread that is abandoned when
-    /// the wait is over (the process exits right after).
+    /// the wait is over (the process exits right after). A wait that expires before the thread
+    /// sends anything is [`ClientError::NoAnswer`] (the restart hint, as on an empty socket).
     pub fn roundtrip(
         _dir: &Path,
         request: &[u8],
@@ -203,6 +234,6 @@ mod transport {
                 .and_then(|()| read_answer(&mut pipe));
             let _ = tx.send(result);
         });
-        rx.recv_timeout(wait).unwrap_or(Err(ClientError::Timeout))
+        rx.recv_timeout(wait).unwrap_or(Err(ClientError::NoAnswer))
     }
 }

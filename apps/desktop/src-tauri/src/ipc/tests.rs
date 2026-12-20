@@ -1634,7 +1634,7 @@ mod unix {
     }
 
     #[test]
-    fn a_server_that_never_answers_makes_the_client_time_out() {
+    fn a_server_that_never_answers_makes_the_client_report_the_restart_hint() {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(endpoint::ipc_dir(data.path())).unwrap();
         std::fs::write(endpoint::token_path(data.path()), TOKEN).unwrap();
@@ -1653,8 +1653,41 @@ mod unix {
             wire(json!({})),
             Duration::from_millis(200),
         );
-        assert_eq!(r, Err(ClientError::Timeout));
+        assert_eq!(r, Err(ClientError::NoAnswer));
+        let text = r.unwrap_err().to_string();
+        assert!(
+            text.contains("did not answer in time") && text.contains("restart the app"),
+            "{text}"
+        );
         assert!(started.elapsed() < Duration::from_millis(550));
+        keep.join().unwrap();
+    }
+
+    /// A frame that started arriving and then stalls is a plain timeout, never the restart hint.
+    #[test]
+    fn a_stalled_answer_after_one_byte_is_a_plain_timeout() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(endpoint::ipc_dir(data.path())).unwrap();
+        std::fs::write(endpoint::token_path(data.path()), TOKEN).unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(endpoint::socket_path(data.path())).unwrap();
+        let keep = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.write_all(b"{");
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        let r = client::call(
+            data.path(),
+            "status",
+            None,
+            &Routing::default(),
+            wire(json!({})),
+            Duration::from_millis(200),
+        );
+        assert_eq!(r, Err(ClientError::Timeout));
+        let text = r.unwrap_err().to_string();
+        assert!(!text.contains("restart"), "{text}");
         keep.join().unwrap();
     }
 
@@ -2002,6 +2035,26 @@ fn a_wrong_protocol_version_maps_to_a_restart_message() {
         crate::cli::CliError::Fail(m) => {
             assert!(m.contains("different version of the protocol"), "{m}");
             assert!(m.contains("restart the app"), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The CLI's own error text for no answer names the restart; a plain timeout keeps its wording,
+/// both from the one `ClientError::Display`.
+#[test]
+fn the_cli_error_text_for_no_answer_names_the_restart() {
+    match crate::cli::cmd_app::map_error(ClientError::NoAnswer) {
+        crate::cli::CliError::Fail(m) => {
+            assert!(m.contains("restart the app"), "{m}");
+            assert_eq!(m, ClientError::NoAnswer.to_string());
+        }
+        other => panic!("{other:?}"),
+    }
+    match crate::cli::cmd_app::map_error(ClientError::Timeout) {
+        crate::cli::CliError::Fail(m) => {
+            assert_eq!(m, "Writer did not answer in time");
+            assert_eq!(m, ClientError::Timeout.to_string());
         }
         other => panic!("{other:?}"),
     }
