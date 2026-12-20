@@ -139,7 +139,7 @@ fn a_running_feature_contributes_its_socket_commands_and_one_that_failed_to_star
     let app = app_with(fixture::registry::<MockRuntime>());
     let names: Vec<_> = running_ipc_commands(app.handle())
         .iter()
-        .map(|c| c.name)
+        .map(|c| c.name())
         .collect();
     assert_eq!(names, ["fixture-hello:greet"]);
     let registry = crate::ipc::Registry::new(running_ipc_commands(app.handle()));

@@ -8,13 +8,17 @@
 use super::call_digest::digest_of_input;
 use super::host::{BoxFuture, ChatHandle, Host, RunApproval, ToolRoute};
 use super::peer::testkit::{self, launcher_file};
+use super::protocol::Routing;
 use super::protocol::{ErrorCode, IpcError};
+use super::registry::Vault;
 use super::registry::PLUGIN_CALL_UNMATCHED;
-use super::registry::{identity, IpcCommand, ToolBinding, VaultRule};
-use super::registry::{Call, Vault};
+use super::registry::{
+    boxed, identity, Adapted, Call, CommandDescriptor, IpcCommand, Rpc, ToolBinding, VaultRule,
+};
 use super::{CALL_ARG, CHAT_KEY_ARG, SESSION_ARG};
 use crate::agent::tool_keys::ToolKeys;
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -58,23 +62,66 @@ const SKILL: ToolBinding = ToolBinding {
     normalize: identity,
     canonical: None,
 };
-/// Two chat-bound commands (each declares its tool) and one that is no tool's, local to the test:
-/// core names no feature's command.
-static COMMANDS: &[IpcCommand] = &[
-    test_command("test:run", &[RUN]),
-    test_command("test:skill", &[SKILL]),
-    test_command("test:open", &[]),
-];
-const fn test_command(name: &'static str, tools: &'static [ToolBinding]) -> IpcCommand {
-    IpcCommand {
-        name,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
+struct RunCmd;
+impl Rpc for RunCmd {
+    type Args = NoArgs;
+    type Reply = ();
+    fn name(&self) -> &'static str {
+        "test:run"
+    }
+    fn call(&self, _: Call, _: NoArgs) -> BoxFuture<'static, Result<(), IpcError>> {
+        boxed(std::future::pending())
+    }
+}
+struct SkillCmd;
+impl Rpc for SkillCmd {
+    type Args = NoArgs;
+    type Reply = ();
+    fn name(&self) -> &'static str {
+        "test:skill"
+    }
+    fn call(&self, _: Call, _: NoArgs) -> BoxFuture<'static, Result<(), IpcError>> {
+        boxed(std::future::pending())
+    }
+}
+struct OpenCmd;
+impl Rpc for OpenCmd {
+    type Args = NoArgs;
+    type Reply = ();
+    fn name(&self) -> &'static str {
+        "test:open"
+    }
+    fn call(&self, _: Call, _: NoArgs) -> BoxFuture<'static, Result<(), IpcError>> {
+        boxed(std::future::pending())
+    }
+}
+
+const fn descriptor(tools: &'static [ToolBinding]) -> CommandDescriptor {
+    CommandDescriptor {
         vault: VaultRule::Optional,
         timeout: Duration::from_secs(5),
         feature: None,
         tools,
-        run: |_| super::boxed(std::future::pending()),
     }
 }
+
+static RUN_EP: Adapted<RunCmd> = Adapted::new(RunCmd, descriptor(&[RUN]));
+static SKILL_EP: Adapted<SkillCmd> = Adapted::new(SkillCmd, descriptor(&[SKILL]));
+static OPEN_EP: Adapted<OpenCmd> = Adapted::new(OpenCmd, descriptor(&[]));
+
+/// Two chat-bound commands (each declares its tool) and one that is no tool's, local to the test:
+/// core names no feature's command.
+static COMMANDS: &[IpcCommand] = &[
+    IpcCommand { endpoint: &RUN_EP },
+    IpcCommand {
+        endpoint: &SKILL_EP,
+    },
+    IpcCommand { endpoint: &OPEN_EP },
+];
 const COMMAND: &IpcCommand = &COMMANDS[0];
 fn input() -> Value {
     json!({"code": "print(1)", "secrets": "A_TOKEN"})
@@ -256,13 +303,33 @@ fn call_with(
         chat("chat-a", &root, shell_open),
         chat("chat-b", &root, shell_open),
     );
-    let args: Map<String, Value> = args(&a, &b).as_object().unwrap().clone();
+    let mut args = args(&a, &b);
+    let routing = super::registry::take_routing(&mut args);
     let host: Arc<dyn Host> = Arc::new(App { a, b });
     Call {
         host,
         vault: Some(Vault { root, open: true }),
-        args,
-        command: COMMAND,
+        args: super::protocol::to_wire(&args).unwrap(),
+        command: COMMAND.endpoint,
+        routing,
+        origin: origin.into(),
+    }
+}
+
+fn make_call(
+    host: Arc<dyn Host>,
+    root: PathBuf,
+    command: &'static IpcCommand,
+    origin: impl Into<super::registry::Origin>,
+    mut value: Value,
+) -> Call {
+    let routing = super::registry::take_routing(&mut value);
+    Call {
+        host,
+        vault: Some(Vault { root, open: true }),
+        args: super::protocol::to_wire(&value).unwrap(),
+        command: command.endpoint,
+        routing,
         origin: origin.into(),
     }
 }
@@ -304,8 +371,10 @@ fn a_call_without_a_key_or_with_a_wrong_or_empty_one_is_refused() {
         let c = call(true, |_, _| json!({"chat": "chat-a", CHAT_KEY_ARG: key}));
         assert_eq!(refused(&c).code, ErrorCode::NotFound, "{key:?}");
     }
+    // a wrong type in the routing envelope is refused when the envelope decodes (typed Routing);
+    // here, with no key, the call is refused the same way as a missing key
     let wrong_type = call(true, |_, _| json!({"chat": "chat-a", CHAT_KEY_ARG: 7}));
-    assert_eq!(refused(&wrong_type).code, ErrorCode::InvalidArgs);
+    assert_eq!(refused(&wrong_type).code, ErrorCode::NotFound);
 }
 
 #[test]
@@ -476,21 +545,21 @@ fn a_running_call_with_input_x_serves_neither_another_tool_nor_the_same_tool_wit
         skill(b);
         json!({SESSION_ARG: "ses_b", CALL_ARG: "call-7", "skill": "other", CHAT_KEY_ARG: b.keys.agent})
     });
-    c.command = &COMMANDS[1];
+    c.command = COMMANDS[1].endpoint;
     assert_eq!(refused(&c).message, PLUGIN_CALL_UNMATCHED);
     // the same tool with input X is the one that is served
     let mut c = call_from(testkit::OTHER_AGENT_PEER, false, |_, b| {
         skill(b);
         json!({SESSION_ARG: "ses_b", CALL_ARG: "call-7", "skill": "demo", CHAT_KEY_ARG: b.keys.agent})
     });
-    c.command = &COMMANDS[1];
+    c.command = COMMANDS[1].endpoint;
     assert_eq!(c.chat().unwrap().id(), "chat-b");
     // a command that is no chat-bound tool's has no digest and is not served
     let mut c = call_from(testkit::OTHER_AGENT_PEER, false, |_, b| {
         b.running("ses_b", "call-7");
         json!({SESSION_ARG: "ses_b", CALL_ARG: "call-7", CHAT_KEY_ARG: b.keys.agent})
     });
-    c.command = &COMMANDS[2];
+    c.command = COMMANDS[2].endpoint;
     assert_eq!(refused(&c).message, PLUGIN_CALL_UNMATCHED);
 }
 
@@ -503,19 +572,13 @@ fn a_running_plugin_call_is_served_once_and_the_second_is_refused() {
     let key = b.keys.agent.clone();
     let host: Arc<dyn Host> = Arc::new(App { a, b });
     let make = || {
-        Call {
-        host: host.clone(),
-        vault: Some(Vault {
-            root: root.clone(),
-            open: true,
-        }),
-        args: json!({SESSION_ARG: "ses_b", CALL_ARG: "call-7", "code": "print(1)", "secrets": "A_TOKEN", CHAT_KEY_ARG: key})
-            .as_object()
-            .unwrap()
-            .clone(),
-        command: COMMAND,
-        origin: testkit::peer(Some(testkit::OTHER_AGENT_PEER), &dir).into(),
-    }
+        make_call(
+            host.clone(),
+            root.clone(),
+            COMMAND,
+            testkit::peer(Some(testkit::OTHER_AGENT_PEER), &dir),
+            json!({SESSION_ARG: "ses_b", CALL_ARG: "call-7", "code": "print(1)", "secrets": "A_TOKEN", CHAT_KEY_ARG: key}),
+        )
     };
     assert_eq!(make().chat().unwrap().id(), "chat-b");
     assert_eq!(
@@ -545,19 +608,13 @@ fn a_call_refused_for_another_reason_is_not_spent() {
     let key = b.keys.agent.clone();
     let host: Arc<dyn Host> = Arc::new(App { a, b });
     let mk = |peer: u32| {
-        Call {
-        host: host.clone(),
-        vault: Some(Vault {
-            root: root.clone(),
-            open: true,
-        }),
-        args: json!({SESSION_ARG: "ses_b", CALL_ARG: "call-7", "code": "print(1)", "secrets": "A_TOKEN", CHAT_KEY_ARG: key})
-            .as_object()
-            .unwrap()
-            .clone(),
-        command: COMMAND,
-        origin: testkit::peer(Some(peer), &dir).into(),
-    }
+        make_call(
+            host.clone(),
+            root.clone(),
+            COMMAND,
+            testkit::peer(Some(peer), &dir),
+            json!({SESSION_ARG: "ses_b", CALL_ARG: "call-7", "code": "print(1)", "secrets": "A_TOKEN", CHAT_KEY_ARG: key}),
+        )
     };
     // a process outside B's tree is refused before the call is looked at
     assert!(mk(testkit::OUTSIDER).chat().is_err());
@@ -583,17 +640,32 @@ fn a_call_that_names_no_chat_or_two_is_refused() {
 }
 
 #[test]
-fn the_reserved_arguments_belong_to_every_command() {
-    let c = call(
-        true,
-        |a, _| json!({SESSION_ARG: "s", "chat": "chat-a", CHAT_KEY_ARG: a.keys.agent, "x": 1}),
+fn the_routing_is_the_envelope_and_reserved_keys_in_arguments_open_nothing() {
+    let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let (a, b) = (chat("chat-a", &root, true), chat("chat-b", &root, true));
+    let key = a.keys.agent.clone().unwrap();
+    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let dir = launcher_file();
+    let peer = testkit::peer(Some(testkit::AGENT_PEER), &dir);
+    let c = Call {
+        host,
+        vault: Some(Vault {
+            root: root.clone(),
+            open: true,
+        }),
+        routing: Routing::default(),
+        args: super::protocol::to_wire(&json!({
+            "chat": "chat-a", CHAT_KEY_ARG: key, SESSION_ARG: "ses_abc", CALL_ARG: "call-1", "x": 1
+        }))
+        .unwrap(),
+        command: COMMAND.endpoint,
+        origin: peer.into(),
+    };
+    assert_eq!(
+        refused(&c).code,
+        ErrorCode::NotFound,
+        "args are not routing"
     );
-    assert!(c.only_args(&["chat"]).is_err(), "x is nobody's");
-    let c = call(
-        true,
-        |a, _| json!({SESSION_ARG: "s", "chat": "chat-a", CHAT_KEY_ARG: a.keys.agent}),
-    );
-    assert!(c.only_args(&["chat"]).is_ok());
 }
 
 /// ADR 2026-12-02, D5: the key is a second factor. The call must come from the process tree of the
@@ -678,16 +750,13 @@ fn a_shell_call_while_the_tools_are_starting_is_told_to_try_again() {
     let b = chat("chat-b", &root, false);
     let key = a.keys.shell.clone();
     let host: Arc<dyn Host> = Arc::new(App { a, b });
-    let c = Call {
+    let c = make_call(
         host,
-        vault: Some(Vault { root, open: true }),
-        args: json!({"chat": "chat-a", CHAT_KEY_ARG: key})
-            .as_object()
-            .unwrap()
-            .clone(),
-        command: COMMAND,
-        origin: peer.into(),
-    };
+        root,
+        COMMAND,
+        peer.clone(),
+        json!({"chat": "chat-a", CHAT_KEY_ARG: key}),
+    );
     let e = refused(&c);
     assert_eq!(e.code, ErrorCode::Unavailable);
     assert_eq!(e.message, super::registry::TOOLS_STARTING);

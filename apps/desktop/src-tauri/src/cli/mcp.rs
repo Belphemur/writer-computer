@@ -957,8 +957,9 @@ mod tests {
                 _: &Env,
                 _: &str,
                 _: Option<&Path>,
-                _: Map<String, Value>,
-            ) -> Result<Value, crate::ipc::client::ClientError> {
+                _: crate::ipc::protocol::Routing,
+                _: rmpv::Value,
+            ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
                 Err(crate::ipc::client::ClientError::NotRunning)
             }
             fn command_panicked(&self, feature: Option<&'static str>) {

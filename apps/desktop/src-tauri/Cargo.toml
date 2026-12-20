@@ -90,6 +90,11 @@ lingua = { version = "=1.8.0", default-features = false, features = ["english", 
 # only src/git/ names it.
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "status"] }
 pdf_oxide = { version = "=0.3.78", default-features = false }
+# CLI-to-app socket wire (ADR 2026-12-20): one length-prefixed MessagePack codec in
+# `ipc/protocol.rs`; exact pins, `rmpv` with-serde for the dynamic envelope args.
+rmp-serde = "=1.3.1"
+rmpv = { version = "=1.3.1", features = ["with-serde"] }
+serde_bytes = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

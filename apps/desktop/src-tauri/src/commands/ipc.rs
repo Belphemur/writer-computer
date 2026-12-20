@@ -389,7 +389,6 @@ mod tests {
     use super::*;
     use crate::agent::ports::{AppLinkPort, InAppCall};
     use crate::ipc::client::ClientError;
-    use serde_json::Map;
 
     struct OneVault;
 
@@ -452,14 +451,28 @@ mod tests {
         let app = tauri::test::mock_app();
         let port = AppDispatch(app.handle().clone());
         let env = crate::cli::Env::system();
-        let before = port.link(call()).call(&env, "status", None, Map::new());
+        let empty = crate::ipc::protocol::to_wire(&serde_json::json!({})).unwrap();
+        let before = port.link(call()).call(
+            &env,
+            "status",
+            None,
+            crate::ipc::protocol::Routing::default(),
+            empty.clone(),
+        );
         assert!(matches!(before, Err(ClientError::NotRunning)), "{before:?}");
         let dispatcher = Arc::new(Dispatcher::new(Registry::new([]), Arc::new(OneVault)));
         app.manage(InAppIpc(dispatcher));
         let v = port
             .link(call())
-            .call(&env, "status", None, Map::new())
+            .call(
+                &env,
+                "status",
+                None,
+                crate::ipc::protocol::Routing::default(),
+                empty,
+            )
             .unwrap();
+        let v = crate::cli::cmd_app::wire_to_json(v);
         assert_eq!(v["version"], "1.2.3");
     }
 }

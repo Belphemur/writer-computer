@@ -1,14 +1,16 @@
-//! The blocking client the `writer` CLI uses: read the token, connect, send one request, wait for
-//! the answer (ADR 2026-11-18, point 5). No tokio: a `UnixStream` on Unix, the pipe opened as a
-//! file on Windows.
+//! The blocking client the `writer` CLI uses: read the token, connect, send one request frame,
+//! wait for the answer frame (ADR 2026-11-18, point 5; frames ADR 2026-12-20). No tokio: a
+//! `UnixStream` on Unix, the pipe opened as a file on Windows.
 //!
 //! "Writer is not running" is not an error of the exchange but a fact about the endpoint: no token
 //! file, no socket, or a socket nobody listens on ([`ClientError::NotRunning`]).
 
 use super::endpoint;
-use super::protocol::{parse_response, request_json, RemoteError, MAX_MESSAGE_BYTES};
-use serde_json::{Map, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use super::protocol::{
+    declared_len, decode_value, encode_frame, from_wire, Error, ErrorCode, Request, Response,
+    Routing, FRAME_HEADER_BYTES, VERSION,
+};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ pub enum ClientError {
     /// The app did not answer within the wait.
     Timeout,
     /// The app answered with an error.
-    Remote(RemoteError),
+    Remote(Error),
     /// The exchange itself went wrong (a broken or foreign answer).
     Protocol(String),
 }
@@ -38,17 +40,30 @@ impl std::fmt::Display for ClientError {
 /// One request id per process is enough: a connection carries one request.
 const REQUEST_ID: &str = "1";
 
-/// The wire line of a request (the client's encoder, pinned by `shared/ipc-vectors.json`).
+/// The frame of a request (the client's encoder, pinned by `shared/ipc-vectors.json`).
 pub fn encode_request(
     token: &str,
     cmd: &str,
     vault: Option<&str>,
-    args: &Map<String, Value>,
-) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&request_json(REQUEST_ID, token, cmd, vault, args))
-        .expect("a JSON value always serializes");
-    line.push(b'\n');
-    line
+    routing: &Routing,
+    args: rmpv::Value,
+) -> Result<Vec<u8>, ClientError> {
+    let request = Request {
+        v: VERSION,
+        id: REQUEST_ID.to_string(),
+        token: token.to_string(),
+        cmd: cmd.to_string(),
+        vault: vault.map(str::to_string),
+        routing: routing.clone(),
+        args,
+    };
+    encode_frame(&request).map_err(|e| match e.code {
+        ErrorCode::TooLarge => ClientError::Remote(Error {
+            code: e.code.as_str().to_string(),
+            message: "the request is too large".to_string(),
+        }),
+        _ => ClientError::Protocol(e.message),
+    })
 }
 
 /// Send `cmd` and return its result. A token the app has since rotated (the app restarted between
@@ -57,13 +72,15 @@ pub fn call(
     dir: &Path,
     cmd: &str,
     vault: Option<&str>,
-    args: &Map<String, Value>,
+    routing: &Routing,
+    args: rmpv::Value,
     wait: Duration,
-) -> Result<Value, ClientError> {
+) -> Result<rmpv::Value, ClientError> {
     let mut last = None;
     for _ in 0..2 {
         let token = endpoint::read_token(dir).ok_or(ClientError::NotRunning)?;
-        match exchange(dir, &encode_request(&token, cmd, vault, args), wait) {
+        let request = encode_request(&token, cmd, vault, routing, args.clone())?;
+        match exchange(dir, &request, wait) {
             Err(ClientError::Remote(e)) if e.code == "unauthorized" => {
                 last = Some(ClientError::Remote(e));
             }
@@ -73,9 +90,15 @@ pub fn call(
     Err(last.unwrap_or(ClientError::NotRunning))
 }
 
-fn exchange(dir: &Path, request: &[u8], wait: Duration) -> Result<Value, ClientError> {
-    let reply = transport::roundtrip(dir, request, wait)?;
-    let response = parse_response(&reply).map_err(ClientError::Protocol)?;
+fn exchange(dir: &Path, request: &[u8], wait: Duration) -> Result<rmpv::Value, ClientError> {
+    let value = transport::roundtrip(dir, request, wait)?;
+    let response: Response = from_wire(value)
+        .map_err(|_| ClientError::Protocol("the answer is not a response".into()))?;
+    if response.v != VERSION {
+        return Err(ClientError::Protocol(
+            "the app speaks another protocol version".into(),
+        ));
+    }
     if response.id != REQUEST_ID && !response.id.is_empty() {
         return Err(ClientError::Protocol(
             "the answer is for another request".into(),
@@ -84,28 +107,21 @@ fn exchange(dir: &Path, request: &[u8], wait: Duration) -> Result<Value, ClientE
     response.outcome.map_err(ClientError::Remote)
 }
 
-/// Read one answer line of at most [`MAX_MESSAGE_BYTES`].
-fn read_answer<R: Read>(reader: R) -> Result<Vec<u8>, ClientError> {
-    let mut buf = Vec::new();
-    let mut limited = BufReader::new(reader).take(MAX_MESSAGE_BYTES as u64 + 2);
-    match limited.read_until(b'\n', &mut buf) {
-        Ok(0) => Err(ClientError::Protocol("Writer closed the connection".into())),
-        Ok(_) => {
-            while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                buf.pop();
-            }
-            Ok(buf)
+/// Read one answer frame of at most [`super::protocol::MAX_MESSAGE_BYTES`].
+fn read_answer<R: Read>(mut reader: R) -> Result<rmpv::Value, ClientError> {
+    let io = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ClientError::Timeout,
+        std::io::ErrorKind::UnexpectedEof => {
+            ClientError::Protocol("Writer closed the connection".into())
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            Err(ClientError::Timeout)
-        }
-        Err(e) => Err(ClientError::Protocol(e.to_string())),
-    }
+        _ => ClientError::Protocol(e.to_string()),
+    };
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    reader.read_exact(&mut header).map_err(io)?;
+    let len = declared_len(header).map_err(|e| ClientError::Protocol(e.message))?;
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).map_err(io)?;
+    decode_value(&payload).map_err(|e| ClientError::Protocol(e.message))
 }
 
 #[cfg(unix)]
@@ -114,7 +130,11 @@ mod transport {
     use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
 
-    pub fn roundtrip(dir: &Path, request: &[u8], wait: Duration) -> Result<Vec<u8>, ClientError> {
+    pub fn roundtrip(
+        dir: &Path,
+        request: &[u8],
+        wait: Duration,
+    ) -> Result<rmpv::Value, ClientError> {
         let mut stream =
             UnixStream::connect(endpoint::socket_path(dir)).map_err(|e| match e.kind() {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused => ClientError::NotRunning,
@@ -134,7 +154,11 @@ mod transport {
 
     /// A pipe handle has no read timeout, so the exchange runs on a thread that is abandoned when
     /// the wait is over (the process exits right after).
-    pub fn roundtrip(_dir: &Path, request: &[u8], wait: Duration) -> Result<Vec<u8>, ClientError> {
+    pub fn roundtrip(
+        _dir: &Path,
+        request: &[u8],
+        wait: Duration,
+    ) -> Result<rmpv::Value, ClientError> {
         let name =
             super::super::windows::pipe_name().map_err(|e| ClientError::Protocol(e.to_string()))?;
         let mut pipe = std::fs::OpenOptions::new()

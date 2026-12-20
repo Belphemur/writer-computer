@@ -1,36 +1,39 @@
-//! The wire format of the CLI-to-app socket (ADR 2026-11-18, spec `SPECs/writer-cli-spec.md`
-//! "Talking to the running app"): one JSON object per line, UTF-8, at most [`MAX_MESSAGE_BYTES`].
+//! The wire format of the CLI-to-app socket (ADR 2026-12-20, spec `SPECs/writer-cli-spec.md`
+//! "Talking to the running app"): a `u32` little-endian byte length followed by exactly one
+//! MessagePack value, at most [`MAX_MESSAGE_BYTES`]. Field names ride as maps (`rmp_serde`
+//! `to_vec_named`), never positional arrays.
 //!
 //! ```text
-//! {"v":1,"id":"1","token":"...","cmd":"open","vault":"/abs/vault","args":{"path":"Note.md"}}
-//! {"v":1,"id":"1","ok":true,"result":{...}}
-//! {"v":1,"id":"1","ok":false,"error":{"code":"invalid_args","message":"..."}}
+//! Request  { v, id, token, cmd, vault: Option<String>, routing: Routing, args: rmpv::Value }
+//! Response { v, id, outcome: Result<rmpv::Value, Error> }
+//! Error    { code, message }
 //! ```
 //!
 //! The shapes are pinned for both ends by `shared/ipc-vectors.json` (read by the server tests and
 //! the client tests). Nothing here does IO.
 
-use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// The protocol version both ends speak. An unknown `v` is refused.
+/// The protocol version both ends speak. An unknown `v` is refused; a breaking change bumps it
+/// (additive optional fields and new commands stay on `v = 1`).
 pub const VERSION: u32 = 1;
-/// The longest request or response line, newline excluded. 1 MiB carries one skill write's
-/// 256 KiB of file text (`skills_store::MAX_WRITE_CALL_BYTES`, ADR
-/// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit:
-/// the CLI forwards `files` as a JSON string inside the JSON request, so its text is
-/// escaped twice, plus the 64 KiB SKILL.md and the envelope).
+/// The longest message payload before its 4-byte length prefix. 1 MiB carries one skill write's
+/// 256 KiB of file text (`skills_store::MAX_WRITE_CALL_BYTES`), the 64 KiB SKILL.md and the
+/// envelope. A frame whose declared length is over is refused before its buffer is allocated.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-/// How long the server waits for a request line to arrive.
+/// How long the server waits for a request frame to arrive.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// The default time a command may take (server deadline and client wait).
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bytes of the little-endian `u32` frame length before the payload.
+pub const FRAME_HEADER_BYTES: usize = 4;
 
 /// A machine-readable refusal. The string form is the wire `code`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
-    /// Not JSON, not an object of the expected shape, or not a single line.
+    /// Not a MessagePack frame of the expected shape.
     BadRequest,
     /// The token is missing or wrong. The message never says which.
     Unauthorized,
@@ -111,8 +114,47 @@ impl From<crate::vault_ops::VaultOpError> for IpcError {
     }
 }
 
-/// One request line, as sent. `id` is echoed back.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// The wire error in a response: the code as a string (so a newer app's code does not break an
+/// older CLI) and the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Error {
+    pub code: String,
+    pub message: String,
+}
+
+/// The older name of [`Error`] on the client side.
+pub type RemoteError = Error;
+
+impl From<IpcError> for Error {
+    fn from(e: IpcError) -> Self {
+        Error {
+            code: e.code.as_str().to_string(),
+            message: e.message,
+        }
+    }
+}
+
+/// Who a socket request says it is for (ADR 2026-12-02): the reserved keys moved out of the
+/// command's `args` into the envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Routing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_key: Option<String>,
+}
+
+fn empty_args() -> rmpv::Value {
+    rmpv::Value::Map(Vec::new())
+}
+
+/// One request frame's value. `id` is echoed back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub v: u32,
     #[serde(default)]
@@ -121,110 +163,149 @@ pub struct Request {
     #[serde(default)]
     pub token: String,
     pub cmd: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
     #[serde(default)]
-    pub args: Map<String, Value>,
+    pub routing: Routing,
+    #[serde(default = "empty_args")]
+    pub args: rmpv::Value,
 }
 
-/// The JSON of a request (the client's encoder; the server only ever parses).
-pub fn request_json(
-    id: &str,
-    token: &str,
-    cmd: &str,
-    vault: Option<&str>,
-    args: &Map<String, Value>,
-) -> Value {
-    let mut v = json!({ "v": VERSION, "id": id, "token": token, "cmd": cmd, "args": args });
-    if let Some(vault) = vault {
-        v["vault"] = json!(vault);
-    }
-    v
-}
-
-/// Parse one request line (without its newline). The error is always the generic
-/// `bad_request`: a peer that sends garbage learns nothing about the shape.
-pub fn parse_request(line: &[u8]) -> Result<Request, IpcError> {
-    serde_json::from_slice(line)
-        .map_err(|_| IpcError::new(ErrorCode::BadRequest, "malformed request"))
-}
-
-/// The response line (with its trailing newline). `id` is empty when the request never parsed.
-pub fn response_line(id: &str, outcome: &Result<Value, IpcError>) -> Vec<u8> {
-    let body = match outcome {
-        Ok(result) => json!({ "v": VERSION, "id": id, "ok": true, "result": result }),
-        Err(e) => json!({
-            "v": VERSION, "id": id, "ok": false,
-            "error": { "code": e.code.as_str(), "message": e.message }
-        }),
-    };
-    let mut line = serde_json::to_vec(&body).expect("a JSON value always serializes");
-    if line.len() > MAX_MESSAGE_BYTES {
-        // A result that does not fit is a bug of the command, not something to truncate.
-        line = serde_json::to_vec(&json!({
-            "v": VERSION, "id": id, "ok": false,
-            "error": { "code": ErrorCode::TooLarge.as_str(), "message": "the answer is too large" }
-        }))
-        .expect("a JSON value always serializes");
-    }
-    line.push(b'\n');
-    line
-}
-
-/// A parsed response line, on the client.
-#[derive(Debug, Clone, PartialEq)]
+/// One answer frame's value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
+    pub v: u32,
     pub id: String,
-    pub outcome: Result<Value, RemoteError>,
+    pub outcome: Result<rmpv::Value, Error>,
 }
 
-/// An error the app answered with: the wire code (kept as a string so a newer app's code does not
-/// break an older CLI) and message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteError {
-    pub code: String,
-    pub message: String,
-}
+impl Response {
+    pub fn from_outcome(id: impl Into<String>, outcome: Result<rmpv::Value, IpcError>) -> Self {
+        Response {
+            v: VERSION,
+            id: id.into(),
+            outcome: outcome.map_err(Error::from),
+        }
+    }
 
-/// An error of the app as a client reads it off the wire: the same code and message whether it
-/// came over the socket or from the app's direct dispatcher (`server::DirectLink`).
-impl From<IpcError> for RemoteError {
-    fn from(e: IpcError) -> Self {
-        RemoteError {
-            code: e.code.as_str().to_string(),
-            message: e.message,
+    pub fn error(id: impl Into<String>, error: IpcError) -> Self {
+        Response {
+            v: VERSION,
+            id: id.into(),
+            outcome: Err(error.into()),
         }
     }
 }
 
-pub fn parse_response(line: &[u8]) -> Result<Response, String> {
-    let v: Value =
-        serde_json::from_slice(line).map_err(|_| "the answer is not JSON".to_string())?;
-    if v.get("v").and_then(Value::as_u64) != Some(u64::from(VERSION)) {
-        return Err("the app speaks another protocol version".into());
+/// A typed value as the dynamic MessagePack value of the wire: named encoding (`to_vec_named`),
+/// never positional. `rmpv::ext::to_value` is not used: it writes structs as arrays.
+pub fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
+    let bytes = rmp_serde::to_vec_named(value)
+        .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))?;
+    rmp_serde::from_slice(&bytes)
+        .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
+}
+
+/// The one way a dynamic wire value becomes a typed value.
+pub fn from_wire<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
+    let bytes = rmp_serde::to_vec_named(&value).map_err(|e| e.to_string())?;
+    rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// The declared payload length of a frame header, refused before any buffer is allocated when it
+/// is over [`MAX_MESSAGE_BYTES`].
+pub fn declared_len(header: [u8; FRAME_HEADER_BYTES]) -> Result<usize, IpcError> {
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_MESSAGE_BYTES {
+        Err(IpcError::new(
+            ErrorCode::TooLarge,
+            "the request is too large",
+        ))
+    } else {
+        Ok(len)
     }
-    let id = v
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let outcome = match v.get("ok").and_then(Value::as_bool) {
-        Some(true) => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
-        Some(false) => {
-            let text = |k: &str| {
-                v.pointer(&format!("/error/{k}"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            Err(RemoteError {
-                code: text("code"),
-                message: text("message"),
-            })
+}
+
+/// One MessagePack payload value (without its length prefix).
+pub fn decode_value(payload: &[u8]) -> Result<rmpv::Value, IpcError> {
+    let mut cursor = std::io::Cursor::new(payload);
+    let value = rmpv::decode::read_value(&mut cursor)
+        .map_err(|_| IpcError::new(ErrorCode::BadRequest, "malformed request"))?;
+    if cursor.position() as usize != payload.len() {
+        return Err(IpcError::new(ErrorCode::BadRequest, "malformed request"));
+    }
+    Ok(value)
+}
+
+/// The named MessagePack payload of a value, with its length prefix; the one encoder.
+fn frame_of<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
+    let payload = rmp_serde::to_vec_named(value)
+        .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the message"))?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| IpcError::new(ErrorCode::TooLarge, "the message is too large"))?;
+    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+/// One whole frame: length prefix plus payload, refused when the payload is over the cap.
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
+    let frame = frame_of(value)?;
+    if frame.len() - FRAME_HEADER_BYTES > MAX_MESSAGE_BYTES {
+        return Err(IpcError::new(
+            ErrorCode::TooLarge,
+            "the message is too large",
+        ));
+    }
+    Ok(frame)
+}
+
+/// The test seam for a frame whose declared length is over the cap: the reader refuses it before
+/// allocating, so the writer must be able to produce the header without the cap check.
+#[cfg(test)]
+pub fn encode_frame_unchecked<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
+    frame_of(value)
+}
+
+/// Decode one whole frame from bytes (the server tests' shared vectors). Refuses a declared
+/// length over the cap before allocating.
+pub fn decode_frame_bytes(frame: &[u8]) -> Result<rmpv::Value, IpcError> {
+    if frame.len() < FRAME_HEADER_BYTES {
+        return Err(IpcError::new(ErrorCode::BadRequest, "malformed request"));
+    }
+    let header: [u8; FRAME_HEADER_BYTES] = frame[..FRAME_HEADER_BYTES].try_into().expect("4 bytes");
+    let len = declared_len(header)?;
+    let payload = &frame[FRAME_HEADER_BYTES..];
+    if payload.len() != len {
+        return Err(IpcError::new(ErrorCode::BadRequest, "malformed request"));
+    }
+    decode_value(payload)
+}
+
+/// Read one length-prefixed MessagePack frame from an async reader. A declared length over
+/// [`MAX_MESSAGE_BYTES`] is refused before the buffer is allocated.
+pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<rmpv::Value, IpcError> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(IpcError::new(ErrorCode::BadRequest, "empty request"));
         }
-        None => return Err("the answer has no ok field".into()),
-    };
-    Ok(Response { id, outcome })
+        Err(_) => {
+            return Err(IpcError::new(ErrorCode::BadRequest, "malformed request"));
+        }
+    }
+    let len = declared_len(header)?;
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|_| IpcError::new(ErrorCode::BadRequest, "the request is not a full frame"))?;
+    decode_value(&payload)
 }
 
 /// Constant-time token comparison (the length of a token is not secret, its bytes are).

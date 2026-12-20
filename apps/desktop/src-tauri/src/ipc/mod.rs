@@ -36,15 +36,19 @@ mod route_tests;
 #[cfg(test)]
 mod tests;
 
-/// The reserved argument with the backend's session id (OpenCode's plugin tool), in place of `chat`.
+/// The envelope routing field with the backend's session id (OpenCode's plugin tool), in place of
+/// `chat` (ADR 2026-12-20: reserved keys live in `Routing`, never in a command's arguments).
+#[cfg(test)]
 pub const SESSION_ARG: &str = "session";
-/// The reserved argument with the chat's capability key (ADR 2026-12-02, decision D1): the secret
-/// Writer gave the process it started for that chat. [`Call::chat`] serves a chat-bound call only
-/// when the chat and the key match, so a chat id read from the vault's files is no authority.
+/// The envelope routing field with the chat's capability key (ADR 2026-12-02, decision D1): the
+/// secret Writer gave the process it started for that chat. [`Call::chat`] serves a chat-bound call
+/// only when the chat and the key match, so a chat id read from the vault's files is no authority.
+#[cfg(test)]
 pub const CHAT_KEY_ARG: &str = "chat_key";
-/// The reserved argument with the id of the plugin tool call that makes the request (ADR
+/// The envelope routing field with the id of the plugin tool call that makes the request (ADR
 /// 2026-12-02 D6): with `session` it must name a `writer_<tool>` part the app's own OpenCode event
 /// stream shows running for that session, and it is served once.
+#[cfg(test)]
 pub const CALL_ARG: &str = "call";
 
 /// The one answer for a chat-bound call that cannot be tied to a live chat, and the one place it
@@ -62,7 +66,7 @@ pub use card_wait::{
 pub use host::{Approval, BoxFuture, ChatHandle, Host, RunApproval, RunLease, ToolRoute};
 pub use protocol::{ErrorCode, IpcError};
 pub use registry::{
-    boxed, identity, Call, InAppCaller, IpcCommand, Origin, Registry, Routed, ToolBinding,
-    VaultRule,
+    boxed, identity, Adapted, Call, CommandDescriptor, Ctx, Endpoint, InAppCaller, IpcCommand,
+    Origin, Registry, Routed, Rpc, ToolBinding, VaultRule,
 };
 pub use secret_request::SecretRow;

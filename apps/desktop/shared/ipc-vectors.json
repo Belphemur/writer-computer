@@ -1,5 +1,5 @@
 {
-  "description": "Request and response vectors of the CLI-to-app socket (ADR 2026-11-18). Read by the server tests (ipc::tests, through ipc::server::admit and protocol::response_line) and the client tests (ipc::client::encode_request and protocol::parse_response). `requests` are valid lines the client must produce byte-for-byte as JSON values and the server must admit; `refusals` are lines the server must refuse with the code; `responses` pin the answer shape both ways.",
+  "description": "Golden MessagePack frames of the CLI-to-app socket (ADR 2026-12-20). Read by the server tests (ipc::tests, through ipc::server::admit and handle_connection) and the client tests (ipc::client::encode_request and the response decoder). Every frame is a u32 little-endian byte length followed by exactly one named MessagePack value; `rawHex` is a byte stream that is not a valid frame or is refused before parsing.",
   "version": 1,
   "maxMessageBytes": 1048576,
   "token": "T0KEN-0123456789",
@@ -8,199 +8,109 @@
       "name": "status without a vault",
       "cmd": "status",
       "vault": null,
-      "args": {},
-      "line": {
-        "v": 1,
-        "id": "1",
-        "token": "T0KEN-0123456789",
-        "cmd": "status",
-        "args": {}
-      }
+      "frameHex": "3a00000086a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a6737461747573a7726f7574696e6780a46172677380"
     },
     {
       "name": "status of a vault",
       "cmd": "status",
       "vault": "/vaults/Notes",
-      "args": {},
-      "line": {
-        "v": 1,
-        "id": "1",
-        "token": "T0KEN-0123456789",
-        "cmd": "status",
-        "vault": "/vaults/Notes",
-        "args": {}
-      }
+      "frameHex": "4e00000087a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a6737461747573a57661756c74ad2f7661756c74732f4e6f746573a7726f7574696e6780a46172677380"
     },
     {
       "name": "open with options",
       "cmd": "open",
       "vault": "/vaults/Notes",
-      "args": {
-        "path": "Projects/Alpha.md",
-        "newTab": true,
-        "line": 12
-      },
-      "line": {
-        "v": 1,
-        "id": "1",
-        "token": "T0KEN-0123456789",
-        "cmd": "open",
-        "vault": "/vaults/Notes",
-        "args": {
-          "path": "Projects/Alpha.md",
-          "newTab": true,
-          "line": 12
-        }
-      }
+      "frameHex": "7100000087a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a46f70656ea57661756c74ad2f7661756c74732f4e6f746573a7726f7574696e6780a46172677383a470617468b150726f6a656374732f416c7068612e6d64a66e6577546162c3a46c696e650c"
     },
     {
       "name": "reveal",
       "cmd": "reveal",
       "vault": "/vaults/Notes",
-      "args": {
-        "path": "Projects"
-      },
-      "line": {
-        "v": 1,
-        "id": "1",
-        "token": "T0KEN-0123456789",
-        "cmd": "reveal",
-        "vault": "/vaults/Notes",
-        "args": {
-          "path": "Projects"
-        }
-      }
+      "frameHex": "5c00000087a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a672657665616ca57661756c74ad2f7661756c74732f4e6f746573a7726f7574696e6780a46172677381a470617468a850726f6a65637473"
     },
     {
       "name": "active",
       "cmd": "active",
       "vault": "/vaults/Notes",
-      "args": {},
-      "line": {
-        "v": 1,
-        "id": "1",
-        "token": "T0KEN-0123456789",
-        "cmd": "active",
-        "vault": "/vaults/Notes",
-        "args": {}
-      }
-    }
-  ],
-  "refusals": [
-    {
-      "name": "not JSON",
-      "raw": "hello",
-      "code": "bad_request"
+      "frameHex": "4e00000087a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a6616374697665a57661756c74ad2f7661756c74732f4e6f746573a7726f7574696e6780a46172677380"
     },
     {
-      "name": "a JSON array",
-      "raw": "[1,2]",
-      "code": "bad_request"
-    },
-    {
-      "name": "args that are not an object",
-      "raw": "{\"v\": 1, \"id\": \"1\", \"token\": \"T0KEN-0123456789\", \"cmd\": \"status\", \"args\": [1]}",
-      "code": "bad_request"
-    },
-    {
-      "name": "a missing token",
-      "raw": "{\"v\": 1, \"id\": \"2\", \"cmd\": \"status\", \"args\": {}}",
-      "code": "unauthorized"
-    },
-    {
-      "name": "a wrong token",
-      "raw": "{\"v\": 1, \"id\": \"1\", \"token\": \"not-the-token\", \"cmd\": \"status\", \"args\": {}}",
-      "code": "unauthorized"
-    },
-    {
-      "name": "an empty token",
-      "raw": "{\"v\": 1, \"id\": \"1\", \"token\": \"\", \"cmd\": \"status\", \"args\": {}}",
-      "code": "unauthorized"
-    },
-    {
-      "name": "a wrong token on an unknown command stays unauthorized",
-      "raw": "{\"v\": 1, \"id\": \"1\", \"token\": \"bad\", \"cmd\": \"nope\", \"args\": {}}",
-      "code": "unauthorized"
-    },
-    {
-      "name": "an unknown version",
-      "raw": "{\"v\": 2, \"id\": \"1\", \"token\": \"T0KEN-0123456789\", \"cmd\": \"status\", \"args\": {}}",
-      "code": "unsupported_version"
-    },
-    {
-      "name": "an unknown command",
-      "raw": "{\"v\": 1, \"id\": \"1\", \"token\": \"T0KEN-0123456789\", \"cmd\": \"nope\", \"args\": {}}",
-      "code": "unknown_command"
-    },
-    {
-      "name": "a command that runs code is not in the allowlist",
-      "raw": "{\"v\": 1, \"id\": \"1\", \"token\": \"T0KEN-0123456789\", \"cmd\": \"eval\", \"args\": {\"code\": \"1+1\"}}",
-      "code": "unknown_command"
-    },
-    {
-      "name": "a command of a feature that is not registered",
-      "raw": "{\"v\": 1, \"id\": \"1\", \"token\": \"T0KEN-0123456789\", \"cmd\": \"excalidraw:export\", \"vault\": \"/vaults/Notes\", \"args\": {\"path\": \"a.excalidraw.md\"}}",
-      "code": "unknown_command"
+      "name": "routed status",
+      "cmd": "status",
+      "vault": null,
+      "routing": {
+        "chat": "chat-a",
+        "chat_key": "k-1"
+      },
+      "frameHex": "5300000086a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a6737461747573a7726f7574696e6782a463686174a6636861742d61a8636861745f6b6579a36b2d31a46172677380"
     }
   ],
   "responses": [
     {
       "name": "ok with a result",
-      "line": {
-        "v": 1,
-        "id": "1",
-        "ok": true,
-        "result": {
-          "version": "0.8.0",
-          "vaults": [],
-          "vaultOpen": null
-        }
+      "id": "1",
+      "ok": true,
+      "result": {
+        "version": "0.8.0",
+        "vaults": [],
+        "vaultOpen": null
       },
-      "expect": {
-        "ok": true,
-        "id": "1",
-        "result": {
-          "version": "0.8.0",
-          "vaults": [],
-          "vaultOpen": null
-        }
-      }
+      "frameHex": "3700000083a17601a26964a131a76f7574636f6d6581a24f6b83a776657273696f6ea5302e382e30a67661756c747390a97661756c744f70656ec0"
     },
     {
       "name": "an error",
-      "line": {
-        "v": 1,
-        "id": "1",
-        "ok": false,
-        "error": {
-          "code": "unauthorized",
-          "message": "unauthorized"
-        }
-      },
-      "expect": {
-        "ok": false,
-        "id": "1",
-        "code": "unauthorized",
-        "message": "unauthorized"
-      }
+      "id": "1",
+      "ok": false,
+      "code": "unauthorized",
+      "message": "unauthorized",
+      "frameHex": "3e00000083a17601a26964a131a76f7574636f6d6581a345727282a4636f6465ac756e617574686f72697a6564a76d657373616765ac756e617574686f72697a6564"
+    }
+  ],
+  "refusals": [
+    {
+      "name": "malformed messagepack",
+      "rawHex": "02000000ffff",
+      "code": "bad_request"
     },
     {
-      "name": "an error before the request parsed has no id",
-      "line": {
-        "v": 1,
-        "id": "",
-        "ok": false,
-        "error": {
-          "code": "bad_request",
-          "message": "malformed request"
-        }
-      },
-      "expect": {
-        "ok": false,
-        "id": "",
-        "code": "bad_request",
-        "message": "malformed request"
-      }
+      "name": "a JSON line is refused before parsing",
+      "rawHex": "7b2276223a312c226964223a2231227d0a",
+      "code": "too_large"
+    },
+    {
+      "name": "a declared length over the cap is refused before allocation",
+      "rawHex": "01001000",
+      "code": "too_large"
+    },
+    {
+      "name": "a frame that is not a request shape",
+      "frameHex": "0100000090",
+      "code": "bad_request"
+    },
+    {
+      "name": "a missing token",
+      "frameHex": "2a00000086a17601a26964a132a5746f6b656ea0a3636d64a6737461747573a7726f7574696e6780a46172677380",
+      "code": "unauthorized"
+    },
+    {
+      "name": "a wrong token",
+      "frameHex": "2e00000086a17601a26964a131a5746f6b656ea46e6f7065a3636d64a6737461747573a7726f7574696e6780a46172677380",
+      "code": "unauthorized"
+    },
+    {
+      "name": "an unknown version",
+      "frameHex": "3a00000086a17602a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a6737461747573a7726f7574696e6780a46172677380",
+      "code": "unsupported_version"
+    },
+    {
+      "name": "an unknown command",
+      "frameHex": "4100000086a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64a46576616ca7726f7574696e6780a46172677381a4636f6465a3312b31",
+      "code": "unknown_command"
+    },
+    {
+      "name": "a command of a feature that is not registered",
+      "frameHex": "6e00000087a17601a26964a131a5746f6b656eb054304b454e2d30313233343536373839a3636d64b1657863616c69647261773a6578706f7274a57661756c74ad2f7661756c74732f4e6f746573a7726f7574696e6780a46172677381a470617468af612e657863616c69647261772e6d64",
+      "code": "unknown_command"
     }
   ]
 }

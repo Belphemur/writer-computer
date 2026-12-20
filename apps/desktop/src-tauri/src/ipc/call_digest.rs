@@ -9,7 +9,7 @@
 //! value as parsed (so key order and spacing of the text never matter), prefixed by the tool's
 //! name and a newline, then SHA-256 as lowercase hex.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// `value` as canonical JSON text (sorted keys, compact), whatever the order it was parsed in.
 pub fn canonical_json(value: &Value) -> String {
@@ -48,22 +48,54 @@ fn write(value: &Value, out: &mut String) {
     }
 }
 
-use super::registry::{IpcCommand, Registry, ToolBinding};
+use super::registry::{CommandDescriptor, Registry, ToolBinding};
 
 /// The binding of the socket request `command` with `args`: the one of its `tools` that its `tool`
 /// argument selects, or the only one without a selector. `None` for a command that is no tool's.
-pub fn binding_of(command: &IpcCommand, args: &Map<String, Value>) -> Option<&'static ToolBinding> {
-    command.tools.iter().find(|b| {
-        b.selector
-            .is_none_or(|s| args.get("tool").and_then(Value::as_str) == Some(s))
-    })
+pub fn binding_of(command: &CommandDescriptor, args: &rmpv::Value) -> Option<&'static ToolBinding> {
+    let tool = wire_string(args, "tool");
+    command
+        .tools
+        .iter()
+        .find(|b| b.selector.is_none_or(|s| tool == Some(s)))
+}
+
+/// The text of a wire string field, `None` for anything else.
+fn wire_string<'a>(args: &'a rmpv::Value, key: &str) -> Option<&'a str> {
+    let rmpv::Value::Map(entries) = args else {
+        return None;
+    };
+    entries
+        .iter()
+        .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.as_str()).flatten())
+}
+
+/// A wire scalar as the text a parameter holds: string, number or boolean; `None` otherwise.
+fn wire_scalar(v: &rmpv::Value) -> Option<String> {
+    match v {
+        rmpv::Value::String(s) => Some(s.as_str()?.to_string()),
+        rmpv::Value::Integer(i) => Some(i.to_string()),
+        rmpv::Value::F32(f) => Some(f.to_string()),
+        rmpv::Value::F64(f) => Some(f.to_string()),
+        rmpv::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn wire_field(args: &rmpv::Value, key: &str) -> Option<String> {
+    let rmpv::Value::Map(entries) = args else {
+        return None;
+    };
+    entries
+        .iter()
+        .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| wire_scalar(v)).flatten())
 }
 
 /// The binding the registered commands declare for the tool `tool`.
 pub fn binding_for_tool(tool: &str) -> Option<&'static ToolBinding> {
     Registry::new(crate::features::ipc_commands())
         .commands()
-        .flat_map(|c| c.tools.iter())
+        .flat_map(|c| c.descriptor().tools.iter())
         .find(|b| b.tool == tool)
 }
 
@@ -117,11 +149,11 @@ pub fn digest_of_tool_input(tool: &str, input: &Value) -> Option<String> {
 /// own command and arguments (never from what the client says it is): `None` for a command that is
 /// no chat-bound tool's.
 pub fn digest_of_request(
-    command: &IpcCommand,
-    args: &Map<String, Value>,
+    command: &CommandDescriptor,
+    args: &rmpv::Value,
 ) -> Option<(&'static str, String)> {
     let binding = binding_of(command, args)?;
-    let digest = digest_of(binding, |key| args.get(key).and_then(scalar_text));
+    let digest = digest_of(binding, |key| wire_field(args, key));
     Some((binding.tool, digest))
 }
 
@@ -134,8 +166,10 @@ pub fn call_digest(tool: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::registry::{boxed, identity, VaultRule};
+    use crate::ipc::protocol;
+    use crate::ipc::registry::{identity, CommandDescriptor, Endpoint, Registry, VaultRule};
     use serde_json::json;
+    use std::time::Duration;
 
     /// A tool whose command uses its secret names sorted, like a feature's would.
     fn sorted_names(key: &str, text: String) -> String {
@@ -153,45 +187,44 @@ mod tests {
         }
     }
 
-    static RUN: IpcCommand = IpcCommand {
-        tools: &[ToolBinding {
-            tool: "demo_run",
-            selector: None,
-            keys: &["code", "timeout", "names"],
-            normalize: sorted_names,
-            canonical: None,
-        }],
-        ..IpcCommand::core("test:run", VaultRule::Optional, |_| {
-            boxed(async { Ok(Value::Null) })
-        })
-    };
-    static WRITE: IpcCommand = IpcCommand {
-        tools: &[
-            ToolBinding {
-                tool: "demo_create",
-                selector: Some("demo_create"),
-                keys: &["name"],
-                normalize: identity,
-                canonical: None,
-            },
-            ToolBinding {
-                tool: "demo_update",
-                selector: Some("demo_update"),
-                keys: &["name"],
-                normalize: identity,
-                canonical: None,
-            },
-        ],
-        ..IpcCommand::core("test:write", VaultRule::Optional, |_| {
-            boxed(async { Ok(Value::Null) })
-        })
-    };
-    static PLAIN: IpcCommand = IpcCommand::core("test:plain", VaultRule::Optional, |_| {
-        boxed(async { Ok(Value::Null) })
-    });
+    const fn descriptor(tools: &'static [ToolBinding]) -> CommandDescriptor {
+        CommandDescriptor {
+            vault: VaultRule::Optional,
+            timeout: Duration::from_secs(5),
+            feature: None,
+            tools,
+        }
+    }
 
-    fn obj(v: Value) -> Map<String, Value> {
-        v.as_object().unwrap().clone()
+    static RUN_TOOLS: &[ToolBinding] = &[ToolBinding {
+        tool: "demo_run",
+        selector: None,
+        keys: &["code", "timeout", "names"],
+        normalize: sorted_names,
+        canonical: None,
+    }];
+    static WRITE_TOOLS: &[ToolBinding] = &[
+        ToolBinding {
+            tool: "demo_create",
+            selector: Some("demo_create"),
+            keys: &["name"],
+            normalize: identity,
+            canonical: None,
+        },
+        ToolBinding {
+            tool: "demo_update",
+            selector: Some("demo_update"),
+            keys: &["name"],
+            normalize: identity,
+            canonical: None,
+        },
+    ];
+    static RUN_DESC: CommandDescriptor = descriptor(RUN_TOOLS);
+    static WRITE_DESC: CommandDescriptor = descriptor(WRITE_TOOLS);
+    static PLAIN_DESC: CommandDescriptor = descriptor(&[]);
+
+    fn wire(v: Value) -> rmpv::Value {
+        protocol::to_wire(&v).unwrap()
     }
 
     #[test]
@@ -224,29 +257,33 @@ mod tests {
     #[test]
     fn the_part_and_the_request_it_ends_in_digest_alike() {
         let input = json!({"code": "x", "timeout": 30, "names": "B, A\nA"});
-        let request = obj(
-            json!({"chat": "c", "chat_key": "k", "call": "y", "code": "x", "timeout": "30", "names": "A\nB"}),
-        );
-        let (tool, from_request) = digest_of_request(&RUN, &request).unwrap();
+        let request = wire(json!({"code": "x", "timeout": "30", "names": "A\nB"}));
+        let (tool, from_request) = digest_of_request(&RUN_DESC, &request).unwrap();
         assert_eq!(tool, "demo_run");
-        assert_eq!(from_request, digest_of_input(&RUN.tools[0], &input));
-        let other = obj(json!({"code": "y", "timeout": "30", "names": "A\nB"}));
+        assert_eq!(from_request, digest_of_input(&RUN_TOOLS[0], &input));
+        let other = wire(json!({"code": "y", "timeout": "30", "names": "A\nB"}));
         assert_ne!(
-            digest_of_request(&RUN, &other).unwrap().1,
-            digest_of_input(&RUN.tools[0], &input)
+            digest_of_request(&RUN_DESC, &other).unwrap().1,
+            digest_of_input(&RUN_TOOLS[0], &input)
         );
         // a command that declares no tool has no digest
-        assert!(digest_of_request(&PLAIN, &request).is_none());
+        assert!(digest_of_request(&PLAIN_DESC, &request).is_none());
     }
 
     #[test]
     fn a_shared_command_is_told_apart_by_its_tool_argument() {
-        let create = obj(json!({"tool": "demo_create", "name": "n"}));
-        let update = obj(json!({"tool": "demo_update", "name": "n"}));
-        assert_eq!(digest_of_request(&WRITE, &create).unwrap().0, "demo_create");
-        assert_eq!(digest_of_request(&WRITE, &update).unwrap().0, "demo_update");
-        assert!(digest_of_request(&WRITE, &obj(json!({"name": "n"}))).is_none());
-        assert!(digest_of_request(&WRITE, &obj(json!({"tool": "other"}))).is_none());
+        let create = wire(json!({"tool": "demo_create", "name": "n"}));
+        let update = wire(json!({"tool": "demo_update", "name": "n"}));
+        assert_eq!(
+            digest_of_request(&WRITE_DESC, &create).unwrap().0,
+            "demo_create"
+        );
+        assert_eq!(
+            digest_of_request(&WRITE_DESC, &update).unwrap().0,
+            "demo_update"
+        );
+        assert!(digest_of_request(&WRITE_DESC, &wire(json!({"name": "n"}))).is_none());
+        assert!(digest_of_request(&WRITE_DESC, &wire(json!({"tool": "other"}))).is_none());
     }
 
     /// The registry's own walk: every chat-bound tool of the CLI registry is declared by exactly one
@@ -257,9 +294,9 @@ mod tests {
         let registry = Registry::new(crate::features::ipc_commands());
         for spec in crate::cli::registry::commands().filter(|c| c.chat_bound() && c.name != "tool")
         {
-            let declared: Vec<(&IpcCommand, &ToolBinding)> = registry
+            let declared: Vec<(&'static dyn Endpoint, &ToolBinding)> = registry
                 .commands()
-                .flat_map(|c| c.tools.iter().map(move |b| (c, b)))
+                .flat_map(|c| c.descriptor().tools.iter().map(move |b| (c, b)))
                 .filter(|(_, b)| b.tool == spec.name)
                 .collect();
             assert_eq!(
@@ -269,8 +306,12 @@ mod tests {
                 spec.name,
                 declared.len()
             );
-            let (command, binding) = declared[0];
-            assert!(registry.find(command.name).is_some(), "{}", command.name);
+            let (endpoint, binding) = declared[0];
+            assert!(
+                registry.find(endpoint.name()).is_some(),
+                "{}",
+                endpoint.name()
+            );
             for key in binding.keys {
                 assert!(
                     spec.params.iter().any(|p| p.name == *key)
@@ -281,7 +322,10 @@ mod tests {
             }
         }
         // and no binding names a tool the CLI does not have
-        for b in registry.commands().flat_map(|c| c.tools.iter()) {
+        for b in registry
+            .commands()
+            .flat_map(|c| c.descriptor().tools.iter())
+        {
             assert!(crate::cli::registry::find(b.tool).is_some(), "{}", b.tool);
         }
     }
