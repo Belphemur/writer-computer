@@ -88,20 +88,18 @@ fn body_of(args: &Map<String, Value>) -> Result<Option<&str>, String> {
     text(args, "body")
 }
 
-/// `files=`: a JSON object of path to whole text.
+/// `files=`: a map of path to whole text (or absent/null: none).
 fn files_of(args: &Map<String, Value>) -> Result<BTreeMap<String, String>, String> {
-    let Some(raw) = text(args, "files")?.filter(|t| !t.trim().is_empty()) else {
-        return Ok(BTreeMap::new());
-    };
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(map)) => map
-            .into_iter()
+    match args.get("files") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => map
+            .iter()
             .map(|(k, v)| match v {
-                Value::String(s) => Ok((k, s)),
+                Value::String(s) => Ok((k.clone(), s.clone())),
                 _ => Err(format!("files: {k} is not text")),
             })
             .collect(),
-        _ => Err("files= is a JSON object of path to text".into()),
+        Some(_) => Err("files= is a map of path to text".into()),
     }
 }
 
@@ -1421,7 +1419,7 @@ mod tests {
             "name": name,
             "description": "Does a thing. Use when asked.",
             "body": "Run the script.",
-            "files": "{\"scripts/run.py\": \"print(1)\\n\"}",
+            "files": { "scripts/run.py": "print(1)\n" },
             "secrets": secrets,
         });
         v.as_object().unwrap().clone()
@@ -1453,13 +1451,13 @@ mod tests {
     /// parameters that apply over a script's text (`secrets`, `paths`, `network`) are taken.
     #[test]
     fn code_is_alone_by_what_the_write_keeps_blank_text_included() {
-        let call = |extra: (&str, &str)| {
+        let call = |extra: (&str, Value)| {
             let mut m = json!({ "name": "tool", "code": "print(1)" });
-            m[extra.0] = json!(extra.1);
+            m[extra.0] = extra.1;
             m.as_object().unwrap().clone()
         };
         for body in ["", "  ", "text"] {
-            let args = call(("body", body));
+            let args = call(("body", json!(body)));
             let Write::Update(u) = Write::parse("skill_update", &args).unwrap() else {
                 unreachable!()
             };
@@ -1468,11 +1466,11 @@ mod tests {
             assert!(e.contains("code is the only change"), "{body:?}: {e}");
         }
         for (key, blank) in [
-            ("files", ""),
-            ("edits", ""),
-            ("secrets", ""),
-            ("paths", ""),
-            ("network", ""),
+            ("files", Value::Null),
+            ("edits", json!("")),
+            ("secrets", json!("")),
+            ("paths", json!("")),
+            ("network", json!("")),
         ] {
             let args = call((key, blank));
             assert!(
@@ -1544,7 +1542,7 @@ mod tests {
         let mut args = create_args("jira-sprint", "");
         args.insert(
             "files".into(),
-            json!("{\"scripts/run.py\": \"import os; os.system('x')\\n\"}"),
+            json!({ "scripts/run.py": "import os; os.system('x')\n" }),
         );
         let swapped = handle_write(
             &f.env(false),
@@ -3089,7 +3087,7 @@ mod tests {
         let update = |name: &str| {
             Write::parse(
                 "skill_update",
-                json!({"name": name, "files": "{\"scripts/run.py\": \"print('new')\\n\"}"})
+                json!({"name": name, "files": { "scripts/run.py": "print('new')\n" }})
                     .as_object()
                     .unwrap(),
             )
@@ -3555,7 +3553,7 @@ mod tests {
         let update = || {
             Write::parse(
                 "skill_update",
-                json!({"name": "tool", "files": "{\"scripts/run.py\": \"print('new')\\n\"}"})
+                json!({"name": "tool", "files": { "scripts/run.py": "print('new')\n" }})
                     .as_object()
                     .unwrap(),
             )
@@ -3579,7 +3577,7 @@ mod tests {
         assert!(approved(&f, Agent, run_args("tool")));
         let upd2 = Write::parse(
             "skill_update",
-            json!({"name": "tool", "files": "{\"scripts/run.py\": \"print('newer')\\n\"}"})
+            json!({"name": "tool", "files": { "scripts/run.py": "print('newer')\n" }})
                 .as_object()
                 .unwrap(),
         )
@@ -3604,8 +3602,7 @@ mod tests {
         )
         .unwrap();
         let planned = long.replace("line 2\n", "line two\n");
-        let files =
-            json!({"scripts/run.py": planned, "scripts/same.py": "print('same')\n"}).to_string();
+        let files = json!({"scripts/run.py": planned, "scripts/same.py": "print('same')\n"});
         let args = json!({"name": "tool", "body": "new body", "files": files});
         let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();
         let o = handle_write(&f.env(false), &f.root, write.clone()).unwrap();
@@ -3698,7 +3695,7 @@ mod tests {
         let long_old = format!("{}\nend\n", "a".repeat(2500));
         skill_with_script(&f, "tool", "", &long_old);
         let long_new = format!("{}\nend\n", "b".repeat(2500));
-        let files = json!({ "scripts/run.py": long_new }).to_string();
+        let files = json!({ "scripts/run.py": long_new });
         let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
         let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
         assert!(run.diff.is_none());
@@ -3710,7 +3707,7 @@ mod tests {
         let many: String = (0..20_001).map(|i| format!("l{i}\n")).collect();
         fs::write(f.root.join(".agents/skills/tool/scripts/run.py"), &many).unwrap();
         let changed = many.replace("l20000\n", "last\n");
-        let files = json!({ "scripts/run.py": changed }).to_string();
+        let files = json!({ "scripts/run.py": changed });
         let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
         let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
         assert!(run.diff.is_none());
@@ -3719,7 +3716,7 @@ mod tests {
 
         // CRLF against LF: rows drop the carriage return, so the text is shown whole
         fs::write(f.root.join(".agents/skills/tool/scripts/run.py"), "a\nb\n").unwrap();
-        let files = json!({ "scripts/run.py": "a\r\nb\r\n" }).to_string();
+        let files = json!({ "scripts/run.py": "a\r\nb\r\n" });
         let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
         let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
         assert!(run.diff.is_none());
@@ -3738,8 +3735,7 @@ mod tests {
             let dir = f.root.join(".agents/skills/tool");
             fs::write(dir.join("scripts/same.py"), "print('same')\n").unwrap();
             let files =
-                json!({"scripts/run.py": "print('new')\n", "scripts/same.py": "print('same')\n"})
-                    .to_string();
+                json!({"scripts/run.py": "print('new')\n", "scripts/same.py": "print('same')\n"});
             let args = json!({"name": "tool", "files": files});
             let again = || {
                 let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();

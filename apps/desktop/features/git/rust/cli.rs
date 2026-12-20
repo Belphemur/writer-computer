@@ -14,7 +14,7 @@ use crate::git::history::{self, Against, FileDiff};
 use crate::git::sync as engine;
 use crate::git::transport::{Exec, Helper};
 use crate::git::{self, device, message, resolve, Change, Error};
-use serde_json::{json, Map};
+use serde_json::json;
 
 const FEATURE: Option<&str> = Some(super::runtime::ID);
 const GROUP: &str = "Git";
@@ -569,9 +569,10 @@ fn resolve_cmd(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErr
         .get("take")
         .filter(|t| resolve::Take::parse(t).is_some())
         .ok_or_else(|| CliError::Usage("take=mine, take=theirs or take=both is required".into()))?;
-    let mut call = Map::new();
-    call.insert("path".into(), json!(rel));
-    call.insert("take".into(), json!(take));
+    let call = super::ipc::ResolveArgs {
+        path: rel.clone(),
+        take: take.to_string(),
+    };
     match cmd_app::call_app(ctx, "git:resolve", Some(&root), call) {
         Ok(v) if v["open"].as_bool() == Some(true) => {
             return match v["error"].as_str() {
@@ -614,7 +615,7 @@ fn sync_cmd(ctx: &Ctx, _args: &Args, _: &CommandSpec) -> Result<String, CliError
     if !git::is_set_up(&root) {
         return Err(not_set_up());
     }
-    match cmd_app::call_app(ctx, "git:sync", Some(&root), Map::new()) {
+    match cmd_app::call_app(ctx, "git:sync", Some(&root), super::ipc::SyncArgs {}) {
         Ok(v) if v["open"].as_bool() == Some(true) => {
             if let Some(e) = v["error"].as_str() {
                 return Err(CliError::fail(e.to_string()));
@@ -786,8 +787,9 @@ mod login_tests {
                 _: &crate::cli::Env,
                 _: &str,
                 _: Option<&std::path::Path>,
-                _: Map<String, serde_json::Value>,
-            ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
+                _: crate::ipc::protocol::Routing,
+                _: rmpv::Value,
+            ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
                 panic!("the app's side of the command fails");
             }
             fn command_panicked(&self, feature: Option<&'static str>) {
@@ -831,9 +833,10 @@ mod login_tests {
                 _: &crate::cli::Env,
                 _: &str,
                 _: Option<&std::path::Path>,
-                _: Map<String, serde_json::Value>,
-            ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
-                Ok(json!({"open": false}))
+                _: crate::ipc::protocol::Routing,
+                _: rmpv::Value,
+            ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
+                Ok(crate::ipc::protocol::to_wire(&json!({"open": false})).unwrap())
             }
         }
         let tmp = repo_with_remote("git@example.invalid:o/r.git");

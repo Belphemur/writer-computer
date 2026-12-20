@@ -7,7 +7,7 @@ use super::*;
 use crate::cli::{execute, Env, EXIT_FAIL, EXIT_NOT_RUNNING, EXIT_OK, EXIT_USAGE};
 use crate::features::Manifest;
 use crate::ipc::registry::Vault;
-use crate::ipc::{Call, ErrorCode, Host, IpcError};
+use crate::ipc::{ErrorCode, Host, IpcError};
 use elements::{read_spec, validate_scene};
 use excalidraw_md as md;
 use serde_json::{json, Value};
@@ -105,7 +105,7 @@ fn the_manifest_names_exactly_what_the_feature_contributes() {
     assert!(cli::COMMANDS
         .iter()
         .all(|c| c.feature == Some("excalidraw") && c.group == "Excalidraw"));
-    let ipc: BTreeSet<String> = ipc::COMMANDS.iter().map(|c| c.name.to_string()).collect();
+    let ipc: BTreeSet<String> = ipc::COMMANDS.iter().map(|c| c.name().to_string()).collect();
     assert_eq!(strings(&raw["rust"]["ipcCommands"]), ipc);
     let skills: BTreeSet<String> = SKILLS.iter().map(|s| s.name.to_string()).collect();
     assert_eq!(strings(&raw["rust"]["skills"]), skills);
@@ -673,22 +673,21 @@ fn run_ipc(
         asked: Default::default(),
     });
     let host: Arc<dyn Host> = window.clone();
-    let call = Call {
-        host,
-        vault: Some(Vault {
-            root: root.clone(),
-            open: true,
-        }),
-        args: args.as_object().unwrap().clone(),
-        command: ipc::COMMANDS.iter().find(|c| c.name == name).unwrap(),
-        origin: crate::ipc::peer::testkit::agent_peer().into(),
-    };
-    let run = ipc::COMMANDS.iter().find(|c| c.name == name).unwrap().run;
+    let command = ipc::COMMANDS.iter().find(|c| c.name() == name).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let out = rt.block_on(run(call));
+    let out = rt.block_on(crate::ipc::registry::call_endpoint_json(
+        command.endpoint,
+        host,
+        Some(Vault {
+            root: root.clone(),
+            open: true,
+        }),
+        crate::ipc::peer::testkit::agent_peer().into(),
+        args,
+    ));
     let asked = window.asked.lock().unwrap().clone();
     (out, dir, asked)
 }
@@ -699,7 +698,10 @@ fn png_answer() -> Value {
 
 #[test]
 fn the_commands_are_on_the_allowlist_as_feature_commands() {
-    let names: Vec<_> = ipc::COMMANDS.iter().map(|c| (c.name, c.feature)).collect();
+    let names: Vec<_> = ipc::COMMANDS
+        .iter()
+        .map(|c| (c.name(), c.feature))
+        .collect();
     assert_eq!(
         names,
         [

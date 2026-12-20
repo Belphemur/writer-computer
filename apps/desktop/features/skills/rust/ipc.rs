@@ -16,12 +16,14 @@ use super::run_allow::Allowances;
 use super::secrets::{self, AgentSecrets};
 use super::write::{self, Approved, Env, RunArgs, RunDecision, Write};
 use crate::ipc::{
-    boxed, identity, BoxFuture, Call, CardAnswer, ChatHandle, IpcCommand, IpcError, ToolBinding,
-    VaultRule, CARD_COMMAND_TIMEOUT,
+    boxed, identity, Adapted, BoxFuture, Call, CardAnswer, ChatHandle, CommandDescriptor,
+    IpcCommand, IpcError, Rpc, ToolBinding, VaultRule, CARD_COMMAND_TIMEOUT,
 };
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{Approver, Denied, RunCall, SecretPairs};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -63,30 +65,115 @@ fn running() -> Result<Arc<App>, IpcError> {
     })
 }
 
-const fn command(
-    name: &'static str,
-    timeout: Duration,
-    tools: &'static [ToolBinding],
-    run: crate::ipc::registry::Handler,
-) -> IpcCommand {
-    IpcCommand {
-        name,
-        vault: VaultRule::MustBeOpen,
-        timeout,
-        feature: Some(super::ID),
-        tools,
-        run,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteArgs {
+    pub tool: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub place: Option<String>,
+    #[serde(default)]
+    pub files: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub secrets: Option<String>,
+    #[serde(default)]
+    pub paths: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub run_timeout: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub edits: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillRunArgs {
+    pub skill: String,
+    pub script: String,
+    #[serde(default)]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub place: Option<String>,
+    #[serde(default)]
+    pub files: Option<String>,
+}
+
+fn args_map<T: Serialize>(args: &T) -> Result<Map<String, Value>, IpcError> {
+    let value = serde_json::to_value(args).map_err(|_| {
+        IpcError::new(
+            crate::ipc::ErrorCode::Internal,
+            "could not encode the arguments",
+        )
+    })?;
+    let mut map = value.as_object().cloned().unwrap_or_default();
+    map.retain(|_, v| !v.is_null());
+    Ok(map)
+}
+
+pub struct SkillsWriteRpc;
+pub struct SkillsRunRpc;
+
+impl Rpc for SkillsWriteRpc {
+    type Args = WriteArgs;
+    type Reply = Reply;
+
+    fn name(&self) -> &'static str {
+        "skills:write"
+    }
+
+    fn call(&self, call: Call, args: WriteArgs) -> BoxFuture<'static, Result<Reply, IpcError>> {
+        boxed(async move {
+            let value = write_waiting(call, args).await?;
+            reply_of(&value).map_err(|_| {
+                IpcError::new(
+                    crate::ipc::ErrorCode::Internal,
+                    "could not encode the answer",
+                )
+            })
+        })
     }
 }
 
-pub static COMMANDS: &[IpcCommand] = &[
-    command(
-        "skills:write",
+impl Rpc for SkillsRunRpc {
+    type Args = SkillRunArgs;
+    type Reply = Reply;
+
+    fn name(&self) -> &'static str {
+        "skills:run"
+    }
+
+    fn call(&self, call: Call, args: SkillRunArgs) -> BoxFuture<'static, Result<Reply, IpcError>> {
+        boxed(async move {
+            let value = run(call, args).await?;
+            reply_of(&value).map_err(|_| {
+                IpcError::new(
+                    crate::ipc::ErrorCode::Internal,
+                    "could not encode the answer",
+                )
+            })
+        })
+    }
+}
+
+static WRITE_RPC: Adapted<SkillsWriteRpc> = Adapted::new(
+    SkillsWriteRpc,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
         // a review is waited for (ADR 2026-12-02, addendum D8), then the write is quick; an update
         // made by `code` runs its script first, for as long as `run_python`'s timeout allows
-        WRITE_TIMEOUT,
-        // two tools share it: the request's `tool` argument says which
-        &[
+        timeout: WRITE_TIMEOUT,
+        feature: Some(super::ID),
+        tools: &[
             ToolBinding {
                 tool: "skill_create",
                 selector: Some("skill_create"),
@@ -102,21 +189,31 @@ pub static COMMANDS: &[IpcCommand] = &[
                 canonical: None,
             },
         ],
-        write_handler,
-    ),
-    // a run lasts as long as `python:run_online` does: the one wait, `app_run::RUN_WAIT`
-    command(
-        "skills:run",
-        app_run::RUN_WAIT,
-        &[ToolBinding {
+    },
+);
+
+static RUN_RPC: Adapted<SkillsRunRpc> = Adapted::new(
+    SkillsRunRpc,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        // a run lasts as long as `python:run_online` does: the one wait, `app_run::RUN_WAIT`
+        timeout: app_run::RUN_WAIT,
+        feature: Some(super::ID),
+        tools: &[ToolBinding {
             tool: "skill_run",
             selector: None,
             keys: super::cli::RUN_KEYS,
             normalize: identity,
             canonical: None,
         }],
-        run_handler,
-    ),
+    },
+);
+
+pub static COMMANDS: &[IpcCommand] = &[
+    IpcCommand {
+        endpoint: &WRITE_RPC,
+    },
+    IpcCommand { endpoint: &RUN_RPC },
 ];
 
 /// How long `skills:write` may take: the card's wait and room, after the longest script an update
@@ -133,14 +230,6 @@ async fn off_thread<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| IpcError::new(crate::ipc::ErrorCode::Internal, "the skill call failed"))?
-}
-
-fn write_handler(call: Call) -> BoxFuture<'static, Result<Value, IpcError>> {
-    boxed(write_waiting(call))
-}
-
-fn run_handler(call: Call) -> BoxFuture<'static, Result<Value, IpcError>> {
-    boxed(run(call))
 }
 
 fn refused(e: String) -> IpcError {
@@ -181,11 +270,6 @@ fn with_env<T>(
         now: Instant::now(),
     };
     Ok(f(&env))
-}
-
-fn args_of(call: &Call, allowed: &[&str]) -> Result<Map<String, Value>, IpcError> {
-    call.only_args(allowed)?;
-    Ok(call.args.clone())
 }
 
 /// How a wait on a review card came out.
@@ -265,7 +349,8 @@ fn review_of(outcome: &Outcome) -> Option<&str> {
 
 /// `skills:write`: written, or a review the call WAITS on (ADR 2026-12-02, addendum D8): approved
 /// during the wait, the write happens in this same call and its outcome is the answer.
-async fn write_waiting(call: Call) -> Result<Value, IpcError> {
+async fn write_waiting(call: Call, write_args: WriteArgs) -> Result<Value, IpcError> {
+    let write_args = args_map(&write_args)?;
     // resolved once: a plugin call is spent by the check
     let crate::ipc::Routed {
         chat: handle,
@@ -275,7 +360,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     let root = call.vault()?.root.clone();
     // the command's own deadline bounds every route (the agent's has no limit of its own): after a
     // script, the card waits only what the call has left, and the late continuation takes over
-    let deadline = call.command.timeout;
+    let deadline = call.command.descriptor().timeout;
     let budget = crate::ipc::Budget::start(Some(
         handle
             .tool_limit(route)
@@ -284,7 +369,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     // the change the call asks for, resolved once (a script runs once): every pass below and the
     // late continuation plan this same update, and the plan's digest of the disk catches a change
     // made meanwhile
-    let asked = match asked_of(&call, &handle, &budget).await? {
+    let asked = match asked_of(&call, &write_args, &handle, &budget).await? {
         Ok(asked) => asked,
         Err(said_instead) => return Ok(said_instead),
     };
@@ -361,19 +446,19 @@ struct Asked {
 /// the call's answer when there is nothing to review (a script that failed or changed nothing).
 async fn asked_of(
     call: &Call,
+    args: &Map<String, Value>,
     handle: &Arc<dyn ChatHandle>,
     budget: &crate::ipc::Budget,
 ) -> Result<Result<Arc<Asked>, Value>, IpcError> {
     let chat_id = handle.id();
     let chat = chat_id.as_str();
-    let args = args_of(call, &write_arg_names())?;
     let tool = args
         .get("tool")
         .and_then(Value::as_str)
         .ok_or_else(|| IpcError::invalid_args("tool is required"))?
         .to_string();
-    let w = Write::parse(&tool, &args).map_err(refused)?;
-    let producer = write::producer_of(&tool, &args).map_err(refused)?;
+    let w = Write::parse(&tool, args).map_err(refused)?;
+    let producer = write::producer_of(&tool, args).map_err(refused)?;
     if matches!(producer, write::Producer::Whole) {
         return Ok(Ok(Arc::new(Asked {
             write: w,
@@ -452,7 +537,8 @@ fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
 /// What makes two `code` calls the same call: the vault, the chat and the digest of the
 /// arguments the binding reads (`ipc::call_digest`, the one a plugin call is matched by).
 fn repeat_key(call: &Call, chat: &str, root: &Path) -> Option<String> {
-    let (_, args) = crate::ipc::call_digest::digest_of_request(call.command, &call.args)?;
+    let (_, args) =
+        crate::ipc::call_digest::digest_of_request(call.command.descriptor(), &call.args)?;
     Some(crate::hash::sha256_hex(
         format!("{}\0{chat}\0{args}", root.display()).as_bytes(),
     ))
@@ -594,11 +680,6 @@ fn said(ok: bool, text: &str) -> Value {
     json!({ "said": { "ok": ok, "text": text } })
 }
 
-/// What a write call may carry: the CLI's one list, with the chat and the tool.
-fn write_arg_names() -> Vec<&'static str> {
-    [&["chat", "tool"][..], super::cli::UPDATE_KEYS].concat()
-}
-
 fn write(
     call: &Call,
     handle: &Arc<dyn ChatHandle>,
@@ -642,10 +723,10 @@ fn write(
 ///
 /// A script that is not approved opens a review the call WAITS on (ADR 2026-12-02, addendum D8):
 /// approved during the wait, the run happens in this same call and its report is the answer.
-async fn run(call: Call) -> Result<Value, IpcError> {
-    // the tool's declared parameters and the chat: a run's time is its skill's, never the call's
-    call.only_args(&[&["chat"][..], super::cli::RUN_KEYS].concat())?;
-    let run = RunArgs::parse(&call.args).map_err(refused)?;
+async fn run(call: Call, typed: SkillRunArgs) -> Result<Value, IpcError> {
+    // a run's time is its skill's, never the call's
+    let map = args_map(&typed)?;
+    let run = RunArgs::parse(&map).map_err(refused)?;
     let root = call.vault()?.root.clone();
     let host = call.host.clone();
     // resolved once: a plugin call is spent by the check
@@ -1095,7 +1176,9 @@ impl Approver for SkillApprover {
 }
 
 /// What the CLI half reads back.
-pub(crate) enum Reply {
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Reply {
     Outcome(Box<Outcome>),
     /// The call's answer is a line: a denial, a stop, the chat's end (the wait of ADR 2026-12-02,
     /// addendum D8). `ok` false is a failed call.
@@ -1181,7 +1264,7 @@ pub(crate) mod tests {
     #[test]
     fn the_commands_are_named_for_the_feature_and_need_an_open_vault() {
         for c in COMMANDS {
-            assert!(c.name.starts_with("skills:"), "{}", c.name);
+            assert!(c.name().starts_with("skills:"), "{}", c.name());
             assert_eq!(c.feature, Some("skills"));
             assert_eq!(c.vault, VaultRule::MustBeOpen);
         }
@@ -1412,18 +1495,21 @@ pub(crate) mod tests {
             h: &Arc<WaitHost>,
             args: Value,
         ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
-            let cmd = COMMANDS.iter().find(|c| c.name == "skills:write").unwrap();
-            let call = Call {
-                host: h.clone(),
-                vault: Some(crate::ipc::registry::Vault {
+            let cmd = COMMANDS
+                .iter()
+                .find(|c| c.name() == "skills:write")
+                .unwrap();
+            let fut = crate::ipc::registry::call_endpoint_json(
+                cmd.endpoint,
+                h.clone(),
+                Some(crate::ipc::registry::Vault {
                     root: h.vault.clone(),
                     open: true,
                 }),
-                args: args.as_object().unwrap().clone(),
-                command: cmd,
-                origin: crate::ipc::peer::testkit::agent_peer().into(),
-            };
-            std::thread::spawn(move || tauri::async_runtime::block_on((cmd.run)(call)))
+                crate::ipc::peer::testkit::agent_peer().into(),
+                args,
+            );
+            std::thread::spawn(move || tauri::async_runtime::block_on(fut))
         }
 
         fn waiting_id(h: &WaitHost) -> String {
@@ -1563,18 +1649,21 @@ pub(crate) mod tests {
             for (k, v) in extra.as_object().unwrap() {
                 args[k] = v.clone();
             }
-            let cmd = COMMANDS.iter().find(|c| c.name == "skills:write").unwrap();
-            let call = Call {
-                host: h.clone(),
-                vault: Some(crate::ipc::registry::Vault {
+            let cmd = COMMANDS
+                .iter()
+                .find(|c| c.name() == "skills:write")
+                .unwrap();
+            let fut = crate::ipc::registry::call_endpoint_json(
+                cmd.endpoint,
+                h.clone(),
+                Some(crate::ipc::registry::Vault {
                     root: h.wait.vault.clone(),
                     open: true,
                 }),
-                args: args.as_object().unwrap().clone(),
-                command: cmd,
-                origin: crate::ipc::peer::testkit::agent_peer().into(),
-            };
-            std::thread::spawn(move || tauri::async_runtime::block_on((cmd.run)(call)))
+                crate::ipc::peer::testkit::agent_peer().into(),
+                args,
+            );
+            std::thread::spawn(move || tauri::async_runtime::block_on(fut))
         }
 
         /// `skills:run` takes the tool's declared parameters and nothing else: a `timeout` is
@@ -1583,29 +1672,26 @@ pub(crate) mod tests {
         #[test]
         fn a_run_refuses_a_timeout_like_any_unknown_argument() {
             let (_d, h, _skill) = script_host(true);
-            let cmd = COMMANDS.iter().find(|c| c.name == "skills:run").unwrap();
-            for (extra, refused) in [("timeout", true), ("nonsense", true)] {
-                let args = json!({
+            let cmd = COMMANDS.iter().find(|c| c.name() == "skills:run").unwrap();
+            for extra in ["timeout", "nonsense"] {
+                let mut args = json!({
                     "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY,
-                    "skill": "tool", "script": "scripts/run.py", extra: "120",
+                    "skill": "tool", "script": "scripts/run.py",
                 });
-                let call = Call {
-                    host: h.clone(),
-                    vault: Some(crate::ipc::registry::Vault {
+                args[extra] = json!("120");
+                let e = tauri::async_runtime::block_on(crate::ipc::registry::call_endpoint_json(
+                    cmd.endpoint,
+                    h.clone(),
+                    Some(crate::ipc::registry::Vault {
                         root: h.wait.vault.clone(),
                         open: true,
                     }),
-                    args: args.as_object().unwrap().clone(),
-                    command: cmd,
-                    origin: crate::ipc::peer::testkit::agent_peer().into(),
-                };
-                let e = tauri::async_runtime::block_on((cmd.run)(call)).unwrap_err();
-                assert_eq!(
-                    refused,
-                    e.message == format!("unknown argument {extra}"),
-                    "{}",
-                    e.message
-                );
+                    crate::ipc::peer::testkit::agent_peer().into(),
+                    args,
+                ))
+                .unwrap_err();
+                assert_eq!(e.code, crate::ipc::ErrorCode::InvalidArgs, "{}", e.message);
+                assert!(e.message.contains(extra), "{}", e.message);
             }
             assert!(!crate::features::skills::cli::RUN_KEYS.contains(&"timeout"));
         }
@@ -1617,9 +1703,20 @@ pub(crate) mod tests {
             extra: Value,
             limit: Duration,
         ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
-            let real = COMMANDS.iter().find(|c| c.name == "skills:write").unwrap();
-            let cmd: &'static IpcCommand =
-                Box::leak(Box::new(command(real.name, limit, real.tools, real.run)));
+            let real = COMMANDS
+                .iter()
+                .find(|c| c.name() == "skills:write")
+                .unwrap();
+            let adapted: &'static Adapted<SkillsWriteRpc> = Box::leak(Box::new(Adapted::new(
+                SkillsWriteRpc,
+                CommandDescriptor {
+                    vault: real.vault,
+                    timeout: limit,
+                    feature: real.feature,
+                    tools: real.tools,
+                },
+            )));
+            let cmd: &'static IpcCommand = Box::leak(Box::new(IpcCommand { endpoint: adapted }));
             let mut args = json!({
                 "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_update",
                 "name": "tool",
@@ -1627,26 +1724,24 @@ pub(crate) mod tests {
             for (k, v) in extra.as_object().unwrap() {
                 args[k] = v.clone();
             }
-            let call = Call {
-                host: h.clone(),
-                vault: Some(crate::ipc::registry::Vault {
+            let fut = crate::ipc::registry::call_endpoint_json(
+                cmd.endpoint,
+                h.clone(),
+                Some(crate::ipc::registry::Vault {
                     root: h.wait.vault.clone(),
                     open: true,
                 }),
-                args: args.as_object().unwrap().clone(),
-                command: cmd,
-                origin: crate::ipc::peer::testkit::agent_peer().into(),
-            };
+                crate::ipc::peer::testkit::agent_peer().into(),
+                args,
+            );
             std::thread::spawn(move || {
                 tauri::async_runtime::block_on(async move {
-                    tokio::time::timeout(limit, (cmd.run)(call))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(IpcError::new(
-                                crate::ipc::ErrorCode::Timeout,
-                                "the command took too long",
-                            ))
-                        })
+                    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+                        Err(IpcError::new(
+                            crate::ipc::ErrorCode::Timeout,
+                            "the command took too long",
+                        ))
+                    })
                 })
             })
         }
@@ -2244,7 +2339,7 @@ pub(crate) mod tests {
             );
             for h in [&live, &off] {
                 h.wait.chat.waited.lock().unwrap().clear();
-                let call = update_call(h, json!({ "files": r#"{"references/r.md":"R"}"# }));
+                let call = update_call(h, json!({ "files": { "references/r.md": "R" } }));
                 let (id, _) = shown_card(h);
                 answer(&h.wait, &id, true, CardAnswer::Approved);
                 call.join().unwrap().unwrap();
@@ -2567,7 +2662,7 @@ pub(crate) mod tests {
                 &h,
                 json!({
                     "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_update",
-                    "name": "wait-up", "files": "{\"scripts/run.py\": \"print('new')\\n\"}"
+                    "name": "wait-up", "files": { "scripts/run.py": "print('new')\n" }
                 }),
             );
             let id = waiting_id(&h);
@@ -2586,11 +2681,19 @@ pub(crate) mod tests {
 
         #[test]
         fn the_write_handler_accepts_every_key_the_cli_forwards() {
-            let names = write_arg_names();
-            for k in crate::features::skills::cli::WRITE_KEYS {
-                assert!(names.contains(k), "{k}");
-            }
-            assert!(names.contains(&"network") && names.contains(&"chat"));
+            let c = COMMANDS
+                .iter()
+                .find(|c| c.name() == "skills:write")
+                .unwrap();
+            c.endpoint
+                .check_arg_keys(crate::features::skills::cli::WRITE_KEYS)
+                .unwrap();
+            c.endpoint
+                .check_arg_keys(crate::features::skills::cli::UPDATE_KEYS)
+                .unwrap();
+            assert!(crate::features::skills::cli::WRITE_KEYS.contains(&"network"));
+            // the chat and key ride the envelope's routing, never the arguments
+            assert!(!crate::features::skills::cli::WRITE_KEYS.contains(&"chat"));
         }
 
         fn network_create(
@@ -3109,14 +3212,17 @@ pub(crate) mod tests {
 
         #[test]
         fn a_run_longer_than_the_writes_wait_answers_ran_because_it_waits_like_the_online_tool() {
-            let run = COMMANDS.iter().find(|c| c.name == "skills:run").unwrap();
-            let write = COMMANDS.iter().find(|c| c.name == "skills:write").unwrap();
+            let run = COMMANDS.iter().find(|c| c.name() == "skills:run").unwrap();
+            let write = COMMANDS
+                .iter()
+                .find(|c| c.name() == "skills:write")
+                .unwrap();
             assert_eq!(run.timeout, app_run::RUN_WAIT);
             assert!(run.timeout > write.timeout);
             // the one wait of every command that runs a script
             let online = crate::features::python::ipc::COMMANDS
                 .iter()
-                .find(|c| c.name == crate::features::python::ipc::RUN_ONLINE)
+                .find(|c| c.name() == crate::features::python::ipc::RUN_ONLINE)
                 .unwrap();
             assert_eq!(online.timeout, run.timeout);
             // a run of 11 s, past the 10 s of a write, under the wait the server applies
@@ -3309,5 +3415,68 @@ pub(crate) mod tests {
             let e = go(&host(true, false), approved("echo x", &[], false)).unwrap_err();
             assert!(e.message.contains("Python feature is not running"));
         }
+    }
+    /// A multi-file `skills:write` rides as a map field (not a JSON string inside JSON) in a
+    /// length-prefixed MessagePack frame: the large texts stay raw bytes on the wire and the
+    /// decoded `files` map is exactly what was sent.
+    #[test]
+    fn a_multi_file_write_rides_as_a_map_without_double_escaping() {
+        use crate::ipc::protocol::{self, Request, Routing, VERSION};
+        let mut files = BTreeMap::new();
+        let chunk = "line with \"quotes\" and \n newlines\n".repeat(400);
+        for i in 0..4 {
+            files.insert(format!("scripts/part_{i}.py"), format!("# {i}\n{chunk}"));
+        }
+        let args = WriteArgs {
+            tool: "skill_update".into(),
+            name: Some("demo".into()),
+            description: None,
+            body: None,
+            place: None,
+            files: Some(files.clone()),
+            secrets: None,
+            paths: None,
+            network: None,
+            run_timeout: None,
+            code: None,
+            timeout: None,
+            edits: None,
+        };
+        let args_wire = protocol::to_wire(&args).unwrap();
+        let request = Request {
+            v: VERSION,
+            id: "1".into(),
+            token: "T".into(),
+            cmd: "skills:write".into(),
+            vault: None,
+            routing: Routing::default(),
+            args: args_wire,
+        };
+        let frame = protocol::encode_frame(&request).unwrap();
+        let decoded_request: Request =
+            protocol::from_wire(protocol::decode_frame_bytes(&frame).unwrap()).unwrap();
+        let decoded: WriteArgs = protocol::from_wire(decoded_request.args).unwrap();
+        assert_eq!(decoded.files, Some(files.clone()));
+        let needle = b"line with \"quotes\" and \n newlines";
+        assert!(frame.windows(needle.len()).any(|w| w == needle));
+        // double-escaped JSON-in-JSON would carry every quote and newline escaped twice
+        let escaped = serde_json::to_string(&serde_json::json!({
+            "files": serde_json::to_string(&files).unwrap()
+        }))
+        .unwrap();
+        let raw: usize = files.values().map(String::len).sum();
+        assert!(
+            frame.len() < raw + escaped.len() / 4,
+            "frame {} vs raw {} and escaped {}",
+            frame.len(),
+            raw,
+            escaped.len()
+        );
+        assert!(
+            frame.len() < escaped.len(),
+            "frame {} vs escaped {}",
+            frame.len(),
+            escaped.len()
+        );
     }
 }
