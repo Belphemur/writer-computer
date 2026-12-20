@@ -3409,6 +3409,60 @@ pub(crate) mod tests {
             assert!(e.message.contains("Python feature is not running"));
         }
     }
+    /// A full-cap `skills:write` request decodes through the direct `from_value` path (no
+    /// intermediate re-encode) and keeps every byte of the file text.
+    #[test]
+    fn a_one_mib_skills_write_round_trips_at_the_cap() {
+        use crate::ipc::protocol::{self, Request, Routing, VERSION};
+        let args_with = |body: String| WriteArgs {
+            tool: "skill_update".into(),
+            name: Some("demo".into()),
+            description: None,
+            body: Some(body),
+            place: None,
+            files: None,
+            secrets: None,
+            paths: None,
+            network: None,
+            run_timeout: None,
+            code: None,
+            timeout: None,
+            edits: None,
+        };
+        let request = |body: String| Request {
+            v: VERSION,
+            id: "1".into(),
+            token: "T".into(),
+            cmd: "skills:write".into(),
+            vault: None,
+            routing: Routing::default(),
+            args: protocol::to_wire(&args_with(body)).unwrap(),
+        };
+        let target = protocol::MAX_MESSAGE_BYTES;
+        let overhead = protocol::encode_frame_unchecked(&request(String::new()))
+            .unwrap()
+            .len()
+            - 4;
+        let mut body_len = target - overhead;
+        let frame = loop {
+            let f = protocol::encode_frame_unchecked(&request("x".repeat(body_len))).unwrap();
+            let got = f.len() - 4;
+            if got == target {
+                break f;
+            }
+            body_len = if got < target {
+                body_len + (target - got)
+            } else {
+                body_len - (got - target)
+            };
+        };
+        assert_eq!(frame.len() - 4, target);
+        let decoded_request: Request =
+            protocol::from_wire(protocol::decode_frame_bytes(&frame).unwrap()).unwrap();
+        let decoded: WriteArgs = protocol::from_value(decoded_request.args).unwrap();
+        assert_eq!(decoded.body.map(|b| b.len()), Some(body_len));
+    }
+
     /// A multi-file `skills:write` rides as a map field (not a JSON string inside JSON) in a
     /// length-prefixed MessagePack frame: the large texts stay raw bytes on the wire and the
     /// decoded `files` map is exactly what was sent.
@@ -3448,7 +3502,7 @@ pub(crate) mod tests {
         let frame = protocol::encode_frame(&request).unwrap();
         let decoded_request: Request =
             protocol::from_wire(protocol::decode_frame_bytes(&frame).unwrap()).unwrap();
-        let decoded: WriteArgs = protocol::from_wire(decoded_request.args).unwrap();
+        let decoded: WriteArgs = protocol::from_value(decoded_request.args).unwrap();
         assert_eq!(decoded.files, Some(files.clone()));
         let needle = b"line with \"quotes\" and \n newlines";
         assert!(frame.windows(needle.len()).any(|w| w == needle));

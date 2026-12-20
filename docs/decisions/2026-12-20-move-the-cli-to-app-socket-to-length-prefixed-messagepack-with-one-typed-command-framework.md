@@ -220,10 +220,10 @@ fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
 
 - [ ] `cargo test` in `apps/desktop/src-tauri` passes with the frame vectors and every ported `ipc` test; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` clean.
 - [ ] No `serde_json` encode/decode remains on this socket (the frame envelope and each command's `Args`/`Reply`); the window bridge (`host`/`bridge`/`commands`) and the canonical call digest JSON are different channels, and no `rmpv::ext::to_value` is called on a typed message; `rmp_serde::to_vec_named` is the only encoder in `protocol.rs`.
-- [ ] `ipc-vectors.json` holds golden MessagePack frames; a test decodes each and round-trips request/ok/error exactly; a JSON line or wrong `v` is refused (`bad_request` / `unsupported_version`).
+- [ ] `ipc-vectors.json` holds golden MessagePack frames; a test decodes each and round-trips request/ok/error exactly; a JSON line is refused (`too_large`) and a wrong `v` is refused (`unsupported_version`).
 - [ ] A frame whose declared length exceeds `MAX_MESSAGE_BYTES` is refused before allocation; a 1 MiB-exact frame is accepted.
 - [ ] Every socket command's `Args` has `deny_unknown_fields`; a test sends an unknown field and gets `invalid_args`; a missing required field is `invalid_args`.
-- [ ] `skills:write` with a multi-file `files` map over a `bin` payload round-trips and is not double-escaped (assert the wire frame size and the decoded map).
+- [ ] `skills:write` with a multi-file `files` map round-trips and is not double-escaped (assert the wire frame size and the decoded map); `serde_bytes` binary capability is pinned by the synthetic `Blob` test (no production field carries bytes yet).
 - [ ] Each `ToolBinding.keys` entry is a field of its command's `Args` (one contract test fails on drift).
 - [ ] The registry is `&'static` (no runtime allocation in the table); `Endpoint::call_dyn` serves socket, in-app and tool calls through `Adapted<T>` only.
 - [ ] `writer status`, `open`, `reveal`, `active` and one feature command (`git:sync`) work against the app; a new CLI talking to an older JSON app reports the protocol version mismatch and asks to restart the app (an older CLI talking to the new app cannot decode the MessagePack refusal).

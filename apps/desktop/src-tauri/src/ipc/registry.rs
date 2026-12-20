@@ -349,15 +349,12 @@ impl<T: Rpc> Endpoint for Adapted<T> {
         raw: rmpv::Value,
         origin: Origin,
     ) -> BoxFuture<'static, Result<rmpv::Value, IpcError>> {
-        let args: T::Args = match super::protocol::from_wire(raw) {
+        let args: T::Args = match super::protocol::from_value(raw.clone()) {
             Ok(a) => a,
             Err(e) => return boxed(async move { Err(IpcError::invalid_args(e)) }),
         };
-        let wire = match super::protocol::to_wire(&args) {
-            Ok(w) => w,
-            Err(e) => return boxed(async move { Err(e) }),
-        };
-        let call = Call::from_ctx(ctx, wire, origin);
+        // the request's own wire value: what the call digest reads, never re-encoded
+        let call = Call::from_ctx(ctx, raw, origin);
         let fut = self.0.call(call, args);
         boxed(async move {
             let reply = fut.await?;
@@ -370,7 +367,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
         for key in keys {
             let raw =
                 rmpv::Value::Map(vec![(rmpv::Value::String((*key).into()), rmpv::Value::Nil)]);
-            if let Err(message) = super::protocol::from_wire::<T::Args>(raw) {
+            if let Err(message) = super::protocol::from_value::<T::Args>(raw) {
                 if message.contains(&format!("unknown field `{key}`")) {
                     return Err(format!(
                         "{}: ToolBinding key `{key}` is not a field of Args",
@@ -384,7 +381,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
             rmpv::Value::String(sentinel.into()),
             rmpv::Value::Nil,
         )]);
-        match super::protocol::from_wire::<T::Args>(raw) {
+        match super::protocol::from_value::<T::Args>(raw) {
             Err(message) if message.contains(&format!("unknown field `{sentinel}`")) => Ok(()),
             _ => Err(format!(
                 "{}: Args does not deny unknown fields",

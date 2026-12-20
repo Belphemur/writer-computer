@@ -206,10 +206,17 @@ pub fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
         .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
 }
 
-/// The one way a dynamic wire value becomes a typed value.
+/// The one way a dynamic wire value becomes a typed value, through the named codec: used for the
+/// envelope (whose externally tagged `Result` needs it) and the binary-carrying tests.
 pub fn from_wire<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     let bytes = rmp_serde::to_vec_named(&value).map_err(|e| e.to_string())?;
     rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// Decode a plain typed value (a command's `Args` or `Reply`) straight from its wire value: no
+/// intermediate re-encode. The envelope keeps [`from_wire`] for its externally tagged `Result`.
+pub fn from_value<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
+    rmpv::ext::from_value(value).map_err(|e| e.to_string())
 }
 
 /// Lossless projection of a wire value onto JSON for the call digest: string map keys and

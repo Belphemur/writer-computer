@@ -268,31 +268,32 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
 ];
 
-/// The typed arguments a tool call forwards to the app.
+/// The typed arguments a tool call forwards to the app: every field comes through `only`, so the
+/// forwarded set is exactly `keys` (`ToolBinding.keys`).
 fn write_args(tool: &str, args: &Args, keys: &[&str]) -> Result<WriteArgs, CliError> {
-    let files = match args.get("files") {
-        Some(raw) if !raw.trim().is_empty() => Some(
-            serde_json::from_str::<std::collections::BTreeMap<String, String>>(raw)
-                .map_err(|_| CliError::fail("files= is a JSON object of path to text"))?,
-        ),
-        _ => None,
-    };
     let only = |key: &str| {
         keys.contains(&key)
             .then(|| args.get(key).map(str::to_string))
             .flatten()
     };
+    let files = match only("files") {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+                .map_err(|_| CliError::fail("files= is a JSON object of path to text"))?,
+        ),
+        _ => None,
+    };
     Ok(WriteArgs {
         tool: tool.to_string(),
-        name: args.get("name").map(str::to_string),
-        description: args.get("description").map(str::to_string),
-        body: args.get("body").map(str::to_string),
-        place: args.get("place").map(str::to_string),
+        name: only("name"),
+        description: only("description"),
+        body: only("body"),
+        place: only("place"),
         files,
-        secrets: args.get("secrets").map(str::to_string),
-        paths: args.get("paths").map(str::to_string),
-        network: args.get("network").map(str::to_string),
-        run_timeout: args.get("run_timeout").map(str::to_string),
+        secrets: only("secrets"),
+        paths: only("paths"),
+        network: only("network"),
+        run_timeout: only("run_timeout"),
         code: only("code"),
         timeout: only("timeout"),
         edits: only("edits"),
@@ -622,11 +623,58 @@ mod tests {
 
     #[test]
     fn a_call_forwards_only_the_arguments_it_names() {
-        let a = Args::new(vec![("name", "x"), ("body", "b")], vec![]);
+        let a = Args::new(
+            vec![
+                ("name", "x"),
+                ("description", "d"),
+                ("body", "b"),
+                ("place", "vault"),
+                ("files", "{\"a.txt\":\"x\"}"),
+                ("secrets", "S"),
+                ("paths", "~"),
+                ("network", "online"),
+                ("run_timeout", "30"),
+                ("code", "print(1)"),
+                ("timeout", "30"),
+                ("edits", "[]"),
+                ("other", "ignored"),
+            ],
+            vec![],
+        );
         let m = write_args("skill_create", &a, WRITE_KEYS).unwrap();
         assert_eq!(m.tool, "skill_create");
         assert_eq!(m.name.as_deref(), Some("x"));
+        assert_eq!(m.description.as_deref(), Some("d"));
         assert_eq!(m.body.as_deref(), Some("b"));
-        assert!(m.description.is_none() && m.files.is_none());
+        assert_eq!(m.place.as_deref(), Some("vault"));
+        assert_eq!(
+            m.files
+                .as_ref()
+                .and_then(|f| f.get("a.txt"))
+                .map(String::as_str),
+            Some("x")
+        );
+        assert_eq!(m.secrets.as_deref(), Some("S"));
+        assert_eq!(m.paths.as_deref(), Some("~"));
+        assert_eq!(m.network.as_deref(), Some("online"));
+        assert_eq!(m.run_timeout.as_deref(), Some("30"));
+        // the create binding does not name the update-only partial-change keys
+        assert!(m.code.is_none() && m.timeout.is_none() && m.edits.is_none());
+        // a key not in `keys` is not forwarded even when the call carries it
+        let m = write_args("skill_create", &a, &["name"]).unwrap();
+        assert_eq!(m.name.as_deref(), Some("x"));
+        assert!(
+            m.description.is_none()
+                && m.body.is_none()
+                && m.place.is_none()
+                && m.files.is_none()
+                && m.secrets.is_none()
+                && m.paths.is_none()
+                && m.network.is_none()
+                && m.run_timeout.is_none()
+                && m.code.is_none()
+                && m.timeout.is_none()
+                && m.edits.is_none()
+        );
     }
 }

@@ -2722,10 +2722,10 @@ mod secrets {
         });
     }
 
-    /// A run with a lot of output answers under the socket's line limit, with both ends kept and a
+    /// A run with a lot of output answers under the socket's frame limit, with both ends kept and a
     /// marker, and no value in it (the answer is built after scrubbing).
     #[test]
-    fn a_run_with_a_lot_of_output_answers_under_the_line_limit() {
+    fn a_run_with_a_lot_of_output_answers_under_the_frame_limit() {
         let (h, _) = host();
         *h.chat.approved.lock().unwrap() = true;
         // 70 KiB on each stream, the value straddling the half-way byte of stdout
