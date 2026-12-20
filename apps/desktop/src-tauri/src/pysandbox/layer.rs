@@ -646,7 +646,7 @@ mod tests {
         std::fs::write(vault.join("Notes/a.md"), "a").unwrap();
         std::fs::create_dir_all(vault.join(".git")).unwrap();
         let runs = root.join("runs");
-        let work = Work::create(&runs).unwrap();
+        let work = Work::create(&runs, false).unwrap();
         let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
         let mounts = stage::mounts(&vault, &inputs).unwrap();
         let got = start(
@@ -715,7 +715,7 @@ mod tests {
             std::fs::create_dir_all(&skills).unwrap();
             // a project skill: its `.agents` is hidden on its own, deeper in the vault
             std::fs::create_dir_all(vault.join("Projects/p/.agents/skills/s")).unwrap();
-            let work = Work::create(&root.join("runs")).unwrap();
+            let work = Work::create(&root.join("runs"), false).unwrap();
             let mounts = stage::mounts(&vault, &["/".to_string()]).unwrap();
             let (mut active, mut overlays) = start(
                 Layer::Overlay,

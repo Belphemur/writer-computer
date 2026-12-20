@@ -77,6 +77,11 @@ pub trait Processes: Send + Sync {
     fn has_env(&self, _pid: u32, _needle: &str) -> Look<bool> {
         Look::Failed
     }
+    /// Does the sandbox of `pid` carry the run's pair: it may read one file of it and not the
+    /// other? A process that is gone says no; a call that fails is [`Look::Failed`].
+    fn in_pair(&self, _pid: u32, _pair: &crate::process_run::SandboxPair) -> Look<bool> {
+        Look::Failed
+    }
     /// Sends SIGKILL to `pid`.
     fn kill(&self, _pid: u32) {}
     /// The user this process runs as.
@@ -549,6 +554,14 @@ impl Processes for SystemProcesses {
             buf
         };
         Look::Found(env_of(&buf).contains(&needle.as_bytes()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn in_pair(&self, pid: u32, pair: &crate::process_run::SandboxPair) -> Look<bool> {
+        match crate::process_run::sandbox_check::is_member(pid, pair) {
+            Some(member) => Look::Found(member),
+            None => Look::Failed,
+        }
     }
 
     #[cfg(target_os = "macos")]

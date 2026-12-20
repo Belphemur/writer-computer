@@ -8,6 +8,80 @@
 #[cfg(any(target_os = "macos", test))]
 mod sweep;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod sandbox_check;
+
+#[cfg(test)]
+pub(crate) mod testkit;
+
+/// Two files Writer made for one run, which tell the run's processes from every other on macOS:
+/// the run's sandbox may read `readable` and may not read `denied`, and nothing else on the
+/// machine answers that way (`sandbox_check`, `process_run/sandbox_check.rs`). They live in `dir`,
+/// which no phase of the run can write in (`pysandbox/policy.rs`). Only the sweep reads it. The
+/// answer follows the path, so a pair with a file removed or replaced answers "denied" for that
+/// path for every process (with the denied file missing, a process with no sandbox then reads like
+/// a member): [`SandboxPair::intact`] says whether it is still what was made, and the sweep asks
+/// it, and whether Writer's own process answers like a member, on every pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxPair {
+    pub dir: std::path::PathBuf,
+    pub readable: std::path::PathBuf,
+    pub denied: std::path::PathBuf,
+    /// Device and inode of `dir`, `readable` and `denied` when they were made.
+    identity: [(u64, u64); 3],
+}
+
+impl SandboxPair {
+    /// The one place the pair's file names and contents live: `dir` (made private when missing)
+    /// with its two files.
+    pub fn make(dir: &std::path::Path) -> std::io::Result<SandboxPair> {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let (readable, denied) = (dir.join("readable"), dir.join("denied"));
+        for file in [&readable, &denied] {
+            std::fs::write(file, b"writer")?;
+        }
+        let mut pair = SandboxPair {
+            dir: dir.to_path_buf(),
+            readable,
+            denied,
+            identity: [(0, 0); 3],
+        };
+        pair.identity = pair.look().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the pair could not be looked at",
+            )
+        })?;
+        Ok(pair)
+    }
+
+    /// The identity of the three paths now, by name with no link followed; `None` when one is not
+    /// what a pair holds (missing, a link, the wrong kind).
+    fn look(&self) -> Option<[(u64, u64); 3]> {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &std::path::Path, dir: bool| {
+            let m = std::fs::symlink_metadata(path).ok()?;
+            ((if dir { m.is_dir() } else { m.is_file() }) && !m.file_type().is_symlink())
+                .then(|| (m.dev(), m.ino()))
+        };
+        Some([
+            id(&self.dir, true)?,
+            id(&self.readable, false)?,
+            id(&self.denied, false)?,
+        ])
+    }
+
+    /// Is it still the pair that was made: the same folder and the same two files?
+    pub fn intact(&self) -> bool {
+        self.look() == Some(self.identity)
+    }
+}
+
 use crate::features::scope::{ScopedChild, Spawner};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -58,6 +132,9 @@ pub struct RunOptions {
     /// could not be ended (macOS, `sweep`): the caller says what that costs. Never on a run whose
     /// every process ended.
     pub on_unswept: Option<UnsweptHook>,
+    /// The run's [`SandboxPair`] (macOS): the sweep also finds the run's processes by it, and a
+    /// run whose first process does not answer as a member is "not ended". Ignored elsewhere.
+    pub pair: Option<SandboxPair>,
 }
 
 /// The sweep of a run's processes, where the system has one: macOS. Elsewhere there is none (an
@@ -81,6 +158,7 @@ mod os_sweep {
         child: &ScopedChild,
         mark: Option<String>,
         keep: Keep,
+        pair: Option<SandboxPair>,
         unswept: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Sweeper> {
         use std::os::fd::AsRawFd;
@@ -105,6 +183,7 @@ mod os_sweep {
             mark,
             child.id(),
             &outputs,
+            pair,
             unswept,
         ))
     }
@@ -136,6 +215,7 @@ mod os_sweep {
         _: &ScopedChild,
         _: Option<String>,
         _: Keep,
+        _: Option<SandboxPair>,
         _unswept: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Sweeper> {
         None
@@ -171,6 +251,7 @@ impl RunOptions {
             kill_group_on_exit: false,
             on_spawn: None,
             on_unswept: None,
+            pair: None,
         }
     }
 
@@ -198,6 +279,12 @@ impl RunOptions {
     /// `hook` runs when a process of the run could not be ended with it ([`Self::on_unswept`]).
     pub fn on_unswept(mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_unswept = Some(UnsweptHook(hook));
+        self
+    }
+
+    /// The run's sandbox carries `pair` ([`Self::pair`]).
+    pub fn sandbox_pair(mut self, pair: SandboxPair) -> Self {
+        self.pair = Some(pair);
         self
     }
 
@@ -339,6 +426,7 @@ pub fn run_to_end(
         &child,
         mark,
         keep,
+        opts.pair.clone(),
         opts.on_unswept.as_ref().map(|h| h.0.clone()),
     );
     if let (Some(text), Some(mut si)) = (opts.stdin.clone(), child.take_stdin()) {

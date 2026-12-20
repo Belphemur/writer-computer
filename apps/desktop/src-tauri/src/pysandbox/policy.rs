@@ -20,6 +20,7 @@
 use super::grants::{Grant, Hidden};
 use super::landlock_sandbox as ll;
 use super::Error;
+use crate::process_run::SandboxPair;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -60,6 +61,10 @@ pub struct Policy {
     /// sandbox, and bubblewrap also binds it at `/tmp` in place of the run's own tmpfs. `None`: the
     /// run's temp is its own. Never a grant: it lifts or adds no socket rule.
     pub tmp: Option<Tmp>,
+    /// The run's pair of files for the macOS sweep (ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox): one the run may read, one
+    /// it may not, in a folder no phase of the run can write, rename or delete in (the profile
+    /// says so, the install phase's too). Bubblewrap and Landlock do not use it.
+    pub pair: Option<SandboxPair>,
 }
 
 /// The chat's temp folder as a run gets it ([`Policy::tmp`]).
@@ -146,6 +151,7 @@ impl Policy {
             cwd,
             overlays: Vec::new(),
             tmp: None,
+            pair: None,
         }
     }
 
@@ -202,9 +208,17 @@ pub trait Sandbox: Send + Sync {
     /// does; on macOS `process_run`'s sweep looks for the rest and says when it could not (the
     /// chat's temp folder is then tainted). Landlock alone has the process group only: a child
     /// that left it outlives the run, so the chat's temp folder is not shared with such a run
-    /// (`run::fit_tmp`).
+    /// (`run::fit_tmp`). On macOS this is [`Sandbox::uses_pair`] unless a sandbox says otherwise:
+    /// the sweep finds the rest only by the pair, so a sandbox with none ends nothing past the
+    /// group (one fact, not two defaults that can disagree).
     fn ends_descendants(&self) -> bool {
-        true
+        !cfg!(target_os = "macos") || self.uses_pair()
+    }
+    /// Does its profile carry the run's pair of files ([`Policy::pair`]), so the macOS sweep can
+    /// tell the run's processes by their sandbox? A sandbox that applies none (the test doubles)
+    /// has no pair made: its run's first process would never answer the positive control.
+    fn uses_pair(&self) -> bool {
+        false
     }
 }
 
@@ -313,6 +327,11 @@ fn machine_tmp_deny() -> String {
 
 /// The SBPL profile of `policy` and its `-D` parameters. Later rules win in SBPL, so every
 /// allowance follows the denial it narrows.
+/// A rule `param` made for a folder (`subpath`), as the one file it names (`literal`).
+fn literal(rule: &str) -> String {
+    rule.replacen("subpath", "literal", 1)
+}
+
 fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
     let mut params = Vec::new();
     let mut param = |prefix: &str, path: &Path| -> Result<String, String> {
@@ -348,13 +367,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
                 .iter()
                 .map(|g| {
                     // one file is a literal, a folder a subpath
-                    param("G", &g.path).map(|rule| {
-                        if g.file {
-                            rule.replacen("subpath", "literal", 1)
-                        } else {
-                            rule
-                        }
-                    })
+                    param("G", &g.path).map(|rule| if g.file { literal(&rule) } else { rule })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let granted_writable: Vec<&String> = policy
@@ -397,7 +410,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             ancestors.dedup();
             let literals = ancestors
                 .iter()
-                .map(|a| param("A", a).map(|s| s.replacen("subpath", "literal", 1)))
+                .map(|a| param("A", a).map(|s| literal(&s)))
                 .collect::<Result<Vec<_>, _>>()?;
             // (the wildcard `file-read*` below does not bring metadata back after the denial)
             p.push_str(&format!(
@@ -436,15 +449,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             // credential files and login tokens inside a granted folder, whatever else allows them
             let hidden = hidden_of(policy)
                 .into_iter()
-                .map(|h| {
-                    param("H", &h.path).map(|rule| {
-                        if h.dir {
-                            rule
-                        } else {
-                            rule.replacen("subpath", "literal", 1)
-                        }
-                    })
-                })
+                .map(|h| param("H", &h.path).map(|rule| if h.dir { rule } else { literal(&rule) }))
                 .collect::<Result<Vec<_>, _>>()?;
             if !granted_writable.is_empty() {
                 p.push_str(&format!(
@@ -466,7 +471,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             // a rename of a folder above a hidden entry would move it out of the deny rule
             let guarded = hidden_parents(policy)
                 .iter()
-                .map(|d| param("P", d).map(|s| s.replacen("subpath", "literal", 1)))
+                .map(|d| param("P", d).map(|s| literal(&s)))
                 .collect::<Result<Vec<_>, _>>()?;
             if !guarded.is_empty() {
                 hiding.push_str(&format!("(deny file-write* {})\n", guarded.join(" ")));
@@ -489,6 +494,40 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             writes.join(" ")
         ));
     }
+    // The run's pair of files (ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox): it may read one and not the other, and nothing
+    // else on the machine answers that way, so the sweep can tell its processes. No phase may
+    // write, rename or delete in the folder or rename or delete the folder (nor the folder above
+    // it): the answer follows the path, so a run that could remove or relink the readable file
+    // would stop being recognised. The denial of the other file is a literal after every
+    // allowance, in `hiding` below.
+    if let Some(pair) = &policy.pair {
+        // a writable folder above the pair's would let a run rename that ancestor, and the pair
+        // with it (the profile guards the pair's folder and its parent only)
+        let granted_writes = policy
+            .grants
+            .iter()
+            .filter(|g| g.writable())
+            .map(|g| &g.path);
+        if policy
+            .writable()
+            .chain(granted_writes)
+            .any(|w| pair.dir.starts_with(w))
+        {
+            return Err("a writable folder holds the run's own sandbox files".into());
+        }
+        let readable = literal(&param("Q", &pair.readable)?);
+        if matches!(policy.reads, Reads::Only(_)) {
+            // (an install reads everything already)
+            p.push_str(&format!("(allow file-read* {readable})\n"));
+        }
+        hiding.push_str(&format!("(deny file-write* {})\n", param("Q", &pair.dir)?));
+        if let Some(parent) = pair.dir.parent() {
+            let parent = literal(&param("Q", parent)?);
+            hiding.push_str(&format!("(deny file-write* {parent})\n"));
+        }
+        let denied = literal(&param("Q", &pair.denied)?);
+        hiding.push_str(&format!("(deny file-read* {denied})\n"));
+    }
     // The chat's temp folder itself (ADR 2026-12-17): a run may write in it, never remove, rename,
     // replace or change the mode of the folder (it could put a link of its own at its path, and
     // everything that uses the folder as the chat's own would follow it), and never make a
@@ -496,7 +535,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
     // cannot say so (bubblewrap binds the folder, so it cannot be removed or renamed; Landlock has
     // no such rule), the identity check (`TempRoot::intact`) and the room look are the guard.
     if let Some(t) = &policy.tmp {
-        let root = param("T", &t.path)?.replacen("subpath", "literal", 1);
+        let root = literal(&param("T", &t.path)?);
         hiding.push_str(&format!("(deny file-write* {root})\n"));
         let below = param("T", &t.path)?;
         // (`require-all`: the filters of one rule are alternatives, and a bare `vnode-type` beside
@@ -514,6 +553,10 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
 }
 
 impl Sandbox for SandboxExec {
+    fn uses_pair(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     fn layer(&self) -> Layer {
         if cfg!(target_os = "macos") {
             Layer::Clone
@@ -850,6 +893,11 @@ fn succeeded_once(
 }
 
 impl Sandbox for Bubblewrap {
+    /// Its PID namespace ends with the run, on any system it is built for.
+    fn ends_descendants(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "bwrap"
     }
@@ -1030,6 +1078,7 @@ mod tests {
 
             overlays: Vec::new(),
             tmp: None,
+            pair: None,
         }
     }
 
@@ -1102,6 +1151,7 @@ mod tests {
 
             overlays: Vec::new(),
             tmp: None,
+            pair: None,
         };
         let (p, _) = sbpl(&install).unwrap();
         assert!(p.contains("(allow default)\n(deny file-write*)"));
@@ -1756,6 +1806,7 @@ mod tests {
                 ],
             }],
             tmp: None,
+            pair: None,
         };
         let joined = bwrap_args(&policy)
             .unwrap()
@@ -1801,6 +1852,7 @@ mod tests {
             cwd: PathBuf::from("/run/w"),
             overlays: vec![],
             tmp: None,
+            pair: None,
         };
         let joined = |sized| {
             bwrap_args_with(&p, sized)
@@ -1821,6 +1873,7 @@ mod tests {
     fn bubblewrap_binds_the_chats_temp_folder_at_its_path_and_at_tmp_with_no_tmpfs() {
         let chat = Policy {
             tmp: chat_tmp(vec![]),
+            pair: None,
             ..run_policy(false)
         };
         let joined = |p: &Policy| {
@@ -1849,10 +1902,90 @@ mod tests {
         assert!(!without.contains("--seccomp"));
     }
 
+    /// ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox: both phases carry the pair: the run reads one file and a literal after
+    /// every allowance denies the other; the folder and its parent are write-denied, all as
+    /// parameters.
+    #[test]
+    fn the_macos_profile_of_both_phases_carries_the_pair_with_its_folder_write_denied() {
+        // (a real pair for its identity; the profile is built from the paths alone)
+        let made = tempfile::tempdir().unwrap();
+        let mut pair = SandboxPair::make(&made.path().join("pair")).unwrap();
+        pair.dir = PathBuf::from("/data/python/runs/b/r.pair");
+        pair.readable = pair.dir.join("readable");
+        pair.denied = pair.dir.join("denied");
+        for reads in [Reads::Only(vec![]), Reads::Everything] {
+            let only = matches!(reads, Reads::Only(_));
+            let policy = Policy {
+                pair: Some(pair.clone()),
+                writes: vec![PathBuf::from("/data/python/runs/b/r")],
+                ..Policy::new(reads, PathBuf::from("/data/python/runs/b/r"))
+            };
+            let (p, params) = sbpl(&policy).unwrap();
+            let key = |path: &str| {
+                params
+                    .iter()
+                    .find(|(k, v)| k.starts_with('Q') && v == path)
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| panic!("{path} is a pair parameter"))
+            };
+            assert!(!p.contains("r.pair"), "a path in the profile: {p}");
+            let (dir, parent) = (
+                key("/data/python/runs/b/r.pair"),
+                key("/data/python/runs/b"),
+            );
+            let (readable, denied) = (
+                key("/data/python/runs/b/r.pair/readable"),
+                key("/data/python/runs/b/r.pair/denied"),
+            );
+            let allow = format!("(allow file-read* (literal (param \"{readable}\")))");
+            assert_eq!(p.contains(&allow), only, "{p}");
+            let deny_read = format!("(deny file-read* (literal (param \"{denied}\")))");
+            let last_allow = p.rfind("(allow ").unwrap();
+            assert!(p.rfind(&deny_read).unwrap() > last_allow, "{p}");
+            assert!(
+                p.contains(&format!("(deny file-write* (subpath (param \"{dir}\")))")),
+                "{p}"
+            );
+            assert!(
+                p.contains(&format!(
+                    "(deny file-write* (literal (param \"{parent}\")))"
+                )),
+                "{p}"
+            );
+        }
+        // none without a pair
+        let (none, _) = sbpl(&run_policy(false)).unwrap();
+        assert!(!none.contains("(param \"Q"));
+    }
+
+    /// The profile guards the pair's folder and its parent; a writable folder higher up could be
+    /// renamed with the pair in it, so such a policy is refused.
+    #[test]
+    fn a_policy_that_can_write_above_the_pair_is_refused() {
+        let made = tempfile::tempdir().unwrap();
+        let mut pair = SandboxPair::make(&made.path().join("pair")).unwrap();
+        pair.dir = PathBuf::from("/data/python/runs/b/r.pair");
+        for above in ["/data", "/data/python/runs/b", "/data/python/runs/b/r.pair"] {
+            let policy = Policy {
+                pair: Some(pair.clone()),
+                writes: vec![PathBuf::from(above)],
+                ..Policy::new(Reads::Only(vec![]), PathBuf::from("/data"))
+            };
+            assert!(sbpl(&policy).is_err(), "{above}");
+        }
+        let beside = Policy {
+            pair: Some(pair),
+            writes: vec![PathBuf::from("/data/python/runs/b/r")],
+            ..Policy::new(Reads::Only(vec![]), PathBuf::from("/data"))
+        };
+        assert!(sbpl(&beside).is_ok());
+    }
+
     #[test]
     fn the_macos_profile_writes_the_chats_temp_folder_and_still_denies_the_machines_tmp() {
         let chat = Policy {
             tmp: chat_tmp(vec![]),
+            pair: None,
             ..run_policy(false)
         };
         let (p, params) = sbpl(&chat).unwrap();
@@ -1883,6 +2016,7 @@ mod tests {
     fn landlock_writes_the_chats_temp_folder() {
         let chat = Policy {
             tmp: chat_tmp(vec![]),
+            pair: None,
             ..run_policy(false)
         };
         let plan = super::super::landlock_sandbox::Plan::from_policy(&chat);
@@ -1919,6 +2053,7 @@ mod tests {
     fn a_hard_link_in_the_chats_temp_folder_is_hidden_on_every_sandbox_that_can() {
         let chat = Policy {
             tmp: chat_tmp(vec!["/data/python/chat-tmp/s/t/d/linked"]),
+            pair: None,
             ..run_policy(false)
         };
         let joined = strings(bwrap_args(&chat).unwrap()).join(" ");
@@ -1971,6 +2106,7 @@ mod tests {
     fn the_chats_temp_folder_is_write_denied_by_name_and_takes_no_link_on_macos() {
         let chat = Policy {
             tmp: chat_tmp(vec![]),
+            pair: None,
             ..run_policy(false)
         };
         let (p, params) = sbpl(&chat).unwrap();

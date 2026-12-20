@@ -6,7 +6,7 @@ use super::policy::{Layer, Policy, Reads, Sandbox, Wrapped};
 use super::stage::{self, Work};
 use super::{deps, envs, toolchain, Error, Limits, Request, Settings, Toolchain};
 use crate::features::scope::Spawner;
-use crate::process_run::{self, Finished, Keep, RunError, RunOptions};
+use crate::process_run::{self, Finished, Keep, RunError, RunOptions, SandboxPair};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -572,6 +572,7 @@ pub fn env_names_set_by_the_sandbox() -> Vec<String> {
     // never dropped: `Work` removes its folder
     let work = std::mem::ManuallyDrop::new(Work {
         dir: PathBuf::from("/nowhere"),
+        pair: None,
     });
     let mut names: Vec<String> = home_vars(&work).into_iter().map(|(k, _)| k).collect();
     names.extend(grants::variable_names());
@@ -705,6 +706,7 @@ fn exec(
     timeout: Duration,
     max_out: u64,
     limits: Option<&Limits>,
+    pair: Option<SandboxPair>,
     on_unswept: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<Finished, Error> {
     let mut cmd = Command::new(&wrapped.program);
@@ -747,6 +749,9 @@ fn exec(
         .kill_group_on_exit();
     if let Some(hook) = on_unswept {
         opts = opts.on_unswept(hook);
+    }
+    if let Some(pair) = pair {
+        opts = opts.sandbox_pair(pair);
     }
     process_run::run_to_end(spawner, cmd, &opts, Keep::Ends).map_err(|e| match e {
         RunError::Absent => Error::Io("the sandbox or interpreter program is missing".into()),
@@ -821,7 +826,7 @@ fn ensure_env(
     Ok((dir, Some(took)))
 }
 
-fn build_env(
+pub(super) fn build_env(
     ctx: &Context,
     uv: &Path,
     deps: &[String],
@@ -838,6 +843,7 @@ fn build_env(
 
         overlays: Vec::new(),
         tmp: None,
+        pair: work.pair.clone(),
     };
     let path = ctx
         .env
@@ -889,6 +895,7 @@ fn build_env(
             ctx.limits.install_timeout,
             ctx.limits.max_out,
             None,
+            work.pair.clone(),
             None,
         )?;
         if done.timed_out {
@@ -1024,7 +1031,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         ctx.limits.install_timeout,
         envs::is_leftover,
     );
-    let work = Work::create(&runs)?;
+    let work = Work::create(&runs, ctx.sandbox.uses_pair())?;
     // a skill run stages its whole folder read-only and executes the staged entry itself (ADR
     // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit,
     // addendum 2026-12-15); a plain run writes its code alone, as before
@@ -1371,6 +1378,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             cwd: work.vault(),
             overlays,
             tmp: chat_tmp.clone(),
+            pair: work.pair.clone(),
         };
         // `-I` also takes the script's folder off `sys.path` (safe-path), which would hide a
         // staged skill's siblings: a staged run keeps the same isolation as `-E -s` (no
@@ -1437,6 +1445,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             req.timeout,
             ctx.limits.max_out,
             Some(&ctx.limits),
+            work.pair.clone(),
             Some(Arc::new({
                 // a process of the run that could not be ended may change the chat's temp folder
                 // after the run: it is then no one's to call safe until the chat ends

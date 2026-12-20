@@ -273,6 +273,7 @@ mod tests {
 
             overlays: Vec::new(),
             tmp: None,
+            pair: None,
         }
     }
 
@@ -312,6 +313,7 @@ mod tests {
 
             overlays: Vec::new(),
             tmp: None,
+            pair: None,
         });
         assert_eq!(plan.read, [PathBuf::from("/")]);
         assert_eq!(&plan.read_write[..2], ["/cache", "/env"].map(PathBuf::from));
@@ -366,6 +368,7 @@ mod tests {
 
             overlays: Vec::new(),
             tmp: None,
+            pair: None,
         };
         let mut cmd = Command::new("/bin/bash");
         cmd.args(["-c", &script]).current_dir(&work);

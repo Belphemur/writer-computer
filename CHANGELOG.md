@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skills and Python (macOS): when a script or skill run ends, the cleanup also finds the run's leftover processes by their sandbox, which a background process cannot shed by starting a new session, clearing its environment or closing its pipes. A run it cannot prove ended says so.
 - Dates and timestamps in the properties panel, pinned chips and Bases cells now follow a Date Format setting in Appearance: your system's locale by default, ISO 8601, or a custom pattern. The year shows only for dates outside the current year (unless the pattern asks for it). Stored text, tooltips and query results do not change.
 - Agent: the agent can now ask you to replace a secret it is already granted in a chat's project when a run shows it expired or was wrong (for example a 401). The request card offers Replace… only, the value still goes only through Writer's own entry window and native confirmation and stays limited to the agent in this chat's project, and a refused or dismissed request leaves the old value untouched.
 - Git sync: when two devices changed a note's `created_at` or `updated_at`, Writer settles them itself (the later `updated_at`, the earlier `created_at`) and no longer shows them as a conflict to resolve.

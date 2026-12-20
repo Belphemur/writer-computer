@@ -6,25 +6,48 @@
 
 use super::Error;
 use crate::fs_entry::{self, EntryKind};
+use crate::process_run::SandboxPair;
 use crate::vault_ops;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+/// The suffix of a run folder's pair folder, which sits beside it in `runs/<boot>`.
+const PAIR_SUFFIX: &str = ".pair";
+
+/// The one rule of where a run folder's pair is: beside it, named for it. The pair is made with the
+/// folder, removed with it ([`Work`]'s drop, [`sweep`], the boot's sweep), and never alone while
+/// its folder is there.
+fn pair_dir_of(work_dir: &Path) -> PathBuf {
+    let mut name = work_dir.as_os_str().to_owned();
+    name.push(PAIR_SUFFIX);
+    PathBuf::from(name)
+}
+
 /// One run's folder. Dropping it removes it.
 #[derive(Debug)]
 pub struct Work {
     pub dir: PathBuf,
+    /// macOS: the two files that tell this run's processes from every other (ADR 2026-12-18-find-a-runs-leftover-processes-on-macos-by-their-sandbox),
+    /// in a folder beside `dir`; the profile of every phase forbids writing there. Removed with
+    /// the run, after its sweep (the sweep ends inside the run, before the folder is dropped).
+    pub pair: Option<SandboxPair>,
 }
 
 impl Work {
     /// A new private folder under `runs` (which is made when missing), with `tmp/` and `vault/`
-    /// inside. `runs` must be canonical (the sandbox matches real paths).
-    pub fn create(runs: &Path) -> Result<Work, Error> {
+    /// inside. `runs` must be canonical (the sandbox matches real paths). `with_pair`: the pair
+    /// of files of the macOS sweep, beside the folder, for a run whose sandbox carries it
+    /// ([`Sandbox::uses_pair`](super::Sandbox::uses_pair)).
+    pub fn create(runs: &Path, with_pair: bool) -> Result<Work, Error> {
         fs::create_dir_all(runs).map_err(Error::from)?;
-        let dir = runs.join(uuid::Uuid::new_v4().simple().to_string());
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        let dir = runs.join(&name);
         make_private(&dir)?;
-        let work = Work { dir };
+        let mut work = Work { dir, pair: None };
+        if with_pair {
+            work.pair = Some(SandboxPair::make(&pair_dir_of(&work.dir)).map_err(Error::from)?);
+        }
         for sub in ["tmp", "vault"] {
             make_private(&work.dir.join(sub))?;
         }
@@ -55,6 +78,9 @@ impl Work {
 impl Drop for Work {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+        if let Some(pair) = &self.pair {
+            let _ = fs::remove_dir_all(&pair.dir);
+        }
     }
 }
 
@@ -358,7 +384,15 @@ pub fn sweep(runs: &Path, max_age: Duration, only: impl Fn(&str) -> bool) {
         return;
     };
     for entry in entries.flatten() {
-        if !only(&entry.file_name().to_string_lossy()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // a pair goes with its run folder and never before it: its own age says nothing (it is
+        // made once), and a run longer than the age must not lose it under its sweep
+        if let Some(run) = name.strip_suffix(PAIR_SUFFIX) {
+            if runs.join(run).exists() {
+                continue;
+            }
+        }
+        if !only(&name) {
             continue;
         }
         let old = entry
@@ -369,6 +403,7 @@ pub fn sweep(runs: &Path, max_age: Duration, only: impl Fn(&str) -> bool) {
             .is_some_and(|age| age > max_age);
         if old {
             let _ = fs::remove_dir_all(entry.path());
+            let _ = fs::remove_dir_all(pair_dir_of(&entry.path()));
         }
     }
 }
@@ -1178,7 +1213,7 @@ mod tests {
     fn a_staged_skill_keeps_its_layout_under_its_own_root_and_unplain_paths_are_refused() {
         let runs = tempfile::tempdir().unwrap();
         let runs = runs.path().canonicalize().unwrap();
-        let work = Work::create(&runs).unwrap();
+        let work = Work::create(&runs, false).unwrap();
         let staged = vec![
             ("SKILL.md".to_string(), b"---".to_vec()),
             ("scripts/run.py".to_string(), b"import helper".to_vec()),
@@ -1216,7 +1251,7 @@ mod tests {
             "a//b.py",
             "",
         ] {
-            let work = Work::create(&runs).unwrap();
+            let work = Work::create(&runs, false).unwrap();
             let e = write_skill(
                 &work,
                 &[(bad.to_string(), b"x".to_vec())],
@@ -1226,7 +1261,7 @@ mod tests {
             .unwrap_err();
             assert!(matches!(e, Error::BadFile(_)), "{bad}: {e}");
         }
-        let work = Work::create(&runs).unwrap();
+        let work = Work::create(&runs, false).unwrap();
         assert!(write_skill(&work, &staged, "../run.py", false).is_err());
     }
 
@@ -1242,7 +1277,7 @@ mod tests {
             ("assets".to_string(), b"a data file".to_vec()),
         ];
         for writable in [false, true] {
-            let work = Work::create(&runs).unwrap();
+            let work = Work::create(&runs, false).unwrap();
             let skill = write_skill(&work, &staged, "scripts/run.py", writable).unwrap();
             let at = work.staged_skill().join("assets");
             assert!(at.is_file(), "writable={writable}");
@@ -1268,7 +1303,7 @@ mod tests {
             ("assets/old.png".to_string(), b"o".to_vec()),
         ];
         let write = |writable: bool| {
-            let work = Work::create(&runs).unwrap();
+            let work = Work::create(&runs, false).unwrap();
             let skill = write_skill(&work, &staged, "scripts/run.py", writable).unwrap();
             let r = work.staged_skill();
             let mode = |p: &str| fs::metadata(r.join(p)).unwrap().permissions().mode() & 0o222;
@@ -1328,7 +1363,7 @@ mod tests {
         let layers = runs.join("layers");
         let staged = vec![("scripts/run.py".to_string(), b"x".to_vec())];
         // a link to a folder elsewhere
-        let work = Work::create(&runs).unwrap();
+        let work = Work::create(&runs, false).unwrap();
         let skill = write_skill(&work, &staged, "scripts/run.py", true).unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         fs::write(elsewhere.path().join("big"), "x").unwrap();
@@ -1340,7 +1375,7 @@ mod tests {
             "nothing moved or read"
         );
         // another real folder in its place, holding the same paths
-        let work = Work::create(&runs).unwrap();
+        let work = Work::create(&runs, false).unwrap();
         let skill = write_skill(&work, &staged, "scripts/run.py", true).unwrap();
         fs::rename(work.staged_skill(), work.dir.join("moved")).unwrap();
         fs::create_dir_all(work.staged_skill().join("references")).unwrap();
@@ -1355,7 +1390,7 @@ mod tests {
     fn the_skill_view_is_a_link_in_real_folders_only() {
         let runs = tempfile::tempdir().unwrap();
         let runs = runs.path().canonicalize().unwrap();
-        let work = Work::create(&runs).unwrap();
+        let work = Work::create(&runs, false).unwrap();
         let staged = vec![("scripts/run.py".to_string(), b"x".to_vec())];
         write_skill(&work, &staged, "scripts/run.py", true).unwrap();
         assert!(link_skill_view(&work, ".agents/skills/s").unwrap());
@@ -1389,7 +1424,7 @@ mod tests {
         let runs = tempfile::tempdir().unwrap();
         let runs = runs.path().canonicalize().unwrap();
         let dir = {
-            let work = Work::create(&runs).unwrap();
+            let work = Work::create(&runs, false).unwrap();
             fs::write(work.script(), "print(1)").unwrap();
             assert!(work.tmp().is_dir() && work.vault().is_dir());
             #[cfg(unix)]
@@ -1415,13 +1450,47 @@ mod tests {
         assert!(!runs.join("fresh").exists());
     }
 
+    /// A pair is never alone while its run folder is there (its own age says nothing: it is made
+    /// once), and goes with the folder.
+    #[test]
+    fn an_old_pair_beside_a_live_run_folder_survives_the_age_sweep_and_goes_with_it() {
+        let runs = tempfile::tempdir().unwrap();
+        let runs = runs.path().canonicalize().unwrap();
+        let work = Work::create(&runs, true).unwrap();
+        let pair = work.pair.clone().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        let age = |p: &Path| fs::File::open(p).unwrap().set_modified(old).unwrap();
+        age(&pair.dir);
+        sweep(&runs, Duration::from_secs(3600), |_| true);
+        assert!(
+            work.dir.is_dir() && pair.intact(),
+            "a live run lost its pair"
+        );
+        // the folder is old too: both go, whichever the sweep meets first
+        age(&work.dir);
+        sweep(&runs, Duration::from_secs(3600), |_| true);
+        assert!(!work.dir.exists() && !pair.dir.exists());
+        // a pair whose folder is already gone is swept by its own age
+        let (alone, orphan) = (runs.join("x.pair"), runs.join("y.pair"));
+        fs::create_dir(&alone).unwrap();
+        fs::create_dir(&orphan).unwrap();
+        age(&orphan);
+        sweep(&runs, Duration::from_secs(3600), |_| true);
+        assert!(alone.exists() && !orphan.exists());
+        // dropped with the run
+        let work = Work::create(&runs, true).unwrap();
+        let dir = work.pair.clone().unwrap().dir;
+        drop(work);
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn the_folders_of_an_earlier_boot_go_at_startup_and_a_changed_id_never_removes_a_live_run() {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
         let first = boot_dir(&base, "runs", Some("boot-1")).unwrap();
         let layers = boot_dir(&base, "layers", Some("boot-1")).unwrap();
-        let work = Work::create(&first).unwrap();
+        let work = Work::create(&first, false).unwrap();
         // a legacy run folder sits beside the boot folders
         fs::create_dir_all(base.join("runs/legacy-run")).unwrap();
         // the id moved under a live run: making this boot's folder removes nothing

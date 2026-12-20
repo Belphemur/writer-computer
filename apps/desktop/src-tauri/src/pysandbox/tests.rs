@@ -4602,3 +4602,7 @@ mod staged_root;
 #[cfg(unix)]
 #[path = "chat_tmp_tests.rs"]
 mod chat_tmp_runs;
+
+#[cfg(target_os = "macos")]
+#[path = "sweep_pair_tests.rs"]
+mod sweep_pair;
