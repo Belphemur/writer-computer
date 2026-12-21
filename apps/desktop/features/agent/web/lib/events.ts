@@ -23,6 +23,7 @@ import type { AgentEvent, ContextRef as WireContextRef } from "@features/agent/w
 
 export type {
   AgentBinaryInfo,
+  AgentModel,
   AgentErrorKind,
   AgentEvent,
   AgentEventEnvelope,

@@ -311,6 +311,28 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
       expect(rows()).toHaveLength(4);
     });
 
+    it("Re-detect asks the server for its models again, and a failed ask keeps the rows with a Retry", async () => {
+      await openTab();
+      const asked = () => calls.filter(([c]) => c === "plugin:opencode|opencode_models").length;
+      const before = asked();
+      expect(rows()).toHaveLength(4);
+      models = async () => {
+        throw new Error("server went away");
+      };
+      await act(async () => button("Re-detect")!.click());
+      await flush();
+      expect(asked()).toBe(before + 1);
+      // the last list stays, and the reason and Retry show beside it
+      expect(rows()).toHaveLength(4);
+      expect(q("[data-opencode-error]")?.textContent).toContain("server went away");
+      models = async () => MODELS;
+      await act(async () => button("Retry")!.click());
+      await flush();
+      expect(asked()).toBe(before + 2);
+      expect(q("[data-opencode-error]")).toBeNull();
+      expect(rows()).toHaveLength(4);
+    });
+
     const tab = (name: string) => q(`[data-opencode-tab='${name}']`) as HTMLButtonElement;
     const chip = (id: string) => q(`[data-opencode-chip=${id}]`) as HTMLButtonElement;
     const type = async (value: string) => {

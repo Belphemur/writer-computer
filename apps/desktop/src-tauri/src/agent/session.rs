@@ -20,6 +20,7 @@ use super::files::{self, Outgoing};
 use super::mcp_menu::McpCache;
 use super::mcp_wiring;
 use super::memory;
+use super::model_cache::Probes;
 use super::ports::{AgentPorts, InjectAgentsMd, SpawnContext};
 use super::project_context::{SourceIndex, SpawnSources};
 use super::roles::{Flags, RenderInput};
@@ -243,6 +244,8 @@ pub(crate) struct Shared {
     pub mcp: McpCache,
     /// The program's own list command, as a port (`BackendOps::mcp_list` uses it).
     pub probe: Arc<dyn McpProbe>,
+    /// The model-list probe: one at a time in the agent, released with it (`model_cache.rs`).
+    pub model_probes: Probes,
 }
 
 impl Shared {
@@ -472,6 +475,11 @@ impl AgentSessions {
         self.shared.spawn.clone()
     }
 
+    /// The one-at-a-time gate of the model-list probe (`agent_list_models`).
+    pub fn model_probes(&self) -> &Probes {
+        &self.shared.model_probes
+    }
+
     /// The registry the agent emits its points through (`api.rs`).
     pub fn points(&self) -> &Points {
         &self.shared.points
@@ -509,6 +517,7 @@ impl AgentSessions {
             points,
             mcp: McpCache::default(),
             probe: Arc::clone(&probe),
+            model_probes: Probes::default(),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
         let worker = Worker {
