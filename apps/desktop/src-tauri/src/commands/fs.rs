@@ -525,10 +525,12 @@ fn save_file_impl_with(
 }
 
 #[cfg(test)]
+type BeforeRenameHook = std::cell::RefCell<Option<Box<dyn Fn(&Path)>>>;
+
+#[cfg(test)]
 thread_local! {
     /// A test's hook called with the path right before its rename commits a write.
-    static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
-        const { std::cell::RefCell::new(None) };
+    static BEFORE_RENAME: BeforeRenameHook = const { std::cell::RefCell::new(None) };
 }
 
 /// The atomic write both save paths share: temp file + rename to `file_path`, keeping the
