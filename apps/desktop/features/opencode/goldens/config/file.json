@@ -113,6 +113,11 @@
           "effect": "allow"
         },
         {
+          "action": "writer_functions",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
           "action": "writer_properties",
           "resource": "*",
           "effect": "allow"
@@ -437,6 +442,11 @@
           "effect": "allow"
         },
         {
+          "action": "writer_functions",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
           "action": "writer_properties",
           "resource": "*",
           "effect": "allow"
@@ -656,6 +666,11 @@
         },
         {
           "action": "writer_search_context",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "writer_functions",
           "resource": "*",
           "effect": "allow"
         },

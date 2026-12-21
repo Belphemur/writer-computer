@@ -1452,6 +1452,62 @@ mod tests {
         assert_eq!(off, "Note.md:1: zebra\n");
     }
 
+    /// The tool schema an agent reads carries the whole query language and every argument's
+    /// meaning: it is generated from the registry text the CLI help prints (the contract test
+    /// `the_query_language_is_documented_the_same_everywhere` pins the rest).
+    #[test]
+    fn the_search_tools_schema_carries_the_query_language_and_each_arguments_meaning() {
+        let f = Fixture::new();
+        let listed = f.request("tools/list", json!({}));
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        for name in ["search", "search_context"] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            let props = &t["inputSchema"]["properties"];
+            assert_eq!(
+                props["query"]["description"],
+                crate::index::QUERY_HELP,
+                "{name}"
+            );
+            for key in crate::index::filter_keys() {
+                assert!(props["query"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(key));
+            }
+            let w = props["where"]["description"].as_str().unwrap();
+            assert!(w.contains("Bases") && w.contains("writer functions"), "{w}");
+            assert!(props["path"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("ANDed"));
+            assert!(props["limit"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("default"));
+            assert!(props["format"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("json"));
+            assert!(props["case"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("exact"));
+            assert!(props["score"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("0 to 1"));
+            let required = t["inputSchema"]["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !required.iter().any(|r| r == "query"),
+                "{name}: query is optional when where is given"
+            );
+        }
+        assert!(tools.iter().any(|t| t["name"] == "functions"));
+    }
+
     #[test]
     fn archived_is_a_boolean_on_the_four_listing_and_search_tools_and_brings_the_archive_back() {
         let f = Fixture::new();
@@ -1465,7 +1521,7 @@ mod tests {
             assert!(prop["description"].as_str().unwrap().contains("archive"));
         }
         let hidden = text_of(&f.call("search", json!({"query": "okapi", "score": false})));
-        assert!(hidden.trim().is_empty(), "{hidden}");
+        assert!(hidden.trim().starts_with("No matches"), "{hidden}");
         let shown = text_of(&f.call(
             "search",
             json!({"query": "okapi", "score": false, "archived": true}),

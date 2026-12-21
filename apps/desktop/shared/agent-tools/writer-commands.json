@@ -440,6 +440,10 @@
           "show": "query"
         },
         {
+          "name": "where",
+          "show": "text"
+        },
+        {
           "name": "path",
           "show": "text"
         },
@@ -479,6 +483,10 @@
           "show": "query"
         },
         {
+          "name": "where",
+          "show": "text"
+        },
+        {
           "name": "path",
           "show": "text"
         },
@@ -496,6 +504,30 @@
         "score",
         "archived"
       ]
+    },
+    "functions": {
+      "tool": "functions",
+      "kind": "read",
+      "past": "Listed functions",
+      "present": "Listing functions",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
     },
     "properties": {
       "tool": "properties",

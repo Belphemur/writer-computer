@@ -501,6 +501,9 @@ pub struct IndexSource {
     env: Rc<Env>,
     this_path: Option<String>,
     narrow: bool,
+    /// A condition over `files f` every file candidate must also satisfy (a search's own scope
+    /// and text hits: `index::search_where`), with its bound values.
+    scope: Option<(String, Vec<SqlValue>)>,
     /// Candidates returned by the last `candidates` call (tests, diagnostics).
     pub last_candidates: Cell<usize>,
 }
@@ -527,8 +530,15 @@ impl IndexSource {
             }),
             this_path,
             narrow: true,
+            scope: None,
             last_candidates: Cell::new(0),
         })
+    }
+
+    /// Only the files that also satisfy `sql` (over `files f`, all values bound) are candidates.
+    pub fn with_scope(mut self, sql: String, args: Vec<SqlValue>) -> Self {
+        self.scope = Some((sql, args));
+        self
     }
 
     /// Disable SQL narrowing (full scan); the differential tests compare both.
@@ -679,7 +689,14 @@ impl RowSource for IndexSource {
             (Vec::new(), Vec::new())
         };
         match hint.rows {
-            RowKind::Files => self.file_candidates(&conds, &args),
+            RowKind::Files => {
+                let (mut conds, mut args) = (conds, args);
+                if let Some((sql, scope_args)) = &self.scope {
+                    conds.push(sql.clone());
+                    args.extend(scope_args.iter().cloned());
+                }
+                self.file_candidates(&conds, &args)
+            }
             RowKind::Tasks => self.task_candidates(&conds, &args),
         }
     }
