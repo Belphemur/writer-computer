@@ -83,6 +83,10 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 - `skills:bundle` — Print the folder and stamp of the skill bundle Writer hands to every agent chat.
 - `skill_list` — List the skills of the vault, its projects and the home: name, place, whether it is on, its secrets by name and what the validator found. Check it before making a skill, and prefer updating one to a near-duplicate.
 
+## Timestamps
+
+- `timestamps:migrate` — Fill created_at and updated_at on the vault's notes: a valid stored value is kept (a date-only one fixes the day), else the Git history, else the file's times. A dry run that lists what it would write unless `apply` is given; `apply` is for the vault's owner at a terminal, with Writer closed (never an agent; not a tool). With Writer's version history on, the apply is one version. Params: `format=` (text | json). Flags: `apply` (write the notes (without it nothing is written)).
+
 ## Meta
 
 - `mcp` — Serve the commands as MCP tools on stdin and stdout, for an agent (one vault, from WRITER_VAULT or vault=; not a tool itself).

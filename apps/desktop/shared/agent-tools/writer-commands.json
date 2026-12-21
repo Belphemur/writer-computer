@@ -1259,6 +1259,26 @@
       "params": [],
       "flags": []
     },
+    "timestamps:migrate": {
+      "kind": "edit",
+      "past": "Migrated note timestamps",
+      "present": "Migrating note timestamps",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "apply"
+      ]
+    },
     "mcp": {
       "kind": "other",
       "past": "Ran mcp",

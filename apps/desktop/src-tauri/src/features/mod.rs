@@ -1227,6 +1227,15 @@ pub fn cli_off(data_dir: &Path, id: &str) -> Option<Off> {
     off_reason(all.iter().find(|m| m.id == id)?, &all, own)
 }
 
+/// The `writer` process has no feature lifecycle: each feature that keeps a piece of state the CLI
+/// reads (the code-files policy, the icons switch, the version history's answer) installs it
+/// here from the global settings file. The one place the launcher asks them, so `cli/` names none.
+pub fn apply_for_cli(data_dir: &Path) {
+    code_files::apply_for_cli(data_dir);
+    icons::apply_for_cli(data_dir);
+    git::apply_for_cli(data_dir);
+}
+
 /// [`cli_off`] is `None`.
 pub fn cli_enabled(data_dir: &Path, id: &str) -> bool {
     cli_off(data_dir, id).is_none()

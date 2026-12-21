@@ -1087,6 +1087,45 @@ fn a_default_key_command_is_bounded_cancelable_and_its_key_signs_with_the_agent_
 }
 
 #[test]
+fn a_default_key_command_that_fails_is_a_blocker_before_any_work() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    let (program, _log) = recording_signer(&w.home, true, true);
+    for (k, v) in [
+        ("commit.gpgsign", "true"),
+        ("gpg.format", "ssh"),
+        ("gpg.ssh.program", &*program.to_string_lossy()),
+        ("gpg.ssh.defaultKeyCommand", "exit 1"),
+    ] {
+        d.git(&["config", k, v]);
+    }
+    let _through = Through::of(&d);
+    let repo = Repo::open(&d.root).unwrap().unwrap();
+    assert!(matches!(repo.commit_blockers(), Err(Error::Signing { .. })));
+    // a working command is no blocker; signing off needs no command at all
+    d.git(&[
+        "config",
+        "gpg.ssh.defaultKeyCommand",
+        "echo ssh-ed25519 AAAAfake",
+    ]);
+    assert!(Repo::open(&d.root)
+        .unwrap()
+        .unwrap()
+        .commit_blockers()
+        .is_ok());
+    d.git(&["config", "commit.gpgsign", "false"]);
+    d.git(&["config", "gpg.ssh.defaultKeyCommand", "exit 1"]);
+    assert!(Repo::open(&d.root)
+        .unwrap()
+        .unwrap()
+        .commit_blockers()
+        .is_ok());
+}
+
+#[test]
 fn an_untrusted_folder_makes_no_commit_and_says_so_with_signing_off_too() {
     need_git!();
     let w = World::new();

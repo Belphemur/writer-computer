@@ -525,7 +525,10 @@ fn save_file_impl_with(
 }
 
 #[cfg(test)]
-type BeforeRenameHook = std::cell::RefCell<Option<Box<dyn Fn(&Path)>>>;
+type BeforeRenameFn = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+type BeforeRenameHook = std::cell::RefCell<Option<BeforeRenameFn>>;
 
 #[cfg(test)]
 thread_local! {
@@ -540,6 +543,20 @@ fn write_bytes_atomic(
     reported_path: &str,
     content: &[u8],
 ) -> Result<WriteResult, AppError> {
+    write_bytes_atomic_gated(file_path, reported_path, content, &|| true)?
+        .ok_or_else(|| AppError::Io("the replacement was refused".into()))
+}
+
+/// [`write_bytes_atomic`] that asks `gate` right before the rename and, when it says no, removes
+/// the temporary file and replaces nothing (`None`). The gate narrows a rename's window; it
+/// cannot close it: a rename replaces whatever is at the path, so a program that saves in the
+/// instant between the gate and the rename still loses its save.
+fn write_bytes_atomic_gated(
+    file_path: &Path,
+    reported_path: &str,
+    content: &[u8],
+    gate: &dyn Fn() -> bool,
+) -> Result<Option<WriteResult>, AppError> {
     // Atomic write: write to temp file, then rename
     let dir = file_path
         .parent()
@@ -558,13 +575,33 @@ fn write_bytes_atomic(
             f(file_path);
         }
     });
+    if !gate() {
+        let _ = fs::remove_file(&temp_path);
+        return Ok(None);
+    }
     fs::rename(&temp_path, file_path)?;
 
-    Ok(WriteResult {
+    Ok(Some(WriteResult {
         path: reported_path.to_string(),
         modified_at: modified_time(file_path),
         written: None,
-    })
+    }))
+}
+
+/// [`write_bytes_impl_no_follow`] that replaces the file only while `gate` (asked right before
+/// the rename) says yes: `None` when it did not.
+pub fn write_bytes_impl_no_follow_gated(
+    path: &str,
+    content: &[u8],
+    gate: &dyn Fn() -> bool,
+) -> Result<Option<WriteResult>, AppError> {
+    write_bytes_atomic_gated(Path::new(path), path, content, gate)
+}
+
+/// A test's hook run with the path right before a write's rename (and before its gate).
+#[cfg(test)]
+pub(crate) fn before_rename_hook(hook: Option<BeforeRenameFn>) {
+    BEFORE_RENAME.with(|h| *h.borrow_mut() = hook);
 }
 
 /// [`write_file_impl`] for bytes (an exported PNG): the same atomic, link-following write.

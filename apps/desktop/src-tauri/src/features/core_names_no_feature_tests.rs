@@ -60,3 +60,33 @@ fn core_asks_no_feature_by_a_literal_id() {
         "core must not name a feature (ask the feature through a trait method or a point): {found:#?}"
     );
 }
+
+/// The CLI's core commands reach a feature only through a core hook (`cli::versions` is the one
+/// the Git feature answers), never by importing it: the `writer` process keeps working with any
+/// feature removed.
+#[test]
+fn the_cli_imports_no_feature() {
+    let import =
+        Regex::new(r"crate::features::(git|agent|bases|lint|graph|icons|code_files|pdf)\b")
+            .unwrap();
+    let mut files = Vec::new();
+    rust_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli"),
+        &mut files,
+    );
+    let mut found = Vec::new();
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "tests.rs" || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for m in import.find_iter(production(&text)) {
+            found.push(format!("{}: {}", file.display(), m.as_str()));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "cli/ must not import a feature: {found:#?}"
+    );
+}

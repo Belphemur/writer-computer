@@ -1242,6 +1242,29 @@ mod cli_tests {
     }
 
     #[test]
+    fn the_feature_answers_where_versions_are_saved_for_the_cores_commands() {
+        let w = World::new();
+        let env = Env::for_tests(Some(w.data.path().to_path_buf()));
+        let ctx = crate::cli::Ctx::new(&env, w.vault.path(), None);
+        let answer = || super::super::cli::versions_live(&ctx, w.vault.path()).unwrap();
+        // not set up: no version is saved
+        assert!(answer().is_none());
+        w.set_up();
+        assert!(answer().is_some());
+        // paused, or the feature off in the settings file: none either
+        crate::git::state::set_paused(w.vault.path(), true).unwrap();
+        assert!(answer().is_none());
+        crate::git::state::set_paused(w.vault.path(), false).unwrap();
+        assert!(answer().is_some());
+        std::fs::write(
+            w.data.path().join("config"),
+            "features.git.enabled = false\n",
+        )
+        .unwrap();
+        assert!(answer().is_none());
+    }
+
+    #[test]
     fn status_says_not_set_up_before_setup_and_lists_changes_after() {
         let w = World::new();
         let o = w.run(&["git:status"]);
