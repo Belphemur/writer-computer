@@ -227,10 +227,116 @@ pub type SkillRuns = BTreeMap<String, SkillRun>;
 /// The most "Always allow" entries kept, outside [`MAX_SECRETS`].
 pub const MAX_SKILL_RUNS: usize = 200;
 
-/// The most saved shell rules kept in all projects, and the longest one (a rule is a prefix, a glob
-/// or one command's text as a card offered it).
+/// The most saved shell rules kept in all projects. The longest one (a rule is a prefix, a glob
+/// or one command's text as a card offered it) is `shellRuleMaxChars` of `shared/secret-rules.json`,
+/// which the permission card reads too and offers no "Always allow" for a rule over it.
 pub const MAX_SHELL_RULES: usize = 300;
-pub const MAX_SHELL_RULE_CHARS: usize = 1024;
+
+/// The refusals of a saved approval that are the user's to act on: each names its limit, never the
+/// rule, the path or the store's words. The one table: the store returns [`Refusal::sentence`] as
+/// its error, and `agent::runner::approval_error` finds it again with [`Refusal::from_error`] to
+/// show it on the card (anything else there is a real store failure and says the keychain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    RuleEmpty,
+    RuleTooLong,
+    RulesTooMany,
+    RulesTooBig,
+    /// The project's folder path is over the id limit (in bytes), so nothing can be remembered for it.
+    ProjectPathTooLong,
+    /// The project's folder path is empty or has a control character: no key can be made of it.
+    ProjectPathUnusable,
+    /// The whole document is over what the system credential store takes. The store's own error
+    /// for every write ([`Refusal::error`]) keeps its wording; the card's is [`Refusal::sentence`].
+    StoreFull,
+}
+
+impl Refusal {
+    pub const ALL: [Refusal; 7] = [
+        Refusal::RuleEmpty,
+        Refusal::RuleTooLong,
+        Refusal::RulesTooMany,
+        Refusal::RulesTooBig,
+        Refusal::ProjectPathTooLong,
+        Refusal::ProjectPathUnusable,
+        Refusal::StoreFull,
+    ];
+
+    /// The name a log line gives it (the kind only, nothing of what was refused).
+    pub fn kind(self) -> &'static str {
+        match self {
+            Refusal::RuleEmpty => "rule-empty",
+            Refusal::RuleTooLong => "rule-too-long",
+            Refusal::RulesTooMany => "rules-too-many",
+            Refusal::RulesTooBig => "rules-too-big",
+            Refusal::ProjectPathTooLong => "project-path-too-long",
+            Refusal::ProjectPathUnusable => "project-path-unusable",
+            Refusal::StoreFull => "store-full",
+        }
+    }
+
+    /// What the card says, formatted from the limits.
+    pub fn sentence(self) -> String {
+        match self {
+            Refusal::RuleEmpty => "There is nothing to always allow in this command".into(),
+            Refusal::RuleTooLong => format!(
+                "This command is too long to always allow (limit {} characters); allow it once",
+                secret_consumers::rules().shell_rule_max_chars
+            ),
+            Refusal::RulesTooMany => format!(
+                "Too many saved shell rules (limit {MAX_SHELL_RULES}); remove one in Settings, or allow it once"
+            ),
+            Refusal::RulesTooBig => {
+                "The saved shell rules are full; remove one in Settings, or allow it once".into()
+            }
+            Refusal::ProjectPathTooLong => format!(
+                "This folder's path is too long to remember an approval for (limit {} bytes); allow it once",
+                secret_consumers::rules().id_max_length
+            ),
+            Refusal::ProjectPathUnusable => {
+                "This folder's path cannot be used to remember an approval (it is empty or has a control character); allow it once".into()
+            }
+            Refusal::StoreFull => format!(
+                "The system credential store is full (limit {MAX_DOC_BYTES} bytes); remove a saved secret or rule in Settings, or allow it once"
+            ),
+        }
+    }
+
+    /// What the store returns for it, to every caller of the write (a plugin's set, Settings, an
+    /// approval): its own words, with nothing about allowing once, which only the card can say.
+    pub fn error(self) -> String {
+        match self {
+            Refusal::StoreFull => format!(
+                "EINVAL: all secrets together are limited to {MAX_DOC_BYTES} bytes by the system credential store"
+            ),
+            other => other.sentence(),
+        }
+    }
+
+    /// The refusal that `error` is the store's error of, if any (the approval path then shows its
+    /// [`sentence`](Refusal::sentence)).
+    pub fn from_error(error: &str) -> Option<Refusal> {
+        Self::ALL.into_iter().find(|r| r.error() == error)
+    }
+}
+
+impl From<Refusal> for String {
+    fn from(r: Refusal) -> String {
+        r.error()
+    }
+}
+
+/// The project of an approval must be a path the store can key on; the refusal says which way not.
+fn check_project(project: &str) -> Result<(), String> {
+    check_id(project).map_err(|_| {
+        if project.len() > secret_consumers::rules().id_max_length {
+            Refusal::ProjectPathTooLong.into()
+        } else {
+            Refusal::ProjectPathUnusable.into()
+        }
+    })
+}
+
 /// A folder choice's own budget (its lists are capped by `Choices::MAX`), apart from the shell rules'.
 const MAX_FOLDER_CHOICE_CHARS: usize = 1024;
 /// The bytes the saved shell rules (and their project keys) may take in the document: a quarter of
@@ -399,9 +505,7 @@ fn encode(state: &State) -> Result<String, String> {
     })
     .map_err(|_| "EIO: could not encode the secrets".to_string())?;
     if raw.len() > MAX_DOC_BYTES {
-        return Err(format!(
-            "EINVAL: all secrets together are limited to {MAX_DOC_BYTES} bytes by the system credential store"
-        ));
+        return Err(Refusal::StoreFull.into());
     }
     Ok(raw)
 }
@@ -822,7 +926,7 @@ impl PluginSecrets {
     /// "Always allow" for runs that use no secret in `project`. A secret is refused ([`NEEDS_SKILL`]):
     /// there is no such approval, and the store never writes one.
     pub fn approve(&self, project: &str, names: &[String]) -> Result<(), String> {
-        check_id(project)?;
+        check_project(project)?;
         if !names.is_empty() {
             return Err(NEEDS_SKILL.into());
         }
@@ -922,13 +1026,13 @@ impl PluginSecrets {
     /// there is kept once; an empty or over-long one, or too many rules, is refused and nothing is
     /// written. Committed with the whole document.
     pub fn shell_rules_allow(&self, project: &str, rules: &[String]) -> Result<(), String> {
-        check_id(project)?;
-        if rules.is_empty()
-            || rules
-                .iter()
-                .any(|r| r.trim().is_empty() || r.chars().count() > MAX_SHELL_RULE_CHARS)
-        {
-            return Err("EINVAL: not a shell rule".into());
+        check_project(project)?;
+        if rules.is_empty() || rules.iter().any(|r| r.trim().is_empty()) {
+            return Err(Refusal::RuleEmpty.into());
+        }
+        let max = secret_consumers::rules().shell_rule_max_chars;
+        if rules.iter().any(|r| r.chars().count() > max) {
+            return Err(Refusal::RuleTooLong.into());
         }
         let mut g = self.cache.lock();
         let mut next = self.loaded(&mut g)?.clone();
@@ -943,9 +1047,7 @@ impl PluginSecrets {
             return Ok(());
         }
         if next.shell_rules.values().map(Vec::len).sum::<usize>() > MAX_SHELL_RULES {
-            return Err(format!(
-                "EINVAL: at most {MAX_SHELL_RULES} shell rules can be saved; remove one in Settings"
-            ));
+            return Err(Refusal::RulesTooMany.into());
         }
         let bytes: usize = next
             .shell_rules
@@ -953,9 +1055,7 @@ impl PluginSecrets {
             .map(|(p, rules)| p.len() + rules.iter().map(String::len).sum::<usize>())
             .sum();
         if bytes > MAX_SHELL_RULE_BYTES {
-            return Err(format!(
-                "EINVAL: saved shell rules are limited to {MAX_SHELL_RULE_BYTES} bytes together; remove one in Settings"
-            ));
+            return Err(Refusal::RulesTooBig.into());
         }
         self.commit(&mut g, next)
     }
@@ -1311,7 +1411,8 @@ mod tests {
             }
         }
         let e = hit.expect("cap reached");
-        assert!(e.contains("limited to") && e.contains("bytes"));
+        assert_eq!(e, Refusal::StoreFull.error());
+        assert!(e.starts_with("EINVAL:") && !e.contains("allow it once"));
         assert!(f.get(DOC_ACCOUNT).unwrap().unwrap().len() <= MAX_DOC_BYTES);
     }
 
@@ -1692,7 +1793,7 @@ mod tests {
         assert!(s.shell_rules_allow("/v/P", &["  ".into()]).is_err());
         assert!(s.shell_rules_allow("/v/P", &[]).is_err());
         assert!(s
-            .shell_rules_allow("/v/P", &["x".repeat(MAX_SHELL_RULE_CHARS + 1)])
+            .shell_rules_allow("/v/P", &["x".repeat(max_rule() + 1)])
             .is_err());
         assert_eq!(doc(&f), before);
         // revoking one leaves the other; the last one takes the project's entry with it
@@ -1701,6 +1802,76 @@ mod tests {
         assert_eq!(s.shell_rules("/v/P").unwrap(), ["git status:*"]);
         s.shell_rule_revoke("/v/P", "git status:*").unwrap();
         assert!(doc(&f).get("shell_rules").is_none());
+    }
+
+    fn max_rule() -> usize {
+        secret_consumers::rules().shell_rule_max_chars
+    }
+
+    /// A refused shell rule says which limit it hit, in the words the card shows: an over-long one
+    /// is not "empty", the budgets are their own, and nothing is written. The sentences are the
+    /// table's, formatted from the limits, and each is found again from its own words.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_refused_shell_rule_says_which_limit_it_hit() {
+        assert!(Refusal::RuleTooLong
+            .sentence()
+            .contains(&max_rule().to_string()));
+        assert!(Refusal::RulesTooMany
+            .sentence()
+            .contains(&MAX_SHELL_RULES.to_string()));
+        let mut seen = std::collections::HashSet::new();
+        for r in Refusal::ALL {
+            assert_eq!(Refusal::from_error(&r.error()), Some(r));
+            assert!(seen.insert(r.sentence()), "{r:?} says what another says");
+            assert!(!r.sentence().starts_with("E"), "no errno prefix on a card");
+        }
+        assert_eq!(Refusal::from_error("keychain locked"), None);
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        let before = doc(&f);
+        assert_eq!(
+            s.shell_rules_allow("/v/P", &["x".repeat(max_rule() + 1)])
+                .unwrap_err(),
+            Refusal::RuleTooLong.sentence()
+        );
+        assert_eq!(
+            s.shell_rules_allow("/v/P", &["  ".into()]).unwrap_err(),
+            Refusal::RuleEmpty.sentence()
+        );
+        assert_eq!(
+            s.shell_rules_allow("/v/P", &[]).unwrap_err(),
+            Refusal::RuleEmpty.sentence()
+        );
+        // a project path over the id limit fails every approval in it, in its own words
+        let far = format!("/v/{}", "p".repeat(secret_consumers::rules().id_max_length));
+        let project = Refusal::ProjectPathTooLong.sentence();
+        assert_eq!(
+            s.shell_rules_allow(&far, &["ls:*".into()]).unwrap_err(),
+            project
+        );
+        assert_eq!(s.approve(&far, &[]).unwrap_err(), project);
+        // a short path with a control character (or none at all) is not "too long"
+        let unusable = Refusal::ProjectPathUnusable.sentence();
+        for bad in ["/v/P\nQ", ""] {
+            assert_eq!(s.approve(bad, &[]).unwrap_err(), unusable);
+            assert_eq!(
+                s.shell_rules_allow(bad, &["ls:*".into()]).unwrap_err(),
+                unusable
+            );
+        }
+        assert_eq!(doc(&f), before, "a refusal writes nothing");
+        // a rule at the limit is saved, then the count budget is reached exactly at the limit
+        s.shell_rules_allow("/v/P", &["x".repeat(max_rule())])
+            .unwrap();
+        for i in 1..MAX_SHELL_RULES {
+            s.shell_rules_allow("/v/P", &[format!("c{i}:*")]).unwrap();
+        }
+        assert_eq!(
+            s.shell_rules_allow("/v/P", &["one more:*".into()])
+                .unwrap_err(),
+            Refusal::RulesTooMany.sentence()
+        );
     }
 
     /// Shell rules have a byte budget of their own, a part of the document, and a refusal says it
@@ -1719,7 +1890,7 @@ mod tests {
             }
             assert!(saved < MAX_SHELL_RULES, "the budget comes first");
         };
-        assert!(err.contains("shell rules"), "{err}");
+        assert_eq!(err, Refusal::RulesTooBig.sentence());
         assert!(saved * 900 <= MAX_SHELL_RULE_BYTES);
         let before = doc(&f);
         assert!(s.shell_rules_allow("/v/P", &[long(999)]).is_err());

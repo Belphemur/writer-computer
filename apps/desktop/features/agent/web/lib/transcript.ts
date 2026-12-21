@@ -266,6 +266,10 @@ export type ChatError = {
   kind: AgentErrorKind;
   message: string;
   retryable: boolean;
+  /** The error of answering an open card (the answer could not be saved): the id of that request.
+   *  Never retried, as a retry sends the turn's message again; gone when that request resolves or
+   *  the turn ends. */
+  answering?: string;
   /** Unix milliseconds. */
   at: number;
 };

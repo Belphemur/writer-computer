@@ -4,6 +4,7 @@ import { decideAgentPermission } from "@features/agent/web/hooks/agent-api";
 import type { PermissionView } from "@features/agent/web/lib/transcript";
 import {
   alwaysChoice,
+  alwaysTooLong,
   editPreview,
   inputJson,
   KIND_LABEL,
@@ -16,6 +17,9 @@ import {
 } from "@features/agent/web/lib/tool-kinds";
 import { Ico } from "./agent-icon";
 import { CodeBlock } from "./code-block";
+
+/** Why "Always allow" is off for a command whose rule is over the limit. */
+const TOO_LONG_HINT = "Too long to always allow.";
 
 /** What approving any shell command means, whichever backend runs it. */
 const SHELL_WARNING = "Runs with your full account rights.";
@@ -47,8 +51,11 @@ export function PermissionCard({
   const [unticked, setUnticked] = useState<ReadonlySet<string>>(new Set());
   const ticked = chips.filter((r) => !unticked.has(r));
   const choices = permissionChoices(request.suggestions, chips.length > 0 ? ticked : undefined);
+  const tooLong = alwaysTooLong(request.suggestions, chips.length > 0 ? ticked : undefined);
+  // never the chat's choice under the project's name: a rule too long to keep has no "Always allow"
   const projectChoice =
-    alwaysChoice(request.suggestions, chips.length > 0 ? ticked : undefined) ?? choices[0];
+    alwaysChoice(request.suggestions, chips.length > 0 ? ticked : undefined) ??
+    (tooLong ? undefined : choices[0]);
   const { kind } = permissionKind(request);
   const preview = kind === "edit" ? editPreview(request.tool, request.input) : null;
 
@@ -145,25 +152,29 @@ export function PermissionCard({
         >
           Allow once
         </button>
-        {choices.length > 0 && (
+        {(choices.length > 0 || tooLong) && (
           <div className="relative inline-flex">
             <button
               type="button"
+              disabled={!projectChoice}
+              title={tooLong ? TOO_LONG_HINT : undefined}
               onClick={() => projectChoice && always(projectChoice)}
-              className="rounded-l-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)]"
+              className={`${choices.length > 0 ? "rounded-l-md" : "rounded-md"} border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50 disabled:hover:bg-transparent`}
             >
               Always allow
             </button>
-            <button
-              type="button"
-              aria-label="More always-allow choices"
-              aria-haspopup="menu"
-              aria-expanded={menu}
-              onClick={() => setMenu((v) => !v)}
-              className="rounded-r-md border border-l-0 border-[var(--line-subtle)] px-1.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)]"
-            >
-              ▾
-            </button>
+            {choices.length > 0 && (
+              <button
+                type="button"
+                aria-label="More always-allow choices"
+                aria-haspopup="menu"
+                aria-expanded={menu}
+                onClick={() => setMenu((v) => !v)}
+                className="rounded-r-md border border-l-0 border-[var(--line-subtle)] px-1.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)]"
+              >
+                ▾
+              </button>
+            )}
             {menu && (
               <div
                 role="menu"
@@ -210,7 +221,10 @@ export function PermissionCard({
           Show details
         </button>
       </div>
-      <p className="mt-1.5 text-[11px] text-text-muted">Enter allows once, Esc denies.</p>
+      <p className="mt-1.5 text-[11px] text-text-muted">
+        Enter allows once, Esc denies.
+        {tooLong && ` ${TOO_LONG_HINT}`}
+      </p>
 
       {details && (
         <div id={detailsId} className="mt-2 space-y-1.5">

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: pressing "Always allow" on a command that cannot be saved now says why (too long, too many saved rules) and no longer blames the system keychain or shows "Invalid path". A command over 1,024 characters shows "Always allow" disabled, and an error card no longer offers a Retry that can do nothing.
 - CLI and agent tools: Writer's local command socket now uses length-prefixed MessagePack frames with typed, strict command arguments, so unknown or missing arguments are refused and multi-file skill writes carry their file map without double escaping. A new CLI talking to an older Writer still running says the app runs a different version of the protocol or does not answer, and asks you to restart it; an older CLI cannot talk to a newer app.
 - Dates and timestamps in the properties panel, pinned chips and Bases cells now follow a Date Format setting in Appearance: your system's locale by default, ISO 8601, or a custom pattern. The year shows only for dates outside the current year (unless the pattern asks for it). Stored text, tooltips and query results do not change.
 - Agent: the agent can now ask you to replace a secret it is already granted in a chat's project when a run shows it expired or was wrong (for example a 401). The request card offers Replace… only, the value still goes only through Writer's own entry window and native confirmation and stays limited to the agent in this chat's project, and a refused or dismissed request leaves the old value untouched.
