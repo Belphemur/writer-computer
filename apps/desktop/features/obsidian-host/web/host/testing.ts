@@ -117,6 +117,7 @@ export function createMemoryVaultIo(files: Record<string, string> = {}): VaultIo
       ensureParents(path);
       fileMap.set(path, content);
       touch(path);
+      return content;
     },
     async list(dir) {
       const prefix = dir === "" ? "" : `${dir}/`;

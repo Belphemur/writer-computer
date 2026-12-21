@@ -461,11 +461,17 @@ pub enum Origin {
     Mechanical,
 }
 
+/// Does `root` keep the two stamp keys for the note at `rel` (eligible and the vault's switch on)?
+/// The one predicate of the stamping switch for an eligible note.
+pub fn keeps_note(root: &Path, rel: &str) -> bool {
+    note_stamp::eligible(rel) && note_stamp::keeps(root)
+}
+
 /// The system clock and zone when the note at `rel` is [`note_stamp::eligible`] and the vault at
 /// `root` keeps the two keys, else `None`: what an [`Origin::Edit`] write stamps with. Eligibility
 /// is asked first, so a plugin's data or a `.base` never costs a read of the vault's config.
 pub fn stamping_for(root: &Path, rel: &str) -> Option<Stamping> {
-    (note_stamp::eligible(rel) && note_stamp::keeps(root)).then(Stamping::system)
+    keeps_note(root, rel).then(Stamping::system)
 }
 
 /// [`stamping_for`] a note given by its absolute path (`None` for one outside the vault).
@@ -525,9 +531,39 @@ pub fn write_note_at_with(
     origin: Origin,
     stamping: Option<&Stamping>,
 ) -> Result<Option<String>, VaultOpError> {
+    write_note_at_with_shape(root, abs, text, origin, stamping, None)
+}
+
+/// [`write_note_at`] with a shape of the final text before it is committed (the chat note's size
+/// bound, after the stamp added its keys), called under the write lock with the stamped text.
+pub fn write_note_at_shaped(
+    root: &Path,
+    abs: &Path,
+    text: &str,
+    origin: Origin,
+    shape: &mut dyn FnMut(String) -> Result<String, VaultOpError>,
+) -> Result<Option<String>, VaultOpError> {
+    let stamping = (origin == Origin::Edit)
+        .then(|| stamping_at(root, abs))
+        .flatten();
+    write_note_at_with_shape(root, abs, text, origin, stamping.as_ref(), Some(shape))
+}
+
+fn write_note_at_with_shape(
+    root: &Path,
+    abs: &Path,
+    text: &str,
+    origin: Origin,
+    stamping: Option<&Stamping>,
+    shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
+) -> Result<Option<String>, VaultOpError> {
     match crate::vault_events::rel_of(root, abs) {
-        Some(rel) => write_note_over(root, &rel, abs, text, origin, stamping),
-        None => write_text(abs, text).map(|()| None),
+        Some(rel) => write_note_over_with(root, &rel, abs, text, origin, stamping, shape),
+        None => {
+            let (final_text, written) = shape_text(text, text.to_string(), shape)?;
+            write_text(abs, &final_text)?;
+            Ok(written)
+        }
     }
 }
 
@@ -550,15 +586,57 @@ pub fn write_note_over(
     origin: Origin,
     stamping: Option<&Stamping>,
 ) -> Result<Option<String>, VaultOpError> {
+    write_note_over_with(root, rel, dest, text, origin, stamping, None)
+}
+
+/// [`write_note_over`] with a `shape` of the text committed to disk, after the stamp and under the
+/// same lock: it receives the final text (never a caller's idea of it) and returns the text to
+/// write. Used before the rename, so a bookkeeping hook (the skill trust digest) or a size bound
+/// sees what actually reaches the disk.
+pub fn write_note_over_with(
+    root: &Path,
+    rel: &str,
+    dest: &Path,
+    text: &str,
+    origin: Origin,
+    stamping: Option<&Stamping>,
+    shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
+) -> Result<Option<String>, VaultOpError> {
     let stamping = stamping.filter(|_| origin == Origin::Edit && note_stamp::eligible(rel));
-    let Some(s) = stamping else {
-        write_text(dest, text)?;
-        return Ok(None);
+    match stamping {
+        Some(s) => {
+            let _held = STAMPED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+            let base = stamped_text(root, rel, dest, text, s).unwrap_or_else(|| text.to_string());
+            commit_text(dest, text, base, shape)
+        }
+        None => commit_text(dest, text, text.to_string(), shape),
+    }
+}
+
+/// Apply the optional shape to a write's final text and answer what to commit and the
+/// `WriteResult.written` answer (the final text when it differs from what was sent).
+pub(crate) fn shape_text(
+    sent: &str,
+    base: String,
+    shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
+) -> Result<(String, Option<String>), VaultOpError> {
+    let final_text = match shape {
+        Some(f) => f(base)?,
+        None => base,
     };
-    let _held = STAMPED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let stamped = stamped_text(root, rel, dest, text, s);
-    write_text(dest, stamped.as_deref().unwrap_or(text))?;
-    Ok(stamped)
+    let written = (final_text != sent).then(|| final_text.clone());
+    Ok((final_text, written))
+}
+
+fn commit_text(
+    dest: &Path,
+    sent: &str,
+    base: String,
+    shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
+) -> Result<Option<String>, VaultOpError> {
+    let (final_text, written) = shape_text(sent, base, shape)?;
+    write_text(dest, &final_text)?;
+    Ok(written)
 }
 
 /// What a new note at `abs` is created with by a caller that creates it exclusively (it never
@@ -610,13 +688,15 @@ fn stamped_text(root: &Path, rel: &str, abs: &Path, text: &str, s: &Stamping) ->
 /// is not.
 fn refuse_owned(
     rel: Option<&str>,
-    name: &str,
+    target: &str,
     stamping: Option<&Stamping>,
 ) -> Result<(), VaultOpError> {
-    if rel.is_some_and(note_stamp::eligible) && stamping.is_some() && note_stamp::is_stamp_key(name)
+    if rel.is_some_and(note_stamp::eligible)
+        && stamping.is_some()
+        && note_stamp::is_stamp_key(target)
     {
         return Err(VaultOpError::Refused(format!(
-            "Writer keeps {name}: it is set when the note changes and cannot be edited"
+            "Writer keeps {target}: it is set when the note changes and cannot be edited"
         )));
     }
     Ok(())
@@ -692,7 +772,8 @@ pub fn set_property_file_with(
         abs,
         Origin::Edit,
         |t| {
-            refuse_owned(rel.as_deref(), name, stamping)?;
+            let target = patch::target_root(t, name);
+            refuse_owned(rel.as_deref(), &target, stamping)?;
             Ok::<_, VaultOpError>(patch::set_property(t, name, value, hint)?)
         },
         stamping,
@@ -716,7 +797,8 @@ pub fn remove_property_file_with(
         abs,
         Origin::Edit,
         |t| {
-            refuse_owned(rel.as_deref(), name, stamping)?;
+            let target = patch::target_root(t, name);
+            refuse_owned(rel.as_deref(), &target, stamping)?;
             Ok::<_, VaultOpError>(patch::remove_property(t, name)?)
         },
         stamping,
@@ -1255,6 +1337,59 @@ mod tests {
             set_property_file_with(&r, &abs, "updated_at", &json!("2030-01-01"), None, None)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn nested_fields_of_the_owned_keys_are_refused_and_a_literal_dotted_name_is_not_owned() {
+        let (_d, r) = root();
+        let mapped =
+            "---\ncreated_at:\n  source: imported\nupdated_at:\n  source: imported\n---\nBody\n";
+        put(&r, "a/m.md", mapped);
+        let abs = r.join("a/m.md");
+        for key in ["created_at.source", "updated_at.source"] {
+            let e =
+                set_property_file_with(&r, &abs, key, &json!("new"), None, Some(T)).unwrap_err();
+            assert!(e.to_string().contains("Writer keeps"), "{key}: {e}");
+            assert!(
+                remove_property_file_with(&r, &abs, key, Some(T))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Writer keeps"),
+                "{key}"
+            );
+            assert_eq!(get(&r, "a/m.md"), mapped, "{key}");
+        }
+        // a genuine top-level property named created_at.source is its own, editable property
+        let literal = "---\ncreated_at.source: old\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        put(&r, "a/lit.md", literal);
+        let lit = r.join("a/lit.md");
+        assert!(set_property_file_with(
+            &r,
+            &lit,
+            "created_at.source",
+            &json!("new"),
+            Some(ValueType::Text),
+            Some(T)
+        )
+        .unwrap());
+        assert!(get(&r, "a/lit.md").contains("created_at.source: new"));
+        assert!(remove_property_file_with(&r, &lit, "created_at.source", Some(T)).unwrap());
+        assert!(!get(&r, "a/lit.md").contains("created_at.source"));
+        // an exact top-level key wins over the map the dotted name could address
+        let both = "---\ncreated_at:\n  source: map\ncreated_at.source: literal\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        put(&r, "a/both.md", both);
+        assert!(set_property_file_with(
+            &r,
+            &r.join("a/both.md"),
+            "created_at.source",
+            &json!("changed"),
+            Some(ValueType::Text),
+            Some(T)
+        )
+        .unwrap());
+        let after = get(&r, "a/both.md");
+        assert!(after.contains("created_at.source: changed"), "{after}");
+        assert!(after.contains("  source: map"), "{after}");
     }
 
     #[test]

@@ -423,7 +423,7 @@ fn big_note(turns: usize) -> String {
 #[test]
 fn notes_are_bounded_oldest_first() {
     let text = big_note(100);
-    let bounded = bound_note(&text, 20_000);
+    let bounded = bound_note(&text, 20_000).unwrap();
     assert!(bounded.len() <= 20_000);
     let (_, body) = parse_note(&bounded).unwrap();
     assert!(body.trimmed > 0);
@@ -440,7 +440,8 @@ fn notes_are_bounded_oldest_first() {
             "y".repeat(8000)
         ),
         20_000,
-    );
+    )
+    .unwrap();
     let (_, body2) = parse_note(&again).unwrap();
     assert!(body2.trimmed > body.trimmed);
     // Frontmatter survives.
@@ -456,7 +457,7 @@ fn a_single_oversized_message_is_cut_not_dropped() {
     ));
     let first = t.find("\n## user").unwrap();
     let only_big = format!("{}{}", &t[..first], &t[t.rfind("\n## user").unwrap()..]);
-    let b = bound_note(&only_big, 5_000);
+    let b = bound_note(&only_big, 5_000).unwrap();
     assert!(b.len() <= 5_000);
     assert!(b.contains("writer:truncated") || b.contains("writer:trimmed"));
     assert!(parse_note(&b).is_ok());
@@ -468,6 +469,83 @@ fn save_enforces_the_bound() {
     let s = save(&root, ID, &big_note(700), None).unwrap();
     let len = std::fs::metadata(root.join(&s.path)).unwrap().len() as usize;
     assert!(len <= MAX_NOTE_BYTES);
+}
+
+#[test]
+fn the_stamp_is_included_in_the_note_bound() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    std::fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    let mut md = note(ID, None, "Cap", 1);
+    // one message past the bound: bound_note cuts it to exactly the limit
+    md.push_str(&format!(
+        "\n## user · 2026-11-17 09:12\n\n{}\n",
+        "x".repeat(MAX_NOTE_BYTES + 2000)
+    ));
+    let s = save(&root, ID, &md, None).unwrap();
+    let saved = std::fs::read_to_string(root.join(&s.path)).unwrap();
+    assert!(saved.len() <= MAX_NOTE_BYTES, "{} bytes", saved.len());
+    assert!(
+        saved.starts_with("---\n"),
+        "{}",
+        &saved[..120.min(saved.len())]
+    );
+    assert!(
+        saved.contains("created_at:"),
+        "{}",
+        &saved[..300.min(saved.len())]
+    );
+    assert!(saved.contains("writer:truncated") || saved.contains("writer:trimmed"));
+    assert!(parse_note(&saved).is_ok());
+}
+
+#[test]
+fn saving_the_same_oversized_chat_again_keeps_its_updated_at() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    std::fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    let mut md = note(ID, None, "Cap", 1);
+    md.push_str(&format!(
+        "\n## user · 2026-11-17 09:12\n\n{}\n",
+        "x".repeat(MAX_NOTE_BYTES + 2000)
+    ));
+    let s = save(&root, ID, &md, None).unwrap();
+    let first = std::fs::read_to_string(root.join(&s.path)).unwrap();
+    assert!(first.len() <= MAX_NOTE_BYTES);
+    // the same oversized input again retains the same content: updated_at does not advance
+    let s2 = save(&root, ID, &md, None).unwrap();
+    assert_eq!(s2.path, s.path);
+    let second = std::fs::read_to_string(root.join(&s.path)).unwrap();
+    assert_eq!(
+        second, first,
+        "an unchanged bounded save writes the same text"
+    );
+    // a change in the retained content still advances updated_at
+    let changed = md.replace("xxxx", "yyyy");
+    let _ = save(&root, ID, &changed, None).unwrap();
+    let third = std::fs::read_to_string(root.join(&s.path)).unwrap();
+    let updated_at = |text: &str| {
+        patch::read_properties(text)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "updated_at")
+            .and_then(|p| p.value.as_str().map(str::to_string))
+            .unwrap()
+    };
+    assert!(
+        updated_at(&third) > updated_at(&first),
+        "{} <= {}",
+        updated_at(&third),
+        updated_at(&first)
+    );
 }
 
 /// A message the backend never took (`unsent`: a send still pending when Writer quit, or one that
@@ -686,12 +764,115 @@ what is this?\n\n\
 }
 
 #[test]
+fn a_chat_note_whose_front_matter_leaves_no_room_is_refused() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    std::fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    let base = note(ID2, None, "Huge", 1);
+    let closing = base.find("\n---\n").unwrap() + 1;
+    let prefix = &base[..closing];
+    let suffix = &base[closing..];
+    // with the stamp's two keys the front matter crosses the limit, leaving no room for the
+    // closing fence and marker
+    let pad = MAX_NOTE_BYTES - 50 - prefix.len() - 12;
+    let md = format!("{prefix}big: \"{}\"\n{suffix}", "x".repeat(pad));
+    let e = save(&root, ID2, &md, None).unwrap_err();
+    assert!(e.to_string().contains("front matter"), "{e}");
+    assert!(find(&root, ID2).unwrap().is_none());
+}
+
+#[test]
+fn bound_note_drops_the_session_list_before_the_newest_messages() {
+    let mut t = note(ID, None, "Big", 1);
+    for i in 0..10 {
+        t.push_str(&format!(
+            "\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"s{i}\",\"at\":{i}}} -->\n\nmessage-{i} {}\n",
+            "x".repeat(200)
+        ));
+    }
+    let list = format!(
+        r#"<!-- writer:session-changes {{"files":[{{"path":"{}","status":"modified","added":1,"removed":0}}]}} -->"#,
+        "a".repeat(4000)
+    );
+    let before_first_message = t.find("\n## user").unwrap();
+    t.insert_str(before_first_message, &format!("\n{list}\n"));
+    let b = bound_note(&t, 2_000).unwrap();
+    assert!(b.len() <= 2_000, "{} bytes", b.len());
+    let (_, body) = parse_note(&b).unwrap();
+    assert!(body.trimmed > 0, "the trimmed count is recorded");
+    assert_eq!(body.turns.last().unwrap().id, "s9", "newest kept");
+    assert!(!b.contains("message-0"), "oldest dropped");
+    assert!(
+        !b.contains("session-changes"),
+        "the list is dropped to make room"
+    );
+    assert!(b.starts_with("---\nwriter-chat-id:"));
+}
+
+#[test]
+fn bound_note_cuts_from_the_front_of_the_body_when_the_front_matter_is_near_the_max() {
+    let mut t = note(ID, None, "Cap", 1);
+    t.push_str(&format!(
+        "\n## user · 2026-11-17 09:12\nOLDEST {}\n",
+        "o".repeat(200)
+    ));
+    t.push_str(&format!(
+        "\n## user · 2026-11-17 09:12\n{} NEWEST-END\n",
+        "n".repeat(200)
+    ));
+    let body_start = crate::index::frontmatter::split(&t).body_start;
+    // near the limit the body has only a few dozen bytes: not even a message header survives,
+    // so the save is refused like oversized front matter instead of replaying nothing
+    let too_small = body_start + TRUNCATED_TAIL_LEN + 30;
+    let err = bound_note(&t, too_small).unwrap_err();
+    assert!(err.to_string().contains("front matter"), "{err}");
+    // with room for the newest header and its tail, the newest message survives
+    let max = body_start + TRUNCATED_TAIL_LEN + 400;
+    let b = bound_note(&t, max).unwrap();
+    assert!(b.len() <= max, "{} bytes > {max}", b.len());
+    assert!(b.starts_with("---\nwriter-chat-id:"), "front matter intact");
+    let (_, body) = parse_note(&b).unwrap();
+    assert!(!body.turns.is_empty(), "the bounded chat replays a message");
+    assert!(b.contains("NEWEST-END"), "newest tail kept");
+    assert!(!b.contains("OLDEST"), "oldest dropped");
+    assert!(parse_note(&b).is_ok());
+}
+
+const TRUNCATED_TAIL_LEN: usize = "\n\n<!-- writer:truncated -->\n".len();
+
+#[test]
+fn a_refused_chat_save_does_not_record_a_write() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    std::fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    let base = note(ID2, None, "Huge", 1);
+    let closing = base.find("\n---\n").unwrap() + 1;
+    let prefix = &base[..closing];
+    let suffix = &base[closing..];
+    let pad = MAX_NOTE_BYTES - 50 - prefix.len() - 12;
+    let md = format!("{prefix}big: \"{}\"\n{suffix}", "x".repeat(pad));
+    let wrote = std::cell::RefCell::new(Vec::<std::path::PathBuf>::new());
+    let on_write = |p: &std::path::Path| wrote.borrow_mut().push(p.to_path_buf());
+    let e = save_with(&root, ID2, &md, None, &on_write).unwrap_err();
+    assert!(e.to_string().contains("front matter"), "{e}");
+    assert!(wrote.borrow().is_empty(), "a refused save wrote nothing");
+}
+
+#[test]
 fn bound_note_keeps_the_session_changes_list_it_trims_around() {
     let list = r#"<!-- writer:session-changes {"files":[{"path":"a.md","status":"modified","added":1,"removed":0}]} -->"#;
     let mut t = big_note(700);
     let before_first_message = t.find("\n## user").unwrap();
     t.insert_str(before_first_message, &format!("\n{list}\n"));
-    let b = bound_note(&t, 20_000);
+    let b = bound_note(&t, 20_000).unwrap();
     assert!(b.len() <= 20_000);
     assert!(b.contains("writer:trimmed"));
     assert!(b.contains(list), "the list survives a trim");

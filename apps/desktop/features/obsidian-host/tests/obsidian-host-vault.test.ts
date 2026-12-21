@@ -209,6 +209,27 @@ describe("Vault over a VaultIo", () => {
     await expect(vault.adapter.readBinary("Home.md")).rejects.toThrow(/not supported/);
   });
 
+  it("process returns the text the io committed, not the text the caller gave", async () => {
+    const { vault, io } = await makeVault();
+    // a backend that stamps what it writes and returns the stamped text
+    io.writeText = async (path, content) => {
+      const written = `---\nupdated_at: 2026-12-18T12:00:00Z\n---\n${content}`;
+      io.files.set(path, written);
+      return written;
+    };
+    const file = vault.getFileByPath("Home.md")!;
+    expect(await vault.process(file, () => "next")).toBe(
+      "---\nupdated_at: 2026-12-18T12:00:00Z\n---\nnext",
+    );
+    expect(io.files.get("Home.md")).toContain("next");
+    expect(await vault.adapter.process("Home.md", () => "more")).toBe(
+      "---\nupdated_at: 2026-12-18T12:00:00Z\n---\nmore",
+    );
+    expect(await vault.modify(file, "last")).toBe(
+      "---\nupdated_at: 2026-12-18T12:00:00Z\n---\nlast",
+    );
+  });
+
   it("MetadataCache indexes, resolves links and fires changed/resolved", async () => {
     const { vault, io } = await makeVault();
     const cache = new MetadataCache(vault);

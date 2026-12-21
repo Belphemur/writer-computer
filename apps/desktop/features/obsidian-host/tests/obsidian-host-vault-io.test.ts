@@ -22,6 +22,28 @@ describe("the vault's rename", () => {
   });
 });
 
+describe("a write returns the text that reached the disk", () => {
+  it("uses the backend's written text when it differs from the text sent", async () => {
+    invoke.mockClear();
+    invoke.mockResolvedValueOnce({
+      path: "/vault/a.md",
+      modified_at: 1,
+      written: "---\nupdated_at: 2026-12-18T12:00:00Z\n---\nbody",
+    } as never);
+    const io = createTauriVaultIo("/vault", "v");
+    expect(await io.writeText("a.md", "body")).toBe(
+      "---\nupdated_at: 2026-12-18T12:00:00Z\n---\nbody",
+    );
+    expect(invoke).toHaveBeenCalledWith("write_file", { path: "/vault/a.md", content: "body" });
+  });
+  it("falls back to the text sent when the backend stamped nothing", async () => {
+    invoke.mockClear();
+    invoke.mockResolvedValueOnce({ path: "/vault/a.md", modified_at: 1 } as never);
+    const io = createTauriVaultIo("/vault", "v");
+    expect(await io.writeText("a.md", "body")).toBe("body");
+  });
+});
+
 describe("statFromProbe", () => {
   it("reports folders the directory listing hides as folders", () => {
     expect(statFromProbe({ exists: true, is_file: false, is_dir: true, size: null }).type).toBe(

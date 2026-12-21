@@ -480,22 +480,41 @@ pub fn save_file_impl(
     path: &str,
     content: &str,
 ) -> Result<WriteResult, AppError> {
+    save_file_impl_with(root, resolved, path, content, None)
+}
+
+/// [`save_file_impl`] with a `shape` of the text that reaches the disk, called after the stamp and
+/// before the write commits (never in an event): a caller that records what it is about to write
+/// records the final bytes, not its own text.
+fn save_file_impl_with(
+    root: Option<&Path>,
+    resolved: &Path,
+    path: &str,
+    content: &str,
+    shape: Option<&mut dyn FnMut(String) -> Result<String, crate::vault_ops::VaultOpError>>,
+) -> Result<WriteResult, AppError> {
     let rel = root.and_then(|r| {
         let root = r.canonicalize().ok()?;
         Some((crate::vault_events::rel_of(&root, resolved)?, root))
     });
     let Some((rel, root)) = rel else {
-        return write_file_impl(path, content);
+        let (final_text, written) =
+            crate::vault_ops::shape_text(content, content.to_string(), shape)
+                .map_err(crate::commands::vault_edit::op_err)?;
+        let mut result = write_file_impl(path, &final_text)?;
+        result.written = written;
+        return Ok(result);
     };
     // the bytes go to the path that was authorised, never to the normalised name `rel`
     let stamping = crate::vault_ops::stamping_for(&root, &rel);
-    let written = crate::vault_ops::write_note_over(
+    let written = crate::vault_ops::write_note_over_with(
         &root,
         &rel,
         Path::new(path),
         content,
         crate::vault_ops::Origin::Edit,
         stamping.as_ref(),
+        shape,
     )
     .map_err(crate::commands::vault_edit::op_err)?;
     Ok(WriteResult {
@@ -503,6 +522,15 @@ pub fn save_file_impl(
         modified_at: modified_time(resolved),
         written,
     })
+}
+
+#[cfg(test)]
+type BeforeRenameHook = std::cell::RefCell<Option<Box<dyn Fn(&Path)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's hook called with the path right before its rename commits a write.
+    static BEFORE_RENAME: BeforeRenameHook = const { std::cell::RefCell::new(None) };
 }
 
 /// The atomic write both save paths share: temp file + rename to `file_path`, keeping the
@@ -524,6 +552,12 @@ fn write_bytes_atomic(
             let _ = fs::set_permissions(&temp_path, existing.permissions());
         }
     }
+    #[cfg(test)]
+    BEFORE_RENAME.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(file_path);
+        }
+    });
     fs::rename(&temp_path, file_path)?;
 
     Ok(WriteResult {
@@ -553,8 +587,9 @@ pub fn write_bytes_impl_no_follow(path: &str, content: &[u8]) -> Result<WriteRes
 
 /// The editor's save ([`save_file_impl`]) with the digest of what it did remembered for what may
 /// be trusted of a skill file (`features/skills`, `watcher::record_write_digest`): the bytes
-/// replaced, read just before the write, and the bytes that reached the disk, which are the
-/// stamped text when the save was stamped (`WriteResult.written`), not the text sent.
+/// replaced, read just before the write, and the bytes committed to disk (the stamped text when
+/// the save was stamped). Recorded before the rename, so a watcher event for the new file never
+/// finds the caller's text.
 fn save_recording(
     state: &WorkspaceState,
     root: Option<&Path>,
@@ -569,26 +604,22 @@ fn save_recording(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
             Err(_) => None,
         };
-        // recorded before the write too, so the watcher's event never finds none
-        if let Some(before) = &before {
-            crate::watcher::record_write_digest(
-                state,
-                Path::new(path),
-                before.as_deref(),
-                content.as_bytes(),
-            );
-        }
     }
-    let result = save_file_impl(root, resolved, path, content)?;
-    if let (Some(before), Some(written)) = (&before, &result.written) {
+    if before.is_none() {
+        return save_file_impl(root, resolved, path, content);
+    }
+    let mut hook = |text: String| -> Result<String, crate::vault_ops::VaultOpError> {
         crate::watcher::record_write_digest(
             state,
             Path::new(path),
-            before.as_deref(),
-            written.as_bytes(),
+            before.as_ref().and_then(|b| b.as_deref()),
+            text.as_bytes(),
         );
-    }
-    Ok(result)
+        Ok(text)
+    };
+    let shape: Option<&mut dyn FnMut(String) -> Result<String, crate::vault_ops::VaultOpError>> =
+        Some(&mut hook);
+    save_file_impl_with(root, resolved, path, content, shape)
 }
 
 #[tauri::command]
@@ -2023,6 +2054,45 @@ mod tests {
         let own = crate::watcher::own_write(&state, &skill).unwrap();
         assert_eq!(own.written, crate::plugin_store::digest32(&on_disk));
         assert_ne!(own.written, crate::plugin_store::digest32(b"new\n"));
+        assert_eq!(own.before, Some(crate::plugin_store::digest32(b"old\n")));
+    }
+
+    #[test]
+    fn a_stamped_skill_save_records_the_final_digest_before_the_file_is_replaced() {
+        let (_d, root, _path) = stamping_vault("x");
+        let skill = root.join("Projects/p/.agents/skills/s/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "old\n").unwrap();
+        let state = std::sync::Arc::new(WorkspaceState::default());
+        let p = skill.to_string_lossy().into_owned();
+        let hook_state = state.clone();
+        let hook_path = skill.clone();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_hook = seen.clone();
+        BEFORE_RENAME.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |path: &std::path::Path| {
+                if path != hook_path.as_path() {
+                    return;
+                }
+                let own = crate::watcher::own_write(&hook_state, &hook_path)
+                    .expect("the digest is recorded before the rename");
+                assert_eq!(
+                    fs::read(&hook_path).unwrap(),
+                    b"old\n",
+                    "the rename has not happened yet"
+                );
+                assert_ne!(own.written, crate::plugin_store::digest32(b"new\n"));
+                assert_eq!(own.before, Some(crate::plugin_store::digest32(b"old\n")));
+                seen_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+        let result = save_recording(&state, Some(&root), &skill, &p, "new\n").unwrap();
+        BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "hook ran");
+        assert!(result.written.is_some(), "the save was stamped");
+        let on_disk = fs::read(&skill).unwrap();
+        let own = crate::watcher::own_write(&state, &skill).unwrap();
+        assert_eq!(own.written, crate::plugin_store::digest32(&on_disk));
         assert_eq!(own.before, Some(crate::plugin_store::digest32(b"old\n")));
     }
 

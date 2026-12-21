@@ -1719,6 +1719,124 @@ fn a_stamped_task_edit_keeps_every_step_on_the_same_task() {
 }
 
 #[test]
+fn a_stamped_task_edit_remaps_the_line_when_the_front_matter_shrinks() {
+    let t = T::new();
+    t.write(".writer/config", "workspace.note-timestamps = true\n");
+    t.write(
+        "Tasks.md",
+        "---\nupdated_at:\n  - 2026-12-01\n  - 2026-12-02\n---\n- [ ] one\n",
+    );
+    // the multiline updated_at becomes one line: the task moves up two lines
+    assert_eq!(
+        t.ok(&["task:edit", "ref=Tasks.md:6", "due=2024-05-01"]),
+        "Edited Tasks.md:4\n"
+    );
+    assert!(t.read("Tasks.md").lines().nth(3).unwrap().contains("one"));
+    t.write(
+        "More.md",
+        "---\nupdated_at:\n  - 2026-12-01\n  - 2026-12-02\n---\n- [ ] one\n",
+    );
+    assert_eq!(
+        t.ok(&["task:add", "text=two", "path=More.md"]),
+        "Added More.md:5\n"
+    );
+    assert!(t.read("More.md").lines().nth(4).unwrap().contains("two"));
+}
+
+#[test]
+fn base_create_refuses_an_equality_filter_on_a_kept_timestamp_key() {
+    let t = T::new();
+    t.write(".writer/config", "workspace.note-timestamps = true\n");
+    t.write(
+        "Inbox.base",
+        "filters:\n  and:\n    - updated_at == \"2026-01-01T00:00:00Z\"\nviews:\n  - type: table\n    name: T\n",
+    );
+    let o = t.run(&["base:create", "file=Inbox", "name=Denied"]);
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("Writer keeps updated_at"), "{}", o.stderr);
+    assert!(!t.vault.path().join("Denied.md").exists());
+    t.write(
+        "Created.base",
+        "filters:\n  and:\n    - created_at == \"2026-01-01T00:00:00Z\"\nviews:\n  - type: table\n    name: T\n",
+    );
+    assert_eq!(t.code(&["base:create", "file=Created", "name=Denied"]).0, 1);
+    t.write(
+        "Dated.base",
+        "filters:\n  and:\n    - created_at == date(\"2026-01-01\")\nviews:\n  - type: table\n    name: T\n",
+    );
+    assert_eq!(t.code(&["base:create", "file=Dated", "name=Denied"]).0, 1);
+    for (name, filter) in [
+        (
+            "Inline",
+            "file.inFolder(\"Inbox\") && updated_at == \"2026-01-01T00:00:00Z\"",
+        ),
+        ("EqualRight", "title == updated_at"),
+        ("EqualLeft", "updated_at == title"),
+        (
+            "Conditional",
+            "if(true, created_at, null) == date(\"2026-01-01\")",
+        ),
+        ("WrappedDate", "date(created_at) == date(\"2026-01-01\")"),
+        (
+            "WrappedMethod",
+            "note.created_at.date() == date(\"2026-01-01\")",
+        ),
+        (
+            "WrappedFile",
+            "file.properties.updated_at == \"2026-01-01T00:00:00Z\"",
+        ),
+        ("MethodReadsValue", "created_at.toString() == \"x\""),
+        (
+            "MethodArgument",
+            "'[date(\"2000-01-01\")].contains(created_at) == true'",
+        ),
+        (
+            "Arithmetic",
+            "date(created_at + \"1d\") == date(\"2000-01-01\")",
+        ),
+    ] {
+        let base =
+            format!("filters:\n  and:\n    - {filter}\nviews:\n  - type: table\n    name: T\n");
+        t.write(&format!("{name}.base"), &base);
+        let o = t.run(&["base:create", &format!("file={name}"), "name=Denied"]);
+        assert_eq!(o.code, 1, "{name}: {}", o.stderr);
+        assert!(o.stderr.contains("Writer keeps"), "{name}: {}", o.stderr);
+    }
+    assert!(!t.exists("Inbox/Denied.md"));
+    assert!(!t.exists("Denied.md"));
+    // equality inside an `or`/`not` group is refused too (only `pushdown_hint` skips those groups)
+    for (name, group) in [
+        ("OrGroup", "or:\n    - created_at == date(\"2024-01-01\")"),
+        (
+            "NotGroup",
+            "not:\n    - updated_at == \"2026-01-01T00:00:00Z\"",
+        ),
+    ] {
+        let base = format!("filters:\n  {group}\nviews:\n  - type: table\n    name: T\n");
+        t.write(&format!("{name}.base"), &base);
+        let o = t.run(&["base:create", &format!("file={name}"), "name=Denied"]);
+        assert_eq!(o.code, 1, "{name}: {}", o.stderr);
+        assert!(o.stderr.contains("Writer keeps"), "{name}: {}", o.stderr);
+    }
+    // A type predicate reads the stamp's type, not its instant: the created date satisfies it.
+    t.write(
+        "Typed.base",
+        "filters:\n  and:\n    - created_at.isType(\"date\") == true\nviews:\n  - type: table\n    name: T\n",
+    );
+    t.ok(&["base:create", "file=Typed", "name=TypedNote"]);
+    assert!(t.exists("TypedNote.md"));
+    // the switch off and an ineligible note keep today's behavior
+    t.write(".writer/config", "workspace.note-timestamps = false\n");
+    t.ok(&["base:create", "file=Inbox", "name=Allowed"]);
+    t.write(".writer/config", "workspace.note-timestamps = true\n");
+    t.write(
+        "Tools.base",
+        "filters:\n  and:\n    - file.inFolder(\".agents\")\n    - updated_at == \"2026-01-01T00:00:00Z\"\nviews:\n  - type: table\n    name: T\n",
+    );
+    t.ok(&["base:create", "file=Tools", "name=Allowed"]);
+}
+
+#[test]
 fn base_create_applies_the_view_filters() {
     let t = T::new();
     t.write(

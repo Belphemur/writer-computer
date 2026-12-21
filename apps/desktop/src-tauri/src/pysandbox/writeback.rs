@@ -621,6 +621,13 @@ fn inside_open<'a>(rel: &'a str, open: &[String]) -> Option<&'a str> {
     })
 }
 
+/// Is this file held to a skill file's limit (a data file inside `open` of a skill run)? Why it
+/// is refused when it is over `MAX_FILE_BYTES`, the one per-file limit of the copy-back.
+fn skill_file_refusal(rel: &str, len: usize, open: &[String]) -> Option<String> {
+    (inside_open(rel, open).is_some() && len > crate::skills_store::MAX_FILE_BYTES)
+        .then(super::skill::over_file_limit)
+}
+
 /// The one confinement of a copy-back write: the vault's protected folders refused, except inside
 /// `open`, and never through a link either way.
 fn confine_write(
@@ -1028,6 +1035,7 @@ pub fn apply_with(
         &[],
         None,
         &mut report,
+        &Caps::VAULT,
     );
     report
 }
@@ -1100,6 +1108,37 @@ pub fn finish_open(
     linked: &super::skill::LinkedSkills,
     skill: Option<RunningSkill<'_>>,
 ) -> WriteReport {
+    finish_open_caps(
+        root,
+        source,
+        grants,
+        (changes, refused),
+        start,
+        will_write,
+        leaks,
+        open,
+        linked,
+        skill,
+        &Caps::VAULT,
+    )
+}
+
+/// [`finish_open`] with the vault's copy-back caps given (a test can make the total small to prove
+/// the stamped size is held to it).
+#[allow(clippy::too_many_arguments)] // the copy-back's flat context, one line each
+fn finish_open_caps(
+    root: &Path,
+    source: &dyn Fn(&str) -> Source,
+    grants: &[WriteGrant],
+    (changes, refused): LayerChanges,
+    start: &dyn Fn(&str) -> Option<Meta>,
+    will_write: &dyn Fn(&[String]) -> Vec<String>,
+    leaks: &dyn Fn(&[u8]) -> bool,
+    open: &[String],
+    linked: &super::skill::LinkedSkills,
+    skill: Option<RunningSkill<'_>>,
+    caps: &Caps,
+) -> WriteReport {
     let mut report = WriteReport::default();
     let own = skill.map(|s| s.own);
     let todo = judge(
@@ -1124,11 +1163,8 @@ pub fn finish_open(
     let deleted = todo.len() - rels.len();
     // a skill's data file is held to a skill file's limit as it is now, not only as it was
     // judged: one that grew since is refused
-    let skill_file = |rel: &str, len: u64| {
-        (inside_open(rel, open).is_some() && len > crate::skills_store::MAX_FILE_BYTES as u64)
-            .then(super::skill::over_file_limit)
-    };
-    let lens = match measure(&rels, deleted, &source, &Caps::VAULT, &skill_file) {
+    let skill_file = |rel: &str, len: u64| skill_file_refusal(rel, len as usize, open);
+    let lens = match measure(&rels, deleted, &source, caps, &skill_file) {
         Err(over) => {
             report.refused.extend(over.refused);
             report.nothing = Some(over.why);
@@ -1198,6 +1234,7 @@ pub fn finish_open(
         open,
         skill,
         &mut report,
+        caps,
     );
     report
 }
@@ -1285,6 +1322,7 @@ fn commit(
     open: &[String],
     skill: Option<RunningSkill<'_>>,
     report: &mut WriteReport,
+    caps: &Caps,
 ) {
     let hash_in = |t: &Tree, rel: &str| match t.get(rel) {
         Some(Entry::File { hash, .. }) => Some(hash.clone()),
@@ -1375,6 +1413,27 @@ fn commit(
             Verdict::Done => continue,
             Verdict::Apply => {}
         }
+        // a note the script changed is stamped like any edit of Writer's (the vault's switch)
+        // before the per-file check and the size accounting below: what they judge and report is
+        // what reaches the disk
+        let bytes = match bytes {
+            Some(b) => {
+                let b = match vault_ops::edit_bytes(root, &rel, &b) {
+                    std::borrow::Cow::Owned(v) => v,
+                    std::borrow::Cow::Borrowed(_) => b,
+                };
+                if leaks(&b) {
+                    report.refused.push((rel, SECRET_VALUE.into()));
+                    continue;
+                }
+                if let Some(why) = skill_file_refusal(&rel, b.len(), open) {
+                    report.refused.push((rel, why));
+                    continue;
+                }
+                Some(b)
+            }
+            None => None,
+        };
         let before_len = if kind == Kind::Created {
             0
         } else {
@@ -1393,6 +1452,14 @@ fn commit(
         });
     }
     if ready.is_empty() {
+        return;
+    }
+    // the caps measured staged sizes; a stamp can add bytes (front matter for created notes, an
+    // old `created_at` entry put back), so the whole-run size cap is judged again on what is
+    // about to be committed, before any write or skill-wide accounting
+    let total: u64 = ready.iter().map(|r| r.after as u64).sum();
+    if let Some(why) = caps.over(ready.len(), total) {
+        report.nothing = Some(why);
         return;
     }
     // each change's outcome, by its place in `ready`: the writes go in the order the limits need
@@ -1500,11 +1567,7 @@ fn write_one(
     // A deletion removes the link itself, never its target.
     let done = match &r.bytes {
         None => vault_ops::remove_file(&r.abs),
-        // a note the script changed is stamped like any edit of Writer's (the vault's switch)
-        Some(b) => vault_ops::write_bytes_creating_no_follow(
-            &r.abs,
-            &vault_ops::edit_bytes(root, &r.rel, b),
-        ),
+        Some(b) => vault_ops::write_bytes_creating_no_follow(&r.abs, b),
     };
     match done {
         Ok(()) => Outcome::Written,
@@ -1988,6 +2051,161 @@ mod tests {
             fs::read_to_string(v.root.join(".agents/skills/s/references/ok.md")).unwrap(),
             "ok"
         );
+    }
+
+    /// A stamped note in a project skill's data folder is checked and accounted at its stamped
+    /// size: one exactly at the file limit is refused rather than written over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stamped_skill_data_note_cannot_go_over_the_file_limit() {
+        use super::super::skill::{real_identity, LinkedSkills};
+        let v = vault();
+        let skill = v.root.join("Projects/p/.agents/skills/s");
+        let refs = skill.join("references");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(skill.join("SKILL.md"), "skill").unwrap();
+        fs::write(refs.join("big.md"), "old").unwrap();
+        fs::create_dir_all(v.root.join(".writer")).unwrap();
+        fs::write(
+            v.root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        let rel = "Projects/p/.agents/skills/s/references/big.md";
+        let (layer, b, start) = layer_of(&v, &[(rel, "old")]);
+        fs::write(
+            layer.join(rel),
+            "x".repeat(crate::skills_store::MAX_FILE_BYTES),
+        )
+        .unwrap();
+        let id = real_identity(&skill).unwrap();
+        let open = vec!["Projects/p/.agents/skills/s/references".to_string()];
+        let source = |rel: &str| (layer.clone(), rel.to_string());
+        let r = finish_open(
+            &v.root,
+            &source,
+            &[dir("Projects/p/.agents/skills/s/references")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|_| false,
+            &open,
+            &LinkedSkills::of(&v.root).unwrap(),
+            Some(RunningSkill {
+                view: "Projects/p/.agents/skills/s",
+                own: "Projects/p/.agents/skills/s",
+                identity: Some(&id),
+            }),
+        );
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p == rel && *why == super::super::skill::over_file_limit()),
+            "{}",
+            r.render()
+        );
+        assert_eq!(fs::read_to_string(refs.join("big.md")).unwrap(), "old");
+        assert!(r.written.is_empty(), "{}", r.render());
+    }
+
+    /// A same-size note edit that the stamp grows past the skill's total cap is refused: the
+    /// skill-wide account reads the stamped size (`Ready.after`), not the staged one.
+    #[cfg(unix)]
+    #[test]
+    fn a_stamped_skill_data_note_is_counted_at_its_stamped_size() {
+        use super::super::skill::{real_identity, LinkedSkills};
+        let v = vault();
+        let skill = v.root.join("Projects/p/.agents/skills/s");
+        let refs = skill.join("references");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(skill.join("SKILL.md"), "skill").unwrap();
+        let note_rel = "Projects/p/.agents/skills/s/references/a.md";
+        let fill_rel = "Projects/p/.agents/skills/s/references/fill.bin";
+        fs::write(refs.join("a.md"), "body").unwrap();
+        let fill = "f".repeat(crate::skills_store::MAX_TOTAL_BYTES - 5 - 4);
+        fs::write(refs.join("fill.bin"), &fill).unwrap();
+        fs::create_dir_all(v.root.join(".writer")).unwrap();
+        fs::write(
+            v.root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        let (layer, b, start) = layer_of(&v, &[(note_rel, "body"), (fill_rel, &fill)]);
+        fs::write(layer.join(note_rel), "more").unwrap();
+        let id = real_identity(&skill).unwrap();
+        let open = vec!["Projects/p/.agents/skills/s/references".to_string()];
+        let source = |rel: &str| (layer.clone(), rel.to_string());
+        let r = finish_open(
+            &v.root,
+            &source,
+            &[dir("Projects/p/.agents/skills/s/references")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|_| false,
+            &open,
+            &LinkedSkills::of(&v.root).unwrap(),
+            Some(RunningSkill {
+                view: "Projects/p/.agents/skills/s",
+                own: "Projects/p/.agents/skills/s",
+                identity: Some(&id),
+            }),
+        );
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p == note_rel && why.contains("MiB")),
+            "{}",
+            r.render()
+        );
+        assert_eq!(fs::read_to_string(refs.join("a.md")).unwrap(), "body");
+        assert!(r.written.is_empty(), "{}", r.render());
+    }
+
+    /// The vault-wide size cap is judged again on the stamped bytes: a note whose stamped text
+    /// crosses it refuses the whole run and leaves the vault as it was.
+    #[test]
+    fn a_stamped_copy_back_cannot_exceed_the_vault_size_cap() {
+        let v = vault();
+        let rel = "Reports/a.md";
+        let old = "x".repeat(1000);
+        let new = format!("y{}", &old[1..]);
+        fs::write(v.root.join(rel), &old).unwrap();
+        fs::create_dir_all(v.root.join(".writer")).unwrap();
+        fs::write(
+            v.root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        let (layer, b, start) = layer_of(&v, &[(rel, &old)]);
+        fs::write(layer.join(rel), &new).unwrap();
+        let source = |rel: &str| (layer.clone(), rel.to_string());
+        let caps = Caps {
+            total: 1024,
+            ..Caps::VAULT
+        };
+        let r = finish_open_caps(
+            &v.root,
+            &source,
+            &[dir("Reports")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|_| false,
+            &[],
+            &super::super::skill::LinkedSkills::of(&v.root).unwrap(),
+            None,
+            &caps,
+        );
+        assert!(
+            r.nothing
+                .as_deref()
+                .is_some_and(|why| why.contains("nothing was written")),
+            "{}",
+            r.render()
+        );
+        assert!(r.written.is_empty(), "{}", r.render());
+        assert_eq!(fs::read_to_string(v.root.join(rel)).unwrap(), old);
     }
 
     /// A linked skill planted inside the running skill's open data folder is still protected:

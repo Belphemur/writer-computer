@@ -1019,16 +1019,24 @@ fn section_starts(text: &str, from: usize) -> Vec<usize> {
     v
 }
 
+const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
+
 /// Drop the oldest messages until the note fits `max` bytes, recording how many in a
-/// `writer:trimmed` marker; a single message that is still too large is cut.
-pub fn bound_note(text: &str, max: usize) -> String {
+/// `writer:trimmed` marker; a single message that is still too large is cut. The front matter
+/// is never cut: a note whose front matter leaves no room for the marker, or for any message
+/// header to survive, is refused.
+pub fn bound_note(text: &str, max: usize) -> Result<String> {
     if text.len() <= max {
-        return text.to_string();
+        return Ok(text.to_string());
     }
     let body_start = frontmatter::split(text).body_start;
+    let head = &text[..body_start];
+    if head.len() + TRUNCATED_TAIL.len() > max {
+        return Err(front_matter_too_large());
+    }
     let starts = section_starts(text, body_start);
     let Some(&first) = starts.first() else {
-        return cut_at_boundary(text, max);
+        return Ok(cut_at_boundary(text, max));
     };
     let before = &text[body_start..first];
     let already = parse_body(before).trimmed;
@@ -1038,9 +1046,46 @@ pub fn bound_note(text: &str, max: usize) -> String {
         .find(|l| comment_payload(l, "session-changes").is_some())
         .map(|l| format!("{l}\n"))
         .unwrap_or_default();
-    let head = &text[..body_start];
     // Keep the longest suffix of whole sections that fits with the marker.
     let reserve = head.len() + 80 + session.len();
+    if reserve > max {
+        // The front matter and the changed-notes list leave no room for the marker. Drop the
+        // list (the marker records the dropped count), still keep the newest whole sections and
+        // cut only the oldest or the tail of the newest, never the front matter or newest start.
+        let marker =
+            |dropped: u32| format!("\n<!-- writer:trimmed {{\"messages\":{dropped}}} -->\n");
+        let prefix_len =
+            |dropped: u32| head.len() + usize::from(!head.ends_with('\n')) + marker(dropped).len();
+        let mut keep_from = starts.len() - 1;
+        let mut size = text.len() - starts[keep_from];
+        while keep_from > 0 {
+            let candidate = size + (starts[keep_from] - starts[keep_from - 1]);
+            if prefix_len((keep_from - 1) as u32 + already) + candidate > max {
+                break;
+            }
+            keep_from -= 1;
+            size = candidate;
+        }
+        let dropped = keep_from as u32 + already;
+        let mut out = String::with_capacity(prefix_len(dropped) + size);
+        out.push_str(head);
+        if !head.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&marker(dropped));
+        out.push_str(&text[starts[keep_from]..]);
+        if out.len() <= max {
+            return Ok(out);
+        }
+        // The newest section alone is over the room left by the front matter and the marker, or
+        // the marker itself does not fit: cut from the front of the body, keeping the newest text.
+        let cut = if prefix_len(dropped) + TRUNCATED_TAIL.len() <= max {
+            cut_at_boundary(&out, max)
+        } else {
+            cut_body_front(text, body_start, head, max)
+        };
+        return answer_bounded(cut);
+    }
     let mut keep_from = starts.len() - 1;
     let mut size = text.len() - starts[keep_from];
     while keep_from > 0 {
@@ -1063,18 +1108,46 @@ pub fn bound_note(text: &str, max: usize) -> String {
     out.push_str(&text[starts[keep_from]..]);
     if out.len() > max {
         // One message alone is over the bound.
-        return cut_at_boundary(&out, max);
+        return answer_bounded(cut_at_boundary(&out, max));
     }
-    out
+    Ok(out)
 }
 
+fn front_matter_too_large() -> ChatStoreError {
+    ChatStoreError::Invalid("the chat note's front matter is too large for its size limit".into())
+}
+
+/// A bounded chat note without a message header would replay nothing: refuse it like oversized
+/// front matter (moving the cut forward cannot invent a header that is not there).
+fn answer_bounded(text: String) -> Result<String> {
+    let body_start = frontmatter::split(&text).body_start;
+    if text[body_start..].lines().any(|l| header_role(l).is_some()) {
+        Ok(text)
+    } else {
+        Err(front_matter_too_large())
+    }
+}
+
+/// Cut `text` at `max - TRUNCATED_TAIL.len()`, on a character boundary; the caller has checked
+/// that the front matter (`head`) fits before that point, so the cut never lands inside it.
 fn cut_at_boundary(text: &str, max: usize) -> String {
-    const TAIL: &str = "\n\n<!-- writer:truncated -->\n";
-    let mut cut = max.saturating_sub(TAIL.len()).min(text.len());
+    let mut cut = max.saturating_sub(TRUNCATED_TAIL.len()).min(text.len());
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}{TAIL}", &text[..cut])
+    format!("{}{TRUNCATED_TAIL}", &text[..cut])
+}
+
+/// Cut `text` from the front of its body, keeping `head` (the front matter) and the newest tail
+/// that fits with the truncation marker. The caller has checked that `head` and
+/// [`TRUNCATED_TAIL`] fit `max`.
+fn cut_body_front(text: &str, body_start: usize, head: &str, max: usize) -> String {
+    let tail_budget = max.saturating_sub(head.len() + TRUNCATED_TAIL.len());
+    let mut start = text.len().saturating_sub(tail_budget).max(body_start);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{}{}{TRUNCATED_TAIL}", head, &text[start..])
 }
 
 fn target_path(
@@ -1217,7 +1290,7 @@ pub fn save_with(
     } else {
         text
     };
-    let text = bound_note(&finish_newline(&text), MAX_NOTE_BYTES);
+    let text = finish_newline(&text);
     let meta =
         meta_from_text(&text)?.ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
     let abs = match existing {
@@ -1231,12 +1304,48 @@ pub fn save_with(
             abs
         }
     };
-    on_write.wrote(&abs);
-    vault_ops::write_note_at(root, &abs, &text, vault_ops::Origin::Edit)?;
+    // bound after the stamp added its keys, so the saved note (front matter included) fits;
+    // the own-write marker is recorded only once the bound accepts the text (a refusal writes
+    // nothing), still before the file mutation itself
+    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
+        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
+            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+        let bounded = keep_unchanged_stamp(&abs, bounded);
+        on_write.wrote(&abs);
+        Ok(bounded)
+    };
+    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
     remember(root, chat_id, &abs);
     // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
     set_baseline(root, chat_id, window, body_of(&markdown));
     Ok(summary_of(root, &abs, &meta))
+}
+
+/// The note's text with the two owned timestamp lines taken out, `None` when its front matter
+/// cannot be read.
+fn timestamp_free(text: &str) -> Option<String> {
+    let props = patch::read_properties(text).ok()?;
+    let has_key = props
+        .iter()
+        .any(|p| crate::note_stamp::is_stamp_key(&p.name));
+    crate::note_stamp::stamp_text(text, has_key)
+}
+
+/// `bounded` over the note already on disk at `abs`: the disk's text when only the two timestamp
+/// keys differ, so re-saving the same oversized chat that retains exactly the same content does
+/// not advance `updated_at`; `bounded` itself when the retained content changed.
+fn keep_unchanged_stamp(abs: &Path, bounded: String) -> String {
+    let Ok(disk) = std::fs::read_to_string(abs) else {
+        return bounded;
+    };
+    let same = timestamp_free(&bounded)
+        .zip(timestamp_free(&disk))
+        .is_some_and(|(a, b)| a == b);
+    if same {
+        disk
+    } else {
+        bounded
+    }
 }
 
 fn body_of(text: &str) -> &str {

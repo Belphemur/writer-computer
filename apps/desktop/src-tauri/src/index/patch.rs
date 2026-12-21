@@ -132,6 +132,15 @@ pub fn read_properties(text: &str) -> Result<Vec<NoteProperty>, PatchError> {
         .collect())
 }
 
+/// The map property a dotted set or remove addresses, if any (`metadata.version` -> `metadata`):
+/// the first part of the nested path the patcher resolves. A top-level key of that exact name
+/// always wins there, so a literal `created_at.source` key is its own property.
+pub fn target_root(text: &str, name: &str) -> String {
+    nested::target(text, name)
+        .and_then(|path| path.into_iter().next())
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// The key `name` names in this note: `name` itself when the note holds it (an exact-case match
 /// always wins), else the one top-level key that matches it in another case (`Attendees` for
 /// `attendees`), so a write changes that key and never adds a look-alike. A dotted name whose
@@ -339,6 +348,28 @@ fn is_separator(line: &str, indented: bool) -> bool {
     let t = line.trim_end_matches(['\r', '\n']);
     let t = if indented { t.trim_start() } else { t };
     t.trim().is_empty() || t.starts_with('#')
+}
+
+fn is_blank_line(line: &str) -> bool {
+    line.trim_end_matches(['\r', '\n']).trim().is_empty()
+}
+
+/// Whether the entry's first line opens a keep-chomped block scalar (`|+` / `>+`, with an
+/// optional indentation indicator and trailing comment): its trailing blank lines are value.
+fn opens_keep_chomped_scalar(first: &str, name: &str) -> bool {
+    let Some(colon) = key_prefix_len(first, name) else {
+        return false;
+    };
+    let rest = first[colon..].trim_start_matches([' ', '\t']);
+    let Some(header) = rest.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    let header = header.split('#').next().unwrap_or("").trim();
+    !header.is_empty()
+        && header
+            .chars()
+            .all(|c| c == '+' || c == '-' || c.is_ascii_digit())
+        && header.contains('+')
 }
 
 /// Line range `[start, end)` of the entry of the key on `key_line`.
@@ -1198,6 +1229,139 @@ pub fn remove_property(text: &str, name: &str) -> Result<String, PatchError> {
     Ok(out)
 }
 
+/// The lines of the top-level entry `name` as written in the front matter (comment, quoting
+/// and spelling included; no trailing line break), `None` when the note has no such entry. An
+/// entry the patcher cannot rewrite is an error.
+pub(crate) fn raw_entry(text: &str, name: &str) -> Result<Option<String>, PatchError> {
+    validate_name(name)?;
+    let Some(span) = fm_span(text) else {
+        return Ok(None);
+    };
+    let fm = &text[span.fm_start..span.fm_end];
+    let keys = scan_keys(fm)?;
+    let matches: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, _))| k == name)
+        .map(|(i, _)| i)
+        .collect();
+    let idx = match matches.as_slice() {
+        [] => return Ok(None),
+        [i] => *i,
+        _ => {
+            return Err(PatchError::Unsupported(
+                name.to_string(),
+                "the key appears more than once".into(),
+            ))
+        }
+    };
+    let starts = line_starts(fm);
+    let mut range = entry_range(fm, &starts, &keys, idx);
+    let first = fm[starts[range.start]..starts[range.start + 1]].trim_end_matches(['\r', '\n']);
+    if key_prefix_len(first, name).is_none() {
+        return Err(PatchError::Unsupported(
+            name.to_string(),
+            "its key line has a layout this editor does not rewrite (flow mapping or multi-key line)".into(),
+        ));
+    }
+    // A keep-chomped block scalar (`|+`, `>+`) keeps the blank lines before the next entry as part
+    // of its value; `entry_range` trims them as separators, so take them back here.
+    if opens_keep_chomped_scalar(first, name) {
+        let next = keys.get(idx + 1).map_or(usize::MAX, |k| k.1);
+        let limit = next.min(starts.len() - 1);
+        while range.end < limit && is_blank_line(&fm[starts[range.end]..starts[range.end + 1]]) {
+            range.end += 1;
+        }
+    }
+    let raw = &fm[starts[range.start]..starts[range.end]];
+    let raw = raw.strip_suffix('\n').unwrap_or(raw);
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    Ok(Some(raw.to_string()))
+}
+
+/// Put the raw lines `entry` (as [`raw_entry`] returns them) as the entry of `name`, replacing
+/// the note's own entry or appending at the end of the front matter (creating a block when there
+/// is none). Every other byte stays; line endings follow the note's.
+pub(crate) fn put_raw_entry(text: &str, name: &str, entry: &str) -> Result<String, PatchError> {
+    validate_name(name)?;
+    let lines: Vec<String> = entry
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    let first = lines.first().ok_or_else(|| {
+        PatchError::InvalidValue(format!("an empty entry cannot be put as {name}"))
+    })?;
+    if key_prefix_len(first, name).is_none() {
+        return Err(PatchError::InvalidValue(format!(
+            "the entry does not name {name}"
+        )));
+    }
+    let Some(span) = fm_span(text) else {
+        let bom = span_bom(text);
+        let eol = detect_eol(text, bom);
+        let mut out = String::with_capacity(text.len() + 32);
+        out.push_str(&text[..bom]);
+        out.push_str(&format!("---{eol}"));
+        out.push_str(&join_lines(&lines, eol));
+        out.push_str(&format!("---{eol}"));
+        out.push_str(&text[bom..]);
+        return Ok(out);
+    };
+    let fm = &text[span.fm_start..span.fm_end];
+    let keys = scan_keys(fm)?;
+    let eol = detect_eol(text, span.open_start);
+    let matches: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, _))| k == name)
+        .map(|(i, _)| i)
+        .collect();
+    match matches.as_slice() {
+        [] => {
+            let mut out = String::with_capacity(text.len() + 32);
+            out.push_str(&text[..span.fm_end]);
+            out.push_str(&join_lines(&lines, eol));
+            out.push_str(&text[span.fm_end..]);
+            Ok(out)
+        }
+        [idx] => {
+            let starts = line_starts(fm);
+            let mut range = entry_range(fm, &starts, &keys, *idx);
+            let first = &fm[starts[range.start]..starts[range.start + 1]];
+            let first = first.trim_end_matches(['\r', '\n']);
+            if key_prefix_len(first, name).is_none() {
+                return Err(PatchError::Unsupported(
+                    name.to_string(),
+                    "its key line has a layout this editor does not rewrite (flow mapping or multi-key line)".into(),
+                ));
+            }
+            // The restored entry carries its own trailing blank lines (a keep-chomped scalar's
+            // value): drop the blank lines the replacement had there so they are not doubled
+            // or gained. A keep-chomped scalar absorbs any blank line that follows it in the
+            // replacement, even when the restored entry itself has none.
+            let keep_chomped = opens_keep_chomped_scalar(first, name);
+            if keep_chomped || lines.last().is_some_and(|l| l.trim().is_empty()) {
+                let next = keys.get(*idx + 1).map_or(usize::MAX, |k| k.1);
+                let limit = next.min(starts.len() - 1);
+                while range.end < limit
+                    && is_blank_line(&fm[starts[range.end]..starts[range.end + 1]])
+                {
+                    range.end += 1;
+                }
+            }
+            let mut out = String::with_capacity(text.len() + 32);
+            out.push_str(&text[..span.fm_start + starts[range.start]]);
+            out.push_str(&join_lines(&lines, eol));
+            out.push_str(&text[span.fm_start + starts[range.end]..]);
+            Ok(out)
+        }
+        _ => Err(PatchError::Unsupported(
+            name.to_string(),
+            "the key appears more than once".into(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,5 +1762,36 @@ mod tests {
         assert_eq!(names, ["b", "a"]);
         assert!(read_properties("no fm").unwrap().is_empty());
         assert!(read_properties("---\nk: [oops\n---\n").is_err());
+    }
+
+    #[test]
+    fn raw_keep_chomped_entry_consumes_replacement_blank_lines() {
+        let old = "---\ncreated_at: |+\n  la\nupdated_at: 2026-12-01\n---\nBody\n";
+        let raw = raw_entry(old, "created_at").unwrap().unwrap();
+        assert_eq!(raw, "created_at: |+\n  la");
+        // the replacement adds a blank line the old entry did not have: it is consumed, not
+        // absorbed into the restored scalar's value
+        let replacement = "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-01\n---\nMore\n";
+        let out = put_raw_entry(replacement, "created_at", &raw).unwrap();
+        assert_eq!(
+            out,
+            "---\ncreated_at: |+\n  la\nupdated_at: 2026-12-01\n---\nMore\n"
+        );
+        // a whitespace-only trailing line in the entry still consumes the replacement's blanks
+        let spaced = format!("{raw}\n ");
+        let out = put_raw_entry(replacement, "created_at", &spaced).unwrap();
+        assert_eq!(
+            out,
+            "---\ncreated_at: |+\n  la\n \nupdated_at: 2026-12-01\n---\nMore\n"
+        );
+        // an entry with its own trailing blank keeps it and drops the replacement's
+        let old = "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-01\n---\nBody\n";
+        let raw = raw_entry(old, "created_at").unwrap().unwrap();
+        assert_eq!(raw, "created_at: |+\n  la\n");
+        let out = put_raw_entry(replacement, "created_at", &raw).unwrap();
+        assert_eq!(
+            out,
+            "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-01\n---\nMore\n"
+        );
     }
 }
