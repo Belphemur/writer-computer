@@ -3979,8 +3979,8 @@ mod tests {
         assert_eq!(default.effort_levels, ["low", "medium", "high", "xhigh"]);
         // the account, the organisation, the pid and the commands do not cross
         let kept = format!("{models:?}");
-        for secret in ["secret", "4242", "example.com"] {
-            assert!(!kept.contains(secret), "{secret} was kept");
+        for marker in ["secret", "4242", "example.com"] {
+            assert!(!kept.contains(marker), "a fixture marker was kept");
         }
     }
 
