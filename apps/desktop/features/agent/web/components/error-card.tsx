@@ -6,6 +6,7 @@ import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { useSettingsStore } from "@/stores/settings-store";
 import { openExternal } from "@/lib/link-activation";
 import { copyRecentErrors } from "@/lib/log-actions";
+import { isBusy } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
 import { Ico } from "./agent-icon";
 
@@ -49,6 +50,8 @@ export function ErrorCard({ chat }: { chat: Chat }) {
   let title = "Something went wrong";
   let body: string | null = err.message;
   let actions: React.ReactNode = null;
+  // a turn still open (a card that could not be answered) is not sent again: Retry would do nothing
+  const retry = isBusy(chat) ? null : <Button onClick={() => void retryAgent()}>Retry</Button>;
   switch (err.kind) {
     case "binary-not-found":
       title = `${backend.product} was not found`;
@@ -74,14 +77,14 @@ export function ErrorCard({ chat }: { chat: Chat }) {
       actions = (
         <>
           <Button onClick={() => void writeText(backend.signIn.command)}>Copy command</Button>
-          <Button onClick={() => void retryAgent()}>Retry</Button>
+          {retry}
         </>
       );
       break;
     case "rate-limit":
       title = "Rate limit reached";
       body = [err.message, resetText(chat.rateLimit?.resetsAt ?? null)].filter(Boolean).join(" ");
-      actions = <Button onClick={() => void retryAgent()}>Retry</Button>;
+      actions = retry;
       break;
     case "protocol":
       title = `Unexpected response from ${backend.label}`;
@@ -89,8 +92,7 @@ export function ErrorCard({ chat }: { chat: Chat }) {
       break;
     default:
       title = err.kind === "timeout" ? `${backend.label} timed out` : "Something went wrong";
-      if (err.retryable || err.kind === "unknown" || err.kind === "spawn-failed")
-        actions = <Button onClick={() => void retryAgent()}>Retry</Button>;
+      if (err.retryable || err.kind === "unknown" || err.kind === "spawn-failed") actions = retry;
   }
   return (
     <div

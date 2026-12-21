@@ -273,17 +273,57 @@ struct Ticket {
     held: bool,
 }
 
-/// What the card says when "Always allow" could not be remembered: a declined confirmation, or the
-/// keychain (never its own words, which can name a path).
-fn approval_error(e: String) -> String {
-    if e == crate::secret_confirm::DECLINED {
-        "Not confirmed in the dialog; nothing was saved".to_string()
-    } else if e == crate::plugin_secrets::NEEDS_SKILL {
-        "A run that uses a secret is allowed once at a time; make it a skill to allow it every time"
-            .to_string()
+/// What the card says when an approval could not be remembered, and the log's kind for it (which
+/// refusal, never its words). A declined dialog and the refusals that are the user's to act on
+/// (a rule over the limit, the saved-rules budgets, no store yet) say themselves; only a real
+/// store write failure says the keychain, never in its own words, which can name a path.
+pub(crate) fn approval_refusal(e: &str) -> (&'static str, String) {
+    use crate::plugin_secrets::{NEEDS_SKILL, RULE_REFUSALS};
+    use crate::secret_confirm::{DECLINED, UNAVAILABLE};
+    if e == DECLINED {
+        (
+            "declined",
+            "Not confirmed in the dialog; nothing was saved".into(),
+        )
+    } else if e == NEEDS_SKILL {
+        (
+            "needs-skill",
+            "A run that uses a secret is allowed once at a time; make it a skill to allow it every time"
+                .into(),
+        )
+    } else if e == UNAVAILABLE {
+        ("unavailable", UNAVAILABLE.into())
+    } else if let Some((kind, text)) = RULE_REFUSALS.iter().find(|(_, text)| e == *text) {
+        (kind, (*text).into())
     } else {
-        "Writer could not save the approval in the system keychain".to_string()
+        (
+            "store",
+            "Writer could not save the approval in the system keychain".into(),
+        )
     }
+}
+
+/// The error of a failed approval for `choice` ("always" or "chat") over `items` (the shell rules
+/// or the secret names it was for): the card's sentence, with one `warn` line of the kind and the
+/// counts and longest length only, never a rule, a name, a path or the store's words.
+fn approval_error<'a>(
+    choice: &'static str,
+    items: &'a [String],
+) -> impl FnOnce(String) -> String + 'a {
+    move |e| {
+        let (kind, text) = approval_refusal(&e);
+        log::warn!(target: "agent", "{}", approval_log_line(choice, kind, items));
+        text
+    }
+}
+
+/// The `warn` line of a failed approval: counts and the longest length, never the items.
+pub(crate) fn approval_log_line(choice: &str, kind: &str, items: &[String]) -> String {
+    let longest = items.iter().map(|i| i.chars().count()).max().unwrap_or(0);
+    format!(
+        "agent: approval not saved: choice={choice} kind={kind} items={} longest={longest}",
+        items.len()
+    )
 }
 
 /// The key a ticket and an open request are matched by: the secret set (order and repeats do not
@@ -3894,11 +3934,11 @@ impl Session {
                 if persist == Some(PermissionPersist::Session) {
                     approvals
                         .confirm_shell_chat(&saved)
-                        .map_err(approval_error)?;
+                        .map_err(approval_error("chat", &saved))?;
                 } else {
                     approvals
                         .allow_shell(&self.cwd, &saved)
-                        .map_err(approval_error)?;
+                        .map_err(approval_error("always", &saved))?;
                     log::info!(target: "agent", "agent: saved {} shell rule(s) for a project", saved.len());
                 }
             }
@@ -4325,7 +4365,7 @@ impl Session {
                     &grants::with_sockets(&grants::with_read_only(&folders, &read_only), &sockets),
                     online,
                 )
-                .map_err(approval_error)?;
+                .map_err(approval_error("chat", &names))?;
         }
         if answer == SecretRunAnswer::Always {
             if !names.is_empty() || !folders.is_empty() || via_shell {
@@ -4334,7 +4374,7 @@ impl Session {
             self.ports
                 .approvals()
                 .approve(&self.cwd, &names)
-                .map_err(approval_error)?;
+                .map_err(approval_error("always", &names))?;
             log::info!(target: "agent", "agent: approved online runs without secrets for a project");
         }
         let mut g = self.inner.lock();

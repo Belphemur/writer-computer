@@ -22,6 +22,7 @@ vi.mock("@/lib/tauri", () => ({
 }));
 
 import { AgentPane } from "@features/agent/web/components/agent-pane";
+import { ErrorCard } from "@features/agent/web/components/error-card";
 import { PermissionCard } from "@features/agent/web/components/permission-card";
 import { PinnedStack } from "@features/agent/web/components/pinned-stack";
 import type { Chat } from "@features/agent/web/hooks/use-agent";
@@ -39,6 +40,7 @@ import {
   typeInComposer,
 } from "@features/agent/tests/helpers/agent-composer";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
+import { createChat } from "@features/agent/web/lib/reduce";
 import type { Block, PermissionView } from "@features/agent/web/lib/transcript";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -494,6 +496,23 @@ const REQ: PermissionView = {
   ],
 };
 
+// An answer the store could not take (a refusal of "Always allow") leaves its turn open on the
+// card: Retry would resend nothing, so the error card does not offer it.
+describe("ErrorCard Retry", () => {
+  const withError = (state: Chat["state"]): Chat => ({
+    ...createChat("c"),
+    state,
+    error: { kind: "unknown", message: "Too long to save", retryable: true, at: 0 },
+  });
+  it("is offered on a settled chat and not while a turn is still open", async () => {
+    await act(async () => root.render(<ErrorCard chat={withError("idle")} />));
+    expect(button("Retry")).toBeDefined();
+    await act(async () => root.render(<ErrorCard chat={withError("awaiting-permission")} />));
+    expect($("[data-agent-error]")!.textContent).toContain("Too long to save");
+    expect(button("Retry")).toBeUndefined();
+  });
+});
+
 describe("PermissionCard", () => {
   let decided: unknown[][];
   beforeEach(() => {
@@ -523,6 +542,31 @@ describe("PermissionCard", () => {
     expect(button("Allow once")).toBeDefined();
     expect(button("Always allow")).toBeDefined();
     expect(button("Deny")).toBeDefined();
+  });
+
+  it("offers no Always allow for a command too long to save, and presses nothing", async () => {
+    const long = {
+      ...REQ,
+      suggestions: [
+        {
+          type: "addRules" as const,
+          behavior: "allow" as const,
+          destination: "localSettings" as const,
+          proposal: "exact" as const,
+          rules: [{ toolName: "Bash", ruleContent: "x".repeat(1500) }],
+        },
+      ],
+    };
+    await mount(long);
+    const always = button("Always allow") as HTMLButtonElement;
+    expect(always.disabled).toBe(true);
+    expect($("[data-agent-permission]")!.textContent).toContain("Too long to always allow.");
+    await act(async () => always.click());
+    expect(decided).toEqual([]);
+    // an ordinary command keeps it, with no hint
+    await mount();
+    expect((button("Always allow") as HTMLButtonElement).disabled).toBe(false);
+    expect($("[data-agent-permission]")!.textContent).not.toContain("Too long");
   });
 
   // ADR 2026-12-16: a Writer tool's card reads as before the registry described its rows

@@ -281,7 +281,7 @@ pub trait ApprovalsPort: Send + Sync {
         false
     }
     fn approve(&self, _project: &Path, _names: &[String]) -> Result<(), String> {
-        Err("approvals are not available".into())
+        Err(crate::secret_confirm::UNAVAILABLE.into())
     }
     /// "Allow for this chat" of `names` and the folders `grants` (any code, until the chat ends):
     /// confirmed natively first, nothing is stored. An error leaves the card open and no allowance.
@@ -291,7 +291,7 @@ pub trait ApprovalsPort: Send + Sync {
         _folders: &[crate::pysandbox::grants::Folder],
         _online: bool,
     ) -> Result<(), String> {
-        Err("approvals are not available".into())
+        Err(crate::secret_confirm::UNAVAILABLE.into())
     }
     /// The user's folder choices (writable beyond the table, unix sockets): read when a card is
     /// answered, so the approval keeps which folders had sockets allowed (ADR 2026-12-04). A store
@@ -308,12 +308,12 @@ pub trait ApprovalsPort: Send + Sync {
     /// The native confirmation of "For this chat" for shell rules (nothing is stored: the chat
     /// keeps them); an error leaves the card open.
     fn confirm_shell_chat(&self, _rules: &[String]) -> Result<(), String> {
-        Err("approvals are not available".into())
+        Err(crate::secret_confirm::UNAVAILABLE.into())
     }
     /// Saves the rules the user ticked on a shell card (confirmed in the native dialog first); an
     /// error leaves the card open.
     fn allow_shell(&self, _project: &Path, _rules: &[String]) -> Result<(), String> {
-        Err("approvals are not available".into())
+        Err(crate::secret_confirm::UNAVAILABLE.into())
     }
 }
 

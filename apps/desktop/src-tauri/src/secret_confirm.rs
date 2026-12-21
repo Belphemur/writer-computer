@@ -22,6 +22,10 @@ pub trait Confirm: Send + Sync {
 /// What a declined dialog answers: nothing was written.
 pub const DECLINED: &str = "EPERM: not confirmed in the dialog; nothing was changed";
 
+/// What an approval answers when the secret store or the native dialog is not there (the app has
+/// neither yet, or the feature stopped): nothing was saved, and the card says so as it is.
+pub const UNAVAILABLE: &str = "Approvals are not available right now";
+
 const TITLE: &str = "Writer secrets";
 
 fn ask(confirm: &dyn Confirm, message: String) -> Result<(), String> {

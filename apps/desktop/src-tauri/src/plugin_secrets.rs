@@ -228,9 +228,28 @@ pub type SkillRuns = BTreeMap<String, SkillRun>;
 pub const MAX_SKILL_RUNS: usize = 200;
 
 /// The most saved shell rules kept in all projects, and the longest one (a rule is a prefix, a glob
-/// or one command's text as a card offered it).
+/// or one command's text as a card offered it). The limit is `shared/shell-rule-limits.json`: the
+/// permission card reads the same file and offers no "Always allow" for a rule over it.
 pub const MAX_SHELL_RULES: usize = 300;
 pub const MAX_SHELL_RULE_CHARS: usize = 1024;
+
+/// What a refused shell rule says, as the card shows it (nothing of the rule itself). Each is the
+/// user's to act on, so `agent::runner::approval_error` passes them through; the keychain's own
+/// words are never among them.
+pub const RULE_EMPTY: &str = "There is nothing to always allow in this command";
+pub const RULE_TOO_LONG: &str =
+    "This command is too long to always allow (limit 1024 characters); allow it once or for this chat";
+pub const RULES_TOO_MANY: &str =
+    "Too many saved shell rules (limit 300); remove one in Settings, or allow it once";
+pub const RULES_TOO_BIG: &str =
+    "The saved shell rules are full; remove one in Settings, or allow it once";
+/// Those refusals with the name the log gives them (`agent` warn lines carry the kind only).
+pub const RULE_REFUSALS: [(&str, &str); 4] = [
+    ("rule-empty", RULE_EMPTY),
+    ("rule-too-long", RULE_TOO_LONG),
+    ("rules-too-many", RULES_TOO_MANY),
+    ("rules-too-big", RULES_TOO_BIG),
+];
 /// A folder choice's own budget (its lists are capped by `Choices::MAX`), apart from the shell rules'.
 const MAX_FOLDER_CHOICE_CHARS: usize = 1024;
 /// The bytes the saved shell rules (and their project keys) may take in the document: a quarter of
@@ -923,12 +942,14 @@ impl PluginSecrets {
     /// written. Committed with the whole document.
     pub fn shell_rules_allow(&self, project: &str, rules: &[String]) -> Result<(), String> {
         check_id(project)?;
-        if rules.is_empty()
-            || rules
-                .iter()
-                .any(|r| r.trim().is_empty() || r.chars().count() > MAX_SHELL_RULE_CHARS)
+        if rules.is_empty() || rules.iter().any(|r| r.trim().is_empty()) {
+            return Err(RULE_EMPTY.into());
+        }
+        if rules
+            .iter()
+            .any(|r| r.chars().count() > MAX_SHELL_RULE_CHARS)
         {
-            return Err("EINVAL: not a shell rule".into());
+            return Err(RULE_TOO_LONG.into());
         }
         let mut g = self.cache.lock();
         let mut next = self.loaded(&mut g)?.clone();
@@ -943,9 +964,7 @@ impl PluginSecrets {
             return Ok(());
         }
         if next.shell_rules.values().map(Vec::len).sum::<usize>() > MAX_SHELL_RULES {
-            return Err(format!(
-                "EINVAL: at most {MAX_SHELL_RULES} shell rules can be saved; remove one in Settings"
-            ));
+            return Err(RULES_TOO_MANY.into());
         }
         let bytes: usize = next
             .shell_rules
@@ -953,9 +972,7 @@ impl PluginSecrets {
             .map(|(p, rules)| p.len() + rules.iter().map(String::len).sum::<usize>())
             .sum();
         if bytes > MAX_SHELL_RULE_BYTES {
-            return Err(format!(
-                "EINVAL: saved shell rules are limited to {MAX_SHELL_RULE_BYTES} bytes together; remove one in Settings"
-            ));
+            return Err(RULES_TOO_BIG.into());
         }
         self.commit(&mut g, next)
     }
@@ -1701,6 +1718,49 @@ mod tests {
         assert_eq!(s.shell_rules("/v/P").unwrap(), ["git status:*"]);
         s.shell_rule_revoke("/v/P", "git status:*").unwrap();
         assert!(doc(&f).get("shell_rules").is_none());
+    }
+
+    /// A refused shell rule says which limit it hit, in the words the card shows: an over-long one
+    /// is not "empty", the budgets are their own, and nothing is written. The limits are the
+    /// shared file the card reads, and the sentences name them.
+    #[test]
+    fn a_refused_shell_rule_says_which_limit_it_hit() {
+        let limits: serde_json::Value =
+            serde_json::from_str(include_str!("../../shared/shell-rule-limits.json")).unwrap();
+        assert_eq!(limits["maxChars"], MAX_SHELL_RULE_CHARS);
+        assert!(RULE_TOO_LONG.contains(&MAX_SHELL_RULE_CHARS.to_string()));
+        assert!(RULES_TOO_MANY.contains(&MAX_SHELL_RULES.to_string()));
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        let before = doc(&f);
+        let over = "x".repeat(MAX_SHELL_RULE_CHARS + 1);
+        assert_eq!(
+            s.shell_rules_allow("/v/P", &[over]).unwrap_err(),
+            RULE_TOO_LONG
+        );
+        assert_eq!(
+            s.shell_rules_allow("/v/P", &["  ".into()]).unwrap_err(),
+            RULE_EMPTY
+        );
+        assert_eq!(s.shell_rules_allow("/v/P", &[]).unwrap_err(), RULE_EMPTY);
+        assert_eq!(doc(&f), before, "a refusal writes nothing");
+        // a rule at the limit is saved
+        s.shell_rules_allow("/v/P", &["x".repeat(MAX_SHELL_RULE_CHARS)])
+            .unwrap();
+        for i in 0..MAX_SHELL_RULES {
+            match s.shell_rules_allow("/v/P", &[format!("c{i}:*")]) {
+                Ok(()) => {}
+                Err(e) => {
+                    assert!(e == RULES_TOO_MANY || e == RULES_TOO_BIG, "{e}");
+                    return;
+                }
+            }
+        }
+        assert_eq!(
+            s.shell_rules_allow("/v/P", &["one more:*".into()])
+                .unwrap_err(),
+            RULES_TOO_MANY
+        );
     }
 
     /// Shell rules have a byte budget of their own, a part of the document, and a refusal says it

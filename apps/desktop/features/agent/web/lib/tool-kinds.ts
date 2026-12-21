@@ -6,6 +6,7 @@
  */
 import claudeTable from "@shared/agent-tools/claude.json";
 import writerCommands from "@shared/agent-tools/writer-commands.json";
+import shellRuleLimits from "@shared/shell-rule-limits.json";
 import { agentBackendContributions } from "@/lib/features/agent-backends";
 import { roleLabelOf } from "./agent-roles";
 import type { PermissionPersist, PermissionSuggestion } from "./events";
@@ -430,6 +431,11 @@ export function ruleChips(suggestions: readonly PermissionSuggestion[]): string[
   return primary?.proposal === "prefix" || rules.length > 1 ? rules : [];
 }
 
+/** A rule Writer cannot keep for good (`plugin_secrets::MAX_SHELL_RULE_CHARS`, the shared file):
+ *  its project choice is not offered, so the press cannot fail on it. Code points, as Rust counts. */
+const tooLongToSave = (rules: readonly string[] | undefined) =>
+  (rules ?? []).some((r) => [...r].length > shellRuleLimits.maxChars);
+
 /**
  * "Always allow" choices, a pure function of the suggestions of the request (spec 6.2): the
  * CLI's, or Writer's Bash proposal when the CLI sent no rule (`bash_rules.rs`). `addRules`
@@ -450,11 +456,12 @@ export function permissionChoices(
           .map((r) => `${primary.rules?.[0]?.toolName ?? toolNameOf("shell") ?? ""}(${r})`)
           .join(", ")
       : ruleText(primary).join(", ") || null;
-    out.push({ persist: "project", label: "In this project", rule, rules });
+    if (!tooLongToSave(rules ?? ruleContents(primary)))
+      out.push({ persist: "project", label: "In this project", rule, rules });
     out.push({ persist: "session", label: "For this chat", rule, rules });
   }
   const exact = exactRule(suggestions);
-  if (exact) {
+  if (exact && !tooLongToSave(ruleContents(exact))) {
     out.push({
       persist: "project",
       label: "This exact command",
@@ -465,6 +472,18 @@ export function permissionChoices(
   if (suggestions.some((s) => s.type === "setMode" && s.mode === "acceptEdits"))
     out.push({ persist: "accept-edits", label: "Auto-edit files this chat", rule: null });
   return out;
+}
+
+/** The request offers "Always allow" but not for good: its rule is over the limit, so only "Allow
+ *  once" (and "For this chat" when offered) can follow. The card says so. */
+export function alwaysTooLong(
+  suggestions: readonly PermissionSuggestion[],
+  ticked?: readonly string[],
+): boolean {
+  const primary = primaryRules(suggestions);
+  const exact = exactRule(suggestions);
+  if (!primary && !exact) return false;
+  return !permissionChoices(suggestions, ticked).some((c) => c.persist === "project");
 }
 
 /** What Cmd+Shift+Enter answers: the first choice saved in the project. Undefined when the

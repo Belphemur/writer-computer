@@ -23,8 +23,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime};
 
+/// A refusal of the session is a sentence for the person (a card's answer that could not be
+/// saved, a chat that is gone), shown as it is: not a path, so no "Invalid path:" in front.
 fn rejected(r: Rejected) -> AppError {
-    AppError::InvalidPath(r.0)
+    AppError::Refused(r.0)
 }
 
 fn sink_for<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Sink {
@@ -740,4 +742,18 @@ pub async fn agent_revert_changes<R: Runtime>(
             .revert(&chat_id, &turn_id, &root, &paths))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refusal of the session reaches the web as its sentence: no variant adds "Invalid path:"
+    /// in front of a card's answer that could not be saved.
+    #[test]
+    fn a_rejection_is_shown_as_its_own_sentence() {
+        let e = rejected(Rejected("Too many saved shell rules".into()));
+        let wire = serde_json::to_string(&e).unwrap();
+        assert_eq!(wire, "\"Too many saved shell rules\"");
+    }
 }
