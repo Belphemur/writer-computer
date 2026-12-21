@@ -39,6 +39,9 @@ enum Skip {
     Unwritable(Unwritable),
     Unpatchable,
     Changed,
+    /// A Git LFS placeholder: the note's text is not on this device, and a rewrite would make the
+    /// placeholder's own text the new content.
+    LfsPointer,
 }
 
 impl Skip {
@@ -54,6 +57,7 @@ impl Skip {
             Skip::Unwritable(Unwritable::Gone) => "gone",
             Skip::Unpatchable => "unpatchable",
             Skip::Changed => "changed",
+            Skip::LfsPointer => "lfs-placeholder",
         }
     }
 
@@ -69,6 +73,7 @@ impl Skip {
             Skip::Unwritable(Unwritable::Gone) => "deleted while migrating",
             Skip::Unpatchable => "front matter cannot be patched safely",
             Skip::Changed => "changed while migrating (run again)",
+            Skip::LfsPointer => "a Git LFS placeholder (the note's text is not here)",
         }
     }
 }
@@ -119,6 +124,9 @@ struct Row {
     decision: Decision,
     /// A fingerprint of the text the decision was made from: the apply writes only that text.
     fingerprint: u64,
+    /// A fingerprint of the text the apply wrote (0 before it did): the version takes the note
+    /// only while the file still holds exactly that.
+    wrote: u64,
 }
 
 enum Verdict {
@@ -185,13 +193,22 @@ fn plan(root: &Path, rel: &str, history: &note_history::History, st: &Stamping) 
         Ok(text) => text,
         Err(why) => return Verdict::Skip(Skip::Unwritable(why)),
     };
+    if crate::git::lfs::Pointer::parse(text.as_bytes()).is_some() {
+        return Verdict::Skip(Skip::LfsPointer);
+    }
     let Some(file) = file_times(root, rel) else {
         return Verdict::Skip(Skip::Unwritable(Unwritable::Unreadable));
     };
     let (old_created, old_updated) = stored(&text);
-    let from_history = history.times.get(rel).map(|t| HistoryTimes {
-        created_beyond: history.created_beyond.contains(rel),
-        ..*t
+    let from_history = history.times.get(rel).map(|t| {
+        let beyond = history.created_beyond.contains(rel);
+        HistoryTimes {
+            created_beyond: beyond,
+            // still being followed at the boundary with no content commit seen: its last edit is
+            // beyond it as well
+            updated_beyond: beyond && t.updated.is_none(),
+            ..*t
+        }
     });
     let decision = migrate::decide(
         old_created.text(),
@@ -209,6 +226,7 @@ fn plan(root: &Path, rel: &str, history: &note_history::History, st: &Stamping) 
             old_updated,
             decision,
             fingerprint: fingerprint(&text),
+            wrote: 0,
         })),
     }
 }
@@ -414,27 +432,35 @@ impl Tally {
 struct Warning {
     key: &'static str,
     count: usize,
-    /// The commit (id, subject) the values come from, or none for file times.
-    commit: Option<(String, String)>,
+    /// The commits (id, subject) made at the shared time, or none for file times. Several commits
+    /// can share a committer second, and the values are counted by that second.
+    commits: Option<Vec<(String, String)>>,
     at: i64,
 }
 
 impl Warning {
     fn text(&self) -> String {
-        match &self.commit {
-            Some((id, subject)) => format!(
-                "warning: {}: {} values come from one commit, {} \"{}\" ({})",
+        let when = note_stamp::format_instant(self.at);
+        let named = |(id, subject): &(String, String)| {
+            format!("{} \"{}\"", &id[..id.len().min(8)], subject)
+        };
+        match self.commits.as_deref() {
+            Some([one]) => format!(
+                "warning: {}: {} values come from one commit, {} ({when})",
                 self.key,
                 self.count,
-                &id[..id.len().min(8)],
-                subject,
-                note_stamp::format_instant(self.at)
+                named(one)
             ),
-            None => format!(
-                "warning: {}: {} values are file times within one minute ({})",
+            Some(many) if !many.is_empty() => format!(
+                "warning: {}: {} values come from {} commits made in the same second ({when}), among them {}",
                 self.key,
                 self.count,
-                note_stamp::format_instant(self.at)
+                many.len(),
+                named(&many[0])
+            ),
+            _ => format!(
+                "warning: {}: {} values are file times within one minute ({when})",
+                self.key, self.count
             ),
         }
     }
@@ -443,7 +469,7 @@ impl Warning {
         json!({
             "key": self.key,
             "count": self.count,
-            "commit": self.commit.as_ref().map(|(id, subject)| json!({ "id": id, "subject": subject })),
+            "commits": self.commits.as_ref().map(|c| c.iter().map(|(id, subject)| json!({ "id": id, "subject": subject })).collect::<Vec<_>>()),
             "at": note_stamp::format_instant(self.at),
         })
     }
@@ -457,7 +483,7 @@ fn warnings(key: &'static str, tally: &Tally, history: &note_history::History) -
             out.push(Warning {
                 key,
                 count,
-                commit: Some(history.dated_by.get(&at).cloned().unwrap_or_default()),
+                commits: Some(history.dated_by.get(&at).cloned().unwrap_or_default()),
                 at,
             });
         }
@@ -467,7 +493,7 @@ fn warnings(key: &'static str, tally: &Tally, history: &note_history::History) -
             out.push(Warning {
                 key,
                 count,
-                commit: None,
+                commits: None,
                 at: minute * 60_000,
             });
         }
@@ -484,7 +510,12 @@ struct Summary {
 // ---- the report -------------------------------------------------------------------------------
 
 fn value_json(old: &Old, chosen: &Chosen) -> Value {
-    let new = (chosen.source != Source::Beyond).then(|| note_stamp::format_instant(chosen.ms));
+    // a kept value stays as the note has it: what it says, not the instant re-formatted
+    let new = match (chosen.source, chosen.keep, old.text()) {
+        (Source::Beyond, ..) => None,
+        (_, true, Some(text)) => Some(text.to_string()),
+        _ => Some(note_stamp::format_instant(chosen.ms)),
+    };
     let mut v = json!({
         "old": old.text(),
         "new": new,
@@ -543,6 +574,8 @@ struct Report<'a> {
     commit: Option<&'a str>,
     commit_note: Option<&'a str>,
     shallow_beyond: usize,
+    /// Notes this run wrote that were saved by someone else before the version: left out of it.
+    held_back: &'a [String],
 }
 
 impl Report<'_> {
@@ -591,12 +624,15 @@ impl Report<'_> {
                 .collect::<Vec<_>>(),
             "notes": notes,
             "commit": self.commit,
+            "heldBack": self.held_back,
             "fileTimes": "every written note gets the time of the run as its file modified time",
         })) + "\n"
     }
 
     fn text(&self) -> String {
         let apply = self.apply;
+        // the apply that was asked for and went through: a refused one wrote nothing
+        let done = apply && self.refusals.is_empty();
         let mut out = String::new();
         if !apply {
             out.push_str("dry run: nothing is written (add `apply` to write)\n");
@@ -655,6 +691,11 @@ impl Report<'_> {
         for (path, why) in self.skipped {
             out.push_str(&format!("skipped\t{path}\t{}\n", why.label()));
         }
+        for path in self.held_back {
+            out.push_str(&format!(
+                "held back\t{path}\tchanged since it was written: left pending, not in the version\n"
+            ));
+        }
         out.push_str(&format!("{}\n", self.summary.created.line("created_at")));
         out.push_str(&format!("{}\n", self.summary.updated.line("updated_at")));
         for w in &self.summary.warnings {
@@ -666,7 +707,7 @@ impl Report<'_> {
         }
         out.push_str(&format!(
             "{}: {}\nunchanged: {}\nskipped: {}{}\n",
-            if apply { "written" } else { "would write" },
+            if done { "written" } else { "would write" },
             self.rows.len(),
             self.unchanged,
             self.skipped.len(),
@@ -692,7 +733,7 @@ impl Report<'_> {
             out.push_str("nothing to do\n");
         }
         if !self.rows.is_empty() && self.refusals.is_empty() {
-            out.push_str(&file_time_note(self.keeps, apply));
+            out.push_str(&file_time_note(self.keeps, done));
         }
         out
     }
@@ -748,6 +789,9 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
     let mut writes: Vec<Row> = Vec::new();
     let mut skipped: Vec<(String, Skip)> = Vec::new();
     let mut unchanged = 0usize;
+    // the notes already holding their values, kept only where an interrupted run can have left
+    // them pending
+    let mut settled: BTreeSet<String> = BTreeSet::new();
     let mut summary = Summary {
         created: Tally::default(),
         updated: Tally::default(),
@@ -757,6 +801,9 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
         let decided = match plan(root, rel, &history, &st) {
             Verdict::Unchanged(d) => {
                 unchanged += 1;
+                if live {
+                    settled.insert(rel.clone());
+                }
                 d
             }
             Verdict::Skip(why) => {
@@ -798,7 +845,8 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
                   unchanged: usize,
                   refusals: &[Refusal],
                   commit: Option<&str>,
-                  commit_note: Option<&str>|
+                  commit_note: Option<&str>,
+                  held_back: &[String]|
      -> String {
         let r = Report {
             apply,
@@ -815,6 +863,7 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
             commit,
             commit_note,
             shallow_beyond,
+            held_back,
         };
         if format == "json" {
             r.json()
@@ -824,7 +873,15 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
     };
     if apply && !refusals.is_empty() {
         // the message has counts; the notes it is about are listed on stdout, never in the log
-        ctx.set_failure_output(report(&writes, &skipped, unchanged, &refusals, None, None));
+        ctx.set_failure_output(report(
+            &writes,
+            &skipped,
+            unchanged,
+            &refusals,
+            None,
+            None,
+            &[],
+        ));
         return Err(CliError::fail(format!(
             "nothing was written: {}",
             refusals
@@ -835,7 +892,15 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
         )));
     }
     if !apply {
-        return Ok(report(&writes, &skipped, unchanged, &refusals, None, None));
+        return Ok(report(
+            &writes,
+            &skipped,
+            unchanged,
+            &refusals,
+            None,
+            None,
+            &[],
+        ));
     }
 
     // the apply: the history must be what was read
@@ -850,23 +915,30 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
     // each note read again under the note-write lock and written only if it is still the text the
     // decision was made from
     let mut written: Vec<Row> = Vec::new();
-    for row in writes.drain(..) {
+    for mut row in writes.drain(..) {
         let Ok(at) = vault_ops::confine(root, &row.rel) else {
             skipped.push((row.rel, Skip::Unwritable(Unwritable::Unreadable)));
             continue;
         };
+        let wrote = std::cell::Cell::new(0u64);
         let decide = |text: &str, _: i64, _: u64| -> Result<String, Skip> {
             if fingerprint(text) != row.fingerprint {
                 return Err(Skip::Changed);
             }
             match migrate::apply(text, &row.decision, st.zone) {
-                Ok(Some(out)) => Ok(out),
+                Ok(Some(out)) => {
+                    wrote.set(fingerprint(&out));
+                    Ok(out)
+                }
                 Ok(None) => Err(Skip::Changed),
                 Err(migrate::Unpatchable) => Err(Skip::Unpatchable),
             }
         };
         match vault_ops::rewrite_checked(root, &row.rel, &at.abs, true, decide) {
-            Ok(Rewrote::Wrote) => written.push(row),
+            Ok(Rewrote::Wrote) => {
+                row.wrote = wrote.get();
+                written.push(row);
+            }
             Ok(Rewrote::Skipped(why)) => skipped.push((row.rel, why)),
             Ok(Rewrote::Moved { .. }) => skipped.push((row.rel, Skip::Changed)),
             Ok(Rewrote::Unwritable(why)) => skipped.push((row.rel, Skip::Unwritable(why))),
@@ -885,6 +957,7 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
     // one commit of these notes, and of the ones an interrupted run left pending: nothing else
     let mut commit: Option<String> = None;
     let mut commit_note: Option<&str> = None;
+    let mut held_back: Vec<String> = Vec::new();
     if let (true, Some(repo), Some(lfs)) = (live, repo.as_ref(), live_lfs) {
         if moved(repo) {
             return Err(CliError::fail(format!(
@@ -893,9 +966,22 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
                 plural(written.len(), "", "s")
             )));
         }
-        let ours: BTreeSet<&str> = written.iter().map(|r| r.rel.as_str()).collect();
+        // a note written now goes into the version only while the file holds exactly the text this
+        // run wrote: one saved by someone else since stays pending, and is said
+        let mut ours: BTreeSet<&str> = BTreeSet::new();
+        for r in &written {
+            let holds = std::fs::read_to_string(root.join(&r.rel))
+                .is_ok_and(|text| fingerprint(&text) == r.wrote);
+            if holds {
+                ours.insert(r.rel.as_str());
+            } else {
+                held_back.push(r.rel.clone());
+            }
+        }
         let head = repo.head_id_string().unwrap_or_default();
-        // the notes written now that Git tracks, and the ones an interrupted run left pending
+        // the notes written now that Git tracks, and the ones an interrupted run left pending: a
+        // note this run found already holding its values (`unchanged`) whose only difference from
+        // HEAD is the two keys, which is what an interrupted run leaves
         let pick: BTreeSet<String> = repo
             .changes()
             .map_err(|e| CliError::fail(e.to_string()))?
@@ -903,8 +989,7 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
             .filter_map(|c| match c {
                 Change::Edit(p)
                     if ours.contains(p.as_str())
-                        || (rels.binary_search(&p).is_ok()
-                            && only_keys_differ(root, repo, &head, &p)) =>
+                        || (settled.contains(&p) && only_keys_differ(root, repo, &head, &p)) =>
                 {
                     Some(p)
                 }
@@ -930,7 +1015,9 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
                 Some(&exec),
             ) {
                 Ok(Some(id)) => commit = Some(id),
-                Ok(None) => commit_note = Some("already saved in a version"),
+                Ok(None) => {
+                    commit_note = Some("nothing left to save in a version (check the history)")
+                }
                 Err(e) => {
                     ctx.set_failure_output(format!("error: {e}\n"));
                     return Err(CliError::fail(format!(
@@ -956,6 +1043,7 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
         &refusals,
         commit.as_deref(),
         commit_note,
+        &held_back,
     ))
 }
 

@@ -48,9 +48,9 @@ pub struct History {
     /// With `incomplete`: the notes whose first commit lies beyond the boundary, so no time is
     /// known for when they were created (not even a lower bound is claimed).
     pub created_beyond: BTreeSet<String>,
-    /// The commit (its id and subject line) that dated at least one value, by its time: what the
-    /// migration names when many values share one.
-    pub dated_by: BTreeMap<i64, (String, String)>,
+    /// The commits (id and subject line) that dated at least one value, by their time: what the
+    /// migration names when many values share one. More than one commit can share a second.
+    pub dated_by: BTreeMap<i64, Vec<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -126,26 +126,31 @@ pub fn read(repo: &Repo, notes: &[Target], hash: &dyn Fn(&[u8]) -> Option<i64>) 
         let time = data.committer.seconds.saturating_mul(1000);
         let mut used = false;
         let moves = message::parse(&String::from_utf8_lossy(&data.message)).moves;
-        // the files that can pair as a rename: the followed notes that appear here, and any note
-        // that disappears
+        // the files that can pair as a rename: every note added and every note removed here (an
+        // addition that is not followed still takes its own source, so another note's earlier
+        // dates are never handed to a followed one); only the vault's notes, never a tool's
+        // Markdown file
         let relevant: Vec<TreeChange> = changes
             .iter()
-            .filter(|c| match (&c.before, &c.after) {
-                (None, Some(_)) => alive.contains_key(&c.path),
-                (Some(_), None) => crate::note_stamp::has_suffix_ci(&c.path, ".md"),
-                _ => false,
+            .filter(|c| {
+                matches!((&c.before, &c.after), (None, Some(_)) | (Some(_), None))
+                    && crate::note_stamp::eligible(&c.path)
             })
             .cloned()
             .collect();
-        let renamed: BTreeMap<String, String> = renames::detect(
-            &relevant,
-            &moves,
-            &|e| repo.blob(&e.id).ok(),
-            Similar::InCommit,
-        )
-        .into_iter()
-        .map(|(from, to)| (to, from))
-        .collect();
+        let renamed: BTreeMap<String, String> = if relevant.iter().any(|c| c.after.is_none()) {
+            renames::detect(
+                &relevant,
+                &moves,
+                &|e| repo.blob(&e.id).ok(),
+                Similar::InCommit,
+            )
+            .into_iter()
+            .map(|(from, to)| (to, from))
+            .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut rekey: Vec<(String, String, String)> = Vec::new();
         let mut ended: Vec<String> = Vec::new();
         for c in changes {
@@ -198,13 +203,11 @@ pub fn read(repo: &Repo, notes: &[Target], hash: &dyn Fn(&[u8]) -> Option<i64>) 
             }
         }
         if used {
-            out.dated_by.entry(time).or_insert_with(|| {
-                let message = String::from_utf8_lossy(&data.message);
-                (
-                    rev.clone(),
-                    message.lines().next().unwrap_or("").to_string(),
-                )
-            });
+            let message = String::from_utf8_lossy(&data.message);
+            out.dated_by.entry(time).or_default().push((
+                rev.clone(),
+                message.lines().next().unwrap_or("").to_string(),
+            ));
         }
         for path in ended {
             alive.remove(&path);

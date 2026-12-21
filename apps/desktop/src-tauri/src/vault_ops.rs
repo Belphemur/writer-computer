@@ -408,6 +408,19 @@ pub fn write_bytes_no_follow(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpErro
         .map_err(from_app)
 }
 
+/// [`write_bytes_no_follow`] that replaces the file only while `gate`, asked right before the
+/// rename, says yes (`false` when it said no and nothing was replaced).
+pub(crate) fn write_bytes_no_follow_gated(
+    abs: &Path,
+    bytes: &[u8],
+    gate: &dyn Fn() -> bool,
+) -> Result<bool, VaultOpError> {
+    let s = abs_str(abs)?;
+    crate::commands::fs::write_bytes_impl_no_follow_gated(s, bytes, gate)
+        .map(|r| r.is_some())
+        .map_err(from_app)
+}
+
 /// [`write_bytes`] into a folder that is made first when missing.
 pub fn write_bytes_creating(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
     create_parent(abs)?;
@@ -861,6 +874,11 @@ pub(crate) fn rewrite_checked<S>(
     decide: impl FnOnce(&str, i64, u64) -> Result<String, S>,
 ) -> Result<Rewrote<S>, VaultOpError> {
     let _held = hold_note_writes(root);
+    // `abs` is the confined path, which follows a link: the note itself must not be one, or the
+    // text decided for this note would be written into the note the link points at
+    if std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(Rewrote::Unwritable(Unwritable::Symlink));
+    }
     let (text, mtime_ms, size) = match rewritable_why(root, rel, abs, false) {
         Err(why) => return Ok(Rewrote::Unwritable(why)),
         Ok(OnDisk::Absent) => return Ok(Rewrote::Unwritable(Unwritable::Gone)),
@@ -881,18 +899,27 @@ pub(crate) fn rewrite_checked<S>(
     }
     // another program saved since the read: its text is not the one worked from, wait for its own
     // event
-    if std::fs::symlink_metadata(abs)
-        .ok()
-        .is_none_or(|m| m.len() != size || crate::index::ms(m.modified()) != Some(mtime_ms))
-    {
+    let unchanged = || {
+        std::fs::symlink_metadata(abs)
+            .ok()
+            .is_some_and(|m| m.len() == size && crate::index::ms(m.modified()) == Some(mtime_ms))
+    };
+    if !unchanged() {
         if exempt {
             forget_exemption(root, rel, &out);
         }
         return Ok(Rewrote::Moved { mtime_ms, size });
     }
-    // never through a link planted since the check
-    match write_bytes_no_follow(abs, out.as_bytes()) {
-        Ok(()) => Ok(Rewrote::Wrote),
+    // never through a link planted since the check, and checked again right before the rename
+    // (after the temporary file is written, which is the long part)
+    match write_bytes_no_follow_gated(abs, out.as_bytes(), &unchanged) {
+        Ok(true) => Ok(Rewrote::Wrote),
+        Ok(false) => {
+            if exempt {
+                forget_exemption(root, rel, &out);
+            }
+            Ok(Rewrote::Moved { mtime_ms, size })
+        }
         Err(e) => {
             if exempt {
                 forget_exemption(root, rel, &out);

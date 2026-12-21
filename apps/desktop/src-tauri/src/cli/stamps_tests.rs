@@ -760,6 +760,7 @@ fn the_json_report_has_a_stable_shape() {
         "commit",
         "counts",
         "fileTimes",
+        "heldBack",
         "keepsKeys",
         "notes",
         "refused",
@@ -1097,27 +1098,30 @@ fn a_refused_apply_answers_json_and_keeps_every_path_out_of_the_message() {
 // ---- the shallow clone (point 7) -----------------------------------------------------------------
 
 #[test]
-fn a_note_created_before_a_shallow_clones_boundary_keeps_its_created_at_as_it_is() {
+fn a_note_the_history_cannot_date_keeps_both_keys_as_they_are_and_never_takes_the_clones_time() {
     let mut h = Hist::new();
-    h.commit(&[("a.md", Some("# A\none\n"))], T1);
-    h.cut(T1 + DAY);
-    let added = h.commit(&[("b.md", Some("# B\n"))], T1 + 2 * DAY);
-    let w = W::at(h.root());
-    let before = w.read("a.md");
-    let j = w.json(&["apply"]);
-    // a.md: no created_at invented from a file time; updated_at is written
-    assert!(w.stamps("a.md").0.is_none(), "{}", w.read("a.md"));
-    assert!(w.stamps("a.md").1.is_some());
-    assert!(
-        w.read("a.md").starts_with("---\nupdated_at:") && w.read("a.md").ends_with("# A\none\n")
+    h.commit(
+        &[("a.md", Some("# A\none\n")), ("c.md", Some("# C\none\n"))],
+        T1,
     );
-    let _ = before;
+    h.cut(T1 + DAY);
+    // c is edited inside the readable history, b is added there
+    h.commit(&[("c.md", Some("# C\none\ntwo\n"))], T1 + 2 * DAY);
+    h.commit(&[("b.md", Some("# B\n"))], T1 + 3 * DAY);
+    let w = W::at(h.root());
+    let a_before = w.read("a.md");
+    let j = w.json(&["apply"]);
+    // a: created and last edited are both beyond the boundary: the clone's file time is no date
+    assert_eq!(w.read("a.md"), a_before, "left exactly as it was");
+    // c: created beyond, last edit inside: only updated_at is written
+    assert!(w.stamps("c.md").0.is_none(), "{}", w.read("c.md"));
+    assert_eq!(w.stamps("c.md").1, Some(iso(T1 + 2 * DAY)));
     // b.md is inside the readable history: dated from it
-    assert_eq!(w.stamps("b.md").0, Some(iso(T1 + 2 * DAY)));
-    let _ = added;
+    assert_eq!(w.stamps("b.md").0, Some(iso(T1 + 3 * DAY)));
     assert_eq!(j["repository"]["incomplete"], true);
-    assert_eq!(j["counts"]["createdBeyondHistory"], 1);
-    assert_eq!(j["summary"]["createdAt"]["historyEndsBefore"], 1);
+    assert_eq!(j["counts"]["createdBeyondHistory"], 2);
+    assert_eq!(j["summary"]["createdAt"]["historyEndsBefore"], 2);
+    assert_eq!(j["summary"]["updatedAt"]["historyEndsBefore"], 1);
     let text = w.ok(&[]);
     assert!(
         text.contains("left as they are (the history ends before them)"),
@@ -1165,7 +1169,7 @@ fn the_dry_run_counts_the_sources_and_warns_when_many_values_share_one_commit() 
     let warnings = s["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert_eq!(warnings[0]["count"], 25);
-    assert_eq!(warnings[0]["commit"]["id"], id);
+    assert_eq!(warnings[0]["commits"][0]["id"], id);
     let text = w.ok(&[]);
     assert!(
         text.contains(&format!("25 values come from one commit, {}", &id[..8])),
@@ -1247,4 +1251,165 @@ fn the_last_lines_say_the_file_times_are_the_runs_and_to_turn_the_setting_on_whe
         out.contains("file modified time") && !out.contains("turn on workspace"),
         "{out}"
     );
+}
+
+// ---- the bot review of the first pass --------------------------------------------------------------
+
+#[test]
+fn commits_made_in_the_same_second_are_not_called_one_commit() {
+    let mut h = Hist::new();
+    let first: Vec<String> = (0..12).map(|i| format!("a{i}.md")).collect();
+    let second: Vec<String> = (0..12).map(|i| format!("b{i}.md")).collect();
+    let files = |names: &[String]| -> Vec<(String, Option<String>)> {
+        names
+            .iter()
+            .map(|n| (n.clone(), Some("# N\n".to_string())))
+            .collect()
+    };
+    let commit = |h: &mut Hist, names: &[String]| {
+        let owned = files(names);
+        let refs: Vec<(&str, Option<&str>)> = owned
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_deref()))
+            .collect();
+        h.commit(&refs, T1)
+    };
+    commit(&mut h, &first);
+    commit(&mut h, &second);
+    let w = W::at(h.root());
+    let text = w.ok(&[]);
+    assert!(
+        text.contains("24 values come from 2 commits made in the same second"),
+        "{text}"
+    );
+    assert!(!text.contains("come from one commit"), "{text}");
+    let j = w.json(&[]);
+    assert_eq!(
+        j["summary"]["warnings"][0]["commits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_kept_value_is_reported_as_the_note_has_it() {
+    let (_d, w) = W::plain();
+    w.write(
+        "a.md",
+        "---\nupdated_at: 2024-05-01T10:00:00.500+02:00\n---\n# A\n",
+    );
+    let j = w.json(&[]);
+    let v = &j["notes"][0]["updatedAt"];
+    assert_eq!(v["kept"], true);
+    assert_eq!(v["new"], "2024-05-01T10:00:00.500+02:00");
+}
+
+#[test]
+fn a_refused_apply_does_not_say_it_wrote_anything() {
+    let (_d, w) = W::plain();
+    w.write("a.md", "# A\n");
+    let o = w.run_beside(FakeApp(Ok(Some(true)), None), &["apply"]);
+    assert_ne!(o.code, EXIT_OK);
+    assert!(o.stdout.contains("would write: 1"), "{}", o.stdout);
+    assert!(
+        !o.stdout.contains("written:") && !o.stdout.contains("file modified time"),
+        "{}",
+        o.stdout
+    );
+    let o = w.run_beside(FakeApp(Ok(Some(true)), None), &["apply", "format=json"]);
+    let j: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(j["applied"], false);
+    assert_eq!(j["refused"], true);
+}
+
+#[test]
+fn a_note_replaced_by_a_link_to_another_note_is_skipped_and_the_other_is_not_given_its_values() {
+    let (_d, w) = W::plain();
+    // equal text, different file times: different decisions
+    w.write("a.md", "# N\n");
+    w.write("b.md", "# N\n");
+    w.set_mtime("a.md", T1);
+    w.set_mtime("b.md", T1 + DAY);
+    let (a, b) = (w.root.join("a.md"), w.root.join("b.md"));
+    // another program swaps a for a link to b after the plan, while the apply asks the app
+    let swap = move || {
+        std::fs::remove_file(&a).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+    };
+    let o = w.run_beside(
+        FakeApp(Err(|| ClientError::NotRunning), Some(Box::new(swap))),
+        &["apply"],
+    );
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    assert!(w.root.join("a.md").is_symlink());
+    // b has its own values, not a's (a's file time is a day earlier)
+    assert_eq!(w.stamps("b.md").1, Some(iso(T1 + DAY)));
+    assert!(o.stdout.contains("a.md"), "{}", o.stdout);
+}
+
+#[test]
+fn a_git_lfs_placeholder_is_never_rewritten() {
+    let (_d, w) = W::plain();
+    let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
+    w.write("a.md", pointer);
+    let j = w.json(&["apply"]);
+    assert_eq!(w.read("a.md"), pointer);
+    assert_eq!(j["skipped"][0]["reason"], "lfs-placeholder");
+}
+
+#[test]
+fn a_note_saved_by_someone_else_after_it_was_written_is_not_in_the_version() {
+    let h = history();
+    let w = W::at(h.root());
+    let (root, calls) = (h.root().to_path_buf(), std::cell::Cell::new(0));
+    // while the second note is read, a program edits the first, which the run has just written
+    vault_ops::after_rewrite_read(Some(Box::new(move || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            let p = root.join("a.md");
+            let mut text = std::fs::read_to_string(&p).unwrap();
+            text.push_str("an edit that is not the migration's\n");
+            std::fs::write(&p, text).unwrap();
+        }
+    })));
+    let j = w.json(&["apply"]);
+    vault_ops::after_rewrite_read(None);
+    assert_eq!(j["heldBack"], serde_json::json!(["a.md"]));
+    // the edit stays pending: the version has b.md and c.md only
+    let repo = h.repo();
+    let log = repo.log(None, 2).unwrap();
+    let files: Vec<String> = repo
+        .tree_changes(Some(&log[1].id), Some(&log[0].id))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert!(!files.contains(&"a.md".to_string()), "{files:?}");
+    assert!(repo.changes().unwrap().iter().any(|c| c.path() == "a.md"));
+    let text = w.ok(&[]);
+    assert!(!text.is_empty());
+}
+
+#[test]
+fn a_save_during_the_write_of_the_replacement_is_caught_by_the_check_before_the_rename() {
+    let (_v, w) = W::plain();
+    w.write("a.md", "# A\n");
+    let path = w.root.join("a.md");
+    crate::commands::fs::before_rename_hook(Some(Box::new(move |target| {
+        if target == path {
+            std::fs::write(target, "# A\nsaved while the replacement was written\n").unwrap();
+        }
+    })));
+    let o = w.run(&["apply"]);
+    crate::commands::fs::before_rename_hook(None);
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    assert_eq!(
+        w.read("a.md"),
+        "# A\nsaved while the replacement was written\n"
+    );
+    assert!(o.stdout.contains("changed while migrating"), "{}", o.stdout);
+    // no temporary file is left behind
+    assert_eq!(w.tree().keys().filter(|k| k.contains(".~")).count(), 0);
 }

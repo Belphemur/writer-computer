@@ -1475,7 +1475,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
         "timestamps:migrate",
         "Timestamps",
-        "Fill created_at and updated_at on the vault's notes from Git history, else the stored date, else the file's times. A dry run that lists what it would write unless `apply` is given; `apply` is for the vault's owner at a terminal, with Writer closed (never an agent; not a tool). With Writer's version history on, the apply is one version",
+        "Fill created_at and updated_at on the vault's notes: a valid stored value is kept (a date-only one fixes the day), else the Git history, else the file's times. A dry run that lists what it would write unless `apply` is given; `apply` is for the vault's owner at a terminal, with Writer closed (never an agent; not a tool). With Writer's version history on, the apply is one version",
         &[p("format", "text | json")],
         &[(
             "apply",

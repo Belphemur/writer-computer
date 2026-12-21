@@ -70,6 +70,9 @@ pub struct HistoryTimes {
     /// The history is a shallow clone and ends before the note's first commit (`created` is not
     /// known, and a file time is no stand-in for it).
     pub created_beyond: bool,
+    /// The same for `updated`: the history ends before the note's last content commit, so no
+    /// commit it can read dates it, and the file's time is when the clone wrote the file.
+    pub updated_beyond: bool,
 }
 
 /// The file's own times, UTC epoch milliseconds.
@@ -126,7 +129,9 @@ fn classify(raw: Option<&str>, zone: Option<Zone>, now_ms: i64) -> Stored {
         (None, true, Some(z)) => Stored::ZoneLess(z.utc_of_local_ms(wall_ms)),
         // a day that has not started (a broken clock's) is no value
         (None, false, Some(z)) => match z.utc_of_local_ms(wall_ms) {
-            start if plausible(start, now_ms) => {
+            // a day that has not started is no day: `plausible` allows a day of clock skew to an
+            // exact instant, which a day's midnight must not use to land in the future
+            start if start <= now_ms => {
                 Stored::Day(start, z.utc_of_local_ms(wall_ms + datetime::MS_PER_DAY))
             }
             _ => Stored::Nothing,
@@ -146,6 +151,11 @@ pub fn stored_day(raw: Option<&str>, st: &Stamping) -> Option<(i64, i64)> {
 /// One key. `derived` is the history's value, `file` the file time to use, `day_files` whether the
 /// file time may also settle a day (both keys: the modified time for `updated_at`, the birth time
 /// for `created_at`).
+/// The second `ms` is in (what a written value keeps).
+fn whole(ms: i64) -> i64 {
+    ms.div_euclid(datetime::MS_PER_SECOND) * datetime::MS_PER_SECOND
+}
+
 fn choose(
     stored: Stored,
     now_ms: i64,
@@ -155,10 +165,17 @@ fn choose(
     day_files: bool,
     beyond: bool,
 ) -> Chosen {
+    // a written value is a whole second: the order of the two keys is decided on what is written
     let at = |ms: i64, source| Chosen {
-        ms: ms.min(now_ms),
+        ms: whole(ms.min(now_ms)),
         source,
         keep: false,
+    };
+    // what the history cannot date is left as the note has it, whatever form the value is in
+    let left = Chosen {
+        ms: 0,
+        source: Source::Beyond,
+        keep: true,
     };
     match stored {
         Stored::Exact(ms) if plausible(ms, now_ms) => Chosen {
@@ -166,8 +183,9 @@ fn choose(
             source: Source::Stored,
             keep: true,
         },
+        Stored::ZoneLess(_) | Stored::Day(..) if beyond => left,
         Stored::ZoneLess(ms) if plausible(ms, now_ms) => Chosen {
-            ms,
+            ms: whole(ms),
             source: Source::Stored,
             keep: false,
         },
@@ -186,11 +204,7 @@ fn choose(
         _ => match derived {
             Some(ms) => at(ms, Source::History),
             // nothing is written, whatever the key says now
-            None if beyond => Chosen {
-                ms: 0,
-                source: Source::Beyond,
-                keep: true,
-            },
+            None if beyond => left,
             None => at(file, Source::FileTime),
         },
     }
@@ -206,14 +220,15 @@ pub fn decide(
     st: &Stamping,
 ) -> Decision {
     let history = history.unwrap_or_default();
-    let updated = choose(
+    let updated_raw = updated;
+    let mut updated = choose(
         classify(updated, st.zone, st.now_ms),
         st.now_ms,
         history.updated,
         history.updated_on_day,
         file.modified,
         true,
-        false,
+        history.updated_beyond,
     );
     let mut created = choose(
         classify(created, st.zone, st.now_ms),
@@ -224,8 +239,24 @@ pub fn decide(
         file.born.is_some(),
         history.created_beyond,
     );
-    // a note is never made after it was last changed
-    if created.source != Source::Beyond && created.ms > updated.ms {
+    let known = created.source != Source::Beyond && updated.source != Source::Beyond;
+    // a date-only `updated_at` that nothing dates falls to its day's midnight: a creation instant
+    // the note keeps, later on that same day, is not cut back to it; the day's value moves up to it
+    if known && created.keep && created.ms > updated.ms && created.ms <= st.now_ms {
+        let (day, up) = (
+            stored_day(updated_raw, st),
+            whole(created.ms + datetime::MS_PER_SECOND - 1),
+        );
+        if updated.source == Source::Stored
+            && !updated.keep
+            && day.is_some_and(|(start, end)| (start..end).contains(&up))
+        {
+            updated.ms = up;
+        }
+    }
+    // a note is never made after it was last changed (both as they will read, whole seconds
+    // for a value that is written)
+    if known && created.ms > updated.ms {
         created = Chosen {
             ms: updated.ms,
             source: Source::Lowered,

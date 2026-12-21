@@ -296,10 +296,62 @@ fn the_commit_that_dated_a_value_is_named() {
     let mut h = Hist::new();
     h.commit(&[("a.md", Some("# A\n"))], T1);
     let got = read_of(&h, &["a.md"]);
-    let (id, subject) = got.dated_by[&(T1 * 1000)].clone();
+    let (id, subject) = got.dated_by[&(T1 * 1000)][0].clone();
     assert_eq!(id.len(), 40);
     assert!(
         !subject.is_empty() && !subject.contains('\n'),
         "{subject:?}"
     );
+}
+
+#[test]
+fn a_deleted_tool_file_is_no_rename_source_for_a_new_note() {
+    let mut h = Hist::new();
+    let text = "# Template\nthe first distinctive line\nthe second distinctive line\nthe third distinctive line\n";
+    h.commit(&[("tpl.excalidraw.md", Some(text))], T1);
+    h.commit(
+        &[("tpl.excalidraw.md", Some(&format!("{text}edited\n")))],
+        T1 + DAY,
+    );
+    // the tool file goes and a note with the same bytes appears: the note is new
+    h.commit(
+        &[
+            ("tpl.excalidraw.md", None),
+            ("n.md", Some(&format!("{text}edited\n"))),
+        ],
+        T1 + 2 * DAY,
+    );
+    assert_eq!(
+        read_of(&h, &["n.md"]).times["n.md"],
+        times(T1 + 2 * DAY, T1 + 2 * DAY)
+    );
+}
+
+#[test]
+fn another_notes_move_is_not_handed_to_a_followed_note_with_the_same_text() {
+    let mut h = Hist::new();
+    h.commit(&[("a.md", Some("# A\nsame text\n"))], T1);
+    // a is moved to c (a Writer move), and b with the same text is added in the same version
+    h.mv("a.md", "c.md", &[("b.md", "# A\nsame text\n")], T1 + DAY);
+    // c is deleted later: only b is followed
+    h.commit(&[("c.md", None)], T1 + 2 * DAY);
+    assert_eq!(
+        read_of(&h, &["b.md"]).times["b.md"],
+        times(T1 + DAY, T1 + DAY),
+        "b was made with the move, not before it"
+    );
+}
+
+#[test]
+fn commits_sharing_a_second_are_all_named() {
+    let mut h = Hist::new();
+    let first = h.commit(&[("a.md", Some("# A\n"))], T1);
+    let second = h.commit(&[("b.md", Some("# B\n"))], T1);
+    let got = read_of(&h, &["a.md", "b.md"]);
+    let ids: Vec<&str> = got.dated_by[&(T1 * 1000)]
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&first.as_str()) && ids.contains(&second.as_str()));
 }

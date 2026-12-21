@@ -28,6 +28,7 @@ fn hist(created: Option<&str>, updated: Option<&str>) -> Option<HistoryTimes> {
         updated: updated.map(at),
         updated_on_day: updated.map(at),
         created_beyond: false,
+        updated_beyond: false,
     })
 }
 
@@ -446,6 +447,7 @@ fn a_date_only_updated_at_takes_the_newest_commit_on_its_day_not_the_newest_over
             updated: Some(at("2025-02-02T10:00:00Z")),
             updated_on_day: Some(at("2024-05-01T16:30:00Z")),
             created_beyond: false,
+            updated_beyond: false,
         }),
         files(FILE, None),
         &st(Zone::UTC),
@@ -494,4 +496,139 @@ fn where_the_history_ends_before_a_note_created_at_is_left_as_it_is() {
         &st(Zone::UTC),
     );
     assert_eq!(d.created.source, Source::History);
+}
+
+#[test]
+fn tomorrows_date_is_no_day_even_within_the_clock_skew_an_exact_instant_gets() {
+    // NOW is 2026-12-18T12:00Z: the 19th has not started, though an instant on it is "plausible"
+    let d = decide(
+        Some("2026-12-19"),
+        Some("2026-12-19"),
+        hist(Some("2025-01-02T09:00:00Z"), Some("2025-05-01T14:03:22Z")),
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::History);
+    assert_eq!(d.updated.ms, at("2025-05-01T14:03:22Z"));
+    assert_eq!(stored_day(Some("2026-12-19"), &st(Zone::UTC)), None);
+    // today has started: it is a day
+    assert!(stored_day(Some("2026-12-18"), &st(Zone::UTC)).is_some());
+    // and an exact instant a few hours ahead is still kept
+    let d = decide(
+        Some("2026-12-18T20:00:00Z"),
+        Some("2026-12-18T20:30:00Z"),
+        None,
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::Stored);
+    assert!(d.created.keep);
+}
+
+#[test]
+fn where_the_history_ends_before_the_last_edit_updated_at_is_left_as_it_is_too() {
+    let beyond = Some(HistoryTimes {
+        created_beyond: true,
+        updated_beyond: true,
+        ..HistoryTimes::default()
+    });
+    // the clone wrote the file today: that is not when it was edited
+    let d = decide(None, None, beyond, files(FILE, Some(FILE)), &st(Zone::UTC));
+    assert_eq!(
+        (d.created.source, d.updated.source),
+        (Source::Beyond, Source::Beyond)
+    );
+    assert!(d.created.keep && d.updated.keep);
+    assert_eq!(
+        apply("# A\n", &d, Some(Zone::UTC)),
+        Ok(None),
+        "nothing is written"
+    );
+    // a stored zone-less or date-only value is left in its own form, not converted or dated by
+    // a file time that is the clone's
+    for stored in ["2024-05-01T08:00:00", "2025-06-01"] {
+        let d = decide(
+            Some(stored),
+            Some(stored),
+            beyond,
+            files(FILE, Some(FILE)),
+            &st(Zone::UTC),
+        );
+        assert_eq!(
+            (d.created.source, d.updated.source),
+            (Source::Beyond, Source::Beyond),
+            "{stored}"
+        );
+    }
+    // a stored exact instant is kept as always; no lowering against a value that is not known
+    let d = decide(
+        Some("2020-01-01T00:00:00Z"),
+        None,
+        beyond,
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(
+        (d.created.source, d.updated.source),
+        (Source::Stored, Source::Beyond)
+    );
+}
+
+#[test]
+fn a_kept_creation_later_on_the_day_a_date_only_update_names_is_not_cut_back_to_midnight() {
+    let d = decide(
+        Some("2026-05-01T15:00:00Z"),
+        Some("2026-05-01"),
+        None,
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert!(
+        d.created.keep,
+        "the creation instant stays as the note has it"
+    );
+    assert_eq!(d.updated.ms, at("2026-05-01T15:00:00Z"));
+    assert!(d.created.ms <= d.updated.ms);
+    // a creation on another day is lowered, as before
+    let d = decide(
+        Some("2026-05-02T15:00:00Z"),
+        Some("2026-05-01"),
+        None,
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::Lowered);
+}
+
+#[test]
+fn the_order_of_the_keys_is_decided_on_what_is_written() {
+    // a kept creation 10:00:00.900, an update from a file time 10:00:00.950, which is written as
+    // 10:00:00: the creation would read later than the update it follows
+    let ms = |iso: &str| parse_stored(iso, Some(Zone::UTC)).unwrap();
+    let file = FileTimes {
+        modified: ms("2024-05-01T10:00:00.950Z"),
+        born: None,
+    };
+    let d = decide(
+        Some("2024-05-01T10:00:00.900Z"),
+        None,
+        None,
+        file,
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.updated.ms, ms("2024-05-01T10:00:00Z"));
+    assert!(d.created.ms <= d.updated.ms, "{d:?}");
+    assert_eq!(d.created.source, Source::Lowered);
+    // the exact value stays when the order permits it
+    let d = decide(
+        Some("2024-05-01T10:00:00.900Z"),
+        None,
+        None,
+        FileTimes {
+            modified: ms("2024-05-01T10:00:01.100Z"),
+            born: None,
+        },
+        &st(Zone::UTC),
+    );
+    assert!(d.created.keep);
 }

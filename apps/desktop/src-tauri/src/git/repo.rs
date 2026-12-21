@@ -1253,6 +1253,11 @@ impl Repo {
         // Before the identity too: an untrusted folder's own config (its user.name) is ignored, so
         // asking the identity first would report a missing identity instead of the real cause.
         let signer = self.signer()?;
+        // and resolved now, not at the signing: an ssh signer with no key runs its default key
+        // command, which can fail after a caller has done its work
+        if let Some(exec) = &signer {
+            self.signer_spec(exec).map_err(sign_error)?;
+        }
         let ids = self.identities()?;
         Ok((signer, ids))
     }
