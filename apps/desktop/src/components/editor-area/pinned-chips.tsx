@@ -6,7 +6,9 @@ import { PROPERTY_TYPES, typeKey, type PropertyType } from "@/lib/property-types
 import { usePropertyTypesStore } from "@/stores/property-types-store";
 import { AnchoredPopover } from "./anchored-popover";
 import { PropertyEnumSelect } from "./enum-select";
+import { isStampRow } from "@/lib/note-timestamps";
 import { chipText, PINNED_VISIBLE } from "./pinned-properties";
+import { useStampTooltip } from "./use-stamp-tooltip";
 import { PropertyValue, type PropertyActions } from "./property-value";
 import { useDateFormat } from "@/hooks/use-date-format";
 
@@ -36,6 +38,12 @@ function PinnedChip({ row, type, text, actions }: PinnedChipProps) {
       : undefined,
   );
   const isEnum = type === "enum" && (row.kind === "text" || row.kind === "empty");
+  // Writer's own timestamps: the full local time as the tooltip (the property name is the native
+  // title of every other chip, and no chip has both)
+  const stamp = useStampTooltip(isStampRow(row) ? String(row.value) : null, {
+    name: row.key,
+    anchorRef: chip,
+  });
 
   const close = () => {
     setEditing(false);
@@ -63,12 +71,13 @@ function PinnedChip({ row, type, text, actions }: PinnedChipProps) {
         ref={chip}
         type="button"
         data-pinned-chip={row.key}
-        title={row.key}
+        title={stamp.triggerProps ? undefined : row.key}
         aria-label={`${row.key}: ${text}`}
         aria-haspopup="dialog"
         aria-expanded={editing}
         onClick={() => setEditing(!editing)}
         className={CHIP_BUTTON}
+        {...stamp.triggerProps}
       >
         {valueIcon ? (
           <IconGlyph value={valueIcon} size={12} />
@@ -83,6 +92,7 @@ function PinnedChip({ row, type, text, actions }: PinnedChipProps) {
         )}
         <span className="min-w-0 truncate">{text}</span>
       </button>
+      {stamp.tooltip}
       {editing && isEnum && (
         // the dropdown's own trigger, invisible over the chip, anchors its list under it
         <span className="pointer-events-none absolute inset-0 opacity-0">
@@ -111,7 +121,7 @@ function PinnedChip({ row, type, text, actions }: PinnedChipProps) {
             onKeyDownCapture={onKeyDownCapture}
             className="flex min-w-0 items-baseline gap-2 px-2 py-1"
           >
-            <PropertyValue row={row} actions={actions} type={type} />
+            <PropertyValue row={row} actions={actions} type={type} startEditing />
           </div>
         </AnchoredPopover>
       )}

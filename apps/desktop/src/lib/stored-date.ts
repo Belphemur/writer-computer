@@ -517,76 +517,112 @@ function renderToken(f: DisplayFields, token: string): string {
   }
 }
 
-/** Walk the pattern's tokens and literals, calling `visit` for each token. */
-function eachPatternToken(pattern: string, visit: (token: string) => boolean | void): void {
+/** A pattern taken apart: the tokens of the table and the literal text between them (`[...]`
+ *  text, a `\\`-escaped character, any other character). */
+type PatternItem = { token: string } | { literal: string };
+
+function parsePattern(pattern: string): PatternItem[] {
   const chars = Array.from(pattern);
+  const items: PatternItem[] = [];
   let i = 0;
   while (i < chars.length) {
     if (chars[i] === "[") {
       const end = chars.slice(i + 1).indexOf("]");
       if (end >= 0) {
+        items.push({ literal: chars.slice(i + 1, i + 1 + end).join("") });
         i += end + 2;
         continue;
       }
     }
     if (chars[i] === "\\" && i + 1 < chars.length) {
+      items.push({ literal: chars[i + 1]! });
       i += 2;
       continue;
     }
     const rest = chars.slice(i, i + 4).join("");
     const token = TOKENS.find((t) => rest.startsWith(t));
     if (token) {
-      if (visit(token) === false) return;
+      items.push({ token });
       i += Array.from(token).length;
     } else {
+      items.push({ literal: chars[i]! });
       i += 1;
     }
   }
+  return items;
 }
 
+/** The tokens that say something about a time of day, a zone or an instant: a value with no time
+ *  (a date alone) has none of these, so they never print for it (`dateOnlyItems`). */
+const TIME_TOKENS: ReadonlySet<string> = new Set([
+  "H",
+  "HH",
+  "h",
+  "hh",
+  "k",
+  "kk",
+  "m",
+  "mm",
+  "s",
+  "ss",
+  "S",
+  "SS",
+  "SSS",
+  "A",
+  "a",
+  "Z",
+  "ZZ",
+  "X",
+  "x",
+]);
+
+const isTimeToken = (item: PatternItem) => "token" in item && TIME_TOKENS.has(item.token);
+const isDateToken = (item: PatternItem) => "token" in item && !TIME_TOKENS.has(item.token);
+
 /** Whether the pattern renders an offset or epoch token, the only ones an offset feeds. */
-function patternNeedsOffset(pattern: string): boolean {
-  let needed = false;
-  eachPatternToken(pattern, (token) => {
-    if (token === "Z" || token === "ZZ" || token === "X" || token === "x") {
-      needed = true;
-      return false;
+function patternNeedsOffset(items: readonly PatternItem[]): boolean {
+  return items.some((item) => "token" in item && ["Z", "ZZ", "X", "x"].includes(item.token));
+}
+
+/**
+ * The pattern of a value with no time: its time part removed (`SPECs/document-date-display-spec.md`
+ * "Custom pattern, date alone"). The date tokens split the pattern into runs of literal text and
+ * time tokens; a run holding a time token is the time part: at the start or the end of the
+ * pattern it goes whole (its literal text with it), between two date tokens it keeps the literal
+ * text before its first time token, once, as the separator. Runs with no time token stay.
+ * `null` when no date token is left to show (the caller shows the date as written).
+ */
+function dateOnlyItems(items: readonly PatternItem[]): PatternItem[] | null {
+  if (!items.some(isDateToken)) return null;
+  const out: PatternItem[] = [];
+  let run: PatternItem[] = [];
+  let seenDate = false;
+  const flush = (last: boolean) => {
+    const firstTime = run.findIndex(isTimeToken);
+    // appended one by one: a spread of a very long run exceeds the engine's argument limit
+    const kept = firstTime < 0 ? run : seenDate && !last ? run.slice(0, firstTime) : [];
+    for (const item of kept) out.push(item);
+    run = [];
+  };
+  for (const item of items) {
+    if (isDateToken(item)) {
+      flush(false);
+      out.push(item);
+      seenDate = true;
+    } else {
+      run.push(item);
     }
-  });
-  return needed;
+  }
+  flush(true);
+  return out;
 }
 
 /** Moment-style pattern over the token table shared with Rust (`format_date`). Text inside
  *  `[...]` is literal, `\` escapes the next character, other characters pass through. */
-function renderPattern(f: DisplayFields, pattern: string): string {
-  const chars = Array.from(pattern);
-  let out = "";
-  let i = 0;
-  while (i < chars.length) {
-    if (chars[i] === "[") {
-      const end = chars.slice(i + 1).indexOf("]");
-      if (end >= 0) {
-        out += chars.slice(i + 1, i + 1 + end).join("");
-        i += end + 2;
-        continue;
-      }
-    }
-    if (chars[i] === "\\" && i + 1 < chars.length) {
-      out += chars[i + 1];
-      i += 2;
-      continue;
-    }
-    const rest = chars.slice(i, i + 4).join("");
-    const token = TOKENS.find((t) => rest.startsWith(t));
-    if (token) {
-      out += renderToken(f, token);
-      i += Array.from(token).length;
-    } else {
-      out += chars[i];
-      i += 1;
-    }
-  }
-  return out;
+function renderPattern(f: DisplayFields, items: readonly PatternItem[]): string {
+  return items
+    .map((item) => ("token" in item ? renderToken(f, item.token) : item.literal))
+    .join("");
 }
 
 // ---------------------------------------------------------------------------
@@ -602,20 +638,24 @@ function resolvePattern(raw: unknown): string {
   return typeof raw === "string" && raw.trim() !== "" ? raw : DEFAULT_PATTERN;
 }
 
+/** `long` is the tooltip form: the year always, the month in full and the seconds. */
 function systemText(
   f: WallFields,
   hasTime: boolean,
   showYear: boolean,
   locale: string | undefined,
+  long: boolean,
 ): string {
-  const key = `${locale ?? "\u0000"}|${showYear ? 1 : 0}|${hasTime ? 1 : 0}`;
+  const key = `${locale ?? "\u0000"}|${showYear ? 1 : 0}|${hasTime ? 1 : 0}|${long ? 1 : 0}`;
   let formatter = systemFormatters.get(key);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat(locale, {
-      month: "short",
+      month: long ? "long" : "short",
       day: "numeric",
       ...(showYear ? { year: "numeric" } : {}),
-      ...(hasTime ? { hour: "numeric", minute: "2-digit" } : {}),
+      ...(hasTime
+        ? { hour: "numeric", minute: "2-digit", ...(long ? { second: "2-digit" } : {}) }
+        : {}),
       timeZone: "UTC",
     });
     systemFormatters.set(key, formatter);
@@ -623,26 +663,34 @@ function systemText(
   return formatter.format(wallDate(f));
 }
 
-function isoText(f: WallFields, hasTime: boolean, showYear: boolean): string {
+function isoText(f: WallFields, hasTime: boolean, showYear: boolean, long: boolean): string {
   const year = showYear ? `${padSigned(f.year, 4)}-` : "";
   const day = `${year}${pad(f.month)}-${pad(f.day)}`;
-  return hasTime ? `${day} ${pad(f.hour)}:${pad(f.minute)}` : day;
+  if (!hasTime) return day;
+  return `${day} ${pad(f.hour)}:${pad(f.minute)}${long ? `:${pad(f.second)}` : ""}`;
 }
 
-function renderDate(value: string, options: DateFormatOptions, convert: boolean): string {
+function renderDate(value: string, options: DateFormatOptions, convert: boolean, long = false) {
   const d = parseStoredDate(value);
   if (!d) return value;
   const format = resolveFormat(options.dateFormat);
   const now = options.now ?? new Date();
-  if (format === "custom") {
-    const pattern = resolvePattern(options.pattern);
-    const f = displayFields(d, options.timeZone, convert, patternNeedsOffset(pattern));
-    return renderPattern(f, pattern);
+  if (format === "custom" && !long) {
+    const parsed = parsePattern(resolvePattern(options.pattern));
+    // a date alone has no time part: it never prints a midnight it does not have
+    const items = d.hasTime ? parsed : dateOnlyItems(parsed);
+    const f = displayFields(
+      d,
+      options.timeZone,
+      convert,
+      items !== null && patternNeedsOffset(items),
+    );
+    return items === null ? isoText(f, false, true, false) : renderPattern(f, items);
   }
   const f = displayFields(d, options.timeZone, convert, false);
-  const showYear = f.year !== yearOf(now, options.timeZone);
-  if (format === "iso") return isoText(f, d.hasTime, showYear);
-  return systemText(f, d.hasTime, showYear, options.locale);
+  const showYear = long || f.year !== yearOf(now, options.timeZone);
+  if (format === "iso") return isoText(f, d.hasTime, showYear, long);
+  return systemText(f, d.hasTime, showYear, options.locale, long);
 }
 
 /** The display format options read from a settings record (`appearance.date-format` and its
@@ -672,18 +720,29 @@ export function formatWallDate(value: string, options: DateFormatOptions = {}): 
   return renderDate(value, options, false);
 }
 
+/** The long form of a stored date for a tooltip or a screen reader: always the year, and the
+ *  seconds when the value has a time, in the local time of `timeZone` (the device's when
+ *  omitted). `iso` gives `YYYY-MM-DD HH:mm:ss`; `system` and `custom` (a pattern says nothing
+ *  about seconds) the system locale's long date, `December 18, 2026 at 2:42:07 PM` in en-US.
+ *  Anything that is not a date is returned as written. */
+export function formatStoredDateFull(value: string, options: DateFormatOptions = {}): string {
+  return renderDate(value, options, true, true);
+}
+
 /** The value of a native `date` / `datetime-local` input for a stored date: `YYYY-MM-DD` or
- *  `YYYY-MM-DDTHH:mm`, in local time (a value with a `Z` or an offset is converted first, so the
- *  date is the local one); `null` when it is not a date. */
+ *  `YYYY-MM-DDTHH:mm` (`:ss` too with `seconds`), in local time (a value with a `Z` or an offset
+ *  is converted first, so the date is the local one); `null` when it is not a date. */
 export function storedToInputValue(
   value: string,
   kind: "date" | "datetime",
   timeZone?: string,
+  { seconds = false }: { seconds?: boolean } = {},
 ): string | null {
   const d = parseStoredDate(value);
   if (!d) return null;
   if (kind === "datetime" && !d.hasTime) return null;
   const f = displayFields(d, timeZone, true, false);
   const day = `${padSigned(f.year, 4)}-${pad(f.month)}-${pad(f.day)}`;
-  return kind === "date" ? day : `${day}T${pad(f.hour)}:${pad(f.minute)}`;
+  if (kind === "date") return day;
+  return `${day}T${pad(f.hour)}:${pad(f.minute)}${seconds ? `:${pad(f.second)}` : ""}`;
 }
