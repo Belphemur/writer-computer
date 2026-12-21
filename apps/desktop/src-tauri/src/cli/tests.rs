@@ -1772,6 +1772,10 @@ fn base_create_refuses_an_equality_filter_on_a_kept_timestamp_key() {
         ),
         ("EqualRight", "title == updated_at"),
         ("EqualLeft", "updated_at == title"),
+        (
+            "Conditional",
+            "if(true, created_at, null) == date(\"2026-01-01\")",
+        ),
         ("WrappedDate", "date(created_at) == date(\"2026-01-01\")"),
         (
             "WrappedMethod",

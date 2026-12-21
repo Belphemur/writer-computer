@@ -350,6 +350,28 @@ fn is_separator(line: &str, indented: bool) -> bool {
     t.trim().is_empty() || t.starts_with('#')
 }
 
+fn is_blank_line(line: &str) -> bool {
+    line.trim_end_matches(['\r', '\n']).trim().is_empty()
+}
+
+/// Whether the entry's first line opens a keep-chomped block scalar (`|+` / `>+`, with an
+/// optional indentation indicator and trailing comment): its trailing blank lines are value.
+fn opens_keep_chomped_scalar(first: &str, name: &str) -> bool {
+    let Some(colon) = key_prefix_len(first, name) else {
+        return false;
+    };
+    let rest = first[colon..].trim_start_matches([' ', '\t']);
+    let Some(header) = rest.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    let header = header.split('#').next().unwrap_or("").trim();
+    !header.is_empty()
+        && header
+            .chars()
+            .all(|c| c == '+' || c == '-' || c.is_ascii_digit())
+        && header.contains('+')
+}
+
 /// Line range `[start, end)` of the entry of the key on `key_line`.
 fn entry_range(fm: &str, starts: &[usize], keys: &[(String, usize)], idx: usize) -> Range<usize> {
     let next = keys.get(idx + 1).map_or(usize::MAX, |k| k.1);
@@ -1234,13 +1256,22 @@ pub(crate) fn raw_entry(text: &str, name: &str) -> Result<Option<String>, PatchE
         }
     };
     let starts = line_starts(fm);
-    let range = entry_range(fm, &starts, &keys, idx);
+    let mut range = entry_range(fm, &starts, &keys, idx);
     let first = fm[starts[range.start]..starts[range.start + 1]].trim_end_matches(['\r', '\n']);
     if key_prefix_len(first, name).is_none() {
         return Err(PatchError::Unsupported(
             name.to_string(),
             "its key line has a layout this editor does not rewrite (flow mapping or multi-key line)".into(),
         ));
+    }
+    // A keep-chomped block scalar (`|+`, `>+`) keeps the blank lines before the next entry as part
+    // of its value; `entry_range` trims them as separators, so take them back here.
+    if opens_keep_chomped_scalar(first, name) {
+        let next = keys.get(idx + 1).map_or(usize::MAX, |k| k.1);
+        let limit = next.min(starts.len() - 1);
+        while range.end < limit && is_blank_line(&fm[starts[range.end]..starts[range.end + 1]]) {
+            range.end += 1;
+        }
     }
     let raw = &fm[starts[range.start]..starts[range.end]];
     let raw = raw.strip_suffix('\n').unwrap_or(raw);
@@ -1295,7 +1326,7 @@ pub(crate) fn put_raw_entry(text: &str, name: &str, entry: &str) -> Result<Strin
         }
         [idx] => {
             let starts = line_starts(fm);
-            let range = entry_range(fm, &starts, &keys, *idx);
+            let mut range = entry_range(fm, &starts, &keys, *idx);
             let first = &fm[starts[range.start]..starts[range.start + 1]];
             let first = first.trim_end_matches(['\r', '\n']);
             if key_prefix_len(first, name).is_none() {
@@ -1303,6 +1334,17 @@ pub(crate) fn put_raw_entry(text: &str, name: &str, entry: &str) -> Result<Strin
                     name.to_string(),
                     "its key line has a layout this editor does not rewrite (flow mapping or multi-key line)".into(),
                 ));
+            }
+            // The restored entry carries its own trailing blank lines (a keep-chomped scalar's
+            // value): drop the blank lines the replacement had there so they are not doubled.
+            if lines.last().is_some_and(String::is_empty) {
+                let next = keys.get(*idx + 1).map_or(usize::MAX, |k| k.1);
+                let limit = next.min(starts.len() - 1);
+                while range.end < limit
+                    && is_blank_line(&fm[starts[range.end]..starts[range.end + 1]])
+                {
+                    range.end += 1;
+                }
             }
             let mut out = String::with_capacity(text.len() + 32);
             out.push_str(&text[..span.fm_start + starts[range.start]]);

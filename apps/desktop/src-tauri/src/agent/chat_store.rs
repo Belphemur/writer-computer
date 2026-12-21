@@ -1288,10 +1288,14 @@ pub fn save_with(
             abs
         }
     };
-    on_write.wrote(&abs);
-    // bound after the stamp added its keys, so the saved note (front matter included) fits
+    // bound after the stamp added its keys, so the saved note (front matter included) fits;
+    // the own-write marker is recorded only once the bound accepts the text (a refusal writes
+    // nothing), still before the file mutation itself
     let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
-        bound_note(&stamped, MAX_NOTE_BYTES).map_err(|e| VaultOpError::Invalid(e.to_string()))
+        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
+            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+        on_write.wrote(&abs);
+        Ok(bounded)
     };
     vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
     remember(root, chat_id, &abs);

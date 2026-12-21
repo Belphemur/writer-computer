@@ -962,6 +962,32 @@ mod tests {
     }
 
     #[test]
+    fn created_at_keeps_the_trailing_blank_lines_of_a_keep_chomped_scalar() {
+        let old = "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let old_value = value_of(old, CREATED_AT).unwrap();
+        assert!(old_value.ends_with("\n\n"), "{old_value:?}");
+        // a writer removes the entry (and edits the body): the entry comes back with its value
+        let dropped = "---\nupdated_at: 2026-12-10T09:00:00Z\n---\nMore\n";
+        let out = stamp_at(Some(old), dropped);
+        assert!(out.contains("created_at: |+\n  la\n\n"), "{out:?}");
+        assert_eq!(
+            value_of(&out, CREATED_AT).as_deref(),
+            Some(old_value.as_str())
+        );
+        assert!(!out.contains("2030"));
+        // a writer keeps the entry's own blank line: restoring it does not double the blank line
+        let changed = old.replace("Body", "More");
+        let out = stamp_at(Some(old), &changed);
+        assert_eq!(
+            value_of(&out, CREATED_AT).as_deref(),
+            Some(old_value.as_str()),
+            "{out:?}"
+        );
+        assert!(!out.contains("\n\n\n"), "{out:?}");
+        assert_eq!(out.matches("\n\n").count(), 1, "{out:?}");
+    }
+
+    #[test]
     fn created_at_keeps_multiline_flow_crlf_and_refuses_broken_old_layouts() {
         // multiline list and map values are restored whole
         let old = "---\ncreated_at:\n  - 2026-12-01\n  - 2026-12-02\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";

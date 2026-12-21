@@ -792,6 +792,28 @@ fn bound_note_cuts_from_the_front_of_the_body_when_the_front_matter_is_near_the_
 const TRUNCATED_TAIL_LEN: usize = "\n\n<!-- writer:truncated -->\n".len();
 
 #[test]
+fn a_refused_chat_save_does_not_record_a_write() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    std::fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    let base = note(ID2, None, "Huge", 1);
+    let closing = base.find("\n---\n").unwrap() + 1;
+    let prefix = &base[..closing];
+    let suffix = &base[closing..];
+    let pad = MAX_NOTE_BYTES - 50 - prefix.len() - 12;
+    let md = format!("{prefix}big: \"{}\"\n{suffix}", "x".repeat(pad));
+    let wrote = std::cell::RefCell::new(Vec::<std::path::PathBuf>::new());
+    let on_write = |p: &std::path::Path| wrote.borrow_mut().push(p.to_path_buf());
+    let e = save_with(&root, ID2, &md, None, &on_write).unwrap_err();
+    assert!(e.to_string().contains("front matter"), "{e}");
+    assert!(wrote.borrow().is_empty(), "a refused save wrote nothing");
+}
+
+#[test]
 fn bound_note_keeps_the_session_changes_list_it_trims_around() {
     let list = r#"<!-- writer:session-changes {"files":[{"path":"a.md","status":"modified","added":1,"removed":0}]} -->"#;
     let mut t = big_note(700);

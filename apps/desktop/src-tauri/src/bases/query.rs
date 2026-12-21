@@ -386,59 +386,64 @@ fn direct_property_name(e: &Expr) -> Option<String> {
     }
 }
 
-/// The note property an expression refers to, including directly wrapped references:
+/// Append every note property `e` refers to, including directly wrapped references:
 /// `note.<name>`, `note["<name>"]`, `file.properties.<name>`, member chains on a property
-/// (`note.created_at.date()`, `created_at.year`) and global calls such as `date(created_at)`.
-fn property_name(e: &Expr) -> Option<String> {
+/// (`note.created_at.date()`, `created_at.year`) and global calls such as `date(created_at)` or
+/// `if(true, created_at, null)`.
+fn property_names(e: &Expr, out: &mut Vec<String>) {
+    let mut push = |p: String| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
     match e {
         Expr::Ident(n) if !matches!(n.as_str(), "file" | "note" | "formula" | "this") => {
-            Some(n.clone())
+            push(n.clone());
         }
         Expr::Member(o, n) => {
             if matches!(&**o, Expr::Ident(ns) if ns == "note") || is_file_properties(o) {
-                return Some(n.clone());
-            }
-            let namespace = matches!(
-                &**o,
-                Expr::Ident(ns)
-                    if matches!(ns.as_str(), "file" | "note" | "formula" | "this" | "task")
-            );
-            if namespace {
-                None
+                push(n.clone());
             } else {
-                property_name(o)
+                let namespace = matches!(
+                    &**o,
+                    Expr::Ident(ns)
+                        if matches!(ns.as_str(), "file" | "note" | "formula" | "this" | "task")
+                );
+                if !namespace {
+                    property_names(o, out);
+                }
             }
         }
         Expr::Index(o, i) => match (&**o, &**i) {
-            (Expr::Ident(ns), Expr::Str(k)) if ns == "note" => Some(k.clone()),
-            (o, Expr::Str(k)) if is_file_properties(o) => Some(k.clone()),
+            (Expr::Ident(ns), Expr::Str(k)) if ns == "note" => push(k.clone()),
+            (o, Expr::Str(k)) if is_file_properties(o) => push(k.clone()),
             (o, Expr::Str(_)) => {
                 let namespace = matches!(
                     o,
                     Expr::Ident(ns)
                         if matches!(ns.as_str(), "file" | "note" | "formula" | "this" | "task")
                 );
-                if namespace {
-                    None
-                } else {
-                    property_name(o)
+                if !namespace {
+                    property_names(o, out);
                 }
             }
-            _ => None,
+            _ => {}
         },
         Expr::Call(callee, args) => match &**callee {
             Expr::Ident(n)
                 if !matches!(n.as_str(), "file" | "note" | "formula" | "this" | "task") =>
             {
-                args.first().and_then(property_name)
+                for arg in args {
+                    property_names(arg, out);
+                }
             }
             // Predicate methods test a value instead of reading it (`created_at.isType("date")`
             // is true for any stamped instant), so their result does not pin the property's value.
-            Expr::Member(_, m) if matches!(m.as_str(), "isType" | "isTruthy" | "isEmpty") => None,
-            Expr::Member(recv, _) => property_name(recv),
-            _ => None,
+            Expr::Member(_, m) if matches!(m.as_str(), "isType" | "isTruthy" | "isEmpty") => {}
+            Expr::Member(recv, _) => property_names(recv, out),
+            _ => {}
         },
-        _ => None,
+        _ => {}
     }
 }
 
@@ -486,11 +491,8 @@ pub fn equality_properties(filters: &[&Filter]) -> Vec<String> {
     for ast in conjunct_exprs(filters) {
         if let Expr::Binary(op, l, r) = &ast {
             if compare_op(*op) == Some(CompareOp::Eq) {
-                for p in [property_name(l), property_name(r)].into_iter().flatten() {
-                    if !out.contains(&p) {
-                        out.push(p);
-                    }
-                }
+                property_names(l, &mut out);
+                property_names(r, &mut out);
             }
         }
     }
