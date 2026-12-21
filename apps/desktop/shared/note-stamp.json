@@ -50,6 +50,34 @@
       "value": "2026-12-18T19:42:07",
       "kind": "datetime",
       "fits": true
+    },
+    {
+      "key": "created_at",
+      "value": "2026-12-01T10:00:00Z",
+      "kind": "datetime",
+      "rowKind": "text",
+      "fits": true
+    },
+    {
+      "key": "updated_at",
+      "value": "2026-12-18T20:42:07+01:00",
+      "kind": "datetime",
+      "rowKind": "text",
+      "fits": true
+    },
+    {
+      "key": "updated_at",
+      "value": "2026-12-18 19:42:07",
+      "kind": "datetime",
+      "rowKind": "datetime",
+      "fits": true
+    },
+    {
+      "key": "due",
+      "value": "2026-12-18T19:42:07Z",
+      "kind": "datetime",
+      "rowKind": "text",
+      "fits": true
     }
   ],
   "ownedRows": [

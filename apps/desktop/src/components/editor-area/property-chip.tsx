@@ -13,8 +13,9 @@ export const CHIP = `${CHIP_SHAPE} bg-[var(--surface-subtle)] text-[var(--text-p
 export const KEY_COLUMN = "w-[clamp(5rem,28%,10rem)] shrink-0";
 export const ROW =
   "group -mx-3 flex items-baseline gap-4 rounded-lg px-3 py-1 focus-within:bg-[var(--surface-subtle)]";
-/** The slot of a row's type control, left empty in a row that has none. */
-export const TYPE_SLOT = "-mr-2.5 flex w-5 shrink-0 self-center";
+/** The slot of a row's type control, left empty in a row that has none. It sits on the row's first
+ *  line, beside the key, whatever the number of lines the value takes (a list of pills that wraps). */
+export const TYPE_SLOT = "-mr-2.5 flex w-5 shrink-0 self-start";
 
 export function ChipRemove({ label, onRemove }: { label: string; onRemove: () => void }) {
   return (

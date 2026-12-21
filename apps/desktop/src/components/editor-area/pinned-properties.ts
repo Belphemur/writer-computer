@@ -58,8 +58,10 @@ export function orderRows(
   return [...owned, ...pinned, ...rest.filter((r) => !pinned.includes(r))];
 }
 
-function itemText(item: string): string {
-  return isWikiLink(item) ? wikilinkLabel(item) : item;
+/** A list item as a chip shows it: a link as its title, a stored date in the display format,
+ *  anything else as written (`formatStoredDate` returns what is not a date unchanged). */
+function itemText(item: string, format: DateFormatOptions): string {
+  return isWikiLink(item) ? wikilinkLabel(item) : formatStoredDate(item, format);
 }
 
 /** The chip's text for a row, formatted as the panel shows it (dates in the configured format,
@@ -70,7 +72,7 @@ export function chipText(row: PropertyRow, format: DateFormatOptions = {}): stri
   if (isStampRow(row)) return formatStoredDate(String(row.value), format);
   switch (row.kind) {
     case "list": {
-      const items = row.items.filter((i) => i !== "").map((i) => itemText(i));
+      const items = row.items.filter((i) => i !== "").map((i) => itemText(i, format));
       if (items.length === 0) return null;
       const more = items.length - LIST_ITEMS;
       return items.slice(0, LIST_ITEMS).join(", ") + (more > 0 ? ` +${more}` : "");
@@ -83,7 +85,7 @@ export function chipText(row: PropertyRow, format: DateFormatOptions = {}): stri
     case "checkbox":
       return row.value === true ? "Yes" : "No";
     case "link":
-      return itemText(String(row.value ?? "")) || null;
+      return itemText(String(row.value ?? ""), format) || null;
     case "text":
     case "url":
     case "number":

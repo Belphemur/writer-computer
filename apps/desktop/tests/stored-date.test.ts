@@ -226,6 +226,40 @@ describe("formatStoredDate: one absolute formatter for a stored date", () => {
   });
 });
 
+describe("formatStoredDate: a date alone has no time part", () => {
+  const custom = (value: string, pattern: string) =>
+    formatStoredDate(value, { dateFormat: "custom", pattern, now: NOW, timeZone: NY });
+  it("drops the time tokens and their separator at the end of a pattern", () => {
+    expect(custom("2020-09-15", "DD/MM/YYYY HH:mm")).toBe("15/09/2020");
+    expect(custom("2020-09-15", "YYYY-MM-DD[T]HH:mm:ss.SSS")).toBe("2020-09-15");
+    expect(custom("2020-09-15", "dddd, MMMM Do YYYY [at] h:mm A")).toBe(
+      "Tuesday, September 15th 2020",
+    );
+  });
+  it("drops them at the start, and keeps one separator in the middle", () => {
+    expect(custom("2020-09-15", "HH:mm - DD/MM")).toBe("15/09");
+    expect(custom("2020-09-15", "DD HH:mm YYYY")).toBe("15 2020");
+    expect(custom("2020-09-15", "YYYY [|] hh:mm a [|] MM")).toBe("2020 | 09");
+  });
+  it("counts the zone and the epoch as the time of a clock", () => {
+    expect(custom("2020-09-15", "DD/MM/YYYY Z")).toBe("15/09/2020");
+    expect(custom("2020-09-15", "YYYY-MM-DD x")).toBe("2020-09-15");
+  });
+  it("leaves bracketed and escaped letters alone, and a pattern with no time", () => {
+    expect(custom("2020-09-15", "DD [HH] MM")).toBe("15 HH 09");
+    expect(custom("2020-09-15", "\\H DD")).toBe("H 15");
+    expect(custom("2020-09-15", "[on] YYYY")).toBe("on 2020");
+  });
+  it("shows the date as written when no date token is left", () => {
+    expect(custom("2020-09-15", "HH:mm")).toBe("2020-09-15");
+    expect(custom("2020-09-15", "[time]")).toBe("2020-09-15");
+  });
+  it("keeps the whole pattern for a value that has a time, converted as before", () => {
+    expect(custom("2020-09-15T19:42:07Z", "DD/MM/YYYY HH:mm")).toBe("15/09/2020 15:42");
+    expect(custom("2020-09-15T19:42:07Z", "HH:mm - DD/MM Z")).toBe("15:42 - 15/09 -04:00");
+  });
+});
+
 describe("formatStoredDateFull: the long form for a tooltip", () => {
   const full = (value: string, o: object = {}) =>
     formatStoredDateFull(value, { locale: "en-US", timeZone: NY, ...o });
@@ -274,6 +308,21 @@ describe("storedToInputValue: the value of a native date input", () => {
     expect(storedToInputValue("2026-12-18T23:30:00Z", "date", "Asia/Tokyo")).toBe("2026-12-19");
     // a zone-less time and a date are already local
     expect(storedToInputValue("2026-12-18T02:30:00", "date", NY)).toBe("2026-12-18");
+  });
+
+  it("adds the seconds when asked, for the two callers of the one helper", () => {
+    // the Bases cell editor asks for none, the panel's date editor keeps the seconds a value has
+    const cases: [string, "date" | "datetime", string | undefined, string, string][] = [
+      ["2026-12-18T09:30:15", "datetime", undefined, "2026-12-18T09:30", "2026-12-18T09:30:15"],
+      ["2026-12-18 09:30:07", "datetime", undefined, "2026-12-18T09:30", "2026-12-18T09:30:07"],
+      ["2026-12-18T09:30", "datetime", undefined, "2026-12-18T09:30", "2026-12-18T09:30:00"],
+      ["2026-12-18T19:42:07Z", "datetime", NY, "2026-12-18T14:42", "2026-12-18T14:42:07"],
+      ["2026-12-18", "date", undefined, "2026-12-18", "2026-12-18"],
+    ];
+    for (const [value, kind, zone, plain, withSeconds] of cases) {
+      expect(storedToInputValue(value, kind, zone), value).toBe(plain);
+      expect(storedToInputValue(value, kind, zone, { seconds: true }), value).toBe(withSeconds);
+    }
   });
 
   it("is null for a date alone asked as a datetime and for what is not a date", () => {

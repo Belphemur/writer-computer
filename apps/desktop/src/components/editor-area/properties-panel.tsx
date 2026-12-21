@@ -39,7 +39,14 @@ import { usePropertyTypesStore } from "@/stores/property-types-store";
 import { AddPropertyRow } from "./add-property-row";
 import { BodyTags } from "./body-tags";
 import { OwnedTypeMark, PropertyTypeControl } from "./property-type-control";
-import { Chevron, KEY_COLUMN, PinRowButton, RemoveRowButton, ROW } from "./property-chip";
+import {
+  Chevron,
+  KEY_COLUMN,
+  PinRowButton,
+  RemoveRowButton,
+  ROW,
+  TYPE_SLOT,
+} from "./property-chip";
 import { isOwnedRow, isStampKey } from "@/lib/note-timestamps";
 import { useNoteTimestampsKept } from "@/hooks/use-note-timestamps-kept";
 import { PinnedChips } from "./pinned-chips";
@@ -253,7 +260,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                   const owned = isOwnedRow(row, kept);
                   return (
                     <li key={row.key} className={ROW}>
-                      <span className="-mr-2.5 flex self-center">
+                      <span className={TYPE_SLOT}>
                         {owned ? (
                           <OwnedTypeMark name={row.key} />
                         ) : (
@@ -285,7 +292,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                           ) : undefined
                         }
                       />
-                      {!fits && (
+                      {!fits && !owned && (
                         <span
                           role="status"
                           className="shrink-0 self-center text-[12px] leading-[1.3] text-[var(--warning)]"

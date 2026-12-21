@@ -38,6 +38,9 @@ interface Options {
   content: TooltipContent;
   /** Show even when the label is not truncated (a narrow pinned tab, a save error). */
   always?: boolean;
+  /** The element the tooltip anchors to, when the caller keeps a ref to it already (it is on
+   *  `triggerProps.ref` either way). The hovered element's own box, never a wider parent's. */
+  anchorRef?: RefObject<HTMLElement | null>;
 }
 
 /**
@@ -46,9 +49,10 @@ interface Options {
  * portalled to the popup layer, so a strip's `overflow: clip` never cuts it. State is local to
  * the hovered element: no other tab re-renders.
  */
-export function useHoverTooltip({ labelRef, content, always = false }: Options) {
+export function useHoverTooltip({ labelRef, content, always = false, anchorRef: given }: Options) {
   const [open, setOpen] = useState(false);
-  const anchorRef = useRef<HTMLElement | null>(null);
+  const own = useRef<HTMLElement | null>(null);
+  const anchorRef = given ?? own;
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const id = useId();
   const latest = useRef({ always });
