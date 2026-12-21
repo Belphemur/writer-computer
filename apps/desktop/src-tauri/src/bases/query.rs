@@ -388,8 +388,9 @@ fn direct_property_name(e: &Expr) -> Option<String> {
 
 /// Append every note property `e` refers to, including directly wrapped references:
 /// `note.<name>`, `note["<name>"]`, `file.properties.<name>`, member chains on a property
-/// (`note.created_at.date()`, `created_at.year`) and global calls such as `date(created_at)` or
-/// `if(true, created_at, null)`.
+/// (`note.created_at.date()`, `created_at.year`), global calls such as `date(created_at)` or
+/// `if(true, created_at, null)`, method-call arguments (`[date(...)].contains(created_at)`) and
+/// value arithmetic (`created_at + "1d"`).
 fn property_names(e: &Expr, out: &mut Vec<String>) {
     let mut push = |p: String| {
         if !out.contains(&p) {
@@ -417,7 +418,7 @@ fn property_names(e: &Expr, out: &mut Vec<String>) {
         Expr::Index(o, i) => match (&**o, &**i) {
             (Expr::Ident(ns), Expr::Str(k)) if ns == "note" => push(k.clone()),
             (o, Expr::Str(k)) if is_file_properties(o) => push(k.clone()),
-            (o, Expr::Str(_)) => {
+            (o, _) => {
                 let namespace = matches!(
                     o,
                     Expr::Ident(ns)
@@ -426,8 +427,8 @@ fn property_names(e: &Expr, out: &mut Vec<String>) {
                 if !namespace {
                     property_names(o, out);
                 }
+                property_names(i, out);
             }
-            _ => {}
         },
         Expr::Call(callee, args) => match &**callee {
             Expr::Ident(n)
@@ -440,9 +441,24 @@ fn property_names(e: &Expr, out: &mut Vec<String>) {
             // Predicate methods test a value instead of reading it (`created_at.isType("date")`
             // is true for any stamped instant), so their result does not pin the property's value.
             Expr::Member(_, m) if matches!(m.as_str(), "isType" | "isTruthy" | "isEmpty") => {}
-            Expr::Member(recv, _) => property_names(recv, out),
-            _ => {}
+            Expr::Member(recv, _) => {
+                property_names(recv, out);
+                for arg in args {
+                    property_names(arg, out);
+                }
+            }
+            other => property_names(other, out),
         },
+        Expr::List(items) => {
+            for item in items {
+                property_names(item, out);
+            }
+        }
+        Expr::Unary(_, v) => property_names(v, out),
+        Expr::Binary(_, l, r) => {
+            property_names(l, out);
+            property_names(r, out);
+        }
         _ => {}
     }
 }
@@ -483,18 +499,54 @@ fn compare_op(op: BinaryOp) -> Option<CompareOp> {
     })
 }
 
-/// Properties compared equal in the AND-conjuncts of `filters` (either side, whatever the other
-/// side is—a literal, `date(...)`—including what `pushdown_hint` does not push down): what
-/// `base:create` refuses when Writer owns the key and would overwrite it at creation.
-pub fn equality_properties(filters: &[&Filter]) -> Vec<String> {
-    let mut out = Vec::new();
-    for ast in conjunct_exprs(filters) {
-        if let Expr::Binary(op, l, r) = &ast {
-            if compare_op(*op) == Some(CompareOp::Eq) {
-                property_names(l, &mut out);
-                property_names(r, &mut out);
+fn equality_expr_properties(e: &Expr, out: &mut Vec<String>) {
+    if let Expr::Binary(BinaryOp::Eq, l, r) = e {
+        property_names(l, out);
+        property_names(r, out);
+    }
+    match e {
+        Expr::List(items) => items.iter().for_each(|x| equality_expr_properties(x, out)),
+        Expr::Member(o, _) => equality_expr_properties(o, out),
+        Expr::Index(o, i) => {
+            equality_expr_properties(o, out);
+            equality_expr_properties(i, out);
+        }
+        Expr::Call(c, args) => {
+            equality_expr_properties(c, out);
+            args.iter().for_each(|a| equality_expr_properties(a, out));
+        }
+        Expr::Unary(_, v) => equality_expr_properties(v, out),
+        Expr::Binary(_, l, r) => {
+            equality_expr_properties(l, out);
+            equality_expr_properties(r, out);
+        }
+        _ => {}
+    }
+}
+
+fn equality_filter_properties(f: &Filter, out: &mut Vec<String>) {
+    match f {
+        Filter::Expr(src) => {
+            if let Ok(ast) = parser::parse(src) {
+                equality_expr_properties(&ast, out);
             }
         }
+        Filter::And(v) | Filter::Or(v) | Filter::Not(v) => {
+            for child in v {
+                equality_filter_properties(child, out);
+            }
+        }
+    }
+}
+
+/// Properties compared equal anywhere in `filters` (either side, whatever the other side is—a
+/// literal, `date(...)`, arithmetic or a method-call argument—inside `and`/`or`/`not` groups
+/// included): what `base:create` refuses when Writer owns the key and would overwrite it at
+/// creation. (`conjunct_exprs` keeps its AND-only scope for `pushdown_hint`.)
+pub fn equality_properties(filters: &[&Filter]) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in filters {
+        equality_filter_properties(f, &mut out);
     }
     out
 }

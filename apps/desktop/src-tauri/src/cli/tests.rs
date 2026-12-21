@@ -1786,6 +1786,14 @@ fn base_create_refuses_an_equality_filter_on_a_kept_timestamp_key() {
             "file.properties.updated_at == \"2026-01-01T00:00:00Z\"",
         ),
         ("MethodReadsValue", "created_at.toString() == \"x\""),
+        (
+            "MethodArgument",
+            "'[date(\"2000-01-01\")].contains(created_at) == true'",
+        ),
+        (
+            "Arithmetic",
+            "date(created_at + \"1d\") == date(\"2000-01-01\")",
+        ),
     ] {
         let base =
             format!("filters:\n  and:\n    - {filter}\nviews:\n  - type: table\n    name: T\n");
@@ -1796,6 +1804,20 @@ fn base_create_refuses_an_equality_filter_on_a_kept_timestamp_key() {
     }
     assert!(!t.exists("Inbox/Denied.md"));
     assert!(!t.exists("Denied.md"));
+    // equality inside an `or`/`not` group is refused too (only `pushdown_hint` skips those groups)
+    for (name, group) in [
+        ("OrGroup", "or:\n    - created_at == date(\"2024-01-01\")"),
+        (
+            "NotGroup",
+            "not:\n    - updated_at == \"2026-01-01T00:00:00Z\"",
+        ),
+    ] {
+        let base = format!("filters:\n  {group}\nviews:\n  - type: table\n    name: T\n");
+        t.write(&format!("{name}.base"), &base);
+        let o = t.run(&["base:create", &format!("file={name}"), "name=Denied"]);
+        assert_eq!(o.code, 1, "{name}: {}", o.stderr);
+        assert!(o.stderr.contains("Writer keeps"), "{name}: {}", o.stderr);
+    }
     // A type predicate reads the stamp's type, not its instant: the created date satisfies it.
     t.write(
         "Typed.base",
