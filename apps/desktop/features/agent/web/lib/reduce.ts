@@ -349,9 +349,22 @@ function hasOpenQuestion(chat: Chat): boolean {
   );
 }
 
-/** The error of an answer that could not be saved ends with its card (`ChatError.answering`). */
-const withoutAnswerError = (chat: Chat): Chat =>
-  chat.error?.answering ? { ...chat, error: null } : chat;
+/** The error of an answer that could not be saved ends with its card (`ChatError.answering`): when
+ *  `requestId` resolves, or with no id (the turn ended) whichever card it was. */
+const withoutAnswerError = (chat: Chat, requestId?: string): Chat =>
+  chat.error?.answering && (requestId === undefined || chat.error.answering === requestId)
+    ? { ...chat, error: null }
+    : chat;
+
+/** A permission or question card with this request id is still open in the chat. */
+export const isRequestOpen = (chat: Chat, requestId: string): boolean =>
+  chat.pendingPermissions.some((p) => p.requestId === requestId) ||
+  chat.turns.some((t) =>
+    t.blocks.some(
+      (b) =>
+        b.kind === "tool" && b.question?.status === "pending" && b.question.requestId === requestId,
+    ),
+  );
 
 function afterPermissionChange(chat: Chat, pending: PermissionView[]): Chat {
   let state: AgentSessionState = chat.state;
@@ -682,7 +695,10 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
                   : "interrupted",
         }));
       }
-      return withoutAnswerError(afterPermissionChange(next, removePending(next, event.requestId)));
+      return withoutAnswerError(
+        afterPermissionChange(next, removePending(next, event.requestId)),
+        event.requestId,
+      );
     }
 
     case "secret-request":
@@ -777,7 +793,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
     }
 
     case "question-resolved": {
-      if (!event.toolCallId) return withoutAnswerError(chat);
+      if (!event.toolCallId) return withoutAnswerError(chat, event.requestId);
       const next = patchTool(chat, event.toolCallId, (b) =>
         b.question
           ? {
@@ -792,7 +808,10 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
             }
           : b,
       );
-      return withoutAnswerError(afterPermissionChange(next, chat.pendingPermissions));
+      return withoutAnswerError(
+        afterPermissionChange(next, chat.pendingPermissions),
+        event.requestId,
+      );
     }
 
     case "usage": {

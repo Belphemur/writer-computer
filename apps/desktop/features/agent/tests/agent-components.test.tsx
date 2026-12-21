@@ -290,6 +290,33 @@ describe("AgentPane", () => {
       expect(chat().pendingPermissions[0]?.tool).not.toBe("Write");
     });
 
+    it("Cmd+Shift+Enter on a card that cannot save Always allow does nothing", async () => {
+      await running();
+      const tooLong = {
+        type: "addRules" as const,
+        behavior: "allow" as const,
+        destination: "localSettings" as const,
+        proposal: "exact" as const,
+        rules: [{ toolName: "Bash", ruleContent: "x".repeat(1500) }],
+      };
+      act(() =>
+        useAgentStore.setState((s) => {
+          const c = s.chats[s.activeChatId!]!;
+          const pending = c.pendingPermissions.map((p) => ({ ...p, suggestions: [tooLong] }));
+          return { chats: { ...s.chats, [c.chatId]: { ...c, pendingPermissions: pending } } };
+        }),
+      );
+      const permission = vi.spyOn(mock, "permission");
+      key($("[data-agent-composer]")!, "Enter", { metaKey: true, shiftKey: true });
+      await flush(10);
+      expect(permission).not.toHaveBeenCalled();
+      expect(chat().pendingPermissions).toHaveLength(1);
+      // Cmd+Enter still allows once
+      key($("[data-agent-composer]")!, "Enter", { metaKey: true });
+      await flush(10);
+      expect(permission).toHaveBeenCalledTimes(1);
+    });
+
     it("is a plain send while idle, and the send button's tooltip names the shortcut", async () => {
       await openPane();
       type(null, "hello");
@@ -507,7 +534,7 @@ describe("ErrorCard Retry", () => {
       kind: "unknown",
       message: "Too long to save",
       retryable: !answering,
-      ...(answering ? { answering: true as const } : {}),
+      ...(answering ? { answering: "r1" } : {}),
       at: 0,
     },
   });
@@ -528,14 +555,30 @@ describe("ErrorCard Retry", () => {
       },
     } as typeof mock);
     useAgentStore.setState({ activeChatId: "c" });
-    useAgentStore.setState({ chats: { c: createChat("c") } });
+    const open = (ids: string[]): Chat => ({
+      ...createChat("c"),
+      pendingPermissions: ids.map((id) => ({ ...REQ, requestId: id })),
+    });
+    useAgentStore.setState({ chats: { c: open(["r1", "r2"]) } });
     await useAgentStore.getState().decidePermission("r1", "allow", "project");
     const refused = useAgentStore.getState().chats.c!.error!;
-    expect(refused).toMatchObject({ message: "Too long to always allow", answering: true });
+    expect(refused).toMatchObject({ message: "Too long to always allow", answering: "r1" });
     expect(refused.retryable).toBe(false);
+    expect(refused.answering).toBe("r1");
+    // another card resolving does not take the failed card's explanation away
+    const other1 = reduceEvent(
+      { ...open(["r1", "r2"]), error: refused },
+      { type: "permission-resolved", requestId: "r2", resolution: "allowed" } as AgentEvent,
+      1,
+    );
+    expect(other1.error).toEqual(refused);
+    // a rejection that arrives after its card is gone leaves nothing behind
+    useAgentStore.setState({ chats: { c: open(["r2"]) } });
+    await useAgentStore.getState().decidePermission("r1", "allow", "project");
+    expect(useAgentStore.getState().chats.c!.error).toBeNull();
     // the card resolves (answered again, or by the turn): the error is gone
     const resolved = reduceEvent(
-      { ...createChat("c"), error: refused },
+      { ...open(["r1"]), error: refused },
       { type: "permission-resolved", requestId: "r1", resolution: "allowed" } as AgentEvent,
       1,
     );
@@ -554,8 +597,7 @@ describe("ErrorCard Retry", () => {
     );
     expect(finished.error).toBeNull();
     // an ordinary error stays
-    const other = { ...refused, retryable: true, answering: undefined };
-    delete other.answering;
+    const { answering: _answering, ...other } = { ...refused, retryable: true };
     expect(
       reduceEvent(
         { ...createChat("c"), error: other },

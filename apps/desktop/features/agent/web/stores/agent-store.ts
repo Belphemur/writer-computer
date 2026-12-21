@@ -45,6 +45,7 @@ import {
   failSend,
   canStop,
   isBusy,
+  isRequestOpen,
   isComposerDisabled,
   markCancelling,
   reduceEvents,
@@ -1153,6 +1154,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
    *  already resolved elsewhere (cancelled by the CLI): the event clears the card, the error is
    *  shown. */
   async function answerOpenRequest(
+    requestId: string,
     call: (client: AgentClient, chatId: ChatId) => Promise<void>,
   ): Promise<void> {
     const chatId = get().activeChatId;
@@ -1162,15 +1164,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
       await call(client, chatId);
     } catch (e) {
       const { message: m } = classifyStartError(e);
+      // a card that closed meanwhile (resolved elsewhere) has nothing left to explain
       set((s) =>
-        s.chats[chatId]
+        s.chats[chatId] && isRequestOpen(s.chats[chatId]!, requestId)
           ? withChat(s, chatId, {
               ...s.chats[chatId]!,
               error: {
                 kind: "unknown",
                 message: m,
                 retryable: false,
-                answering: true,
+                answering: requestId,
                 at: Date.now(),
               },
             })
@@ -1889,7 +1892,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       }
     },
     decidePermission: async (requestId, decision, persist, message, rules) => {
-      await answerOpenRequest((client, chatId) =>
+      await answerOpenRequest(requestId, (client, chatId) =>
         client.permission({ chatId, requestId, decision, persist, message, rules }),
       );
     },
@@ -1913,7 +1916,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     revokeChatAllow: async (allowId) =>
       onActiveChat((client, chatId) => client.revokeChatAllow({ chatId, allowId })),
     answerQuestion: async (requestId, answers) => {
-      await answerOpenRequest((client, chatId) =>
+      await answerOpenRequest(requestId, (client, chatId) =>
         client.answerQuestion({ chatId, requestId, answers }),
       );
     },

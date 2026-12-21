@@ -1692,7 +1692,7 @@ fn a_refused_always_allow_says_why_and_the_keychain_only_when_it_was_the_keychai
     // every refusal of the table says itself on the card
     let mut cases: Vec<(String, String)> = Refusal::ALL
         .iter()
-        .map(|r| (r.sentence(), r.sentence()))
+        .map(|r| (r.error(), r.sentence()))
         .collect();
     cases.extend([
         (
