@@ -141,7 +141,7 @@ mod dataview;
 #[path = "../../../features/excalidraw/rust/mod.rs"]
 mod excalidraw;
 #[path = "../../../features/git/rust/mod.rs"]
-mod git;
+pub(crate) mod git;
 #[path = "../../../features/graph/rust/mod.rs"]
 mod graph;
 #[path = "../../../features/heading-colors/rust/mod.rs"]

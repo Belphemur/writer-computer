@@ -135,9 +135,11 @@ fn place(root: &Path, rel: &str) -> Result<vault_ops::Confined> {
     vault_ops::confine_with(root, rel, super::sync::PROTECTED).map_err(io)
 }
 
-/// Writes `bytes` at `rel` through the one atomic write.
+/// Writes `bytes` at `rel` through the one atomic write (`Mechanical`).
 fn put(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
-    vault_ops::write_bytes_creating(&place(root, rel)?.abs, bytes).map_err(io)
+    let at = place(root, rel)?;
+    // a merge result is not an edit of the note: its exemption is recorded first
+    vault_ops::write_bytes_mechanical(root, &at.rel, &at.abs, bytes, true).map_err(io)
 }
 
 fn remove(root: &Path, rel: &str) -> Result<()> {
@@ -380,3 +382,28 @@ pub fn take(
 #[cfg(test)]
 #[path = "resolve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod exempt_tests {
+    use super::*;
+
+    #[test]
+    fn a_merge_result_leaves_an_exemption_so_it_is_never_stamped_as_an_outside_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".writer")).unwrap();
+        std::fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        crate::note_stamp::forget_switch(&root);
+        let db = crate::index::exempt::testing::recording_db(dir.path());
+        put(&root, "Notes/Merged.md", b"---\ntitle: M\n---\nMerged\n").unwrap();
+        assert_eq!(
+            crate::index::exempt::testing::recorded(&db),
+            vec!["Notes/Merged.md".to_string()]
+        );
+        crate::index::exempt::use_test_db(None);
+    }
+}

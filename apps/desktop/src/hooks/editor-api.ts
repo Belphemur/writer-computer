@@ -38,8 +38,13 @@ export function closeActiveTab() {
   if (activeTabId) closeTab(activeTabId);
 }
 
-export function markSaved(path: string, diskContent: string, hasNewerChanges?: boolean) {
-  useEditorStore.getState().markSaved(path, diskContent, hasNewerChanges);
+export function markSaved(
+  path: string,
+  diskContent: string,
+  hasNewerChanges?: boolean,
+  stamped?: boolean,
+) {
+  useEditorStore.getState().markSaved(path, diskContent, hasNewerChanges, stamped);
 }
 
 export function updateContent(path: string, content: string) {

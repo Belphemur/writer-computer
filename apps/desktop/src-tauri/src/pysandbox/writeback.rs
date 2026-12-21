@@ -2053,11 +2053,11 @@ mod tests {
         );
     }
 
-    /// A stamped note in a project skill's data folder is checked and accounted at its stamped
-    /// size: one exactly at the file limit is refused rather than written over it.
+    /// A note in a project skill's data folder is never stamped (a `.agents` folder holds no notes
+    /// of the vault's own), so one exactly at the file limit is written as the script left it.
     #[cfg(unix)]
     #[test]
-    fn a_stamped_skill_data_note_cannot_go_over_the_file_limit() {
+    fn a_skill_data_note_is_not_stamped_so_the_file_limit_judges_the_scripts_bytes() {
         use super::super::skill::{real_identity, LinkedSkills};
         let v = vault();
         let skill = v.root.join("Projects/p/.agents/skills/s");
@@ -2097,22 +2097,19 @@ mod tests {
                 identity: Some(&id),
             }),
         );
-        assert!(
-            r.refused
-                .iter()
-                .any(|(p, why)| p == rel && *why == super::super::skill::over_file_limit()),
-            "{}",
-            r.render()
+        assert!(r.refused.is_empty(), "{}", r.render());
+        // written byte for byte, no stamp added to it
+        assert_eq!(
+            fs::read(refs.join("big.md")).unwrap(),
+            "x".repeat(crate::skills_store::MAX_FILE_BYTES).into_bytes()
         );
-        assert_eq!(fs::read_to_string(refs.join("big.md")).unwrap(), "old");
-        assert!(r.written.is_empty(), "{}", r.render());
     }
 
-    /// A same-size note edit that the stamp grows past the skill's total cap is refused: the
-    /// skill-wide account reads the stamped size (`Ready.after`), not the staged one.
+    /// A same-size note edit in a skill's data folder is accounted at the script's own size: no
+    /// stamp grows it past the skill's total cap.
     #[cfg(unix)]
     #[test]
-    fn a_stamped_skill_data_note_is_counted_at_its_stamped_size() {
+    fn a_skill_data_note_is_not_stamped_so_the_total_counts_the_scripts_bytes() {
         use super::super::skill::{real_identity, LinkedSkills};
         let v = vault();
         let skill = v.root.join("Projects/p/.agents/skills/s");
@@ -2151,15 +2148,8 @@ mod tests {
                 identity: Some(&id),
             }),
         );
-        assert!(
-            r.refused
-                .iter()
-                .any(|(p, why)| p == note_rel && why.contains("MiB")),
-            "{}",
-            r.render()
-        );
-        assert_eq!(fs::read_to_string(refs.join("a.md")).unwrap(), "body");
-        assert!(r.written.is_empty(), "{}", r.render());
+        assert!(r.refused.is_empty(), "{}", r.render());
+        assert_eq!(fs::read_to_string(refs.join("a.md")).unwrap(), "more");
     }
 
     /// The vault-wide size cap is judged again on the stamped bytes: a note whose stamped text

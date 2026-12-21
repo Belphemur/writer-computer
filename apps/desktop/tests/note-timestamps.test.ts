@@ -1,7 +1,14 @@
 import { describe, expect, test } from "vite-plus/test";
 import stamp from "@shared/note-stamp.json";
 import type { PropertyRow } from "../src/lib/frontmatter-properties";
-import { adoptStamp, isStampRow } from "../src/lib/note-timestamps";
+import {
+  adoptStamp,
+  isEligibleNote,
+  isOwnedRow,
+  isStampOnlyChange,
+  isStampRow,
+  NOTE_TIMESTAMPS_SETTING,
+} from "../src/lib/note-timestamps";
 
 const written = (fm: string, body = "Body\n") => `---\n${fm}\n---\n${body}`;
 
@@ -70,6 +77,59 @@ describe("the rows Writer keeps", () => {
     for (const c of stamp.ownedRows as { key: string; value: unknown; owned: boolean }[]) {
       const row = { key: c.key, value: c.value, kind: "text" } as unknown as PropertyRow;
       expect(isStampRow(row), JSON.stringify(c)).toBe(c.owned);
+      // read-only only while the vault keeps the keys
+      expect(isOwnedRow(row, true), JSON.stringify(c)).toBe(c.owned);
+      expect(isOwnedRow(row, false), JSON.stringify(c)).toBe(false);
     }
+  });
+
+  test("the switch is the schema's vault setting", () => {
+    expect(NOTE_TIMESTAMPS_SETTING).toBe("workspace.note-timestamps");
+  });
+});
+
+describe("a change of the two keys only", () => {
+  const base = "---\ntitle: T\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+  test("is told from a change of anything else", () => {
+    expect(
+      isStampOnlyChange(base, base.replace("2026-12-10T09:00:00Z", "2026-12-18T19:42:07Z")),
+    ).toBe(true);
+    // a block created for a note that had none, a key added
+    expect(isStampOnlyChange("Body\n", "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n")).toBe(
+      true,
+    );
+    expect(isStampOnlyChange(base, base.replace("title: T", "title: U"))).toBe(false);
+    expect(isStampOnlyChange(base, base.replace("Body", "More"))).toBe(false);
+    // the same text is no change
+    expect(isStampOnlyChange(base, base)).toBe(false);
+  });
+
+  // the pairs Rust's `stamp_hash` is tested against (`note_stamp::tests`): LF, CRLF, a BOM, no
+  // front matter, a block the stamp creates, a body or another key changed beside it
+  test.each(stamp.stampOnly)("reads $before -> $after as stampOnly=$stampOnly", (v) => {
+    expect(isStampOnlyChange(v.before, v.after)).toBe(v.stampOnly);
+  });
+});
+
+describe("a change of line ends or a BOM is another program's edit, never a stamp", () => {
+  const lf = "---\ntitle: T\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+  test.each([
+    ["LF to CRLF", lf, lf.replace(/\n/g, "\r\n")],
+    ["CRLF to LF", lf.replace(/\n/g, "\r\n"), lf],
+    ["a BOM added", lf, `\uFEFF${lf}`],
+    ["a BOM removed", `\uFEFF${lf}`, lf],
+    [
+      "a stamp and the line ends together",
+      lf,
+      lf.replace("2026-12-10", "2026-12-18").replace(/\n/g, "\r\n"),
+    ],
+  ])("%s", (_name, before, after) => {
+    expect(isStampOnlyChange(before, after)).toBe(false);
+  });
+});
+
+describe("which notes carry the keys", () => {
+  test.each(stamp.eligibility)("$path: $eligible", (v) => {
+    expect(isEligibleNote(v.path)).toBe(v.eligible);
   });
 });

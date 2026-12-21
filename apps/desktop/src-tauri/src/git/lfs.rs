@@ -286,6 +286,35 @@ pub fn materialize(common: &Path, target: &Path, p: &Pointer) -> io::Result<bool
     result.map(|()| true)
 }
 
+/// The largest object [`materialize_note`] reads to record an exemption (a note is text).
+const NOTE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// [`materialize`] for the vault file `rel` of `root` that a sync or a restore writes: where it
+/// is a note of a vault that keeps the two keys, the write holds the note-write lock and the
+/// object's text is recorded as Writer's own write first (`vault_ops::exempt_note`), as for any
+/// mechanical write, so a large Markdown note is never stamped as an outside edit.
+pub fn materialize_note(
+    root: &Path,
+    rel: &str,
+    common: &Path,
+    target: &Path,
+    p: &Pointer,
+) -> io::Result<bool> {
+    let _held = crate::vault_ops::hold_note_writes(root);
+    let text = (p.size <= NOTE_MAX_BYTES && crate::note_stamp::eligible(rel))
+        .then(|| read_object(common, p))
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    if let Some(text) = &text {
+        crate::vault_ops::exempt_note(root, rel, text);
+    }
+    let done = materialize(common, target, p);
+    if let (Some(text), Ok(false) | Err(_)) = (&text, &done) {
+        crate::index::exempt::forget(root, rel, text);
+    }
+    done
+}
+
 // ---- `.gitattributes` ----------------------------------------------------------------------------
 
 /// A path as a `.gitattributes` pattern that matches exactly that file: anchored at the vault
@@ -534,5 +563,35 @@ mod tests {
             assert!(!pat.contains('\n') && !pat.contains('\r'), "{pat:?}");
             assert_eq!(path_of_pattern(&pat).as_deref(), Some(rel));
         }
+    }
+
+    #[test]
+    fn a_large_note_a_sync_or_restore_materializes_leaves_an_exemption() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".writer")).unwrap();
+        std::fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        crate::note_stamp::forget_switch(&root);
+        let data = tempfile::tempdir().unwrap();
+        let db = crate::index::exempt::testing::recording_db(data.path());
+        std::fs::write(root.join("big.md"), "---\ntitle: Big\n---\nBody\n").unwrap();
+        let p = store_file(&root, &root.join("big.md")).unwrap();
+        std::fs::write(root.join("big.md"), "changed").unwrap();
+        assert!(materialize_note(&root, "big.md", &root, &root.join("big.md"), &p).unwrap());
+        assert_eq!(
+            crate::index::exempt::testing::recorded(&db),
+            vec!["big.md".to_string()]
+        );
+        // not a note: no entry
+        std::fs::write(root.join("big.bin"), b"0123456789").unwrap();
+        let q = store_file(&root, &root.join("big.bin")).unwrap();
+        assert!(materialize_note(&root, "big.bin", &root, &root.join("big.bin"), &q).unwrap());
+        assert_eq!(crate::index::exempt::testing::recorded(&db).len(), 1);
+        crate::index::exempt::use_test_db(None);
     }
 }

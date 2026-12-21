@@ -7,7 +7,8 @@ import { emitFileChanged, type FileChangeKind } from "@/lib/features/workspace-e
 import * as editorApi from "./editor-api";
 import * as tauri from "@/lib/tauri";
 import { claimsExternalChange } from "@/lib/external-changes";
-import { cancelSave, isSaveInFlight } from "@/lib/save";
+import { cancelSave, holdSaves, isSaveInFlight } from "@/lib/save";
+import { isStampOnlyChange } from "@/lib/note-timestamps";
 import { isWorkspaceEventCurrent, type WorkspaceIdentity } from "@/lib/workspace-events";
 import { getWorkspaceEventIdentity } from "./workspace-api";
 import type { WriteResult } from "@/types/fs";
@@ -33,6 +34,51 @@ function featureEventKind(kind: FileChangePayload["kind"] | undefined): FileChan
   return "create";
 }
 
+/** Paths whose file is being read for an outside change: `true` when another event came meanwhile
+ *  (read once more afterwards, so two reads never settle out of order). */
+const reading = new Map<string, boolean>();
+
+/**
+ * Reads `path` after a change by another program and brings the buffer to it. Saves of the path
+ * are held for the read, so a throttled save cannot overwrite the outside edit before it is
+ * classified: a stamp-only change (Writer's stamper) is taken in place and the pending save stands
+ * (no reload, no lost typing); anything else cancels the pending save and reloads. `diskAtEvent`
+ * is what the buffer believed the disk held when the event came: a save that landed meanwhile
+ * changes it, and this read is then of the file before that save.
+ */
+function readOutsideChange(path: string, diskAtEvent: string) {
+  if (reading.has(path)) {
+    reading.set(path, true);
+    return;
+  }
+  reading.set(path, false);
+  const release = holdSaves(path);
+  void tauri
+    .readFile(path)
+    .then((content) => {
+      const latest = editorApi.getOpenFiles().get(path);
+      if (!latest || content.content === latest.diskContent) return;
+      if (isSaveInFlight(path) || latest.diskContent !== diskAtEvent) return;
+      if (isStampOnlyChange(latest.diskContent, content.content)) {
+        editorApi.markSaved(path, content.content, latest.isDirty, true);
+        return;
+      }
+      cancelSave(path);
+      if (WATCHER_DEBUG) console.debug("[watcher] reload-from-disk", path);
+      editorApi.reloadFromDisk(path, content.content);
+    })
+    .catch(() => {})
+    .finally(() => {
+      release();
+      const again = reading.get(path);
+      reading.delete(path);
+      if (again) {
+        const file = editorApi.getOpenFiles().get(path);
+        if (file && !isSaveInFlight(path)) readOutsideChange(path, file.diskContent);
+      }
+    });
+}
+
 export function useFileWatcher() {
   useEffect(() => {
     const unlistenFile = listen<FileChangePayload>("fs:file-changed", (event) => {
@@ -51,13 +97,7 @@ export function useFileWatcher() {
       if (claimsExternalChange(path, kind)) return;
       if (isSaveInFlight(path)) return;
 
-      cancelSave(path);
-      void tauri.readFile(path).then((content) => {
-        const latest = editorApi.getOpenFiles().get(path);
-        if (!latest || content.content === latest.diskContent) return;
-        if (WATCHER_DEBUG) console.debug("[watcher] reload-from-disk", path);
-        editorApi.reloadFromDisk(path, content.content);
-      });
+      readOutsideChange(path, file.diskContent);
     });
 
     const unlistenIndexComplete = listen<IndexCompletePayload>("index:complete", (event) => {

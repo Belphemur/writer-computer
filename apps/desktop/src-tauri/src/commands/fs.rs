@@ -2040,25 +2040,25 @@ mod tests {
     }
 
     #[test]
-    fn a_stamped_save_of_a_skill_file_records_the_bytes_on_disk_for_its_trust() {
+    fn a_save_of_a_skill_file_is_never_stamped_and_records_the_bytes_on_disk_for_its_trust() {
         let (_d, root, _path) = stamping_vault("x");
-        // a project's skill (a nested folder is eligible, the vault's own `.agents` is not)
+        // a project's skill: a `.agents` folder holds no notes of the vault's own, at any depth
         let skill = root.join("Projects/p/.agents/skills/s/SKILL.md");
         fs::create_dir_all(skill.parent().unwrap()).unwrap();
         fs::write(&skill, "old\n").unwrap();
         let state = WorkspaceState::default();
         let p = skill.to_string_lossy().into_owned();
         let result = save_recording(&state, Some(&root), &skill, &p, "new\n").unwrap();
-        assert!(result.written.is_some(), "the save was stamped");
+        assert!(result.written.is_none(), "a skill file is not stamped");
         let on_disk = fs::read(&skill).unwrap();
+        assert_eq!(on_disk, b"new\n");
         let own = crate::watcher::own_write(&state, &skill).unwrap();
         assert_eq!(own.written, crate::plugin_store::digest32(&on_disk));
-        assert_ne!(own.written, crate::plugin_store::digest32(b"new\n"));
         assert_eq!(own.before, Some(crate::plugin_store::digest32(b"old\n")));
     }
 
     #[test]
-    fn a_stamped_skill_save_records_the_final_digest_before_the_file_is_replaced() {
+    fn a_skill_save_records_its_digest_before_the_file_is_replaced() {
         let (_d, root, _path) = stamping_vault("x");
         let skill = root.join("Projects/p/.agents/skills/s/SKILL.md");
         fs::create_dir_all(skill.parent().unwrap()).unwrap();
@@ -2081,7 +2081,7 @@ mod tests {
                     b"old\n",
                     "the rename has not happened yet"
                 );
-                assert_ne!(own.written, crate::plugin_store::digest32(b"new\n"));
+                assert_eq!(own.written, crate::plugin_store::digest32(b"new\n"));
                 assert_eq!(own.before, Some(crate::plugin_store::digest32(b"old\n")));
                 seen_hook.store(true, std::sync::atomic::Ordering::SeqCst);
             }));
@@ -2089,7 +2089,7 @@ mod tests {
         let result = save_recording(&state, Some(&root), &skill, &p, "new\n").unwrap();
         BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
         assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "hook ran");
-        assert!(result.written.is_some(), "the save was stamped");
+        assert!(result.written.is_none(), "a skill file is not stamped");
         let on_disk = fs::read(&skill).unwrap();
         let own = crate::watcher::own_write(&state, &skill).unwrap();
         assert_eq!(own.written, crate::plugin_store::digest32(&on_disk));

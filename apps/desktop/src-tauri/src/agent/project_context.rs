@@ -993,6 +993,7 @@ fn writer_block(input: &BundleInput) -> String {
                 .project
                 .map(|p| (p.info.name.as_str(), p.info.path.as_str())),
         },
+        stamps: crate::note_stamp::keeps(input.root),
     })
 }
 

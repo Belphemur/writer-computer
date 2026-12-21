@@ -1606,6 +1606,7 @@ describe("pinned properties", () => {
   });
 
   it("a pinned timestamp chip shows the local date and opens a row with no editor", async () => {
+    useSettingsStore.setState({ settings: { "workspace.note-timestamps": true } });
     pin("updated_at");
     await mountAndLoad(COLLAPSED("updated_at: 2026-12-18T19:42:07Z"));
     expect(chipLabels()).toEqual([`updated_at: ${formatStoredDate("2026-12-18T19:42:07Z")}`]);
@@ -1661,6 +1662,46 @@ describe("Writer's own timestamps", () => {
   const rowOf = (key: string) =>
     [...host.querySelectorAll("li")].find((li) => li.textContent?.includes(key)) as HTMLElement;
   const nameInput = (key: string) => q(`input[aria-label="Property name ${key}"]`) as HTMLElement;
+  // the vault keeps the two keys: the panel's read-only rows follow the same switch as Rust's refusal
+  const keep = (kept: boolean) =>
+    useSettingsStore.setState({ settings: { "workspace.note-timestamps": kept } });
+  beforeEach(() => keep(true));
+
+  it("leaves the two keys ordinary editable rows where the vault does not keep them", async () => {
+    keep(false);
+    await mountAndLoad(FM);
+    for (const key of ["created_at", "updated_at"]) {
+      const li = nameInput(key).closest("li")!;
+      expect(li.querySelector(`input[aria-label="${key} value"]`), key).not.toBeNull();
+      expect(li.querySelector(`button[aria-label="Remove property ${key}"]`), key).not.toBeNull();
+    }
+  });
+
+  it("leaves the keys editable in a note Rust never stamps, whatever the switch says", async () => {
+    useWorkspaceStore.setState({ root: "/vault" });
+    for (const path of ["/vault/Projects/P/.claude/agents/a.md", "/vault/Drawing.excalidraw.md"]) {
+      useEditorStore.setState({
+        openFiles: new Map([[path, { path, frontmatter: FM, content: "" } as never]]),
+      });
+      await act(async () => {
+        root.render(<PropertiesPanel filePath={path} />);
+      });
+      const li = nameInput("updated_at")?.closest("li");
+      expect(li, path).toBeTruthy();
+      expect(li!.querySelector('input[aria-label="updated_at value"]'), path).not.toBeNull();
+    }
+  });
+
+  it("lets the type of a timestamp row be chosen where the vault does not keep it", async () => {
+    keep(false);
+    await mountAndLoad(FM);
+    const button = q('button[aria-label^="updated_at: "][aria-label$=". Change type"]');
+    expect(button).not.toBeNull();
+    ipc.propertyTypeSet.mockClear();
+    await act(async () => (button as HTMLButtonElement).click());
+    await act(async () => menuItem("Text").click());
+    expect(ipc.propertyTypeSet).toHaveBeenCalledWith("updated_at", "text");
+  });
 
   it("shows both keys as read-only local dates: no editor, no rename, no remove", async () => {
     await mountAndLoad(FM);
@@ -1748,6 +1789,7 @@ describe("Writer's own timestamps", () => {
   it("shows stamps in the configured format, re-renders live, and keeps the stored tooltip", async () => {
     useSettingsStore.setState({
       settings: {
+        "workspace.note-timestamps": true,
         "appearance.date-format": "custom",
         "appearance.date-format-custom": "DD/MM/YYYY HH:mm",
       },
@@ -1760,6 +1802,7 @@ describe("Writer's own timestamps", () => {
     await act(async () => {
       useSettingsStore.setState({
         settings: {
+          "workspace.note-timestamps": true,
           "appearance.date-format": "custom",
           "appearance.date-format-custom": "YYYY/MM/DD HH:mm",
         },
@@ -1770,6 +1813,7 @@ describe("Writer's own timestamps", () => {
     await act(async () => {
       useSettingsStore.setState({
         settings: {
+          "workspace.note-timestamps": true,
           "appearance.date-format": "custom",
           "appearance.date-format-custom": "",
         },

@@ -253,10 +253,6 @@ pub struct SettingDef {
     /// The OS family the setting applies to; Settings lists it there only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<SettingPlatform>,
-    /// Never listed in Settings: a switch that is not for users yet (the vault's note timestamps,
-    /// until the phases that make it safe have landed, `SPECs/note-timestamps-spec.md`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden: bool,
     /// Show the row only while another setting has this value (Settings hides it otherwise).
     #[serde(rename = "showWhen", default, skip_serializing_if = "Option::is_none")]
     pub show_when: Option<SettingCondition>,
@@ -295,7 +291,11 @@ pub enum SettingPlatform {
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SettingScope {
+    /// Never overridden by a vault: one value for the app.
     Global,
+    /// Stored in the vault's own config (`.writer/config`) and never in the user's global file, so
+    /// every device on the vault agrees: the Settings row writes the workspace layer.
+    Workspace,
 }
 
 #[derive(Debug, Deserialize)]
