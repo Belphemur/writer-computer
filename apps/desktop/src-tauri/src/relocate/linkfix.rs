@@ -378,17 +378,10 @@ fn one(mv: &Move) -> Moves {
 /// keeps its own target. Byte-minimal. `None`: nothing to carry, or any check failed (a hand edit
 /// that shifted links, a retry that rewrote its last message): the writer's text stands.
 pub fn retarget_links(pane: &str, baseline: &str, disk: &str) -> Option<String> {
-    let links = |text: &str| -> Vec<Found> {
-        collect_links(text)
-            .into_iter()
-            .map(|link| {
-                let range = target_range(text, &link);
-                Found { link, range }
-            })
-            .collect()
-    };
-    let (b, d, p) = (links(baseline), links(disk), links(pane));
-    if b.len() != d.len() || p.len() < b.len() {
+    let proof = prove_retargeted(baseline, disk)?;
+    let (b, d, edits_at) = (&proof.before, &proof.after, &proof.edits);
+    let p = links_of(pane);
+    if p.len() < b.len() {
         return None;
     }
     let same = |x: &ParsedLink, y: &ParsedLink| x.raw == y.raw && x.kind == y.kind;
@@ -402,9 +395,62 @@ pub fn retarget_links(pane: &str, baseline: &str, disk: &str) -> Option<String> 
             return None;
         }
     }
+    let mut out = pane.to_string();
+    let mut pane_edits: Vec<(usize, usize, String)> = Vec::new();
+    for &(i, _, _) in edits_at {
+        let (s, e) = p[i].range?;
+        pane_edits.push((s, e, encode_target(&d[i])));
+    }
+    pane_edits.sort_by_key(|e| e.0);
+    for (s, e, r) in pane_edits.into_iter().rev() {
+        out.replace_range(s..e, &r);
+    }
+    Some(out)
+}
+
+/// Is everything that differs between `before` and `after` a link retargeted (a move's rewrite of
+/// the notes that pointed at the moved file)? The one proof, shared by [`retarget_links`] and by
+/// what dates a note from history (`git::note_history`): the links are paired by position, one raw
+/// target maps to one new target, at least one changed, and `before` with those edits applied is
+/// exactly `after`. Any other difference, a single added word included, is `false`.
+pub fn only_links_retargeted(before: &str, after: &str) -> bool {
+    prove_retargeted(before, after).is_some()
+}
+
+fn links_of(text: &str) -> Vec<Found> {
+    collect_links(text)
+        .into_iter()
+        .map(|link| {
+            let range = target_range(text, &link);
+            Found { link, range }
+        })
+        .collect()
+}
+
+fn encode_target(f: &Found) -> String {
+    if matches!(f.link.kind, LinkKind::Markdown | LinkKind::MarkdownEmbed) {
+        encode_md_path(&f.link.raw)
+    } else {
+        f.link.raw.clone()
+    }
+}
+
+/// The links of both texts and the pairs that changed (index, start, end in `baseline`), when the
+/// change is proven to be nothing but retargeted links.
+struct Retargeted {
+    before: Vec<Found>,
+    after: Vec<Found>,
+    edits: Vec<(usize, usize, usize)>,
+}
+
+fn prove_retargeted(baseline: &str, disk: &str) -> Option<Retargeted> {
+    let (b, d) = (links_of(baseline), links_of(disk));
+    if b.len() != d.len() {
+        return None;
+    }
     // the pairs that changed, with one new target per old one
     let mut map: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    let mut edits_at: Vec<(usize, usize, usize)> = Vec::new(); // (index, start, end) in baseline
+    let mut edits_at: Vec<(usize, usize, usize)> = Vec::new();
     for (i, (old, new)) in b.iter().zip(&d).enumerate() {
         if old.link.kind != new.link.kind {
             return None;
@@ -424,32 +470,19 @@ pub fn retarget_links(pane: &str, baseline: &str, disk: &str) -> Option<String> 
     if edits_at.is_empty() {
         return None;
     }
-    // (a) the baseline with the pair edits applied is the disk text, byte for byte
-    let encode = |f: &Found| {
-        if matches!(f.link.kind, LinkKind::Markdown | LinkKind::MarkdownEmbed) {
-            encode_md_path(&f.link.raw)
-        } else {
-            f.link.raw.clone()
-        }
-    };
+    // the baseline with the pair edits applied is the disk text, byte for byte
     let mut rebuilt = baseline.to_string();
     for &(i, s, e) in edits_at.iter().rev() {
-        rebuilt.replace_range(s..e, &encode(&d[i]));
+        rebuilt.replace_range(s..e, &encode_target(&d[i]));
     }
     if rebuilt != disk {
         return None;
     }
-    let mut out = pane.to_string();
-    let mut pane_edits: Vec<(usize, usize, String)> = Vec::new();
-    for &(i, _, _) in &edits_at {
-        let (s, e) = p[i].range?;
-        pane_edits.push((s, e, encode(&d[i])));
-    }
-    pane_edits.sort_by_key(|e| e.0);
-    for (s, e, r) in pane_edits.into_iter().rev() {
-        out.replace_range(s..e, &r);
-    }
-    Some(out)
+    Some(Retargeted {
+        before: b,
+        after: d,
+        edits: edits_at,
+    })
 }
 
 /// Retitle: in a note's wikilinks and embeds that resolve to `target`, replace the alias text
@@ -560,6 +593,21 @@ mod tests {
         let before = idx(paths);
         let after = after_of(&before, old, new);
         rewrite_text(text, src, src_after, &Move { old, new }, &before, &after)
+    }
+
+    #[test]
+    fn only_links_retargeted_is_the_one_proof() {
+        // a retargeted link, whatever its kind: yes
+        assert!(only_links_retargeted(
+            "see [[b]] and [x](b.md)\n",
+            "see [[c]] and [x](c.md)\n"
+        ));
+        // anything else that differs, a word added included: no
+        assert!(!only_links_retargeted("see [[b]]\n", "see [[c]] now\n"));
+        // nothing differs: no link was retargeted
+        assert!(!only_links_retargeted("see [[b]]\n", "see [[b]]\n"));
+        // one raw target mapped to two new ones is not a move's rewrite
+        assert!(!only_links_retargeted("[[b]] [[b]]\n", "[[c]] [[d]]\n"));
     }
 
     #[test]

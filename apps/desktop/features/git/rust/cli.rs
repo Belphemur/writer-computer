@@ -188,6 +188,22 @@ fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliError> {
     ))
 }
 
+/// The answer to `cli::versions`: versions are saved in this vault where the feature is on in the
+/// settings file, the vault is set up and history is not paused; the large-file settings with it.
+pub(super) fn versions_live(
+    ctx: &Ctx,
+    root: &std::path::Path,
+) -> Result<Option<git::Lfs>, CliError> {
+    let on = ctx
+        .env
+        .data_dir()
+        .is_ok_and(|dir| crate::features::cli_enabled(&dir, super::runtime::ID));
+    if !on || !git::is_set_up(root) || git::state::paused(root) {
+        return Ok(None);
+    }
+    Ok(Some(lfs_setting(ctx)?.0))
+}
+
 /// `git lfs install --local` before a commit or sync, its failure said, never ignored.
 fn install_lfs(ctx: &Ctx, root: &std::path::Path, lfs: git::Lfs, out: &mut String) {
     if let Err(e) = git::ensure_lfs(&Exec::new(ctx.env.spawner()), root, lfs) {

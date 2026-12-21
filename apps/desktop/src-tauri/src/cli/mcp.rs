@@ -21,7 +21,8 @@ use std::path::Path;
 /// adapter's business (`agent::mcp_wiring::ToolsAdapter`), never decided here.
 pub const SERVER_NAME: &str = "writer";
 /// Commands that are not tools: meta commands, the server itself, the one that rewrites the
-/// agent's own skill files and the one that prints where Writer keeps its skill bundle.
+/// agent's own skill files, the one that prints where Writer keeps its skill bundle and the vault's
+/// one-time timestamp migration (the owner's, ADR 2026-12-18 section 8).
 const EXCLUDED: &[&str] = &[
     "help",
     "version",
@@ -29,6 +30,7 @@ const EXCLUDED: &[&str] = &[
     "tool",
     "skills:sync",
     "skills:bundle",
+    "timestamps:migrate",
     "shell_gate",
     "codemode_gate",
 ];
