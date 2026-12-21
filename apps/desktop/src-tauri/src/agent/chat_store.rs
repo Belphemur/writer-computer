@@ -1023,7 +1023,8 @@ const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
 
 /// Drop the oldest messages until the note fits `max` bytes, recording how many in a
 /// `writer:trimmed` marker; a single message that is still too large is cut. The front matter
-/// is never cut: a note whose front matter leaves no room for the marker is refused.
+/// is never cut: a note whose front matter leaves no room for the marker, or for any message
+/// header to survive, is refused.
 pub fn bound_note(text: &str, max: usize) -> Result<String> {
     if text.len() <= max {
         return Ok(text.to_string());
@@ -1031,9 +1032,7 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
     let body_start = frontmatter::split(text).body_start;
     let head = &text[..body_start];
     if head.len() + TRUNCATED_TAIL.len() > max {
-        return Err(ChatStoreError::Invalid(
-            "the chat note's front matter is too large for its size limit".into(),
-        ));
+        return Err(front_matter_too_large());
     }
     let starts = section_starts(text, body_start);
     let Some(&first) = starts.first() else {
@@ -1080,10 +1079,12 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
         }
         // The newest section alone is over the room left by the front matter and the marker, or
         // the marker itself does not fit: cut from the front of the body, keeping the newest text.
-        if prefix_len(dropped) + TRUNCATED_TAIL.len() <= max {
-            return Ok(cut_at_boundary(&out, max));
-        }
-        return Ok(cut_body_front(text, body_start, head, max));
+        let cut = if prefix_len(dropped) + TRUNCATED_TAIL.len() <= max {
+            cut_at_boundary(&out, max)
+        } else {
+            cut_body_front(text, body_start, head, max)
+        };
+        return answer_bounded(cut);
     }
     let mut keep_from = starts.len() - 1;
     let mut size = text.len() - starts[keep_from];
@@ -1107,9 +1108,24 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
     out.push_str(&text[starts[keep_from]..]);
     if out.len() > max {
         // One message alone is over the bound.
-        return Ok(cut_at_boundary(&out, max));
+        return answer_bounded(cut_at_boundary(&out, max));
     }
     Ok(out)
+}
+
+fn front_matter_too_large() -> ChatStoreError {
+    ChatStoreError::Invalid("the chat note's front matter is too large for its size limit".into())
+}
+
+/// A bounded chat note without a message header would replay nothing: refuse it like oversized
+/// front matter (moving the cut forward cannot invent a header that is not there).
+fn answer_bounded(text: String) -> Result<String> {
+    let body_start = frontmatter::split(&text).body_start;
+    if text[body_start..].lines().any(|l| header_role(l).is_some()) {
+        Ok(text)
+    } else {
+        Err(front_matter_too_large())
+    }
 }
 
 /// Cut `text` at `max - TRUNCATED_TAIL.len()`, on a character boundary; the caller has checked
@@ -1294,6 +1310,7 @@ pub fn save_with(
     let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
         let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
             .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+        let bounded = keep_unchanged_stamp(&abs, bounded);
         on_write.wrote(&abs);
         Ok(bounded)
     };
@@ -1302,6 +1319,33 @@ pub fn save_with(
     // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
     set_baseline(root, chat_id, window, body_of(&markdown));
     Ok(summary_of(root, &abs, &meta))
+}
+
+/// The note's text with the two owned timestamp lines taken out, `None` when its front matter
+/// cannot be read.
+fn timestamp_free(text: &str) -> Option<String> {
+    let props = patch::read_properties(text).ok()?;
+    let has_key = props
+        .iter()
+        .any(|p| crate::note_stamp::is_stamp_key(&p.name));
+    crate::note_stamp::stamp_text(text, has_key)
+}
+
+/// `bounded` over the note already on disk at `abs`: the disk's text when only the two timestamp
+/// keys differ, so re-saving the same oversized chat that retains exactly the same content does
+/// not advance `updated_at`; `bounded` itself when the retained content changed.
+fn keep_unchanged_stamp(abs: &Path, bounded: String) -> String {
+    let Ok(disk) = std::fs::read_to_string(abs) else {
+        return bounded;
+    };
+    let same = timestamp_free(&bounded)
+        .zip(timestamp_free(&disk))
+        .is_some_and(|(a, b)| a == b);
+    if same {
+        disk
+    } else {
+        bounded
+    }
 }
 
 fn body_of(text: &str) -> &str {

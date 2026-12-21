@@ -503,6 +503,51 @@ fn the_stamp_is_included_in_the_note_bound() {
     assert!(parse_note(&saved).is_ok());
 }
 
+#[test]
+fn saving_the_same_oversized_chat_again_keeps_its_updated_at() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    std::fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    let mut md = note(ID, None, "Cap", 1);
+    md.push_str(&format!(
+        "\n## user · 2026-11-17 09:12\n\n{}\n",
+        "x".repeat(MAX_NOTE_BYTES + 2000)
+    ));
+    let s = save(&root, ID, &md, None).unwrap();
+    let first = std::fs::read_to_string(root.join(&s.path)).unwrap();
+    assert!(first.len() <= MAX_NOTE_BYTES);
+    // the same oversized input again retains the same content: updated_at does not advance
+    let s2 = save(&root, ID, &md, None).unwrap();
+    assert_eq!(s2.path, s.path);
+    let second = std::fs::read_to_string(root.join(&s.path)).unwrap();
+    assert_eq!(
+        second, first,
+        "an unchanged bounded save writes the same text"
+    );
+    // a change in the retained content still advances updated_at
+    let changed = md.replace("xxxx", "yyyy");
+    let _ = save(&root, ID, &changed, None).unwrap();
+    let third = std::fs::read_to_string(root.join(&s.path)).unwrap();
+    let updated_at = |text: &str| {
+        patch::read_properties(text)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "updated_at")
+            .and_then(|p| p.value.as_str().map(str::to_string))
+            .unwrap()
+    };
+    assert!(
+        updated_at(&third) > updated_at(&first),
+        "{} <= {}",
+        updated_at(&third),
+        updated_at(&first)
+    );
+}
+
 /// A message the backend never took (`unsent`: a send still pending when Writer quit, or one that
 /// was stopped or failed) is not history: a new session never receives it from the seed.
 #[test]
@@ -780,10 +825,18 @@ fn bound_note_cuts_from_the_front_of_the_body_when_the_front_matter_is_near_the_
         "n".repeat(200)
     ));
     let body_start = crate::index::frontmatter::split(&t).body_start;
-    let max = body_start + TRUNCATED_TAIL_LEN + 30;
+    // near the limit the body has only a few dozen bytes: not even a message header survives,
+    // so the save is refused like oversized front matter instead of replaying nothing
+    let too_small = body_start + TRUNCATED_TAIL_LEN + 30;
+    let err = bound_note(&t, too_small).unwrap_err();
+    assert!(err.to_string().contains("front matter"), "{err}");
+    // with room for the newest header and its tail, the newest message survives
+    let max = body_start + TRUNCATED_TAIL_LEN + 400;
     let b = bound_note(&t, max).unwrap();
     assert!(b.len() <= max, "{} bytes > {max}", b.len());
     assert!(b.starts_with("---\nwriter-chat-id:"), "front matter intact");
+    let (_, body) = parse_note(&b).unwrap();
+    assert!(!body.turns.is_empty(), "the bounded chat replays a message");
     assert!(b.contains("NEWEST-END"), "newest tail kept");
     assert!(!b.contains("OLDEST"), "oldest dropped");
     assert!(parse_note(&b).is_ok());
