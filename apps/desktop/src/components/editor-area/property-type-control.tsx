@@ -142,3 +142,19 @@ export function PropertyTypeControl({
     </>
   );
 }
+
+/** The type icon of a row Writer owns (`created_at`, `updated_at`): the datetime icon of the one
+ *  registry, as a mark with no menu (the type is not the user's to change). */
+export function OwnedTypeMark({ name }: { name: string }) {
+  const def = PROPERTY_TYPES.datetime;
+  return (
+    <span
+      role="img"
+      aria-label={`${name}: ${def.label}`}
+      data-type="datetime"
+      className="flex h-5 w-5 shrink-0 items-center justify-center self-center text-[var(--text-icon-muted)]"
+    >
+      <HugeiconsIcon icon={def.icon} size={14} color="currentColor" strokeWidth={1.75} />
+    </span>
+  );
+}

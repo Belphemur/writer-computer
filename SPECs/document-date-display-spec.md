@@ -60,3 +60,7 @@ Writer now owns `created_at` and `updated_at` on every note ([note-timestamps-sp
 ## Amendment 2026-12-19
 
 The header document date goes through the one display formatter and the date format setting ([ADR 2026-12-19](../docs/decisions/2026-12-19-show-dates-in-one-format-from-a-setting-defaulting-to-the-system-locale.md)). `frontmatter.ts`'s own `Intl.DateTimeFormat` (`displayDateFormatter`) is deleted: `getFrontmatterDisplayDate(frontmatter, options)` reads the `date` / `updated` value and formats it with `formatStoredDate` from `src/lib/stored-date.ts` using `appearance.date-format` (`system` by default — the webview's system locale; `iso`; or a `custom` pattern) with the fixed year rule (the year only when the date is not in the current year, for `system` and `iso`). The stored text is unchanged.
+
+## Amendment 2026-12-21
+
+The same module owns the long form (`formatStoredDateFull`, seconds and the year always) that the properties panel's tooltip for `created_at` / `updated_at` shows; the panel's ordinary date rows show their text through `formatStoredDate` too ([properties-panel-spec](./properties-panel-spec.md)).

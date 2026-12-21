@@ -38,7 +38,7 @@ import {
 import { usePropertyTypesStore } from "@/stores/property-types-store";
 import { AddPropertyRow } from "./add-property-row";
 import { BodyTags } from "./body-tags";
-import { PropertyTypeControl } from "./property-type-control";
+import { OwnedTypeMark, PropertyTypeControl } from "./property-type-control";
 import { Chevron, KEY_COLUMN, PinRowButton, RemoveRowButton, ROW } from "./property-chip";
 import { isOwnedRow, isStampKey } from "@/lib/note-timestamps";
 import { useNoteTimestampsKept } from "@/hooks/use-note-timestamps-kept";
@@ -246,7 +246,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
           ) : (
             <>
               <ul className="flex flex-col">
-                {orderRows(rows, typeInfo).map((row) => {
+                {orderRows(rows, typeInfo, kept).map((row) => {
                   const { type, mixed } = typeOf(row);
                   const fits = rowFitsType(row, type);
                   // Writer's own timestamps (a key that holds a date): no type, no rename, no remove, no editor
@@ -255,7 +255,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                     <li key={row.key} className={ROW}>
                       <span className="-mr-2.5 flex self-center">
                         {owned ? (
-                          <span aria-hidden="true" className="h-5 w-5 shrink-0" />
+                          <OwnedTypeMark name={row.key} />
                         ) : (
                           <PropertyTypeControl
                             name={row.key}

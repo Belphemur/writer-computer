@@ -672,6 +672,40 @@ export function formatWallDate(value: string, options: DateFormatOptions = {}): 
   return renderDate(value, options, false);
 }
 
+const fullFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function fullSystemText(f: WallFields, hasTime: boolean, locale: string | undefined): string {
+  const key = `${locale ?? "\u0000"}|${hasTime ? 1 : 0}`;
+  let formatter = fullFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+      ...(hasTime ? { hour: "numeric", minute: "2-digit", second: "2-digit" } : {}),
+      timeZone: "UTC",
+    });
+    fullFormatters.set(key, formatter);
+  }
+  return formatter.format(wallDate(f));
+}
+
+/** The long form of a stored date for a tooltip or a screen reader: always the year, and the
+ *  seconds when the value has a time, in the local time of `timeZone` (the device's when
+ *  omitted). `iso` gives `YYYY-MM-DD HH:mm:ss`; `system` and `custom` (a pattern says nothing
+ *  about seconds) the system locale's long date, `December 18, 2026 at 2:42:07 PM` in en-US.
+ *  Anything that is not a date is returned as written. */
+export function formatStoredDateFull(value: string, options: DateFormatOptions = {}): string {
+  const d = parseStoredDate(value);
+  if (!d) return value;
+  const f = displayFields(d, options.timeZone, true, false);
+  if (resolveFormat(options.dateFormat) === "iso") {
+    const day = `${padSigned(f.year, 4)}-${pad(f.month)}-${pad(f.day)}`;
+    return d.hasTime ? `${day} ${pad(f.hour)}:${pad(f.minute)}:${pad(f.second)}` : day;
+  }
+  return fullSystemText(f, d.hasTime, options.locale);
+}
+
 /** The value of a native `date` / `datetime-local` input for a stored date: `YYYY-MM-DD` or
  *  `YYYY-MM-DDTHH:mm`, in local time (a value with a `Z` or an offset is converted first, so the
  *  date is the local one); `null` when it is not a date. */

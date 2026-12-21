@@ -5,6 +5,7 @@ import stampKeys from "../shared/note-stamp.json";
 import { STAMP_KEYS, isStampKey } from "../src/lib/note-timestamps";
 import {
   formatStoredDate,
+  formatStoredDateFull,
   formatWallDate,
   parseStoredDate,
   storedToInputValue,
@@ -222,6 +223,32 @@ describe("formatStoredDate: one absolute formatter for a stored date", () => {
         /[Z+]|:07|-05/,
       );
     }
+  });
+});
+
+describe("formatStoredDateFull: the long form for a tooltip", () => {
+  const full = (value: string, o: object = {}) =>
+    formatStoredDateFull(value, { locale: "en-US", timeZone: NY, ...o });
+  it("system: the locale's long date with the year and the seconds, in the zone", () => {
+    expect(full("2026-12-18T19:42:07Z")).toBe("December 18, 2026 at 2:42:07 PM");
+    expect(full("2026-12-18T19:42:07Z", { locale: "fr-FR" })).toBe("18 décembre 2026 à 14:42:07");
+    expect(full("2026-12-18T19:42:07Z", { locale: "de-DE" })).toBe("18. Dezember 2026 um 14:42:07");
+    // the same instant in another zone is another wall clock
+    expect(full("2026-12-18T19:42:07Z", { timeZone: PARIS })).toBe(
+      "December 18, 2026 at 8:42:07 PM",
+    );
+    // the year is shown even in the current one, and a date alone has no time
+    expect(full("2026-12-18")).toBe("December 18, 2026");
+  });
+  it("iso and custom: iso is YYYY-MM-DD HH:mm:ss, custom reads as the system locale", () => {
+    expect(full("2026-12-18T19:42:07Z", { dateFormat: "iso" })).toBe("2026-12-18 14:42:07");
+    expect(full("2026-12-18", { dateFormat: "iso" })).toBe("2026-12-18");
+    expect(full("2026-12-18T19:42:07Z", { dateFormat: "custom", pattern: "DD/MM" })).toBe(
+      "December 18, 2026 at 2:42:07 PM",
+    );
+  });
+  it("returns what is not a date as written", () => {
+    expect(full("yesterday")).toBe("yesterday");
   });
 });
 

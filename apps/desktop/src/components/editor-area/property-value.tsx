@@ -9,7 +9,8 @@ import { RelationshipsField } from "./relationships-field";
 import { UrlField } from "./url-field";
 import { isUrlRow } from "@/lib/url-property";
 import { isOwnedRow } from "@/lib/note-timestamps";
-import { formatStoredDate } from "@/lib/stored-date";
+import { formatStoredDate, formatStoredDateFull } from "@/lib/stored-date";
+import { useHoverTooltip } from "@/components/hover-tooltip";
 import { useDateFormat } from "@/hooks/use-date-format";
 import { PropertyEnumSelect } from "./enum-select";
 import type { SearchResult } from "@/types/fs";
@@ -118,24 +119,54 @@ function TextField({
   );
 }
 
-function DateField({ row, actions, time }: FieldProps & { time: boolean }) {
+/** A date or datetime: its text at rest in the display format setting (`formatStoredDate`, as
+ *  every other surface shows it), the native control while it is edited (a click or Enter on the
+ *  text; `startEditing` for a popover that opens it at once). The control writes the same stored
+ *  text as before; blur or Escape returns to the text. */
+function DateField({
+  row,
+  actions,
+  time,
+  startEditing = false,
+}: FieldProps & { time: boolean; startEditing?: boolean }) {
+  const [editing, setEditing] = useState(startEditing);
+  const format = useDateFormat();
   const stored = String(row.value ?? "");
+  const label = rowLabel(row, actions);
+  if (!editing) {
+    return (
+      <button
+        type="button"
+        aria-label={`Edit ${label}: ${formatStoredDate(stored, format)}`}
+        onClick={() => setEditing(true)}
+        className="min-w-0 truncate rounded px-1 -mx-1 text-left text-[13px] leading-[1.4] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-border)]"
+      >
+        {formatStoredDate(stored, format)}
+      </button>
+    );
+  }
   const spaced = / /.test(stored);
   const seconds = /:\d{2}:\d{2}$/.test(stored);
   const shown = time ? stored.replace(" ", "T") : stored;
   return (
     <input
-      key={stored}
+      ref={focusOnMount}
       type={time ? "datetime-local" : "date"}
       step={time && seconds ? 1 : undefined}
-      aria-label={`${rowLabel(row, actions)} value`}
+      aria-label={`${label} value`}
       defaultValue={shown}
       onChange={(e) => {
         const v = e.currentTarget.value;
         if (v === "") return;
         actions.setValue(row.key, time && spaced ? v.replace("T", " ") : v);
       }}
-      onKeyDown={(e) => e.stopPropagation()}
+      onBlur={() => {
+        if (!startEditing) setEditing(false);
+      }}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (!startEditing && (e.key === "Escape" || e.key === "Enter")) e.currentTarget.blur();
+      }}
       className={`${FIELD} flex-none`}
     />
   );
@@ -412,8 +443,17 @@ export function PropertyValue({
   actions,
   type,
   afterChips,
-}: FieldProps & { type?: PropertyType; afterChips?: ReactNode }) {
-  const field = <PropertyField row={row} actions={actions} type={type} afterChips={afterChips} />;
+  startEditing,
+}: FieldProps & { type?: PropertyType; afterChips?: ReactNode; startEditing?: boolean }) {
+  const field = (
+    <PropertyField
+      row={row}
+      actions={actions}
+      type={type}
+      afterChips={afterChips}
+      startEditing={startEditing}
+    />
+  );
   // A chips row places `afterChips` among its own chips; any other value (`tags:` empty, a text
   // or a number) shows them after it.
   const chipsRow =
@@ -430,18 +470,31 @@ export function PropertyValue({
   );
 }
 
-/** `created_at` and `updated_at`: Writer's own UTC instants, shown in local time with no editor
- *  (the stored text is the tooltip). */
+/** `created_at` and `updated_at`: Writer's own UTC instants, shown in local time in the date
+ *  format setting with no editor. Hover or keyboard focus shows the full local time with seconds
+ *  (the stored text under it); a screen reader reads the same full value after the short one. */
 function StampField({ row }: { row: PropertyRow }) {
   const stored = String(row.value);
   const format = useDateFormat();
+  const unmeasured = useRef<HTMLElement>(null); // `always`: the label is never measured
+  const full = formatStoredDateFull(stored, format);
+  const { triggerProps, tooltip } = useHoverTooltip({
+    labelRef: unmeasured,
+    content: { title: full, detail: stored },
+    always: true,
+  });
   return (
-    <span
-      title={stored}
-      className="min-w-0 flex-1 truncate text-[13px] leading-[1.4] text-[var(--text-primary)]"
-    >
-      {formatStoredDate(stored, format)}
-    </span>
+    <>
+      <span
+        {...triggerProps}
+        tabIndex={0}
+        className="min-w-0 flex-1 truncate rounded text-[13px] leading-[1.4] text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-border)]"
+      >
+        {formatStoredDate(stored, format)}
+        <span className="sr-only">, {full}</span>
+      </span>
+      {tooltip}
+    </>
   );
 }
 
@@ -450,7 +503,8 @@ function PropertyField({
   actions,
   type,
   afterChips,
-}: FieldProps & { type?: PropertyType; afterChips?: ReactNode }) {
+  startEditing,
+}: FieldProps & { type?: PropertyType; afterChips?: ReactNode; startEditing?: boolean }) {
   if (actions.path.length === 0 && isOwnedRow(row, actions.keepsStamps)) {
     return <StampField row={row} />;
   }
@@ -472,9 +526,9 @@ function PropertyField({
     case "checkbox":
       return <CheckboxField row={row} actions={actions} />;
     case "date":
-      return <DateField row={row} actions={actions} time={false} />;
+      return <DateField row={row} actions={actions} time={false} startEditing={startEditing} />;
     case "datetime":
-      return <DateField row={row} actions={actions} time />;
+      return <DateField row={row} actions={actions} time startEditing={startEditing} />;
     case "link":
     case "url":
       return <LinkField row={row} actions={actions} />;

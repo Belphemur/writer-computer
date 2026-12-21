@@ -111,7 +111,7 @@ function PinnedChip({ row, type, text, actions }: PinnedChipProps) {
             onKeyDownCapture={onKeyDownCapture}
             className="flex min-w-0 items-baseline gap-2 px-2 py-1"
           >
-            <PropertyValue row={row} actions={actions} type={type} />
+            <PropertyValue row={row} actions={actions} type={type} startEditing />
           </div>
         </AnchoredPopover>
       )}

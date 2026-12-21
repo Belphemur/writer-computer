@@ -83,7 +83,7 @@ import { scheduleSave } from "../src/lib/save";
 import * as tauri from "../src/lib/tauri";
 import { PropertiesPanel } from "../src/components/editor-area/properties-panel";
 import { chipText, orderRows } from "../src/components/editor-area/pinned-properties";
-import { formatStoredDate } from "../src/lib/stored-date";
+import { formatStoredDate, formatStoredDateFull } from "../src/lib/stored-date";
 const shortDate = (value: string, now: Date) =>
   formatStoredDate(value, { dateFormat: "system", locale: "en-US", now, timeZone: "UTC" });
 import { parseProperties } from "../src/lib/frontmatter-properties";
@@ -1661,6 +1661,11 @@ describe("Writer's own timestamps", () => {
   const FM = "title: Hi\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-18T19:42:07Z";
   const rowOf = (key: string) =>
     [...host.querySelectorAll("li")].find((li) => li.textContent?.includes(key)) as HTMLElement;
+  // an owned row's value: its visible text, without the screen-reader copy of the full value
+  const stampText = (li: Element) => {
+    const el = li.querySelector<HTMLElement>("span[tabindex]")!;
+    return { textContent: [...el.childNodes].find((n) => n.nodeType === 3)?.textContent };
+  };
   const nameInput = (key: string) => q(`input[aria-label="Property name ${key}"]`) as HTMLElement;
   // the vault keeps the two keys: the panel's read-only rows follow the same switch as Rust's refusal
   const keep = (kept: boolean) =>
@@ -1713,7 +1718,7 @@ describe("Writer's own timestamps", () => {
       expect(li.querySelector("input"), `${key} has an editor`).toBeNull();
       expect(li.querySelector(`button[aria-label="Remove property ${key}"]`)).toBeNull();
       expect(li.querySelector(`[aria-label="Property name ${key}"]`)).toBeNull();
-      const shown = li.querySelector(`[title="${stored}"]`) as HTMLElement;
+      const shown = stampText(li);
       expect(shown.textContent).toBe(formatStoredDate(stored));
       // local and terse: neither the Z nor the seconds
       expect(shown.textContent).not.toMatch(/Z|:07/);
@@ -1786,7 +1791,7 @@ describe("Writer's own timestamps", () => {
     expect(rowOf("updated_at").textContent).toContain(formatStoredDate("2026-12-18"));
   });
 
-  it("shows stamps in the configured format, re-renders live, and keeps the stored tooltip", async () => {
+  it("shows stamps in the configured format, and re-renders live", async () => {
     useSettingsStore.setState({
       settings: {
         "workspace.note-timestamps": true,
@@ -1795,8 +1800,7 @@ describe("Writer's own timestamps", () => {
       },
     });
     await mountAndLoad("created_at: 2026-12-01T10:00\nupdated_at: 2026-12-18T14:42");
-    const shown = (key: string, stored: string) =>
-      rowOf(key).querySelector<HTMLElement>(`[title="${stored}"]`)!;
+    const shown = (key: string, _stored: string) => stampText(rowOf(key));
     expect(shown("updated_at", "2026-12-18T14:42").textContent).toBe("18/12/2026 14:42");
     expect(shown("created_at", "2026-12-01T10:00").textContent).toBe("01/12/2026 10:00");
     await act(async () => {
@@ -1809,7 +1813,6 @@ describe("Writer's own timestamps", () => {
       });
     });
     expect(shown("updated_at", "2026-12-18T14:42").textContent).toBe("2026/12/18 14:42");
-    expect(shown("updated_at", "2026-12-18T14:42").title).toBe("2026-12-18T14:42");
     await act(async () => {
       useSettingsStore.setState({
         settings: {
@@ -1820,5 +1823,206 @@ describe("Writer's own timestamps", () => {
       });
     });
     expect(shown("updated_at", "2026-12-18T14:42").textContent).toBe("2026-12-18 14:42");
+  });
+});
+
+describe("Dates in the panel", () => {
+  const FM = [
+    "collaborators: [[Ann]]",
+    "created_at: 2020-05-01T10:30:15Z",
+    "updated_at: 2020-06-02T11:45:07Z",
+    "backlog_on: 2020-09-15",
+    "starts_at: 2020-09-16T08:05",
+    "title: Hi",
+  ].join("\n");
+  const keep = () => useSettingsStore.setState({ settings: { "workspace.note-timestamps": true } });
+  const setFormat = async (settings: Record<string, unknown>) =>
+    act(async () => {
+      useSettingsStore.setState({ settings: { "workspace.note-timestamps": true, ...settings } });
+    });
+  const keys = () =>
+    [...host.querySelectorAll("li")].map(
+      (li) =>
+        li.querySelector<HTMLInputElement>('input[aria-label^="Property name"]')?.value ??
+        li.querySelector('[role="img"]')?.getAttribute("aria-label")?.split(":")[0],
+    );
+  /** What a date or datetime row shows at rest: its text button. */
+  const restText = (key: string) =>
+    host.querySelector<HTMLElement>(`button[aria-label^="Edit ${key}: "]`)!.textContent;
+  const ownedText = (key: string) =>
+    [...host.querySelectorAll("li")]
+      .find((li) => li.querySelector(`[aria-label="${key}: Date & time"]`))!
+      .querySelector("span[tabindex]")!.firstChild!.textContent;
+  beforeEach(keep);
+  const rowsOf = (fm: string) => {
+    const parsed = parseProperties(fm);
+    if (!parsed.ok) throw new Error(parsed.message);
+    return parsed.rows;
+  };
+
+  it("gives the two owned rows the datetime icon of the type registry, with no menu", async () => {
+    await mountAndLoad(FM);
+    for (const key of ["created_at", "updated_at"]) {
+      const mark = q(`[role="img"][aria-label="${key}: Date & time"]`)!;
+      expect(mark.dataset.type).toBe("datetime");
+      expect(mark.querySelector("svg")).not.toBeNull();
+      expect(mark.closest("li")!.querySelector("button[aria-haspopup]")).toBeNull();
+    }
+    // the datetime row of another key has the same icon, as a control
+    const other = q('button[aria-label^="starts_at: "][aria-label$=". Change type"]')!;
+    expect(other.querySelector("svg")!.innerHTML).toBe(
+      q('[aria-label="created_at: Date & time"] svg')!.innerHTML,
+    );
+  });
+
+  it("puts created_at then updated_at first, whatever the file's order, and leaves the text alone", async () => {
+    const orders = [
+      FM,
+      "title: Hi\nupdated_at: 2020-06-02T11:45:07Z\ncreated_at: 2020-05-01T10:30:15Z\ndue: 2020-01-01",
+      "due: 2020-01-01\ncreated_at: 2020-05-01T10:30:15Z\ntitle: Hi\nupdated_at: 2020-06-02T11:45:07Z",
+      "updated_at: 2020-06-02T11:45:07Z\ntitle: Hi",
+    ];
+    for (const fm of orders) {
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      usePropertiesPanelStore.setState({ notes: new Map() });
+      await mountAndLoad(fm);
+      const shown = keys();
+      const owned = ["created_at", "updated_at"].filter((k) => fm.includes(`${k}:`));
+      expect(shown.slice(0, owned.length), fm).toEqual(owned);
+      expect(shown.slice(owned.length), fm).not.toContain("created_at");
+      expect(stored(), fm).toBe(fm);
+    }
+  });
+
+  it("orders the owned rows before the pinned ones, and only where Writer keeps them", () => {
+    const rows = rowsOf(
+      "title: Hi\nupdated_at: 2020-06-02T11:45:07Z\ndue: 2020-01-01\ncreated_at: 2020-05-01T10:30:15Z",
+    );
+    const pins = { due: { pinned: 0 }, updated_at: { pinned: 1 } } as never;
+    expect(orderRows(rows, pins, true).map((r) => r.key)).toEqual([
+      "created_at",
+      "updated_at",
+      "due",
+      "title",
+    ]);
+    // not kept: the old rule, pinned then the file's order
+    expect(orderRows(rows, pins, false).map((r) => r.key)).toEqual([
+      "due",
+      "updated_at",
+      "title",
+      "created_at",
+    ]);
+  });
+
+  it("shows owned, date and datetime rows through the one formatter under two settings", async () => {
+    await mountAndLoad(FM);
+    await setFormat({
+      "appearance.date-format": "custom",
+      "appearance.date-format-custom": "DD/MM/YYYY HH:mm",
+    });
+    expect(restText("backlog_on")).toBe("15/09/2020 00:00");
+    expect(restText("starts_at")).toBe("16/09/2020 08:05");
+    const custom = { dateFormat: "custom", pattern: "DD/MM/YYYY HH:mm" };
+    expect(ownedText("created_at")).toBe(formatStoredDate("2020-05-01T10:30:15Z", custom));
+    expect(ownedText("updated_at")).toBe(formatStoredDate("2020-06-02T11:45:07Z", custom));
+    await setFormat({ "appearance.date-format": "iso" });
+    expect(restText("backlog_on")).toBe("2020-09-15");
+    expect(restText("starts_at")).toBe("2020-09-16 08:05");
+    const iso = { dateFormat: "iso" };
+    expect(ownedText("created_at")).toBe(formatStoredDate("2020-05-01T10:30:15Z", iso));
+    expect(ownedText("created_at")).toMatch(/^2020-0[45]-\d\d \d\d:\d\d$/);
+  });
+
+  it("an editable date shows its text, edits in its native control and writes the same text", async () => {
+    await mountAndLoad(FM);
+    expect(q('input[aria-label="backlog_on value"]')).toBeNull();
+    await act(async () => q('button[aria-label^="Edit backlog_on: "]')!.click());
+    const input = q('input[aria-label="backlog_on value"]') as HTMLInputElement;
+    expect(input.type).toBe("date");
+    expect(input.value).toBe("2020-09-15");
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(q('input[aria-label="backlog_on value"]'), "2020-10-01");
+      q('input[aria-label="backlog_on value"]')!.dispatchEvent(
+        new Event("change", { bubbles: true }),
+      );
+    });
+    expect(stored()).toBe(FM.replace("backlog_on: 2020-09-15", "backlog_on: 2020-10-01"));
+    // still being edited; Escape (a blur) returns to the text of the new value
+    await act(async () => {
+      (q('input[aria-label="backlog_on value"]') as HTMLInputElement).dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+    });
+    expect(q('input[aria-label="backlog_on value"]')).toBeNull();
+    expect(restText("backlog_on")).toBe(formatStoredDate("2020-10-01"));
+  });
+
+  it("the text of an editable date is a native button, so the keyboard reaches it", async () => {
+    await mountAndLoad(FM);
+    const button = q('button[aria-label^="Edit starts_at: "]') as HTMLButtonElement;
+    expect(button.tagName).toBe("BUTTON"); // a native button: Tab reaches it, Enter and Space click it
+    await act(async () => button.click());
+    expect((q('input[aria-label="starts_at value"]') as HTMLInputElement).type).toBe(
+      "datetime-local",
+    );
+  });
+
+  describe("the tooltip of an owned value", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+    const hover = async (key: string) => {
+      const el = [...host.querySelectorAll("li")]
+        .find((li) => li.querySelector(`[aria-label="${key}: Date & time"]`))!
+        .querySelector<HTMLElement>("span[tabindex]")!;
+      await act(async () => {
+        el.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+        vi.advanceTimersByTime(600);
+      });
+      return el;
+    };
+
+    it("shows the full local time with seconds and the stored text, for both rows", async () => {
+      await mountAndLoad(FM);
+      for (const [key, value] of [
+        ["created_at", "2020-05-01T10:30:15Z"],
+        ["updated_at", "2020-06-02T11:45:07Z"],
+      ]) {
+        const el = await hover(key);
+        const tip = document.querySelector('[role="tooltip"]')!;
+        expect(tip.textContent).toBe(`${formatStoredDateFull(value)}${value}`);
+        expect(tip.textContent).toMatch(/:\d\d:\d\d|\d\d[h.]\d\d[m.]\d\d/);
+        expect(el.getAttribute("aria-describedby")).toBe(tip.id);
+        await act(async () => {
+          el.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }));
+        });
+        expect(document.querySelector('[role="tooltip"]')).toBeNull();
+      }
+    });
+
+    it("follows the setting: iso gives YYYY-MM-DD HH:mm:ss", async () => {
+      await mountAndLoad(FM);
+      await setFormat({ "appearance.date-format": "iso" });
+      await hover("updated_at");
+      const tip = document.querySelector('[role="tooltip"]')!;
+      expect(tip.textContent).toBe(
+        `${formatStoredDateFull("2020-06-02T11:45:07Z", { dateFormat: "iso" })}2020-06-02T11:45:07Z`,
+      );
+      expect(tip.textContent).toMatch(/^2020-06-0[123] \d\d:\d\d:07/);
+    });
+
+    it("is reachable without the pointer: the element takes focus and a screen reader reads it", async () => {
+      await mountAndLoad(FM);
+      const el = [...host.querySelectorAll("li")]
+        .find((li) => li.querySelector('[aria-label="updated_at: Date & time"]'))!
+        .querySelector<HTMLElement>("span[tabindex]")!;
+      expect(el.tabIndex).toBe(0);
+      expect(el.querySelector(".sr-only")!.textContent).toBe(
+        `, ${formatStoredDateFull("2020-06-02T11:45:07Z")}`,
+      );
+      expect(el.hasAttribute("title")).toBe(false);
+    });
   });
 });

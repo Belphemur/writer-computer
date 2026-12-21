@@ -2,7 +2,7 @@
 // short text of a collapsed-header chip. Pure; the pins themselves live in the property types store.
 import type { PropertyRow } from "@/lib/frontmatter-properties";
 import { typeKey, type PropertyTypeInfo } from "@/lib/property-types";
-import { isStampRow } from "@/lib/note-timestamps";
+import { isOwnedRow, isStampRow, STAMP_KEYS } from "@/lib/note-timestamps";
 import { formatStoredDate, type DateFormatOptions } from "@/lib/stored-date";
 import { wikilinkLabel } from "./property-wikilink";
 import { isWikiLink } from "@/lib/wiki-links";
@@ -39,14 +39,23 @@ export function pinnedRows(
     .map((p) => p.row);
 }
 
-/** Display order of the expanded panel: pinned first in pin order, then the others in the note's
- *  order. The file's key order never changes. */
+/** Display order of the expanded panel: Writer's own rows first (`created_at`, then `updated_at`,
+ *  whatever their place in the file; only where `kept` says Writer owns them), then the pinned
+ *  rows in pin order, then the others in the note's order. A pinned owned row sits with the owned
+ *  rows here; its chip in the collapsed header is unaffected. Display only: the file's key order
+ *  never changes. */
 export function orderRows(
   rows: readonly PropertyRow[],
   byKey: Record<string, PropertyTypeInfo>,
+  kept = false,
 ): PropertyRow[] {
-  const pinned = pinnedRows(rows, byKey);
-  return pinned.length === 0 ? [...rows] : [...pinned, ...rows.filter((r) => !pinned.includes(r))];
+  const owned = STAMP_KEYS.flatMap((key) => {
+    const row = rows.find((r) => r.key === key && isOwnedRow(r, kept));
+    return row ? [row] : [];
+  });
+  const rest = rows.filter((r) => !owned.includes(r));
+  const pinned = pinnedRows(rest, byKey);
+  return [...owned, ...pinned, ...rest.filter((r) => !pinned.includes(r))];
 }
 
 function itemText(item: string): string {
