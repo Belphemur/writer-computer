@@ -291,7 +291,13 @@ impl V {
 
     fn exemptions(&self, index: &Index) -> i64 {
         index
-            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM stamp_exempt", [], |r| r.get(0))?))
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM stamp_exempt WHERE taken_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
             .unwrap()
     }
 }
@@ -926,4 +932,89 @@ fn an_app_with_no_stamper_reads_updated_at_from_the_files_never_leaves_it_to_the
     assert_eq!(crate::note_stamp::index_kept(&v.root()), Some(true));
     stamper::unregister(&v.root());
     assert_eq!(crate::note_stamp::index_kept(&v.root()), Some(false));
+}
+
+// ---- a shell command's `writer move` during a turn: its rewrites are never an edit of the turn ------
+
+fn rows(v: &V) -> i64 {
+    rusqlite::Connection::open(index_db_path(v.data.path(), &v.root()))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM stamp_exempt", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_rewrite_the_index_already_consumed_is_still_no_edit_of_the_turn_until_the_referrer_is_edited()
+{
+    use crate::vault_ops::{stamp_turn_note, TurnPre};
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    let relinked = LEGACY.replace("Body", "[[Renamed]]");
+    mechanical(&v, "a.md", &relinked);
+    v.feed(&index, "a.md");
+    assert_eq!(v.exemptions(&index), 0, "taken by the index");
+    assert_eq!(rows(&v), 1, "and still recorded");
+    // the turn ends: the referrer is not stamped
+    assert!(!stamp_turn_note(&v.root(), "a.md", &TurnPre::Changed, None));
+    assert!(!stamp_turn_note(
+        &v.root(),
+        "a.md",
+        &TurnPre::Text(Some(LEGACY.into())),
+        None
+    ));
+    assert_eq!(v.text("a.md"), relinked);
+    // the agent edited the same referrer afterwards in the turn: its hash is its own, it is stamped
+    v.write(
+        "a.md",
+        &relinked.replace("[[Renamed]]", "[[Renamed]] and more"),
+    );
+    assert!(stamp_turn_note(&v.root(), "a.md", &TurnPre::Changed, None));
+    assert!(v.text("a.md").contains("and more"));
+    assert!(stamper.is_empty());
+}
+
+#[test]
+fn a_taken_row_exempts_the_candidate_rule_once_only() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    let relinked = LEGACY.replace("Body", "Relinked");
+    mechanical(&v, "a.md", &relinked);
+    v.feed(&index, "a.md");
+    assert!(stamper.is_empty());
+    // another program writes something else, then the very same content again: not Writer's now
+    v.write("a.md", &LEGACY.replace("Body", "Elsewhere"));
+    v.feed(&index, "a.md");
+    stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+        true
+    });
+    v.write("a.md", &relinked);
+    v.feed(&index, "a.md");
+    assert_eq!(
+        stamper.len(),
+        1,
+        "the consumed row does not excuse a second time"
+    );
+}
+
+#[test]
+fn a_recorded_product_is_forgotten_at_the_day_bound() {
+    use crate::vault_ops::{stamp_turn_note, TurnPre};
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let _stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    mechanical(&v, "a.md", &LEGACY.replace("Body", "Relinked"));
+    v.feed(&index, "a.md");
+    let db = rusqlite::Connection::open(index_db_path(v.data.path(), &v.root())).unwrap();
+    db.execute("UPDATE stamp_exempt SET at = ?1", [now_ms() - 2 * DAY])
+        .unwrap();
+    // too old to vouch for the text; and the next batch removes it
+    assert!(stamp_turn_note(&v.root(), "a.md", &TurnPre::Changed, None));
+    v.write("b.md", "x\n");
+    v.feed(&index, "b.md");
+    assert_eq!(rows(&v), 0);
 }

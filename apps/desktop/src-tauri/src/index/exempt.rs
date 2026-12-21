@@ -100,8 +100,9 @@ fn with_connection<T>(
 /// the content is remembered here, per process, and the feed consumes it like a stored entry. A
 /// failure to record is never a licence to stamp Writer's own write. Bounded; lost at exit, when
 /// the file's content is no longer "just written" anyway.
-static MEMORY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<MemoryKey, i64>>> =
-    std::sync::LazyLock::new(Default::default);
+static MEMORY: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<MemoryKey, (i64, bool)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Which vault's database, which note, which content: another vault's identical note never
 /// consumes this one's entry.
@@ -133,7 +134,7 @@ pub fn record(root: &Path, rel: &str, text: &str) {
         let mut memory = MEMORY.lock();
         if memory.len() < MEMORY_CAP {
             let key = memory_key(&db.to_string_lossy(), rel, hash);
-            memory.insert(key, super::now_ms());
+            memory.insert(key, (super::now_ms(), false));
         }
     }
 }
@@ -158,25 +159,61 @@ pub fn forget(root: &Path, rel: &str, text: &str) {
 
 pub(crate) fn insert(conn: &Connection, rel: &str, hash: i64, at: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO stamp_exempt(path, hash, at) VALUES(?1, ?2, ?3)",
+        "INSERT OR REPLACE INTO stamp_exempt(path, hash, at, taken_at) VALUES(?1, ?2, ?3, NULL)",
         params![rel, hash, at],
     )?;
     Ok(())
 }
 
 /// Consumes the entry `(rel, hash)` made no more than [`MAX_AGE_MS`] before `now`: `true` when
-/// there was one (the change is Writer's own). An older entry is not consumed, it is pruned.
+/// there was one not taken yet (the change is Writer's own), once. The row stays, marked taken, so
+/// [`covers`] still answers for it; an older entry is not consumed, it is pruned.
 pub(crate) fn take(conn: &Connection, rel: &str, hash: i64, now: i64) -> rusqlite::Result<bool> {
     let key = memory_key(conn.path().unwrap_or(""), rel, hash);
-    if let Some(at) = MEMORY.lock().remove(&key) {
-        if at >= now - MAX_AGE_MS {
+    if let Some((at, taken)) = MEMORY.lock().get_mut(&key) {
+        if !*taken && *at >= now - MAX_AGE_MS {
+            *taken = true;
             return Ok(true);
         }
     }
     let n = conn
-        .prepare_cached("DELETE FROM stamp_exempt WHERE path = ?1 AND hash = ?2 AND at >= ?3")?
-        .execute(params![rel, hash, now - MAX_AGE_MS])?;
+        .prepare_cached(
+            "UPDATE stamp_exempt SET taken_at = ?4 \
+             WHERE path = ?1 AND hash = ?2 AND at >= ?3 AND taken_at IS NULL",
+        )?
+        .execute(params![rel, hash, now - MAX_AGE_MS, now])?;
     Ok(n > 0)
+}
+
+/// Is `text` of the note at `rel` the product of a mechanical write recorded within [`MAX_AGE_MS`],
+/// whether or not the index has consumed it (`take`)? The turn-end stamp asks, so a link rewrite
+/// that a shell command's `writer move` made (and an index already saw) is never stamped as an
+/// edit of the turn. A real edit of the note changes its hash and is not covered. Nothing is
+/// covered without an index database or when it cannot be read.
+pub fn covers(root: &Path, rel: &str, text: &str) -> bool {
+    let Some(hash) = crate::note_stamp::stamp_hash(text) else {
+        return false;
+    };
+    let Some(db) = db_of(root) else { return false };
+    let now = super::now_ms();
+    let remembered = MEMORY
+        .lock()
+        .get(&memory_key(&db.to_string_lossy(), rel, hash))
+        .is_some_and(|(at, _)| *at >= now - MAX_AGE_MS);
+    remembered
+        || with_connection(&db, |conn| {
+            conn.query_row(
+                "SELECT 1 FROM stamp_exempt WHERE path = ?1 AND hash = ?2 AND at >= ?3",
+                params![rel, hash, now - MAX_AGE_MS],
+                |_| Ok(()),
+            )
+            .map(|()| true)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                e => Err(e),
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Drops the entries older than [`MAX_AGE_MS`] at `now`.
@@ -199,7 +236,7 @@ pub(crate) mod testing {
         Connection::open(&db)
             .unwrap()
             .execute_batch(
-                "CREATE TABLE stamp_exempt(path TEXT NOT NULL, hash INTEGER NOT NULL, at INTEGER NOT NULL, \
+                "CREATE TABLE stamp_exempt(path TEXT NOT NULL, hash INTEGER NOT NULL, at INTEGER NOT NULL, taken_at INTEGER, \
                  PRIMARY KEY(path, hash)) WITHOUT ROWID",
             )
             .unwrap();
@@ -227,7 +264,7 @@ mod scope_tests {
     fn db(dir: &Path, name: &str) -> Connection {
         let c = Connection::open(dir.join(name)).unwrap();
         c.execute_batch(
-            "CREATE TABLE stamp_exempt(path TEXT NOT NULL, hash INTEGER NOT NULL, at INTEGER NOT NULL, \
+            "CREATE TABLE stamp_exempt(path TEXT NOT NULL, hash INTEGER NOT NULL, at INTEGER NOT NULL, taken_at INTEGER, \
              PRIMARY KEY(path, hash)) WITHOUT ROWID",
         )
         .unwrap();
@@ -239,13 +276,13 @@ mod scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (db(dir.path(), "a.sqlite"), db(dir.path(), "b.sqlite"));
         let key = memory_key(a.path().unwrap(), "n.md", 7);
-        MEMORY.lock().insert(key.clone(), 1_000);
+        MEMORY.lock().insert(key.clone(), (1_000, false));
         // another vault's identical note and content never consumes it
         assert!(!take(&b, "n.md", 7, 2_000).unwrap());
         assert!(MEMORY.lock().contains_key(&key));
         assert!(take(&a, "n.md", 7, 2_000).unwrap());
         // older than a day: not consumed
-        MEMORY.lock().insert(key, 1_000);
+        MEMORY.lock().insert(key, (1_000, false));
         assert!(!take(&a, "n.md", 7, 1_000 + MAX_AGE_MS + 1).unwrap());
     }
 }

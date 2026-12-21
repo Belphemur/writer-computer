@@ -905,6 +905,11 @@ pub fn stamp_turn_note(root: &Path, rel: &str, pre: &TurnPre, end: Option<&str>)
     if end.is_some_and(|e| e != text) {
         return false;
     }
+    // a rewrite Writer itself made (a link rewrite of `writer move` run by the turn's shell, and
+    // already consumed by the index) is no edit of the turn: the recorded product is skipped
+    if crate::index::exempt::covers(root, rel, &text) {
+        return false;
+    }
     let out = match pre {
         TurnPre::Text(old) => note_stamp::stamp(old.as_deref(), &text, s.now_ms, s.zone),
         // no earlier text to keep `created_at` from: only `updated_at` moves, as for any outside edit
