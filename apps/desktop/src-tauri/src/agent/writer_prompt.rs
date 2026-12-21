@@ -23,9 +23,9 @@ use crate::cli::mcp;
 /// the longest, Python's about 250 beside it) was counted: the worst case rendered without
 /// guidance is 3217. It went to 4400 when the memory line gained the index layout and the save
 /// loop: OpenCode has no memory engine of its own to know them, and the worst case with a
-/// 200-character memory path is 4355. A test fails above it: grow the block only by replacing
-/// text.
-pub const MAX_CHARS_MCP: usize = 4400;
+/// 200-character memory path is 4355. It went to 4500 for the one sentence that says the two timestamp keys are Writer's (said only
+/// in a vault that keeps them). A test fails above it: grow the block only by replacing text.
+pub const MAX_CHARS_MCP: usize = 4500;
 
 /// The shell route's budget: its note stands where the one "if a tool is missing" line stood and
 /// names every command of the registry in the first message, and the features say their sentences
@@ -81,6 +81,8 @@ const NAME_MAX: usize = 60;
 const INTRO: &str = "The working directory is the vault (it may hold code and skill files too). The user reviews your edits as a changes card; do not paste diffs.";
 const READ_EDIT: &str = "Read notes before editing. Make minimal, targeted {edit} changes; {write} only to create files.";
 const FRONTMATTER: &str = "Preserve YAML frontmatter: keys, order, quoting, comments.";
+/// Said after [`FRONTMATTER`] only in a vault that keeps the two keys (`PromptInput::stamps`).
+const STAMPS: &str = "`created_at` and `updated_at` are Writer's: never set them.";
 const LINKS: &str = "Wikilinks resolve by file name, not title. Attached `@` references are authoritative paths; read them first.";
 const FORBIDDEN: &str = "Never touch .obsidian/, .git/, other .writer/ files or secrets. If a path is outside the vault, say so, never work around it.";
 
@@ -287,6 +289,10 @@ pub struct PromptInput<'a> {
     /// What the features on tell every agent about their tools, joined
     /// (`features::guidance::Guidance::text`): one line, last of the rules. `None`: no line.
     pub guidance: Option<&'a str>,
+    /// The vault keeps `created_at` and `updated_at` (`note_stamp::keeps`): the frontmatter rule
+    /// says they are Writer's. Said only then: where nothing keeps them the vault's own rules
+    /// (an `AGENTS.md` that asks the agent to set `updated_at`) stand.
+    pub stamps: bool,
 }
 
 /// The block: the soul, where the chat works, then the rules (the `writer` lines when
@@ -302,12 +308,19 @@ pub fn render(input: &PromptInput<'_>) -> String {
         route,
         route_note,
         guidance,
+        stamps,
     } = *input;
     let names = Names::of(tools.tool_table());
     let mut lines: Vec<String> = [INTRO, READ_EDIT, FRONTMATTER]
         .iter()
         .map(|l| names.fill(l))
         .collect();
+    if stamps {
+        // one sentence on the frontmatter line, not a line of its own
+        let line = lines.last_mut().expect("the frontmatter rule");
+        line.push(' ');
+        line.push_str(STAMPS);
+    }
     if writer_cli {
         lines.push(PROPERTIES_CLI.to_string());
     }
@@ -375,6 +388,7 @@ mod tests {
             guidance: None,
             route: Route::Mcp,
             route_note: None,
+            stamps: false,
         })
     }
 
@@ -435,6 +449,32 @@ Vault: Notes. Working at the vault root.
     const ORCHESTRATE_CLI: &str = "- Orchestrate by default: split the work into independent parts, run sub-agents in parallel (several Agent/Task calls in one message). Delegate mechanical work (exploring and searching the vault, reading many notes, `writer` queries, summarising) to `writer-explorer`, a cheap read-only sub-agent that returns paths and short findings. Do it yourself only when very simple and fast: a single read, a one-line edit, a direct answer.\n";
 
     #[test]
+    fn the_timestamp_sentence_is_said_only_in_a_vault_that_keeps_the_keys() {
+        let with = |stamps| {
+            render(&PromptInput {
+                writer_cli: true,
+                orchestration: None,
+                memory: None,
+                place: PLACE,
+                tools: &ClaudeAdapter,
+                guidance: None,
+                route: Route::Mcp,
+                route_note: None,
+                stamps,
+            })
+        };
+        // off: the block is byte for byte what it was, so a vault's own `AGENTS.md` rule stands
+        assert_eq!(with(false), GOLDEN_CLI);
+        let on = with(true);
+        assert!(on.contains(&format!("{FRONTMATTER} {STAMPS}\n")), "{on}");
+        assert_eq!(
+            on.matches("created_at").count(),
+            1,
+            "one sentence, on the frontmatter line"
+        );
+    }
+
+    #[test]
     fn golden_text_of_both_variants() {
         assert_eq!(r(false, None, None), GOLDEN_PLAIN);
         assert_eq!(r(true, None, None), GOLDEN_CLI);
@@ -489,6 +529,7 @@ Vault: Notes. Working at the vault root.
             guidance: Some("Use the `run_python` tool."),
             route: Route::Mcp,
             route_note: None,
+            stamps: false,
         });
         assert_eq!(with.matches("code=-").count(), 1, "{with}");
     }
@@ -532,6 +573,7 @@ Vault: Notes. Working at the vault root.
                 guidance: Some(text),
                 route: Route::Mcp,
                 route_note: None,
+                stamps: false,
             })
         };
         for cli in [false, true] {
@@ -717,6 +759,7 @@ Vault: Notes. Working at the vault root.
             guidance: Some(&guidance),
             route: Route::Mcp,
             route_note: None,
+            stamps: true,
         })
         .chars()
         .count();
@@ -759,6 +802,7 @@ Vault: Notes. Working at the vault root.
             guidance: Some(&guidance),
             route: Route::Shell(tool_route::Reason::Policy),
             route_note: Some(&note),
+            stamps: true,
         })
         .chars()
         .count();
@@ -917,6 +961,7 @@ Vault: Notes. Working at the vault root.
             guidance: None,
             route: Route::Mcp,
             route_note: None,
+            stamps: false,
         });
         assert!(text.contains("`writer.search` first, also `files`, `graph_backlinks`"));
         assert!(!text.contains("mcp__"));

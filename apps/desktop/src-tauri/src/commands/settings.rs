@@ -226,6 +226,8 @@ fn set_setting_blocking(
     };
     if scope != "workspace" {
         after_global_write(app, key);
+    } else if key == crate::note_stamp::SETTING_KEY {
+        super::index::stamp_switch_changed(app, label);
     }
     Ok(config_value_to_json(&persisted))
 }
@@ -256,7 +258,11 @@ fn reset_setting_blocking(
         result.map_err(|e| AppError::Io(e.to_string()))
     };
     if scope == "workspace" {
-        with_settings_mut(app, label, reset)?
+        with_settings_mut(app, label, reset)??;
+        if key == crate::note_stamp::SETTING_KEY {
+            super::index::stamp_switch_changed(app, label);
+        }
+        Ok(())
     } else {
         with_global_settings_mut(app.state::<AppState>().inner(), &state, reset)?;
         after_global_write(app, key);

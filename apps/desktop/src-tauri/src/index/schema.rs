@@ -1,4 +1,5 @@
-//! Schema v8 (`edges`, the note-graph table; `inline_fields`; `list_items` and the extended
+//! Schema v10 (`stamp_exempt`, the writes the stamper must not take for an outside edit, and
+//! `files.stamp_at`, the raw `updated_at` property; `edges`, the note-graph table; `inline_fields`; `list_items` and the extended
 //! `tasks`; `files.kind` and `file_text`, the file-kind registry; `files.created_at`,
 //! `files.updated_at` and `files.stamp_hash`, the note timestamps), open-or-rebuild.
 
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// The core schema's version. The version stored in `meta` and compared on open is
 /// [`schema_version`]: this plus the suffix for the DDL features contribute.
-pub const SCHEMA_VERSION: &str = "8";
+pub const SCHEMA_VERSION: &str = "10";
 
 /// Core version plus `features::index_schema_suffix` (empty while no feature adds DDL), so a
 /// feature adding or changing a table rebuilds the rebuildable cache from its own folder.
@@ -34,6 +35,10 @@ CREATE TABLE files(
   -- the unchanged-file skip. `stamp_hash` is the hash of an eligible note's text without those two
   -- keys (NULL for any other file and for a note whose front matter cannot be parsed).
   created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, stamp_hash INTEGER,
+  -- the `updated_at` property's own instant (NULL when absent or unreadable), whether or not the
+  -- vault keeps it: `updated_at` above is derived from it and the vault's switch, so the switch
+  -- can be recomputed without reading a file, and the stamper's candidate rule compares it
+  stamp_at INTEGER,
   fm_json TEXT, fm_error TEXT, body_hash INTEGER,
   words INTEGER, chars INTEGER,
   -- the id of the file kind the file was indexed as (`index::kinds`), '' when it is not listed
@@ -42,6 +47,17 @@ CREATE TABLE files(
   text_indexed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX files_folder ON files(folder);
+-- Writes Writer made that are not an edit of the note (a sync, a merge, a restore, a link rewrite,
+-- the agent's Undo): `(path, stamp_hash of the text written)` is recorded BEFORE the write, so the
+-- stamper (in the app or after a `writer` CLI process wrote) does not take the change for another
+-- program's edit. Content-addressed, not timed: the index marks the entry taken (`taken_at`) when it
+-- sees that content, once, and it still says this text came from a mechanical write to the
+-- turn-end stamp until it is dropped, a day after it was recorded (`index::exempt`, ADR
+-- 2026-12-18 section 5).
+CREATE TABLE stamp_exempt(
+  path TEXT NOT NULL, hash INTEGER NOT NULL, at INTEGER NOT NULL, taken_at INTEGER,
+  PRIMARY KEY(path, hash)
+) WITHOUT ROWID;
 CREATE INDEX files_kind ON files(kind);
 -- The extracted text of a PDF or a drawing, for the lines under a content hit (the FTS table is
 -- contentless). Pages are separated by a line holding a form feed. Dropped with the file.
@@ -163,7 +179,7 @@ fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub fn meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
     conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()

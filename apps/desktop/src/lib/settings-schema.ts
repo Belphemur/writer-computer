@@ -83,15 +83,19 @@ export const SETTINGS_SCHEMA: readonly SettingDef[] = [
   ...Object.values(FEATURE_SETTINGS).flat(),
 ];
 
+/** Which layer a row writes: a `workspace` entry belongs to the vault (its own `.writer/config`,
+ *  so every device on the vault agrees), every other one to the user's global config. */
+export function scopeOf(def: { scope?: string }): "workspace" | "global" {
+  return def.scope === "workspace" ? "workspace" : "global";
+}
+
 /** Does a setting apply on this OS? An entry's `platform` names a family, as Rust's
  *  `SettingPlatform`: `macos`, or `linux` for everything else (Windows counts as Linux). Every
- *  place that lists settings as rows asks this, so a Linux-only setting never shows on a Mac. A
- *  `hidden` setting (a switch that is not for users yet) is never listed. */
+ *  place that lists settings as rows asks this, so a Linux-only setting never shows on a Mac. */
 export function appliesHere(
-  def: { platform?: string; hidden?: boolean },
+  def: { platform?: string },
   platform: Platform = detectPlatform(),
 ): boolean {
-  if (def.hidden) return false;
   if (!def.platform) return true;
   return def.platform === (platform === "macos" ? "macos" : "linux");
 }

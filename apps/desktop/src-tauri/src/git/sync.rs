@@ -268,9 +268,10 @@ fn place(root: &Path, rel: &str) -> Option<Confined> {
     vault_ops::confine_with(root, rel, PROTECTED).ok()
 }
 
-/// Writes a file of a tree: the app's one atomic write, then git's mode.
-fn put_file(at: &Confined, bytes: &[u8], mode: Mode) -> Result<(), Error> {
-    vault_ops::write_bytes_creating(&at.abs, bytes).map_err(vault_error)?;
+/// Writes a file of a tree: the app's one atomic write (a note's exemption recorded first, a sync
+/// is not an edit of it), then git's mode.
+fn put_file(root: &Path, at: &Confined, bytes: &[u8], mode: Mode) -> Result<(), Error> {
+    vault_ops::write_bytes_mechanical(root, &at.rel, &at.abs, bytes, true).map_err(vault_error)?;
     vault_ops::set_executable(&at.abs, mode == Mode::Exec).map_err(vault_error)
 }
 
@@ -326,7 +327,7 @@ fn follow_worktree(
         let target = ch.after.as_ref().map_or(Mode::Blob, |e| e.mode);
         let put = |bytes: &Option<Vec<u8>>, report: &mut Report| -> Result<(), Error> {
             match bytes {
-                Some(b) => put_file(&at, b, target)?,
+                Some(b) => put_file(root, &at, b, target)?,
                 None => vault_ops::remove_file(&at.abs).map_err(vault_error)?,
             }
             report.written.push(ch.path.clone());
@@ -361,7 +362,7 @@ fn follow_worktree(
                     };
                     let copy = conflict_copy_name(&ch.path, device, &stamp(now_seconds()), &taken);
                     if let (Some(mine), Some(copy_at)) = (&disk, place(root, &copy)) {
-                        put_file(&copy_at, mine, Mode::Blob)?;
+                        put_file(root, &copy_at, mine, Mode::Blob)?;
                         report.written.push(copy.clone());
                     }
                     put(&after, report)?;
@@ -418,14 +419,14 @@ fn follow_lfs(
             (Some(e), Some(p)) => {
                 // streamed from the store through a temp file beside the store, renamed in; the
                 // target is the confined path
-                if lfs::materialize(repo.common_dir(), abs, p)? {
+                if lfs::materialize_note(root, &at.rel, repo.common_dir(), abs, p)? {
                     vault_ops::set_executable(abs, target == Mode::Exec).map_err(vault_error)?;
                 } else {
                     // not downloaded: the pointer itself, replaced once the object is here
-                    put_file(at, &repo.blob(&e.id)?, target)?;
+                    put_file(root, at, &repo.blob(&e.id)?, target)?;
                 }
             }
-            (Some(e), None) => put_file(at, &repo.blob(&e.id)?, target)?,
+            (Some(e), None) => put_file(root, at, &repo.blob(&e.id)?, target)?,
         }
         report.written.push(ch.path.clone());
         Ok(())
@@ -935,7 +936,7 @@ pub fn record_editor_conflict(
         ..Report::default()
     };
     record_conflicts(root, &report, Seen::default())?;
-    put_file(&at, mine.as_bytes(), Mode::Blob)?;
+    put_file(root, &at, mine.as_bytes(), Mode::Blob)?;
     Ok(record)
 }
 
@@ -1028,7 +1029,7 @@ fn catch_up_lfs(
     for (rel, p) in &ready {
         // the one confinement of every write the sync makes (a refused path is left alone)
         if let Some(at) = place(&canonical, rel) {
-            lfs::materialize(common, &at.abs, p)?;
+            lfs::materialize_note(&canonical, &at.rel, common, &at.abs, p)?;
         }
     }
     if !paths.is_empty() {
@@ -1320,3 +1321,35 @@ fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error
 #[cfg(test)]
 #[path = "sync_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod exempt_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_a_sync_writes_leaves_an_exemption_so_it_is_never_stamped_as_an_outside_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".writer")).unwrap();
+        std::fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        crate::note_stamp::forget_switch(&root);
+        let db = crate::index::exempt::testing::recording_db(dir.path());
+        let at = place(&root, "Notes/Remote.md").unwrap();
+        put_file(
+            &root,
+            &at,
+            b"---\ntitle: R\n---\nFrom the other device\n",
+            Mode::Blob,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::index::exempt::testing::recorded(&db),
+            vec!["Notes/Remote.md".to_string()]
+        );
+        crate::index::exempt::use_test_db(None);
+    }
+}

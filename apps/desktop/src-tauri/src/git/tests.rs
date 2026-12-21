@@ -2483,3 +2483,21 @@ fn skill_links_are_exactly_the_lines_given_and_everything_else_is_kept() {
         .unwrap()
         .contains(".claude/skills"));
 }
+
+#[test]
+fn a_restore_from_history_leaves_an_exemption_so_it_is_never_stamped_as_an_outside_edit() {
+    let dir = vault();
+    let root = dir.path();
+    write(root, "Plan.md", "first\n");
+    let v1 = save(root, &[add("Plan.md")]);
+    write(root, "Plan.md", "second\n");
+    save(root, &[edit("Plan.md")]);
+    write(root, ".writer/config", "workspace.note-timestamps = true\n");
+    crate::note_stamp::forget_switch(&root.canonicalize().unwrap());
+    let data = tempfile::tempdir().unwrap();
+    let db = crate::index::exempt::testing::recording_db(data.path());
+    let repo = Repo::open(root).unwrap().unwrap();
+    history::restore(&repo, root, "Plan.md", &v1, "Studio").unwrap();
+    assert!(crate::index::exempt::testing::recorded(&db).contains(&"Plan.md".to_string()));
+    crate::index::exempt::use_test_db(None);
+}

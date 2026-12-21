@@ -8915,6 +8915,7 @@ impl ProjectPort for BlockPort {
                 route: ctx.route,
                 route_note: ctx.route_note,
                 guidance: ctx.guidance,
+                stamps: false,
             },
         )))
     }

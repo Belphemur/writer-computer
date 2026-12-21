@@ -406,6 +406,8 @@ fn apply_with(
         changed,
         moved,
     };
+    // The stamper cannot rename its text over a staged file or a restored one while this runs.
+    let _held = vault_ops::hold_note_writes(&plan.root);
     // 1. Verify: a referrer edited since planning would be overwritten.
     for e in &plan.edits {
         let abs = actual_abs(plan, &e.rel);
@@ -432,6 +434,13 @@ fn apply_with(
     };
     for e in &plan.edits {
         let here = actual_abs(plan, &e.rel);
+        // a link rewrite is not an edit of the note: the stamper is told, for the note's final
+        // name, before anything is written (`vault_ops::exempt_note`)
+        vault_ops::exempt_note(
+            &plan.root,
+            plan.moved.get(&e.rel).unwrap_or(&e.rel),
+            &e.after,
+        );
         let (target, temp_after) = match plan.moved.get(&e.rel) {
             Some(new_rel) => (plan.root.join(new_rel), None),
             None => (here.clone(), None::<PathBuf>),
@@ -522,6 +531,11 @@ fn apply_with(
     cleanup(&staged[done.len()..]);
     let mut still_changed: Vec<String> = Vec::new();
     for s in done {
+        vault_ops::exempt_note(
+            &plan.root,
+            plan.moved.get(&s.rel).unwrap_or(&s.rel),
+            &s.before,
+        );
         if std::fs::write(&s.target, &s.before).is_err() {
             still_changed.push(s.rel.clone());
         }

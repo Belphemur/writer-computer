@@ -69,6 +69,23 @@ pub fn platform_app_data_dir(identifier: &str) -> Result<PathBuf, String> {
     Ok(base.join(identifier))
 }
 
+static APP_DATA_DIR: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
+
+/// Remembers the app data directory an [`Index`](super::Index) was opened with, so code with no
+/// handle to it (a write that records an exemption, `index::exempt`) finds the same database. The
+/// CLI opens its index with its own resolution of the same directory, so it needs no call.
+pub(crate) fn remember_app_data_dir(dir: &Path) {
+    *APP_DATA_DIR.lock() = Some(dir.to_path_buf());
+}
+
+/// The app data directory of this process: the one an index was opened with, else the CLI's.
+pub(crate) fn app_data_dir() -> Option<PathBuf> {
+    APP_DATA_DIR
+        .lock()
+        .clone()
+        .or_else(|| cli_app_data_dir().ok())
+}
+
 /// App data directory for the headless CLI: `WRITER_INDEX_DIR` if set, else the
 /// release identifier's platform directory.
 pub fn cli_app_data_dir() -> Result<PathBuf, String> {

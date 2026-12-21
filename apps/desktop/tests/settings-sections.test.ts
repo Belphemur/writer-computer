@@ -15,7 +15,7 @@ import {
   SETTINGS_SECTIONS,
   unassignedCategories,
 } from "../src/components/settings-panel/settings-sections";
-import { appliesHere, SETTINGS_SCHEMA } from "../src/lib/settings-schema";
+import { appliesHere, scopeOf, SETTINGS_SCHEMA } from "../src/lib/settings-schema";
 import { SETTINGS_SECTION_PREFERENCE, useUIStore } from "../src/stores/ui-store";
 
 const load = async () => ({ default: () => null });
@@ -64,13 +64,14 @@ describe("settings section registry", () => {
     for (const c of claimed) expect(SETTINGS_SCHEMA.some((d) => d.category === c)).toBe(true);
   });
 
-  it("never lists a hidden setting, the vault's note-timestamps switch among them", () => {
-    const hidden = SETTINGS_SCHEMA.filter((d) => d.hidden);
-    expect(hidden.map((d) => d.key)).toEqual(["workspace.note-timestamps"]);
-    for (const d of hidden) expect(appliesHere(d)).toBe(false);
-    expect(appliesHere({ platform: undefined })).toBe(true);
-    // off until the phases that make it safe have landed
-    expect(hidden[0]!.default).toBe(false);
+  it("lists the vault's note-timestamps switch, written to the vault's own config", () => {
+    const def = SETTINGS_SCHEMA.find((d) => d.key === "workspace.note-timestamps");
+    expect(def).toBeDefined();
+    expect(appliesHere(def!)).toBe(true);
+    expect(scopeOf(def!)).toBe("workspace");
+    expect(scopeOf({})).toBe("global");
+    // the one line that turns stamping on by default once every phase has landed
+    expect(def!.default).toBe(false);
   });
 
   it("lists the expected sections", () => {

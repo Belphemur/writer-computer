@@ -572,7 +572,37 @@ fn write_note_at_with_shape(
 /// committed cannot put its older `updated_at` over the newer one. It cannot order another
 /// process (the `writer` CLI run from a shell): that stays last writer wins, as note text always
 /// was.
+///
+/// **Lock order** (one, never reversed): the repository's write lock (`features/git`
+/// `Vaults::write_lock`, held by a sync, a commit, a restore, the stamper's pass) -> this lock ->
+/// the exemption table's connection (`index::exempt`) -> the SQLite write lock. The index's writer
+/// thread takes only the last, so it never waits on the others. The windows' map (`Vaults.inner`)
+/// is taken before the stamper registry and never while any of these is held.
 static STAMPED_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The lock every write of a note takes where the vault keeps the two keys, the stamper's, the
+/// agent's turn-end pass and a restore, an Undo, a merge result or a link rewrite alike: the
+/// stamper reads a note and renames its text over it, and a write that landed between its read
+/// and its rename would be lost. With the switch off nothing stamps in the background, so
+/// nothing is taken and a write costs what it always did. Held by the caller for the whole of a
+/// write (or of a staged commit, `relocate::apply`); never taken twice by one thread.
+pub fn hold_note_writes(root: &Path) -> Option<std::sync::MutexGuard<'static, ()>> {
+    note_stamp::keeps(root).then(|| STAMPED_WRITE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Is the note-write lock free (tests: a staged commit of `relocate` runs under it).
+#[cfg(test)]
+pub(crate) fn note_writes_free() -> bool {
+    STAMPED_WRITE.try_lock().is_ok()
+}
+
+// Between the stamper's read of a note and its rename a test runs this (to land another write
+// there).
+#[cfg(test)]
+thread_local! {
+    static AFTER_STAMPER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// The one write behind every `write_note*`: `rel` says which note it is (eligibility, conflicts),
 /// `dest` is where the bytes go, exactly the path the caller was authorised for. `rel` is a
@@ -603,13 +633,19 @@ pub fn write_note_over_with(
     shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
 ) -> Result<Option<String>, VaultOpError> {
     let stamping = stamping.filter(|_| origin == Origin::Edit && note_stamp::eligible(rel));
+    let _held = hold_note_writes(root);
     match stamping {
         Some(s) => {
-            let _held = STAMPED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
             let base = stamped_text(root, rel, dest, text, s).unwrap_or_else(|| text.to_string());
-            commit_text(dest, text, base, shape)
+            commit_text(dest, text, base, shape, None)
         }
-        None => commit_text(dest, text, text.to_string(), shape),
+        None => commit_text(
+            dest,
+            text,
+            text.to_string(),
+            shape,
+            (origin == Origin::Mechanical).then_some((root, rel)),
+        ),
     }
 }
 
@@ -628,15 +664,73 @@ pub(crate) fn shape_text(
     Ok((final_text, written))
 }
 
+/// `exempt`: the vault and note of a [`Origin::Mechanical`] write, whose exemption is recorded
+/// from the final text before it is written.
 fn commit_text(
     dest: &Path,
     sent: &str,
     base: String,
     shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
+    exempt: Option<(&Path, &str)>,
 ) -> Result<Option<String>, VaultOpError> {
     let (final_text, written) = shape_text(sent, base, shape)?;
+    if let Some((root, rel)) = exempt {
+        exempt_note(root, rel, &final_text);
+        if let Err(e) = write_text(dest, &final_text) {
+            // nothing was written: the exemption must not excuse a later edit of that content
+            forget_exemption(root, rel, &final_text);
+            return Err(e);
+        }
+        return Ok(written);
+    }
     write_text(dest, &final_text)?;
     Ok(written)
+}
+
+/// Records, for the stamper, that the eligible note at `rel` is about to hold `text` by a write
+/// that is not an edit of it (an [`Origin::Mechanical`] one): the one place that decides whether a
+/// mechanical write leaves an exemption (`index::exempt`, spec rule 6). Nothing when the note is
+/// not eligible or the vault does not keep the two keys, so with the switch off a mechanical write
+/// costs the one cached [`note_stamp::keeps`] and nothing else.
+pub fn exempt_note(root: &Path, rel: &str, text: &str) {
+    if keeps_note(root, rel) {
+        crate::index::exempt::record(root, rel, text);
+    }
+}
+
+/// Takes back [`exempt_note`]'s entry after a write that failed (only where it was recorded).
+fn forget_exemption(root: &Path, rel: &str, text: &str) {
+    if keeps_note(root, rel) {
+        crate::index::exempt::forget(root, rel, text);
+    }
+}
+
+/// [`write_bytes`] (or [`write_bytes_creating`]) for a caller that is not editing the note at
+/// `rel` of the vault `root`: a sync writing the other side's tree, a merge result, a restore from
+/// history. A note's exemption is recorded first ([`exempt_note`]); any other file is written as it
+/// always was.
+pub fn write_bytes_mechanical(
+    root: &Path,
+    rel: &str,
+    abs: &Path,
+    bytes: &[u8],
+    creating: bool,
+) -> Result<(), VaultOpError> {
+    let _held = hold_note_writes(root);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        exempt_note(root, rel, text);
+    }
+    let written = if creating {
+        write_bytes_creating(abs, bytes)
+    } else {
+        write_bytes(abs, bytes)
+    };
+    if written.is_err() {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            forget_exemption(root, rel, text);
+        }
+    }
+    written
 }
 
 /// What a new note at `abs` is created with by a caller that creates it exclusively (it never
@@ -660,23 +754,177 @@ pub fn edit_bytes<'a>(root: &Path, rel: &str, bytes: &'a [u8]) -> std::borrow::C
     }
 }
 
-/// What [`note_stamp::stamp`] makes of `text` over the file at `abs`, `None` when the note is not
-/// stamped: conflicted (until its conflict is resolved), read-only or not text, or the stamp
-/// leaves the text as it is.
-fn stamped_text(root: &Path, rel: &str, abs: &Path, text: &str, s: &Stamping) -> Option<String> {
-    // The conflicts check stays a call into `git`, as the ADR names it (section 3); a point
-    // that lets the Git feature answer it is on the lead's list.
-    if crate::git::conflicts::paths(root).iter().any(|p| p == rel) {
+/// The one definition of "this note may be rewritten": what is on disk at `abs` for the note `rel`
+/// of the vault `root`. `None`: the note is conflicted (until its conflict is resolved), is not a
+/// regular writable file, or does not hold UTF-8, so nobody stamps it. `follow_leaf`: a save
+/// writes through a link at the leaf (`write_target`), so it reads through it; the stamper and the
+/// turn-end pass never follow one.
+fn rewritable(root: &Path, rel: &str, abs: &Path, follow_leaf: bool) -> Option<OnDisk> {
+    if note_stamp::is_conflicted(root, rel) {
         return None;
     }
-    let old = match std::fs::metadata(abs) {
-        Ok(m) if m.permissions().readonly() => return None,
-        Ok(_) => Some(String::from_utf8(std::fs::read(abs).ok()?).ok()?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
+    let meta = if follow_leaf {
+        std::fs::metadata(abs)
+    } else {
+        std::fs::symlink_metadata(abs)
+    };
+    match meta {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(OnDisk::Absent),
+        Ok(m) if m.is_file() && !m.permissions().readonly() => {
+            let text = String::from_utf8(std::fs::read(abs).ok()?).ok()?;
+            Some(OnDisk::Text {
+                text,
+                mtime_ms: crate::index::ms(m.modified())?,
+                size: m.len(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What [`rewritable`] found.
+enum OnDisk {
+    Absent,
+    Text {
+        text: String,
+        mtime_ms: i64,
+        size: u64,
+    },
+}
+
+/// What [`note_stamp::stamp`] makes of `text` over the file at `abs`, `None` when the note is not
+/// stamped ([`rewritable`] says no, or the stamp leaves the text as it is). The caller holds the
+/// write lock ([`hold_note_writes`]).
+fn stamped_text(root: &Path, rel: &str, abs: &Path, text: &str, s: &Stamping) -> Option<String> {
+    let old = match rewritable(root, rel, abs, true)? {
+        OnDisk::Absent => None,
+        OnDisk::Text { text, .. } => Some(text),
     };
     let out = note_stamp::stamp(old.as_deref(), text, s.now_ms, s.zone);
     (out != text).then_some(out)
+}
+
+/// What [`stamp_outside_edit`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutsideStamp {
+    /// `updated_at` was written.
+    Stamped,
+    /// Nothing was written: the note is no longer what the stamper observed, or must not be
+    /// stamped (not stampable, conflicted, read-only, a front matter that cannot be patched).
+    Dropped,
+    /// The file's modified time or size is not what was observed: a program is still writing it.
+    /// Nothing was written; the stamper waits a new quiet period with the file as it is now.
+    Moving { mtime_ms: i64, size: u64 },
+}
+
+/// Stamps an edit another program made to the note `candidate.rel` of the vault `root`
+/// ([`note_stamp::stamper`]): `updated_at` becomes the file's modified time (never later than
+/// `now_ms`), and nothing else in the note changes by a byte. Under the same lock as every stamped
+/// write, the note is read again and nothing is written unless it still hashes and reads as the
+/// stamper observed it, so a note edited since (by anyone, the app's save included) is left alone
+/// and its own event brings a new candidate.
+pub fn stamp_outside_edit(
+    root: &Path,
+    candidate: &note_stamp::stamper::Candidate,
+    now_ms: i64,
+    zone: Option<crate::local_time::Zone>,
+) -> OutsideStamp {
+    let rel = candidate.rel.as_str();
+    if !note_stamp::stampable_in_background(rel) || !note_stamp::keeps(root) {
+        return OutsideStamp::Dropped;
+    }
+    let Ok(at) = confine(root, rel) else {
+        return OutsideStamp::Dropped;
+    };
+    let _held = hold_note_writes(root);
+    let Some(OnDisk::Text {
+        text,
+        mtime_ms,
+        size,
+    }) = rewritable(root, rel, &at.abs, false)
+    else {
+        return OutsideStamp::Dropped;
+    };
+    #[cfg(test)]
+    AFTER_STAMPER_READ.with(|h| h.borrow_mut().as_mut().map(|f| f()));
+    let facts = note_stamp::facts(rel, &text, zone);
+    if facts.stamp_hash != Some(candidate.stamp_hash) || facts.updated_at != candidate.updated_at {
+        return OutsideStamp::Dropped;
+    }
+    // a program that is still writing moves the file under the stamper: it waits a new quiet
+    // period rather than being raced
+    if mtime_ms != candidate.mtime_ms || size != candidate.size {
+        return OutsideStamp::Moving { mtime_ms, size };
+    }
+    let Some(out) = note_stamp::stamp_in_place(&text, mtime_ms.min(now_ms), now_ms, zone)
+        .filter(|out| *out != text)
+    else {
+        return OutsideStamp::Dropped;
+    };
+    // another program saved since the read: its text is not the one stamped here, wait for its
+    // own event (the rename itself cannot compare, so the window is this check and the rename)
+    if std::fs::symlink_metadata(&at.abs)
+        .ok()
+        .is_none_or(|m| m.len() != size || crate::index::ms(m.modified()) != Some(mtime_ms))
+    {
+        return OutsideStamp::Moving { mtime_ms, size };
+    }
+    // never through a link planted since the check
+    match write_bytes_no_follow(&at.abs, out.as_bytes()) {
+        Ok(()) => OutsideStamp::Stamped,
+        Err(e) => {
+            log::warn!("note timestamps: could not stamp a note: {e}");
+            OutsideStamp::Dropped
+        }
+    }
+}
+
+/// An agent turn's end: stamps the note at `rel` (`abs`) the turn changed, as an
+/// [`Origin::Edit`] over the text the turn found (`pre`, `None` when the turn created it), before
+/// the turn's end images are read. `true` when it wrote. Nothing for a note that is not stampable
+/// in the background (not eligible, an agent memory file), in a vault that does not keep the keys,
+/// conflicted, read-only or deleted.
+pub fn stamp_turn_note(root: &Path, rel: &str, pre: &TurnPre, end: Option<&str>) -> bool {
+    if !note_stamp::stampable_in_background(rel) {
+        return false;
+    }
+    let Some(s) = stamping_for(root, rel) else {
+        return false;
+    };
+    // the path is confined again here: a parent replaced by a link since the turn captured the
+    // file must not redirect the write out of the vault
+    let Ok(at) = confine(root, rel) else {
+        return false;
+    };
+    let _held = hold_note_writes(root);
+    let Some(OnDisk::Text { text, .. }) = rewritable(root, rel, &at.abs, false) else {
+        return false;
+    };
+    // the end image the turn's ledger holds is the text it can vouch for: a note saved by someone
+    // else since is not the turn's, and is left as it is
+    if end.is_some_and(|e| e != text) {
+        return false;
+    }
+    // a rewrite Writer itself made (a link rewrite of `writer move` run by the turn's shell, and
+    // already consumed by the index) is no edit of the turn: the recorded product is skipped
+    if crate::index::exempt::covers(root, rel, &text) {
+        return false;
+    }
+    let out = match pre {
+        TurnPre::Text(old) => note_stamp::stamp(old.as_deref(), &text, s.now_ms, s.zone),
+        // no earlier text to keep `created_at` from: only `updated_at` moves, as for any outside edit
+        TurnPre::Changed => note_stamp::stamp_in_place(&text, s.now_ms, s.now_ms, s.zone)
+            .unwrap_or_else(|| text.clone()),
+    };
+    out != text && write_bytes_no_follow(&at.abs, out.as_bytes()).is_ok()
+}
+
+/// What an agent turn knows of a note it changed ([`stamp_turn_note`]).
+pub enum TurnPre {
+    /// The text the turn found; `None` when the turn created the note.
+    Text(Option<String>),
+    /// Only that the turn changed it (a shell command that left no earlier text).
+    Changed,
 }
 
 /// Writer keeps `name` in the note at `rel`, so it cannot be set or removed by hand (the refusal
@@ -1184,6 +1432,8 @@ mod tests {
 
     #[test]
     fn a_conflicted_note_is_not_stamped_until_its_conflict_is_settled() {
+        // the Git feature answers which notes are conflicted (installed here as its `start` does)
+        note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
         let (_d, r) = root();
         put(&r, "a/s.md", OLD);
         crate::git::conflicts::write(
@@ -1541,6 +1791,399 @@ mod tests {
         assert_eq!(new_note_text(&r, &r.join("a/new.md"), "# T\n"), "# T\n");
     }
 
+    // ---- Writer's background stamps (phase 4) -------------------------------------------------
+
+    fn keep(r: &Path) {
+        put(r, ".writer/config", "workspace.note-timestamps = true\n");
+        note_stamp::forget_switch(r);
+    }
+
+    const EDITED: &str = "---\ntitle: A\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody, edited elsewhere\n";
+
+    /// The candidate the index feed makes of the note as it is on disk now (`text`).
+    fn candidate(r: &Path, rel: &str, text: &str) -> note_stamp::stamper::Candidate {
+        let f = note_stamp::facts(rel, text, Some(crate::local_time::Zone::UTC));
+        let meta = std::fs::metadata(r.join(rel)).unwrap();
+        note_stamp::stamper::Candidate {
+            rel: rel.to_string(),
+            stamp_hash: f.stamp_hash.unwrap_or(1),
+            updated_at: f.updated_at,
+            mtime_ms: crate::index::ms(meta.modified()).unwrap(),
+            size: meta.len(),
+        }
+    }
+
+    #[test]
+    fn an_outside_edit_is_stamped_with_the_files_mtime_and_nothing_else_changes() {
+        let (_d, r) = root();
+        keep(&r);
+        put(&r, "a/o.md", EDITED);
+        let mtime =
+            crate::index::ms(std::fs::metadata(r.join("a/o.md")).unwrap().modified()).unwrap();
+        let c = candidate(&r, "a/o.md", EDITED);
+        let now = mtime + 60_000;
+        assert_eq!(
+            stamp_outside_edit(&r, &c, now, Some(crate::local_time::Zone::UTC)),
+            OutsideStamp::Stamped
+        );
+        let want = EDITED.replace("2026-12-10T09:00:00Z", &note_stamp::format_instant(mtime));
+        assert_eq!(get(&r, "a/o.md"), want);
+        // stamped once: what it wrote no longer matches what was observed
+        assert_eq!(
+            stamp_outside_edit(&r, &c, now, Some(crate::local_time::Zone::UTC)),
+            OutsideStamp::Dropped
+        );
+    }
+
+    #[test]
+    fn an_outside_stamp_never_writes_a_note_that_changed_since_it_was_observed() {
+        let (_d, r) = root();
+        keep(&r);
+        put(&r, "a/o.md", EDITED);
+        let c = candidate(&r, "a/o.md", EDITED);
+        // an editor saved, or another program wrote again, between the observation and the stamp
+        let later = EDITED.replace("elsewhere", "again");
+        put(&r, "a/o.md", &later);
+        let zone = Some(crate::local_time::Zone::UTC);
+        assert_eq!(
+            stamp_outside_edit(&r, &c, i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        assert_eq!(get(&r, "a/o.md"), later);
+        // another program set `updated_at` itself since: nothing to add
+        let c = candidate(&r, "a/o.md", &later);
+        let own = later.replace("2026-12-10T09:00:00Z", "2026-12-19T09:00:00Z");
+        put(&r, "a/o.md", &own);
+        assert_eq!(
+            stamp_outside_edit(&r, &c, i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        assert_eq!(get(&r, "a/o.md"), own);
+    }
+
+    #[test]
+    fn an_outside_stamp_skips_what_must_not_be_stamped() {
+        let zone = Some(crate::local_time::Zone::UTC);
+        // the switch is off
+        let (_d, r) = root();
+        put(&r, "a/o.md", EDITED);
+        let c = candidate(&r, "a/o.md", EDITED);
+        assert_eq!(
+            stamp_outside_edit(&r, &c, i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        assert_eq!(get(&r, "a/o.md"), EDITED);
+        keep(&r);
+        // a conflicted note
+        note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        crate::git::conflicts::write(
+            &r,
+            &crate::git::conflicts::Book {
+                files: vec![crate::git::conflicts::Record {
+                    path: "a/o.md".into(),
+                    hunks: 1,
+                    properties: vec![],
+                    base: None,
+                    theirs_path: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stamp_outside_edit(&r, &c, i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        crate::git::conflicts::clear(&r, "a/o.md").unwrap();
+        // an agent memory file, a file that is not a note, a read-only file, an unpatchable one
+        let memory = format!("{}/user.md", crate::agent::memory::VAULT_MEMORY_REL);
+        put(&r, &memory, EDITED);
+        assert_eq!(
+            stamp_outside_edit(&r, &candidate(&r, &memory, EDITED), i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        put(&r, "a/x.txt", EDITED);
+        let txt = candidate(&r, "a/x.txt", EDITED);
+        assert_eq!(
+            stamp_outside_edit(&r, &txt, i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        let abs = r.join("a/o.md");
+        let mut perms = std::fs::metadata(&abs).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&abs, perms.clone()).unwrap();
+        assert_eq!(
+            stamp_outside_edit(&r, &c, i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&abs, perms).unwrap();
+        let twice = "---\nupdated_at: 1\nupdated_at: 2\n---\nBody\n";
+        put(&r, "a/dup.md", twice);
+        let dup = candidate(&r, "a/dup.md", twice);
+        assert_eq!(
+            stamp_outside_edit(&r, &dup, i64::MAX / 2, zone),
+            OutsideStamp::Dropped
+        );
+        assert_eq!(get(&r, "a/dup.md"), twice);
+    }
+
+    #[test]
+    fn a_write_that_lands_between_the_stampers_read_and_its_rename_is_not_overwritten() {
+        let (_d, r) = root();
+        keep(&r);
+        put(&r, "a/o.md", EDITED);
+        let c = candidate(&r, "a/o.md", EDITED);
+        let restored = "---\ntitle: A\n---\nRestored from history\n";
+        let joined: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Default::default();
+        let (slot, root2) = (joined.clone(), r.clone());
+        AFTER_STAMPER_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let (root3, abs) = (root2.clone(), root2.join("a/o.md"));
+                let handle = std::thread::spawn(move || {
+                    write_bytes_mechanical(&root3, "a/o.md", &abs, restored.as_bytes(), false)
+                        .unwrap();
+                });
+                *slot.lock().unwrap() = Some(handle);
+                // long enough for an unlocked restore to finish inside the stamper's window
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }))
+        });
+        let zone = Some(crate::local_time::Zone::UTC);
+        assert_eq!(
+            stamp_outside_edit(&r, &c, i64::MAX / 2, zone),
+            OutsideStamp::Stamped
+        );
+        AFTER_STAMPER_READ.with(|h| *h.borrow_mut() = None);
+        joined.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(get(&r, "a/o.md"), restored, "the restore is the last word");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_after_the_stampers_check_is_replaced_not_written_through() {
+        let (_d, r) = root();
+        keep(&r);
+        put(&r, "a/o.md", EDITED);
+        put(&r, "outside.md", "secret\n");
+        let c = candidate(&r, "a/o.md", EDITED);
+        let (target, link) = (r.join("outside.md"), r.join("a/o.md"));
+        AFTER_STAMPER_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+            }))
+        });
+        let zone = Some(crate::local_time::Zone::UTC);
+        let _ = stamp_outside_edit(&r, &c, i64::MAX / 2, zone);
+        AFTER_STAMPER_READ.with(|h| *h.borrow_mut() = None);
+        assert_eq!(
+            get(&r, "outside.md"),
+            "secret\n",
+            "nothing went through the link"
+        );
+    }
+
+    #[test]
+    fn a_turns_changed_note_is_stamped_against_the_text_the_turn_found() {
+        let (_d, r) = root();
+        keep(&r);
+        put(&r, "a/t.md", OLD);
+        // the agent edited the body and, by the old habit, set `updated_at` itself
+        let agent = OLD
+            .replace("Body", "Body, by the agent")
+            .replace("2026-12-10T09:00:00Z", "2026-12-18");
+        put(&r, "a/t.md", &agent);
+        assert!(stamp_turn_note(
+            &r,
+            "a/t.md",
+            &TurnPre::Text(Some(OLD.into())),
+            None
+        ));
+        let after = get(&r, "a/t.md");
+        assert!(after.contains("Body, by the agent"));
+        assert!(after.contains("created_at: 2026-12-01T10:00:00Z"));
+        assert!(!after.contains("updated_at: 2026-12-18\n"), "{after}");
+        assert!(after.contains("updated_at: 20"), "{after}");
+        // a note the turn created gets both keys, whatever the agent wrote in them
+        put(&r, "a/new.md", "---\ncreated_at: 1999-01-01\n---\nNew\n");
+        assert!(stamp_turn_note(&r, "a/new.md", &TurnPre::Text(None), None));
+        let created = get(&r, "a/new.md");
+        assert!(!created.contains("1999"), "{created}");
+        assert!(created.contains("created_at: 20") && created.contains("updated_at: 20"));
+        // a body the turn left as it found it, and the keys the only difference: put back as found
+        put(&r, "a/same.md", OLD);
+        put(
+            &r,
+            "a/same.md",
+            &OLD.replace("2026-12-10T09:00:00Z", "2026-12-19T00:00:00Z"),
+        );
+        assert!(stamp_turn_note(
+            &r,
+            "a/same.md",
+            &TurnPre::Text(Some(OLD.into())),
+            None
+        ));
+        assert_eq!(get(&r, "a/same.md"), OLD);
+    }
+
+    #[test]
+    fn a_failed_mechanical_write_takes_its_exemption_back() {
+        let (d, r) = root();
+        keep(&r);
+        let db = crate::index::exempt::testing::recording_db(d.path());
+        // a directory where the note should go: the write fails
+        std::fs::create_dir_all(r.join("d.md")).unwrap();
+        let text = "---\ntitle: A\n---\nBody\n";
+        assert!(
+            write_bytes_mechanical(&r, "d.md", &r.join("d.md"), text.as_bytes(), false).is_err()
+        );
+        assert!(crate::index::exempt::testing::recorded(&db).is_empty());
+        // a write that succeeds leaves its entry
+        assert!(
+            write_bytes_mechanical(&r, "ok.md", &r.join("ok.md"), text.as_bytes(), true).is_ok()
+        );
+        assert_eq!(
+            crate::index::exempt::testing::recorded(&db),
+            vec!["ok.md".to_string()]
+        );
+        crate::index::exempt::use_test_db(None);
+    }
+
+    #[test]
+    fn a_write_that_lands_after_the_stampers_read_is_left_for_its_own_event() {
+        let (_d, r) = root();
+        keep(&r);
+        put(&r, "a/o.md", EDITED);
+        let c = candidate(&r, "a/o.md", EDITED);
+        let theirs = "---\ntitle: A\n---\nSaved by another program meanwhile, longer than before\n";
+        let (root2, abs) = (r.clone(), r.join("a/o.md"));
+        AFTER_STAMPER_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let _ = &root2;
+                std::fs::write(&abs, theirs).unwrap();
+            }))
+        });
+        let zone = Some(crate::local_time::Zone::UTC);
+        let out = stamp_outside_edit(&r, &c, i64::MAX / 2, zone);
+        AFTER_STAMPER_READ.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(out, OutsideStamp::Moving { .. }), "{out:?}");
+        assert_eq!(get(&r, "a/o.md"), theirs, "their save is not replaced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_stamp_never_follows_a_parent_replaced_by_a_link() {
+        let (_d, r) = root();
+        keep(&r);
+        let outside = TempDir::new().unwrap();
+        let theirs = "---\ntitle: Out\n---\nOutside the vault\n";
+        std::fs::write(outside.path().join("a.md"), theirs).unwrap();
+        std::os::unix::fs::symlink(outside.path(), r.join("Notes")).unwrap();
+        assert!(!stamp_turn_note(
+            &r,
+            "Notes/a.md",
+            &TurnPre::Text(Some(theirs.into())),
+            None
+        ));
+        assert!(!stamp_turn_note(&r, "Notes/a.md", &TurnPre::Changed, None));
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("a.md")).unwrap(),
+            theirs
+        );
+    }
+
+    #[test]
+    fn a_turn_stamps_only_the_text_its_ledger_holds() {
+        let (_d, r) = root();
+        keep(&r);
+        let ledger = "---\ntitle: A\n---\nWhat the turn wrote\n";
+        put(
+            &r,
+            "a/t.md",
+            "---\ntitle: A\n---\nSaved by someone else after\n",
+        );
+        assert!(!stamp_turn_note(
+            &r,
+            "a/t.md",
+            &TurnPre::Changed,
+            Some(ledger)
+        ));
+        put(&r, "a/t.md", ledger);
+        assert!(stamp_turn_note(
+            &r,
+            "a/t.md",
+            &TurnPre::Changed,
+            Some(ledger)
+        ));
+    }
+
+    #[test]
+    fn a_turns_note_with_no_earlier_text_gets_only_updated_at_moved() {
+        let (_d, r) = root();
+        keep(&r);
+        // a shell command rewrote it and no history vouches for what it was
+        put(&r, "a/s.md", EDITED);
+        assert!(stamp_turn_note(&r, "a/s.md", &TurnPre::Changed, None));
+        let after = get(&r, "a/s.md");
+        assert!(
+            after.contains("created_at: 2026-12-01T10:00:00Z"),
+            "{after}"
+        );
+        assert!(!after.contains("2026-12-10T09:00:00Z"), "{after}");
+        assert!(after.ends_with("Body, edited elsewhere\n"));
+        // a note with no front matter gets only the one key, never an invented creation time
+        put(&r, "a/p.md", "Plain\n");
+        assert!(stamp_turn_note(&r, "a/p.md", &TurnPre::Changed, None));
+        let plain = get(&r, "a/p.md");
+        assert!(
+            plain.contains("updated_at: ") && !plain.contains("created_at"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn a_turn_stamps_nothing_where_the_vault_does_not_keep_the_keys_or_the_note_is_not_stampable() {
+        let (_d, r) = root();
+        put(&r, "a/t.md", EDITED);
+        // the switch is off
+        assert!(!stamp_turn_note(
+            &r,
+            "a/t.md",
+            &TurnPre::Text(Some(OLD.into())),
+            None
+        ));
+        assert_eq!(get(&r, "a/t.md"), EDITED);
+        keep(&r);
+        let memory = format!("{}/user.md", crate::agent::memory::VAULT_MEMORY_REL);
+        put(&r, &memory, EDITED);
+        assert!(!stamp_turn_note(
+            &r,
+            &memory,
+            &TurnPre::Text(Some(OLD.into())),
+            None
+        ));
+        put(&r, "a/b.base", "views: []\n");
+        assert!(!stamp_turn_note(&r, "a/b.base", &TurnPre::Text(None), None));
+        put(
+            &r,
+            "Projects/P/.claude/skills/s/SKILL.md",
+            "---\nname: s\n---\nx\n",
+        );
+        assert!(!stamp_turn_note(
+            &r,
+            "Projects/P/.claude/skills/s/SKILL.md",
+            &TurnPre::Text(None),
+            None
+        ));
+        assert_eq!(
+            get(&r, "Projects/P/.claude/skills/s/SKILL.md"),
+            "---\nname: s\n---\nx\n"
+        );
+    }
+
     /// Every call of the `vault_ops` write helpers (`write_text`, `write_bytes*`) outside this file
     /// is listed here with its reason: a new one fails this test, so it is looked at, and a note
     /// goes through [`write_note`]. It cannot see a write that does not use them: `relocate`'s
@@ -1564,16 +2207,13 @@ mod tests {
             ("git/ignore.rs", (4, "`.gitignore`, never a note")),
             ("agent/permission_rules.rs", (1, "a rules file, never a note")),
             ("git/mod.rs", (1, "device-local git files under .writer/git")),
-            (
-                "git/sync.rs",
-                (1, "a sync writes the other side's tree: Mechanical in phase 4"),
-            ),
-            ("git/resolve.rs", (1, "a merge result: Mechanical in phase 4")),
-            ("git/history.rs", (1, "restore from history: Mechanical in phase 4")),
-            ("git/repo.rs", (1, "checkout of a tree: Mechanical in phase 4")),
+            ("git/repo.rs", (1, "`.gitattributes`, never a note")),
             (
                 "relocate/mod.rs",
-                (2, "a link rewrite and its rollback: Mechanical in phase 4"),
+                (
+                    2,
+                    "a staged link rewrite and its rollback, its exemption recorded first (`exempt_note`)",
+                ),
             ),
             (
                 "pysandbox/writeback.rs",
@@ -1680,6 +2320,9 @@ mod tests {
                 .iter()
                 .map(|l| l.trim_start())
                 .filter(|l| !l.starts_with("//") && !l.starts_with("pub fn "))
+                // the sanctioned route of a write that is not an edit of a note (a sync, a merge
+                // result, a restore): it records the note's exemption first
+                .filter(|l| !l.contains("write_bytes_mechanical("))
                 .filter(|l| {
                     [
                         "vault_ops::write_text(",

@@ -1,6 +1,11 @@
 import { useAllSettings, useResetSetting, useSetSetting } from "@/hooks/use-settings";
-import { isVisible, type SettingDef } from "@/lib/settings-schema";
+import { useWorkspaceRoot } from "@/hooks/use-workspace";
+import { isVisible, scopeOf, type SettingDef } from "@/lib/settings-schema";
 import { SettingControl } from "./setting-control";
+
+/** The scope argument of a row's write: only a vault row names one, the rest keep the default. */
+const scopeArgs = (def: SettingDef): ["workspace"] | [] =>
+  scopeOf(def) === "workspace" ? ["workspace"] : [];
 
 /** What the user did to a row: wrote `value`, or reset it. */
 export interface SettingAction {
@@ -26,7 +31,11 @@ export function SettingRows({
   const settings = useAllSettings();
   const setSetting = useSetSetting();
   const resetSetting = useResetSetting();
-  const shown = defs.filter((def) => isVisible(def, settings));
+  const vault = useWorkspaceRoot();
+  // a row that writes the vault's own config has nowhere to write until a vault is open
+  const shown = defs.filter(
+    (def) => isVisible(def, settings) && (scopeOf(def) !== "workspace" || vault),
+  );
   return (
     <div className="overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]">
       {shown.map((def, i) => (
@@ -38,11 +47,11 @@ export function SettingRows({
             def={def}
             value={settings[def.key]}
             onChange={(value) => {
-              const run = () => setSetting(def.key, value);
+              const run = () => setSetting(def.key, value, ...scopeArgs(def));
               return around ? around(def, { value, reset: false }, run) : run();
             }}
             onReset={() => {
-              const run = () => resetSetting(def.key);
+              const run = () => resetSetting(def.key, ...scopeArgs(def));
               void (around ? around(def, { reset: true }, run) : run());
             }}
             isModified={JSON.stringify(settings[def.key]) !== JSON.stringify(def.default)}

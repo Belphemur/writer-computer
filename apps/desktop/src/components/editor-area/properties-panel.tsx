@@ -40,7 +40,8 @@ import { AddPropertyRow } from "./add-property-row";
 import { BodyTags } from "./body-tags";
 import { PropertyTypeControl } from "./property-type-control";
 import { Chevron, KEY_COLUMN, PinRowButton, RemoveRowButton, ROW } from "./property-chip";
-import { isStampKey, isStampRow } from "@/lib/note-timestamps";
+import { isOwnedRow, isStampKey } from "@/lib/note-timestamps";
+import { useNoteTimestampsKept } from "@/hooks/use-note-timestamps-kept";
 import { PinnedChips } from "./pinned-chips";
 import { isPinnable, isPinned, orderRows, pinnedRows } from "./pinned-properties";
 import { PropertyKey, PropertyValue, type PropertyActions } from "./property-value";
@@ -74,6 +75,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   const [adding, setAdding] = useState(false);
   const bodyId = useId();
   const typeInfo = usePropertyTypesStore((s) => s.byKey);
+  const kept = useNoteTimestampsKept(filePath);
   const loadTypes = usePropertyTypesStore((s) => s.load);
   const setType = usePropertyTypesStore((s) => s.setType);
   const setPinned = usePropertyTypesStore((s) => s.setPinned);
@@ -94,6 +96,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   };
 
   const actions: PropertyActions = {
+    keepsStamps: kept,
     path: [],
     nested: {
       set: (path, value) => apply(setNested(frontmatter, path, value)),
@@ -129,8 +132,8 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   /** Record the type vault-wide, and convert THIS note's value as one frontmatter update (one undo
    *  step). A value that cannot be converted is left as it is and shows as not fitting the type. */
   const changeType = async (row: PropertyRow, to: PropertyType) => {
-    // Writer's own timestamps stay datetime
-    if (isStampKey(row.key)) return;
+    // Writer's own timestamps stay datetime where it keeps them
+    if (kept && isStampKey(row.key)) return;
     // plain text becomes a link only when it resolves by file name (the one async step)
     const linkNames =
       to === "relationships"
@@ -247,7 +250,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                   const { type, mixed } = typeOf(row);
                   const fits = rowFitsType(row, type);
                   // Writer's own timestamps (a key that holds a date): no type, no rename, no remove, no editor
-                  const owned = isStampRow(row);
+                  const owned = isOwnedRow(row, kept);
                   return (
                     <li key={row.key} className={ROW}>
                       <span className="-mr-2.5 flex self-center">

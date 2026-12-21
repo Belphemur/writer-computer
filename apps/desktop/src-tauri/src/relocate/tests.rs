@@ -423,3 +423,30 @@ fn an_authorized_move_still_refuses_git_and_paths_outside_the_vault() {
     assert!(root.join(".git/config").is_file() && root.join("a.md").is_file());
     assert!(outside.path().join("o.md").is_file());
 }
+
+#[test]
+fn the_staged_commit_and_the_rollback_run_under_the_note_write_lock() {
+    let (_v, _d, root, index) = vault(&[("Proj/a.md", "[[Proj/c]]\n"), ("Proj/c.md", "c\n")]);
+    fs::create_dir_all(root.join(".writer")).unwrap();
+    fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    crate::note_stamp::forget_switch(&root);
+    let p = plan(&root, &index, "Proj/c.md", "Proj/d.md", true).unwrap();
+    assert!(!p.edits.is_empty());
+    let during = std::cell::RefCell::new(Vec::new());
+    apply_with(&p, &|temp, target| {
+        during
+            .borrow_mut()
+            .push(crate::vault_ops::note_writes_free());
+        fs::rename(temp, target)
+    })
+    .unwrap();
+    assert_eq!(
+        *during.borrow(),
+        vec![false],
+        "a stamper cannot rename in between"
+    );
+}
