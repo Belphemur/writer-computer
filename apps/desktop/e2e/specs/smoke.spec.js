@@ -1,4 +1,4 @@
-import { strictEqual } from "node:assert/strict";
+import { ok, strictEqual } from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -57,8 +57,15 @@ describe("Writer app", function () {
 
       strictEqual(error, null, `IPC invoke failed: ${error}`);
 
-      // Verify on the host filesystem that the IPC actually wrote the bytes.
-      strictEqual(readFileSync(filePath, "utf-8"), expectedContent);
+      // Verify on the host filesystem that the IPC actually wrote the bytes: the body as sent,
+      // under the two front matter keys Writer keeps on every note (on by default).
+      const written = readFileSync(filePath, "utf-8");
+      ok(written.endsWith(expectedContent), `the body is not the one sent: ${written}`);
+      ok(
+        /^---\n(?:.*\n)*?created_at: \S+\n(?:.*\n)*?---\n/.test(written) &&
+          /\nupdated_at: \S+\n/.test(written),
+        `created_at and updated_at are missing: ${written}`,
+      );
     } finally {
       // Opening the workspace starts the managed-skills job on its own thread: the once-per-vault
       // migration while the vault install is off (the default), the sync while it is on. It can
