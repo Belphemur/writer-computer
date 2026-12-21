@@ -636,6 +636,7 @@ mod secrets {
         let vault = dir.path().join("vault");
         std::fs::create_dir_all(&vault).unwrap();
         let vault = vault.canonicalize().unwrap();
+        crate::vault_ops::keep_off_for_test(&vault);
         let store = PluginSecrets::new(Box::new(kc.clone()));
         store.user_set("JIRA_TOKEN", SENTINEL).unwrap();
         store

@@ -144,6 +144,8 @@ impl Rig {
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
         );
+        // the bytes are compared: this vault does not keep the two keys
+        crate::vault_ops::keep_off_for_test(&vault.path().canonicalize().unwrap());
         Rig {
             vault: vault.path().canonicalize().unwrap(),
             data: data.path().canonicalize().unwrap(),

@@ -7,6 +7,7 @@ const CHAT: &str = "chat-1";
 fn vault() -> (TempDir, PathBuf) {
     let d = TempDir::new().unwrap();
     let root = d.path().canonicalize().unwrap();
+    crate::vault_ops::keep_off_for_test(&root);
     (d, root)
 }
 

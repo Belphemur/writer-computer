@@ -1589,6 +1589,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let staged = root.join("_staged");
+        crate::vault_ops::keep_off_for_test(&root);
         fs::create_dir_all(root.join("Reports")).unwrap();
         fs::write(root.join("Reports/a.md"), "a").unwrap();
         fs::write(root.join("Reports/b.md"), "b").unwrap();

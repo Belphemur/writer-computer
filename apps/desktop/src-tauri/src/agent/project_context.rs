@@ -1266,6 +1266,19 @@ mod tests {
     }
 
     #[test]
+    fn the_block_says_the_two_keys_are_writers_by_default_and_not_where_the_vault_turns_them_off() {
+        let d = TempDir::new().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let said = |root: &Path| {
+            expected_block(root, None, true).contains("`created_at` and `updated_at` are Writer's")
+        };
+        // no setting stored: the schema's default
+        assert!(said(&root));
+        crate::vault_ops::keep_off_for_test(&root);
+        assert!(!said(&root));
+    }
+
+    #[test]
     fn the_block_names_the_vault_folder_and_the_project_by_relative_path() {
         let (_d, root, p) = project_with(&[], &[]);
         let vault = root.file_name().unwrap().to_str().unwrap();

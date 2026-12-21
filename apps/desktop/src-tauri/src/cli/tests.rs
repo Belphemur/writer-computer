@@ -55,6 +55,8 @@ impl T {
         t.write("Archive/Old.md", "old [[Beta]]\n");
         t.write("tasks.base", BASE);
         t.write(".obsidian/app.json", "{}");
+        // these tests compare bytes: the vault does not keep the two keys unless a test turns them on
+        crate::vault_ops::keep_off_for_test(t.vault.path());
         // the fixture's own `Archive/` folder is ordinary here: the archive is elsewhere unless a
         // test asks for the default (`default_archive`)
         t.set_config("files.archive-folder", "Nowhere");

@@ -81,11 +81,11 @@ impl Stamping {
 }
 
 /// The vault's switch (`.writer/config`, the workspace layer, `shared/settings.schema.json`): are
-/// the two keys kept in this vault? Hidden and off until the phases that make it safe have landed
-/// (spec "Phases"); a vault's own file, so every device on it agrees.
+/// the two keys kept in this vault? On by default (the schema's one `default` line); a vault's own
+/// file, so every device on it agrees.
 pub const SETTING_KEY: &str = "workspace.note-timestamps";
 /// The switch's value in a vault whose config does not name it: the schema's default, the one
-/// place it is written (turning stamping on by default is that one line), read once.
+/// place it is written, read once.
 pub fn default_kept() -> bool {
     static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEFAULT.get_or_init(|| {
@@ -1375,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn the_vault_switch_is_off_until_it_is_turned_on_and_its_default_is_the_schemas() {
+    fn the_vault_switch_is_on_by_default_and_its_default_is_the_schemas() {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../../shared/settings.schema.json")).unwrap();
         let def = schema["settings"]
@@ -1384,12 +1384,14 @@ mod tests {
             .iter()
             .find(|s| s["key"] == SETTING_KEY)
             .expect("the switch is in the schema");
-        // the one place the default is written: the schema (the flip to on is that line)
+        // the one place the default is written: the schema, on
         assert_eq!(def["default"].as_bool(), Some(default_kept()));
+        assert!(default_kept());
         assert_eq!(def["scope"], "workspace");
         assert!(def.get("hidden").is_none());
         let dir = tempfile::TempDir::new().unwrap();
-        assert_eq!(keeps(dir.path()), default_kept());
+        // a vault with no `.writer` at all (a new one) keeps the keys
+        assert!(keeps(dir.path()));
         std::fs::create_dir_all(dir.path().join(".writer")).unwrap();
         std::fs::write(
             dir.path().join(".writer/config"),

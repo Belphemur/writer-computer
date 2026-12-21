@@ -758,6 +758,8 @@ mod tests {
                 "---\nstatus: done\n---\n# Beta\nbeta body with the word Needle\n",
             );
             f.write(".obsidian/app.json", "{}");
+            // the bytes are compared: this vault does not keep the two keys
+            crate::vault_ops::keep_off_for_test(f.vault.path());
             f
         }
 

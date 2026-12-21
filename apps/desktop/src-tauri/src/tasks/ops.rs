@@ -146,6 +146,7 @@ mod tests {
     fn writes_one_line_and_refuses_what_it_must() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
+        crate::vault_ops::keep_off_for_test(&root);
         std::fs::write(root.join("a.md"), "x\n- [ ] one 📅 2024-03-15\ny\n").unwrap();
         std::fs::create_dir_all(root.join(".obsidian")).unwrap();
         let s = TaskSettings::default();
@@ -166,6 +167,7 @@ mod tests {
     fn add_creates_the_inbox_on_first_use_and_appends_after() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
+        crate::vault_ops::keep_off_for_test(&root);
         let s = TaskSettings::default();
         let c = add(&root, "Inbox/Tasks.md", "first", &[], &s).unwrap();
         assert_eq!(c.lines, [1]);

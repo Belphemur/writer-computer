@@ -1950,7 +1950,8 @@ mod tests {
     fn a_save_goes_to_the_authorised_path_not_to_its_normalised_name() {
         // one file name on Unix; read as a path it would climb out of the vault
         let (_d, root, _path) = stamping_vault("x\n");
-        fs::write(root.join(".writer/config"), "").unwrap();
+        // the bytes are compared: the vault does not keep the two keys
+        crate::vault_ops::keep_off_for_test(&root);
         fs::create_dir_all(root.join("draft")).unwrap();
         let odd = root.join("draft\\..\\..\\victim-save.md");
         fs::write(&odd, "old\n").unwrap();
@@ -2134,6 +2135,7 @@ mod tests {
     #[test]
     fn test_create_sidebar_entry_retries_collisions_without_overwriting() {
         let dir = TempDir::new().unwrap();
+        crate::vault_ops::keep_off_for_test(dir.path());
         let existing = dir.path().join("Untitled.md");
         fs::write(&existing, "existing content").unwrap();
 

@@ -136,6 +136,8 @@ fn names_and_ids() {
 #[test]
 fn save_creates_in_the_project_and_loads_back() {
     let (_d, root) = vault();
+    // the bytes are compared: this vault does not keep the two keys
+    crate::vault_ops::keep_off_for_test(&root);
     let md = note(
         ID,
         Some("Projects/Demo"),
