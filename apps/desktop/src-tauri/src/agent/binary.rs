@@ -301,6 +301,42 @@ pub fn run_capture(
     timeout: Duration,
     max_out: u64,
 ) -> Option<(bool, String)> {
+    let (cmd, opts) = capture_command(program, args, cwd, stdin_text, timeout, max_out);
+    let out = process_run::run(spawner, cmd, &opts).ok()?;
+    Some((out.ok(), out.stdout))
+}
+
+/// [`run_capture`] for a program whose answer comes first and which may then fail to end (the
+/// model list: it answers, then waits): what it printed is returned even when the timeout ended
+/// it, the first and the last bytes when more than `max_out` (the answer is first). `None` only
+/// when it could not start or was stopped.
+pub fn run_capture_partial(
+    spawner: &Spawner,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    stdin_text: Option<&str>,
+    timeout: Duration,
+    max_out: u64,
+) -> Option<String> {
+    let (cmd, opts) = capture_command(program, args, cwd, stdin_text, timeout, max_out);
+    // a wrapper that answers, leaves a background process holding the pipe and exits must still
+    // give its answer: the group is ended with the program
+    let opts = opts.kill_group_on_exit();
+    let done = process_run::run_to_end(spawner, cmd, &opts, process_run::Keep::Ends).ok()?;
+    Some(done.output.stdout)
+}
+
+/// The one command line of a fixed, short-lived `claude` run: the filtered environment, no
+/// stderr, the stdin text when there is one.
+fn capture_command(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    stdin_text: Option<&str>,
+    timeout: Duration,
+    max_out: u64,
+) -> (Command, RunOptions) {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env_clear()
@@ -313,8 +349,7 @@ pub fn run_capture(
     if let Some(text) = stdin_text {
         opts = opts.stdin(text);
     }
-    let out = process_run::run(spawner, cmd, &opts).ok()?;
-    Some((out.ok(), out.stdout))
+    (cmd, opts)
 }
 
 /// [`run_capture`] for a probe: no stdin, in the temp dir, the first 16 KiB.

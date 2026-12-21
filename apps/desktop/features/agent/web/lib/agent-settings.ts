@@ -3,7 +3,7 @@
  * keys and their defaults live in `shared/settings.schema.json` (one contract for Rust and TS);
  * nothing here repeats a default.
  */
-import { EFFORT_LEVELS } from "@/lib/features/agent-backends";
+import { EFFORT_LEVELS, stringList as list } from "@/lib/features/agent-backends";
 import { agentSettingDefault } from "./setting-default";
 
 export { agentSettingDefault };
@@ -20,15 +20,6 @@ function read(settings: Record<string, unknown>, key: string): unknown {
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
-const list = (v: unknown): string[] =>
-  Array.isArray(v)
-    ? v.filter((x): x is string => typeof x === "string" && x.trim() !== "")
-    : typeof v === "string"
-      ? v
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
 
 const isEffort = (v: unknown): v is Effort => (EFFORT_LEVELS as readonly unknown[]).includes(v);
 

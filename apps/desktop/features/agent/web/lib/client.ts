@@ -64,6 +64,20 @@ export interface AgentClient {
 /** The wire answers `null` for a command without a result; the pane's interface says `void`. */
 const done = (p: Promise<unknown>): Promise<void> => p.then(() => undefined);
 
+/** The model list commands. Not part of the chat transport (`AgentClient`): they run no chat, so
+ *  the golden-replaying client has none. */
+export interface AgentModelsClient {
+  /** Asks the backend's program for its models now (no chat, no turn) and keeps the answer. */
+  listModels(args: Args<"agent_list_models">): Promise<Result<"agent_list_models">>;
+  /** The last list the program gave, read from the app data without running it; null: never. */
+  knownModels(args: Args<"agent_known_models">): Promise<Result<"agent_known_models">>;
+}
+
+export const createTauriModelsClient = (): AgentModelsClient => ({
+  listModels: (a) => call("agent_list_models", a),
+  knownModels: (a) => call("agent_known_models", a),
+});
+
 export function createTauriAgentClient(): AgentClient {
   return {
     detectBinary: (a) => call("agent_detect_binary", a),
