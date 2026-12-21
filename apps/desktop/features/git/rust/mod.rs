@@ -34,7 +34,7 @@
 //! (Settings > Git) gets no commit, no timer action and no error from any hook.
 
 mod bindings;
-mod cli;
+pub(crate) mod cli;
 mod commands;
 mod ipc;
 pub(crate) mod runtime;

@@ -4,7 +4,9 @@
 
 use super::args::Args;
 use super::CliError;
-use super::{cmd_app, cmd_files, cmd_graph, cmd_notes, cmd_query, cmd_skills, mcp, Ctx};
+use super::{
+    cmd_app, cmd_files, cmd_graph, cmd_notes, cmd_query, cmd_skills, cmd_stamps, mcp, Ctx,
+};
 pub use crate::tool_kind::Kind;
 
 pub type Handler = fn(&Ctx, &Args, &CommandSpec) -> Result<String, CliError>;
@@ -1463,6 +1465,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         reads,
         cmd_skills::skills_bundle
     ),
+    // Timestamps
+    CommandSpec {
+        row: row(
+            Kind::Edit,
+            "Migrated note timestamps",
+            "Migrating note timestamps",
+        ),
+        ..cmd!(
+        "timestamps:migrate",
+        "Timestamps",
+        "Fill created_at and updated_at on the vault's notes from Git history, else the stored date, else the file's times. A dry run that lists what it would write unless `apply` is given; for the vault's owner, never an agent (not a tool). With Writer's version history on, the apply is one version",
+        &[p("format", "text | json")],
+        &[(
+            "apply",
+            "write the notes (without it nothing is written)"
+        )],
+        &["text", "json"],
+        Some("text"),
+        writes,
+        cmd_stamps::migrate
+    )
+    },
     // Meta
     cmd!(
         "mcp",

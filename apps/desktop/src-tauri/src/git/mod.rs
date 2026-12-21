@@ -12,6 +12,8 @@
 //! - `scheduler.rs`: the cadence state machine (pure, time is an argument);
 //! - `config_write.rs`: the repository's own config and remote bookkeeping (add, set-url, remove, tracking
 //!   branch) through gix, never the user's config;
+//! - `note_history.rs`: the one pass over the history that gives every note its last content
+//!   commit and its first commit (the note-timestamps migration);
 //! - `history.rs`: file versions, deleted files, diffs and Restore (shared text diff);
 //! - `baseline.rs`: what the history can vouch for about a file as it was when an agent turn began
 //!   (the agent's `agent.turn-baseline`, ADR 2026-11-23);
@@ -40,6 +42,7 @@ mod lfs_tests;
 mod log_tests;
 pub mod merge;
 pub mod message;
+pub mod note_history;
 pub mod plugin_scan;
 pub mod renames;
 pub mod repo;
@@ -53,6 +56,8 @@ pub mod state;
 pub mod sync;
 #[cfg(test)]
 pub(crate) mod test_child;
+#[cfg(test)]
+pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
 pub mod transport;
@@ -429,6 +434,29 @@ pub fn commit_user_with(
         made = Some(repo.commit(&notes, &message)?);
     }
     Ok(made)
+}
+
+/// Commits, as one commit with `message`, exactly the pending changes `pick` accepts and nothing
+/// else (the rest of the working tree stays pending): what a bulk operation of Writer's own that
+/// must not sweep up the user's other edits uses (the note-timestamps migration). `None` when
+/// none of them is pending. Refuses like every commit during a merge, a rebase and the like.
+pub fn commit_picked(
+    root: &Path,
+    device: &str,
+    pick: &dyn Fn(&Change) -> bool,
+    message: &Message,
+    lfs: Lfs,
+    exec: Option<&transport::Exec>,
+) -> Result<Option<String>> {
+    let Some(repo) = before_commit(root, device)?.map(|r| configured(r, lfs, exec)) else {
+        return Ok(None);
+    };
+    let (changes, _) = committable(root, &repo, repo.changes()?);
+    let picked: Vec<Change> = changes.into_iter().filter(|c| pick(c)).collect();
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    repo.commit(&picked, message).map(Some)
 }
 
 /// The chat a changed chat note is (id and title from its note, the committed one for a delete).

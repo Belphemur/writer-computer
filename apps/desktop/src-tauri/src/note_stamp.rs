@@ -16,6 +16,7 @@
 //! Nothing here touches the disk but [`keeps`], which reads the vault's config. The one write path
 //! that calls [`stamp`] is `vault_ops::write_note`.
 
+pub mod migrate;
 pub mod stamper;
 
 use crate::agent::memory::VAULT_MEMORY_REL;

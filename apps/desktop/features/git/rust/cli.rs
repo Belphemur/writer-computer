@@ -176,7 +176,7 @@ fn kind_of(c: &Change) -> (&'static str, String, Option<String>) {
 /// The LFS settings from the settings file (the same `Config` the app reads), with `git-lfs`
 /// looked for as the app does, and only when the setting is on. The second value is that probe
 /// (`None` while off).
-fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliError> {
+pub(crate) fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliError> {
     let data_dir = ctx.env.data_dir()?;
     let cfg = super::runtime::Config::from_lookup(|k| config::read_global_value(&data_dir, k));
     let probe = cfg

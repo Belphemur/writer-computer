@@ -760,8 +760,35 @@ pub fn edit_bytes<'a>(root: &Path, rel: &str, bytes: &'a [u8]) -> std::borrow::C
 /// writes through a link at the leaf (`write_target`), so it reads through it; the stamper and the
 /// turn-end pass never follow one.
 fn rewritable(root: &Path, rel: &str, abs: &Path, follow_leaf: bool) -> Option<OnDisk> {
+    rewritable_why(root, rel, abs, follow_leaf).ok()
+}
+
+/// Why a note may not be rewritten ([`rewritable`]): what a migration lists beside the note it
+/// leaves alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwritable {
+    /// Unresolved Git conflict.
+    Conflicted,
+    /// The file is a link (never followed).
+    Symlink,
+    ReadOnly,
+    /// Not UTF-8.
+    NotText,
+    /// Not a regular file.
+    NotAFile,
+    /// Could not be read.
+    Unreadable,
+}
+
+/// [`rewritable`] with the reason it is not.
+fn rewritable_why(
+    root: &Path,
+    rel: &str,
+    abs: &Path,
+    follow_leaf: bool,
+) -> Result<OnDisk, Unwritable> {
     if note_stamp::is_conflicted(root, rel) {
-        return None;
+        return Err(Unwritable::Conflicted);
     }
     let meta = if follow_leaf {
         std::fs::metadata(abs)
@@ -769,16 +796,65 @@ fn rewritable(root: &Path, rel: &str, abs: &Path, follow_leaf: bool) -> Option<O
         std::fs::symlink_metadata(abs)
     };
     match meta {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(OnDisk::Absent),
-        Ok(m) if m.is_file() && !m.permissions().readonly() => {
-            let text = String::from_utf8(std::fs::read(abs).ok()?).ok()?;
-            Some(OnDisk::Text {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OnDisk::Absent),
+        Err(_) => Err(Unwritable::Unreadable),
+        Ok(m) if m.file_type().is_symlink() => Err(Unwritable::Symlink),
+        Ok(m) if !m.is_file() => Err(Unwritable::NotAFile),
+        Ok(m) if m.permissions().readonly() => Err(Unwritable::ReadOnly),
+        Ok(m) => {
+            let bytes = std::fs::read(abs).map_err(|_| Unwritable::Unreadable)?;
+            let text = String::from_utf8(bytes).map_err(|_| Unwritable::NotText)?;
+            Ok(OnDisk::Text {
                 text,
-                mtime_ms: crate::index::ms(m.modified())?,
+                mtime_ms: crate::index::ms(m.modified()).ok_or(Unwritable::Unreadable)?,
                 size: m.len(),
             })
         }
-        _ => None,
+    }
+}
+
+/// The text of the note at `rel` as a migration reads it, or why the note may not be rewritten
+/// (the same definition as every background rewrite: [`rewritable`], a link never followed).
+pub fn read_rewritable(root: &Path, rel: &str) -> Result<String, Unwritable> {
+    match rewritable_why(root, rel, &root.join(rel), false)? {
+        OnDisk::Text { text, .. } => Ok(text),
+        OnDisk::Absent => Err(Unwritable::Unreadable),
+    }
+}
+
+/// What [`write_note_if_unchanged`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditionalWrite {
+    Written,
+    /// The note is not what the caller read (another program or window saved it since): nothing
+    /// was written.
+    Changed,
+    /// The note may not be rewritten: nothing was written.
+    Unwritable(Unwritable),
+}
+
+/// [`write_note`] with [`Origin::Mechanical`] for a caller that worked `text` out from the note
+/// it read (`before`): under the note-write lock the note is read again and nothing is written
+/// unless it still holds exactly `before`, so a save that landed between the read and the write
+/// is never overwritten. (The lock is the app's own; across processes the window is this check
+/// and the rename.) The exemption is recorded like any mechanical write.
+pub fn write_note_if_unchanged(
+    root: &Path,
+    rel: &str,
+    before: &str,
+    text: &str,
+) -> Result<ConditionalWrite, VaultOpError> {
+    confine(root, rel)?;
+    let abs = root.join(rel);
+    let _held = hold_note_writes(root);
+    match rewritable_why(root, rel, &abs, false) {
+        Err(why) => Ok(ConditionalWrite::Unwritable(why)),
+        Ok(OnDisk::Absent) => Ok(ConditionalWrite::Changed),
+        Ok(OnDisk::Text { text: now, .. }) if now != before => Ok(ConditionalWrite::Changed),
+        Ok(OnDisk::Text { .. }) => {
+            commit_text(&abs, text, text.to_string(), None, Some((root, rel)))?;
+            Ok(ConditionalWrite::Written)
+        }
     }
 }
 
