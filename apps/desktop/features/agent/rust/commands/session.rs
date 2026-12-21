@@ -15,19 +15,13 @@ use crate::agent::cli_launcher;
 use crate::agent::events::*;
 use crate::agent::ports::InjectAgentsMd;
 use crate::agent::project_context::SourceIndex;
-use crate::agent::session::{Rejected, Sink, StartParams, StartedIds};
+use crate::agent::session::{Sink, StartParams, StartedIds};
 use crate::commands::blocking;
 use crate::error::AppError;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime};
-
-/// A refusal of the session is a sentence for the person (a card's answer that could not be
-/// saved, a chat that is gone), shown as it is: not a path, so no "Invalid path:" in front.
-fn rejected(r: Rejected) -> AppError {
-    AppError::Refused(r.0)
-}
 
 fn sink_for<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Sink {
     let app = app.clone();
@@ -193,7 +187,7 @@ pub async fn agent_start<R: Runtime>(
             sources,
             ..params
         };
-        let started = sessions(&app)?.start(params).map_err(rejected);
+        let started = sessions(&app)?.start(params).map_err(AppError::from);
         log::info!(
             target: "agent",
             "agent: start for chat {short} returned in {}ms (ok {})",
@@ -224,7 +218,7 @@ pub async fn agent_send<R: Runtime>(
     blocking(move || {
         let sent = sessions(&app)?
             .send(&label, &chat_id, text, &context)
-            .map_err(rejected);
+            .map_err(AppError::from);
         log::info!(target: "agent", "agent: send for chat {short} returned in {}ms (ok {})", began.elapsed().as_millis(), sent.is_ok());
         sent
     })
@@ -248,7 +242,7 @@ pub async fn agent_steer<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .steer(&label, &chat_id, &message_id, text, &context)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -270,7 +264,7 @@ pub async fn agent_queue<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .queue_line(&label, &chat_id, &message_id, text, &context)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -288,7 +282,7 @@ pub async fn agent_unqueue<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .unqueue(&label, &chat_id, &message_id)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -303,7 +297,7 @@ pub async fn agent_cancel<R: Runtime>(
     let short = id8(&chat_id);
     log::info!(target: "agent", "agent: stop entered for chat {short}");
     blocking(move || {
-        let found = sessions(&app)?.cancel(&label, &chat_id).map_err(rejected);
+        let found = sessions(&app)?.cancel(&label, &chat_id).map_err(AppError::from);
         match &found {
             Ok(stopped) => {
                 log::info!(target: "agent", "agent: stop for chat {short} answered (a turn was found: {stopped})")
@@ -339,7 +333,7 @@ pub async fn agent_permission<R: Runtime>(
                 rules,
                 message,
             )
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -357,7 +351,7 @@ pub async fn agent_answer_question<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .answer_question(&label, &chat_id, &request_id, answers)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -396,10 +390,10 @@ pub async fn agent_answer_secret<R: Runtime>(
         match answer {
             SecretAnswer::NotNow => sessions
                 .decline_secrets(&label, &chat_id, &request_id)
-                .map_err(rejected),
+                .map_err(AppError::from),
             SecretAnswer::Mute => sessions
                 .mute_secret_asks(&label, &chat_id, &request_id)
-                .map_err(rejected),
+                .map_err(AppError::from),
             SecretAnswer::Grant => {
                 let name = sessions
                     .grantable_secret_row(
@@ -408,7 +402,7 @@ pub async fn agent_answer_secret<R: Runtime>(
                         &request_id,
                         &name.ok_or_else(|| AppError::Refused("which secret?".into()))?,
                     )
-                    .map_err(rejected)?;
+                    .map_err(AppError::from)?;
                 let consumer = consumers
                     .iter()
                     .find(|c| c.id == crate::secret_consumers::AGENT)
@@ -421,7 +415,7 @@ pub async fn agent_answer_secret<R: Runtime>(
                 }
                 let project = sessions
                     .project_of(&label, &chat_id)
-                    .map_err(rejected)?
+                    .map_err(AppError::from)?
                     .to_string_lossy()
                     .into_owned();
                 crate::secret_confirm::grant_from_card(
@@ -434,7 +428,7 @@ pub async fn agent_answer_secret<R: Runtime>(
                 .map_err(io)?;
                 sessions
                     .finish_secret_row(&label, &chat_id, &request_id, &name, SecretOutcome::Granted)
-                    .map_err(rejected)
+                    .map_err(AppError::from)
             }
         }
     })
@@ -458,10 +452,10 @@ pub async fn agent_open_secret_entry<R: Runtime>(
         let agents = sessions(&app)?;
         let name = agents
             .open_secret_row(&label, &chat_id, &request_id, &name)
-            .map_err(rejected)?;
+            .map_err(AppError::from)?;
         let project = agents
             .project_of(&label, &chat_id)
-            .map_err(rejected)?
+            .map_err(AppError::from)?
             .to_string_lossy()
             .into_owned();
         let done: Box<dyn FnOnce(&crate::secret_entry::Saved) + Send> = {
@@ -566,7 +560,7 @@ pub async fn agent_answer_secret_run<R: Runtime>(
                 answer,
                 &read_only.unwrap_or_default(),
             )
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -583,7 +577,7 @@ pub async fn agent_revoke_chat_allow<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .revoke_chat_allow(&label, &chat_id, &allow_id)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -599,7 +593,7 @@ pub async fn agent_set_permission_mode<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .set_permission_mode(&label, &chat_id, mode)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -616,7 +610,7 @@ pub async fn agent_set_model<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .set_model(&label, &chat_id, model, effort)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -630,7 +624,12 @@ pub async fn agent_reload<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ReloadOutcome, AppError> {
     let label = webview.label().to_string();
-    blocking(move || sessions(&app)?.reload(&label, &chat_id).map_err(rejected)).await
+    blocking(move || {
+        sessions(&app)?
+            .reload(&label, &chat_id)
+            .map_err(AppError::from)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -640,7 +639,12 @@ pub async fn agent_close<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     let label = webview.label().to_string();
-    blocking(move || sessions(&app)?.close(&label, &chat_id).map_err(rejected)).await
+    blocking(move || {
+        sessions(&app)?
+            .close(&label, &chat_id)
+            .map_err(AppError::from)
+    })
+    .await
 }
 
 /// Rebind an open chat to another CLI session; the next spawn `--resume`s it. (Opening a saved
@@ -656,7 +660,7 @@ pub async fn agent_resume<R: Runtime>(
     blocking(move || {
         sessions(&app)?
             .resume(&label, &chat_id, &session_id)
-            .map_err(rejected)
+            .map_err(AppError::from)
     })
     .await
 }
@@ -742,18 +746,4 @@ pub async fn agent_revert_changes<R: Runtime>(
             .revert(&chat_id, &turn_id, &root, &paths))
     })
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A refusal of the session reaches the web as its sentence: no variant adds "Invalid path:"
-    /// in front of a card's answer that could not be saved.
-    #[test]
-    fn a_rejection_is_shown_as_its_own_sentence() {
-        let e = rejected(Rejected("Too many saved shell rules".into()));
-        let wire = serde_json::to_string(&e).unwrap();
-        assert_eq!(wire, "\"Too many saved shell rules\"");
-    }
 }

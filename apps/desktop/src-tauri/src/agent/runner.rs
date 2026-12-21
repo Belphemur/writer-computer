@@ -278,7 +278,7 @@ struct Ticket {
 /// (a rule over the limit, the saved-rules budgets, no store yet) say themselves; only a real
 /// store write failure says the keychain, never in its own words, which can name a path.
 pub(crate) fn approval_refusal(e: &str) -> (&'static str, String) {
-    use crate::plugin_secrets::{NEEDS_SKILL, RULE_REFUSALS};
+    use crate::plugin_secrets::{Refusal, NEEDS_SKILL};
     use crate::secret_confirm::{DECLINED, UNAVAILABLE};
     if e == DECLINED {
         (
@@ -293,8 +293,8 @@ pub(crate) fn approval_refusal(e: &str) -> (&'static str, String) {
         )
     } else if e == UNAVAILABLE {
         ("unavailable", UNAVAILABLE.into())
-    } else if let Some((kind, text)) = RULE_REFUSALS.iter().find(|(_, text)| e == *text) {
-        (kind, (*text).into())
+    } else if let Some(refusal) = Refusal::from_error(e) {
+        (refusal.kind(), refusal.sentence())
     } else {
         (
             "store",

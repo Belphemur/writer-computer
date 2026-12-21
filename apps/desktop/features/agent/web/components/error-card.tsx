@@ -6,7 +6,6 @@ import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { useSettingsStore } from "@/stores/settings-store";
 import { openExternal } from "@/lib/link-activation";
 import { copyRecentErrors } from "@/lib/log-actions";
-import { isBusy } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
 import { Ico } from "./agent-icon";
 
@@ -50,8 +49,9 @@ export function ErrorCard({ chat }: { chat: Chat }) {
   let title = "Something went wrong";
   let body: string | null = err.message;
   let actions: React.ReactNode = null;
-  // a turn still open (a card that could not be answered) is not sent again: Retry would do nothing
-  const retry = isBusy(chat) ? null : <Button onClick={() => void retryAgent()}>Retry</Button>;
+  // an answer that could not be saved is answered again on its card: Retry would send the turn's
+  // message again
+  const retry = err.answering ? null : <Button onClick={() => void retryAgent()}>Retry</Button>;
   switch (err.kind) {
     case "binary-not-found":
       title = `${backend.product} was not found`;

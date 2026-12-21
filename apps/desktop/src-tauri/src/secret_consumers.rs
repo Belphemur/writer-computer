@@ -53,6 +53,9 @@ pub struct Rules {
     pub env_name_max_length: usize,
     pub id_max_length: usize,
     pub agent_min_value_bytes: usize,
+    /// The longest shell rule "Always allow" keeps, in characters (the permission card offers no
+    /// "Always allow" for a longer one).
+    pub shell_rule_max_chars: usize,
     pub reserved_names: Vec<String>,
     pub reserved_prefixes: Vec<String>,
 }

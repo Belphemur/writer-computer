@@ -106,6 +106,17 @@ describe("tool kinds", () => {
     ];
     expect(permissionChoices(exact)).toEqual([]);
     expect(alwaysTooLong(exact)).toBe(true);
+    // only the shell tool's rules are limited (Writer keeps no other tool's): the table's role says
+    const readRule: PermissionSuggestion[] = [
+      {
+        type: "addRules",
+        behavior: "allow",
+        destination: "localSettings",
+        rules: [{ toolName: "Read", ruleContent: "x".repeat(1500) }],
+      },
+    ];
+    expect(permissionChoices(readRule).map((c) => c.persist)).toEqual(["project", "session"]);
+    expect(alwaysTooLong(readRule)).toBe(false);
     // characters, not UTF-16 units: 1024 emoji fit
     expect(
       alwaysTooLong(

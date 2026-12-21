@@ -1166,7 +1166,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
         s.chats[chatId]
           ? withChat(s, chatId, {
               ...s.chats[chatId]!,
-              error: { kind: "unknown", message: m, retryable: true, at: Date.now() },
+              error: {
+                kind: "unknown",
+                message: m,
+                retryable: false,
+                answering: true,
+                at: Date.now(),
+              },
             })
           : s,
       );

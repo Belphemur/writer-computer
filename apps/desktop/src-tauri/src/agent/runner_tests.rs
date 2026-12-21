@@ -1688,28 +1688,29 @@ fn a_refused_dialog_stores_no_shell_rule_and_the_card_stays_open() {
 /// rule. Each leaves the card open.
 #[test]
 fn a_refused_always_allow_says_why_and_the_keychain_only_when_it_was_the_keychain() {
-    use crate::plugin_secrets as ps;
-    let cases: [(&str, &str); 7] = [
-        (ps::RULE_TOO_LONG, ps::RULE_TOO_LONG),
-        (ps::RULE_EMPTY, ps::RULE_EMPTY),
-        (ps::RULES_TOO_MANY, ps::RULES_TOO_MANY),
-        (ps::RULES_TOO_BIG, ps::RULES_TOO_BIG),
+    use crate::plugin_secrets::Refusal;
+    // every refusal of the table says itself on the card
+    let mut cases: Vec<(String, String)> = Refusal::ALL
+        .iter()
+        .map(|r| (r.sentence(), r.sentence()))
+        .collect();
+    cases.extend([
         (
-            crate::secret_confirm::UNAVAILABLE,
-            crate::secret_confirm::UNAVAILABLE,
+            crate::secret_confirm::UNAVAILABLE.to_string(),
+            crate::secret_confirm::UNAVAILABLE.to_string(),
         ),
         (
-            crate::secret_confirm::DECLINED,
-            "Not confirmed in the dialog; nothing was saved",
+            crate::secret_confirm::DECLINED.to_string(),
+            "Not confirmed in the dialog; nothing was saved".to_string(),
         ),
         (
             // the store's own words (a path, the OS's reason) never reach the card
-            "keychain locked: /Users/someone/Library/Keychains/login.keychain-db",
-            "Writer could not save the approval in the system keychain",
+            "keychain locked: /Users/someone/Library/Keychains/login.keychain-db".to_string(),
+            "Writer could not save the approval in the system keychain".to_string(),
         ),
-    ];
+    ]);
     for persist in [PermissionPersist::Project, PermissionPersist::Session] {
-        for (error, shown) in cases {
+        for (error, shown) in &cases {
             let mut h = Harness::new(&["permission-deny"], "normal");
             let approvals = Arc::new(FakeApprovals::default());
             *approvals.fail_with.lock() = Some(error.to_string());
@@ -1731,7 +1732,7 @@ fn a_refused_always_allow_says_why_and_the_keychain_only_when_it_was_the_keychai
                 Some(vec!["python3 -c 'print(2)'".to_string()]),
                 None,
             );
-            assert_eq!(r.unwrap_err().0, shown, "{persist:?} {error}");
+            assert_eq!(&r.unwrap_err().0, shown, "{persist:?} {error}");
             assert!(approvals.shell.lock().is_empty());
         }
     }

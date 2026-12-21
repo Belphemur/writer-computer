@@ -29,7 +29,7 @@ pub async fn agent_list_skills<R: Runtime>(
     // the chat's backend names the bundled skills (`/writer:<name>` for Claude)
     let backend = super::super::sessions(&app)?
         .backend_for(backend.as_deref())
-        .map_err(|r| AppError::InvalidPath(r.0))?;
+        .map_err(AppError::from)?;
     blocking(move || {
         let root = root
             .canonicalize()

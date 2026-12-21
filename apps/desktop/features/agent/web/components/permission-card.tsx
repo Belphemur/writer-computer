@@ -159,20 +159,22 @@ export function PermissionCard({
               disabled={!projectChoice}
               title={tooLong ? TOO_LONG_HINT : undefined}
               onClick={() => projectChoice && always(projectChoice)}
-              className="rounded-l-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50 disabled:hover:bg-transparent"
+              className={`${choices.length > 0 ? "rounded-l-md" : "rounded-md"} border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50 disabled:hover:bg-transparent`}
             >
               Always allow
             </button>
-            <button
-              type="button"
-              aria-label="More always-allow choices"
-              aria-haspopup="menu"
-              aria-expanded={menu}
-              onClick={() => setMenu((v) => !v)}
-              className="rounded-r-md border border-l-0 border-[var(--line-subtle)] px-1.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)]"
-            >
-              ▾
-            </button>
+            {choices.length > 0 && (
+              <button
+                type="button"
+                aria-label="More always-allow choices"
+                aria-haspopup="menu"
+                aria-expanded={menu}
+                onClick={() => setMenu((v) => !v)}
+                className="rounded-r-md border border-l-0 border-[var(--line-subtle)] px-1.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)]"
+              >
+                ▾
+              </button>
+            )}
             {menu && (
               <div
                 role="menu"

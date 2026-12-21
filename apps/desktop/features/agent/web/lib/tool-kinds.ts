@@ -6,7 +6,7 @@
  */
 import claudeTable from "@shared/agent-tools/claude.json";
 import writerCommands from "@shared/agent-tools/writer-commands.json";
-import shellRuleLimits from "@shared/shell-rule-limits.json";
+import secretRules from "@shared/secret-rules.json";
 import { agentBackendContributions } from "@/lib/features/agent-backends";
 import { roleLabelOf } from "./agent-roles";
 import type { PermissionPersist, PermissionSuggestion } from "./events";
@@ -431,10 +431,12 @@ export function ruleChips(suggestions: readonly PermissionSuggestion[]): string[
   return primary?.proposal === "prefix" || rules.length > 1 ? rules : [];
 }
 
-/** A rule Writer cannot keep for good (`plugin_secrets::MAX_SHELL_RULE_CHARS`, the shared file):
- *  its project choice is not offered, so the press cannot fail on it. Code points, as Rust counts. */
-const tooLongToSave = (rules: readonly string[] | undefined) =>
-  (rules ?? []).some((r) => [...r].length > shellRuleLimits.maxChars);
+/** A shell rule Writer cannot keep for good (`secret_consumers::rules().shell_rule_max_chars`, the
+ *  shared `secret-rules.json`): its project choice is not offered, so the press cannot fail on the
+ *  store's limit. Only the shell tool's rules are kept by Writer; code points, as Rust counts. */
+const tooLongToSave = (toolName: string | undefined, rules: readonly string[]) =>
+  toolRole(toolName ?? toolNameOf("shell") ?? "") === "shell" &&
+  rules.some((r) => [...r].length > secretRules.shellRuleMaxChars);
 
 /**
  * "Always allow" choices, a pure function of the suggestions of the request (spec 6.2): the
@@ -456,12 +458,12 @@ export function permissionChoices(
           .map((r) => `${primary.rules?.[0]?.toolName ?? toolNameOf("shell") ?? ""}(${r})`)
           .join(", ")
       : ruleText(primary).join(", ") || null;
-    if (!tooLongToSave(rules ?? ruleContents(primary)))
+    if (!tooLongToSave(primary.rules?.[0]?.toolName, rules ?? ruleContents(primary)))
       out.push({ persist: "project", label: "In this project", rule, rules });
     out.push({ persist: "session", label: "For this chat", rule, rules });
   }
   const exact = exactRule(suggestions);
-  if (exact && !tooLongToSave(ruleContents(exact))) {
+  if (exact && !tooLongToSave(exact.rules?.[0]?.toolName, ruleContents(exact))) {
     out.push({
       persist: "project",
       label: "This exact command",

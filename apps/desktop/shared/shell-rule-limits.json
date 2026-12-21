@@ -1,4 +1,0 @@
-{
-  "comment": "The longest shell rule Writer saves for \"Always allow\" (a rule is a prefix, a glob or one command's text, counted in characters). Rust: plugin_secrets::MAX_SHELL_RULE_CHARS (a test reads this file); TS: lib/tool-kinds.ts, which offers no \"Always allow\" for a longer rule instead of failing on the press.",
-  "maxChars": 1024
-}

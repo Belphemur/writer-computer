@@ -349,6 +349,10 @@ function hasOpenQuestion(chat: Chat): boolean {
   );
 }
 
+/** The error of an answer that could not be saved ends with its card (`ChatError.answering`). */
+const withoutAnswerError = (chat: Chat): Chat =>
+  chat.error?.answering ? { ...chat, error: null } : chat;
+
 function afterPermissionChange(chat: Chat, pending: PermissionView[]): Chat {
   let state: AgentSessionState = chat.state;
   const waiting = pending.length > 0 || hasOpenQuestion(chat);
@@ -678,7 +682,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
                   : "interrupted",
         }));
       }
-      return afterPermissionChange(next, removePending(next, event.requestId));
+      return withoutAnswerError(afterPermissionChange(next, removePending(next, event.requestId)));
     }
 
     case "secret-request":
@@ -773,7 +777,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
     }
 
     case "question-resolved": {
-      if (!event.toolCallId) return chat;
+      if (!event.toolCallId) return withoutAnswerError(chat);
       const next = patchTool(chat, event.toolCallId, (b) =>
         b.question
           ? {
@@ -788,7 +792,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
             }
           : b,
       );
-      return afterPermissionChange(next, chat.pendingPermissions);
+      return withoutAnswerError(afterPermissionChange(next, chat.pendingPermissions));
     }
 
     case "usage": {
@@ -840,7 +844,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       // a normal end can leave a background run going; a stopped or failed turn ends its runs
       const closed = event.reason === "completed" ? finished : endRunning(finished, now, "stopped");
       return {
-        ...closed,
+        ...withoutAnswerError(closed),
         pendingPermissions: [],
         state: chat.state === "error" || chat.state === "ended" ? chat.state : "idle",
         banner: null,
