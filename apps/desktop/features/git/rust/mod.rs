@@ -106,10 +106,15 @@ impl<R: Runtime> Feature<R> for Git {
         let vaults = scope.manage(runtime::Vaults::default());
         let weak = Arc::downgrade(&vaults);
         scope.on_stop({
-            let w = weak.clone();
+            let (w, app) = (weak.clone(), app.clone());
             move || {
                 if let Some(v) = w.upgrade() {
+                    // the stampers go: the index reads `updated_at` from the files again
+                    let labels = v.labels();
                     v.shutdown();
+                    for label in labels {
+                        crate::commands::index::stamp_switch_changed(&app, &label);
+                    }
                 }
             }
         });

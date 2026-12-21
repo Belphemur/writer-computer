@@ -222,4 +222,61 @@ describe("the watcher after Writer's stamper stamped an outside edit", () => {
     expect(file.reloadVersion, "the stale read reloaded nothing").toBe(version);
     expect(file.diskContent).toBe("---\n---\nsaved by this window");
   });
+
+  it("holds the pending save while the outside edit is read, so it cannot overwrite it", async () => {
+    const { isSaveHeld } = await import("../src/lib/save");
+    let disk = OPENED;
+    await open(() => disk);
+    let release: (v: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation((command) =>
+      command === "read_file"
+        ? new Promise((res) => {
+            release = res;
+          })
+        : Promise.resolve(null),
+    );
+    handlers.get("fs:file-changed")!({
+      payload: { path: "/vault/a.md", kind: "modified", workspace: { root: "/vault", epoch: 3 } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(isSaveHeld("/vault/a.md")).toBe(true);
+    disk = STAMP.replace("first draft", "someone else wrote this");
+    release({ path: "/vault/a.md", content: disk, modified_at: 5 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(isSaveHeld("/vault/a.md")).toBe(false);
+    expect(useEditorStore.getState().openFiles.get("/vault/a.md")!.content).toBe(
+      "someone else wrote this",
+    );
+  });
+
+  it("reads again after a second event instead of dropping it behind the first read", async () => {
+    let disk = OPENED;
+    await open(() => disk);
+    const replies: Array<(v: unknown) => void> = [];
+    vi.mocked(invoke).mockImplementation((command) =>
+      command === "read_file"
+        ? new Promise((res) => {
+            replies.push(res);
+          })
+        : Promise.resolve(null),
+    );
+    const fire = () =>
+      handlers.get("fs:file-changed")!({
+        payload: { path: "/vault/a.md", kind: "modified", workspace: { root: "/vault", epoch: 3 } },
+      });
+    fire();
+    await vi.advanceTimersByTimeAsync(1);
+    fire(); // while the first read is out
+    await vi.advanceTimersByTimeAsync(1);
+    expect(replies.length, "one read at a time").toBe(1);
+    replies[0]({ path: "/vault/a.md", content: STAMP, modified_at: 2 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(replies.length, "the second event is read after the first").toBe(2);
+    const real = STAMP.replace("first draft", "someone else wrote this");
+    replies[1]({ path: "/vault/a.md", content: real, modified_at: 3 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(useEditorStore.getState().openFiles.get("/vault/a.md")!.content).toBe(
+      "someone else wrote this",
+    );
+  });
 });

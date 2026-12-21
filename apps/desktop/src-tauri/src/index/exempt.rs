@@ -100,8 +100,20 @@ fn with_connection<T>(
 /// the content is remembered here, per process, and the feed consumes it like a stored entry. A
 /// failure to record is never a licence to stamp Writer's own write. Bounded; lost at exit, when
 /// the file's content is no longer "just written" anyway.
-static MEMORY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(String, i64)>>> =
+static MEMORY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<MemoryKey, i64>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Which vault's database, which note, which content: another vault's identical note never
+/// consumes this one's entry.
+type MemoryKey = (String, String, i64);
+
+fn memory_key(db: &str, rel: &str, hash: i64) -> MemoryKey {
+    // the same file under whatever spelling the caller and SQLite each have of its path
+    let db = Path::new(db)
+        .canonicalize()
+        .map_or_else(|_| db.to_string(), |p| p.to_string_lossy().into_owned());
+    (db, rel.to_string(), hash)
+}
 
 const MEMORY_CAP: usize = 4096;
 
@@ -120,9 +132,28 @@ pub fn record(root: &Path, rel: &str, text: &str) {
         log::warn!("note timestamps: could not record an exemption: {e}");
         let mut memory = MEMORY.lock();
         if memory.len() < MEMORY_CAP {
-            memory.insert((rel.to_string(), hash));
+            let key = memory_key(&db.to_string_lossy(), rel, hash);
+            memory.insert(key, super::now_ms());
         }
     }
+}
+
+/// Takes back the exemption of a write that failed: nothing was written, so the content must not
+/// excuse a later edit that happens to produce it.
+pub fn forget(root: &Path, rel: &str, text: &str) {
+    let Some(hash) = crate::note_stamp::stamp_hash(text) else {
+        return;
+    };
+    let Some(db) = db_of(root) else { return };
+    MEMORY
+        .lock()
+        .remove(&memory_key(&db.to_string_lossy(), rel, hash));
+    let _ = with_connection(&db, |conn| {
+        conn.execute(
+            "DELETE FROM stamp_exempt WHERE path = ?1 AND hash = ?2",
+            params![rel, hash],
+        )
+    });
 }
 
 pub(crate) fn insert(conn: &Connection, rel: &str, hash: i64, at: i64) -> rusqlite::Result<()> {
@@ -136,8 +167,11 @@ pub(crate) fn insert(conn: &Connection, rel: &str, hash: i64, at: i64) -> rusqli
 /// Consumes the entry `(rel, hash)` made no more than [`MAX_AGE_MS`] before `now`: `true` when
 /// there was one (the change is Writer's own). An older entry is not consumed, it is pruned.
 pub(crate) fn take(conn: &Connection, rel: &str, hash: i64, now: i64) -> rusqlite::Result<bool> {
-    if MEMORY.lock().remove(&(rel.to_string(), hash)) {
-        return Ok(true);
+    let key = memory_key(conn.path().unwrap_or(""), rel, hash);
+    if let Some(at) = MEMORY.lock().remove(&key) {
+        if at >= now - MAX_AGE_MS {
+            return Ok(true);
+        }
     }
     let n = conn
         .prepare_cached("DELETE FROM stamp_exempt WHERE path = ?1 AND hash = ?2 AND at >= ?3")?
@@ -183,5 +217,35 @@ pub(crate) mod testing {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn db(dir: &Path, name: &str) -> Connection {
+        let c = Connection::open(dir.join(name)).unwrap();
+        c.execute_batch(
+            "CREATE TABLE stamp_exempt(path TEXT NOT NULL, hash INTEGER NOT NULL, at INTEGER NOT NULL, \
+             PRIMARY KEY(path, hash)) WITHOUT ROWID",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn a_remembered_exemption_belongs_to_its_vault_and_expires_with_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (db(dir.path(), "a.sqlite"), db(dir.path(), "b.sqlite"));
+        let key = memory_key(a.path().unwrap(), "n.md", 7);
+        MEMORY.lock().insert(key.clone(), 1_000);
+        // another vault's identical note and content never consumes it
+        assert!(!take(&b, "n.md", 7, 2_000).unwrap());
+        assert!(MEMORY.lock().contains_key(&key));
+        assert!(take(&a, "n.md", 7, 2_000).unwrap());
+        // older than a day: not consumed
+        MEMORY.lock().insert(key, 1_000);
+        assert!(!take(&a, "n.md", 7, 1_000 + MAX_AGE_MS + 1).unwrap());
     }
 }

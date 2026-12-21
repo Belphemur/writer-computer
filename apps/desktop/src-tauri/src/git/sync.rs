@@ -419,7 +419,7 @@ fn follow_lfs(
             (Some(e), Some(p)) => {
                 // streamed from the store through a temp file beside the store, renamed in; the
                 // target is the confined path
-                if lfs::materialize(repo.common_dir(), abs, p)? {
+                if lfs::materialize_note(root, &at.rel, repo.common_dir(), abs, p)? {
                     vault_ops::set_executable(abs, target == Mode::Exec).map_err(vault_error)?;
                 } else {
                     // not downloaded: the pointer itself, replaced once the object is here
@@ -1029,7 +1029,7 @@ fn catch_up_lfs(
     for (rel, p) in &ready {
         // the one confinement of every write the sync makes (a refused path is left alone)
         if let Some(at) = place(&canonical, rel) {
-            lfs::materialize(common, &at.abs, p)?;
+            lfs::materialize_note(&canonical, &at.rel, common, &at.abs, p)?;
         }
     }
     if !paths.is_empty() {

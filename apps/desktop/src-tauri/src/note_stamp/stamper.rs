@@ -67,6 +67,9 @@ struct Pending {
     candidate: Candidate,
     /// When the feed last saw the note change (the stamper's clock).
     last_event_ms: i64,
+    /// `due` has vouched for it once: it is an edit, not what the repository holds. A note kept
+    /// waiting by the backoff is not asked again, Writer's own commit may have saved it meanwhile.
+    checked: bool,
 }
 
 /// The stamper of one vault root.
@@ -78,6 +81,8 @@ pub struct Stamper {
     /// Outside edits are being stamped in this vault now: the switch is on and Writer's git is live
     /// (set by its ticker). The index reads `updated_at` from the property only while it is.
     live: std::sync::atomic::AtomicBool,
+    /// The vault's last window closed or the feature stopped ([`unregister`]).
+    closed: std::sync::atomic::AtomicBool,
 }
 
 /// What one poll did, for the log (counts only) and for tests.
@@ -101,6 +106,7 @@ impl Stamper {
                 Pending {
                     candidate,
                     last_event_ms: now_ms,
+                    checked: false,
                 },
             );
         }
@@ -143,7 +149,7 @@ impl Stamper {
             pending.clear();
             return out;
         }
-        let ready: Vec<Candidate> = {
+        let ready: Vec<(Candidate, bool)> = {
             let pending = self.pending.lock();
             if gate == Gate::Wait {
                 out.waiting = pending.len();
@@ -152,14 +158,32 @@ impl Stamper {
             pending
                 .values()
                 .filter(|p| now_ms - p.last_event_ms >= QUIET_MS)
-                .map(|p| p.candidate.clone())
+                .map(|p| (p.candidate.clone(), p.checked))
                 .collect()
         };
         {
             let mut stamped = self.stamped_at.lock();
             stamped.retain(|_, at| now_ms - *at < BACKOFF_MS);
         }
-        for candidate in ready {
+        for (candidate, checked) in ready {
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            if !checked {
+                if !due(&candidate) {
+                    self.forget(&candidate);
+                    out.dropped += 1;
+                    continue;
+                }
+                if let Some(p) = self
+                    .pending
+                    .lock()
+                    .get_mut(&candidate.rel)
+                    .filter(|p| p.candidate == candidate)
+                {
+                    p.checked = true;
+                }
+            }
             // stamped a moment ago: the edit waits for its interval
             if self
                 .stamped_at
@@ -167,11 +191,6 @@ impl Stamper {
                 .get(&candidate.rel)
                 .is_some_and(|at| now_ms - *at < BACKOFF_MS)
             {
-                continue;
-            }
-            if !due(&candidate) {
-                self.forget(&candidate);
-                out.dropped += 1;
                 continue;
             }
             let outcome = crate::vault_ops::stamp_outside_edit(root, &candidate, now_ms, zone);
@@ -225,7 +244,10 @@ pub fn register(root: &Path) -> Arc<Stamper> {
 /// The vault's last window closed or the feature stopped: drops the stamper and what waits in it,
 /// at once (nothing is written, nothing is waited for).
 pub fn unregister(root: &Path) {
-    REGISTRY.lock().remove(root);
+    if let Some(s) = REGISTRY.lock().remove(root) {
+        // a pass that already holds it writes nothing more
+        s.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The stamper of `root`, if there is one.

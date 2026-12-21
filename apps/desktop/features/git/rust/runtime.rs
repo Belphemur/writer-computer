@@ -298,10 +298,12 @@ impl Vaults {
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         // the stampers go with the vaults: nothing is written and nothing is waited for
-        for vault in self.inner.lock().values() {
+        let mut windows = self.inner.lock();
+        for vault in windows.values() {
             crate::note_stamp::stamper::unregister(&vault.root);
         }
-        self.inner.lock().clear();
+        windows.clear();
+        drop(windows);
         self.turn_starts.lock().clear();
     }
 
@@ -309,8 +311,11 @@ impl Vaults {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         // one stamper per vault root, never per window: where Writer's git is live, an edit by
         // another program is stamped (spec `SPECs/note-timestamps-spec.md` rule 6)
+        // under the windows' lock, as the last window's `close` decides and unregisters under it:
+        // an open that overlaps a close never ends with a window and no stamper
+        let mut windows = self.inner.lock();
         crate::note_stamp::stamper::register(&root);
-        self.inner.lock().insert(
+        windows.insert(
             label.to_string(),
             Vault {
                 root,
@@ -335,11 +340,13 @@ impl Vaults {
             let root = g.remove(label).map(|v| v.root)?;
             // another window may still have the vault open
             let last = !g.values().any(|v| v.root == root);
+            if last {
+                crate::note_stamp::stamper::unregister(&root);
+            }
             (root, last)
         };
         if last {
             self.turn_starts.lock().retain(|(r, _), _| *r != root);
-            crate::note_stamp::stamper::unregister(&root);
         }
         Some(root)
     }

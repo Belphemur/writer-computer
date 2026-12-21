@@ -120,12 +120,25 @@ pub fn keeps(root: &Path) -> bool {
 /// being stamped now (a stamper exists and Writer's git is live in the vault, `stamper::Stamper::set_live`),
 /// else a note edited by another program would sink in recents behind its old stamp. `None`: this
 /// process has no stamper (the `writer` CLI, a vault whose git feature is off) and the switch is on, so
-/// it cannot tell and leaves the stored answer to the app (`index::Shared::sync_kept`).
+/// it cannot tell and leaves the stored answer to the app (only the `writer` CLI, [`set_headless`]) (`index::Shared::sync_kept`).
 pub fn index_kept(root: &Path) -> Option<bool> {
     if !keeps(root) {
         return Some(false);
     }
-    stamper::of(root).map(|s| s.is_live())
+    match stamper::of(root) {
+        Some(s) => Some(s.is_live()),
+        // the app with its git feature off (or stopped): nothing stamps outside edits
+        None if !HEADLESS.load(std::sync::atomic::Ordering::SeqCst) => Some(false),
+        None => None,
+    }
+}
+
+static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process is the `writer` CLI, not the app: it has no stamper and leaves the answer the app
+/// stored for the index to the app ([`index_kept`]).
+pub fn set_headless() {
+    HEADLESS.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 static SWITCH_CACHE: parking_lot::Mutex<BTreeMap<PathBuf, SwitchEntry>> =
@@ -395,13 +408,13 @@ pub fn stamp(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> S
 /// rule of [`stamp`]), everything else stays byte for byte, `created_at` included. `None` when the
 /// note cannot be stamped safely (an unterminated or unparsable front matter, a key twice, a
 /// layout the patcher does not rewrite). A note with no front matter gets a block. Pure.
-pub fn stamp_in_place(text: &str, at_ms: i64, zone: Option<Zone>) -> Option<String> {
+pub fn stamp_in_place(text: &str, at_ms: i64, now_ms: i64, zone: Option<Zone>) -> Option<String> {
     if frontmatter::is_unterminated(text) {
         return None;
     }
     let props = patch::read_properties(text).ok()?;
     stamp_text(text, props.iter().any(|p| is_stamp_key(&p.name)))?;
-    updated(text, Some(&props), text, at_ms, zone)
+    updated(text, Some(&props), text, at_ms, now_ms, zone)
 }
 
 fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Option<String> {
@@ -429,16 +442,18 @@ fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Opt
         let keyed = new_props.iter().any(|p| is_stamp_key(&p.name));
         return Some(if old_keyed || keyed { old } else { new }.to_string());
     }
-    updated(old, old_props.as_deref(), new, now_ms, zone)
+    updated(old, old_props.as_deref(), new, now_ms, now_ms, zone)
 }
 
-/// `new` with `updated_at` moved to `now_ms` (never backwards from `old`'s) and `created_at` put
+/// `new` with `updated_at` moved to `at_ms` (never backwards from `old`'s) and `created_at` put
 /// back as `old` has it: the part of a stamp that follows "something besides the two keys
-/// differs". `old_props` are `old`'s properties when they parse.
+/// differs". `now_ms` is the clock that judges a stored value implausible (the edit's own time
+/// `at_ms` may be long past: a file copied with its times kept). `old_props` are `old`'s properties when they parse.
 fn updated(
     old: &str,
     old_props: Option<&[NoteProperty]>,
     new: &str,
+    at_ms: i64,
     now_ms: i64,
     zone: Option<Zone>,
 ) -> Option<String> {
@@ -448,7 +463,7 @@ fn updated(
     // the bump past a stored value just inside the limit stays inside it: the next edit must not
     // read Writer's own value as a broken clock and write a smaller one
     let at = before
-        .map_or(now_ms, |b| now_ms.max(b + datetime::MS_PER_SECOND))
+        .map_or(at_ms, |b| at_ms.max(b + datetime::MS_PER_SECOND))
         .min(now_ms + MAX_AHEAD_MS);
     let mut text = put(new, UPDATED_AT, &format_instant(at))?;
     // `created_at` is set once: the entry the note had is the entry it keeps, whatever the new
@@ -581,7 +596,7 @@ mod tests {
     fn stamping_an_outside_edit_sets_only_updated_at() {
         let at = utc(2026, 12, 18, 9, 30, 0);
         let note = "---\ntitle: T\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-02T10:00:00Z\n---\nBody\n";
-        let out = stamp_in_place(note, at, Some(Zone::UTC)).unwrap();
+        let out = stamp_in_place(note, at, at, Some(Zone::UTC)).unwrap();
         assert_eq!(
             out,
             "---\ntitle: T\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-18T09:30:00Z\n---\nBody\n"
@@ -589,17 +604,25 @@ mod tests {
         // never backwards: a stored value ahead of the file's time moves one second on
         let ahead = "---\nupdated_at: 2026-12-18T10:00:00Z\n---\nBody\n";
         assert_eq!(
-            stamp_in_place(ahead, at, Some(Zone::UTC)).unwrap(),
+            stamp_in_place(ahead, at, at, Some(Zone::UTC)).unwrap(),
             "---\nupdated_at: 2026-12-18T10:00:01Z\n---\nBody\n"
+        );
+        // a file whose times were kept by a copy: its old mtime is not the clock a stored value
+        // is judged by, so a plausible newer `updated_at` is never replaced by the older time
+        let copied = "---\nupdated_at: 2026-12-20T12:00:00Z\n---\nBody\n";
+        let now = utc(2026, 12, 21, 9, 0, 0);
+        assert_eq!(
+            stamp_in_place(copied, at, now, Some(Zone::UTC)).unwrap(),
+            "---\nupdated_at: 2026-12-20T12:00:01Z\n---\nBody\n"
         );
         // no front matter: a block, and no `created_at` (only the migration fills it)
         assert_eq!(
-            stamp_in_place("Body\n", at, Some(Zone::UTC)).unwrap(),
+            stamp_in_place("Body\n", at, at, Some(Zone::UTC)).unwrap(),
             "---\nupdated_at: 2026-12-18T09:30:00Z\n---\nBody\n"
         );
         // a note the patcher cannot rewrite is left alone
-        assert!(stamp_in_place("---\nupdated_at: 1\nupdated_at: 2\n---\n", at, None).is_none());
-        assert!(stamp_in_place("---\ntitle: x\nBody\n", at, None).is_none());
+        assert!(stamp_in_place("---\nupdated_at: 1\nupdated_at: 2\n---\n", at, at, None).is_none());
+        assert!(stamp_in_place("---\ntitle: x\nBody\n", at, at, None).is_none());
     }
 
     #[test]

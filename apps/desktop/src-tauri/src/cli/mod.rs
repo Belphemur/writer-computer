@@ -803,6 +803,8 @@ pub fn run_main(argv: &[String], cwd: &Path) -> u8 {
             let _ = env.mcp.set(call);
         }
     }
+    // This process is the CLI: it has no stamper and leaves the index's stamp policy to the app.
+    crate::note_stamp::set_headless();
     // The CLI process has no settings layer: the code-files switch comes from the config file.
     if let Ok(dir) = env.data_dir() {
         crate::features::code_files::apply_for_cli(&dir);

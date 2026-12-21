@@ -102,6 +102,11 @@ export function adoptStamp(live: string | null, written: string): string | null 
   return text === (live ?? "") ? live : text;
 }
 
+/** How a text ends its lines and whether it starts with a BOM: Writer's stamp keeps both. */
+function lineStyle(raw: string): string {
+  return `${raw.startsWith("\uFEFF") ? "bom" : ""}${raw.includes("\r\n") ? "crlf" : "lf"}`;
+}
+
 /** A text as the comparison reads it: no BOM, LF line ends. Only for comparing, never written. */
 function comparable(raw: string): string {
   return raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
@@ -127,6 +132,8 @@ function withoutStamps(raw: string): { frontmatter: string; body: string } {
  */
 export function isStampOnlyChange(before: string, after: string): boolean {
   if (before === after) return false;
+  // another program that only converted the line ends or the BOM changed the file: not a stamp
+  if (lineStyle(before) !== lineStyle(after)) return false;
   const a = withoutStamps(comparable(before));
   const b = withoutStamps(comparable(after));
   return a.frontmatter === b.frontmatter && a.body === b.body;

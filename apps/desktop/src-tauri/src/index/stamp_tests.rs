@@ -834,3 +834,96 @@ fn an_exemption_the_database_refused_is_remembered_so_the_write_is_still_not_sta
     v.feed(&index, "a.md");
     assert_eq!(stamper.len(), 1);
 }
+
+// ---- phase 4, first bot review ---------------------------------------------------------------------
+
+#[test]
+fn a_mechanical_write_that_also_moved_updated_at_still_consumes_its_exemption() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    // a restore: another body and another `updated_at` (no candidate either way)
+    mechanical(
+        &v,
+        "a.md",
+        &LEGACY
+            .replace("Body", "Restored")
+            .replace("2024-05-01", "2025-03-03T00:00:00Z"),
+    );
+    assert_eq!(v.exemptions(&index), 1);
+    v.feed(&index, "a.md");
+    assert!(stamper.is_empty());
+    assert_eq!(
+        v.exemptions(&index),
+        0,
+        "a stale entry would excuse a later edit"
+    );
+}
+
+#[test]
+fn a_stamper_of_a_closed_vault_writes_nothing_more() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    v.write("a.md", &LEGACY.replace("Body", "Edited"));
+    v.feed(&index, "a.md");
+    assert_eq!(stamper.len(), 1);
+    // the last window closes while a pass already holds the stamper
+    stamper::unregister(&v.root());
+    let p = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+        true
+    });
+    assert_eq!(p.stamped, 0);
+    assert_eq!(v.text("a.md"), LEGACY.replace("Body", "Edited"));
+}
+
+#[test]
+fn an_edit_deferred_by_the_backoff_is_not_asked_about_the_repository_again() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    v.write("a.md", &LEGACY.replace("Body", "One"));
+    v.feed(&index, "a.md");
+    let t = after_quiet();
+    assert_eq!(
+        stamper
+            .poll(&v.root(), t, Some(Zone::UTC), Gate::Go, &|_| true)
+            .stamped,
+        1
+    );
+    // an outside edit inside the backoff; Writer's own commit then saves it, so at the end of the
+    // backoff it equals HEAD: it was an edit when first seen, and is stamped
+    v.write("a.md", &LEGACY.replace("Body", "Two"));
+    v.feed(&index, "a.md");
+    let t2 = t + 2 * QUIET_MS;
+    assert_eq!(
+        stamper
+            .poll(&v.root(), t2, Some(Zone::UTC), Gate::Go, &|_| true)
+            .stamped,
+        0
+    );
+    let p = stamper.poll(
+        &v.root(),
+        t2 + stamper::BACKOFF_MS,
+        Some(Zone::UTC),
+        Gate::Go,
+        &|_| false,
+    );
+    assert_eq!(p.stamped, 1);
+}
+
+#[test]
+fn an_app_with_no_stamper_reads_updated_at_from_the_files_never_leaves_it_to_the_cli() {
+    let v = V::new();
+    v.write(".writer/config", KEEP);
+    crate::note_stamp::forget_switch(&v.root());
+    assert!(stamper::of(&v.root()).is_none());
+    assert_eq!(crate::note_stamp::index_kept(&v.root()), Some(false));
+    let _ = v.kept();
+    assert_eq!(crate::note_stamp::index_kept(&v.root()), Some(true));
+    stamper::unregister(&v.root());
+    assert_eq!(crate::note_stamp::index_kept(&v.root()), Some(false));
+}

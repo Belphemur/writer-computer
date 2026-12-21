@@ -111,6 +111,23 @@ describe("a change of the two keys only", () => {
   });
 });
 
+describe("a change of line ends or a BOM is another program's edit, never a stamp", () => {
+  const lf = "---\ntitle: T\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+  test.each([
+    ["LF to CRLF", lf, lf.replace(/\n/g, "\r\n")],
+    ["CRLF to LF", lf.replace(/\n/g, "\r\n"), lf],
+    ["a BOM added", lf, `\uFEFF${lf}`],
+    ["a BOM removed", `\uFEFF${lf}`, lf],
+    [
+      "a stamp and the line ends together",
+      lf,
+      lf.replace("2026-12-10", "2026-12-18").replace(/\n/g, "\r\n"),
+    ],
+  ])("%s", (_name, before, after) => {
+    expect(isStampOnlyChange(before, after)).toBe(false);
+  });
+});
+
 describe("which notes carry the keys", () => {
   test.each(stamp.eligibility)("$path: $eligible", (v) => {
     expect(isEligibleNote(v.path)).toBe(v.eligible);

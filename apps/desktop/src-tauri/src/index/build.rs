@@ -66,12 +66,18 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
-    pub(crate) fn of(shared: &Shared) -> Pass {
+    pub(crate) fn of(shared: &Shared, conn: &Connection) -> Pass {
         let track = note_stamp::stamper::tracking(&shared.root);
         Pass {
             policy: shared.policy(),
             zone: shared.zone(),
-            kept: note_stamp::index_kept(&shared.root).unwrap_or(false),
+            // the CLI knows no answer of its own: the rows it writes follow the one the app stored
+            kept: note_stamp::index_kept(&shared.root).unwrap_or_else(|| {
+                super::schema::meta(conn, "stamps_kept")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == "1")
+            }),
             track,
         }
     }
@@ -535,14 +541,16 @@ pub(crate) fn write_records(
         report.ids.push(id);
         if let (Some(c), Some((old_hash, old_at))) = (&rec.candidate, before) {
             // a write Writer made on purpose (a sync, a restore, a link rewrite) is not an outside
-            // edit: its exemption is consumed here, where the content is first seen. A database
-            // error reads as "not exempt and not a candidate": the note is left alone
-            if candidate_of(old_hash, old_at, c)
-                && !report.failed.iter().any(|(p, _)| *p == rec.path)
-                && super::exempt::take(conn, &c.rel, c.stamp_hash, now_ms())
-                    .is_ok_and(|taken| !taken)
-            {
-                report.candidates.push(c.clone());
+            // edit: its exemption is consumed here, where the content is first seen, whether or not
+            // the write moved `updated_at` too (a stale entry must not excuse a later edit of that
+            // content). A database error reads as "not exempt and not a candidate": the note is
+            // left alone
+            let changed = old_hash.is_some_and(|before| before != c.stamp_hash);
+            if changed && !report.failed.iter().any(|(p, _)| *p == rec.path) {
+                let exempt = super::exempt::take(conn, &c.rel, c.stamp_hash, now_ms());
+                if candidate_of(old_hash, old_at, c) && exempt.is_ok_and(|taken| !taken) {
+                    report.candidates.push(c.clone());
+                }
             }
         }
     }
@@ -830,7 +838,7 @@ pub(crate) fn scan(
     let root = shared.root.clone();
     let walker_shared = Arc::clone(shared);
     let walker_existing = Arc::clone(&existing);
-    let pass = Arc::new(Pass::of(shared));
+    let pass = Arc::new(Pass::of(shared, conn));
     let policy = pass.policy.clone();
     let walker = std::thread::spawn(move || {
         let threads = std::thread::available_parallelism()
@@ -1092,7 +1100,7 @@ pub(crate) fn index_paths(
     let mut records: Vec<Box<FileRecord>> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
     let mut handled: HashSet<&PathBuf> = HashSet::new();
-    let pass = Pass::of(shared);
+    let pass = Pass::of(shared, conn);
     let policy = pass.policy.clone();
 
     for abs in abs_paths {

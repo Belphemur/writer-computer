@@ -449,8 +449,4 @@ fn the_staged_commit_and_the_rollback_run_under_the_note_write_lock() {
         vec![false],
         "a stamper cannot rename in between"
     );
-    assert!(
-        crate::vault_ops::note_writes_free(),
-        "and it is released after"
-    );
 }

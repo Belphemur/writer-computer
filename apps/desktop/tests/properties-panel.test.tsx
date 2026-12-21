@@ -1692,6 +1692,17 @@ describe("Writer's own timestamps", () => {
     }
   });
 
+  it("lets the type of a timestamp row be chosen where the vault does not keep it", async () => {
+    keep(false);
+    await mountAndLoad(FM);
+    const button = q('button[aria-label^="updated_at: "][aria-label$=". Change type"]');
+    expect(button).not.toBeNull();
+    ipc.propertyTypeSet.mockClear();
+    await act(async () => (button as HTMLButtonElement).click());
+    await act(async () => menuItem("Text").click());
+    expect(ipc.propertyTypeSet).toHaveBeenCalledWith("updated_at", "text");
+  });
+
   it("shows both keys as read-only local dates: no editor, no rename, no remove", async () => {
     await mountAndLoad(FM);
     for (const [key, stored] of [

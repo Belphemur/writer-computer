@@ -894,7 +894,11 @@ impl ChangeStore {
                     Snap::Unknown(_) => vault_ops::TurnPre::Changed,
                     Snap::Opaque(_) => continue,
                 };
-                if !vault_ops::stamp_turn_note(&turn.root, &f.rel, &f.abs, &pre) {
+                let end = match &f.end {
+                    Snap::Text(Some(t)) => Some(t.as_str()),
+                    _ => None,
+                };
+                if !vault_ops::stamp_turn_note(&turn.root, &f.rel, &pre, end) {
                     continue;
                 }
                 let was = f.end.bytes();

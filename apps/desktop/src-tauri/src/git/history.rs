@@ -459,7 +459,7 @@ pub fn restore(repo: &Repo, root: &Path, path: &str, rev: &str, device: &str) ->
                     "Turn on large files (LFS) to restore this file".into(),
                 ));
             }
-            lfs::materialize(repo.common_dir(), &confined.abs, p)?;
+            lfs::materialize_note(root, &confined.rel, repo.common_dir(), &confined.abs, p)?;
         }
         None => {
             let bytes = repo.blob(&wanted_id)?;

@@ -132,8 +132,8 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   /** Record the type vault-wide, and convert THIS note's value as one frontmatter update (one undo
    *  step). A value that cannot be converted is left as it is and shows as not fitting the type. */
   const changeType = async (row: PropertyRow, to: PropertyType) => {
-    // Writer's own timestamps stay datetime
-    if (isStampKey(row.key)) return;
+    // Writer's own timestamps stay datetime where it keeps them
+    if (kept && isStampKey(row.key)) return;
     // plain text becomes a link only when it resolves by file name (the one async step)
     const linkNames =
       to === "relationships"
