@@ -45,6 +45,7 @@ import {
   type MarkdownTable,
   type TableCursor,
 } from "./markdown-table";
+import { blockIdLineAfter } from "@/lib/block-ids";
 import { isCommunityPluginRunning } from "@/lib/community-plugins";
 import { getTableEditorView, setTableContextProbe, setTableEditorView } from "./active";
 import {
@@ -417,8 +418,9 @@ const deleteTableCommand: StateCommand = ({ state, dispatch }) => {
   const ctx = tableContextAt(state);
   if (!ctx) return false;
   const { doc } = state;
-  // Take the blank line that separated the table from what follows, if any.
-  const to = ctx.to < doc.length ? ctx.to + 1 : ctx.to;
+  // The table's block id goes with it; take the line break after the block, if any.
+  const end = blockEnd(state, ctx);
+  const to = end < doc.length ? end + 1 : end;
   dispatch(
     state.update({
       changes: { from: ctx.from, to },
@@ -515,6 +517,17 @@ function exitBelow(
   return { changes: { from: l1.to, insert: "\n" }, caret: l1.to + 1 };
 }
 
+/**
+ * Where the table's block ends: the line of the `^id` that names it (`lib/block-ids.ts`) when
+ * there is one, else its last row. Leaving or deleting the table goes past the id, so the id stays
+ * right under its table (or goes with it) and never ends up naming the next paragraph.
+ */
+function blockEnd(state: EditorState, ctx: TableContext): number {
+  const { doc } = state;
+  const id = blockIdLineAfter((n) => doc.line(n).text, doc.lines, doc.lineAt(ctx.to).number);
+  return id === null ? ctx.to : doc.line(id).to;
+}
+
 export function exitTable(
   state: EditorState,
   ctx: TableContext,
@@ -522,8 +535,9 @@ export function exitTable(
 ): TransactionSpec {
   const text = layoutTable(table).lines.join("\n");
   const old = state.sliceDoc(ctx.from, ctx.to);
-  // Format, then step out below. Build one change list against the old document.
-  const exit = exitBelow(state, ctx.to);
+  // Format, then step out below (below its block id, if one names it). Build one change list
+  // against the old document.
+  const exit = exitBelow(state, blockEnd(state, ctx));
   const changes = [];
   if (old !== text) changes.push({ from: ctx.from, to: ctx.to, insert: text });
   if (exit.changes) changes.push(exit.changes);

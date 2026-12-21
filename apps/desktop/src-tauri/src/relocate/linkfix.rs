@@ -637,6 +637,24 @@ mod tests {
     }
 
     #[test]
+    fn rename_keeps_a_block_id_on_wiki_and_markdown_links() {
+        // `[[Note#^id]]` names a table (SPECs/charts-spec.md): the id survives the rewrite
+        let r = run(
+            "[[Old#^sales-q3]] [[Old#^t|alias]] ![[Old#^t]] [x](Old.md#^sales-q3)\n",
+            "Home.md",
+            "Home.md",
+            &["Home.md", "Old.md"],
+            "Old.md",
+            "Budget.md",
+        );
+        assert_eq!(
+            r.text,
+            "[[Budget#^sales-q3]] [[Budget#^t|alias]] ![[Budget#^t]] [x](Budget.md#^sales-q3)\n"
+        );
+        assert_eq!(r.changed, 4);
+    }
+
+    #[test]
     fn move_keeps_bare_links_that_still_resolve_and_rewrites_path_links() {
         let r = run(
             "[[Note]] [[Folder/Note]] [[Folder/Note.md]]\n",

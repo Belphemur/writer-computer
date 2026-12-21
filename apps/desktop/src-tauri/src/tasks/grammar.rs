@@ -372,8 +372,7 @@ pub fn tags_of(text: &str) -> Vec<String> {
 /// A trailing ` ^block-id`.
 fn trailing_block(s: &str) -> Option<usize> {
     let i = s.rfind(" ^")?;
-    let id = &s[i + 2..];
-    (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(i)
+    crate::markdown_mask::is_block_id(&s[i + 2..]).then_some(i)
 }
 
 /// What an end-anchored matcher found in `s` (positions relative to `s`).

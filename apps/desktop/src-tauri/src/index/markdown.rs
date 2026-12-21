@@ -200,7 +200,7 @@ fn has_scheme(s: &str) -> bool {
 /// The one wiki-link reader: `inner` is the text between `[[` and `]]` (`target#heading|alias`).
 /// `scan_links` (anywhere in a line) and [`parse_whole_wikilink`] (a whole value: properties,
 /// Bases values, project sources) both end here.
-fn parse_wikilink(inner: &str, embed: bool, span: (usize, usize)) -> Option<ParsedLink> {
+pub(crate) fn parse_wikilink(inner: &str, embed: bool, span: (usize, usize)) -> Option<ParsedLink> {
     // `\|` is how a pipe is written inside a table cell.
     let inner = inner.replace("\\|", "|");
     let (target, display) = match inner.split_once('|') {

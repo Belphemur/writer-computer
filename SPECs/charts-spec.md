@@ -1,0 +1,168 @@
+# Charts (built-in feature)
+
+Decision: [ADR 2026-12-21, chart data in `.chart` files, rendered with ECharts, fed by a base view or a note's table](../docs/decisions/2026-12-21-chart-data-in-chart-files-rendered-with-echarts-fed-by-a-base-view-or-a-note-table.md). Feature folder `apps/desktop/features/charts/`, kill switch `features.charts.enabled` (on by default). Model: [`excalidraw-spec.md`](excalidraw-spec.md). Frame and scroll rules: `docs/design.md`. Clicks: [`link-activation-spec.md`](link-activation-spec.md).
+
+Status: specified 2026-12-21; phase 1 built 2026-12-21. Four phases, one at a time; each phase updates this file with what it built and its "Not verified" list.
+
+## What it does
+
+- A chart is a file, `Name.chart` (YAML), with its own tab.
+- `![[Name.chart]]` alone on a line shows the chart as a picture in the note. A click opens it full screen, where it zooms, pans and shows tooltips. Cmd/Ctrl+click and middle click open its tab.
+- Its data comes from a view of a base (`[[Projects.base#Open by month]]`) or from a table in a note named by a block id (`[[Budget#^sales-q3]]`). The chart redraws when that data changes.
+- Agents: `writer chart:create|update|read|data|preview|export` and the managed skill `writer-charts`.
+
+## The file
+
+```yaml
+type: line # bar | line | area | pie | scatter
+source: "[[Budget#^sales-q3]]" # or "[[Projects.base#Open by month]]"
+x: month # a column of the source
+y: # one or more series
+  - field: revenue
+  - field: cost
+    label: Costs
+group: region # optional: splits each series by this column
+stack: true # optional
+title: Revenue and cost
+```
+
+- `type`: `bar`, `line`, `area`, `pie`, `scatter`.
+- `source`: one wiki link, quoted. A base with no view name means its first view.
+- `x`: a column. A date column makes a time axis.
+- `y`: a list of series. Each has `field` and optionally `aggregate` (`count`, `sum`, `avg`, `min`, `max`; with an aggregate, rows that share an `x` value, and a `group` value, are combined), `label`, `type` (a series may be a line over bars), `axis: right`.
+- `group`: a column whose values split each series into one series per value.
+- `stack`: stacks the series of bars and areas.
+- `columns`: per-column type overrides (`number`, `date`, `text`, `boolean`) when the inferred type is wrong.
+- `title`, `xLabel`, `yLabel`, `legend` (`true` by default, `false`), `sort` (`x`, `-x`, a `y` field), `limit`.
+- A pie takes `x` as the slices' names and the first `y` as their values.
+- Unknown keys are kept when Writer rewrites the file and are reported by `check`. There is no way to pass raw ECharts options.
+
+The exact keys and their validation live in one place, the Rust model (`features/charts/rust/chart_file.rs`); the skill, the CLI help and this section are generated from or checked against it.
+
+## Sources
+
+Every source resolves to one table model: named columns, each with a type (`number`, `date`, `text`, `boolean`), and rows of values. The chart code never knows where the rows came from. Sources are one registry; a new source is one entry.
+
+### A base's view
+
+`[[Projects.base#Open by month]]`, the form Bases embeds use.
+
+- Run by the core Bases engine (`index::bases_source::run_base_view`): the rows after the view's filters, sort and limit; the view's columns are the table's columns, named by their property id, typed from the engine's values.
+- The view's own grouping and summaries are not used: the chart groups and aggregates itself, so one rule serves both sources.
+- Works with the `bases` feature switched off (the engine is core). A view that fails to evaluate is the chart's error state with the engine's message.
+
+### A table in a note
+
+`[[Budget#^sales-q3]]`: the table followed by a line that holds only `^sales-q3` (a blank line between them, Obsidian's way to name a table). Block id only: no heading, position or "the table above".
+
+- The header row names the columns; a repeated or empty name gets a suffix (`col`, `col 2`), reported as a warning.
+- Types are inferred per column from all its cells: all numbers is `number`, all dates (`YYYY-MM-DD`, with an optional time) is `date`, `true`/`false` is `boolean`, otherwise `text`. An empty cell is no value and does not decide the type.
+- Numbers accept thousands separators, a leading or trailing currency sign and a trailing `%` (kept as the number, `12%` is 12). Inline formatting (`**12**`, links) is read as its text.
+- A cell that does not fit its column's type is a warning naming the row and column; the value is left out of the chart, never guessed.
+- The chart reads the **saved** note. Edits in an open editor reach the chart at the next save.
+- An id that no table has is the error "No table `^sales-q3` in Budget"; an id on something that is not a table says so.
+
+### Not in the first version
+
+CSV files, JSON files, values written in the chart file, search results. The registry leaves room for them.
+
+## Block ids on tables (core, phase 1)
+
+Built 2026-12-21.
+
+### The rule
+
+From Obsidian's help, "Link to a block in a note" (help.obsidian.md/links, source `obsidianmd/obsidian-help`, `en/Linking notes and files/Internal links.md`): for structured blocks (lists, quotations, callouts, tables) "the block identifier should be on a separate line, with a blank line before and after"; "Block identifiers can only consist of the letters A-Z and a-z, the digits 0-9, and dashes." The same page warns that links to parts of quotations, callouts and tables are not supported (a link names the whole table).
+
+What Writer reads (`md_table::named_tables`, its web twin `findBlockLine` in `src/lib/block-ids.ts`, both pinned by `shared/block-id-vectors.json`):
+
+- A line that holds only `^id` (blanks around it allowed; letters, digits, dashes) names the table above it when one or more blank lines separate them, and the line after the id is blank or the end of the note. Text glued under the id makes it part of a paragraph: no block id.
+- **The id directly under the last row (no blank line)** names the table too. GFM would read that line as one more row; Writer never does: the editor's grammar ends the table there (`prosemark-core/markdown/blockIdAfterTable.ts`), the line stays as written, and the index reads it the same way. This form is Writer's rule, not Obsidian's documented one.
+- A table's rows end at a blank line or at a line that starts another block (a heading, a quote, a list item, a thematic break); an id after such a block names that block, not the table.
+- Front matter, fenced and indented code, math blocks, `%%` and `<!-- -->` comments and HTML blocks hold no table and no id (`markdown_mask::opaque_lines`, the one Markdown scanner). A quoted or listed table is not read.
+- Ids match without regard to case (Obsidian's block cache is keyed lowercase); a repeated id in a note names its first table.
+
+### Index
+
+- Schema 11 adds `blocks(file_id, block_id, kind, start_line, end_line, id_line)`: one row per id, `kind` `table`, lines 1-based in the file, front matter included. A paragraph or list id would be one more `kind` in the same table. An older index is rebuilt on open (the version check).
+- Filled in the parse of every note, so incremental indexing keeps it current; a note with no line that is only a block id skips the Markdown scan.
+- `Index::block(path, id)`: the range, `None` when the note has no such id, an error when the note is not indexed. `[[Note#^id]]` resolves with `resolve_link` for the note, then `block`.
+
+### Reading the table
+
+`md_table` (Tauri-free) reads a table's lines into a header, alignments and rows of cells, each with its source text and a plain-text form (`plain_text`); `table_by_block_id(text, id)` and `read_table_by_block_id(root, path, id)` (the saved note, confined to the vault) give "the table `^id` names" for phase 2, from the file, never from a stale index range. It is pinned to the `tables` feature's reader (`scanRow`, `parseTable`, `plainCellText`) by `shared/md-table-vectors.json`, which both sides pass. Known shared defects, pinned not endorsed: `snake_case` reads as `snakecase` (an underscore inside a word is taken for emphasis; phase 2 matches columns by name, so this will bite); a row longer than the header widens the table (GFM cuts it); a pipe inside inline code splits the cell unless written `\|` (the GFM rule, but surprising).
+
+### Links
+
+- `linkAnchor` keeps `^id` for `#^id`; following `[[Note#^id]]`, `[[#^id]]` or `note.md#^id` reveals the table at its header line (`anchorPosition`, `link-activation-spec.md` section 7). A missing id: the note opens at its top, and a Markdown link shows `Block "^id" not found`.
+- A rename keeps `#^id` on wiki and Markdown links (`relocate/linkfix.rs`, test `rename_keeps_a_block_id_on_wiki_and_markdown_links`).
+
+### The table editor
+
+Every edit (the commands, Tab and Enter, paste, format on leave, the rendered table's cells) rewrites only the `Table` node, so an id after a blank line was always kept; an id directly under the last row was read as a row and the next rewrite made it `| ^id |  |`. Now that line ends the table, so no edit reaches it. Leaving the table (Escape, Mod-Enter, Enter on an empty last row) puts the caret below the id, never between the table and it. Deleting the table deletes its id line with it. Tests: `features/tables/tests/table-block-id.test.ts`.
+
+## Links
+
+- The chart kind reports its `source` through `Extracted::links`, so a chart is in the backlinks of its note or base and in the graph.
+- Renaming or moving the note or the base rewrites the `source` in the file ([`link-rewrite-by-file-kind-spec.md`](link-rewrite-by-file-kind-spec.md)).
+
+## The view, the embed, the full screen
+
+- One renderer component for the tab, the embed, the full screen and the image. ECharts is loaded lazily and is importable only inside `features/charts/web/`.
+- **Tab**: the chart, interactive (zoom and pan on the axes, tooltips, legend toggling), with a header naming the source as a link.
+- **Embed**: a picture of the chart, redrawn when its data or file changes. No wheel zoom, so the note scrolls. A plain click or Enter opens the full screen; Cmd/Ctrl+click and middle click open the tab. The note is never touched (no selection, document change or undo step).
+- **Full screen**: core's one full-screen shell (`src/lib/fullscreen-overlay.ts`): the chart, interactive; header with the chart's name and Close; Esc, the close button and a backdrop press close it; focus returns to the note.
+- **States**, each with terse text: loading; no data (the source resolved to no rows); an error naming the cause (a bad file with the key, an unresolved source, a failed view); warnings (unparsable cells, renamed columns) as a count that opens the list.
+- **Theme**: colours from the app theme, following a light/dark, accent or contrast change.
+- **Safety**: tooltips and labels render data as text, never HTML. The renderer makes no network request.
+- **Off**: with the feature off, the tab says so (Turn on, Open as text), embeds stay plain links, and nothing of ECharts loads.
+
+## Live
+
+- Over a base: re-queried on `index://changed`, debounced like Bases embeds.
+- Over a table: re-read when that note is saved.
+- The chart file changed on disk (an agent, sync): reloaded.
+
+## Commands
+
+All take `path=`; all but `preview` and `export` work with Writer closed.
+
+| Command                                                 | What it does                                                                                                                                                                                  |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chart:create path=… spec=…`                            | Writes a new `.chart` from a spec (JSON, `@file` or `-`, like the drawing commands). Refuses to overwrite.                                                                                    |
+| `chart:update path=… spec=…`                            | Changes the keys given; `null` removes a key.                                                                                                                                                 |
+| `chart:read path=…`                                     | Prints the chart's spec (`format=json` for `{path, spec, source}`).                                                                                                                           |
+| `chart:data path=…`                                     | Prints the resolved table: columns with types, the rows the chart will draw after grouping and aggregation, and the warnings. `format=json`, `raw` for the rows before aggregation, `limit=`. |
+| `chart:preview path=… [format=png\|svg] [scale=0.5..4]` | Asks the running app to render; prints the absolute path of the image in the previews folder under the OS temp dir. Exit 4 when Writer is not running.                                        |
+| `chart:export path=… [format=svg\|png]`                 | Writes `<name>.svg` or `.png` beside the chart.                                                                                                                                               |
+
+- `check` on `create` and `update` validates and resolves the source on a copy and writes nothing; it prints `OK: would …` and the warnings.
+- Every problem is listed, each with the key it is about and how to fix it (`y[1].field: no column "cots" in the source; columns: month, revenue, cost`).
+- The skill `writer-charts` teaches the loop: read the source's columns with `chart:data`, create, preview, update.
+
+## Design rules
+
+Each rule has a test that fails when it is broken.
+
+- **One table model** (DRY): every source goes through the source registry to the same model; the renderer and `chart:data` read only that model.
+- **One reader of a note's table**: Rust reads it for the app and the CLI; the web never parses a note for a chart. The Rust and TypeScript table readers share vectors.
+- **One renderer**: the tab, the embed, the full screen and the image are the same component and the same translation from the spec to ECharts.
+- **One owner of the spec's keys**: the Rust model; the help, the skill and the web's types come from it.
+- **Boundaries**: `charts` imports no other feature; ECharts is imported only in `features/charts/web/`; no `tauri` types outside the feature's `mod.rs` and `ipc.rs`; the startup graph never reaches ECharts.
+- **Off must degrade**: switched off, core still opens the file as text and embeds are links.
+
+## Phases
+
+1. Core groundwork: block ids on tables in the index and their resolution, the Rust table reader with shared vectors, revealing a `#^id` table, the table editor keeping the `^id` line.
+2. The format and the data: the file model and validation, the source registry and table model, `chart:create|update|read|data` and `check`, the file kind with its links and link rewrite.
+3. The view and the embed: an ECharts spike first (renderer choice, chunk size, recolouring on a theme switch, zoom), then the tab, the embed and the full screen.
+4. Images and the skill: `chart:preview`, `chart:export`, the previews helper moved to core, the `writer-charts` skill, "New chart".
+
+## Not verified
+
+Phase 1:
+
+- That Obsidian itself takes the id directly under the last row (no blank line) as the table's name, and that it matches block ids without regard to case; Writer does both (above).
+- What Obsidian does with a repeated id in one note; Writer takes the first.
+- In a real window: following `[[Note#^id]]` from the editor, a table cell, the fullscreen table, the backlinks and an Obsidian plugin's `openLinkText` scrolls to the table (unit-tested through `anchorPosition`, `linkAnchor` and `openPathAtAnchor`, not in the GUI); a `^id` line under a rendered table shows as a plain line below the widget.
+- The Obsidian host's metadata cache has no `blocks` (`vault.ts` builds headings only), so a plugin's `resolveSubpath(cache, "#^id")` still returns null.

@@ -38,6 +38,7 @@ pub mod logging;
 mod macos;
 pub mod managed_skills;
 pub mod markdown_mask;
+pub mod md_table;
 pub mod note_stamp;
 pub mod open_target;
 pub mod platform;

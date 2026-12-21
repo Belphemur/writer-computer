@@ -1,5 +1,5 @@
 //! Vault index: a SQLite cache of file metadata, frontmatter properties, tags,
-//! links, headings and tasks (Obsidian Bases spec, section 4.1).
+//! links, headings, tasks and the tables block ids name (Obsidian Bases spec, section 4.1).
 //!
 //! This module is deliberately free of `tauri::` types so the Tauri app
 //! (`commands/index.rs`) and the standalone `writer` CLI share one
@@ -35,6 +35,8 @@ mod search_query;
 pub mod snapshot;
 pub(crate) mod yaml;
 
+#[cfg(test)]
+mod block_tests;
 #[cfg(test)]
 mod chat_tests;
 #[cfg(test)]

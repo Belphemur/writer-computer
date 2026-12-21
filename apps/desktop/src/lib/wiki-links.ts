@@ -6,6 +6,7 @@
 // would change which text renders as a link, so the two stay apart; a change to either grammar
 // changes the vectors.
 import { RENDERABLE_IMAGE_EXTENSIONS, isDocumentName } from "./attachments";
+import { standaloneBlockId } from "./block-ids";
 import { slugifyHeading } from "./heading-slug";
 import { noteLabel } from "./note-title";
 import { parsePdfAnchor } from "./pdf-anchor";
@@ -143,8 +144,9 @@ function pdfFragmentAnchor(fragment: string): string | null {
 /**
  * The anchor a link's `#fragment` asks for in the file it opens: the view name of a `.base` file,
  * otherwise the slug of the heading (`#A#B` means the last segment, matched case-insensitively
- * like Obsidian; the slug is the one `findHeadingBySlug` indexes). `#^block` ids and empty
- * fragments have no anchor (the note opens at its top).
+ * like Obsidian; the slug is the one `findHeadingBySlug` indexes). `#^block-id` keeps its caret
+ * (`^block-id`, never a slug): the editor reveals the block that id names (`lib/block-ids.ts`). An
+ * empty fragment, or a caret without a valid id, has no anchor (the note opens at its top).
  */
 export function linkAnchor(target: string, fragment: string | null): string | null {
   if (!fragment) return null;
@@ -154,7 +156,11 @@ export function linkAnchor(target: string, fragment: string | null): string | nu
     .split("#")
     .filter((segment) => segment.trim() !== "")
     .pop();
-  if (!last || last.startsWith("^")) return null;
+  if (!last) return null;
+  if (last.startsWith("^")) {
+    const id = standaloneBlockId(last);
+    return id === null ? null : `^${id}`;
+  }
   return slugifyHeading(last) || null;
 }
 

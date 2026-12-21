@@ -6,6 +6,9 @@
 // Cell text is kept as raw markdown source, trimmed, with `\|` escapes intact, so a
 // parse -> format round trip never changes what a cell means. Only unescaped pipes split cells
 // (GFM rule: a pipe inside inline code or a wiki link also splits unless it is written `\|`).
+//
+// The Rust twin is `src-tauri/src/md_table.rs` (what a chart reads from a note's table): `scanRow`,
+// `parseTable` and `plainCellText` pass the same vectors, `shared/md-table-vectors.json`.
 
 import { parseWikiLink, wikiLinkScanner } from "@/lib/wiki-links";
 

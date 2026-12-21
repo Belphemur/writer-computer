@@ -15,6 +15,7 @@ import {
 import { resolveLinkTarget } from "@/lib/paths";
 import { findEditorView } from "@/lib/editor-views";
 import { type AnchorOptions, registerAnchorReveal } from "@/lib/pending-anchor";
+import { findBlockLine } from "@/lib/block-ids";
 import { linkUrlAt, rawUrlAt } from "@/lib/prosemark-core/links";
 import * as tauri from "@/lib/tauri";
 import { findOuterScroller, scrollPosToSafeTop } from "./editor-scroll";
@@ -29,6 +30,32 @@ export function findHeadingBySlug(content: string, slug: string): DocumentHeadin
   return buildSlugIndex(parseDocumentHeadings(content, { maxDepth: 6, slugDepth: 6 })).get(slug);
 }
 
+/**
+ * Where an anchor of a note points in `view`'s document, which shows `content`: a heading's slug
+ * (`intro`), or `^id` for the block that id names (a table's first line, `lib/block-ids.ts`).
+ * Undefined when the note has no such heading or block. The one reading of an anchor for the
+ * editor: a link in the same note and a note opened at an anchor both come here.
+ */
+export function anchorPosition(
+  view: EditorView,
+  content: string,
+  anchor: string,
+): number | undefined {
+  if (anchor.startsWith("^")) {
+    const line = findBlockLine(content, anchor);
+    const { doc } = view.state;
+    return line === null ? undefined : doc.line(Math.min(line, doc.lines)).from;
+  }
+  return findHeadingBySlug(content, anchor)?.pos;
+}
+
+/** The notice for an anchor `anchorPosition` did not find, in `where` ("this document" or a name). */
+export function anchorNotFoundNotice(anchor: string, where: string): string {
+  return anchor.startsWith("^")
+    ? `Block "${anchor}" not found in ${where}`
+    : `Heading "#${anchor}" not found in ${where}`;
+}
+
 function scrollSameDocAnchor(
   view: EditorView,
   filePath: string,
@@ -37,14 +64,14 @@ function scrollSameDocAnchor(
 ) {
   const file = editorApi.getOpenFile(filePath);
   const content = file?.content ?? view.state.doc.toString();
-  const heading = findHeadingBySlug(content, anchor);
-  if (!heading) {
-    if (!opts.quiet) showEditorNotice(`Heading "#${anchor}" not found in this document`);
+  const pos = anchorPosition(view, content, anchor);
+  if (pos === undefined) {
+    if (!opts.quiet) showEditorNotice(anchorNotFoundNotice(anchor, "this document"));
     return;
   }
   const scroller = findOuterScroller(view.dom);
   if (!scroller) return;
-  scrollPosToSafeTop(view, scroller, heading.pos, "smooth");
+  scrollPosToSafeTop(view, scroller, pos, "smooth");
 }
 
 // The in-place half of `openPathAtAnchor`: the same scroll a same-document `#slug` link does.

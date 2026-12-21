@@ -67,14 +67,51 @@ pub fn obsidian_syntax(chars: &[char]) -> Vec<Range<usize>> {
     merged
 }
 
+/// Whether `c` may be part of a block id: Obsidian allows the letters A-Z and a-z, the digits 0-9
+/// and dashes (help.obsidian.md, "Link to a block in a note").
+pub fn is_block_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-'
+}
+
+/// Whether `id` (without its caret) is a block id: one or more [`is_block_id_char`]s.
+pub fn is_block_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(is_block_id_char)
+}
+
+/// The id of a line that holds only a block id (`^sales-q3`, surrounding blanks allowed), the way
+/// Obsidian names a structured block (a list, a quote, a table) on the line after it. `None` for
+/// any other line. Pinned with the web's `standaloneBlockId` by `shared/block-id-vectors.json`.
+pub fn standalone_block_id(line: &str) -> Option<&str> {
+    let id = line.trim().strip_prefix('^')?;
+    is_block_id(id).then_some(id)
+}
+
+/// For each line of `text` (split at `\n`, so `text.split('\n')` lines up with it), whether the
+/// line is inside a construct whose text is not Markdown: front matter, fenced or indented code, a
+/// math block, a multi-line `<!-- -->` or `%%` comment, an HTML block. A block id or a table on
+/// such a line is not one.
+pub fn opaque_lines(text: &str) -> Vec<bool> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = vec![false; text.split('\n').count()];
+    for r in scan(&chars).opaque {
+        for flag in &mut out[r] {
+            *flag = true;
+        }
+    }
+    out
+}
+
 /// What one pass over the note finds.
 struct Scan {
     blocks: Vec<Block>,
     syntax: Vec<Range<usize>>,
+    /// Line index ranges of the constructs [`opaque_lines`] reports.
+    opaque: Vec<Range<usize>>,
 }
 
 fn scan(chars: &[char]) -> Scan {
     let mut syntax: Vec<Range<usize>> = Vec::new();
+    let mut opaque: Vec<Range<usize>> = Vec::new();
     let lines = split_lines(chars);
     let mut masked = vec![false; chars.len()];
     let mut out: Vec<Block> = Vec::new();
@@ -89,6 +126,7 @@ fn scan(chars: &[char]) -> Scan {
         {
             mask_range(&mut masked, lines[0].start..lines[close].end);
             syntax.push(lines[0].start..lines[close].end);
+            opaque.push(0..close + 1);
             i = close + 1;
         }
     }
@@ -123,6 +161,7 @@ fn scan(chars: &[char]) -> Scan {
                 .find(|&k| fence_closes(&line_text(chars, &lines[k]), fence_char, n));
             let last = close.unwrap_or(lines.len() - 1);
             mask_range(&mut masked, line.start..lines[last].end);
+            opaque.push(i..last + 1);
             i = last + 1;
             prev_blank = false;
             continue;
@@ -139,6 +178,7 @@ fn scan(chars: &[char]) -> Scan {
                     .unwrap_or(lines.len() - 1)
             };
             mask_range(&mut masked, line.start..lines[last].end);
+            opaque.push(i..last + 1);
             i = last + 1;
             prev_blank = false;
             continue;
@@ -147,6 +187,7 @@ fn scan(chars: &[char]) -> Scan {
         if let Some(last) = comment_end(chars, &lines, i, trim) {
             flush(&mut open, &mut out, &mut masked, &mut syntax);
             mask_range(&mut masked, line.start..lines[last].end);
+            opaque.push(i..last + 1);
             if trim.starts_with("%%") {
                 syntax.push(line.start..lines[last].end);
             }
@@ -162,6 +203,7 @@ fn scan(chars: &[char]) -> Scan {
                 last += 1;
             }
             mask_range(&mut masked, line.start..lines[last].end);
+            opaque.push(i..last + 1);
             i = last + 1;
             prev_blank = false;
             continue;
@@ -187,6 +229,7 @@ fn scan(chars: &[char]) -> Scan {
                 }
             }
             mask_range(&mut masked, line.start..lines[last].end);
+            opaque.push(i..last + 1);
             i = last + 1;
             prev_blank = false;
             continue;
@@ -288,6 +331,7 @@ fn scan(chars: &[char]) -> Scan {
     Scan {
         blocks: out,
         syntax,
+        opaque,
     }
 }
 
@@ -828,7 +872,7 @@ fn inline_pass(
                 if prev.is_none_or(|p| p == ' ') {
                     let le = line_end(i);
                     let id = &chars[i + 1..le];
-                    if !id.is_empty() && id.iter().all(|c| c.is_ascii_alphanumeric() || *c == '-') {
+                    if !id.is_empty() && id.iter().all(|c| is_block_id_char(*c)) {
                         mask_range(masked, i..le);
                         syntax.push(i..le);
                         i = le;

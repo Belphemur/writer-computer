@@ -1,0 +1,321 @@
+{
+  "comment": "Pipe-table reader vectors. `rows`: one row split into cell sources (scanRow). `tables`: the lines of a table into header, alignment (null, left, center or right) and rows of cell sources; expect null when the lines are no table (parseTable, unprefixed lines). `plain`: a cell source into the text a reader sees (plainCellText). Read by src-tauri/src/md_table.rs and features/tables/tests/markdown-table.test.ts. `snake_case` -> `snakecase` (a bug: an underscore inside a word is not emphasis) and a longer row widening the table are what both readers do today, pinned here, not endorsed (SPECs/charts-spec.md, Block ids on tables, Reading the table).",
+  "rows": [
+    {
+      "name": "outer pipes",
+      "row": "| a | b |",
+      "cells": ["a", "b"]
+    },
+    {
+      "name": "no outer pipes",
+      "row": "a | b",
+      "cells": ["a", "b"]
+    },
+    {
+      "name": "leading pipe only",
+      "row": "| a | b",
+      "cells": ["a", "b"]
+    },
+    {
+      "name": "trailing pipe only",
+      "row": "a | b |",
+      "cells": ["a", "b"]
+    },
+    {
+      "name": "escaped pipe stays in the cell",
+      "row": "| a \\| b | c |",
+      "cells": ["a \\| b", "c"]
+    },
+    {
+      "name": "escaped trailing pipe is not the closing pipe",
+      "row": "| a | b \\|",
+      "cells": ["a", "b \\|"]
+    },
+    {
+      "name": "an even run of backslashes does not escape",
+      "row": "| a \\\\| b |",
+      "cells": ["a \\\\", "b"]
+    },
+    {
+      "name": "a pipe in inline code splits unless escaped",
+      "row": "| `a|b` | c |",
+      "cells": ["`a", "b`", "c"]
+    },
+    {
+      "name": "an escaped pipe in inline code does not",
+      "row": "| `a\\|b` | c |",
+      "cells": ["`a\\|b`", "c"]
+    },
+    {
+      "name": "empty cells",
+      "row": "| | x | |",
+      "cells": ["", "x", ""]
+    },
+    {
+      "name": "empty row text",
+      "row": "",
+      "cells": [""]
+    },
+    {
+      "name": "only pipes",
+      "row": "||",
+      "cells": [""]
+    },
+    {
+      "name": "tabs and spaces are trimmed",
+      "row": "|\ta\t|  b  |",
+      "cells": ["a", "b"]
+    },
+    {
+      "name": "inline formatting stays as source",
+      "row": "| **a** | [x](u) |",
+      "cells": ["**a**", "[x](u)"]
+    },
+    {
+      "name": "a wiki link with an escaped alias pipe",
+      "row": "| [[a\\|b]] | c |",
+      "cells": ["[[a\\|b]]", "c"]
+    },
+    {
+      "name": "unicode",
+      "row": "| é | 日本 |",
+      "cells": ["é", "日本"]
+    },
+    {
+      "name": "single cell",
+      "row": "| only |",
+      "cells": ["only"]
+    }
+  ],
+  "tables": [
+    {
+      "name": "outer pipes and alignment",
+      "lines": ["| a | b | c |", "| :-- | :-: | --: |", "| 1 | 2 | 3 |"],
+      "expect": {
+        "header": ["a", "b", "c"],
+        "align": ["left", "center", "right"],
+        "rows": [["1", "2", "3"]]
+      }
+    },
+    {
+      "name": "no outer pipes",
+      "lines": ["a | b", "--- | ---", "1 | 2"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["1", "2"]]
+      }
+    },
+    {
+      "name": "compact delimiter",
+      "lines": ["| a | b |", "|---|---|", "| 1 | 2 |"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["1", "2"]]
+      }
+    },
+    {
+      "name": "header only",
+      "lines": ["| a | b |", "| - | - |"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": []
+      }
+    },
+    {
+      "name": "a short row is padded",
+      "lines": ["| a | b |", "| - | - |", "| 1 |"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["1", ""]]
+      }
+    },
+    {
+      "name": "a longer row widens the table",
+      "lines": ["| a |", "| - |", "| 1 | 2 |"],
+      "expect": {
+        "header": ["a", ""],
+        "align": [null, null],
+        "rows": [["1", "2"]]
+      }
+    },
+    {
+      "name": "a row without pipes is a one-cell row",
+      "lines": ["| a | b |", "| - | - |", "text"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["text", ""]]
+      }
+    },
+    {
+      "name": "escaped pipes stay in their cell",
+      "lines": ["| a | b |", "| - | - |", "| x \\| y | z |"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["x \\| y", "z"]]
+      }
+    },
+    {
+      "name": "indented lines",
+      "lines": ["  | a |", "  | - |", "  | 1 |"],
+      "expect": {
+        "header": ["a"],
+        "align": [null],
+        "rows": [["1"]]
+      }
+    },
+    {
+      "name": "single column",
+      "lines": ["| a |", "| - |", "| 1 |", "| 2 |"],
+      "expect": {
+        "header": ["a"],
+        "align": [null],
+        "rows": [["1"], ["2"]]
+      }
+    },
+    {
+      "name": "empty cells are kept",
+      "lines": ["| a | b |", "| - | - |", "| | 2 |"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["", "2"]]
+      }
+    },
+    {
+      "name": "inline formatting stays as source (a wiki link's alias pipe escaped)",
+      "lines": ["| a | b |", "| - | - |", "| **12** | [[N\\|x]] |"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["**12**", "[[N\\|x]]"]]
+      }
+    },
+    {
+      "name": "header and delimiter counts differ",
+      "lines": ["| a | b |", "| - |"],
+      "expect": null
+    },
+    {
+      "name": "the delimiter has a cell with a gap",
+      "lines": ["| a | b |", "| --- | -- - |"],
+      "expect": null
+    },
+    {
+      "name": "a delimiter row without dashes",
+      "lines": ["| a | b |", "| : | : |"],
+      "expect": null
+    },
+    {
+      "name": "no delimiter row",
+      "lines": ["| a | b |", "| x | y |"],
+      "expect": null
+    },
+    {
+      "name": "one line",
+      "lines": ["| a | b |"],
+      "expect": null
+    },
+    {
+      "name": "no lines",
+      "lines": [],
+      "expect": null
+    },
+    {
+      "name": "a pipe in inline code splits the cell",
+      "lines": ["| a | b |", "| - | - |", "| `x|y` |"],
+      "expect": {
+        "header": ["a", "b"],
+        "align": [null, null],
+        "rows": [["`x", "y`"]]
+      }
+    }
+  ],
+  "plain": [
+    {
+      "source": "**12**",
+      "text": "12"
+    },
+    {
+      "source": "*a* _b_ ~~c~~",
+      "text": "a b c"
+    },
+    {
+      "source": "`code`",
+      "text": "code"
+    },
+    {
+      "source": "[x](http://a.example)",
+      "text": "x"
+    },
+    {
+      "source": "![alt](img.png)",
+      "text": "alt"
+    },
+    {
+      "source": "[[Note]]",
+      "text": "Note"
+    },
+    {
+      "source": "[[Folder/Note|Label]]",
+      "text": "Label"
+    },
+    {
+      "source": "[[Note#Head]]",
+      "text": "Note"
+    },
+    {
+      "source": "[[#Head]]",
+      "text": "#Head"
+    },
+    {
+      "source": "[[Note.md]]",
+      "text": "Note"
+    },
+    {
+      "source": "[[Folder\\Note]]",
+      "text": "Folder/Note"
+    },
+    {
+      "source": "a\\|b",
+      "text": "a|b"
+    },
+    {
+      "source": "a\\\\b",
+      "text": "a\\b"
+    },
+    {
+      "source": "a<br>b",
+      "text": "a b"
+    },
+    {
+      "source": "a<BR />b",
+      "text": "a b"
+    },
+    {
+      "source": "  spaced  ",
+      "text": "spaced"
+    },
+    {
+      "source": "snake_case",
+      "text": "snakecase"
+    },
+    {
+      "source": "plain text",
+      "text": "plain text"
+    },
+    {
+      "source": "12%",
+      "text": "12%"
+    },
+    {
+      "source": "$1,200",
+      "text": "$1,200"
+    }
+  ]
+}

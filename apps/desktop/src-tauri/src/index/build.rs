@@ -470,6 +470,7 @@ fn delete_children(conn: &Connection, id: i64) -> rusqlite::Result<()> {
         "DELETE FROM tasks WHERE file_id = ?1",
         "DELETE FROM list_items WHERE file_id = ?1",
         "DELETE FROM headings WHERE file_id = ?1",
+        "DELETE FROM blocks WHERE file_id = ?1",
         "DELETE FROM inline_fields WHERE file_id = ?1",
     ] {
         conn.prepare_cached(sql)?.execute([id])?;
@@ -789,6 +790,12 @@ fn write_children(
         conn.prepare_cached("INSERT INTO headings(file_id,level,text,line) VALUES(?1,?2,?3,?4)")?;
     for h in &note.headings {
         st.execute(params![id, h.level, h.text, h.line])?;
+    }
+    let mut st = conn.prepare_cached(
+        "INSERT INTO blocks(file_id,block_id,kind,start_line,end_line,id_line) VALUES(?1,?2,'table',?3,?4,?5)",
+    )?;
+    for b in &note.blocks {
+        st.execute(params![id, b.id, b.start_line, b.end_line, b.id_line])?;
     }
     let mut st = conn.prepare_cached(
         "INSERT INTO inline_fields(file_id,line,key,canonical_key,raw,wrapping) VALUES(?1,?2,?3,?4,?5,?6)",
