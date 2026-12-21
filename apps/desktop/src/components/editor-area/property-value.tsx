@@ -204,12 +204,15 @@ function DateEditor({
   end,
 }: FieldProps & { time: boolean; startEditing: boolean; end: () => void }) {
   const entry = useRef(String(row.value ?? "")).current; // the stored text held on entry
+  const written = useRef<string | null>(null); // the text this editor last wrote, still the row's
   const spaced = / /.test(entry);
   const seconds = /:\d{2}:\d{2}$/.test(entry);
   const keys = commitKeys(
     () => {},
     () => {
-      if (String(row.value ?? "") !== entry) actions.setValue(row.key, entry);
+      // only a value this editor wrote is put back: a change from outside (a reload) is kept
+      if (written.current !== null && String(row.value ?? "") === written.current)
+        actions.setValue(row.key, entry);
     },
   );
   return (
@@ -224,7 +227,8 @@ function DateEditor({
       onChange={(e) => {
         const v = e.currentTarget.value;
         if (v === "") return;
-        actions.setValue(row.key, time && spaced ? v.replace("T", " ") : v);
+        written.current = time && spaced ? v.replace("T", " ") : v;
+        actions.setValue(row.key, written.current);
       }}
       onBlur={() => {
         if (blurEndsEdit(document)) end();

@@ -599,8 +599,9 @@ function dateOnlyItems(items: readonly PatternItem[]): PatternItem[] | null {
   let seenDate = false;
   const flush = (last: boolean) => {
     const firstTime = run.findIndex(isTimeToken);
-    if (firstTime < 0) out.push(...run);
-    else if (seenDate && !last) out.push(...run.slice(0, firstTime));
+    // appended one by one: a spread of a very long run exceeds the engine's argument limit
+    const kept = firstTime < 0 ? run : seenDate && !last ? run.slice(0, firstTime) : [];
+    for (const item of kept) out.push(item);
     run = [];
   };
   for (const item of items) {

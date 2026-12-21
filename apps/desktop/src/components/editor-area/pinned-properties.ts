@@ -87,6 +87,10 @@ export function chipText(row: PropertyRow, format: DateFormatOptions = {}): stri
     case "link":
       return itemText(String(row.value ?? ""), format) || null;
     case "text":
+      // a stored date a date control cannot hold (`Z`, an offset) shows as the panel's row does
+      return row.value === null || String(row.value).trim() === ""
+        ? null
+        : formatStoredDate(String(row.value), format);
     case "url":
     case "number":
       return row.value === null || String(row.value).trim() === "" ? null : String(row.value);

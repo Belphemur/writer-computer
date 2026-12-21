@@ -642,15 +642,18 @@ fn parse_pattern(fmt: &str) -> Vec<PatternItem> {
 
 /// The tokens that say something about a time of day, a zone or an instant: a value with no time
 /// (a date alone) has none of these ([`date_only_items`]).
+#[cfg(test)]
 const TIME_TOKENS: &[&str] = &[
     "H", "HH", "h", "hh", "k", "kk", "m", "mm", "s", "ss", "S", "SS", "SSS", "A", "a", "Z", "ZZ",
     "X", "x",
 ];
 
+#[cfg(test)]
 fn is_time_token(item: &PatternItem) -> bool {
     matches!(item, PatternItem::Token(t) if TIME_TOKENS.contains(t))
 }
 
+#[cfg(test)]
 fn is_date_token(item: &PatternItem) -> bool {
     matches!(item, PatternItem::Token(t) if !TIME_TOKENS.contains(t))
 }
@@ -661,6 +664,7 @@ fn is_date_token(item: &PatternItem) -> bool {
 /// at the start or the end of the pattern it goes whole (its literal text with it), between two
 /// date tokens it keeps the literal text before its first time token, once, as the separator.
 /// Runs with no time token stay. `None` when no date token is left to show.
+#[cfg(test)]
 fn date_only_items(items: &[PatternItem]) -> Option<Vec<PatternItem>> {
     if !items.iter().any(is_date_token) {
         return None;
@@ -704,8 +708,11 @@ pub fn format_date_at(ms: i64, utc_ms: Option<i64>, fmt: &str, zone: impl Into<Z
 /// A date as the display format setting's custom pattern shows it: [`format_date_at`], except that
 /// a date alone (`has_time` false) never prints a time it does not have, its pattern's time part
 /// removed ([`date_only_items`]; no date token left, the ISO date). The twin of the web's
-/// `formatStoredDate`, pinned by `shared/date-format-vectors.json`. An explicit `format()` in a
-/// Bases formula keeps [`format_date_at`]: what it asks for is what it prints.
+/// `formatStoredDate`, pinned by `shared/date-format-vectors.json`. No Rust surface shows the
+/// setting's pattern today, so this is the pinned twin only (tests); the first one that does calls
+/// it. An explicit `format()` in a Bases formula keeps [`format_date_at`]: what it asks for is what
+/// it prints.
+#[cfg(test)]
 pub fn format_date_shown(
     ms: i64,
     utc_ms: Option<i64>,

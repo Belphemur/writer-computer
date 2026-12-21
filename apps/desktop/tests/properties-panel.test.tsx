@@ -2250,6 +2250,15 @@ describe("The date editor", () => {
     });
   }
 
+  it("Escape keeps a value that changed from outside while the editor was open", async () => {
+    await mountAndLoad(FM);
+    await act(async () => rest("backlog_on").click());
+    // a reload from disk (another program) while the picker is open, no edit made here
+    await act(async () => setFrontmatter(FM.replace("2020-09-15", "2021-01-01")));
+    await press(input("backlog_on"), "Escape");
+    expect(stored()).toContain("backlog_on: 2021-01-01");
+  });
+
   it("Escape puts back the value held on entry, Enter keeps the change", async () => {
     await mountAndLoad(FM);
     await act(async () => rest("backlog_on").click());
@@ -2304,6 +2313,17 @@ describe("Dates held in other places of a note", () => {
     expect(q('[aria-label="Remove 2020-09-15"]')).not.toBeNull();
     // a tag is a name: never a date
     expect([...chips("tags")].map((c) => c.textContent)).toEqual(["2020-09-15"]);
+  });
+
+  it("formats a pinned text chip that holds a Z or offset date as its row does", () => {
+    const parsed = parseProperties("due: 2020-09-15T19:42:07Z\nnote: hello");
+    if (!parsed.ok) throw new Error(parsed.message);
+    const options = { dateFormat: "iso", timeZone: "UTC" };
+    expect(chipText(parsed.rows[0], options)).toBe(
+      formatStoredDate("2020-09-15T19:42:07Z", options),
+    );
+    expect(chipText(parsed.rows[0], options)).not.toContain("Z");
+    expect(chipText(parsed.rows[1], options)).toBe("hello");
   });
 
   it("formats the items of a pinned list chip too", () => {

@@ -250,6 +250,10 @@ describe("formatStoredDate: a date alone has no time part", () => {
     expect(custom("2020-09-15", "\\H DD")).toBe("H 15");
     expect(custom("2020-09-15", "[on] YYYY")).toBe("on 2020");
   });
+  it("survives a very long pattern", () => {
+    expect(custom("2020-09-15", `YYYY${".".repeat(200_000)}`)).toBe(`2020${".".repeat(200_000)}`);
+    expect(custom("2020-09-15", `YYYY${".".repeat(200_000)} HH`)).toBe("2020");
+  });
   it("shows the date as written when no date token is left", () => {
     expect(custom("2020-09-15", "HH:mm")).toBe("2020-09-15");
     expect(custom("2020-09-15", "[time]")).toBe("2020-09-15");
