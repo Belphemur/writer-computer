@@ -18,24 +18,35 @@
 //! as it is.
 
 use super::excalidraw_md::{self as md, Format};
-use crate::index::kinds::{LinkRewrite, LinkSource, Referrers, Unparsable};
-use crate::relocate::linkfix::{rewrite_text_many, Rewrite};
+use crate::index::link_rewrite::{LinkRewrite, LinkSource, Referrers, Rewrite, Unparsable};
+use crate::relocate::linkfix::rewrite_text_many;
 
 /// The kind's entry: the index holds the links of a drawing (`Extracted::links`), so its referrers
 /// are the backlinks; with the feature off the registry scans by name instead.
 pub const LINKS: LinkRewrite = LinkRewrite {
     rewrite,
     referrers: Referrers::Backlinks,
+    #[cfg(test)]
+    fixture: Some(("Arch.excalidraw", FIXTURE)),
 };
+
+/// A plain drawing whose elements link `[[Old]]` and `[[Old#H|a]]`: the contract fixture.
+#[cfg(test)]
+pub const FIXTURE: &str = r#"{"type":"excalidraw","version":2,"elements":[{"id":"a","type":"rectangle","version":1,"link":"[[Old]]"},{"id":"b","type":"rectangle","version":1,"link":"[[Old#H|a]]"}],"appState":{},"files":{}}"#;
 
 fn rewrite(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {
     let format = md::format_of(s.src).ok_or(Unparsable)?;
-    // a drawing that does not read is not rewritten in part
+    // a drawing note with no data block at all is a note like any other, whatever its name: the
+    // Markdown is all there is to rewrite
+    if format == Format::Md && !md::has_data_block(s.text) {
+        return Ok(markdown_of(s.text, s));
+    }
+    // a drawing that does not read (a damaged block, bad JSON) is not rewritten in part
     md::parse(s.text, format).map_err(|_| Unparsable)?;
     // the Markdown of a drawing note: its sections and everything the user typed around the data
     // (the data block is a code fence: the note's rewriter leaves it alone)
     let markdown = match format {
-        Format::Md => rewrite_text_many(s.text, s.src, s.src_after, s.moves, s.before, s.after),
+        Format::Md => markdown_of(s.text, s),
         Format::Plain => Rewrite {
             text: s.text.to_string(),
             changed: 0,
@@ -44,21 +55,24 @@ fn rewrite(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {
     };
     let mut data = Counts::default();
     let text = md::edit_data(&markdown.text, format, |json| {
-        let patched = patch_elements(json, &|t| {
-            rewrite_text_many(t, s.src, s.src_after, s.moves, s.before, s.after)
-        })?;
+        let patched = patch_elements(json, &|t| markdown_of(t, s))?;
         Ok(patched.map(|p| {
             data = p.counts;
             p.json
         }))
     })
     .map_err(|_| Unparsable)?;
-    // the same link is in the data and in its Markdown line: it counts once
+    // the same link is in the data and in its Markdown line: it counts once, and so does a link
+    // that could not be located
     Ok(Rewrite {
         text,
         changed: markdown.changed.max(data.changed),
-        skipped: markdown.skipped + data.skipped,
+        skipped: markdown.skipped.max(data.skipped),
     })
+}
+
+fn markdown_of(t: &str, s: &LinkSource<'_>) -> Rewrite {
+    rewrite_text_many(t, s.src, s.src_after, s.moves, s.before, s.after)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +87,11 @@ struct Patched {
 }
 
 /// The strings of an element that can hold a link: its `link`, and the text of a text element
-/// (`text` as drawn, `originalText` as typed, the same links). Only the first two are counted: the
-/// third repeats the second.
-const LINK_KEYS: [(&str, bool); 3] = [("link", true), ("text", true), ("originalText", false)];
+/// (`text` as drawn, `originalText` as typed, `rawText` as the plugin keeps it: the same links
+/// three times). The link counts for itself and the text for once, whichever of its copies
+/// changed.
+const LINK_KEY: &str = "link";
+const TEXT_KEYS: [&str; 3] = ["text", "originalText", "rawText"];
 
 /// The drawing data `json` with the links of its live elements rewritten by `rewrite_string`, or
 /// `None` when no link changed. Errors on JSON this scanner cannot read.
@@ -103,25 +119,34 @@ fn patch_elements(
             continue;
         }
         let mut changed = false;
-        for (key, counted) in LINK_KEYS {
+        let mut text_counts = Counts::default();
+        for key in std::iter::once(LINK_KEY).chain(TEXT_KEYS) {
             let Some((a, b)) = span(key).filter(|(a, _)| json[*a..].starts_with('"')) else {
                 continue;
             };
             let value: String = serde_json::from_str(&json[a..b]).map_err(|e| e.to_string())?;
             let r = rewrite_string(&value);
-            if counted {
-                counts.skipped += r.skipped;
+            let tally = if key == LINK_KEY {
+                &mut counts
+            } else {
+                &mut text_counts
+            };
+            if key == LINK_KEY {
+                tally.skipped += r.skipped;
+                tally.changed += r.changed;
+            } else {
+                tally.skipped = tally.skipped.max(r.skipped);
+                tally.changed = tally.changed.max(r.changed);
             }
             if r.changed == 0 {
                 continue;
-            }
-            if counted {
-                counts.changed += r.changed;
             }
             let literal = serde_json::to_string(&r.text).map_err(|e| e.to_string())?;
             edits.push((a, b, literal));
             changed = true;
         }
+        counts.changed += text_counts.changed;
+        counts.skipped += text_counts.skipped;
         if changed {
             if let Some((a, b)) = span("version") {
                 if let Ok(v) = json[a..b].parse::<u64>() {
@@ -359,5 +384,20 @@ mod tests {
                 .is_none()
         );
         assert!(patch_elements("{ nope", &to_new).is_err());
+    }
+
+    #[test]
+    fn a_text_element_counts_once_whichever_of_its_copies_holds_the_link() {
+        let only_original =
+            r#"{"elements":[{"type":"text","version":1,"text":"x","originalText":"[[Old]]"}]}"#;
+        let p = patch_elements(only_original, &to_new).unwrap().unwrap();
+        assert_eq!(p.counts.changed, 1);
+        assert!(
+            p.json.contains(r#""originalText":"[[New]]""#) && p.json.contains(r#""version":2"#)
+        );
+        let all_three = r#"{"elements":[{"type":"text","version":1,"text":"[[Old]]","originalText":"[[Old]]","rawText":"[[Old]]"}]}"#;
+        let p = patch_elements(all_three, &to_new).unwrap().unwrap();
+        assert_eq!(p.counts.changed, 1);
+        assert_eq!(p.json.matches("[[New]]").count(), 3);
     }
 }

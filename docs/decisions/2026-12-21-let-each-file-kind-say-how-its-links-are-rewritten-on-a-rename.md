@@ -94,3 +94,14 @@ Chosen option: **A**.
 
 - Spec: [`SPECs/link-rewrite-by-file-kind-spec.md`](../../SPECs/link-rewrite-by-file-kind-spec.md). Related: [one rename for every rename](2026-12-01-one-rename-for-every-rename-through-relocate-links-rewritten-in-every-note-chats-included.md), [file kinds contributed by features](2026-11-18-let-features-contribute-file-kinds-and-text-extractors-to-search.md), [Excalidraw](2026-11-18-draw-natively-with-a-built-in-excalidraw-feature-compatible-with-obsidian-drawings.md).
 - Accepted on the maintainer's instruction of 2026-12-21 ("Close the gap today").
+
+## Amended 2026-12-21 (as built; decided in auto mode, review)
+
+- The lookup is `kinds::link_kind_of` (the decision text says `kind_of_path`); the shared types live in the leaf module
+  `index/link_rewrite.rs`.
+- "An open drawing never saves the old link back" holds for a drawing with no unsaved edit on the rewritten element. With
+  one, the open copy can win the merge and save the old link: a rename flushes no open buffer and has no seam to re-apply
+  its rewrite, and building one is left out (limit in `SPECs/link-rewrite-by-file-kind-spec.md`).
+- An `.excalidraw.md` with no `## Drawing` block is rewritten as a note; one with a damaged block is left alone and counted
+  as unreadable in the result the app gets.
+- A `.markdown` file stays a note to a rename without being listed or indexed.

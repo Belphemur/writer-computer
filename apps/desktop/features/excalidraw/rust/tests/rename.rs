@@ -248,3 +248,25 @@ fn a_folder_move_and_the_drawing_itself_moving_keep_the_links_working() {
     let after = v.read("sub/Arch.excalidraw");
     assert!(after.contains(r#""link":"[[../Old]]""#), "{after}");
 }
+
+#[test]
+fn a_drawing_note_with_no_data_block_is_a_note_and_a_damaged_block_is_left_alone() {
+    // nothing to disagree with: the Markdown is rewritten as in any note
+    let bare = "---\ntags: [excalidraw]\n---\nSee [[Old]]\n";
+    let v = vault(&[("Old.md", "# Old\n"), ("Bare.excalidraw.md", bare)]);
+    let p = v.rename("Old.md", "New.md");
+    assert_eq!(
+        v.read("Bare.excalidraw.md"),
+        "---\ntags: [excalidraw]\n---\nSee [[New]]\n"
+    );
+    assert!(p.unreadable.is_empty());
+    // a data block that does not read is reported and kept exactly as it is
+    let good = drawing_note(&scene_json(), Enc::Compressed, "\n", "Old");
+    let damaged = good.replacen("N4Ig", "!!!!", 1);
+    let v = vault(&[("Old.md", "# Old\n"), ("Dmg.excalidraw.md", &good)]);
+    std::fs::write(v.root.join("Dmg.excalidraw.md"), &damaged).unwrap();
+    let p = plan(&v.root, &v.index, "Old.md", "New.md", true).unwrap();
+    assert_eq!(p.unreadable, ["Dmg.excalidraw.md"]);
+    apply(&p).unwrap();
+    assert_eq!(v.read("Dmg.excalidraw.md"), damaged);
+}

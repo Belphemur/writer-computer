@@ -44,6 +44,16 @@ impl Encoding {
     }
 }
 
+/// Does the drawing note `text` hold a `## Drawing` data block at all? Without one there is
+/// nothing for the Markdown to disagree with: it is a note like any other.
+pub fn has_data_block(text: &str) -> bool {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = text.split(eol).collect();
+    lines
+        .windows(2)
+        .any(|w| trim_cr(w[0]) == "## Drawing" && fence_encoding(w[1]).is_some())
+}
+
 pub fn format_of(path: &str) -> Option<Format> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".excalidraw.md") {
@@ -253,16 +263,22 @@ fn parse_text_elements(layout: &Layout) -> BTreeMap<String, String> {
     out
 }
 
-fn decode_body(body: &str, encoding: Encoding) -> Result<Value, String> {
-    let json = match encoding {
+/// The drawing data of a `## Drawing` fence body as JSON text: the body itself, or its
+/// decompressed text when it is `compressed-json`.
+fn body_json(body: &str, encoding: Encoding) -> Result<String, String> {
+    match encoding {
         Encoding::CompressedJson => {
             let squeezed: String = body.split_whitespace().collect();
             lz::decompress_from_base64(&squeezed)
                 .filter(|s| !s.is_empty())
-                .ok_or("the compressed drawing could not be read")?
+                .ok_or_else(|| "the compressed drawing could not be read".into())
         }
-        Encoding::Json => body.to_string(),
-    };
+        Encoding::Json => Ok(body.to_string()),
+    }
+}
+
+fn decode_body(body: &str, encoding: Encoding) -> Result<Value, String> {
+    let json = body_json(body, encoding)?;
     let value: Value =
         serde_json::from_str(&json).map_err(|e| format!("the drawing data is not valid: {e}"))?;
     as_scene(value)
@@ -312,15 +328,7 @@ fn data_json(text: &str, format: Format) -> Result<String, String> {
     }
     let layout = locate(text)?;
     let body = layout.lines[layout.fence_open + 1..layout.fence_close].join("\n");
-    match layout.encoding {
-        Encoding::Json => Ok(body),
-        Encoding::CompressedJson => {
-            let squeezed: String = body.split_whitespace().collect();
-            lz::decompress_from_base64(&squeezed)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "the compressed drawing could not be read".into())
-        }
-    }
+    body_json(&body, layout.encoding)
 }
 
 /// `text` with its drawing data replaced by `edit` of it, nothing else touched: front matter, the

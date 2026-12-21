@@ -6,7 +6,7 @@
 //! (same scanner as the index). Pure text transforms; the commands do the I/O.
 
 use crate::index::frontmatter::fm_span;
-use crate::index::kinds::{LinkRewrite, LinkSource, Referrers, Unparsable};
+use crate::index::link_rewrite::{LinkRewrite, LinkSource, Moves, Referrers, Rewrite, Unparsable};
 use crate::index::markdown::{
     fence_closes, fence_open, mask_code_spans, percent_decode, scan_links, LinkKind, ParsedLink,
 };
@@ -15,18 +15,6 @@ use crate::index::resolve::PathIndex;
 pub struct Move<'a> {
     pub old: &'a str,
     pub new: &'a str,
-}
-
-/// Where each moved file goes: the one file of a file move, every file of a folder move. A link
-/// that resolves (before the move) to a key is retargeted to its value.
-pub type Moves = std::collections::HashMap<String, String>;
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Rewrite {
-    pub text: String,
-    pub changed: usize,
-    /// Links that point at the file but whose text could not be located.
-    pub skipped: usize,
 }
 
 fn folder_of(path: &str) -> &str {
@@ -349,12 +337,16 @@ pub fn rewrite_text(
 pub const NOTE_LINKS: LinkRewrite = LinkRewrite {
     rewrite: rewrite_note_kind,
     referrers: Referrers::Backlinks,
+    #[cfg(test)]
+    fixture: None,
 };
 
 /// The base kind's entry: a `.base` is not link-indexed, so its referrers are found by name.
 pub const BASE_LINKS: LinkRewrite = LinkRewrite {
     rewrite: rewrite_base_kind,
     referrers: Referrers::NameScan,
+    #[cfg(test)]
+    fixture: None,
 };
 
 fn rewrite_note_kind(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {

@@ -1042,6 +1042,8 @@ pub struct RelocateResult {
     pub files: usize,
     /// Links to the file that could not be rewritten automatically.
     pub skipped: usize,
+    /// Files whose kind could not read them (a damaged drawing): kept as they are, links not updated.
+    pub unreadable: usize,
     /// False when the vault index was still building: the file was moved but
     /// links were not updated (a partial link graph would miss referrers).
     pub links_updated: bool,
@@ -1074,6 +1076,7 @@ pub(crate) fn relocate_in(
         links: moved.links,
         files: moved.files,
         skipped: moved.skipped,
+        unreadable: moved.unreadable,
         links_updated: moved.links_updated,
     })
 }
