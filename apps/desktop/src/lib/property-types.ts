@@ -19,7 +19,8 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { IconSvgElement } from "@hugeicons/react";
 import { type PropertyKind, type PropertyRow } from "./frontmatter-properties";
-import { isStampKey } from "./note-timestamps";
+import { isStampRow } from "./note-timestamps";
+import { parseStoredDate } from "./stored-date";
 import { isUrlRow } from "./url-property";
 import { isUrl } from "./url-value";
 import { isWikiLink } from "./wiki-links";
@@ -223,8 +224,15 @@ const FITS: Record<PropertyType, readonly PropertyKind[]> = {
  *  the panel cannot interpret (an alias) fits none. */
 export function rowFitsType(row: PropertyRow, type: PropertyType): boolean {
   if (row.kind === "empty") return true;
+  // A date that the panel's date control cannot hold unchanged (`Z`, an offset: a `text` row to the
+  // parser) is still a date or a datetime: the index types the one grammar the same way, and the
+  // type's own rule (`fits_value` in Rust) follows it
+  if ((type === "date" || type === "datetime") && row.kind === "text") {
+    const stored = typeof row.value === "string" ? parseStoredDate(row.value) : null;
+    if (stored) return stored.hasTime === (type === "datetime");
+  }
   // Writer's own timestamps are datetimes, a legacy date alone included (spec rule 1)
-  if (type === "datetime" && row.kind === "date" && isStampKey(row.key)) return true;
+  if (type === "datetime" && isStampRow(row)) return true;
   if (type === "relationships" && row.kind === "list") return row.items.every(isWikiLink);
   if (type === "url") {
     if (row.kind === "list") return row.items.every(isUrl);
