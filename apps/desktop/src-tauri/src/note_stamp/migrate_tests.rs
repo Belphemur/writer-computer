@@ -26,6 +26,8 @@ fn hist(created: Option<&str>, updated: Option<&str>) -> Option<HistoryTimes> {
     Some(HistoryTimes {
         created: created.map(at),
         updated: updated.map(at),
+        updated_on_day: updated.map(at),
+        created_beyond: false,
     })
 }
 
@@ -385,4 +387,111 @@ fn a_front_matter_the_patcher_cannot_edit_is_left_alone() {
             "{text}"
         );
     }
+}
+
+// ---- the review's points ----------------------------------------------------------------
+
+#[test]
+fn a_created_at_lowered_to_updated_at_is_labelled_lowered_not_stored() {
+    let d = decide(
+        Some("2025-01-01T00:00:00Z"),
+        Some("2024-01-01T00:00:00Z"),
+        None,
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::Lowered);
+    assert_eq!(Source::Lowered.as_str(), "lowered");
+    // a file time past the birth time is lowered the same way
+    let d = decide(
+        None,
+        None,
+        None,
+        files(FILE, Some("2026-01-01T00:00:00Z")),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::Lowered);
+}
+
+#[test]
+fn a_date_only_value_in_the_future_is_no_value() {
+    // a day that has not started (a broken clock's) is not a day to settle: it is replaced like
+    // any implausible value, never written as a future midnight
+    let d = decide(
+        Some("2030-05-01"),
+        Some("2031-05-01"),
+        hist(Some("2023-01-02T09:00:00Z"), Some("2024-05-01T14:03:22Z")),
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.ms, at("2023-01-02T09:00:00Z"));
+    assert_eq!(d.updated.ms, at("2024-05-01T14:03:22Z"));
+    assert_eq!(
+        (d.created.source, d.updated.source),
+        (Source::History, Source::History)
+    );
+    // and the day itself is not asked of the history
+    assert_eq!(stored_day(Some("2031-05-01"), &st(Zone::UTC)), None);
+    assert!(stored_day(Some("2024-05-01"), &st(Zone::UTC)).is_some());
+}
+
+#[test]
+fn a_date_only_updated_at_takes_the_newest_commit_on_its_day_not_the_newest_overall() {
+    let d = decide(
+        None,
+        Some("2024-05-01"),
+        Some(HistoryTimes {
+            created: Some(at("2023-01-02T09:00:00Z")),
+            // the newest content commit is on a later day: it does not settle the stored day
+            updated: Some(at("2025-02-02T10:00:00Z")),
+            updated_on_day: Some(at("2024-05-01T16:30:00Z")),
+            created_beyond: false,
+        }),
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.updated.ms, at("2024-05-01T16:30:00Z"));
+    assert_eq!(d.updated.source, Source::History);
+}
+
+#[test]
+fn where_the_history_ends_before_a_note_created_at_is_left_as_it_is() {
+    let beyond = Some(HistoryTimes {
+        updated: Some(at("2024-05-01T14:03:22Z")),
+        created_beyond: true,
+        ..HistoryTimes::default()
+    });
+    let d = decide(
+        None,
+        None,
+        beyond,
+        files(FILE, Some("2025-01-01T00:00:00Z")),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::Beyond);
+    assert!(d.created.keep, "nothing is written for it");
+    assert_eq!(d.updated.ms, at("2024-05-01T14:03:22Z"));
+    let out = apply("---\ntitle: A\n---\nBody\n", &d, Some(Zone::UTC))
+        .unwrap()
+        .unwrap();
+    assert!(!out.contains("created_at"), "{out}");
+    assert!(out.contains("updated_at: 2024-05-01T14:03:22Z"), "{out}");
+    // a created_at the note has is kept, as it was
+    let d = decide(
+        Some("2020-01-01T00:00:00Z"),
+        None,
+        beyond,
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::Stored);
+    // a note whose first commit is known is not affected
+    let d = decide(
+        None,
+        None,
+        hist(Some("2023-01-02T09:00:00Z"), None),
+        files(FILE, None),
+        &st(Zone::UTC),
+    );
+    assert_eq!(d.created.source, Source::History);
 }

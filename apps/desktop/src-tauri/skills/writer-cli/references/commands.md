@@ -85,7 +85,7 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 
 ## Timestamps
 
-- `timestamps:migrate` — Fill created_at and updated_at on the vault's notes from Git history, else the stored date, else the file's times. A dry run that lists what it would write unless `apply` is given; for the vault's owner, never an agent (not a tool). With Writer's version history on, the apply is one version. Params: `format=` (text | json). Flags: `apply` (write the notes (without it nothing is written)).
+- `timestamps:migrate` — Fill created_at and updated_at on the vault's notes from Git history, else the stored date, else the file's times. A dry run that lists what it would write unless `apply` is given; `apply` is for the vault's owner at a terminal, with Writer closed (never an agent; not a tool). With Writer's version history on, the apply is one version. Params: `format=` (text | json). Flags: `apply` (write the notes (without it nothing is written)).
 
 ## Meta
 

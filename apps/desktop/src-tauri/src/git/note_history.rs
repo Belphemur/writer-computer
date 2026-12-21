@@ -21,16 +21,18 @@
 use super::message;
 use super::renames::{self, Similar};
 use super::repo::{Entry, Mode, Repo, Result, TreeChange};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// What the history says of one note, UTC epoch milliseconds (commit times, to the second).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NoteTimes {
-    /// The time of the note's last content commit.
-    pub updated: Option<i64>,
-    /// The time of the commit that first added the note.
-    pub created: Option<i64>,
+/// A note to date and, for a stored date-only `updated_at`, the local day it names (`[start, end)`,
+/// UTC milliseconds): the pass then also keeps the newest content commit that falls on that day,
+/// which is the one that settles a date-only value, not the newest one overall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub path: String,
+    pub day: Option<(i64, i64)>,
 }
+
+pub use crate::note_stamp::migrate::HistoryTimes as NoteTimes;
 
 /// The result of one pass.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -43,6 +45,12 @@ pub struct History {
     /// The history ends in a commit whose parent is missing (a shallow clone): a note whose
     /// first commit lies beyond has no `created`.
     pub incomplete: bool,
+    /// With `incomplete`: the notes whose first commit lies beyond the boundary, so no time is
+    /// known for when they were created (not even a lower bound is claimed).
+    pub created_beyond: BTreeSet<String>,
+    /// The commit (its id and subject line) that dated at least one value, by its time: what the
+    /// migration names when many values share one.
+    pub dated_by: BTreeMap<i64, (String, String)>,
 }
 
 #[cfg(test)]
@@ -51,17 +59,24 @@ thread_local! {
     pub(crate) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn is_note(path: &str) -> bool {
-    path.len() > 3
-        && path.is_char_boundary(path.len() - 3)
-        && path[path.len() - 3..].eq_ignore_ascii_case(".md")
+/// Is what differs between two versions of a note nothing but links a move retargeted?
+fn links_only(repo: &Repo, before: &Entry, after: &Entry) -> bool {
+    let text = |e: &Entry| {
+        repo.blob(&e.id)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
+    match (text(before), text(after)) {
+        (Some(b), Some(a)) => crate::relocate::linkfix::only_links_retargeted(&b, &a),
+        _ => false,
+    }
 }
 
 /// The times of `notes` (vault-relative paths) in one pass over the history of `repo`.
 /// `hash` is the content hash a commit's two sides are compared by (`note_stamp::stamp_hash` of
 /// the bytes as text): equal hashes are no content change. `None` from it (not UTF-8, front
 /// matter that does not parse) never counts as equal.
-pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) -> Result<History> {
+pub fn read(repo: &Repo, notes: &[Target], hash: &dyn Fn(&[u8]) -> Option<i64>) -> Result<History> {
     #[cfg(test)]
     PASSES.with(|p| p.set(p.get() + 1));
     let mut out = History::default();
@@ -70,13 +85,15 @@ pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) 
     };
     // the path a followed note has in the commit being looked at -> its path now
     let mut alive: BTreeMap<String, String> = BTreeMap::new();
+    let mut days: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     for note in notes {
         let tracked = repo
-            .entry_at(Some(&head), note)?
+            .entry_at(Some(&head), &note.path)?
             .is_some_and(|e| e.mode != Mode::Link);
         if tracked {
-            alive.insert(note.clone(), note.clone());
-            out.times.insert(note.clone(), NoteTimes::default());
+            alive.insert(note.path.clone(), note.path.clone());
+            out.times.insert(note.path.clone(), NoteTimes::default());
+            days.extend(note.day.map(|d| (note.path.clone(), d)));
         }
     }
     let mut hashes: HashMap<String, Option<i64>> = HashMap::new();
@@ -107,6 +124,7 @@ pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) 
             continue;
         }
         let time = data.committer.seconds.saturating_mul(1000);
+        let mut used = false;
         let moves = message::parse(&String::from_utf8_lossy(&data.message)).moves;
         // the files that can pair as a rename: the followed notes that appear here, and any note
         // that disappears
@@ -114,7 +132,7 @@ pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) 
             .iter()
             .filter(|c| match (&c.before, &c.after) {
                 (None, Some(_)) => alive.contains_key(&c.path),
-                (Some(_), None) => is_note(&c.path),
+                (Some(_), None) => crate::note_stamp::has_suffix_ci(&c.path, ".md"),
                 _ => false,
             })
             .cloned()
@@ -128,8 +146,6 @@ pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) 
         .into_iter()
         .map(|(from, to)| (to, from))
         .collect();
-        // a Writer move rewrites the links of other notes in the same commit: no content change
-        let content_allowed = moves.is_empty();
         let mut rekey: Vec<(String, String, String)> = Vec::new();
         let mut ended: Vec<String> = Vec::new();
         for c in changes {
@@ -140,17 +156,28 @@ pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) 
                 continue;
             };
             let times = out.times.entry(note.clone()).or_default();
-            let changed = |before: &Entry, hash_of: &mut dyn FnMut(&Entry) -> Option<i64>| match (
-                hash_of(before),
-                hash_of(after),
-            ) {
-                (Some(a), Some(b)) => a != b,
-                _ => true,
+            let day = days.get(note);
+            let wanted = |t: &NoteTimes| {
+                t.updated.is_none() || day.is_some_and(|_| t.updated_on_day.is_none())
+            };
+            // a content commit: the note's two sides differ in more than the two keys, and, in a
+            // commit that carries Writer moves, in more than the links a move retargeted
+            let changed = |before: &Entry, hash_of: &mut dyn FnMut(&Entry) -> Option<i64>| {
+                let differs =
+                    !matches!((hash_of(before), hash_of(after)), (Some(a), Some(b)) if a == b);
+                differs && (moves.is_empty() || !links_only(repo, before, after))
+            };
+            let mut content = |times: &mut NoteTimes| {
+                used = true;
+                times.updated.get_or_insert(time);
+                if day.is_some_and(|&(s, e)| (s..e).contains(&time)) {
+                    times.updated_on_day.get_or_insert(time);
+                }
             };
             match (&c.before, renamed.get(&c.path)) {
                 (Some(before), _) => {
-                    if times.updated.is_none() && content_allowed && changed(before, &mut hash_of) {
-                        times.updated = Some(time);
+                    if wanted(times) && changed(before, &mut hash_of) {
+                        content(times);
                     }
                 }
                 (None, Some(from)) => {
@@ -158,20 +185,26 @@ pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) 
                         .iter()
                         .find(|r| r.path == *from)
                         .and_then(|r| r.before.as_ref());
-                    if times.updated.is_none()
-                        && content_allowed
-                        && moved_from.is_none_or(|b| changed(b, &mut hash_of))
-                    {
-                        times.updated = Some(time);
+                    if wanted(times) && moved_from.is_none_or(|b| changed(b, &mut hash_of)) {
+                        content(times);
                     }
                     rekey.push((c.path.clone(), from.clone(), note.clone()));
                 }
                 (None, None) => {
                     times.created = Some(time);
-                    times.updated.get_or_insert(time);
+                    content(times);
                     ended.push(c.path.clone());
                 }
             }
+        }
+        if used {
+            out.dated_by.entry(time).or_insert_with(|| {
+                let message = String::from_utf8_lossy(&data.message);
+                (
+                    rev.clone(),
+                    message.lines().next().unwrap_or("").to_string(),
+                )
+            });
         }
         for path in ended {
             alive.remove(&path);
@@ -180,6 +213,9 @@ pub fn read(repo: &Repo, notes: &[String], hash: &dyn Fn(&[u8]) -> Option<i64>) 
             alive.remove(&to);
             alive.entry(from).or_insert(note);
         }
+    }
+    if out.incomplete {
+        out.created_beyond = alive.into_values().collect();
     }
     Ok(out)
 }

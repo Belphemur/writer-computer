@@ -1232,10 +1232,15 @@ impl Repo {
         (1..parts.len()).any(|n| self.root.join(parts[..n].join("/")).join(".git").exists())
     }
 
-    /// Commits `changes` (their files as they are on disk now) with `message`, on HEAD. Returns the
-    /// commit id. Fails with [`Error::NoIdentity`] before touching anything when git has no
-    /// identity for us.
-    pub fn commit(&self, changes: &[Change], message: &Message) -> Result<String> {
+    /// Everything that stops a commit before it writes anything: a merge, rebase or the like under
+    /// way, a sync that was interrupted, signing on with a signer that cannot be set up, no git
+    /// identity. The one list `commit` asks and a caller that does work first (the note timestamps
+    /// migration) asks before it does any.
+    pub fn commit_blockers(&self) -> Result<()> {
+        self.commit_prerequisites().map(|_| ())
+    }
+
+    fn commit_prerequisites(&self) -> Result<(Option<Exec>, Identities)> {
         if let Some(op) = super::operation(&self.root) {
             return Err(Error::Operation(op.label().into()));
         }
@@ -1249,6 +1254,14 @@ impl Repo {
         // asking the identity first would report a missing identity instead of the real cause.
         let signer = self.signer()?;
         let ids = self.identities()?;
+        Ok((signer, ids))
+    }
+
+    /// Commits `changes` (their files as they are on disk now) with `message`, on HEAD. Returns the
+    /// commit id. Fails with [`Error::NoIdentity`] before touching anything when git has no
+    /// identity for us.
+    pub fn commit(&self, changes: &[Change], message: &Message) -> Result<String> {
+        let (signer, ids) = self.commit_prerequisites()?;
         let repo = &self.repo;
         let now = gix::date::Time::now_local_or_utc();
         let sig_of = |who: &Identity| Sig {

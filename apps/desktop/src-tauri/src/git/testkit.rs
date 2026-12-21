@@ -79,6 +79,26 @@ impl Hist {
         self.commit_as(&files, secs, &message.render())
     }
 
+    /// Makes the history end here as a shallow clone's does: a commit holding the current tree
+    /// whose parent is not in the repository. The commits made after it follow it.
+    pub fn cut(&mut self, secs: i64) -> String {
+        let repo = self.repo();
+        let tree = repo.write_tree(Some(&self.head), &[]).unwrap();
+        let sig = Sig {
+            name: "Ada Writer".into(),
+            email: "ada@example.test".into(),
+            seconds: secs,
+            offset: 0,
+        };
+        let missing = "1111111111111111111111111111111111111111".to_string();
+        let id = repo
+            .write_commit(None, &tree, &[missing], b"shallow boundary", &sig, &sig)
+            .unwrap();
+        repo.move_head(&id, Some(&self.head)).unwrap();
+        self.head = id.clone();
+        id
+    }
+
     /// A commit with this exact message.
     pub fn commit_as(
         &mut self,
@@ -86,11 +106,25 @@ impl Hist {
         secs: i64,
         message: &str,
     ) -> String {
-        let repo = self.repo();
+        let id = Self::commit_over(self.dir.path(), &self.head, files, secs, message);
+        self.head = id.clone();
+        id
+    }
+
+    /// A commit with this exact message on top of `head` in the repository at `root`, moving the
+    /// branch: what another program's commit is, for a test that makes one mid-run.
+    pub fn commit_over(
+        root: &Path,
+        head: &str,
+        files: &[(&str, Option<&str>)],
+        secs: i64,
+        message: &str,
+    ) -> String {
+        let repo = Repo::open(root).unwrap().unwrap();
         let mut edits = Vec::new();
         let mut paths = Vec::new();
         for (rel, text) in files {
-            let abs = self.root().join(rel);
+            let abs = root.join(rel);
             paths.push(rel.to_string());
             match text {
                 Some(t) => {
@@ -112,7 +146,7 @@ impl Hist {
                 }
             }
         }
-        let tree = repo.write_tree(Some(&self.head), &edits).unwrap();
+        let tree = repo.write_tree(Some(head), &edits).unwrap();
         let sig = Sig {
             name: "Ada Writer".into(),
             email: "ada@example.test".into(),
@@ -123,15 +157,14 @@ impl Hist {
             .write_commit(
                 None,
                 &tree,
-                std::slice::from_ref(&self.head),
+                std::slice::from_ref(&head.to_string()),
                 message.as_bytes(),
                 &sig,
                 &sig,
             )
             .unwrap();
-        repo.move_head(&id, Some(&self.head)).unwrap();
+        repo.move_head(&id, Some(head)).unwrap();
         repo.refresh_index(&paths).unwrap();
-        self.head = id.clone();
         id
     }
 }

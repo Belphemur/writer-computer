@@ -176,7 +176,7 @@ fn kind_of(c: &Change) -> (&'static str, String, Option<String>) {
 /// The LFS settings from the settings file (the same `Config` the app reads), with `git-lfs`
 /// looked for as the app does, and only when the setting is on. The second value is that probe
 /// (`None` while off).
-pub(crate) fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliError> {
+fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliError> {
     let data_dir = ctx.env.data_dir()?;
     let cfg = super::runtime::Config::from_lookup(|k| config::read_global_value(&data_dir, k));
     let probe = cfg
@@ -186,6 +186,22 @@ pub(crate) fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliErro
         git::Lfs::from_settings(cfg.lfs_on, cfg.lfs_threshold_mb, probe == Some(true)),
         probe,
     ))
+}
+
+/// The answer to `cli::versions`: versions are saved in this vault where the feature is on in the
+/// settings file, the vault is set up and history is not paused; the large-file settings with it.
+pub(super) fn versions_live(
+    ctx: &Ctx,
+    root: &std::path::Path,
+) -> Result<Option<git::Lfs>, CliError> {
+    let on = ctx
+        .env
+        .data_dir()
+        .is_ok_and(|dir| crate::features::cli_enabled(&dir, super::runtime::ID));
+    if !on || !git::is_set_up(root) || git::state::paused(root) {
+        return Ok(None);
+    }
+    Ok(Some(lfs_setting(ctx)?.0))
 }
 
 /// `git lfs install --local` before a commit or sync, its failure said, never ignored.

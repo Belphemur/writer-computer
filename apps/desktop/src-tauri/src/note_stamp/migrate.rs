@@ -1,7 +1,7 @@
 //! What the migration writes into one note (phase 5 of `SPECs/note-timestamps-spec.md`, ADR
 //! 2026-12-18 section 8): the pure part of `writer timestamps:migrate`, the choice of the two
 //! values and the text they make. Tauri-free and disk-free: the history, the file times, the
-//! clock and the zone are arguments, the one write is `vault_ops::write_note_if_unchanged`.
+//! clock and the zone are arguments, the one write is `vault_ops::rewrite_checked`.
 //!
 //! The values come from, in this order, what the note already says, the history, the file's own
 //! times; the migration never uses its own time.
@@ -38,6 +38,11 @@ pub enum Source {
     Stored,
     /// The file's modified time (its birth time for `created_at`).
     FileTime,
+    /// `created_at` lowered to `updated_at`, which it would otherwise follow.
+    Lowered,
+    /// `created_at` of a note whose first commit is beyond a shallow clone's boundary: no value
+    /// is written for it (a file time says when a clone wrote the file, not when it was made).
+    Beyond,
 }
 
 impl Source {
@@ -46,15 +51,25 @@ impl Source {
             Source::History => "history",
             Source::Stored => "stored",
             Source::FileTime => "file time",
+            Source::Lowered => "lowered",
+            Source::Beyond => "history ends before it",
         }
     }
 }
 
-/// What the history says of a note (`git::note_history`), UTC epoch milliseconds.
+/// What the history says of a note (`git::note_history`), UTC epoch milliseconds, to the second.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HistoryTimes {
+    /// The commit that first added the note.
     pub created: Option<i64>,
+    /// The newest content commit.
     pub updated: Option<i64>,
+    /// The newest content commit that falls on the day of a stored date-only `updated_at`
+    /// (asked for per note when the history is read).
+    pub updated_on_day: Option<i64>,
+    /// The history is a shallow clone and ends before the note's first commit (`created` is not
+    /// known, and a file time is no stand-in for it).
+    pub created_beyond: bool,
 }
 
 /// The file's own times, UTC epoch milliseconds.
@@ -93,7 +108,7 @@ enum Stored {
     Nothing,
 }
 
-fn classify(raw: Option<&str>, zone: Option<Zone>) -> Stored {
+fn classify(raw: Option<&str>, zone: Option<Zone>, now_ms: i64) -> Stored {
     let Some(raw) = raw else {
         return Stored::Nothing;
     };
@@ -109,17 +124,37 @@ fn classify(raw: Option<&str>, zone: Option<Zone>) -> Stored {
         (Some(_), _, _) => parse_stored(raw, zone).map_or(Stored::Nothing, Stored::Exact),
         (None, _, None) => Stored::Nothing,
         (None, true, Some(z)) => Stored::ZoneLess(z.utc_of_local_ms(wall_ms)),
-        (None, false, Some(z)) => Stored::Day(
-            z.utc_of_local_ms(wall_ms),
-            z.utc_of_local_ms(wall_ms + datetime::MS_PER_DAY),
-        ),
+        // a day that has not started (a broken clock's) is no value
+        (None, false, Some(z)) => match z.utc_of_local_ms(wall_ms) {
+            start if plausible(start, now_ms) => {
+                Stored::Day(start, z.utc_of_local_ms(wall_ms + datetime::MS_PER_DAY))
+            }
+            _ => Stored::Nothing,
+        },
+    }
+}
+
+/// The local day `[start, end)` a stored date-only value names, `None` for any other value: what
+/// the history pass is asked to find the newest content commit on.
+pub fn stored_day(raw: Option<&str>, st: &Stamping) -> Option<(i64, i64)> {
+    match classify(raw, st.zone, st.now_ms) {
+        Stored::Day(start, end) => Some((start, end)),
+        _ => None,
     }
 }
 
 /// One key. `derived` is the history's value, `file` the file time to use, `day_files` whether the
 /// file time may also settle a day (both keys: the modified time for `updated_at`, the birth time
 /// for `created_at`).
-fn choose(stored: Stored, now_ms: i64, derived: Option<i64>, file: i64, day_files: bool) -> Chosen {
+fn choose(
+    stored: Stored,
+    now_ms: i64,
+    derived: Option<i64>,
+    day_hit: Option<i64>,
+    file: i64,
+    day_files: bool,
+    beyond: bool,
+) -> Chosen {
     let at = |ms: i64, source| Chosen {
         ms: ms.min(now_ms),
         source,
@@ -138,7 +173,7 @@ fn choose(stored: Stored, now_ms: i64, derived: Option<i64>, file: i64, day_file
         },
         Stored::Day(start, end) => {
             let on_day = |ms: i64| (start..end).contains(&ms);
-            match derived.filter(|&ms| on_day(ms)) {
+            match day_hit.filter(|&ms| on_day(ms)) {
                 Some(ms) => at(ms, Source::History),
                 None if day_files && on_day(file) => at(file, Source::FileTime),
                 None => Chosen {
@@ -150,6 +185,12 @@ fn choose(stored: Stored, now_ms: i64, derived: Option<i64>, file: i64, day_file
         }
         _ => match derived {
             Some(ms) => at(ms, Source::History),
+            // nothing is written, whatever the key says now
+            None if beyond => Chosen {
+                ms: 0,
+                source: Source::Beyond,
+                keep: true,
+            },
             None => at(file, Source::FileTime),
         },
     }
@@ -166,28 +207,28 @@ pub fn decide(
 ) -> Decision {
     let history = history.unwrap_or_default();
     let updated = choose(
-        classify(updated, st.zone),
+        classify(updated, st.zone, st.now_ms),
         st.now_ms,
         history.updated,
+        history.updated_on_day,
         file.modified,
         true,
+        false,
     );
     let mut created = choose(
-        classify(created, st.zone),
+        classify(created, st.zone, st.now_ms),
         st.now_ms,
+        history.created,
         history.created,
         file.born.unwrap_or(file.modified),
         file.born.is_some(),
+        history.created_beyond,
     );
     // a note is never made after it was last changed
-    if created.ms > updated.ms {
+    if created.source != Source::Beyond && created.ms > updated.ms {
         created = Chosen {
             ms: updated.ms,
-            source: if created.keep {
-                Source::Stored
-            } else {
-                updated.source
-            },
+            source: Source::Lowered,
             keep: false,
         };
     }
@@ -234,7 +275,8 @@ pub fn apply(
             // to the second, as written
             Some(chosen.ms.div_euclid(datetime::MS_PER_SECOND) * datetime::MS_PER_SECOND)
         };
-        want.is_some() && instant_of(&after, key, zone) == want
+        // a value left as it is need not exist (`Beyond`): it reads back as before
+        (want.is_some() || chosen.source == Source::Beyond) && instant_of(&after, key, zone) == want
     };
     if stamp_hash(&out) != Some(before)
         || !reads_as(CREATED_AT, decision.created)

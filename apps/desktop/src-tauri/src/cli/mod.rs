@@ -34,6 +34,7 @@ mod shell_gate;
 #[cfg(test)]
 mod skill_doc;
 pub mod vault;
+pub mod versions;
 pub mod writer_commands;
 
 #[cfg(test)]
@@ -127,6 +128,9 @@ pub struct Env {
     pub launch_wait: std::time::Duration,
     /// Standard input as text, for a verbatim parameter written `-`.
     pub read_stdin: fn() -> std::io::Result<String>,
+    /// Is a person at a terminal (standard input and output both)? What a command meant for the
+    /// vault's owner asks besides the environment's chat variables (`timestamps:migrate apply`).
+    pub interactive: fn() -> bool,
     /// Who a call on behalf of an agent comes from, set once per process: by `writer mcp` for the
     /// life of the server, by [`run_main`] for a shell Writer started for a chat, by `writer tool`
     /// for a call of OpenCode's plugin. What an agent-only command (`CommandSpec::agent_only`) needs;
@@ -243,6 +247,11 @@ impl AgentCall {
     }
 }
 
+fn system_interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 fn system_stdin() -> std::io::Result<String> {
     use std::io::Read;
     let mut text = String::new();
@@ -259,6 +268,7 @@ impl Env {
             launcher: Box::new(crate::writer_cli::SystemLauncher),
             launch_wait: std::time::Duration::from_secs(20),
             read_stdin: system_stdin,
+            interactive: system_interactive,
             mcp: std::sync::OnceLock::new(),
             app: std::sync::Arc::new(SocketLink),
             runs: Runs::Process,
@@ -275,6 +285,7 @@ impl Env {
             zone: Ok(crate::local_time::Zone::UTC),
             launch_wait: std::time::Duration::ZERO,
             read_stdin: || Ok(String::new()),
+            interactive: || true,
             ..Env::system()
         }
     }
@@ -358,6 +369,7 @@ pub struct Ctx<'a> {
     index: OnceCell<Arc<Index>>,
     warnings: RefCell<Vec<String>>,
     media: RefCell<Vec<Media>>,
+    failure_output: RefCell<String>,
 }
 
 impl<'a> Ctx<'a> {
@@ -370,6 +382,7 @@ impl<'a> Ctx<'a> {
             index: OnceCell::new(),
             warnings: RefCell::new(Vec::new()),
             media: RefCell::new(Vec::new()),
+            failure_output: RefCell::new(String::new()),
         }
     }
 
@@ -438,6 +451,16 @@ impl<'a> Ctx<'a> {
 
     pub fn take_media(&self) -> Vec<Media> {
         std::mem::take(&mut self.media.borrow_mut())
+    }
+
+    /// What a command that fails still prints on stdout (a list of paths the failure message must
+    /// not carry: the message reaches the log file, stdout does not).
+    pub fn set_failure_output(&self, text: String) {
+        *self.failure_output.borrow_mut() = text;
+    }
+
+    pub fn take_failure_output(&self) -> String {
+        std::mem::take(&mut self.failure_output.borrow_mut())
     }
 
     pub fn take_warnings(&self) -> Vec<String> {
@@ -680,7 +703,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
                 } else {
                     EXIT_FAIL
                 },
-                stdout: String::new(),
+                stdout: ctx.take_failure_output(),
                 stderr,
                 media: Vec::new(),
             }
@@ -808,9 +831,7 @@ pub fn run_main(argv: &[String], cwd: &Path) -> u8 {
     crate::note_stamp::set_headless();
     // The CLI process has no settings layer: the code-files switch comes from the config file.
     if let Ok(dir) = env.data_dir() {
-        crate::features::code_files::apply_for_cli(&dir);
-        crate::features::icons::apply_for_cli(&dir);
-        crate::features::git::apply_for_cli(&dir);
+        crate::features::apply_for_cli(&dir);
     }
     let out = execute(argv, cwd, &env);
     if out.code != 0 {

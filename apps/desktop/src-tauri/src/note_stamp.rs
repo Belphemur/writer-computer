@@ -199,7 +199,7 @@ pub fn is_stamp_key(name: &str) -> bool {
     KEYS.contains(&name)
 }
 
-fn has_suffix_ci(name: &str, suffix: &str) -> bool {
+pub(crate) fn has_suffix_ci(name: &str, suffix: &str) -> bool {
     name.len() >= suffix.len()
         && name.is_char_boundary(name.len() - suffix.len())
         && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)

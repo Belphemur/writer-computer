@@ -598,6 +598,12 @@ pub(crate) fn note_writes_free() -> bool {
 
 // Between the stamper's read of a note and its rename a test runs this (to land another write
 // there).
+/// A test's hook between the read and the write of a rewrite (a program saving, a link planted).
+#[cfg(test)]
+pub(crate) fn after_rewrite_read(hook: Option<Box<dyn FnMut()>>) {
+    AFTER_STAMPER_READ.with(|h| *h.borrow_mut() = hook);
+}
+
 #[cfg(test)]
 thread_local! {
     static AFTER_STAMPER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
@@ -765,7 +771,7 @@ fn rewritable(root: &Path, rel: &str, abs: &Path, follow_leaf: bool) -> Option<O
 
 /// Why a note may not be rewritten ([`rewritable`]): what a migration lists beside the note it
 /// leaves alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Unwritable {
     /// Unresolved Git conflict.
     Conflicted,
@@ -778,6 +784,8 @@ pub enum Unwritable {
     NotAFile,
     /// Could not be read.
     Unreadable,
+    /// The file is gone.
+    Gone,
 }
 
 /// [`rewritable`] with the reason it is not.
@@ -818,42 +826,78 @@ fn rewritable_why(
 pub fn read_rewritable(root: &Path, rel: &str) -> Result<String, Unwritable> {
     match rewritable_why(root, rel, &root.join(rel), false)? {
         OnDisk::Text { text, .. } => Ok(text),
-        OnDisk::Absent => Err(Unwritable::Unreadable),
+        OnDisk::Absent => Err(Unwritable::Gone),
     }
 }
 
-/// What [`write_note_if_unchanged`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConditionalWrite {
-    Written,
-    /// The note is not what the caller read (another program or window saved it since): nothing
-    /// was written.
-    Changed,
+/// What [`rewrite_checked`] did.
+pub(crate) enum Rewrote<S> {
+    Wrote,
+    /// The caller's decision said no (its reason).
+    Skipped(S),
+    /// The file's modified time or size is not what was read: a program is writing it. Nothing was
+    /// written. The values are those read.
+    Moved {
+        mtime_ms: i64,
+        size: u64,
+    },
     /// The note may not be rewritten: nothing was written.
     Unwritable(Unwritable),
 }
 
-/// [`write_note`] with [`Origin::Mechanical`] for a caller that worked `text` out from the note
-/// it read (`before`): under the note-write lock the note is read again and nothing is written
-/// unless it still holds exactly `before`, so a save that landed between the read and the write
-/// is never overwritten. (The lock is the app's own; across processes the window is this check
-/// and the rename.) The exemption is recorded like any mechanical write.
-pub fn write_note_if_unchanged(
+/// The one "read a note again and rewrite it" that every background rewrite uses (the stamper's,
+/// a turn end's, the migration's), so none can differ in what it guards. Under the note-write lock
+/// it reads the note at `abs` (the confined path of `rel`; never through a link, not conflicted,
+/// writable, UTF-8: [`rewritable`]), asks `decide` for the new text from what it read (its text,
+/// modified time, size), records the exemption first when `exempt` (a mechanical write), checks
+/// the file still has the size and modified time it was read with (the recording can take
+/// seconds), and writes without following a link. Another process's rename cannot be compared
+/// atomically: the window is that last check and the rename.
+pub(crate) fn rewrite_checked<S>(
     root: &Path,
     rel: &str,
-    before: &str,
-    text: &str,
-) -> Result<ConditionalWrite, VaultOpError> {
-    confine(root, rel)?;
-    let abs = root.join(rel);
+    abs: &Path,
+    exempt: bool,
+    decide: impl FnOnce(&str, i64, u64) -> Result<String, S>,
+) -> Result<Rewrote<S>, VaultOpError> {
     let _held = hold_note_writes(root);
-    match rewritable_why(root, rel, &abs, false) {
-        Err(why) => Ok(ConditionalWrite::Unwritable(why)),
-        Ok(OnDisk::Absent) => Ok(ConditionalWrite::Changed),
-        Ok(OnDisk::Text { text: now, .. }) if now != before => Ok(ConditionalWrite::Changed),
-        Ok(OnDisk::Text { .. }) => {
-            commit_text(&abs, text, text.to_string(), None, Some((root, rel)))?;
-            Ok(ConditionalWrite::Written)
+    let (text, mtime_ms, size) = match rewritable_why(root, rel, abs, false) {
+        Err(why) => return Ok(Rewrote::Unwritable(why)),
+        Ok(OnDisk::Absent) => return Ok(Rewrote::Unwritable(Unwritable::Gone)),
+        Ok(OnDisk::Text {
+            text,
+            mtime_ms,
+            size,
+        }) => (text, mtime_ms, size),
+    };
+    #[cfg(test)]
+    AFTER_STAMPER_READ.with(|h| h.borrow_mut().as_mut().map(|f| f()));
+    let out = match decide(&text, mtime_ms, size) {
+        Ok(out) => out,
+        Err(why) => return Ok(Rewrote::Skipped(why)),
+    };
+    if exempt {
+        exempt_note(root, rel, &out);
+    }
+    // another program saved since the read: its text is not the one worked from, wait for its own
+    // event
+    if std::fs::symlink_metadata(abs)
+        .ok()
+        .is_none_or(|m| m.len() != size || crate::index::ms(m.modified()) != Some(mtime_ms))
+    {
+        if exempt {
+            forget_exemption(root, rel, &out);
+        }
+        return Ok(Rewrote::Moved { mtime_ms, size });
+    }
+    // never through a link planted since the check
+    match write_bytes_no_follow(abs, out.as_bytes()) {
+        Ok(()) => Ok(Rewrote::Wrote),
+        Err(e) => {
+            if exempt {
+                forget_exemption(root, rel, &out);
+            }
+            Err(e)
         }
     }
 }
@@ -912,42 +956,27 @@ pub fn stamp_outside_edit(
     let Ok(at) = confine(root, rel) else {
         return OutsideStamp::Dropped;
     };
-    let _held = hold_note_writes(root);
-    let Some(OnDisk::Text {
-        text,
-        mtime_ms,
-        size,
-    }) = rewritable(root, rel, &at.abs, false)
-    else {
-        return OutsideStamp::Dropped;
+    let decide = |text: &str, mtime_ms: i64, size: u64| {
+        let facts = note_stamp::facts(rel, text, zone);
+        if facts.stamp_hash != Some(candidate.stamp_hash)
+            || facts.updated_at != candidate.updated_at
+        {
+            return Err(OutsideStamp::Dropped);
+        }
+        // a program that is still writing moves the file under the stamper: it waits a new quiet
+        // period rather than being raced
+        if mtime_ms != candidate.mtime_ms || size != candidate.size {
+            return Err(OutsideStamp::Moving { mtime_ms, size });
+        }
+        note_stamp::stamp_in_place(text, mtime_ms.min(now_ms), now_ms, zone)
+            .filter(|out| out != text)
+            .ok_or(OutsideStamp::Dropped)
     };
-    #[cfg(test)]
-    AFTER_STAMPER_READ.with(|h| h.borrow_mut().as_mut().map(|f| f()));
-    let facts = note_stamp::facts(rel, &text, zone);
-    if facts.stamp_hash != Some(candidate.stamp_hash) || facts.updated_at != candidate.updated_at {
-        return OutsideStamp::Dropped;
-    }
-    // a program that is still writing moves the file under the stamper: it waits a new quiet
-    // period rather than being raced
-    if mtime_ms != candidate.mtime_ms || size != candidate.size {
-        return OutsideStamp::Moving { mtime_ms, size };
-    }
-    let Some(out) = note_stamp::stamp_in_place(&text, mtime_ms.min(now_ms), now_ms, zone)
-        .filter(|out| *out != text)
-    else {
-        return OutsideStamp::Dropped;
-    };
-    // another program saved since the read: its text is not the one stamped here, wait for its
-    // own event (the rename itself cannot compare, so the window is this check and the rename)
-    if std::fs::symlink_metadata(&at.abs)
-        .ok()
-        .is_none_or(|m| m.len() != size || crate::index::ms(m.modified()) != Some(mtime_ms))
-    {
-        return OutsideStamp::Moving { mtime_ms, size };
-    }
-    // never through a link planted since the check
-    match write_bytes_no_follow(&at.abs, out.as_bytes()) {
-        Ok(()) => OutsideStamp::Stamped,
+    match rewrite_checked(root, rel, &at.abs, false, decide) {
+        Ok(Rewrote::Wrote) => OutsideStamp::Stamped,
+        Ok(Rewrote::Skipped(outcome)) => outcome,
+        Ok(Rewrote::Moved { mtime_ms, size }) => OutsideStamp::Moving { mtime_ms, size },
+        Ok(Rewrote::Unwritable(_)) => OutsideStamp::Dropped,
         Err(e) => {
             log::warn!("note timestamps: could not stamp a note: {e}");
             OutsideStamp::Dropped
@@ -972,27 +1001,35 @@ pub fn stamp_turn_note(root: &Path, rel: &str, pre: &TurnPre, end: Option<&str>)
     let Ok(at) = confine(root, rel) else {
         return false;
     };
-    let _held = hold_note_writes(root);
-    let Some(OnDisk::Text { text, .. }) = rewritable(root, rel, &at.abs, false) else {
-        return false;
+    let decide = |text: &str, _: i64, _: u64| {
+        // the end image the turn's ledger holds is the text it can vouch for: a note saved by
+        // someone else since is not the turn's, and is left as it is
+        if end.is_some_and(|e| e != text) {
+            return Err(());
+        }
+        // a rewrite Writer itself made (a link rewrite of `writer move` run by the turn's shell,
+        // and already consumed by the index) is no edit of the turn: the recorded product is
+        // skipped
+        if crate::index::exempt::covers(root, rel, text) {
+            return Err(());
+        }
+        let out = match pre {
+            TurnPre::Text(old) => note_stamp::stamp(old.as_deref(), text, s.now_ms, s.zone),
+            // no earlier text to keep `created_at` from: only `updated_at` moves, as for any
+            // outside edit
+            TurnPre::Changed => note_stamp::stamp_in_place(text, s.now_ms, s.now_ms, s.zone)
+                .unwrap_or_else(|| text.to_string()),
+        };
+        if out == text {
+            Err(())
+        } else {
+            Ok(out)
+        }
     };
-    // the end image the turn's ledger holds is the text it can vouch for: a note saved by someone
-    // else since is not the turn's, and is left as it is
-    if end.is_some_and(|e| e != text) {
-        return false;
-    }
-    // a rewrite Writer itself made (a link rewrite of `writer move` run by the turn's shell, and
-    // already consumed by the index) is no edit of the turn: the recorded product is skipped
-    if crate::index::exempt::covers(root, rel, &text) {
-        return false;
-    }
-    let out = match pre {
-        TurnPre::Text(old) => note_stamp::stamp(old.as_deref(), &text, s.now_ms, s.zone),
-        // no earlier text to keep `created_at` from: only `updated_at` moves, as for any outside edit
-        TurnPre::Changed => note_stamp::stamp_in_place(&text, s.now_ms, s.now_ms, s.zone)
-            .unwrap_or_else(|| text.clone()),
-    };
-    out != text && write_bytes_no_follow(&at.abs, out.as_bytes()).is_ok()
+    matches!(
+        rewrite_checked(root, rel, &at.abs, false, decide),
+        Ok(Rewrote::Wrote)
+    )
 }
 
 /// What an agent turn knows of a note it changed ([`stamp_turn_note`]).

@@ -34,7 +34,7 @@
 //! (Settings > Git) gets no commit, no timer action and no error from any hook.
 
 mod bindings;
-pub(crate) mod cli;
+mod cli;
 mod commands;
 mod ipc;
 pub(crate) mod runtime;
@@ -60,6 +60,7 @@ pub struct Git;
 pub(crate) fn apply_for_cli(data_dir: &std::path::Path) {
     if crate::features::cli_enabled(data_dir, runtime::ID) {
         crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        crate::cli::versions::provide(Some(cli::versions_live));
     }
 }
 
@@ -103,6 +104,9 @@ impl<R: Runtime> Feature<R> for Git {
         // (`note_stamp::provide_conflicts`); retracted when the feature stops
         crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
         scope.on_stop(|| crate::note_stamp::provide_conflicts(None));
+        // and where a core command may save its work as a version (`cli::versions`)
+        crate::cli::versions::provide(Some(cli::versions_live));
+        scope.on_stop(|| crate::cli::versions::provide(None));
         let vaults = scope.manage(runtime::Vaults::default());
         let weak = Arc::downgrade(&vaults);
         scope.on_stop({

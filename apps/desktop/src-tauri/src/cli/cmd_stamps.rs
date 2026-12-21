@@ -3,34 +3,40 @@
 //! given; run by the vault's owner, never by an agent.
 //!
 //! The choice of each value is `note_stamp::migrate` (pure), the history is one pass
-//! (`git::note_history`), the write is `vault_ops::write_note_if_unchanged` (a mechanical write: it
-//! counts as no update, records its exemption, and writes nothing if the note changed since it was
-//! read). With Writer's git live in the vault the apply lands as one commit of those notes and
-//! nothing else. Output carries paths and values, never a note's text; the log carries counts.
+//! (`git::note_history`), the write is `vault_ops::rewrite_checked` (the one read-and-rewrite the
+//! stamper and a turn end use too: a mechanical write that counts as no update, records its
+//! exemption, writes nothing if the note moved since it was read, and never follows a link). With
+//! Writer's git live in the vault (`cli::versions`) the apply lands as one commit of those notes
+//! and nothing else. Output carries paths and values, never a note's text; the log carries counts,
+//! never a path (a refusal's list of notes goes to stdout, its message to the log has counts).
 
 use super::args::Args;
 use super::format::json_pretty;
 use super::registry::CommandSpec;
-use super::{CliError, Ctx};
+use super::{cmd_app, versions, CliError, Ctx};
 use crate::git::message::{Change, Message, Scope};
 use crate::git::{self, note_history};
+use crate::ipc::client::ClientError;
+use crate::ipc::commands::{StatusArgs, StatusReply};
 use crate::local_time::Zone;
-use crate::note_stamp::migrate::{self, Chosen, Decision, FileTimes, HistoryTimes};
+use crate::note_stamp::migrate::{self, Chosen, Decision, FileTimes, HistoryTimes, Source};
 use crate::note_stamp::{self, Stamping};
-use crate::vault_ops::{self, ConditionalWrite, Unwritable};
+use crate::vault_ops::{self, Rewrote, Unwritable};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// How many values sharing one commit, or one minute of file times, make the dry run warn (and
+/// more than half of that key's values from the same kind of source).
+const MASS_THRESHOLD: usize = 20;
+/// Paths a refusal lists (the count says the rest).
+const LISTED: usize = 50;
+
 /// Why a note is left as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Skip {
-    Symlink,
-    ReadOnly,
-    Conflicted,
-    NotText,
-    NotAFile,
-    Unreadable,
+    /// The note may not be rewritten (the one list `vault_ops` keeps).
+    Unwritable(Unwritable),
     Unpatchable,
     Changed,
 }
@@ -39,12 +45,13 @@ impl Skip {
     /// The word of the JSON output.
     fn code(self) -> &'static str {
         match self {
-            Skip::Symlink => "symlink",
-            Skip::ReadOnly => "read-only",
-            Skip::Conflicted => "conflicted",
-            Skip::NotText => "not-utf8",
-            Skip::NotAFile => "not-a-file",
-            Skip::Unreadable => "unreadable",
+            Skip::Unwritable(Unwritable::Symlink) => "symlink",
+            Skip::Unwritable(Unwritable::ReadOnly) => "read-only",
+            Skip::Unwritable(Unwritable::Conflicted) => "conflicted",
+            Skip::Unwritable(Unwritable::NotText) => "not-utf8",
+            Skip::Unwritable(Unwritable::NotAFile) => "not-a-file",
+            Skip::Unwritable(Unwritable::Unreadable) => "unreadable",
+            Skip::Unwritable(Unwritable::Gone) => "gone",
             Skip::Unpatchable => "unpatchable",
             Skip::Changed => "changed",
         }
@@ -53,44 +60,78 @@ impl Skip {
     /// The words of the text output.
     fn label(self) -> &'static str {
         match self {
-            Skip::Symlink => "a link",
-            Skip::ReadOnly => "read-only",
-            Skip::Conflicted => "in conflict",
-            Skip::NotText => "not UTF-8",
-            Skip::NotAFile => "not a regular file",
-            Skip::Unreadable => "unreadable",
+            Skip::Unwritable(Unwritable::Symlink) => "a link",
+            Skip::Unwritable(Unwritable::ReadOnly) => "read-only",
+            Skip::Unwritable(Unwritable::Conflicted) => "in conflict",
+            Skip::Unwritable(Unwritable::NotText) => "not UTF-8",
+            Skip::Unwritable(Unwritable::NotAFile) => "not a regular file",
+            Skip::Unwritable(Unwritable::Unreadable) => "unreadable",
+            Skip::Unwritable(Unwritable::Gone) => "deleted while migrating",
             Skip::Unpatchable => "front matter cannot be patched safely",
             Skip::Changed => "changed while migrating (run again)",
         }
     }
 }
 
-impl From<Unwritable> for Skip {
-    fn from(u: Unwritable) -> Skip {
-        match u {
-            Unwritable::Conflicted => Skip::Conflicted,
-            Unwritable::Symlink => Skip::Symlink,
-            Unwritable::ReadOnly => Skip::ReadOnly,
-            Unwritable::NotText => Skip::NotText,
-            Unwritable::NotAFile => Skip::NotAFile,
-            Unwritable::Unreadable => Skip::Unreadable,
+/// What a stored value was, for the output: its text when it is text, else only its kind (the
+/// text of anything else is not shown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Old {
+    Absent,
+    Text(String),
+    Kind(&'static str),
+}
+
+impl Old {
+    fn of(value: Option<&Value>) -> Old {
+        match value {
+            None => Old::Absent,
+            Some(Value::String(s)) => Old::Text(s.clone()),
+            Some(Value::Null) => Old::Kind("empty"),
+            Some(Value::Bool(_)) => Old::Kind("a boolean"),
+            Some(Value::Number(_)) => Old::Kind("a number"),
+            Some(Value::Array(_)) => Old::Kind("a list"),
+            Some(Value::Object(_)) => Old::Kind("a map"),
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Old::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn shown(&self) -> String {
+        match self {
+            Old::Absent => "none".into(),
+            Old::Text(s) => s.clone(),
+            Old::Kind(k) => format!("<{k}>"),
         }
     }
 }
 
-/// What the migration would write into one note.
-struct Plan {
-    before: String,
-    after: String,
-    old_created: Option<String>,
-    old_updated: Option<String>,
+/// What the migration would write into one note, without its text: a vault's worth stays small.
+struct Row {
+    rel: String,
+    old_created: Old,
+    old_updated: Old,
     decision: Decision,
+    /// A fingerprint of the text the decision was made from: the apply writes only that text.
+    fingerprint: u64,
 }
 
 enum Verdict {
-    Unchanged,
-    Write(Box<Plan>),
+    Unchanged(Decision),
+    Write(Box<Row>),
     Skip(Skip),
+}
+
+fn fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// The eligible notes of the vault, sorted: what the index walks (`index::walk_builder_with`, the
@@ -120,76 +161,56 @@ fn file_times(root: &Path, rel: &str) -> Option<FileTimes> {
     })
 }
 
+/// The two stored values of a note's text.
+fn stored(text: &str) -> (Old, Old) {
+    let props = crate::index::patch::read_properties(text).unwrap_or_default();
+    let get = |key: &str| Old::of(props.iter().find(|p| p.name == key).map(|p| &p.value));
+    (get(note_stamp::CREATED_AT), get(note_stamp::UPDATED_AT))
+}
+
+/// A note and, for a stored date-only `updated_at`, its day, for the one history pass.
+fn target(root: &Path, rel: &str, st: &Stamping) -> note_history::Target {
+    let day = vault_ops::read_rewritable(root, rel)
+        .ok()
+        .and_then(|text| migrate::stored_day(stored(&text).1.text(), st));
+    note_history::Target {
+        path: rel.to_string(),
+        day,
+    }
+}
+
 /// What the migration does with the note at `rel`.
-fn plan(
-    root: &Path,
-    rel: &str,
-    history: &BTreeMap<String, note_history::NoteTimes>,
-    st: &Stamping,
-) -> Verdict {
-    let before = match vault_ops::read_rewritable(root, rel) {
+fn plan(root: &Path, rel: &str, history: &note_history::History, st: &Stamping) -> Verdict {
+    let text = match vault_ops::read_rewritable(root, rel) {
         Ok(text) => text,
-        Err(why) => return Verdict::Skip(why.into()),
+        Err(why) => return Verdict::Skip(Skip::Unwritable(why)),
     };
     let Some(file) = file_times(root, rel) else {
-        return Verdict::Skip(Skip::Unreadable);
+        return Verdict::Skip(Skip::Unwritable(Unwritable::Unreadable));
     };
-    let props = crate::index::patch::read_properties(&before).unwrap_or_default();
-    let stored = |key: &str| {
-        props
-            .iter()
-            .find(|p| p.name == key)
-            .and_then(|p| p.value.as_str())
-            .map(str::to_string)
-    };
-    let (old_created, old_updated) = (
-        stored(note_stamp::CREATED_AT),
-        stored(note_stamp::UPDATED_AT),
-    );
-    let from_history = history.get(rel).map(|t| HistoryTimes {
-        created: t.created,
-        updated: t.updated,
+    let (old_created, old_updated) = stored(&text);
+    let from_history = history.times.get(rel).map(|t| HistoryTimes {
+        created_beyond: history.created_beyond.contains(rel),
+        ..*t
     });
     let decision = migrate::decide(
-        old_created.as_deref(),
-        old_updated.as_deref(),
+        old_created.text(),
+        old_updated.text(),
         from_history,
         file,
         st,
     );
-    match migrate::apply(&before, &decision, st.zone) {
+    match migrate::apply(&text, &decision, st.zone) {
         Err(migrate::Unpatchable) => Verdict::Skip(Skip::Unpatchable),
-        Ok(None) => Verdict::Unchanged,
-        Ok(Some(after)) => Verdict::Write(Box::new(Plan {
-            before,
-            after,
+        Ok(None) => Verdict::Unchanged(decision),
+        Ok(Some(_)) => Verdict::Write(Box::new(Row {
+            rel: rel.to_string(),
             old_created,
             old_updated,
             decision,
+            fingerprint: fingerprint(&text),
         })),
     }
-}
-
-/// One value of a note, for the output.
-fn value_json(old: &Option<String>, chosen: &Chosen) -> Value {
-    json!({
-        "old": old,
-        "new": note_stamp::format_instant(chosen.ms),
-        "source": chosen.source.as_str(),
-        "kept": chosen.keep,
-    })
-}
-
-fn value_text(key: &str, old: &Option<String>, chosen: &Chosen) -> String {
-    if chosen.keep {
-        return format!("{key}: kept");
-    }
-    format!(
-        "{key}: {} -> {} ({})",
-        old.as_deref().unwrap_or("none"),
-        note_stamp::format_instant(chosen.ms),
-        chosen.source.as_str()
-    )
 }
 
 /// Does `rel` hold, working copy against HEAD, only a difference in the two keys (what an
@@ -205,22 +226,475 @@ fn only_keys_differ(root: &Path, repo: &git::Repo, head: &str, rel: &str) -> boo
     head != disk && hash(&head).is_some() && hash(&head) == hash(&disk)
 }
 
-/// A note that is to be (or was) written, without its text: a vault's worth of them stays small.
-struct Row {
-    rel: String,
-    old_created: Option<String>,
-    old_updated: Option<String>,
-    decision: Decision,
+// ---- what is wrong before anything is written ------------------------------------------------
+
+/// What makes the apply refuse: the reason (no path in it, it reaches the log) and the notes it is
+/// about (stdout only).
+struct Refusal {
+    reason: String,
+    paths: Vec<String>,
 }
 
-impl Row {
-    fn of(rel: String, plan: Plan) -> Row {
-        Row {
-            rel,
-            old_created: plan.old_created,
-            old_updated: plan.old_updated,
-            decision: plan.decision,
+impl Refusal {
+    fn of(reason: impl Into<String>) -> Refusal {
+        Refusal {
+            reason: reason.into(),
+            paths: Vec::new(),
         }
+    }
+}
+
+fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 {
+        one
+    } else {
+        many
+    }
+}
+
+/// Does Writer have this vault open? A running app answers `status`; none answering (a stale
+/// socket left by a crash refuses the connection, which reads as not running) means no. Any other
+/// failure is not a no: the apply refuses when it cannot tell.
+fn app_has_open(ctx: &Ctx, root: &Path) -> Option<Refusal> {
+    if ctx.env.in_app() {
+        return Some(Refusal::of("Writer has this vault open: quit Writer first"));
+    }
+    match cmd_app::send_typed::<StatusReply, _>(ctx, "status", Some(root), &StatusArgs {}) {
+        Ok(reply) if reply.vault_open == Some(false) => None,
+        Ok(_) => Some(Refusal::of("Writer has this vault open: quit Writer first")),
+        Err(ClientError::NotRunning) => None,
+        Err(_) => Some(Refusal::of(
+            "could not tell whether Writer has this vault open: quit Writer first",
+        )),
+    }
+}
+
+/// Is `root` a vault: a folder with `.obsidian` or `.writer`, or one of Writer's workspaces?
+fn is_vault(ctx: &Ctx, root: &Path) -> bool {
+    root.join(".obsidian").is_dir()
+        || root.join(".writer").is_dir()
+        || ctx
+            .env
+            .data_dir()
+            .ok()
+            .and_then(|dir| super::vault::load_recents(&dir).ok())
+            .is_some_and(|recents| {
+                recents
+                    .iter()
+                    .any(|r| Path::new(r).canonicalize().is_ok_and(|p| p == root))
+            })
+}
+
+/// The refusals of the repository's state, against the notes that would be written.
+fn repository_refusals(
+    root: &Path,
+    repo: &git::Repo,
+    touched: &BTreeSet<&str>,
+    saves_version: bool,
+) -> Result<Vec<Refusal>, CliError> {
+    let mut out = Vec::new();
+    if let Some(op) = git::operation(root) {
+        out.push(Refusal::of(format!(
+            "{}: finish or abort it first",
+            op.label()
+        )));
+    }
+    if git::sync::interrupted(root) {
+        out.push(Refusal::of(
+            "a sync was interrupted: finish it first (writer git:sync)",
+        ));
+    }
+    let conflicted = git::conflicts::paths(root);
+    if !conflicted.is_empty() {
+        out.push(Refusal {
+            reason: format!(
+                "{} file{} in conflict: settle them first",
+                conflicted.len(),
+                plural(conflicted.len(), " is", "s are")
+            ),
+            paths: conflicted.into_iter().take(LISTED).collect(),
+        });
+    }
+    let dirty: Vec<String> = repo
+        .changes()
+        .map_err(|e| CliError::fail(e.to_string()))?
+        .into_iter()
+        .filter(|c| match c {
+            // a note Git does not track yet has no version to differ from
+            Change::Add(_) => false,
+            Change::Edit(p) | Change::Delete(p) => touched.contains(p.as_str()),
+            Change::Move { from, to } => {
+                touched.contains(from.as_str()) || touched.contains(to.as_str())
+            }
+        })
+        .map(|c| c.path().to_string())
+        .collect();
+    if !dirty.is_empty() {
+        out.push(Refusal {
+            reason: format!(
+                "{} note{} to migrate {} uncommitted changes: save a version first",
+                dirty.len(),
+                plural(dirty.len(), "", "s"),
+                plural(dirty.len(), "has", "have")
+            ),
+            paths: dirty.into_iter().take(LISTED).collect(),
+        });
+    }
+    // a version that cannot be saved is found out now, not after the notes are written
+    if saves_version {
+        if let Err(e) = repo.commit_blockers() {
+            out.push(Refusal::of(format!("no version can be saved: {e}")));
+        }
+    }
+    Ok(out)
+}
+
+// ---- the summary ------------------------------------------------------------------------------
+
+/// How the values of one key were chosen.
+#[derive(Default)]
+struct Tally {
+    history: usize,
+    stored: usize,
+    file_time: usize,
+    lowered: usize,
+    kept: usize,
+    beyond: usize,
+    /// The values from history, by instant.
+    commits: BTreeMap<i64, usize>,
+    /// The values from file times, by minute.
+    minutes: BTreeMap<i64, usize>,
+}
+
+impl Tally {
+    fn add(&mut self, c: &Chosen) {
+        match (c.keep, c.source) {
+            (_, Source::Beyond) => self.beyond += 1,
+            (true, _) => self.kept += 1,
+            (false, Source::History) => {
+                self.history += 1;
+                *self.commits.entry(c.ms).or_default() += 1;
+            }
+            (false, Source::Stored) => self.stored += 1,
+            (false, Source::FileTime) => {
+                self.file_time += 1;
+                *self.minutes.entry(c.ms.div_euclid(60_000)).or_default() += 1;
+            }
+            (false, Source::Lowered) => self.lowered += 1,
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "history": self.history,
+            "stored": self.stored,
+            "fileTime": self.file_time,
+            "lowered": self.lowered,
+            "kept": self.kept,
+            "historyEndsBefore": self.beyond,
+        })
+    }
+
+    fn line(&self, key: &str) -> String {
+        let mut line = format!(
+            "{key}: history {}, stored {}, file time {}, lowered {}, kept {}",
+            self.history, self.stored, self.file_time, self.lowered, self.kept
+        );
+        if self.beyond > 0 {
+            line.push_str(&format!(
+                ", {} left as they are (the history ends before them)",
+                self.beyond
+            ));
+        }
+        line
+    }
+}
+
+/// Many values that share one source: what a wrong run looks like.
+struct Warning {
+    key: &'static str,
+    count: usize,
+    /// The commit (id, subject) the values come from, or none for file times.
+    commit: Option<(String, String)>,
+    at: i64,
+}
+
+impl Warning {
+    fn text(&self) -> String {
+        match &self.commit {
+            Some((id, subject)) => format!(
+                "warning: {}: {} values come from one commit, {} \"{}\" ({})",
+                self.key,
+                self.count,
+                &id[..id.len().min(8)],
+                subject,
+                note_stamp::format_instant(self.at)
+            ),
+            None => format!(
+                "warning: {}: {} values are file times within one minute ({})",
+                self.key,
+                self.count,
+                note_stamp::format_instant(self.at)
+            ),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "key": self.key,
+            "count": self.count,
+            "commit": self.commit.as_ref().map(|(id, subject)| json!({ "id": id, "subject": subject })),
+            "at": note_stamp::format_instant(self.at),
+        })
+    }
+}
+
+fn warnings(key: &'static str, tally: &Tally, history: &note_history::History) -> Vec<Warning> {
+    let big = |n: usize, total: usize| n >= MASS_THRESHOLD && n * 2 > total;
+    let mut out = Vec::new();
+    if let Some((&at, &count)) = tally.commits.iter().max_by_key(|(_, n)| **n) {
+        if big(count, tally.history) {
+            out.push(Warning {
+                key,
+                count,
+                commit: Some(history.dated_by.get(&at).cloned().unwrap_or_default()),
+                at,
+            });
+        }
+    }
+    if let Some((&minute, &count)) = tally.minutes.iter().max_by_key(|(_, n)| **n) {
+        if big(count, tally.file_time) {
+            out.push(Warning {
+                key,
+                count,
+                commit: None,
+                at: minute * 60_000,
+            });
+        }
+    }
+    out
+}
+
+struct Summary {
+    created: Tally,
+    updated: Tally,
+    warnings: Vec<Warning>,
+}
+
+// ---- the report -------------------------------------------------------------------------------
+
+fn value_json(old: &Old, chosen: &Chosen) -> Value {
+    let new = (chosen.source != Source::Beyond).then(|| note_stamp::format_instant(chosen.ms));
+    let mut v = json!({
+        "old": old.text(),
+        "new": new,
+        "source": chosen.source.as_str(),
+        "kept": chosen.keep,
+    });
+    if let Old::Kind(kind) = old {
+        v["oldKind"] = json!(kind);
+    }
+    v
+}
+
+fn value_text(key: &str, old: &Old, chosen: &Chosen) -> String {
+    if chosen.source == Source::Beyond {
+        return format!("{key}: left as it is ({})", chosen.source.as_str());
+    }
+    if chosen.keep {
+        return format!("{key}: kept");
+    }
+    format!(
+        "{key}: {} -> {} ({})",
+        old.shown(),
+        note_stamp::format_instant(chosen.ms),
+        chosen.source.as_str()
+    )
+}
+
+/// The last lines: what an apply does to the notes' file times (it does not restore them).
+fn file_time_note(keeps: bool, applied: bool) -> String {
+    let mut out = if applied {
+        "note: every note written now has the time of this run as its file modified time (not restored): by modified time they sort first\n".to_string()
+    } else {
+        "note: apply gives every note it writes the time of the run as its file modified time (not restored)\n".to_string()
+    };
+    if !keeps {
+        out.push_str(&format!(
+            "note: this vault does not keep the keys: turn on {} so recents sort by updated_at\n",
+            note_stamp::SETTING_KEY
+        ));
+    }
+    out
+}
+
+struct Report<'a> {
+    apply: bool,
+    keeps: bool,
+    repo_present: bool,
+    live: bool,
+    history: &'a note_history::History,
+    refusals: &'a [Refusal],
+    rows: &'a [Row],
+    skipped: &'a [(String, Skip)],
+    unchanged: usize,
+    notes: usize,
+    summary: &'a Summary,
+    commit: Option<&'a str>,
+    commit_note: Option<&'a str>,
+    shallow_beyond: usize,
+}
+
+impl Report<'_> {
+    fn json(&self) -> String {
+        let notes: Vec<Value> = self
+            .rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "path": r.rel,
+                    "createdAt": value_json(&r.old_created, &r.decision.created),
+                    "updatedAt": value_json(&r.old_updated, &r.decision.updated),
+                })
+            })
+            .collect();
+        json_pretty(&json!({
+            "applied": self.apply && self.refusals.is_empty(),
+            "refused": self.apply && !self.refusals.is_empty(),
+            "keepsKeys": self.keeps,
+            "repository": {
+                "present": self.repo_present,
+                "commitsRead": self.history.commits,
+                "incomplete": self.history.incomplete,
+                "live": self.live,
+            },
+            "refusals": self.refusals.iter().map(|r| json!({
+                "reason": r.reason,
+                "paths": r.paths,
+            })).collect::<Vec<_>>(),
+            "counts": {
+                "notes": self.notes,
+                "write": self.rows.len(),
+                "unchanged": self.unchanged,
+                "skipped": self.skipped.len(),
+                "createdBeyondHistory": self.shallow_beyond,
+            },
+            "summary": {
+                "createdAt": self.summary.created.json(),
+                "updatedAt": self.summary.updated.json(),
+                "warnings": self.summary.warnings.iter().map(Warning::json).collect::<Vec<_>>(),
+            },
+            "skipped": self
+                .skipped
+                .iter()
+                .map(|(p, why)| json!({ "path": p, "reason": why.code() }))
+                .collect::<Vec<_>>(),
+            "notes": notes,
+            "commit": self.commit,
+            "fileTimes": "every written note gets the time of the run as its file modified time",
+        })) + "\n"
+    }
+
+    fn text(&self) -> String {
+        let apply = self.apply;
+        let mut out = String::new();
+        if !apply {
+            out.push_str("dry run: nothing is written (add `apply` to write)\n");
+        }
+        out.push_str(&format!(
+            "vault keeps the keys: {}\n",
+            if self.keeps {
+                "yes".to_string()
+            } else {
+                format!("no ({} is off)", note_stamp::SETTING_KEY)
+            }
+        ));
+        out.push_str(&if self.repo_present {
+            format!(
+                "history: {} commit{} read in one pass{}; {}\n",
+                self.history.commits,
+                plural(self.history.commits, "", "s"),
+                if self.history.incomplete {
+                    " (incomplete: a shallow clone)"
+                } else {
+                    ""
+                },
+                if self.live {
+                    "apply saves one version"
+                } else {
+                    "apply saves no version (history is off, paused or not set up)"
+                }
+            )
+        } else {
+            "history: none (no repository, or no commit yet)\n".to_string()
+        });
+        for r in self.refusals {
+            out.push_str(&format!(
+                "{}: {}\n",
+                if apply {
+                    "refused"
+                } else {
+                    "apply would be refused"
+                },
+                r.reason
+            ));
+            for p in &r.paths {
+                out.push_str(&format!("\t{p}\n"));
+            }
+        }
+        if !apply {
+            for r in self.rows {
+                out.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    r.rel,
+                    value_text("created_at", &r.old_created, &r.decision.created),
+                    value_text("updated_at", &r.old_updated, &r.decision.updated),
+                ));
+            }
+        }
+        for (path, why) in self.skipped {
+            out.push_str(&format!("skipped\t{path}\t{}\n", why.label()));
+        }
+        out.push_str(&format!("{}\n", self.summary.created.line("created_at")));
+        out.push_str(&format!("{}\n", self.summary.updated.line("updated_at")));
+        for w in &self.summary.warnings {
+            out.push_str(&format!("{}\n", w.text()));
+        }
+        let mut by_reason: BTreeMap<Skip, usize> = BTreeMap::new();
+        for (_, why) in self.skipped {
+            *by_reason.entry(*why).or_default() += 1;
+        }
+        out.push_str(&format!(
+            "{}: {}\nunchanged: {}\nskipped: {}{}\n",
+            if apply { "written" } else { "would write" },
+            self.rows.len(),
+            self.unchanged,
+            self.skipped.len(),
+            if by_reason.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ({})",
+                    by_reason
+                        .iter()
+                        .map(|(why, n)| format!("{} {n}", why.label()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ));
+        if let Some(id) = self.commit {
+            out.push_str(&format!("saved a version {}\n", &id[..id.len().min(8)]));
+        } else if let Some(note) = self.commit_note {
+            out.push_str(&format!("{note}\n"));
+        }
+        if self.rows.is_empty() && self.skipped.is_empty() && self.refusals.is_empty() {
+            out.push_str("nothing to do\n");
+        }
+        if !self.rows.is_empty() && self.refusals.is_empty() {
+            out.push_str(&file_time_note(self.keeps, apply));
+        }
+        out
     }
 }
 
@@ -230,7 +704,14 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
     let root = ctx.root()?;
     if apply && ctx.env.mcp.get().is_some() {
         return Err(CliError::fail(
-            "timestamps:migrate apply is for the vault's owner: run it from a terminal, not from an agent chat",
+            "timestamps:migrate apply is for the vault's owner: run it yourself in a terminal, not from an agent chat",
+        ));
+    }
+    // the environment's chat variables are not the only way a call comes from an agent: a shell
+    // an agent starts has no terminal
+    if apply && !(ctx.env.interactive)() {
+        return Err(CliError::fail(
+            "timestamps:migrate apply needs a terminal (standard input and output): run it yourself, not from a script or an agent's shell",
         ));
     }
     // a date with no time or a time with no zone is read in the device's zone: with none, fail
@@ -243,126 +724,175 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
 
     // the repository, when there is one: its history is read, and where Writer's git is live the
     // apply is committed
-    let (lfs, _) = crate::features::git::cli::lfs_setting(ctx)?;
-    let repo = git::Repo::open_with(root, lfs)
+    let live_lfs = versions::live(ctx, root)?;
+    let repo = git::Repo::open_with(root, live_lfs.unwrap_or(git::Lfs::OFF))
         .map_err(|e| CliError::fail(e.to_string()))?
         .filter(git::Repo::has_commits);
-    let git_on = ctx
-        .env
-        .data_dir()
-        .is_ok_and(|dir| crate::features::cli_enabled(&dir, crate::features::git::runtime::ID));
-    let live = repo.is_some() && git_on && git::is_set_up(root) && !git::state::paused(root);
+    let live = repo.is_some() && live_lfs.is_some();
+    let head_read = repo.as_ref().and_then(git::Repo::head_id_string);
 
     let history = match &repo {
-        Some(repo) => note_history::read(repo, &rels, &|bytes| {
-            std::str::from_utf8(bytes)
-                .ok()
-                .and_then(note_stamp::stamp_hash)
-        })
-        .map_err(|e| CliError::fail(format!("the history could not be read: {e}")))?,
+        Some(repo) => {
+            let targets: Vec<note_history::Target> =
+                rels.iter().map(|rel| target(root, rel, &st)).collect();
+            note_history::read(repo, &targets, &|bytes| {
+                std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(note_stamp::stamp_hash)
+            })
+            .map_err(|e| CliError::fail(format!("the history could not be read: {e}")))?
+        }
         None => note_history::History::default(),
     };
 
-    let (mut writes, mut skipped): (Vec<Row>, Vec<(String, Skip)>) = (Vec::new(), Vec::new());
+    let mut writes: Vec<Row> = Vec::new();
+    let mut skipped: Vec<(String, Skip)> = Vec::new();
     let mut unchanged = 0usize;
+    let mut summary = Summary {
+        created: Tally::default(),
+        updated: Tally::default(),
+        warnings: Vec::new(),
+    };
     for rel in &rels {
-        match plan(root, rel, &history.times, &st) {
-            Verdict::Unchanged => unchanged += 1,
-            Verdict::Skip(why) => skipped.push((rel.clone(), why)),
-            Verdict::Write(p) => writes.push(Row::of(rel.clone(), *p)),
-        }
+        let decided = match plan(root, rel, &history, &st) {
+            Verdict::Unchanged(d) => {
+                unchanged += 1;
+                d
+            }
+            Verdict::Skip(why) => {
+                skipped.push((rel.clone(), why));
+                continue;
+            }
+            Verdict::Write(row) => {
+                let d = row.decision;
+                writes.push(*row);
+                d
+            }
+        };
+        summary.created.add(&decided.created);
+        summary.updated.add(&decided.updated);
     }
+    summary.warnings = warnings("created_at", &summary.created, &history)
+        .into_iter()
+        .chain(warnings("updated_at", &summary.updated, &history))
+        .collect();
 
     // what makes the apply refuse (the dry run says it too): nothing is written then
-    let mut refusals: Vec<String> = Vec::new();
-    if let Some(repo) = &repo {
-        if let Some(op) = git::operation(root) {
-            refusals.push(format!("{}: finish or abort it first", op.label()));
-        }
-        if git::sync::interrupted(root) {
-            refusals.push("a sync was interrupted: finish it first (writer git:sync)".into());
-        }
-        let conflicted = git::conflicts::paths(root);
-        if !conflicted.is_empty() {
-            refusals.push(format!(
-                "{} file{} in conflict: settle them first",
-                conflicted.len(),
-                if conflicted.len() == 1 {
-                    " is"
-                } else {
-                    "s are"
-                }
-            ));
-        }
-        let touched: BTreeSet<&str> = writes.iter().map(|r| r.rel.as_str()).collect();
-        let dirty: Vec<String> = repo
-            .changes()
-            .map_err(|e| CliError::fail(e.to_string()))?
-            .into_iter()
-            .filter(|c| match c {
-                // a note Git does not track yet has no version to differ from
-                Change::Add(_) => false,
-                Change::Edit(p) | Change::Delete(p) => touched.contains(p.as_str()),
-                Change::Move { from, to } => {
-                    touched.contains(from.as_str()) || touched.contains(to.as_str())
-                }
-            })
-            .map(|c| c.path().to_string())
-            .collect();
-        if !dirty.is_empty() {
-            let shown: Vec<&str> = dirty.iter().take(5).map(String::as_str).collect();
-            refusals.push(format!(
-                "{} note{} to migrate {} uncommitted changes: save a version first ({}{})",
-                dirty.len(),
-                if dirty.len() == 1 { "" } else { "s" },
-                if dirty.len() == 1 { "has" } else { "have" },
-                shown.join(", "),
-                if dirty.len() > shown.len() {
-                    ", ..."
-                } else {
-                    ""
-                }
-            ));
-        }
+    let mut refusals: Vec<Refusal> = Vec::new();
+    if let Some(r) = app_has_open(ctx, root) {
+        refusals.push(r);
     }
+    if !is_vault(ctx, root) {
+        refusals.push(Refusal::of(
+            "this folder is not a vault (no .obsidian or .writer folder, and not one of Writer's workspaces): go to the vault's folder or give vault=",
+        ));
+    }
+    if let Some(repo) = &repo {
+        let touched: BTreeSet<&str> = writes.iter().map(|r| r.rel.as_str()).collect();
+        refusals.extend(repository_refusals(root, repo, &touched, live)?);
+    }
+    let keeps = note_stamp::keeps(root);
+    let shallow_beyond = history.created_beyond.len();
+    let report = |rows: &[Row],
+                  skipped: &[(String, Skip)],
+                  unchanged: usize,
+                  refusals: &[Refusal],
+                  commit: Option<&str>,
+                  commit_note: Option<&str>|
+     -> String {
+        let r = Report {
+            apply,
+            keeps,
+            repo_present: repo.is_some(),
+            live,
+            history: &history,
+            refusals,
+            rows,
+            skipped,
+            unchanged,
+            notes: rels.len(),
+            summary: &summary,
+            commit,
+            commit_note,
+            shallow_beyond,
+        };
+        if format == "json" {
+            r.json()
+        } else {
+            r.text()
+        }
+    };
     if apply && !refusals.is_empty() {
+        // the message has counts; the notes it is about are listed on stdout, never in the log
+        ctx.set_failure_output(report(&writes, &skipped, unchanged, &refusals, None, None));
         return Err(CliError::fail(format!(
             "nothing was written: {}",
-            refusals.join("; ")
+            refusals
+                .iter()
+                .map(|r| r.reason.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
         )));
     }
+    if !apply {
+        return Ok(report(&writes, &skipped, unchanged, &refusals, None, None));
+    }
 
-    // the apply: each note read again, worked out again, written only if it is still what was read
+    // the apply: the history must be what was read
+    let moved = |repo: &git::Repo| repo.head_id_string() != head_read;
+    let history_moved =
+        "the history changed while it was read (a sync, or a commit by another program)";
+    if repo.as_ref().is_some_and(moved) {
+        return Err(CliError::fail(format!(
+            "nothing was written: {history_moved}: run it again"
+        )));
+    }
+    // each note read again under the note-write lock and written only if it is still the text the
+    // decision was made from
     let mut written: Vec<Row> = Vec::new();
-    if apply {
-        for row in writes.drain(..) {
-            let again = match plan(root, &row.rel, &history.times, &st) {
-                Verdict::Write(p) => *p,
-                Verdict::Unchanged => {
-                    unchanged += 1;
-                    continue;
-                }
-                Verdict::Skip(why) => {
-                    skipped.push((row.rel, why));
-                    continue;
-                }
-            };
-            match vault_ops::write_note_if_unchanged(root, &row.rel, &again.before, &again.after) {
-                Ok(ConditionalWrite::Written) => written.push(Row::of(row.rel, again)),
-                Ok(ConditionalWrite::Changed) => skipped.push((row.rel, Skip::Changed)),
-                Ok(ConditionalWrite::Unwritable(why)) => skipped.push((row.rel, why.into())),
-                Err(e) => return Err(CliError::fail(interrupted_by(&e.to_string(), &written))),
+    for row in writes.drain(..) {
+        let Ok(at) = vault_ops::confine(root, &row.rel) else {
+            skipped.push((row.rel, Skip::Unwritable(Unwritable::Unreadable)));
+            continue;
+        };
+        let decide = |text: &str, _: i64, _: u64| -> Result<String, Skip> {
+            if fingerprint(text) != row.fingerprint {
+                return Err(Skip::Changed);
+            }
+            match migrate::apply(text, &row.decision, st.zone) {
+                Ok(Some(out)) => Ok(out),
+                Ok(None) => Err(Skip::Changed),
+                Err(migrate::Unpatchable) => Err(Skip::Unpatchable),
+            }
+        };
+        match vault_ops::rewrite_checked(root, &row.rel, &at.abs, true, decide) {
+            Ok(Rewrote::Wrote) => written.push(row),
+            Ok(Rewrote::Skipped(why)) => skipped.push((row.rel, why)),
+            Ok(Rewrote::Moved { .. }) => skipped.push((row.rel, Skip::Changed)),
+            Ok(Rewrote::Unwritable(why)) => skipped.push((row.rel, Skip::Unwritable(why))),
+            Err(e) => {
+                ctx.set_failure_output(format!("error: {e}\n"));
+                return Err(CliError::fail(format!(
+                    "{} note{} written before a write failed: run it again to finish",
+                    written.len(),
+                    plural(written.len(), "", "s")
+                )));
             }
         }
-        skipped.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    let rows: &[Row] = if apply { &written } else { &writes };
+    skipped.sort_by(|a, b| a.0.cmp(&b.0));
 
     // one commit of these notes, and of the ones an interrupted run left pending: nothing else
     let mut commit: Option<String> = None;
     let mut commit_note: Option<&str> = None;
-    if apply && live {
-        let repo = repo.as_ref().expect("live means a repository");
+    if let (true, Some(repo), Some(lfs)) = (live, repo.as_ref(), live_lfs) {
+        if moved(repo) {
+            return Err(CliError::fail(format!(
+                "{} note{} written, not saved in a version: {history_moved}; run it again to save them",
+                written.len(),
+                plural(written.len(), "", "s")
+            )));
+        }
         let ours: BTreeSet<&str> = written.iter().map(|r| r.rel.as_str()).collect();
         let head = repo.head_id_string().unwrap_or_default();
         // the notes written now that Git tracks, and the ones an interrupted run left pending
@@ -387,7 +917,7 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
             let subject = format!(
                 "add created_at and updated_at to {} note{}",
                 pick.len(),
-                if pick.len() == 1 { "" } else { "s" }
+                plural(pick.len(), "", "s")
             );
             let message = Message::chore(Scope::Edit, &subject, &git::device::name());
             let exec = git::transport::Exec::new(ctx.env.spawner());
@@ -402,152 +932,31 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
                 Ok(Some(id)) => commit = Some(id),
                 Ok(None) => commit_note = Some("already saved in a version"),
                 Err(e) => {
+                    ctx.set_failure_output(format!("error: {e}\n"));
                     return Err(CliError::fail(format!(
-                        "{} note{} written, not saved in a version: {e}; run it again to save them",
+                        "{} note{} written, not saved in a version: run it again to save them",
                         written.len(),
-                        if written.len() == 1 { "" } else { "s" }
-                    )))
+                        plural(written.len(), "", "s")
+                    )));
                 }
             }
         }
     }
 
     log::info!(
-        "note timestamps migration: apply {apply}, {} written, {unchanged} unchanged, {} skipped, {} commits read",
+        "note timestamps migration: apply, {} written, {unchanged} unchanged, {} skipped, {} commits read",
         written.len(),
         skipped.len(),
         history.commits
     );
-
-    let keeps = note_stamp::keeps(root);
-    if format == "json" {
-        let notes: Vec<Value> = rows
-            .iter()
-            .map(|r| {
-                json!({
-                    "path": r.rel,
-                    "createdAt": value_json(&r.old_created, &r.decision.created),
-                    "updatedAt": value_json(&r.old_updated, &r.decision.updated),
-                })
-            })
-            .collect();
-        return Ok(json_pretty(&json!({
-            "applied": apply,
-            "keepsKeys": keeps,
-            "repository": {
-                "present": repo.is_some(),
-                "commitsRead": history.commits,
-                "incomplete": history.incomplete,
-                "live": live,
-            },
-            "refusals": refusals,
-            "counts": {
-                "notes": rels.len(),
-                "write": rows.len(),
-                "unchanged": unchanged,
-                "skipped": skipped.len(),
-            },
-            "skipped": skipped
-                .iter()
-                .map(|(p, why)| json!({ "path": p, "reason": why.code() }))
-                .collect::<Vec<_>>(),
-            "notes": notes,
-            "commit": commit,
-        })) + "\n");
-    }
-
-    let mut out = String::new();
-    if !apply {
-        out.push_str("dry run: nothing is written (add `apply` to write)\n");
-    }
-    out.push_str(&format!(
-        "vault keeps the keys: {}\n",
-        if keeps {
-            "yes".to_string()
-        } else {
-            format!("no ({} is off)", note_stamp::SETTING_KEY)
-        }
-    ));
-    out.push_str(&match (&repo, live) {
-        (None, _) => "history: none (no repository, or no commit yet)\n".to_string(),
-        (Some(_), live) => format!(
-            "history: {} commit{} read in one pass{}; {}\n",
-            history.commits,
-            if history.commits == 1 { "" } else { "s" },
-            if history.incomplete {
-                " (incomplete: a shallow clone)"
-            } else {
-                ""
-            },
-            if live {
-                "apply saves one version"
-            } else {
-                "apply saves no version (history is off, paused or not set up)"
-            }
-        ),
-    });
-    for why in &refusals {
-        out.push_str(&format!(
-            "{}: {why}\n",
-            if apply {
-                "refused"
-            } else {
-                "apply would be refused"
-            }
-        ));
-    }
-    if !apply {
-        for r in rows {
-            out.push_str(&format!(
-                "{}\t{}\t{}\n",
-                r.rel,
-                value_text("created_at", &r.old_created, &r.decision.created),
-                value_text("updated_at", &r.old_updated, &r.decision.updated),
-            ));
-        }
-    }
-    for (path, why) in &skipped {
-        out.push_str(&format!("skipped\t{path}\t{}\n", why.label()));
-    }
-    let mut by_reason: BTreeMap<Skip, usize> = BTreeMap::new();
-    for (_, why) in &skipped {
-        *by_reason.entry(*why).or_default() += 1;
-    }
-    out.push_str(&format!(
-        "{}: {}\nunchanged: {unchanged}\nskipped: {}{}\n",
-        if apply { "written" } else { "would write" },
-        rows.len(),
-        skipped.len(),
-        if by_reason.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " ({})",
-                by_reason
-                    .iter()
-                    .map(|(why, n)| format!("{} {n}", why.label()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-    ));
-    if let Some(id) = &commit {
-        out.push_str(&format!("saved a version {}\n", &id[..id.len().min(8)]));
-    } else if let Some(note) = commit_note {
-        out.push_str(&format!("{note}\n"));
-    }
-    if rows.is_empty() && skipped.is_empty() && refusals.is_empty() {
-        out.push_str("nothing to do\n");
-    }
-    Ok(out)
-}
-
-fn interrupted_by(error: &str, written: &[Row]) -> String {
-    format!(
-        "{error}; {} note{} written before it: run it again to finish",
-        written.len(),
-        if written.len() == 1 { "" } else { "s" }
-    )
+    Ok(report(
+        &written,
+        &skipped,
+        unchanged,
+        &refusals,
+        commit.as_deref(),
+        commit_note,
+    ))
 }
 
 #[cfg(test)]

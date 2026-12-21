@@ -11,7 +11,13 @@ fn hash(bytes: &[u8]) -> Option<i64> {
 }
 
 fn read_of(h: &Hist, notes: &[&str]) -> History {
-    let notes: Vec<String> = notes.iter().map(|n| n.to_string()).collect();
+    let notes: Vec<Target> = notes
+        .iter()
+        .map(|n| Target {
+            path: n.to_string(),
+            day: None,
+        })
+        .collect();
     read(&h.repo(), &notes, &hash).unwrap()
 }
 
@@ -19,6 +25,7 @@ fn times(created: i64, updated: i64) -> NoteTimes {
     NoteTimes {
         created: Some(created * 1000),
         updated: Some(updated * 1000),
+        ..NoteTimes::default()
     }
 }
 
@@ -199,4 +206,100 @@ fn a_history_cut_short_says_so_and_leaves_created_empty() {
     let got = read_of(&h, &["a.md"]);
     assert!(got.incomplete);
     assert_eq!(got.times["a.md"].created, None);
+    // and it names the note whose creation lies beyond (the migration leaves its created_at)
+    assert!(got.created_beyond.contains("a.md"));
+}
+
+#[test]
+fn a_body_edit_in_a_commit_that_also_moves_a_note_is_a_content_commit() {
+    let mut h = Hist::new();
+    h.commit(
+        &[
+            ("x.md", Some("# X\nbody\n")),
+            ("b.md", Some("# B\nbody\n")),
+            ("y.md", Some("# Y\nsee [[b]]\n")),
+        ],
+        T1,
+    );
+    // one version holds a move, a real edit of x, and the link rewrite of y
+    h.mv(
+        "b.md",
+        "c.md",
+        &[
+            ("x.md", "# X\nbody\nedited by hand\n"),
+            ("y.md", "# Y\nsee [[c]]\n"),
+        ],
+        T1 + DAY,
+    );
+    let got = read_of(&h, &["x.md", "y.md", "c.md"]);
+    assert_eq!(got.times["x.md"], times(T1, T1 + DAY), "the edit counts");
+    assert_eq!(
+        got.times["y.md"],
+        times(T1, T1),
+        "the link rewrite does not"
+    );
+    assert_eq!(got.times["c.md"], times(T1, T1), "the move does not");
+}
+
+#[test]
+fn a_link_rewrite_that_also_changes_other_text_is_a_content_commit() {
+    let mut h = Hist::new();
+    h.commit(
+        &[
+            ("b.md", Some("# B\nbody\n")),
+            ("y.md", Some("# Y\nsee [[b]]\n")),
+        ],
+        T1,
+    );
+    h.mv(
+        "b.md",
+        "c.md",
+        &[("y.md", "# Y\nsee [[c]]\nand a new sentence\n")],
+        T1 + DAY,
+    );
+    assert_eq!(read_of(&h, &["y.md"]).times["y.md"], times(T1, T1 + DAY));
+}
+
+#[test]
+fn a_stored_day_also_asks_for_the_newest_content_commit_on_that_day() {
+    let mut h = Hist::new();
+    h.commit(&[("a.md", Some("# A\n"))], T1);
+    h.commit(&[("a.md", Some("# A\none\n"))], T1 + DAY);
+    h.commit(&[("a.md", Some("# A\none\ntwo\n"))], T1 + DAY + 600);
+    h.commit(&[("a.md", Some("# A\none\ntwo\nthree\n"))], T1 + 3 * DAY);
+    let target = |day| Target {
+        path: "a.md".into(),
+        day,
+    };
+    let day = Some(((T1 + DAY - 100) * 1000, (T1 + DAY + 2000) * 1000));
+    let got = read(&h.repo(), &[target(day)], &hash).unwrap();
+    let t = got.times["a.md"];
+    assert_eq!(t.updated, Some((T1 + 3 * DAY) * 1000), "the newest overall");
+    assert_eq!(
+        t.updated_on_day,
+        Some((T1 + DAY + 600) * 1000),
+        "the newest on that day"
+    );
+    // no day asked for, none given
+    assert_eq!(
+        read(&h.repo(), &[target(None)], &hash).unwrap().times["a.md"].updated_on_day,
+        None
+    );
+    // still one pass
+    PASSES.with(|p| p.set(0));
+    let _ = read(&h.repo(), &[target(day)], &hash).unwrap();
+    assert_eq!(PASSES.with(|p| p.get()), 1);
+}
+
+#[test]
+fn the_commit_that_dated_a_value_is_named() {
+    let mut h = Hist::new();
+    h.commit(&[("a.md", Some("# A\n"))], T1);
+    let got = read_of(&h, &["a.md"]);
+    let (id, subject) = got.dated_by[&(T1 * 1000)].clone();
+    assert_eq!(id.len(), 40);
+    assert!(
+        !subject.is_empty() && !subject.contains('\n'),
+        "{subject:?}"
+    );
 }
