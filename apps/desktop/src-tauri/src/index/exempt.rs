@@ -41,23 +41,87 @@ fn db_of(root: &Path) -> Option<std::path::PathBuf> {
     db.exists().then_some(db)
 }
 
+/// One open connection per database, reused by the writes of a pass (a sync records one exemption
+/// per file: not one connection each) and dropped after [`IDLE`] or when the database file is
+/// another one (a cache rebuilt by a schema change).
+struct Cached {
+    db: std::path::PathBuf,
+    id: Option<u64>,
+    conn: Connection,
+    used: std::time::Instant,
+}
+
+static CACHED: parking_lot::Mutex<Option<Cached>> = parking_lot::Mutex::new(None);
+
+const IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn file_id(db: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(db).ok().map(|m| m.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db;
+        None
+    }
+}
+
+fn with_connection<T>(
+    db: &Path,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let mut slot = CACHED.lock();
+    let id = file_id(db);
+    let fresh = slot
+        .as_ref()
+        .is_some_and(|c| c.db == db && c.id == id && c.used.elapsed() < IDLE);
+    if !fresh {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        *slot = Some(Cached {
+            db: db.to_path_buf(),
+            id,
+            conn,
+            used: std::time::Instant::now(),
+        });
+    }
+    let cached = slot.as_mut().expect("just set");
+    cached.used = std::time::Instant::now();
+    let out = f(&cached.conn);
+    if out.is_err() {
+        *slot = None;
+    }
+    out
+}
+
+/// Exemptions the database could not take (it was busy or unwritable): the write goes ahead, so
+/// the content is remembered here, per process, and the feed consumes it like a stored entry. A
+/// failure to record is never a licence to stamp Writer's own write. Bounded; lost at exit, when
+/// the file's content is no longer "just written" anyway.
+static MEMORY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(String, i64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+const MEMORY_CAP: usize = 4096;
+
 /// Records that `rel` of the vault at `root` is about to hold `text`, for the stamper not to take
 /// it for an outside edit. Nothing when `text` has no stamp hash (a front matter that cannot be
 /// parsed is never a candidate either) or the vault has no index database yet (nothing watches
 /// what no index has seen). Never fails the write it precedes: a failure is logged without the
-/// path.
+/// path and the entry is kept in memory instead (`MEMORY`).
 pub fn record(root: &Path, rel: &str, text: &str) {
     let Some(hash) = crate::note_stamp::stamp_hash(text) else {
         return;
     };
     let Some(db) = db_of(root) else { return };
-    let result =
-        Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(|conn| {
-            conn.busy_timeout(std::time::Duration::from_secs(2))?;
-            insert(&conn, rel, hash, super::now_ms())
-        });
+    let result = with_connection(&db, |conn| insert(conn, rel, hash, super::now_ms()));
     if let Err(e) = result {
         log::warn!("note timestamps: could not record an exemption: {e}");
+        let mut memory = MEMORY.lock();
+        if memory.len() < MEMORY_CAP {
+            memory.insert((rel.to_string(), hash));
+        }
     }
 }
 
@@ -69,11 +133,15 @@ pub(crate) fn insert(conn: &Connection, rel: &str, hash: i64, at: i64) -> rusqli
     Ok(())
 }
 
-/// Consumes the entry `(rel, hash)`: `true` when there was one (the change is Writer's own).
-pub(crate) fn take(conn: &Connection, rel: &str, hash: i64) -> rusqlite::Result<bool> {
+/// Consumes the entry `(rel, hash)` made no more than [`MAX_AGE_MS`] before `now`: `true` when
+/// there was one (the change is Writer's own). An older entry is not consumed, it is pruned.
+pub(crate) fn take(conn: &Connection, rel: &str, hash: i64, now: i64) -> rusqlite::Result<bool> {
+    if MEMORY.lock().remove(&(rel.to_string(), hash)) {
+        return Ok(true);
+    }
     let n = conn
-        .prepare_cached("DELETE FROM stamp_exempt WHERE path = ?1 AND hash = ?2")?
-        .execute(params![rel, hash])?;
+        .prepare_cached("DELETE FROM stamp_exempt WHERE path = ?1 AND hash = ?2 AND at >= ?3")?
+        .execute(params![rel, hash, now - MAX_AGE_MS])?;
     Ok(n > 0)
 }
 
@@ -83,4 +151,37 @@ pub(crate) fn prune(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
         "DELETE FROM stamp_exempt WHERE at < ?1",
         params![now - MAX_AGE_MS],
     )
+}
+
+/// Test helpers for the writers of Writer's own changes (sync, merge, history): a recording
+/// database of a temp dir, and what it holds.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A database with only the exemption table, this thread's recordings routed to it.
+    pub(crate) fn recording_db(dir: &Path) -> std::path::PathBuf {
+        let db = dir.join("exempt.sqlite");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE stamp_exempt(path TEXT NOT NULL, hash INTEGER NOT NULL, at INTEGER NOT NULL, \
+                 PRIMARY KEY(path, hash)) WITHOUT ROWID",
+            )
+            .unwrap();
+        use_test_db(Some(db.clone()));
+        db
+    }
+
+    /// The paths recorded in `db`.
+    pub(crate) fn recorded(db: &Path) -> Vec<String> {
+        let conn = Connection::open(db).unwrap();
+        let mut q = conn
+            .prepare("SELECT path FROM stamp_exempt ORDER BY path")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
 }

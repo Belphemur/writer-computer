@@ -38,6 +38,27 @@ pub enum Vouched {
     Absent,
 }
 
+/// Does the file at `rel` hold exactly what HEAD holds for it? A checkout, a fast-forward pull, a
+/// `reset --hard` or a `stash pop` run outside Writer rewrites notes to a version the repository
+/// already has: that is not an edit, and nothing stamps it (`note_stamp::stamper`). `false` when
+/// the history cannot vouch (no repository or commit, a conversion between blob and file, a file
+/// too large), so an edit is never mistaken for a checkout.
+pub fn matches_head(root: &Path, rel: &str) -> bool {
+    let Ok(Some(repo)) = Repo::open(root) else {
+        return false;
+    };
+    let Some(head) = repo.head_id_string() else {
+        return false;
+    };
+    let Ok(disk) = std::fs::read(root.join(rel)) else {
+        return false;
+    };
+    matches!(
+        repo.baselines_at(&head, &[rel], disk.len() as u64).pop(),
+        Some(BaselineAt::Bytes(b)) if b == disk
+    )
+}
+
 /// Notes the turn start of the vault at `root`, after the caller committed the user's edits (and
 /// while it holds the repository's write lock, so nothing moves under it). `lfs` is what that
 /// commit ran under. `None` when the history cannot vouch for anything: not a repository of its

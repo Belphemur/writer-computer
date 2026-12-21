@@ -231,7 +231,7 @@ pub fn feed(
 /// The vault's note-timestamps switch was written in window `label`: forget the cached answer and
 /// have the window's index recompute `files.updated_at` now (`Shared::sync_kept`; the other
 /// windows' indexes do it before their next job). Nothing is written to any note.
-pub fn stamp_switch_changed(app: &tauri::AppHandle, label: &str) {
+pub fn stamp_switch_changed<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     let Some(registry) = app.try_state::<IndexRegistry>() else {
         return;
     };

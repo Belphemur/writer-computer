@@ -1677,6 +1677,21 @@ describe("Writer's own timestamps", () => {
     }
   });
 
+  it("leaves the keys editable in a note Rust never stamps, whatever the switch says", async () => {
+    useWorkspaceStore.setState({ root: "/vault" });
+    for (const path of ["/vault/Projects/P/.claude/agents/a.md", "/vault/Drawing.excalidraw.md"]) {
+      useEditorStore.setState({
+        openFiles: new Map([[path, { path, frontmatter: FM, content: "" } as never]]),
+      });
+      await act(async () => {
+        root.render(<PropertiesPanel filePath={path} />);
+      });
+      const li = nameInput("updated_at")?.closest("li");
+      expect(li, path).toBeTruthy();
+      expect(li!.querySelector('input[aria-label="updated_at value"]'), path).not.toBeNull();
+    }
+  });
+
   it("shows both keys as read-only local dates: no editor, no rename, no remove", async () => {
     await mountAndLoad(FM);
     for (const [key, stored] of [

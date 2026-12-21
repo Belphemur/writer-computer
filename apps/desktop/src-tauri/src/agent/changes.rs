@@ -887,11 +887,14 @@ impl ChangeStore {
                 .filter(|e| matches!(e.status, ChangeStatus::Added | ChangeStatus::Modified))
             {
                 let f = &mut turn.files[e.main];
+                // the text the turn found; or, when the history of the file is lost (a shell command
+                // with no baseline, a pre-image that raced its tool), only that the turn changed it
                 let pre = match &f.pre {
-                    Snap::Text(t) => t.clone(),
-                    _ => continue,
+                    Snap::Text(t) => vault_ops::TurnPre::Text(t.clone()),
+                    Snap::Unknown(_) => vault_ops::TurnPre::Changed,
+                    Snap::Opaque(_) => continue,
                 };
-                if !vault_ops::stamp_turn_note(&turn.root, &f.rel, &f.abs, pre.as_deref()) {
+                if !vault_ops::stamp_turn_note(&turn.root, &f.rel, &f.abs, &pre) {
                     continue;
                 }
                 let was = f.end.bytes();

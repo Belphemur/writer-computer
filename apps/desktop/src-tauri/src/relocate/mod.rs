@@ -406,6 +406,8 @@ fn apply_with(
         changed,
         moved,
     };
+    // The stamper cannot rename its text over a staged file or a restored one while this runs.
+    let _held = vault_ops::hold_note_writes(&plan.root);
     // 1. Verify: a referrer edited since planning would be overwritten.
     for e in &plan.edits {
         let abs = actual_abs(plan, &e.rel);

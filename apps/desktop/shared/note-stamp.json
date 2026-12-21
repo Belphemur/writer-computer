@@ -1,5 +1,5 @@
 {
-  "comment": "The two front matter properties Writer owns on every note (SPECs/note-timestamps-spec.md). Shared by src-tauri/src/note_stamp.rs (KEYS) and src/lib/note-timestamps.ts (STAMP_KEYS); both tests read this file. legacyDateFits pins the one rule that a stamp key's date without a time fits the Datetime type (a type mismatch is not raised for it) and no other key's does: Rust property_types::fits_value reads kind (the index value type), TS rowFitsType parses value; each case is a key, a value, its kind and whether it fits the datetime type. setting is the vault switch's key (Rust note_stamp::SETTING_KEY). ownedRows pins which rows are Writer's dates (lib/note-timestamps.ts isStampRow): the key matches exactly and the value is a stored date; the panel shows them read-only only while the vault keeps them (isOwnedRow, the same switch as Rust's refusal). Which notes carry the keys is note_stamp::eligible, Rust only.",
+  "comment": "The two front matter properties Writer owns on every note (SPECs/note-timestamps-spec.md). Shared by src-tauri/src/note_stamp.rs (KEYS) and src/lib/note-timestamps.ts (STAMP_KEYS); both tests read this file. legacyDateFits pins the one rule that a stamp key's date without a time fits the Datetime type (a type mismatch is not raised for it) and no other key's does: Rust property_types::fits_value reads kind (the index value type), TS rowFitsType parses value; each case is a key, a value, its kind and whether it fits the datetime type. setting is the vault switch's key (Rust note_stamp::SETTING_KEY). ownedRows pins which rows are Writer's dates (lib/note-timestamps.ts isStampRow): the key matches exactly and the value is a stored date; the panel shows them read-only only while the vault keeps them (isOwnedRow, the same switch as Rust's refusal). Which notes carry the keys is note_stamp::eligible, Rust only. toolFolders, memoryDir and chatsDir are the folders eligible() skips at any depth (Rust TOOL_FOLDERS, agent::memory::VAULT_MEMORY_REL, code_files::VAULT_CHATS_DIR), eligibility the vectors both sides test (Rust note_stamp::eligible, TS isEligibleNote), stampOnly the before/after pairs both sides read (Rust stamp_hash equality, TS isStampOnlyChange).",
   "keys": ["created_at", "updated_at"],
   "setting": "workspace.note-timestamps",
   "legacyDateFits": [
@@ -92,6 +92,122 @@
       "key": "due",
       "value": "2026-12-18T19:42:07Z",
       "owned": false
+    }
+  ],
+  "toolFolders": [".agents", ".claude", ".obsidian", ".git", ".writer"],
+  "memoryDir": ".writer/memory",
+  "chatsDir": ".writer/chats",
+  "eligibility": [
+    {
+      "path": "Notes/a.md",
+      "eligible": true
+    },
+    {
+      "path": "a.MD",
+      "eligible": true
+    },
+    {
+      "path": "Notes/x.excalidraw.md",
+      "eligible": false
+    },
+    {
+      "path": "a.base",
+      "eligible": false
+    },
+    {
+      "path": ".md",
+      "eligible": false
+    },
+    {
+      "path": "Notes/.md",
+      "eligible": false
+    },
+    {
+      "path": ".agents/skills/s/SKILL.md",
+      "eligible": false
+    },
+    {
+      "path": "Projects/P/.claude/agents/a.md",
+      "eligible": false
+    },
+    {
+      "path": "Projects/P/.agents/skills/s/SKILL.md",
+      "eligible": false
+    },
+    {
+      "path": "Notes/.obsidian/x.md",
+      "eligible": false
+    },
+    {
+      "path": ".writer/notes.md",
+      "eligible": false
+    },
+    {
+      "path": ".writer/memory/user.md",
+      "eligible": true
+    },
+    {
+      "path": ".writer/chats/c.md",
+      "eligible": true
+    },
+    {
+      "path": ".claude/.writer/chats/c.md",
+      "eligible": false
+    },
+    {
+      "path": "Projects/P/.chats/c.md",
+      "eligible": true
+    },
+    {
+      "path": "Archive/.git/x.md",
+      "eligible": false
+    }
+  ],
+  "stampOnly": [
+    {
+      "before": "---\ntitle: T\n---\nBody\n",
+      "after": "---\ntitle: T\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n",
+      "stampOnly": true
+    },
+    {
+      "before": "---\ntitle: T\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n",
+      "after": "---\ntitle: T\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n",
+      "stampOnly": true
+    },
+    {
+      "before": "---\r\ntitle: T\r\n---\r\nBody\r\n",
+      "after": "---\r\ntitle: T\r\nupdated_at: 2026-12-18T19:42:07Z\r\n---\r\nBody\r\n",
+      "stampOnly": true
+    },
+    {
+      "before": "﻿---\ntitle: T\n---\nBody\n",
+      "after": "﻿---\ntitle: T\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n",
+      "stampOnly": true
+    },
+    {
+      "before": "Body\n",
+      "after": "---\ncreated_at: 2026-12-18T19:42:07Z\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n",
+      "stampOnly": true
+    },
+    {
+      "before": "---\ntitle: T\n---\nBody\n",
+      "after": "---\ntitle: T\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody, edited\n",
+      "stampOnly": false
+    },
+    {
+      "before": "---\r\ntitle: T\r\n---\r\nBody\r\n",
+      "after": "---\r\ntitle: T\r\nupdated_at: 2026-12-18T19:42:07Z\r\n---\r\nBody, edited\r\n",
+      "stampOnly": false
+    },
+    {
+      "before": "---\ntitle: T\n---\nBody\n",
+      "after": "---\ntitle: U\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n",
+      "stampOnly": false
+    },
+    {
+      "before": "---\ntitle: T\n---\nBody\n",
+      "after": "---\ntitle: T\n---\nBody\n",
+      "stampOnly": false
     }
   ]
 }

@@ -191,19 +191,16 @@ impl Shared {
     /// mtime, so a scan alone would never refresh them: the raw instant is in `files.stamp_at`,
     /// so this reads no file and writes none. Runs on the writer thread before each job.
     fn sync_kept(&self, conn: &Connection) {
-        let kept = crate::note_stamp::keeps(&self.root);
+        // no stamper in this process and the switch on: the app's answer stands (`index_kept`)
+        let Some(kept) = crate::note_stamp::index_kept(&self.root) else {
+            return;
+        };
         let want = if kept { "1" } else { "0" };
-        match schema::meta(conn, "stamps_kept") {
+        let first = match schema::meta(conn, "stamps_kept") {
             Ok(Some(v)) if v == want => return,
-            // a database just built: its rows are computed under the switch as it is now
-            Ok(None) => {
-                if let Err(e) = schema::set_meta(conn, "stamps_kept", want) {
-                    log::warn!("vault index: could not record the note times' switch: {e}");
-                }
-                return;
-            }
-            _ => {}
-        }
+            Ok(None) => true,
+            _ => false,
+        };
         let done = conn
             .execute(
                 "UPDATE files SET updated_at = CASE WHEN ?1 AND stamp_at IS NOT NULL \
@@ -212,6 +209,8 @@ impl Shared {
             )
             .and_then(|_| schema::set_meta(conn, "stamps_kept", want));
         match done {
+            // a database just built: nobody has seen its rows yet
+            Ok(()) if first => {}
             Ok(()) => {
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 notify(self, Vec::new(), true);

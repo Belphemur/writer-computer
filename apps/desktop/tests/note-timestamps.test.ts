@@ -3,6 +3,7 @@ import stamp from "@shared/note-stamp.json";
 import type { PropertyRow } from "../src/lib/frontmatter-properties";
 import {
   adoptStamp,
+  isEligibleNote,
   isOwnedRow,
   isStampOnlyChange,
   isStampRow,
@@ -99,9 +100,19 @@ describe("a change of the two keys only", () => {
     );
     expect(isStampOnlyChange(base, base.replace("title: T", "title: U"))).toBe(false);
     expect(isStampOnlyChange(base, base.replace("Body", "More"))).toBe(false);
-    // the same text is no change; a note the web does not split is compared whole
+    // the same text is no change
     expect(isStampOnlyChange(base, base)).toBe(false);
-    const crlf = "---\r\nupdated_at: 2026-12-10T09:00:00Z\r\n---\r\nBody\r\n";
-    expect(isStampOnlyChange(crlf, crlf.replace("2026-12-10", "2026-12-18"))).toBe(false);
+  });
+
+  // the pairs Rust's `stamp_hash` is tested against (`note_stamp::tests`): LF, CRLF, a BOM, no
+  // front matter, a block the stamp creates, a body or another key changed beside it
+  test.each(stamp.stampOnly)("reads $before -> $after as stampOnly=$stampOnly", (v) => {
+    expect(isStampOnlyChange(v.before, v.after)).toBe(v.stampOnly);
+  });
+});
+
+describe("which notes carry the keys", () => {
+  test.each(stamp.eligibility)("$path: $eligible", (v) => {
+    expect(isEligibleNote(v.path)).toBe(v.eligible);
   });
 });

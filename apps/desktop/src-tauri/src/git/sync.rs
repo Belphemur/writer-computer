@@ -1321,3 +1321,35 @@ fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error
 #[cfg(test)]
 #[path = "sync_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod exempt_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_a_sync_writes_leaves_an_exemption_so_it_is_never_stamped_as_an_outside_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".writer")).unwrap();
+        std::fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        crate::note_stamp::forget_switch(&root);
+        let db = crate::index::exempt::testing::recording_db(dir.path());
+        let at = place(&root, "Notes/Remote.md").unwrap();
+        put_file(
+            &root,
+            &at,
+            b"---\ntitle: R\n---\nFrom the other device\n",
+            Mode::Blob,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::index::exempt::testing::recorded(&db),
+            vec!["Notes/Remote.md".to_string()]
+        );
+        crate::index::exempt::use_test_db(None);
+    }
+}

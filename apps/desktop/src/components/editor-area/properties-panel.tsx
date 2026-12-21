@@ -75,7 +75,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   const [adding, setAdding] = useState(false);
   const bodyId = useId();
   const typeInfo = usePropertyTypesStore((s) => s.byKey);
-  const kept = useNoteTimestampsKept();
+  const kept = useNoteTimestampsKept(filePath);
   const loadTypes = usePropertyTypesStore((s) => s.load);
   const setType = usePropertyTypesStore((s) => s.setType);
   const setPinned = usePropertyTypesStore((s) => s.setPinned);
@@ -96,6 +96,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   };
 
   const actions: PropertyActions = {
+    keepsStamps: kept,
     path: [],
     nested: {
       set: (path, value) => apply(setNested(frontmatter, path, value)),

@@ -9,7 +9,6 @@ import { RelationshipsField } from "./relationships-field";
 import { UrlField } from "./url-field";
 import { isUrlRow } from "@/lib/url-property";
 import { isOwnedRow } from "@/lib/note-timestamps";
-import { useNoteTimestampsKept } from "@/hooks/use-note-timestamps-kept";
 import { formatStoredDate } from "@/lib/stored-date";
 import { useDateFormat } from "@/hooks/use-date-format";
 import { PropertyEnumSelect } from "./enum-select";
@@ -29,6 +28,8 @@ export interface NestedActions {
  *  keys of an object property the same shape is scoped to the map (`scopeActions`): `key` is then
  *  the key inside it and `path` the names above it. */
 export interface PropertyActions {
+  /** Writer keeps the two timestamp keys in this note (`useNoteTimestampsKept`). */
+  keepsStamps: boolean;
   /** The property names above the rows these actions edit (empty for top-level rows). */
   path: readonly string[];
   nested: NestedActions;
@@ -290,6 +291,7 @@ function scopeActions(actions: PropertyActions, row: PropertyRow): PropertyActio
   const items = (key: string) => row.entries.find((e) => e.key === key)?.items ?? [];
   const { nested } = actions;
   return {
+    keepsStamps: actions.keepsStamps,
     path,
     nested,
     setValue: (key, value) => nested.set(at(key), value),
@@ -449,8 +451,9 @@ function PropertyField({
   type,
   afterChips,
 }: FieldProps & { type?: PropertyType; afterChips?: ReactNode }) {
-  const kept = useNoteTimestampsKept();
-  if (actions.path.length === 0 && isOwnedRow(row, kept)) return <StampField row={row} />;
+  if (actions.path.length === 0 && isOwnedRow(row, actions.keepsStamps)) {
+    return <StampField row={row} />;
+  }
   if (
     type === "relationships" &&
     (row.kind === "link" || row.kind === "empty" || (row.kind === "list" && row.editable))

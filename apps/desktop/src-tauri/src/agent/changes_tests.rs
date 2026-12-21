@@ -1717,3 +1717,31 @@ fn a_rename_a_turn_made_is_not_an_edit_and_a_vault_that_does_not_keep_the_keys_i
     finish(&store).unwrap();
     assert_eq!(std::fs::read_to_string(off.join("a.md")).unwrap(), by_agent);
 }
+
+#[test]
+fn a_note_a_shell_command_changed_with_no_baseline_is_stamped_too_keeping_created_at() {
+    let (_d, root) = vault();
+    keep(&root);
+    let store = ChangeStore::default();
+    let t = Instant::now();
+    std::fs::write(root.join("n.md"), FOUND).unwrap();
+    bash_in(&store, &root);
+    store.command_started(CHAT, "b1", None, t);
+    std::fs::write(root.join("n.md"), FOUND.replace("Body", "Body, by sed")).unwrap();
+    assert!(seen(
+        &store,
+        CHAT,
+        &root,
+        &["n.md"],
+        t + Duration::from_millis(400)
+    ));
+    store.command_finished(CHAT, "b1", t + Duration::from_millis(500));
+    let s = finish(&store).unwrap();
+    assert_eq!(file(&s, "n.md").origin, ChangeOrigin::Command);
+    let text = std::fs::read_to_string(root.join("n.md")).unwrap();
+    assert!(text.contains("Body, by sed") && text.contains("created_at: 2026-12-01T10:00:00Z"));
+    assert!(
+        !text.contains("2026-12-10T09:00:00Z"),
+        "updated_at moved: {text}"
+    );
+}

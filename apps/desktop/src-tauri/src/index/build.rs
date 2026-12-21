@@ -52,10 +52,6 @@ pub(crate) struct ExistingRow {
     kind: String,
     /// The file's text was indexed: a content gate that opens or closes re-indexes it too.
     text_indexed: bool,
-    /// What the row held of the note's stamp (`files.stamp_hash`, `files.stamp_at`): the old side
-    /// of the stamper's candidate rule.
-    stamp_hash: Option<i64>,
-    stamp_at: Option<i64>,
 }
 
 /// What one pass over files knows besides the files: the listing policy, the zone a zone-less
@@ -75,7 +71,7 @@ impl Pass {
         Pass {
             policy: shared.policy(),
             zone: shared.zone(),
-            kept: note_stamp::keeps(&shared.root),
+            kept: note_stamp::index_kept(&shared.root).unwrap_or(false),
             track,
         }
     }
@@ -345,28 +341,40 @@ fn process_file(
     let facts = note_stamp::facts(rel, &text, zone);
     let candidate = pass
         .track
-        .then(|| candidate_of(rel, existing, &facts))
+        .then(|| observed(rel, &facts, mtime, size))
         .flatten();
     record(Content::Parsed(Box::new(note), hash), facts, candidate)
 }
 
+/// What the feed saw of a note the stamper could look at: its `stamp_hash` and `updated_at`
+/// property now, and the file's mtime and size. Whether it is a candidate is decided in the write
+/// transaction against the row stored there ([`candidate_of`]), never against the row loaded
+/// before it: two windows on one vault each feed the same database.
+fn observed(
+    rel: &str,
+    now: &note_stamp::Facts,
+    mtime: i64,
+    size: i64,
+) -> Option<note_stamp::stamper::Candidate> {
+    note_stamp::stampable_in_background(rel).then_some(())?;
+    Some(note_stamp::stamper::Candidate {
+        rel: rel.to_string(),
+        stamp_hash: now.stamp_hash?,
+        updated_at: now.updated_at,
+        mtime_ms: mtime,
+        size: u64::try_from(size).unwrap_or(0),
+    })
+}
+
 /// The stamper's candidate rule (ADR 2026-12-18 section 5): the note's `stamp_hash` changed from a
 /// non-null old value and its `updated_at` property did not. A row with no old hash (a first
-/// build, a rebuild, a note that was not parseable) is no candidate, and neither is a note whose
-/// stamp is not Writer's to keep in the background (an agent memory file).
+/// build, a rebuild, a note that was not parseable) is no candidate.
 fn candidate_of(
-    rel: &str,
-    existing: Option<&ExistingRow>,
-    now: &note_stamp::Facts,
-) -> Option<note_stamp::stamper::Candidate> {
-    let old = existing?;
-    let (before, after) = (old.stamp_hash?, now.stamp_hash?);
-    (before != after && old.stamp_at == now.updated_at && note_stamp::stampable_in_background(rel))
-        .then(|| note_stamp::stamper::Candidate {
-            rel: rel.to_string(),
-            stamp_hash: after,
-            updated_at: now.updated_at,
-        })
+    old_hash: Option<i64>,
+    old_stamp_at: Option<i64>,
+    now: &note_stamp::stamper::Candidate,
+) -> bool {
+    old_hash.is_some_and(|before| before != now.stamp_hash) && old_stamp_at == now.updated_at
 }
 
 /// The walker over the vault under one policy snapshot, so a scan sees a single policy even when a
@@ -412,15 +420,13 @@ pub(crate) fn load_existing(
                 hash: r.get(3)?,
                 kind: r.get(4)?,
                 text_indexed: r.get(5)?,
-                stamp_hash: r.get(6)?,
-                stamp_at: r.get(7)?,
             },
         ))
     };
     match range {
         None => {
             let mut st =
-                conn.prepare("SELECT path, mtime, size, body_hash, kind, text_indexed, stamp_hash, stamp_at FROM files")?;
+                conn.prepare("SELECT path, mtime, size, body_hash, kind, text_indexed FROM files")?;
             for row in st.query_map([], map)? {
                 let (p, e) = row?;
                 out.insert(p, e);
@@ -428,7 +434,7 @@ pub(crate) fn load_existing(
         }
         Some((lo, hi)) => {
             let mut st = conn.prepare(
-                "SELECT path, mtime, size, body_hash, kind, text_indexed, stamp_hash, stamp_at FROM files WHERE path >= ?1 AND path < ?2",
+                "SELECT path, mtime, size, body_hash, kind, text_indexed FROM files WHERE path >= ?1 AND path < ?2",
             )?;
             for row in st.query_map([lo, hi], map)? {
                 let (p, e) = row?;
@@ -502,6 +508,11 @@ pub(crate) fn write_records(
     for rec in records {
         let existed = rec.existed || !written.insert(rec.path.as_str());
         conn.execute_batch("SAVEPOINT index_record")?;
+        // the row as the transaction holds it, before this record replaces it
+        let before = match &rec.candidate {
+            Some(c) => stored_stamp(conn, &c.rel),
+            None => None,
+        };
         let id = match write_record(conn, rec, existed, resolver) {
             Ok(id) => id,
             Err(e) => {
@@ -522,17 +533,27 @@ pub(crate) fn write_records(
         };
         conn.execute_batch("RELEASE index_record")?;
         report.ids.push(id);
-        if let Some(c) = &rec.candidate {
+        if let (Some(c), Some((old_hash, old_at))) = (&rec.candidate, before) {
             // a write Writer made on purpose (a sync, a restore, a link rewrite) is not an outside
-            // edit: its exemption is consumed here, where the content is first seen
-            if !report.failed.iter().any(|(p, _)| *p == rec.path)
-                && !super::exempt::take(conn, &c.rel, c.stamp_hash)?
+            // edit: its exemption is consumed here, where the content is first seen. A database
+            // error reads as "not exempt and not a candidate": the note is left alone
+            if candidate_of(old_hash, old_at, c)
+                && !report.failed.iter().any(|(p, _)| *p == rec.path)
+                && super::exempt::take(conn, &c.rel, c.stamp_hash, now_ms())
+                    .is_ok_and(|taken| !taken)
             {
                 report.candidates.push(c.clone());
             }
         }
     }
     Ok(report)
+}
+
+/// `(stamp_hash, stamp_at)` of the stored row of `rel`; `None` when there is none yet.
+fn stored_stamp(conn: &Connection, rel: &str) -> Option<(Option<i64>, Option<i64>)> {
+    conn.prepare_cached("SELECT stamp_hash, stamp_at FROM files WHERE path = ?1")
+        .and_then(|mut q| q.query_row([rel], |r| Ok((r.get(0)?, r.get(1)?))))
+        .ok()
 }
 
 fn write_record(
@@ -1010,7 +1031,7 @@ pub(crate) fn scan(
     }
     super::schema::set_meta(&tx, "built_at", &now_ms().to_string())?;
     // an entry nothing consumed in a day is dropped (`index::exempt`)
-    super::exempt::prune(&tx, now_ms())?;
+    super::exempt::prune(&tx, now_ms()).ok();
     tx.commit()?;
     note_stamp::stamper::deliver(&shared.root, candidates, now_ms());
 
@@ -1034,6 +1055,29 @@ fn push_failures(stats: &mut ScanStats, failed: Vec<(String, String)>) {
 
 pub(crate) fn now_ms() -> i64 {
     ms(Ok(std::time::SystemTime::now())).unwrap_or(0)
+}
+
+/// Tests: what runs on the writer thread of the index of a vault between the read of the old rows and
+/// the write transaction of `index_paths`, to land another window's write there.
+#[cfg(test)]
+pub(crate) type Hook = Box<dyn FnMut() + Send>;
+
+#[cfg(test)]
+pub(crate) static BEFORE_WRITE: parking_lot::Mutex<Vec<(PathBuf, Hook)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn run_before_write_hook(root: &Path) {
+    let hook = {
+        let mut hooks = BEFORE_WRITE.lock();
+        hooks
+            .iter()
+            .position(|(r, _)| r == root)
+            .map(|i| hooks.remove(i).1)
+    };
+    if let Some(mut f) = hook {
+        f();
+    }
 }
 
 /// Re-index specific absolute paths (watcher feed, tests). Files are re-read
@@ -1147,6 +1191,8 @@ pub(crate) fn index_paths(
     for r in records.iter().filter(|r| !r.existed) {
         paths.insert(r.path.clone());
     }
+    #[cfg(test)]
+    run_before_write_hook(&shared.root);
     let tx = conn.transaction()?;
     super::fts::delete_files(&tx, &removed)?;
     // Per-note failures are isolated, logged and marked inside `write_records`.
@@ -1165,6 +1211,8 @@ pub(crate) fn index_paths(
             ),
         )?;
     }
+    // an old exemption nothing consumed goes with the next batch, not only a full scan
+    super::exempt::prune(&tx, now_ms()).ok();
     tx.commit()?;
     note_stamp::stamper::deliver(&shared.root, report.candidates, now_ms());
 

@@ -274,7 +274,9 @@ impl V {
         self.write(".writer/config", KEEP);
         crate::note_stamp::forget_switch(&self.root());
         exempt::use_test_db(Some(index_db_path(self.data.path(), &self.root())));
-        stamper::register(&self.root())
+        let s = stamper::register(&self.root());
+        s.set_live(true);
+        s
     }
 
     fn feed(&self, index: &Index, rel: &str) {
@@ -331,11 +333,19 @@ fn an_outside_edit_is_stamped_once_after_the_quiet_period_with_the_files_mtime()
         .modified())
     .unwrap();
     // not before the quiet period, and not at all while the gate says wait
-    let early = stamper.poll(&v.root(), now_ms(), Some(Zone::UTC), Gate::Go);
+    let early = stamper.poll(&v.root(), now_ms(), Some(Zone::UTC), Gate::Go, &|_| true);
     assert_eq!((early.stamped, early.waiting), (0, 1));
-    let waiting = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Wait);
+    let waiting = stamper.poll(
+        &v.root(),
+        after_quiet(),
+        Some(Zone::UTC),
+        Gate::Wait,
+        &|_| true,
+    );
     assert_eq!((waiting.stamped, waiting.waiting), (0, 1));
-    let done = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go);
+    let done = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+        true
+    });
     assert_eq!(done.stamped, 1);
     assert_eq!(
         v.text("a.md"),
@@ -347,7 +357,9 @@ fn an_outside_edit_is_stamped_once_after_the_quiet_period_with_the_files_mtime()
     // once: nothing is left, and the stamp's own write is no new candidate (no loop)
     assert_eq!(
         stamper
-            .poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go)
+            .poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+                true
+            })
             .stamped,
         0
     );
@@ -366,7 +378,9 @@ fn a_new_event_restarts_the_quiet_period_and_a_note_changed_since_is_left_alone(
     // a second edit the feed has not seen yet: the observed note is no longer the note
     let second = LEGACY.replace("Body", "Two");
     v.write("a.md", &second);
-    let polled = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go);
+    let polled = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+        true
+    });
     assert_eq!((polled.stamped, polled.dropped), (0, 1));
     assert_eq!(v.text("a.md"), second, "no text was altered");
     // its own event brings the new candidate
@@ -374,7 +388,9 @@ fn a_new_event_restarts_the_quiet_period_and_a_note_changed_since_is_left_alone(
     assert_eq!(stamper.len(), 1);
     assert_eq!(
         stamper
-            .poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go)
+            .poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+                true
+            })
             .stamped,
         1
     );
@@ -428,10 +444,18 @@ fn a_vault_that_does_not_keep_the_keys_or_has_no_stamper_follows_no_candidate() 
             rel: "a.md".into(),
             stamp_hash: 1,
             updated_at: None,
+            mtime_ms: 0,
+            size: 0,
         }],
         0,
     );
-    let off = stamper.poll(&w.root(), after_quiet(), Some(Zone::UTC), Gate::Off);
+    let off = stamper.poll(
+        &w.root(),
+        after_quiet(),
+        Some(Zone::UTC),
+        Gate::Off,
+        &|_| true,
+    );
     assert_eq!((off.stamped, off.dropped), (0, 1));
     assert!(stamper.is_empty());
 }
@@ -568,7 +592,9 @@ fn turning_the_switch_on_or_off_recomputes_the_index_and_writes_no_note() {
     let again = v.index(Some(Zone::UTC));
     again.refresh_blocking().unwrap();
     assert!(stamper.is_empty());
-    let polled = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go);
+    let polled = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+        true
+    });
     assert_eq!(polled, stamper::Polled::default());
     for ((rel, text), (was, mtime)) in notes.iter().zip(&before) {
         assert_eq!(&v.text(rel), text);
@@ -579,4 +605,232 @@ fn turning_the_switch_on_or_off_recomputes_the_index_and_writes_no_note() {
             .unwrap();
         assert_eq!(&now, mtime, "{rel} was rewritten");
     }
+}
+
+// ---- phase 4 review fixes ------------------------------------------------------------------------
+
+/// Mechanically rewrites `a.md` (a link rewrite's way: the exemption is recorded first).
+fn mechanical(v: &V, rel: &str, text: &str) {
+    crate::vault_ops::write_note(&v.root(), rel, text, crate::vault_ops::Origin::Mechanical)
+        .unwrap();
+}
+
+#[test]
+fn two_windows_on_one_vault_stamp_a_mechanical_write_never() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let one = v.index(Some(Zone::UTC));
+    let two = v.index(Some(Zone::UTC));
+    mechanical(&v, "a.md", &LEGACY.replace("Body", "Relinked"));
+    // the second window has read the old row when the first one writes and takes the exemption
+    let first = Arc::new(one);
+    let (hook_first, root) = (Arc::clone(&first), v.root());
+    build::BEFORE_WRITE.lock().push((
+        v.vault.path().to_path_buf(),
+        Box::new(move || {
+            hook_first
+                .index_paths_blocking(vec![root.join("a.md")])
+                .unwrap();
+        }),
+    ));
+    v.feed(&two, "a.md");
+    assert!(
+        stamper.is_empty(),
+        "the exemption was consumed by one window, the other saw it"
+    );
+    assert_eq!(v.text("a.md"), LEGACY.replace("Body", "Relinked"));
+}
+
+#[test]
+fn an_exemption_older_than_a_day_is_not_consumed_and_the_next_batch_prunes_it() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    let relinked = LEGACY.replace("Body", "Relinked");
+    mechanical(&v, "a.md", &relinked);
+    let hash = crate::note_stamp::stamp_hash(&relinked).unwrap();
+    // the entry is two days old
+    rusqlite::Connection::open(index_db_path(v.data.path(), &v.root()))
+        .unwrap()
+        .execute("UPDATE stamp_exempt SET at = ?1", [now_ms() - 2 * DAY])
+        .unwrap();
+    v.feed(&index, "a.md");
+    assert_eq!(
+        stamper.len(),
+        1,
+        "an old entry accounts for nothing: an outside edit"
+    );
+    assert_eq!(v.exemptions(&index), 0, "and the batch pruned it");
+    let _ = hash;
+}
+
+#[test]
+fn a_database_that_cannot_record_or_take_never_turns_a_write_into_a_stamp_or_stops_the_batch() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    v.write("b.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    rusqlite::Connection::open(index_db_path(v.data.path(), &v.root()))
+        .unwrap()
+        .execute_batch("DROP TABLE stamp_exempt")
+        .unwrap();
+    // recording fails: Writer's own write is remembered in memory and consumed by the feed
+    mechanical(&v, "a.md", &LEGACY.replace("Body", "Synced"));
+    // an outside edit while taking fails too: not exempt and not a candidate, and the batch goes on
+    v.write("b.md", &LEGACY.replace("Body", "Elsewhere"));
+    v.feed(&index, "a.md");
+    v.feed(&index, "b.md");
+    assert!(stamper.is_empty());
+    assert!(
+        index
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+            >= 2
+    );
+}
+
+#[test]
+fn the_index_reads_the_property_only_while_outside_edits_are_stamped() {
+    let v = V::new();
+    v.write("a.md", "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n");
+    let stamper = v.kept();
+    stamper.set_live(false);
+    let index = v.index(Some(Zone::UTC));
+    let (_, mtime, _, updated, _) = row(&index, "a.md");
+    assert_eq!(
+        updated, mtime,
+        "switch on, git not live: a note edited elsewhere must not sink"
+    );
+    stamper.set_live(true);
+    index.refresh_stamp_switch().unwrap();
+    index.refresh_blocking().unwrap();
+    assert_eq!(row(&index, "a.md").3, utc("2026-12-18T19:42:07Z"));
+    stamper.set_live(false);
+    index.refresh_stamp_switch().unwrap();
+    index.refresh_blocking().unwrap();
+    assert_eq!(row(&index, "a.md").3, mtime);
+}
+
+#[test]
+fn a_note_edited_while_writer_was_closed_is_a_candidate_of_the_first_scan_after_the_stamper_exists()
+{
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let first = v.index(Some(Zone::UTC));
+    drop(first);
+    v.write("a.md", &LEGACY.replace("Body", "Edited while closed"));
+    // the stamper is registered when the window opens, before the scan (ADR section 5)
+    let again = v.index(Some(Zone::UTC));
+    again.refresh_blocking().unwrap();
+    assert_eq!(stamper.len(), 1);
+    // a vault with no stamper at the time of the scan hands nothing over
+    let w = V::new();
+    w.write("a.md", LEGACY);
+    w.write(".writer/config", KEEP);
+    crate::note_stamp::forget_switch(&w.root());
+    drop(w.index(Some(Zone::UTC)));
+    w.write("a.md", &LEGACY.replace("Body", "Edited while closed"));
+    let late = w.index(Some(Zone::UTC));
+    late.refresh_blocking().unwrap();
+    assert!(stamper::of(&w.root()).is_none());
+}
+
+#[test]
+fn the_git_feature_opens_before_the_index_scan_of_a_window() {
+    let src = include_str!("../commands/workspace.rs");
+    let open = src.find("on_workspace_open(").expect("the feature hook");
+    let scan = src
+        .find("ensure_index_with(&handle")
+        .expect("the index open");
+    assert!(open < scan, "register the stamper before the first scan");
+}
+
+#[test]
+fn a_file_still_being_written_waits_a_new_quiet_period() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    v.write("a.md", &LEGACY.replace("Body", "Part one"));
+    v.feed(&index, "a.md");
+    // the same bytes, a later mtime: a program still at work on the file, not stamped yet
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    fs::File::options()
+        .write(true)
+        .open(v.vault.path().join("a.md"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let t = after_quiet();
+    let p = stamper.poll(&v.root(), t, Some(Zone::UTC), Gate::Go, &|_| true);
+    assert_eq!((p.stamped, p.waiting), (0, 1), "moving: waits");
+    // not stamped a second later either (a new quiet period), then stamped
+    let p = stamper.poll(&v.root(), t + 1_000, Some(Zone::UTC), Gate::Go, &|_| true);
+    assert_eq!(p.stamped, 0);
+    let p = stamper.poll(&v.root(), t + QUIET_MS, Some(Zone::UTC), Gate::Go, &|_| {
+        true
+    });
+    assert_eq!(p.stamped, 1);
+}
+
+#[test]
+fn a_note_is_not_stamped_again_within_the_backoff_but_stamped_after_it() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    let mut now = 0;
+    for round in 0..3 {
+        v.write("a.md", &LEGACY.replace("Body", &format!("Edit {round}")));
+        v.feed(&index, "a.md");
+        if round == 0 {
+            now = after_quiet();
+            let p = stamper.poll(&v.root(), now, Some(Zone::UTC), Gate::Go, &|_| true);
+            assert_eq!(p.stamped, 1);
+            continue;
+        }
+        // a tool that rewrites the file after each stamp: deferred, not dropped
+        now += QUIET_MS * 2;
+        let p = stamper.poll(&v.root(), now, Some(Zone::UTC), Gate::Go, &|_| true);
+        assert_eq!((p.stamped, p.waiting), (0, 1), "round {round}");
+    }
+    let p = stamper.poll(
+        &v.root(),
+        now + stamper::BACKOFF_MS,
+        Some(Zone::UTC),
+        Gate::Go,
+        &|_| true,
+    );
+    assert_eq!(p.stamped, 1, "after the interval the edit is stamped");
+}
+
+#[test]
+fn an_exemption_the_database_refused_is_remembered_so_the_write_is_still_not_stamped() {
+    let v = V::new();
+    v.write("a.md", LEGACY);
+    let stamper = v.kept();
+    let index = v.index(Some(Zone::UTC));
+    // recording fails (a busy or unwritable database); taking would still work
+    rusqlite::Connection::open(index_db_path(v.data.path(), &v.root()))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_record BEFORE INSERT ON stamp_exempt \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    mechanical(&v, "a.md", &LEGACY.replace("Body", "Synced"));
+    assert_eq!(v.exemptions(&index), 0, "nothing was stored");
+    v.feed(&index, "a.md");
+    assert!(
+        stamper.is_empty(),
+        "Writer's own write is not an outside edit"
+    );
+    // an edit of other content is still one
+    v.write("a.md", &LEGACY.replace("Body", "Elsewhere"));
+    v.feed(&index, "a.md");
+    assert_eq!(stamper.len(), 1);
 }

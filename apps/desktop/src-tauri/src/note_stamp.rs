@@ -115,6 +115,19 @@ pub fn keeps(root: &Path) -> bool {
     kept
 }
 
+/// Does the vault's index read `updated_at` from the note's property (`index_updated_at`)? Only
+/// where Writer keeps it current for every kind of change: the switch is on AND outside edits are
+/// being stamped now (a stamper exists and Writer's git is live in the vault, `stamper::Stamper::set_live`),
+/// else a note edited by another program would sink in recents behind its old stamp. `None`: this
+/// process has no stamper (the `writer` CLI, a vault whose git feature is off) and the switch is on, so
+/// it cannot tell and leaves the stored answer to the app (`index::Shared::sync_kept`).
+pub fn index_kept(root: &Path) -> Option<bool> {
+    if !keeps(root) {
+        return Some(false);
+    }
+    stamper::of(root).map(|s| s.is_live())
+}
+
 static SWITCH_CACHE: parking_lot::Mutex<BTreeMap<PathBuf, SwitchEntry>> =
     parking_lot::Mutex::new(BTreeMap::new());
 
@@ -867,6 +880,41 @@ mod tests {
             .collect();
         assert_eq!(keys, KEYS);
         assert!(is_stamp_key(CREATED_AT) && is_stamp_key(UPDATED_AT) && !is_stamp_key("updated"));
+    }
+
+    fn shared() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../shared/note-stamp.json")).unwrap()
+    }
+
+    #[test]
+    fn the_eligibility_vectors_and_the_folders_are_the_ones_the_web_side_reads() {
+        let shared = shared();
+        let folders: Vec<&str> = shared["toolFolders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap())
+            .collect();
+        assert_eq!(folders, TOOL_FOLDERS);
+        assert_eq!(shared["memoryDir"], VAULT_MEMORY_REL);
+        assert_eq!(shared["chatsDir"], code_files::VAULT_CHATS_DIR);
+        for v in shared["eligibility"].as_array().unwrap() {
+            let path = v["path"].as_str().unwrap();
+            assert_eq!(eligible(path), v["eligible"].as_bool().unwrap(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_stamp_only_change_is_one_where_only_the_hash_ignored_lines_differ() {
+        for v in shared()["stampOnly"].as_array().unwrap() {
+            let (before, after) = (v["before"].as_str().unwrap(), v["after"].as_str().unwrap());
+            let same = stamp_hash(before).is_some() && stamp_hash(before) == stamp_hash(after);
+            assert_eq!(
+                before != after && same,
+                v["stampOnly"].as_bool().unwrap(),
+                "{before:?} -> {after:?}"
+            );
+        }
     }
 
     #[test]

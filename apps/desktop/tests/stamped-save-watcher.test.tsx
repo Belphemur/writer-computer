@@ -157,4 +157,69 @@ describe("the watcher after Writer's stamper stamped an outside edit", () => {
     expect(file.content).toBe("someone else wrote this");
     expect(file.isDirty).toBe(false);
   });
+
+  it.each([
+    ["CRLF", "\r\n", ""],
+    ["a BOM", "\n", "\uFEFF"],
+  ])("keeps the unsaved typing of a dirty note with %s line ends or mark", async (_n, eol, bom) => {
+    const mk = (stamp: string, body: string) =>
+      `${bom}---${eol}updated_at: ${stamp}${eol}---${eol}${body}`;
+    let disk = mk("2026-12-10T09:00:00Z", "first draft");
+    await open(() => disk);
+    type("first draft, typed since");
+    disk = mk("2026-12-18T19:42:07Z", "first draft");
+    await changed();
+    const file = useEditorStore.getState().openFiles.get("/vault/a.md")!;
+    expect(file.content).toBe("first draft, typed since");
+    expect(file.isDirty).toBe(true);
+    expect(file.diskContent).toBe(disk);
+  });
+
+  it("keeps the typing of a note both windows hold when the other window's stamp arrives", async () => {
+    // this window typed; the other window's save or Writer's stamp changed only the keys on disk;
+    // the buffer here takes them and the pending save stands
+    let disk = OPENED;
+    await open(() => disk);
+    type("typed in this window");
+    disk = STAMP;
+    await changed();
+    // and the stamp that follows (a second one) is taken the same way, still without a reload
+    disk = STAMP.replace("19:42:07", "19:43:00");
+    await changed();
+    const file = useEditorStore.getState().openFiles.get("/vault/a.md")!;
+    expect(file.content).toBe("typed in this window");
+    expect(file.isDirty).toBe(true);
+    expect(file.diskContent).toBe(disk);
+  });
+
+  it("ignores an event whose read came back after a save of the buffer landed", async () => {
+    let disk = OPENED;
+    await open(() => disk);
+    // the outside edit the event is about; the read is slow
+    let release: (v: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation((command) =>
+      command === "read_file"
+        ? new Promise((res) => {
+            release = res;
+          })
+        : Promise.resolve(null),
+    );
+    handlers.get("fs:file-changed")!({
+      payload: { path: "/vault/a.md", kind: "modified", workspace: { root: "/vault", epoch: 3 } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    // a save of the buffer completes meanwhile: the disk now holds the buffer's text
+    useEditorStore.setState((state) => {
+      const files = new Map(state.openFiles);
+      const f = files.get("/vault/a.md")!;
+      files.set("/vault/a.md", { ...f, diskContent: "---\n---\nsaved by this window" });
+      return { openFiles: files };
+    });
+    const version = useEditorStore.getState().openFiles.get("/vault/a.md")!.reloadVersion;
+    release({ path: "/vault/a.md", content: "someone else wrote this", modified_at: 5 });
+    await vi.advanceTimersByTimeAsync(10);
+    const file = useEditorStore.getState().openFiles.get("/vault/a.md")!;
+    expect(file.reloadVersion, "the stale read reloaded nothing").toBe(version);
+    expect(file.diskContent).toBe("---\n---\nsaved by this window");
+  });
 });

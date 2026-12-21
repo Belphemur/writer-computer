@@ -52,9 +52,13 @@ export function useFileWatcher() {
       if (claimsExternalChange(path, kind)) return;
       if (isSaveInFlight(path)) return;
 
+      // what the buffer believed the disk held when the event came: a save that lands while the
+      // file is read changes it, and then this read is of the file before that save
+      const diskAtEvent = file.diskContent;
       void tauri.readFile(path).then((content) => {
         const latest = editorApi.getOpenFiles().get(path);
         if (!latest || content.content === latest.diskContent) return;
+        if (isSaveInFlight(path) || latest.diskContent !== diskAtEvent) return;
         // Writer's stamper changed the two keys and nothing else: the buffer takes them in place,
         // dirty or not, and any pending save of its text stands (no reload, no lost typing)
         if (isStampOnlyChange(latest.diskContent, content.content)) {

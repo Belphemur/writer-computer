@@ -19,6 +19,23 @@ export const STAMP_KEYS: readonly string[] = stamp.keys;
  *  `note_stamp::SETTING_KEY`, from the same file. */
 export const NOTE_TIMESTAMPS_SETTING = stamp.setting;
 
+const hasSuffix = (text: string, suffix: string) => text.toLowerCase().endsWith(suffix);
+
+/** Does the note at `rel` (vault-relative, forward slashes) carry the two keys? Rust's
+ *  `note_stamp::eligible`, pinned by the vectors in `shared/note-stamp.json` both sides read: a
+ *  `.md` file that is not `.excalidraw.md`, outside every tool folder at any depth, but the vault's
+ *  memory notes and its own chats. */
+export function isEligibleNote(rel: string): boolean {
+  if (!hasSuffix(rel, ".md") || hasSuffix(rel, ".excalidraw.md")) return false;
+  const parts = rel.split("/");
+  const name = parts[parts.length - 1] ?? "";
+  if (name.length <= ".md".length) return false;
+  const inToolFolder = parts.slice(0, -1).some((p) => stamp.toolFolders.includes(p));
+  if (!inToolFolder) return true;
+  const dir = parts.slice(0, -1).join("/");
+  return rel.startsWith(`${stamp.memoryDir}/`) || dir === stamp.chatsDir;
+}
+
 /** Is `key` one of the two keys? Exactly: `Updated_At` is an ordinary property. */
 export function isStampKey(key: string): boolean {
   return STAMP_KEYS.includes(key);
@@ -85,9 +102,13 @@ export function adoptStamp(live: string | null, written: string): string | null 
   return text === (live ?? "") ? live : text;
 }
 
+/** A text as the comparison reads it: no BOM, LF line ends. Only for comparing, never written. */
+function comparable(raw: string): string {
+  return raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+}
+
 /** A raw note with its two keys' entries taken out, as Rust's `stamp_hash` reads it (an empty
- *  front matter counts as none). A note the web does not split (CRLF, a BOM) keeps all its text
- *  in `body`, so two of them never compare equal unless they are the same text. */
+ *  front matter counts as none). Its input is [`comparable`] text. */
 function withoutStamps(raw: string): { frontmatter: string; body: string } {
   const parsed = parseFrontmatter(raw);
   let frontmatter = parsed.frontmatter ?? "";
@@ -106,7 +127,7 @@ function withoutStamps(raw: string): { frontmatter: string; body: string } {
  */
 export function isStampOnlyChange(before: string, after: string): boolean {
   if (before === after) return false;
-  const a = withoutStamps(before);
-  const b = withoutStamps(after);
+  const a = withoutStamps(comparable(before));
+  const b = withoutStamps(comparable(after));
   return a.frontmatter === b.frontmatter && a.body === b.body;
 }

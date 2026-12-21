@@ -30,6 +30,12 @@ use std::sync::{Arc, LazyLock};
 /// version.
 pub const QUIET_MS: i64 = 5_000;
 
+/// After a note is stamped it is not stamped again for this long: a tool that rewrites its file
+/// whenever the file changes cannot ping-pong with Writer (each stamp changes the file, the tool
+/// rewrites it, each rewrite would be an outside edit). The edit waits, it is not dropped: it is
+/// stamped when the interval is over, if it is still what was observed.
+pub const BACKOFF_MS: i64 = 10 * 60 * 1000;
+
 /// A note an outside program changed, as the index feed observed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -40,6 +46,10 @@ pub struct Candidate {
     /// Its `updated_at` property's instant when observed (`None`: absent or unreadable). The
     /// stamper writes only while the file still says this.
     pub updated_at: Option<i64>,
+    /// The file's modified time (UTC epoch ms) and size when observed: a note whose file has moved
+    /// since is still being written and waits a new quiet period.
+    pub mtime_ms: i64,
+    pub size: u64,
 }
 
 /// Whether a poll may write.
@@ -63,6 +73,11 @@ struct Pending {
 #[derive(Default)]
 pub struct Stamper {
     pending: parking_lot::Mutex<HashMap<String, Pending>>,
+    /// When each note was last stamped (the stamper's clock), for [`BACKOFF_MS`].
+    stamped_at: parking_lot::Mutex<HashMap<String, i64>>,
+    /// Outside edits are being stamped in this vault now: the switch is on and Writer's git is live
+    /// (set by its ticker). The index reads `updated_at` from the property only while it is.
+    live: std::sync::atomic::AtomicBool,
 }
 
 /// What one poll did, for the log (counts only) and for tests.
@@ -100,14 +115,26 @@ impl Stamper {
         self.len() == 0
     }
 
+    /// Records whether outside edits are stamped in this vault now; `true` when that changed.
+    pub fn set_live(&self, live: bool) -> bool {
+        self.live.swap(live, std::sync::atomic::Ordering::SeqCst) != live
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Stamps the candidates that have been quiet for [`QUIET_MS`] at `now_ms` in the vault
     /// `root`, reading `zone` for a zone-less stored value. With [`Gate::Off`] it forgets them all.
+    /// `due` is asked for each candidate about to be stamped: `false` forgets it (the git feature
+    /// says the file is what the repository already holds, a checkout or a pull, not an edit).
     pub fn poll(
         &self,
         root: &Path,
         now_ms: i64,
         zone: Option<crate::local_time::Zone>,
         gate: Gate,
+        due: &dyn Fn(&Candidate) -> bool,
     ) -> Polled {
         let mut out = Polled::default();
         if gate == Gate::Off {
@@ -116,7 +143,7 @@ impl Stamper {
             pending.clear();
             return out;
         }
-        let due: Vec<Candidate> = {
+        let ready: Vec<Candidate> = {
             let pending = self.pending.lock();
             if gate == Gate::Wait {
                 out.waiting = pending.len();
@@ -128,21 +155,61 @@ impl Stamper {
                 .map(|p| p.candidate.clone())
                 .collect()
         };
-        for candidate in due {
-            // a note seen again while this runs is not this candidate any more: keep it
-            let still = |p: &Pending| p.candidate == candidate;
-            let outcome = crate::vault_ops::stamp_outside_edit(root, &candidate, now_ms, zone);
-            let mut pending = self.pending.lock();
-            if pending.get(&candidate.rel).is_some_and(still) {
-                pending.remove(&candidate.rel);
+        {
+            let mut stamped = self.stamped_at.lock();
+            stamped.retain(|_, at| now_ms - *at < BACKOFF_MS);
+        }
+        for candidate in ready {
+            // stamped a moment ago: the edit waits for its interval
+            if self
+                .stamped_at
+                .lock()
+                .get(&candidate.rel)
+                .is_some_and(|at| now_ms - *at < BACKOFF_MS)
+            {
+                continue;
             }
+            if !due(&candidate) {
+                self.forget(&candidate);
+                out.dropped += 1;
+                continue;
+            }
+            let outcome = crate::vault_ops::stamp_outside_edit(root, &candidate, now_ms, zone);
             match outcome {
-                crate::vault_ops::OutsideStamp::Stamped => out.stamped += 1,
+                crate::vault_ops::OutsideStamp::Moving { mtime_ms, size } => {
+                    // still being written: observed again as it is now, a new quiet period
+                    let mut pending = self.pending.lock();
+                    if let Some(p) = pending
+                        .get_mut(&candidate.rel)
+                        .filter(|p| p.candidate == candidate)
+                    {
+                        p.candidate.mtime_ms = mtime_ms;
+                        p.candidate.size = size;
+                        p.last_event_ms = now_ms;
+                    }
+                    continue;
+                }
+                crate::vault_ops::OutsideStamp::Stamped => {
+                    self.stamped_at.lock().insert(candidate.rel.clone(), now_ms);
+                    out.stamped += 1;
+                }
                 crate::vault_ops::OutsideStamp::Dropped => out.dropped += 1,
             }
+            self.forget(&candidate);
         }
         out.waiting = self.len();
         out
+    }
+
+    /// Drops `candidate` unless the note was seen again meanwhile (then it is a new candidate).
+    fn forget(&self, candidate: &Candidate) {
+        let mut pending = self.pending.lock();
+        if pending
+            .get(&candidate.rel)
+            .is_some_and(|p| p.candidate == *candidate)
+        {
+            pending.remove(&candidate.rel);
+        }
     }
 }
 
