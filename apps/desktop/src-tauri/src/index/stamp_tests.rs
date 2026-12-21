@@ -439,6 +439,8 @@ fn a_vault_that_does_not_keep_the_keys_or_has_no_stamper_follows_no_candidate() 
     // a stamper, the switch off
     let w = V::new();
     w.write("a.md", LEGACY);
+    w.write(".writer/config", "workspace.note-timestamps = false\n");
+    crate::note_stamp::forget_switch(&w.root());
     let stamper = stamper::register(&w.root());
     let index = w.index(Some(Zone::UTC));
     w.write("a.md", &LEGACY.replace("Body", "More"));
@@ -611,6 +613,124 @@ fn turning_the_switch_on_or_off_recomputes_the_index_and_writes_no_note() {
             .unwrap();
         assert_eq!(&now, mtime, "{rel} was rewritten");
     }
+}
+
+// ---- on by default (the schema's one `default` line) -------------------------------------------
+
+/// Every note shape the stamper must never rewrite on open: a legacy date-only value, no front
+/// matter, CRLF, an unterminated block, an already stamped note.
+fn shapes() -> [(&'static str, String); 5] {
+    [
+        ("legacy.md", LEGACY.to_string()),
+        ("plain.md", "Just text\n".to_string()),
+        (
+            "crlf.md",
+            "---\r\ntitle: C\r\nupdated_at: 2024-05-01\r\n---\r\nBody\r\n".to_string(),
+        ),
+        ("open.md", "---\ntitle: never closed\nBody\n".to_string()),
+        (
+            "stamped.md",
+            "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n".to_string(),
+        ),
+    ]
+}
+
+#[test]
+fn an_existing_vault_with_no_setting_stored_keeps_the_keys_and_opening_it_writes_no_note() {
+    let v = V::new();
+    let notes = shapes();
+    for (rel, text) in &notes {
+        v.write(rel, text);
+    }
+    assert!(!v.vault.path().join(".writer/config").exists());
+    crate::note_stamp::forget_switch(&v.root());
+    assert!(
+        crate::note_stamp::keeps(&v.root()),
+        "no entry: the default, on"
+    );
+    let before: Vec<_> = notes
+        .iter()
+        .map(|(rel, _)| {
+            (
+                v.text(rel),
+                fs::metadata(v.vault.path().join(rel))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    // with a stamper (Writer's git live) and without one: the first build, a warm scan, a second
+    // window, the switch's recompute, the first watcher pass, a poll after the quiet period
+    exempt::use_test_db(Some(index_db_path(v.data.path(), &v.root())));
+    let stamper = stamper::register(&v.root());
+    stamper.set_live(true);
+    let index = v.index(Some(Zone::UTC));
+    index.refresh_blocking().unwrap();
+    index.refresh_stamp_switch().unwrap();
+    index.refresh_blocking().unwrap();
+    v.index(Some(Zone::UTC)).refresh_blocking().unwrap();
+    for (rel, _) in &notes {
+        v.feed(&index, rel);
+    }
+    assert!(stamper.is_empty());
+    let polled = stamper.poll(&v.root(), after_quiet(), Some(Zone::UTC), Gate::Go, &|_| {
+        true
+    });
+    assert_eq!(polled, stamper::Polled::default());
+    for ((rel, text), (was, mtime)) in notes.iter().zip(&before) {
+        assert_eq!(&v.text(rel), text);
+        assert_eq!(&v.text(rel), was);
+        let now = fs::metadata(v.vault.path().join(rel))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(&now, mtime, "{rel} was rewritten");
+    }
+}
+
+#[test]
+fn a_vault_whose_config_says_false_stays_off() {
+    let v = V::new();
+    v.write(".writer/config", "workspace.note-timestamps = false\n");
+    crate::note_stamp::forget_switch(&v.root());
+    assert!(!crate::note_stamp::keeps(&v.root()));
+    v.write("a.md", "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n");
+    let index = v.index(Some(Zone::UTC));
+    let (_, mtime, _, updated, _) = row(&index, "a.md");
+    assert_eq!(updated, mtime, "off: the file's time");
+    let text = "---\ntitle: X\n---\nsaved\n";
+    crate::vault_ops::write_note(&v.root(), "a.md", text, crate::vault_ops::Origin::Edit).unwrap();
+    assert_eq!(v.text("a.md"), text, "off: a save is written as given");
+}
+
+#[test]
+fn with_no_git_set_up_only_writers_own_saves_stamp_and_the_index_reads_the_file_time() {
+    let v = V::new();
+    v.write("a.md", "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n");
+    v.write("b.md", "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nBody\n");
+    crate::note_stamp::forget_switch(&v.root());
+    assert!(crate::note_stamp::keeps(&v.root()), "on by default");
+    // no stamper registered: the git feature is not live in this vault
+    assert!(stamper::of(&v.root()).is_none());
+    let index = v.index(Some(Zone::UTC));
+    // recents read the file's modified time: another program's edit is never behind a stale stamp
+    let (_, mtime, _, updated, _) = row(&index, "a.md");
+    assert_eq!(updated, mtime);
+    // another program edits b.md: nothing stamps it in the background
+    let outside = "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nEdited elsewhere\n";
+    v.write("b.md", outside);
+    v.feed(&index, "b.md");
+    assert_eq!(v.text("b.md"), outside);
+    // Writer's own save does stamp
+    let text = "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nSaved\n";
+    crate::vault_ops::write_note(&v.root(), "a.md", text, crate::vault_ops::Origin::Edit).unwrap();
+    assert_ne!(v.text("a.md"), text);
+    assert!(
+        !v.text("a.md").contains("2026-12-18T19:42:07Z"),
+        "{}",
+        v.text("a.md")
+    );
 }
 
 // ---- phase 4 review fixes ------------------------------------------------------------------------

@@ -193,6 +193,8 @@ mod cli_tests {
                 vault: TempDir::new().unwrap(),
                 data: TempDir::new().unwrap(),
             };
+            // the bytes are compared: this vault does not keep the two keys
+            crate::vault_ops::keep_off_for_test(v.vault.path());
             std::fs::write(v.vault.path().join("Note.md"), note).unwrap();
             v
         }

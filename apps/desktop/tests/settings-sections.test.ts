@@ -70,8 +70,8 @@ describe("settings section registry", () => {
     expect(appliesHere(def!)).toBe(true);
     expect(scopeOf(def!)).toBe("workspace");
     expect(scopeOf({})).toBe("global");
-    // the one line that turns stamping on by default once every phase has landed
-    expect(def!.default).toBe(false);
+    // on by default (the schema's one `default` line; spec "Phases")
+    expect(def!.default).toBe(true);
   });
 
   it("lists the expected sections", () => {

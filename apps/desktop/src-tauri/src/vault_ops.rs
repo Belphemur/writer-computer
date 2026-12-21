@@ -461,6 +461,20 @@ pub fn remove_file(abs: &Path) -> Result<(), VaultOpError> {
     }
 }
 
+/// Test fixture: the vault's own config says the keys are not kept, for the tests of something
+/// else that compare a note's bytes (the switch is on by default).
+#[cfg(test)]
+pub(crate) fn keep_off_for_test(root: &Path) {
+    let path = crate::config::workspace_config_path(root);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!("{} = false\n", crate::note_stamp::SETTING_KEY),
+    )
+    .unwrap();
+    crate::note_stamp::forget_switch(root);
+}
+
 /// Why Writer writes a note (`SPECs/note-timestamps-spec.md`, rule 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -1202,6 +1216,7 @@ mod tests {
     fn root() -> (TempDir, PathBuf) {
         let d = TempDir::new().unwrap();
         let r = d.path().canonicalize().unwrap();
+        keep_off_for_test(&r);
         std::fs::create_dir_all(r.join("a/b")).unwrap();
         std::fs::create_dir_all(r.join(".obsidian")).unwrap();
         std::fs::write(r.join("a/n.md"), "---\nk: 1\n---\nx\n").unwrap();
@@ -1537,7 +1552,7 @@ mod tests {
             None
         );
         assert_eq!(get(&r, "a/s.md"), new);
-        // the public write reads the vault's own switch: off by default, on when the vault says so
+        // the public write reads the vault's own switch: this fixture's vault says off, and on when it says so
         let new2 = new.replace("More", "Again");
         assert_eq!(write_note(&r, "a/s.md", &new2, Origin::Edit).unwrap(), None);
         assert_eq!(get(&r, "a/s.md"), new2);

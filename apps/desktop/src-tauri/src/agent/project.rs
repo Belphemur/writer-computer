@@ -1324,6 +1324,7 @@ mod tests {
     fn vault() -> (TempDir, PathBuf) {
         let d = TempDir::new().unwrap();
         let r = d.path().canonicalize().unwrap();
+        crate::vault_ops::keep_off_for_test(&r);
         (d, r)
     }
 
@@ -1442,7 +1443,9 @@ mod tests {
     #[test]
     fn symlink_escape_is_refused() {
         let (_d, root) = vault();
-        let (_o, outside) = vault();
+        // a folder that is no vault: it must stay empty
+        let _o = TempDir::new().unwrap();
+        let outside = _o.path().canonicalize().unwrap();
         std::os::unix::fs::symlink(&outside, root.join("Link")).unwrap();
         let mut r = req("Escape");
         r.parent = Some("Link".into());

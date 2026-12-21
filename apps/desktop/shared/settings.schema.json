@@ -463,7 +463,7 @@
       "category": "Files",
       "type": "boolean",
       "scope": "workspace",
-      "default": false
+      "default": true
     },
     {
       "key": "workspace.sync-open-tabs",

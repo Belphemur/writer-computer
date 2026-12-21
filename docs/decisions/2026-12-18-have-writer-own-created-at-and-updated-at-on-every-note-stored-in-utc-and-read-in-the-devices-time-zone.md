@@ -237,3 +237,4 @@ Five phases, each landed alone, reviewed and verified before the next. All paths
   - **Run it on one device, the one with the full history, then sync.** Values taken from file times differ between devices; the merge rule settles them, but one run is cleaner.
   - **After `apply` every written note's file modified time is the run's** and is not restored (the index's unchanged-file check reads it); with the setting on, recents read `updated_at`.
   - The dry run prints counts by source for each key and warns when many values come from one commit or from file times within one minute. The command is core and saves its one version through a provider slot the git feature answers; `cli/` names no feature.
+- 2026-12-21: **the setting is on by default** (the maintainer, 2026-12-21, with phases 1 to 4 on the default branch and the migration in review). A vault with nothing stored keeps the keys; a vault that set it off stays off; opening a vault rewrites no note.
