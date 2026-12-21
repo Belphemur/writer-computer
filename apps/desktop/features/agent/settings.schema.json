@@ -33,13 +33,22 @@
       "default": "default"
     },
     {
-      "key": "agent.enabled-models",
-      "label": "Models in the model picker",
-      "description": "Which models the agent composer offers. Switched on and off in Settings > Agent; the first entry (default) cannot be removed. Entries are model aliases or full names passed as --model.",
+      "key": "agent.claude.disabled-models",
+      "label": "Models switched off",
+      "description": "Models of Claude's own list that the model picker leaves out, by the name passed as --model. A model Claude lists is on until it is listed here. Switched in Settings > Agent > Claude.",
       "category": "Agent",
       "type": "list",
       "scope": "global",
-      "default": ["default", "opus", "sonnet", "haiku"]
+      "default": []
+    },
+    {
+      "key": "agent.claude.custom-models",
+      "label": "Custom models",
+      "description": "Model names Claude does not list that the model picker offers, as passed to --model (an alias or a full name). Added in Settings > Agent > Claude.",
+      "category": "Agent",
+      "type": "list",
+      "scope": "global",
+      "default": []
     },
     {
       "key": "agent.permission-mode",

@@ -3,7 +3,15 @@ import { BUTTON } from "@/components/rule-list";
 import { linkHandlers } from "@/lib/link-activation";
 import { useRovingTablist } from "@/hooks/use-roving-tablist";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
-import { EFFORT_OPTIONS } from "@/lib/features/agent-backends";
+import {
+  EFFORT_OPTIONS,
+  isModelOn,
+  withCustomModels,
+  type BackendModel,
+} from "@/lib/features/agent-backends";
+import { useBackendModels } from "@/hooks/use-backend-models";
+import { useSettingList } from "@features/agent/web/hooks/use-enabled-agent-models";
+import { effortLevelsOf } from "@features/agent/web/lib/live-models";
 import { FeaturePane } from "@/components/feature-pane";
 import {
   deriveBackendStatus,
@@ -15,12 +23,10 @@ import {
   type DetectedBinary,
 } from "@features/agent/web/lib/backends";
 import {
-  buildModelRows,
   modelIdToSetting,
   modelSettingToId,
-  modelSupportsEffort,
   DEFAULT_MODEL_ID,
-} from "@features/agent/web/lib/model-catalog";
+} from "@features/agent/web/lib/model-ids";
 import { PERMISSION_MODE_LABEL } from "@features/agent/web/lib/agent-settings";
 import {
   detectUsableBackends,
@@ -41,6 +47,7 @@ import { TierModels } from "./tier-models";
 import { SettingRows } from "@/components/settings-panel/setting-rows";
 
 const text = (v: unknown, fallback: string): string => (typeof v === "string" ? v : fallback);
+const NO_MODELS: readonly BackendModel[] = [];
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
@@ -262,7 +269,20 @@ export function AgentSection() {
   const isDefault = backend.id === defaultId;
   const [configuring, setConfiguring] = useState(false);
   const override = text(settings[backend.keys.binaryPath], "");
-  const { status, redetect } = useBackendStatus(backend, override);
+  const { status, redetect: detect } = useBackendStatus(backend, override);
+  // The built-in layout lists the backend's own models: the list is asked again whenever the page
+  // opens (the last one shows meanwhile) and on Re-detect; a backend with its own panel keeps its own.
+  const listsModels = backend.modelsSource === "live" && !(backend.settingsPanel && backend.owner);
+  const {
+    state: modelsState,
+    refresh: refreshModels,
+    refreshing: refreshingModels,
+    failure: modelsFailure,
+  } = useBackendModels(listsModels ? backend : null, { refreshOnMount: true });
+  const redetect = useCallback(async () => {
+    refreshModels();
+    await detect();
+  }, [detect, refreshModels]);
   useEffect(() => {
     void detectUsableBackends();
   }, [backends]);
@@ -277,15 +297,28 @@ export function AgentSection() {
 
   const model = text(settings["agent.model"], "");
   const effort = text(settings["agent.effort"], "default");
-  const enabled = settings["agent.enabled-models"];
-  const modelRows = buildModelRows(enabled, { currentModel: model || null }).filter(
-    (r) => r.enabled || r.id === modelSettingToId(model),
+  const disabledModels = useSettingList(backend.keys.disabledModels);
+  const customModels = useSettingList(backend.keys.customModels);
+  const listed = modelsState.status === "ready" ? modelsState.models : NO_MODELS;
+  const models = useMemo(() => withCustomModels(listed, customModels), [listed, customModels]);
+  const modelId = modelSettingToId(model);
+  // the models on, the default always, and the one stored even when it is off or unknown
+  const modelOptions = useMemo(() => {
+    const rows = [
+      { value: DEFAULT_MODEL_ID, label: "Agent default" },
+      ...models
+        .filter((m) => m.id !== DEFAULT_MODEL_ID && isModelOn(m, disabledModels, []))
+        .map((m) => ({ value: m.id, label: m.label })),
+    ];
+    if (!rows.some((r) => r.value === modelId)) rows.push({ value: modelId, label: modelId });
+    return rows;
+  }, [models, disabledModels, modelId]);
+  // the levels the chosen model offers; one the list does not describe may take any
+  const levels = effortLevelsOf(models, modelId);
+  const effortOk = levels === null || levels.length > 0;
+  const effortOptions = EFFORT_OPTIONS.filter(
+    (o) => o.value === "default" || levels === null || levels.includes(o.value),
   );
-  const modelOptions = modelRows.map((r) => ({
-    value: r.id,
-    label: r.id === DEFAULT_MODEL_ID ? "Agent default" : r.label,
-  }));
-  const effortOk = modelSupportsEffort(model);
 
   async function locate() {
     const picked = await locateBinary(backend.program);
@@ -389,17 +422,26 @@ export function AgentSection() {
               <Dropdown
                 ariaLabel="Default effort"
                 disabled={!effortOk}
-                value={effortOk ? effort : "default"}
-                options={EFFORT_OPTIONS}
+                value={
+                  effortOk && effortOptions.some((o) => o.value === effort) ? effort : "default"
+                }
+                options={effortOptions}
                 onChange={(level) => void setSetting("agent.effort", level)}
               />
             </SelectRow>
 
             <AgentModels
               backendLabel={backend.label}
-              enabled={enabled}
-              currentModel={model || null}
-              onChange={(next) => void setSetting("agent.enabled-models", next)}
+              models={models}
+              disabled={disabledModels}
+              custom={customModels}
+              loading={refreshingModels}
+              failure={
+                modelsFailure ?? (modelsState.status === "error" ? modelsState.message : null)
+              }
+              onDisabledChange={(next) => void setSetting(backend.keys.disabledModels!, next)}
+              onCustomChange={(next) => void setSetting(backend.keys.customModels!, next)}
+              onRetry={refreshModels}
             />
             <SchemaRows keys={["agent.max-concurrent-chats"]} />
           </>
@@ -471,7 +513,7 @@ export function AgentSection() {
             Each sub-agent role runs on a model tier, and each tier has one model for this agent.
             The cheap tier also writes automatic chat titles.
           </p>
-          <TierModels />
+          <TierModels models={models} disabled={disabledModels} />
         </>
       )}
       {configuring && !panel && (

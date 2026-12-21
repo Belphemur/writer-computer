@@ -20,6 +20,8 @@ vi.mock("@/lib/tauri", () => ({
 
 import { AgentPane } from "@features/agent/web/components/agent-pane";
 import { reduceEvent } from "@features/agent/web/lib/reduce";
+import { loadBackendModels, resetBackendModelsForTests } from "@/lib/features/agent-backends";
+import { backendById } from "@features/agent/web/lib/backends";
 import { reportedMatches, shortModelName } from "@features/agent/web/lib/model-label";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -29,20 +31,40 @@ import {
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
+import { serveClaudeModels } from "@features/agent/tests/helpers/claude-models";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("model labels", () => {
   it("shortens ids and compares aliases with the reported model", () => {
     expect(shortModelName(null)).toBe("Default");
+    // no list known yet: the id made readable, and no mismatch claimed
     expect(shortModelName("opus")).toBe("Opus");
     expect(shortModelName("claude-opus-5-5")).toBe("Opus 5.5");
     expect(shortModelName("claude-fable-6-0-20270101")).toBe("Fable 6.0");
     expect(shortModelName("my/custom")).toBe("my/custom");
-    expect(reportedMatches("opus", "claude-opus-5-5")).toBe(true);
-    expect(reportedMatches("opus", "claude-haiku-5-5")).toBe(false);
-    expect(reportedMatches("claude-sonnet-5-5", "claude-sonnet-5-5")).toBe(true);
+    expect(reportedMatches("opus", "claude-haiku-5-5")).toBe(true);
     expect(reportedMatches(null, "claude-haiku-5-5")).toBe(true);
+  });
+
+  it("names and compares models by Claude's own list once it is known", async () => {
+    serveClaudeModels();
+    await loadBackendModels(backendById("claude")!);
+    // the list's own names, for an alias and for the id it resolves to
+    expect(shortModelName("opus")).toBe("Opus 5.5");
+    expect(shortModelName("claude-fable-5-2")).toBe("Fable 5.2");
+    expect(shortModelName("claude-haiku-4-5-20251001")).toBe("Haiku 4.5");
+    expect(shortModelName("my/custom")).toBe("my/custom");
+    // an alias covers the id it resolves to, and nothing that merely contains its name
+    expect(reportedMatches("opus", "claude-opus-5-5")).toBe(true);
+    expect(reportedMatches("opus", "claude-opus-5-5[1m]")).toBe(true);
+    expect(reportedMatches("opus", "claude-haiku-5-5")).toBe(false);
+    expect(reportedMatches("opus", "claude-opus-4-1")).toBe(false);
+    expect(reportedMatches("haiku", "claude-haiku-4-5-20251001")).toBe(false);
+    expect(reportedMatches("claude-sonnet-5-5", "claude-sonnet-5-5")).toBe(true);
+    expect(reportedMatches("default", "claude-fable-5-2")).toBe(true);
+    expect(reportedMatches(null, "claude-haiku-5-5")).toBe(true);
+    resetBackendModelsForTests();
   });
 });
 
@@ -79,6 +101,7 @@ describe("the model chip", () => {
   };
 
   beforeEach(async () => {
+    serveClaudeModels();
     const mock = createMockAgentClient({ goldens: goldens as unknown as Goldens });
     setModel = vi.fn(async () => {});
     start = vi.fn(mock.start);
@@ -118,6 +141,7 @@ describe("the model chip", () => {
     root = createRoot(container);
     act(() => useAgentStore.getState().openPane());
     await act(async () => root.render(<AgentPane />));
+    await flush(); // the list loads
   });
   afterEach(() => {
     act(() => root.unmount());
@@ -135,12 +159,14 @@ describe("the model chip", () => {
   it("switching a model off in settings updates the open menu at once", () => {
     act(() => chip().click());
     const labels = () => $$("[role=menuitemradio]").map((b) => b.textContent ?? "");
-    const set = (list: string[]) =>
-      act(() => useSettingsStore.setState({ settings: { "agent.enabled-models": list } } as never));
+    const switchedOff = (list: string[]) =>
+      act(() =>
+        useSettingsStore.setState({ settings: { "agent.claude.disabled-models": list } } as never),
+      );
     expect(labels().some((l) => l.includes("Opus"))).toBe(true);
-    set(["default"]);
+    switchedOff(["opus"]);
     expect(labels().some((l) => l.includes("Opus"))).toBe(false);
-    set(["default", "opus"]);
+    switchedOff([]);
     expect(labels().some((l) => l.includes("Opus"))).toBe(true);
   });
 
@@ -151,7 +177,7 @@ describe("the model chip", () => {
       useSettingsStore.setState({
         settings: {
           "agent.model": "opus",
-          "agent.enabled-models": ["default", "claude-sonnet-5-5"],
+          "agent.claude.disabled-models": ["opus"],
         },
       } as never),
     );
@@ -171,7 +197,7 @@ describe("the model chip", () => {
     // the note saved what the CLI reported; Settings enables the alias of its family
     act(() =>
       useSettingsStore.setState({
-        settings: { "agent.enabled-models": ["default", "sonnet"] },
+        settings: { "agent.claude.disabled-models": ["opus"] },
       } as never),
     );
     act(() =>
@@ -182,13 +208,15 @@ describe("the model chip", () => {
     expect(chip().textContent).toContain("Sonnet 5.5");
     expect(chip().textContent).not.toContain("off");
     act(() =>
-      useSettingsStore.setState({ settings: { "agent.enabled-models": ["default"] } } as never),
+      useSettingsStore.setState({
+        settings: { "agent.claude.disabled-models": ["sonnet"] },
+      } as never),
     );
     expect(chip().textContent).toContain("Sonnet 5.5, off");
   });
 
   it("switching while idle before the first message sets the next start, no live call", async () => {
-    await choose(/^Opus$/);
+    await choose(/^Opus 5\.5$/);
     expect(setModel).not.toHaveBeenCalled();
     expect(chip().textContent).toContain("Opus");
     await sendHello();
@@ -198,7 +226,7 @@ describe("the model chip", () => {
   it("switching in a running session calls set_model live", async () => {
     await sendHello();
     expect(useAgentStore.getState().chats[chatId()]!.session).not.toBeNull();
-    await choose(/^Haiku$/);
+    await choose(/^Haiku 5\.5$/);
     expect(setModel).toHaveBeenCalledWith({ chatId: chatId(), model: "haiku", effort: null });
     expect(useAgentStore.getState().chatModels[chatId()]!.model).toBe("haiku");
   });
@@ -207,7 +235,7 @@ describe("the model chip", () => {
     await sendHello();
     const before = chip().textContent;
     setModel.mockRejectedValueOnce(new Error("nope"));
-    await choose(/^Opus$/);
+    await choose(/^Opus 5\.5$/);
     expect(useAgentStore.getState().chatModels[chatId()]).toBeUndefined();
     expect(useAgentStore.getState().modelPending[chatId()]).toBeUndefined();
     expect(chip().textContent).toBe(before);
@@ -218,12 +246,12 @@ describe("the model chip", () => {
     await sendHello();
     let release!: () => void;
     setModel.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
-    await choose(/^Opus$/);
+    await choose(/^Opus 5\.5$/);
     // selected, request still in flight: the chip already reads Opus, with the pending hint
     expect(chip().textContent).toContain("Opus");
     expect(chip().hasAttribute("data-pending")).toBe(true);
     act(() => chip().click());
-    expect($("[data-agent-model-footer]")!.textContent).toBe("Switching to Opus…");
+    expect($("[data-agent-model-footer]")!.textContent).toBe("Switching to Opus 5.5…");
     act(() => chip().click());
     await act(async () => release());
     expect(chip().hasAttribute("data-pending")).toBe(true); // sent, not yet confirmed
@@ -261,7 +289,7 @@ describe("the model chip", () => {
   });
 
   it("shows the model the CLI reports, even when it differs from the request", async () => {
-    await choose(/^Opus$/);
+    await choose(/^Opus 5\.5$/);
     const id = chatId();
     act(() =>
       useAgentStore.setState((s) => ({
@@ -301,7 +329,7 @@ describe("the model chip", () => {
       },
     } as never);
     await sendHello();
-    await choose(/^Opus$/);
+    await choose(/^Opus 5\.5$/);
     expect(useAgentStore.getState().chatModels[chatId()]!.model).toBe("opus");
     const seq = useAgentStore.getState().chats[chatId()]!.lastSeq + 1;
     await act(async () => {
@@ -336,20 +364,28 @@ describe("the model chip", () => {
     expect(useAgentStore.getState().chatModels[chatId()]).toBeDefined();
   });
 
-  it("offers effort for models that take it, hides it for Haiku, and applies it via set_model", async () => {
+  it("offers the effort levels the list names, hides it for a model with none, and applies it via set_model", async () => {
     await sendHello();
     act(() => chip().click());
-    expect($$("[aria-label^='Effort ']").length).toBe(6);
+    // the default row says it takes low to xhigh: those and "Default"
+    expect($$("[aria-label^='Effort ']").map((e) => e.getAttribute("aria-label"))).toEqual([
+      "Effort Default",
+      "Effort low",
+      "Effort medium",
+      "Effort high",
+      "Effort xhigh",
+    ]);
     act(() => $("[aria-label='Effort high']")!.click());
     await flush();
     expect(setModel).toHaveBeenCalledWith({ chatId: chatId(), model: null, effort: "high" });
-    await choose(/^Haiku$/);
+    // the CLI's list gives Haiku 4.5 no effort
+    await choose(/^Haiku 4\.5$/);
     act(() => chip().click());
     expect($$("[aria-label^='Effort ']").length).toBe(0);
   });
 
   it("Set as default writes agent.model and agent.effort", async () => {
-    await choose(/^Sonnet$/);
+    await choose(/^Sonnet 5\.5$/);
     act(() => chip().click());
     act(() =>
       $$("[role=menuitem]")
@@ -385,8 +421,8 @@ describe("the model chip", () => {
       ),
     );
     expect(chip().textContent).toContain("Sonnet 5.5");
-    await choose(/^Opus$/);
-    expect(chip().textContent).toContain("Opus");
+    await choose(/^Opus 5\.5$/);
+    expect(chip().textContent).toContain("Opus 5.5");
     // the CLI confirms the switch without a turn report: the stale Sonnet report must not return
     act(() =>
       useAgentStore.setState((s) => ({
@@ -422,7 +458,7 @@ describe("the model chip", () => {
         },
       })),
     );
-    await choose(/^Opus$/);
+    await choose(/^Opus 5\.5$/);
     expect(chip().textContent).toContain("Opus");
     expect(chip().textContent).not.toContain("Sonnet");
     await sendHello();

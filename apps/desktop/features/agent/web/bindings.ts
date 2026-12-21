@@ -15,6 +15,12 @@ export const commands = {
 	 * the `agent.binary-path` setting is used.
 	 */
 	agentDetectBinary: (binaryOverride: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentBinaryInfo>("plugin:agent|agent_detect_binary", { binaryOverride }, options),
+	/**
+	 * `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
+	 * own `initialize` answer), asked once in the temp folder with no chat and no turn. A failure says
+	 * why in a few words and logs its class only; the web keeps the last list it had.
+	 */
+	agentListModels: (backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentModel[]>("plugin:agent|agent_list_models", { backend }, options),
 	agentStart: (chatId: string, projectPath: string | null, resumeSessionId: string | null, settings: AgentSettings, appendSystemPrompt: string | null, backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<StartedIds>("plugin:agent|agent_start", { chatId, projectPath, resumeSessionId, settings, appendSystemPrompt, backend }, options),
 	agentSend: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_send", { chatId, messageId, text, context }, options),
 	/**
@@ -516,6 +522,24 @@ export type AgentEventEnvelope = {
  *  own home location (argv and env untouched), `Off` turns it off.
  */
 export type AgentMemory = "vault" | "default" | "off";
+
+/**
+ *  One model of a backend's own list, as the model chip and Settings need it. Only these fields
+ *  cross: whatever else the program's answer carried (the account, ids, paths) is dropped when it
+ *  is parsed.
+ */
+export type AgentModel = {
+	/**  What is stored as the chat's model and passed as `--model`. */
+	id: string,
+	/**  The model an alias stands for right now (`opus` is `claude-opus-5-5`), when the program says. */
+	resolvesTo?: string | null,
+	label: string,
+	description?: string | null,
+	/**  Does the model take an effort level? Absent from the program's answer means no. */
+	supportsEffort: boolean,
+	/**  The levels it takes, in the program's order (empty when it does not say). */
+	effortLevels: string[],
+};
 
 /**
  *  The CLI's `--permission-mode` choices minus `bypassPermissions`, which Writer never offers.

@@ -1,57 +1,74 @@
 import { useMemo, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { ArrowDown01Icon, ArrowRight01Icon, Search01Icon } from "@hugeicons/core-free-icons";
-import {
-  buildModelRows,
-  DEFAULT_MODEL_ID,
-  isValidModelId,
-  toggleModel,
-  type ModelRow,
-} from "@features/agent/web/lib/model-catalog";
+import { BUTTON } from "@/components/rule-list";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
 import { INPUT } from "@/components/settings-panel/select-row";
+import { isModelOn, matchesQuery, type BackendModel } from "@/lib/features/agent-backends";
+import { switchedAfter } from "@/lib/switches";
+import { DEFAULT_MODEL_ID, isValidModelId } from "@features/agent/web/lib/model-ids";
 
-function matches(row: ModelRow, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  return !q || `${row.label} ${row.id} ${row.description}`.toLowerCase().includes(q);
-}
-
-/** The model catalog of Settings > Agent: search, one collapsible group with the number of
- *  enabled models, a switch per model (which models the composer offers) and "Add custom model…". */
+/** The model list of Settings > Agent > Claude: what the CLI lists (refreshed each time the page
+ *  opens, the last list shown meanwhile), a switch per model (which ones the composer offers; on
+ *  unless switched off, so a new model needs no visit here), the names the user added and "Add
+ *  custom model…". `models` holds the listed models and the custom ones after them. */
 export function AgentModels({
   backendLabel,
-  enabled,
-  currentModel,
-  sessionModel,
-  onChange,
+  models,
+  disabled,
+  custom,
+  loading,
+  failure,
+  onDisabledChange,
+  onCustomChange,
+  onRetry,
 }: {
   backendLabel: string;
-  enabled: unknown;
-  currentModel: string | null;
-  sessionModel?: string | null;
-  onChange: (next: string[]) => void;
+  models: readonly BackendModel[];
+  disabled: readonly string[];
+  custom: readonly string[];
+  /** The list is being fetched (shown as a quiet line; the rows stay). */
+  loading: boolean;
+  /** Why the last fetch failed, or null: the rows are then the last list known. */
+  failure: string | null;
+  onDisabledChange: (next: string[]) => void;
+  onCustomChange: (next: string[]) => void;
+  onRetry: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(true);
-  const [custom, setCustom] = useState("");
+  const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // with no list at all (never loaded) the default is still there
   const rows = useMemo(
-    () => buildModelRows(enabled, { currentModel, sessionModel }),
-    [enabled, currentModel, sessionModel],
+    () =>
+      models.some((m) => m.id === DEFAULT_MODEL_ID)
+        ? models
+        : [
+            {
+              id: DEFAULT_MODEL_ID,
+              label: "Default",
+              variants: [],
+              available: true,
+            } satisfies BackendModel,
+            ...models,
+          ],
+    [models],
   );
-  const shown = rows.filter((r) => matches(r, query));
-  const count = rows.filter((r) => r.enabled).length;
+  const on = (m: BackendModel) => m.id === DEFAULT_MODEL_ID || isModelOn(m, disabled, []);
+  const shown = rows.filter((m) => matchesQuery(query, m.label, m.id, m.description));
+  const count = rows.filter(on).length;
 
   function addCustom() {
-    const id = custom.trim();
+    const id = name.trim();
     if (!id) return;
     if (!isValidModelId(id)) {
       setError("Use letters, digits and . _ : [ ] / - only, not starting with a dash.");
       return;
     }
     setError(null);
-    onChange(toggleModel(enabled, id, true));
-    setCustom("");
+    if (!rows.some((m) => m.id === id)) onCustomChange([...custom, id]);
+    setName("");
   }
 
   return (
@@ -88,40 +105,55 @@ export function AgentModels({
         >
           {count}
         </span>
+        {loading && (
+          <span
+            role="status"
+            data-agent-models-loading
+            className="text-[12px] font-normal text-[var(--text-muted)]"
+          >
+            Refreshing…
+          </span>
+        )}
       </button>
+      {failure && (
+        <div role="alert" data-agent-models-error className="mt-1 flex items-center gap-3">
+          <span className="min-w-0 flex-1 break-words text-[12px] text-[var(--danger)]">
+            Could not load models: {failure}
+          </span>
+          <button type="button" className={BUTTON} onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      )}
       {open && (
         <ul className="mt-1">
-          {shown.map((row) => (
+          {shown.map((m) => (
             <li
-              key={row.id}
-              data-agent-model={row.id}
+              key={m.id}
+              data-agent-model={m.id}
               className="flex items-center justify-between gap-4 py-2"
             >
               <div className="min-w-0 flex-1">
-                <div className="text-[13px] text-[var(--text-primary)]">
-                  {row.label}
-                  {row.legacy && (
-                    <span className="ml-2 text-[11px] text-[var(--text-muted)]">older</span>
-                  )}
+                <div className="text-[13px] text-[var(--text-primary)]">{m.label}</div>
+                <div className="text-[12px] text-[var(--text-muted)]">
+                  {m.custom ? "Custom model." : m.description}
                 </div>
-                <div className="text-[12px] text-[var(--text-muted)]">{row.description}</div>
               </div>
-              {row.custom && row.enabled && (
+              {m.custom && (
                 <button
                   type="button"
-                  aria-label={`Remove ${row.id}`}
-                  onClick={() => onChange(toggleModel(enabled, row.id, false))}
+                  aria-label={`Remove ${m.id}`}
+                  onClick={() => onCustomChange(custom.filter((c) => c !== m.id))}
                   className="shrink-0 rounded-md px-1.5 text-[12px] text-[var(--text-muted)] hover:bg-[var(--item-hover-bg)]"
                 >
                   Remove
                 </button>
               )}
               <BooleanControl
-                label={`Show ${row.label} in the model picker`}
-                value={row.enabled}
-                onChange={(on) =>
-                  row.id !== DEFAULT_MODEL_ID && onChange(toggleModel(enabled, row.id, on))
-                }
+                label={`Show ${m.label} in the model picker`}
+                value={on(m)}
+                disabled={m.id === DEFAULT_MODEL_ID}
+                onChange={(next) => onDisabledChange(switchedAfter(disabled, m.id, next, true))}
               />
             </li>
           ))}
@@ -141,8 +173,8 @@ export function AgentModels({
           type="text"
           aria-label="Add custom model"
           placeholder="Add custom model…  (an alias or full model name)"
-          value={custom}
-          onChange={(e) => setCustom(e.target.value)}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
           className={INPUT}
         />
         <button

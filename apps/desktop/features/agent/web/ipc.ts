@@ -46,6 +46,8 @@ type Command<K extends string, A extends object> = { args: A; result: Ret<K> };
 
 export interface AgentCommands {
   agent_detect_binary: Command<"agent_detect_binary", { binaryOverride?: Opt<string> }>;
+  /** The models the backend's program lists (null: Claude's). */
+  agent_list_models: Command<"agent_list_models", { backend?: Opt<string> }>;
   agent_start: Command<
     "agent_start",
     {

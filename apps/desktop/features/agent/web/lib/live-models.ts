@@ -1,10 +1,11 @@
 /**
  * The model chip's list, and the start's model, for a backend whose models come live
- * (`modelsSource: "live"`). One rule everywhere (`resolveModel`, `isModelEnabled` in
- * `@/lib/features/agent-backends`): the backend's list minus the models the user switched off, a
- * blank model being the first of those. The chat's current model is always kept in the chip (it
- * never shows a value it cannot list). Effort levels are the model's variants that Writer can
- * select (`EFFORT_LEVELS`); `none` and `minimal` are not offered.
+ * (`modelsSource: "live"`: Claude's from the CLI, OpenCode's from its server). One rule everywhere
+ * (`resolveModel`, `isModelEnabled` in `@/lib/features/agent-backends`): the backend's list minus
+ * the models the user switched off, a blank model being the backend's own default (`blankModel`:
+ * Claude, whose list may describe it in a `default` row) or the first of those. The chat's current
+ * model is always kept in the chip (it never shows a value it cannot list). Effort levels are the
+ * model's variants that Writer can select (`EFFORT_LEVELS`); `none` and `minimal` are not offered.
  */
 import {
   isModelOn,
@@ -17,7 +18,33 @@ import {
 } from "@/lib/features/agent-backends";
 import { useSettingsStore } from "@/stores/settings-store";
 import type { AgentBackendDescriptor } from "./backends";
-import { DEFAULT_MODEL_ID, type ModelChoice } from "./model-catalog";
+import { DEFAULT_MODEL_ID, type ModelChoice } from "./model-ids";
+
+/** The reported id of a running model without a context-size mark (`claude-opus-5-5[1m]`). */
+const bare = (id: string) => id.replace(/\[[^\]]*\]$/, "");
+
+/** Does asking for `alias` run `id`? The alias is `id`, or the list says the alias resolves to it
+ *  (`opus` resolves to `claude-opus-5-5`). Never a guess from the names. */
+export function aliasCovers(models: readonly BackendModel[], alias: string, id: string): boolean {
+  return alias === id || models.find((m) => m.id === alias)?.resolvesTo === bare(id);
+}
+
+/** The effort levels the model `id` of the list offers (Writer's `EFFORT_LEVELS` among its
+ *  variants), or null when the list does not describe it (a name the user typed): any is tried. */
+export function effortLevelsOf(models: readonly BackendModel[], id: string): string[] | null {
+  const m = models.find((x) => x.id === id);
+  return m ? selectableEfforts(m.variants) : null;
+}
+
+/** The model of the list a running id belongs to: the id itself, else an alias that resolves to
+ *  it (the `default` row is not one: it resolves to whatever the others do). */
+export function modelOfId(models: readonly BackendModel[], id: string): BackendModel | undefined {
+  const running = bare(id);
+  return (
+    models.find((m) => m.id === id) ??
+    models.find((m) => m.id !== DEFAULT_MODEL_ID && m.resolvesTo === running)
+  );
+}
 
 export function liveModelChoices(
   models: readonly BackendModel[],
@@ -28,6 +55,9 @@ export function liveModelChoices(
     /** Models seen earlier: a current model the list no longer offers (a switched-off provider's)
      *  keeps its name and its off mark. */
     known?: ReadonlyMap<string, BackendModel>;
+    /** The backend's own default has a `default` row in the list (it is the Default choice, not a
+     *  second one). */
+    ownDefault?: boolean;
   } = {},
   offProviders: readonly string[] = [],
 ): ModelChoice[] {
@@ -45,17 +75,43 @@ export function liveModelChoices(
       efforts,
     };
   };
-  const rows = models
+  const ownDefault = opts.ownDefault === true;
+  const own = ownDefault ? models.find((m) => m.id === DEFAULT_MODEL_ID) : undefined;
+  const listed = ownDefault ? models.filter((m) => m.id !== DEFAULT_MODEL_ID) : models;
+  const rows = listed
     .filter((m) => on(m) || (m.available && m.id === opts.currentModel))
     .map(choice);
-  // a model the list does not (or not yet) know: as last seen, else shown by its id
+  // a model the list does not (or not yet) know: as last seen, else the alias that runs it, else
+  // shown by its id
   for (const id of [opts.currentModel, opts.sessionModel]) {
     if (id && !rows.some((r) => r.id === id) && !models.some((m) => m.id === id)) {
       const seen = opts.known?.get(id);
+      const alias = ownDefault ? modelOfId(listed, id) : undefined;
       rows.push(
-        seen ? choice(seen) : { id, label: id, value: id, supportsEffort: false, efforts: [] },
+        seen
+          ? choice(seen)
+          : alias
+            ? { ...choice(alias), id, value: id }
+            : ownDefault
+              ? // not described: it may take any effort, as a name the user typed does
+                { id, label: id, value: id, supportsEffort: true }
+              : { id, label: id, value: id, supportsEffort: false, efforts: [] },
       );
     }
+  }
+  if (ownDefault) {
+    // the backend's own default: described by its `default` row, else not at all (any effort)
+    const efforts = own ? selectableEfforts(own.variants) : undefined;
+    return [
+      {
+        id: DEFAULT_MODEL_ID,
+        label: own?.label ?? "Default",
+        value: null,
+        supportsEffort: efforts ? efforts.length > 0 : true,
+        ...(efforts ? { efforts } : {}),
+      },
+      ...rows,
+    ];
   }
   // blank means the backend's own first pick: its levels are that model's
   const first = resolveModel(models, disabled, null, offProviders);
@@ -72,15 +128,16 @@ export function liveModelChoices(
   ];
 }
 
-/** What a start sends as the model and effort. A blank model of a live backend is resolved here
- *  (the first enabled model of its list) and always passed; the effort is kept only when that
- *  model takes it. Throws when nothing is available, or when the model asked for is switched off
- *  (no start is made). Other backends: as is. */
+/** What a start sends as the model and effort. A blank model of a live backend with no default of
+ *  its own is resolved here (the first enabled model of its list) and always passed; the effort is
+ *  kept only when that model takes it. Throws when nothing is available, or when the model asked
+ *  for is switched off (no start is made). A backend whose blank is its own default (Claude) and
+ *  any other backend: as is, with no wait on its list: the start never waits on the CLI's answer. */
 export async function resolveStartModel(
   backend: AgentBackendDescriptor,
   choice: { model: string | null; effort: string | null },
 ): Promise<{ model: string | null; effort: string | null }> {
-  if (backend.modelsSource !== "live") return choice;
+  if (backend.modelsSource !== "live" || backend.blankModel === "backend-default") return choice;
   const { settings } = useSettingsStore.getState();
   const disabled = settingList(settings, backend.keys.disabledModels);
   const offProviders = settingList(settings, backend.keys.disabledProviders);

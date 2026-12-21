@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   backendById,
+  claudeModelRow,
   listBackends,
   compareVersions,
   deriveBackendStatus,
@@ -8,18 +9,20 @@ import {
 } from "@features/agent/web/lib/backends";
 import type { AgentBinaryInfo } from "@features/agent/web/lib/events";
 import {
-  CLAUDE_MODEL_CATALOG,
-  DEFAULT_ENABLED_MODELS,
-  MODEL_CATALOG_VERSION,
-  buildModelRows,
-  enabledModelChoices,
+  DEFAULT_MODEL_ID,
   isValidModelId,
   modelIdToSetting,
   modelSettingToId,
-  modelSupportsEffort,
-  normalizeEnabled,
-  toggleModel,
-} from "@features/agent/web/lib/model-catalog";
+} from "@features/agent/web/lib/model-ids";
+import {
+  aliasCovers,
+  effortLevelsOf,
+  liveModelChoices,
+  modelOfId,
+  resolveStartModel,
+} from "@features/agent/web/lib/live-models";
+import { withCustomModels, type BackendModel } from "@/lib/features/agent-backends";
+import { CLAUDE_ROWS } from "./helpers/claude-models";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
 
 describe("backend registry", () => {
@@ -99,17 +102,22 @@ describe("backend registry", () => {
   });
 });
 
-describe("model catalog", () => {
-  it("is versioned and starts with the default entry", () => {
-    expect(MODEL_CATALOG_VERSION).toBeGreaterThan(0);
-    expect(CLAUDE_MODEL_CATALOG[0].id).toBe("default");
-    expect(new Set(CLAUDE_MODEL_CATALOG.map((m) => m.id)).size).toBe(CLAUDE_MODEL_CATALOG.length);
-    for (const m of CLAUDE_MODEL_CATALOG) expect(isValidModelId(m.id)).toBe(true);
+const LIST = CLAUDE_ROWS.map(claudeModelRow);
+
+describe("Claude's models come from the CLI, not from a catalog", () => {
+  it("is a live backend whose blank model is its own default", () => {
+    const claude = backendById("claude")!;
+    expect(claude.modelsSource).toBe("live");
+    expect(claude.blankModel).toBe("backend-default");
+    expect(claude.keys.disabledModels).toBe("agent.claude.disabled-models");
+    expect(claude.keys.customModels).toBe("agent.claude.custom-models");
   });
 
-  it("the schema default equals the catalog default", () => {
-    const def = SETTINGS_SCHEMA.find((d) => d.key === "agent.enabled-models")!;
-    expect(def.default).toEqual([...DEFAULT_ENABLED_MODELS]);
+  it("keeps no list in the schema: on unless switched off, and no allowlist", () => {
+    for (const key of ["agent.claude.disabled-models", "agent.claude.custom-models"]) {
+      expect(SETTINGS_SCHEMA.find((d) => d.key === key)?.default, key).toEqual([]);
+    }
+    expect(SETTINGS_SCHEMA.find((d) => d.key === "agent.enabled-models")).toBeUndefined();
   });
 
   it("validates ids like the Rust side", () => {
@@ -119,35 +127,6 @@ describe("model catalog", () => {
       expect(isValidModelId(bad), bad).toBe(false);
   });
 
-  it("normalises the enabled list: default first and always, valid, unique", () => {
-    expect(normalizeEnabled(["opus", "opus", "bad id", 5, " haiku "])).toEqual([
-      "default",
-      "opus",
-      "haiku",
-    ]);
-    expect(normalizeEnabled(undefined)).toEqual([...DEFAULT_ENABLED_MODELS]);
-    expect(normalizeEnabled([])).toEqual(["default"]);
-  });
-
-  it("toggles models but never switches default off", () => {
-    expect(toggleModel(["default", "opus"], "sonnet", true)).toEqual(["default", "opus", "sonnet"]);
-    expect(toggleModel(["default", "opus"], "opus", false)).toEqual(["default"]);
-    expect(toggleModel(["default", "opus"], "default", false)).toEqual(["default", "opus"]);
-  });
-
-  it("adds rows for unknown models (custom, current, session) after the catalog", () => {
-    const rows = buildModelRows(["default", "my-org/x"], {
-      currentModel: "legacy-1",
-      sessionModel: "claude-sonnet-5-5",
-    });
-    expect(rows.slice(0, CLAUDE_MODEL_CATALOG.length).every((r) => !r.custom)).toBe(true);
-    const extra = rows.slice(CLAUDE_MODEL_CATALOG.length);
-    expect(extra.map((r) => [r.id, r.enabled, r.custom])).toEqual([
-      ["my-org/x", true, true],
-      ["legacy-1", false, true],
-    ]);
-  });
-
   it("maps the setting to ids and back", () => {
     expect(modelSettingToId("")).toBe("default");
     expect(modelSettingToId("opus")).toBe("opus");
@@ -155,24 +134,104 @@ describe("model catalog", () => {
     expect(modelIdToSetting("opus")).toBe("opus");
   });
 
-  it("knows which models take an effort", () => {
-    expect(modelSupportsEffort("")).toBe(true);
-    expect(modelSupportsEffort("sonnet")).toBe(true);
-    expect(modelSupportsEffort("haiku")).toBe(false);
-    expect(modelSupportsEffort("some-custom")).toBe(true);
+  it("maps a CLI row: the effort levels it names, none when it does not say it takes effort", () => {
+    const [def, , , , , old] = LIST;
+    expect(def).toMatchObject({
+      id: "default",
+      label: "Default (recommended)",
+      resolvesTo: "claude-fable-5-2",
+      variants: ["low", "medium", "high", "xhigh"],
+    });
+    expect(old).toMatchObject({ id: "claude-haiku-4-5-20251001", variants: [] });
+    // says it takes effort without naming levels: every level Writer offers
+    expect(
+      claudeModelRow({ id: "m", label: "M", supportsEffort: true, effortLevels: [] }).variants,
+    ).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
-  it("gives the composer only enabled models plus the chat's current one", () => {
-    const choices = enabledModelChoices(["default", "sonnet"], { currentModel: "haiku" });
+  it("an alias covers the id it resolves to, never a name that merely contains it", () => {
+    expect(aliasCovers(LIST, "opus", "claude-opus-5-5")).toBe(true);
+    expect(aliasCovers(LIST, "opus", "claude-opus-5-5[1m]")).toBe(true);
+    expect(aliasCovers(LIST, "opus", "claude-opus-4-1")).toBe(false);
+    expect(aliasCovers(LIST, "haiku", "claude-haiku-4-5-20251001")).toBe(false);
+    expect(aliasCovers(LIST, "claude-x", "claude-x")).toBe(true);
+    expect(aliasCovers([], "opus", "claude-opus-5-5")).toBe(false);
+    expect(modelOfId(LIST, "claude-fable-5-2")?.id).toBe("fable"); // not the default row
+    expect(modelOfId(LIST, "opus")?.id).toBe("opus");
+    expect(modelOfId(LIST, "nope")).toBeUndefined();
+  });
+
+  it("knows the levels of a listed model and says nothing of an unlisted one", () => {
+    expect(effortLevelsOf(LIST, "opus")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(effortLevelsOf(LIST, "claude-haiku-4-5-20251001")).toEqual([]);
+    expect(effortLevelsOf(LIST, "some-custom")).toBeNull();
+  });
+
+  it("adds the names the user typed after the list, once, never twice a listed one", () => {
+    const all = withCustomModels(LIST, ["my-org/x", "opus", "my-org/x"]);
+    expect(all.slice(LIST.length).map((m) => [m.id, m.custom])).toEqual([["my-org/x", true]]);
+  });
+
+  it("offers the models that are on, the default described by its own row", () => {
+    const choices = liveModelChoices(LIST, ["opus"], { ownDefault: true });
     expect(choices.map((c) => [c.id, c.value])).toEqual([
       ["default", null],
       ["sonnet", "sonnet"],
+      ["fable", "fable"],
       ["haiku", "haiku"],
+      ["claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"],
     ]);
-    expect(enabledModelChoices(["default", "sonnet"]).map((c) => c.id)).toEqual([
-      "default",
-      "sonnet",
-    ]);
-    expect(enabledModelChoices(undefined).map((c) => c.id)).toEqual([...DEFAULT_ENABLED_MODELS]);
+    expect(choices[0]).toMatchObject({
+      label: "Default (recommended)",
+      supportsEffort: true,
+      efforts: ["low", "medium", "high", "xhigh"],
+    });
+    expect(choices.at(-1)).toMatchObject({ supportsEffort: false, efforts: [] });
+  });
+
+  it("a model nothing switched off is on: a new one needs no visit to Settings", () => {
+    const newer: BackendModel = { id: "future", label: "Future 6", variants: [], available: true };
+    expect(liveModelChoices([...LIST, newer], [], { ownDefault: true }).map((c) => c.id)).toContain(
+      "future",
+    );
+  });
+
+  it("keeps the chat's own model listed when it is switched off, and says so", () => {
+    const choices = liveModelChoices(LIST, ["opus"], { ownDefault: true, currentModel: "opus" });
+    expect(choices.find((c) => c.id === "opus")?.off).toBe(true);
+  });
+
+  it("names a model the chat runs by the alias that resolves to it, with that alias's mark", () => {
+    const run = (disabled: string[]) =>
+      liveModelChoices(LIST, disabled, {
+        ownDefault: true,
+        currentModel: "claude-sonnet-5-5",
+      }).find((c) => c.id === "claude-sonnet-5-5")!;
+    expect(run([])).toMatchObject({ label: "Sonnet 5.5", value: "claude-sonnet-5-5" });
+    expect(run([]).off).toBeUndefined();
+    expect(run(["sonnet"]).off).toBe(true);
+  });
+
+  it("without a list only Default, the custom names and the chat's model are offered", () => {
+    const custom = withCustomModels([], ["my-org/x"]);
+    const choices = liveModelChoices(custom, [], { ownDefault: true, currentModel: "opus" });
+    expect(choices.map((c) => c.id)).toEqual(["default", "my-org/x", "opus"]);
+    // not described: any effort may be tried
+    expect(choices[0]).toMatchObject({ label: "Default", supportsEffort: true });
+    expect(choices[0]!.efforts).toBeUndefined();
+    expect(choices[2]).toMatchObject({ supportsEffort: true });
+  });
+
+  it("a start never waits on the list: blank passes as is, a chosen model as chosen", async () => {
+    const claude = backendById("claude")!;
+    expect(await resolveStartModel(claude, { model: null, effort: "high" })).toEqual({
+      model: null,
+      effort: "high",
+    });
+    expect(await resolveStartModel(claude, { model: "opus", effort: null })).toEqual({
+      model: "opus",
+      effort: null,
+    });
+    expect(DEFAULT_MODEL_ID).toBe("default");
   });
 });

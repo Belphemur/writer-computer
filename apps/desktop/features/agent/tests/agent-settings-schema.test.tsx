@@ -14,6 +14,8 @@ import {
 } from "@tests/helpers/dropdown";
 import { memoryOverview } from "@features/agent/tests/memory-fixture";
 import { mcpMenu } from "@features/agent/tests/mcp-fixture";
+import { CLAUDE_ROWS, LIST_MODELS } from "@features/agent/tests/helpers/claude-models";
+import { resetBackendModelsForTests } from "@/lib/features/agent-backends";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
@@ -66,7 +68,8 @@ describe("agent.* settings contract", () => {
       "agent.default-backend": "claude",
       "agent.model": "",
       "agent.effort": "default",
-      "agent.enabled-models": ["default", "opus", "sonnet", "haiku"],
+      "agent.claude.disabled-models": [],
+      "agent.claude.custom-models": [],
       "agent.permission-mode": "manual",
       "agent.allowed-tools": DEFAULT_ALLOWED,
       "agent.disallowed-tools": [],
@@ -180,6 +183,9 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
   let root: Root;
   const setCalls: [string, unknown][] = [];
   let detect: Record<string, unknown>;
+  /** What the CLI's model list answers (one call per ask); a function to hold or fail it. */
+  let listAnswer: () => Promise<unknown>;
+  let listCalls: number;
 
   const flush = () => act(async () => {});
   async function mount() {
@@ -197,7 +203,9 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     );
     await flush();
   }
-  const q = (sel: string) => container.querySelector<HTMLElement>(sel);
+  /** The model rows have loaded (the list answers after the page opened). */
+  const listed = () => vi.waitFor(() => expect(q('[data-agent-model="opus"]')).not.toBeNull());
+  const q = <T extends HTMLElement = HTMLElement>(sel: string) => container.querySelector<T>(sel);
   const buttonByText = (text: string, within: ParentNode = container) =>
     [...within.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
 
@@ -215,7 +223,14 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     setCalls.length = 0;
     detect = { found: true, path: "/synthetic/bin/claude", version: "2.1.325", source: "path" };
     invokeMock.mockReset();
+    resetBackendModelsForTests();
+    listCalls = 0;
+    listAnswer = async () => CLAUDE_ROWS;
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === LIST_MODELS) {
+        listCalls++;
+        return listAnswer();
+      }
       if (cmd === "plugin:agent|agent_detect_binary") return detect;
       if (cmd === "plugin:agent|agent_memory_list") return memoryOverview({ vaultFiles: [] });
       if (cmd === "plugin:agent|agent_mcp_servers") return mcpMenu();
@@ -341,29 +356,41 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     });
   });
 
-  it("lists the catalog with the enabled count and toggles models", async () => {
+  it("lists the CLI's models, all on, and switching one off writes the switched-off list", async () => {
     await mount();
-    expect(q("[data-agent-models-count]")?.textContent).toBe("4");
+    await listed();
+    expect(q("[data-agent-models-count]")?.textContent).toBe("6");
     const rows = [...container.querySelectorAll<HTMLElement>("[data-agent-model]")].map(
       (r) => r.dataset.agentModel,
     );
-    expect(rows.slice(0, 4)).toEqual(["default", "opus", "sonnet", "haiku"]);
-    expect(rows).toContain("claude-sonnet-5-5");
-    const sw = q('[data-agent-model="claude-sonnet-5-5"] [role="switch"]')!;
-    expect(sw.getAttribute("aria-checked")).toBe("false");
-    await act(async () => sw.click());
-    await flush();
-    expect(useSettingsStore.getState().settings["agent.enabled-models"]).toEqual([
+    expect(rows).toEqual([
       "default",
       "opus",
       "sonnet",
+      "fable",
       "haiku",
-      "claude-sonnet-5-5",
+      "claude-haiku-4-5-20251001",
     ]);
+    // the CLI's own name and line
+    expect(q('[data-agent-model="fable"]')!.textContent).toContain("Fable 5.2");
+    expect(q('[data-agent-model="fable"]')!.textContent).toContain(
+      "For your toughest challenges \u00b7 Org default",
+    );
+    // the default cannot be switched off
+    expect(q<HTMLButtonElement>('[data-agent-model="default"] [role="switch"]')!.disabled).toBe(
+      true,
+    );
+    const sw = q('[data-agent-model="fable"] [role="switch"]')!;
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    await act(async () => sw.click());
+    await flush();
+    expect(useSettingsStore.getState().settings["agent.claude.disabled-models"]).toEqual(["fable"]);
+    expect(q("[data-agent-models-count]")?.textContent).toBe("5");
   });
 
-  it("filters models by search and adds a custom model", async () => {
+  it("filters models by search and adds a custom model to its own list", async () => {
     await mount();
+    await listed();
     const search = q('input[aria-label="Search Claude models"]') as HTMLInputElement;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
@@ -376,7 +403,7 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
       [...container.querySelectorAll<HTMLElement>("[data-agent-model]")].map(
         (r) => r.dataset.agentModel,
       ),
-    ).toEqual(["haiku", "claude-haiku-5-5", "claude-haiku-4-5"]);
+    ).toEqual(["haiku", "claude-haiku-4-5-20251001"]);
     const add = q('input[aria-label="Add custom model"]') as HTMLInputElement;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(add, "--bad");
@@ -397,25 +424,48 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
       add.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
     );
     await flush();
-    expect(useSettingsStore.getState().settings["agent.enabled-models"]).toContain(
+    expect(useSettingsStore.getState().settings["agent.claude.custom-models"]).toEqual([
       "my-org/model:1",
+    ]);
+    // the allowlist the old page wrote is gone
+    expect(useSettingsStore.getState().settings["agent.enabled-models"]).toBeUndefined();
+    // it is a row, with Remove, and the list it removes from is the custom one
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      buttonByText("Remove", q('[data-agent-model="my-org/model:1"]')!)!.click(),
     );
+    await flush();
+    expect(useSettingsStore.getState().settings["agent.claude.custom-models"]).toEqual([]);
   });
 
-  it("greys the effort select out for a model without effort levels", async () => {
+  it("greys the effort select out for a model the CLI gives no effort levels", async () => {
     useSettingsStore.setState({
       settings: {
         ...useSettingsStore.getState().settings,
-        "agent.model": "haiku",
+        "agent.model": "claude-haiku-4-5-20251001",
       },
     });
     await mount();
+    await listed();
     expect(dropdownTrigger("Default effort")!.disabled).toBe(true);
-    expect(dropdownText("Default model")).toBe("Haiku");
+    expect(dropdownText("Default model")).toBe("Haiku 4.5");
+  });
+
+  it("offers the effort levels of the chosen model, from the CLI's list", async () => {
+    await mount();
+    await listed();
+    // the default model's row names low to xhigh: no Max
+    openDropdown(dropdownTrigger("Default effort")!);
+    expect(dropdownValues()).toEqual(["default", "low", "medium", "high", "xhigh"]);
+    closeDropdown();
   });
 
   it("Default model and Default effort write the same values the selects wrote", async () => {
     await mount();
+    await listed();
     expect(dropdownText("Default model")).toBe("Agent default");
     pickDropdownValue("Default model", "opus");
     await act(async () => {});
@@ -428,6 +478,120 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     expect(setCalls.at(-1)).toEqual(["agent.effort", "high"]);
   });
 
+  it("offers a model switched off nowhere but Settings, and keeps the stored one shown", async () => {
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        "agent.model": "opus",
+        "agent.claude.disabled-models": ["opus", "fable"],
+      },
+    });
+    await mount();
+    await listed();
+    openDropdown(dropdownTrigger("Default model")!);
+    // the models that are on, the default, and the stored one though it is off
+    expect(dropdownValues()).toEqual([
+      "default",
+      "sonnet",
+      "haiku",
+      "claude-haiku-4-5-20251001",
+      "opus",
+    ]);
+    closeDropdown();
+  });
+
+  it("asks the CLI for its models when the page opens and shows the last list meanwhile", async () => {
+    await mount();
+    await listed();
+    expect(listCalls).toBe(1); // the load and the refresh are one ask
+    act(() => root.unmount());
+    // the second opening: the last list is on screen at once, the new answer is awaited
+    let answer!: (rows: unknown) => void;
+    listAnswer = () => new Promise((r) => (answer = r));
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<SettingsPanel isActive />);
+    });
+    await vi.waitFor(() => expect(q("[data-agent-models-loading]")).not.toBeNull(), {
+      timeout: 20_000,
+    });
+    expect(listCalls).toBe(2);
+    expect(q('[data-agent-model="fable"]')).not.toBeNull();
+    // a click on Re-detect while it runs starts no second ask
+    await act(async () => buttonByText("Re-detect")!.click());
+    expect(listCalls).toBe(2);
+    await act(async () =>
+      answer([
+        ...CLAUDE_ROWS,
+        {
+          id: "future",
+          label: "Future 6",
+          supportsEffort: false,
+          effortLevels: [],
+        },
+      ]),
+    );
+    await flush();
+    expect(q("[data-agent-models-loading]")).toBeNull();
+    // a model the CLI newly lists is on without a visit to Settings
+    expect(q('[data-agent-model="future"] [role="switch"]')?.getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    // Re-detect asks again once nothing runs
+    await act(async () => buttonByText("Re-detect")!.click());
+    await flush();
+    expect(listCalls).toBe(3);
+  });
+
+  it("keeps the last list and says why when the refresh fails", async () => {
+    await mount();
+    await listed();
+    act(() => root.unmount());
+    listAnswer = async () => {
+      throw new Error("it did not answer");
+    };
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<SettingsPanel isActive />);
+    });
+    await vi.waitFor(() => expect(q("[data-agent-models-error]")).not.toBeNull(), {
+      timeout: 20_000,
+    });
+    expect(q("[data-agent-models-error]")!.textContent).toContain("it did not answer");
+    // the rows are still the last list, never a baked-in one
+    expect(q('[data-agent-model="fable"]')).not.toBeNull();
+    expect(q("[data-agent-models-count]")?.textContent).toBe("6");
+    // Retry asks again, and a good answer clears the line
+    listAnswer = async () => CLAUDE_ROWS;
+    await act(async () => buttonByText("Retry")!.click());
+    await flush();
+    expect(q("[data-agent-models-error]")).toBeNull();
+  });
+
+  it("with no list ever loaded offers only Default and the custom names, and says why", async () => {
+    listAnswer = async () => {
+      throw new Error("this version does not list its models");
+    };
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        "agent.claude.custom-models": ["my-org/x"],
+      },
+    });
+    await mount();
+    await vi.waitFor(() => expect(q("[data-agent-models-error]")).not.toBeNull(), {
+      timeout: 20_000,
+    });
+    expect(q("[data-agent-models-error]")!.textContent).toContain(
+      "this version does not list its models",
+    );
+    expect(
+      [...container.querySelectorAll<HTMLElement>("[data-agent-model]")].map(
+        (r) => r.dataset.agentModel,
+      ),
+    ).toEqual(["default", "my-org/x"]);
+  });
+
   it("explains auto mode and edits the rule lists; bypass is not offered", async () => {
     await mount();
     expect(container.textContent).toContain("Auto mode permissions");
@@ -437,28 +601,35 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     expect(container.textContent).not.toContain("bypassPermissions (");
   });
 
-  it("shows one dropdown per tier, fed by the model catalog, with a custom entry", async () => {
+  it("shows one dropdown per tier, fed by the CLI's list, with a custom entry", async () => {
     await mount();
+    await listed();
     const trigger = (tier: string) =>
       q(`[data-agent-tier-model="${tier}"] button[data-dropdown-trigger]`)!;
     expect(AGENT_TIERS.map((t) => trigger(t).textContent)).toEqual([
-      "Haiku",
-      "Sonnet",
+      "Haiku 5.5",
+      "Sonnet 5.5",
       "Chat's own model",
     ]);
     openDropdown(trigger("cheap"));
     const ids = dropdownValues();
-    // "Chat's own model" is pinned above the catalog
-    expect(ids.slice(0, 4)).toEqual(["default", "opus", "sonnet", "haiku"]);
-    expect(ids).toContain("claude-haiku-5-5");
+    // "Chat's own model" is pinned above the list
+    expect(ids).toEqual([
+      "default",
+      "opus",
+      "sonnet",
+      "fable",
+      "haiku",
+      "claude-haiku-4-5-20251001",
+    ]);
     // no bare text field and no Custom row until a name is typed
     expect(q('[data-agent-tier-model="cheap"] input')).toBeNull();
     expect(dropdownOptions().some((o) => o.textContent?.startsWith("Custom"))).toBe(false);
     closeDropdown();
 
-    pickDropdownValue(trigger("cheap"), "claude-haiku-4-5");
+    pickDropdownValue(trigger("cheap"), "claude-haiku-4-5-20251001");
     await act(async () => {});
-    expect(setCalls.at(-1)).toEqual(["agent.claude.model-cheap", "claude-haiku-4-5"]);
+    expect(setCalls.at(-1)).toEqual(["agent.claude.model-cheap", "claude-haiku-4-5-20251001"]);
 
     openDropdown(trigger("standard"));
     typeInDropdown("--bad");
@@ -468,7 +639,7 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     const free = () => document.querySelector<HTMLElement>("[data-dropdown-free]")!;
     expect(free().getAttribute("aria-disabled")).toBe("true");
     act(() => free().click());
-    expect(setCalls.at(-1)).toEqual(["agent.claude.model-cheap", "claude-haiku-4-5"]);
+    expect(setCalls.at(-1)).toEqual(["agent.claude.model-cheap", "claude-haiku-4-5-20251001"]);
     typeInDropdown("my-org/model:1");
     expect(free().textContent).toBe('Use "my-org/model:1"');
     act(() => free().click());

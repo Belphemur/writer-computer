@@ -9,13 +9,14 @@ import { useMemo } from "react";
 import { useRegistryItems } from "@/hooks/use-registry-items";
 import {
   agentBackendContributions,
+  EFFORT_LEVELS,
   type AgentBackendContribution,
   type BackendModel,
   type BackendSettingKeys,
   type DetectedProgram,
   type OwnedAgentBackend,
 } from "@/lib/features/agent-backends";
-import type { AgentBinaryInfo } from "./events";
+import type { AgentBinaryInfo, AgentModel } from "./events";
 import { agentSettingDefault } from "./setting-default";
 import { claudeTierSettingKey, AGENT_TIERS } from "./agent-roles";
 import { createTauriAgentClient, type AgentClient } from "./client";
@@ -42,8 +43,11 @@ export type AgentBackendDescriptor = {
   signIn: { hint: string; command: string };
   /** Added to the shell approval card after its neutral line. */
   shellNote?: string;
-  /** Where its model list comes from: Claude's cannot be discovered (a static catalog). */
-  modelsSource: "static-catalog" | "live" | "none";
+  /** Where its model list comes from: the program or its server says (`live`), or there is none. */
+  modelsSource: "live" | "none";
+  /** What a chat with no model chosen runs: the backend's own default (Claude: no `--model`; the
+   *  list may carry a `default` row that describes it) or the first model of the list that is on. */
+  blankModel: "backend-default" | "first-listed";
   /** Is the chat id also the backend's session id (Claude's `--session-id`)? Else the id is the
    *  backend's own (`ses_...`) and a chat that never started one has none to resume. */
   chatIdIsSession: boolean;
@@ -61,6 +65,29 @@ export type AgentBackendDescriptor = {
 /** The backend a chat without a choice uses: the schema default of `agent.default-backend`. */
 export const DEFAULT_BACKEND_ID = agentSettingDefault("agent.default-backend") as string;
 
+/** Claude's model as the shared list row: the effort levels it names, else all of them when it
+ *  says it takes effort, else none (an absent `supportsEffort` is no). */
+export const claudeModelRow = (m: AgentModel): BackendModel => ({
+  id: m.id,
+  label: m.label,
+  description: m.description ?? undefined,
+  resolvesTo: m.resolvesTo ?? undefined,
+  variants: !m.supportsEffort
+    ? []
+    : m.effortLevels.length > 0
+      ? m.effortLevels
+      : [...EFFORT_LEVELS],
+  available: true,
+});
+
+/** Claude's own list, from the CLI (`agent_list_models`: one `initialize`, no turn). Rejects with
+ *  why it could not, or when the answer is not a list. */
+async function listClaudeModels(): Promise<BackendModel[]> {
+  const rows = await createTauriAgentClient().listModels({ backend: null });
+  if (!Array.isArray(rows)) throw new Error("Claude gave no model list");
+  return rows.map(claudeModelRow);
+}
+
 const CLAUDE: AgentBackendDescriptor = {
   id: DEFAULT_BACKEND_ID,
   label: "Claude",
@@ -75,9 +102,13 @@ const CLAUDE: AgentBackendDescriptor = {
     binaryPath: "agent.binary-path",
     model: "agent.model",
     effort: "agent.effort",
+    disabledModels: "agent.claude.disabled-models",
+    customModels: "agent.claude.custom-models",
     tiers: Object.fromEntries(AGENT_TIERS.map((t) => [t, claudeTierSettingKey(t)])),
   },
-  modelsSource: "static-catalog",
+  modelsSource: "live",
+  blankModel: "backend-default",
+  models: listClaudeModels,
   chatIdIsSession: true,
   effortRestarts: true,
 };
@@ -94,6 +125,7 @@ const CODEX: AgentBackendDescriptor = {
   signIn: { hint: "", command: "codex" },
   keys: { ...CLAUDE.keys, tiers: {} },
   modelsSource: "none",
+  blankModel: "first-listed",
   chatIdIsSession: false,
   effortRestarts: false,
 };
@@ -111,6 +143,7 @@ const fromContribution = (c: OwnedAgentBackend): AgentBackendDescriptor => ({
   signIn: c.signIn,
   shellNote: c.shellNote,
   modelsSource: "live",
+  blankModel: "first-listed",
   chatIdIsSession: false,
   effortRestarts: false,
   detect: c.detect,

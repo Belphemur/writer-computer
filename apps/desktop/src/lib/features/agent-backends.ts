@@ -60,6 +60,13 @@ export interface BackendModel {
   providerId?: string;
   /** The effort levels the model takes, in the backend's order; empty: none. */
   variants: readonly string[];
+  /** One short line about the model, when the backend says (Settings shows it under the name). */
+  description?: string;
+  /** The model an alias stands for right now (`opus` is `claude-opus-5-5`): what a session reports
+   *  as running when this id was asked for. Absent: the id is the model. */
+  resolvesTo?: string;
+  /** A name the user added by hand that the backend does not list (still passed as the model). */
+  custom?: boolean;
   /** False: the backend turned it off or retired it (never offered). */
   available: boolean;
   free?: boolean;
@@ -169,6 +176,9 @@ export interface BackendSettingKeys {
   disabledModels?: string;
   /** A list of provider ids switched off (live-list backends with providers). */
   disabledProviders?: string;
+  /** A list of model names the user added that the backend does not list (a name that is passed
+   *  as the model all the same). */
+  customModels?: string;
   /** Tier name (`shared/agent-roles.json`) to the setting holding its model. */
   tiers: Record<string, string>;
 }
@@ -206,43 +216,156 @@ export const agentBackendContributions = new OwnedRegistry<OwnedAgentBackend>();
 // ---------------------------------------------------------------------------------------------
 // The one loader of a backend's live model list (the chip, the start and Settings share it)
 
-const cache = new Map<string, Promise<BackendModel[]>>();
-const invalidated = new Set<() => void>();
-
-/** The backend's list, fetched once per session. A failure and an empty list (a server still
- *  settling) are never kept: the next call asks again. */
-export function loadBackendModels(backend: {
+type ModelSource = {
   backendId?: string;
   id?: string;
   models?: () => Promise<BackendModel[]>;
-}): Promise<BackendModel[]> {
-  const key = backend.backendId ?? backend.id ?? "";
-  if (!backend.models) return Promise.resolve([]);
-  let p = cache.get(key);
-  if (!p) {
-    p = backend.models();
-    cache.set(key, p);
-    p.then(
-      (list) => list.length === 0 && cache.get(key) === p && cache.delete(key),
-      () => cache.get(key) === p && cache.delete(key),
-    );
-  }
+};
+
+const cache = new Map<string, Promise<BackendModel[]>>();
+/** The one fetch running per backend: a load and a refresh that find it share it, so a repeated
+ *  trigger never starts a second one. */
+const inflight = new Map<string, Promise<BackendModel[]>>();
+/** The last list a fetch brought, kept when a later fetch fails (and for code outside React). */
+const lastKnown = new Map<string, readonly BackendModel[]>();
+/** Why the last fetch failed; cleared by the next success or by an invalidation. */
+const failures = new Map<string, { message: string; at: number }>();
+/** How long a passive reader (a chip mounting) takes the last failure as the answer instead of
+ *  starting another fetch: a program that cannot list its models is not run again for every chat
+ *  switched to. Retry, Re-detect and opening Settings (`refreshBackendModels`) always ask. */
+const FAILURE_REUSE_MS = 30_000;
+/** Readers that must load again (an invalidation, a fresh list), and readers that only re-render
+ *  (a fetch started, a refresh failed). */
+const invalidated = new Set<() => void>();
+const changed = new Set<() => void>();
+
+const keyOf = (b: ModelSource) => b.backendId ?? b.id ?? "";
+const describeError = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const tell = (listeners: Set<() => void>) => {
+  for (const listener of Array.from(listeners)) listener();
+};
+
+/** The one fetch. An empty list (a server still settling) is never kept; a failure keeps the last
+ *  list and says why (`backendModelsFailure`). */
+function fetchModels(key: string, models: () => Promise<BackendModel[]>): Promise<BackendModel[]> {
+  const p = models();
+  inflight.set(key, p);
+  // an invalidation while it runs drops it from `inflight`: its answer is then stale and unused
+  p.then(
+    (list) => {
+      if (inflight.get(key) !== p) return;
+      inflight.delete(key);
+      failures.delete(key);
+      if (list.length === 0) {
+        if (cache.get(key) === p) cache.delete(key);
+      } else {
+        lastKnown.set(key, list);
+        cache.set(key, p);
+      }
+      tell(changed);
+    },
+    (e: unknown) => {
+      if (inflight.get(key) !== p) return;
+      inflight.delete(key);
+      if (cache.get(key) === p) cache.delete(key);
+      failures.set(key, { message: describeError(e), at: Date.now() });
+      tell(changed);
+    },
+  );
+  tell(changed);
   return p;
 }
+
+/** The backend's list, fetched once per session. An empty list (a server still settling) is not
+ *  kept: the next call asks again; a failure is answered again for a few seconds, then asked
+ *  again. */
+export function loadBackendModels(backend: ModelSource): Promise<BackendModel[]> {
+  const key = keyOf(backend);
+  if (!backend.models) return Promise.resolve([]);
+  const kept = cache.get(key) ?? inflight.get(key);
+  if (kept) return kept;
+  const failed = failures.get(key);
+  if (failed && Date.now() - failed.at < FAILURE_REUSE_MS) {
+    return Promise.reject(new Error(failed.message));
+  }
+  const p = fetchModels(key, backend.models);
+  cache.set(key, p);
+  return p;
+}
+
+/** Asks the backend for its list again (opening its Settings, Re-detect) while readers keep the
+ *  last list: a fetch already running is the answer, never a second one. A fresh list replaces the
+ *  cached one and the readers load it; a failure keeps the cached one and is
+ *  `backendModelsFailure`. Resolves with the list, rejects with the failure. */
+export function refreshBackendModels(backend: ModelSource): Promise<BackendModel[]> {
+  const key = keyOf(backend);
+  if (!backend.models) return Promise.resolve([]);
+  const running = inflight.get(key);
+  if (running) return running;
+  const p = fetchModels(key, backend.models);
+  void p.then(
+    () => tell(invalidated),
+    () => {}, // told through `backendModelsFailure`
+  );
+  return p;
+}
+
+/** The last list a backend gave, `[]` before the first (code outside React, which cannot wait). */
+export const knownBackendModels = (backendId: string): readonly BackendModel[] =>
+  lastKnown.get(backendId) ?? NONE;
+const NONE: readonly BackendModel[] = [];
+
+/** Why the backend's last fetch failed, or null. */
+export const backendModelsFailure = (backendId: string): string | null =>
+  failures.get(backendId)?.message ?? null;
+
+/** Is a fetch of the backend's list running? */
+export const isBackendModelsFetching = (backendId: string): boolean => inflight.has(backendId);
 
 /** Forgets a backend's list (Retry, the backend says its models changed) and tells the readers. */
 export function invalidateBackendModels(backendId: string): void {
   cache.delete(backendId);
-  for (const listener of Array.from(invalidated)) listener();
+  inflight.delete(backendId);
+  lastKnown.delete(backendId);
+  failures.delete(backendId);
+  tell(invalidated);
 }
 
-/** Runs `listener` after any `invalidateBackendModels`. */
+/** Runs `listener` after any `invalidateBackendModels` (or a refresh that brought a new list). */
 export function onBackendModelsInvalidated(listener: () => void): () => void {
   invalidated.add(listener);
   return () => void invalidated.delete(listener);
 }
 
+/** Runs `listener` when a fetch starts, ends or fails (to show it; nothing to load again). */
+export function onBackendModelsChanged(listener: () => void): () => void {
+  changed.add(listener);
+  return () => void changed.delete(listener);
+}
+
 export const resetBackendModelsForTests = () => {
   cache.clear();
+  inflight.clear();
+  lastKnown.clear();
+  failures.clear();
   invalidated.clear();
+  changed.clear();
 };
+
+/** The list with the names the user added (`customModels`) after it, each as a model that takes
+ *  every effort level: a name the backend lists is its own row, never a second one. */
+export function withCustomModels(
+  models: readonly BackendModel[],
+  custom: readonly string[],
+): BackendModel[] {
+  const extra = custom
+    .filter((id, i) => custom.indexOf(id) === i && !models.some((m) => m.id === id))
+    .map((id): BackendModel => ({
+      id,
+      label: id,
+      custom: true,
+      variants: [...EFFORT_LEVELS],
+      available: true,
+    }));
+  return [...models, ...extra];
+}

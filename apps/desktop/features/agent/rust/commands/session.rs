@@ -9,6 +9,7 @@
 
 use super::super::sessions;
 use super::root_of;
+use crate::agent::backend::AgentModel;
 use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::chat_store::id8;
 use crate::agent::cli_launcher;
@@ -118,6 +119,44 @@ pub async fn agent_detect_binary<R: Runtime>(
         .or_else(|| crate::config::global_string(&app, webview.label(), "agent.binary-path"));
     let spawner = super::super::sessions(&app)?.spawner();
     blocking(move || Ok(binary::detect(&spawner, override_path.as_deref()))).await
+}
+
+/// `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
+/// own `initialize` answer), asked once in the temp folder with no chat and no turn. A failure says
+/// why in a few words and logs its class only; the web keeps the last list it had.
+#[tauri::command]
+pub async fn agent_list_models<R: Runtime>(
+    backend: Option<String>,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<Vec<AgentModel>, AppError> {
+    let label = webview.label().to_string();
+    blocking(move || {
+        let sessions = super::super::sessions(&app)?;
+        let backend = sessions
+            .backend_for(backend.as_deref())
+            .map_err(AppError::from)?;
+        let override_path =
+            crate::config::global_string(&app, &label, backend.ops().binary_setting());
+        let program = backend
+            .ops()
+            .find(override_path.as_deref())
+            .ok_or_else(|| {
+                log::warn!(target: "agent", "agent: model list failed: the program was not found");
+                AppError::Refused("the program was not found".into())
+            })?;
+        backend
+            .ops()
+            .models(&sessions.spawner(), &program)
+            .inspect(|models| {
+                log::debug!(target: "agent", "agent: {} models listed", models.len());
+            })
+            .map_err(|failure| {
+                log::warn!(target: "agent", "agent: model list failed: {}", failure.describe());
+                AppError::Refused(failure.describe().into())
+            })
+    })
+    .await
 }
 
 // the chat, its project, resume id, settings, system prompt and backend, then the two handles

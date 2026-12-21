@@ -13,6 +13,7 @@
 use super::api::BACKEND_CLAUDE;
 use super::binary::{self, AgentBinaryInfo};
 use super::claude_adapter::ClaudeAdapter;
+use super::claude_stream::{build_models_args, encode_models_request, parse_models};
 use super::config_sync::{McpProbe, ProbeTarget, MCP_LIST_TIMEOUT};
 use super::env;
 use super::events::McpServerStatus;
@@ -24,8 +25,52 @@ use super::title::{ClaudeAsker, TitleAsker};
 use super::tool_table::ToolTable;
 use super::transport::{Transport, TransportInit};
 use crate::features::scope::Spawner;
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+
+/// One model of a backend's own list, as the model chip and Settings need it. Only these fields
+/// cross: whatever else the program's answer carried (the account, ids, paths) is dropped when it
+/// is parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModel {
+    /// What is stored as the chat's model and passed as `--model`.
+    pub id: String,
+    /// The model an alias stands for right now (`opus` is `claude-opus-5-5`), when the program says.
+    pub resolves_to: Option<String>,
+    pub label: String,
+    pub description: Option<String>,
+    /// Does the model take an effort level? Absent from the program's answer means no.
+    pub supports_effort: bool,
+    /// The levels it takes, in the program's order (empty when it does not say).
+    pub effort_levels: Vec<String>,
+}
+
+/// Why a backend gave no model list: the class only, never the program's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelsFailure {
+    /// The program has no such list (a version too old to say its models).
+    NotListed,
+    /// The program did not start, did not answer in time or answered unreadably.
+    Failed,
+}
+
+impl ModelsFailure {
+    /// The line the user reads (terse) and the log carries.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ModelsFailure::NotListed => "this version does not list its models",
+            ModelsFailure::Failed => "the program did not answer",
+        }
+    }
+}
+
+/// How long the one-shot model list may take (the program answers in about a second).
+const MODELS_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+/// The answer is a few KiB (the models and the rest of `initialize`).
+const MODELS_MAX_BYTES: u64 = 1 << 20;
 
 /// Where a one-shot helper call of a chat runs (the title).
 pub struct HelperCtx<'a> {
@@ -100,6 +145,16 @@ pub trait BackendOps: Send + Sync {
 
     /// The transport of one chat.
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String>;
+
+    /// The models the program says it can run, asked once with no chat and no turn. Blocking.
+    /// A backend with a list of its own elsewhere (a server) leaves the default.
+    fn models(
+        &self,
+        _spawner: &Spawner,
+        _program: &Path,
+    ) -> Result<Vec<AgentModel>, ModelsFailure> {
+        Err(ModelsFailure::NotListed)
+    }
 
     /// The one-shot call behind the automatic title; `None` when this backend cannot make one.
     fn titler<'a>(&self, ctx: &HelperCtx<'a>) -> Option<Box<dyn TitleAsker + 'a>>;
@@ -225,6 +280,25 @@ impl BackendOps for ClaudeOps {
         super::stdio_transport::connect(init)
     }
 
+    /// The `initialize` answer of a one-shot process in the temp folder (no chat, no turn, no
+    /// project or user setting files): its `models`.
+    fn models(&self, spawner: &Spawner, program: &Path) -> Result<Vec<AgentModel>, ModelsFailure> {
+        let stdout = match binary::run_capture(
+            spawner,
+            program,
+            &build_models_args(),
+            &std::env::temp_dir(),
+            Some(&encode_models_request()),
+            MODELS_TIMEOUT,
+            MODELS_MAX_BYTES,
+        ) {
+            // the exit status says nothing: the answer is on stdout, or it is not
+            Some((_, out)) => out,
+            None => return Err(ModelsFailure::Failed),
+        };
+        parse_models(&stdout)
+    }
+
     fn titler<'a>(&self, ctx: &HelperCtx<'a>) -> Option<Box<dyn TitleAsker + 'a>> {
         Some(Box::new(ClaudeAsker {
             spawner: ctx.spawner,
@@ -344,6 +418,145 @@ mod tests {
         assert_eq!(
             std::fs::canonicalize(cwd.trim()).unwrap(),
             vault.path().canonicalize().unwrap()
+        );
+    }
+
+    /// A fake `claude` that answers the one `initialize` line it reads with a canned answer, and
+    /// logs its argv, its folder and what it read.
+    fn fake_models_program(dir: &Path, answer: &str, hang: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::set_var("SHELL", "/bin/sh");
+        std::fs::write(dir.join("answer.json"), answer).unwrap();
+        let program = dir.join("claude");
+        let tail = if hang {
+            "echo $$ > \"$d/pid\"\nexec sleep 30\n"
+        } else {
+            "cat \"$d/answer.json\"\n"
+        };
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$*\" > \"$d/argv\"\n\
+                 pwd > \"$d/cwd\"\nread line\nprintf '%s\\n' \"$line\" > \"$d/stdin\"\n{tail}"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    fn answer_line(models: serde_json::Value) -> String {
+        serde_json::json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"models","response":{
+                "account":{"email":"secret@example.com"},"models":models}}})
+        .to_string()
+    }
+
+    /// The list is the answer of one `initialize` read from a one-shot process: it is asked in
+    /// the temp folder, with the hygiene flags, and nothing but the `initialize` is written.
+    #[test]
+    fn claude_lists_its_models_from_one_initialize_in_the_temp_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = serde_json::json!([
+            {"value":"default","displayName":"Default (recommended)","supportsEffort":true,
+             "supportedEffortLevels":["low","high"]},
+            {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2"}
+        ]);
+        let program = fake_models_program(dir.path(), &answer_line(rows), false);
+        let models = ClaudeOps.models(&Spawner::detached(), &program).unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["default", "fable"]);
+        assert!(!format!("{models:?}").contains("secret"));
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("stdin").trim(), encode_models_request());
+        assert_eq!(read("argv").trim(), build_models_args().join(" "));
+        assert_eq!(
+            std::fs::canonicalize(read("cwd").trim()).unwrap(),
+            std::fs::canonicalize(std::env::temp_dir()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_version_that_does_not_list_models_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = serde_json::json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"models","response":{"commands":[]}}})
+        .to_string();
+        let program = fake_models_program(dir.path(), &none, false);
+        assert_eq!(
+            ClaudeOps.models(&Spawner::detached(), &program),
+            Err(ModelsFailure::NotListed)
+        );
+    }
+
+    /// A program that never answers is killed at the timeout, with everything it started, and the
+    /// call fails (the web keeps the last list).
+    #[test]
+    fn a_program_that_never_answers_is_killed_at_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_models_program(dir.path(), "", true);
+        let began = std::time::Instant::now();
+        assert_eq!(
+            ClaudeOps.models(&Spawner::detached(), &program),
+            Err(ModelsFailure::Failed)
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the child outlived the call");
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_fails_quietly() {
+        let got = ClaudeOps.models(&Spawner::detached(), Path::new("/no/such/claude"));
+        assert_eq!(got, Err(ModelsFailure::Failed));
+    }
+
+    /// A backend that keeps its list elsewhere (a server) answers nothing here.
+    #[test]
+    fn the_default_is_no_list() {
+        struct Bare;
+        impl BackendOps for Bare {
+            fn binary_setting(&self) -> &'static str {
+                "x"
+            }
+            fn find(&self, _: Option<&str>) -> Option<PathBuf> {
+                None
+            }
+            fn detect(&self, _: &Spawner, _: Option<&str>) -> AgentBinaryInfo {
+                unreachable!()
+            }
+            fn skills_installed(&self, _: &Path) -> bool {
+                false
+            }
+            fn mcp_switches(&self) -> Option<SwitchSpec> {
+                None
+            }
+            fn mcp_list(
+                &self,
+                _: &HelperCtx<'_>,
+                _: &dyn McpProbe,
+            ) -> Result<Vec<McpServerStatus>, String> {
+                unreachable!()
+            }
+            fn session_id_ok(&self, _: &str) -> bool {
+                false
+            }
+            fn connect(&self, _: TransportInit) -> Result<Arc<dyn Transport>, String> {
+                unreachable!()
+            }
+            fn titler<'a>(&self, _: &HelperCtx<'a>) -> Option<Box<dyn TitleAsker + 'a>> {
+                None
+            }
+        }
+        assert_eq!(
+            Bare.models(&Spawner::detached(), Path::new("/x")),
+            Err(ModelsFailure::NotListed)
         );
     }
 }

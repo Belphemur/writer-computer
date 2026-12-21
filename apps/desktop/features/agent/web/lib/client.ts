@@ -27,6 +27,8 @@ export type Unsubscribe = () => void;
 
 export interface AgentClient {
   detectBinary(args: Args<"agent_detect_binary">): Promise<AgentBinaryInfo>;
+  /** The models the backend's program lists, asked once with no chat and no turn. */
+  listModels(args: Args<"agent_list_models">): Promise<Result<"agent_list_models">>;
   start(args: Args<"agent_start">): Promise<Result<"agent_start">>;
   send(args: Args<"agent_send">): Promise<void>;
   /** Like `send`, but into the running turn at once instead of queued after it. */
@@ -67,6 +69,7 @@ const done = (p: Promise<unknown>): Promise<void> => p.then(() => undefined);
 export function createTauriAgentClient(): AgentClient {
   return {
     detectBinary: (a) => call("agent_detect_binary", a),
+    listModels: (a) => call("agent_list_models", a),
     start: (a) => call("agent_start", a),
     send: (a) => done(call("agent_send", a)),
     steer: (a) => done(call("agent_steer", a)),

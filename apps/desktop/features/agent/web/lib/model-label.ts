@@ -1,8 +1,12 @@
 /**
  * Short names for the model chip. The id the CLI reports (`claude-opus-5-5`) or the alias the
- * user picked (`opus`) becomes `Opus 5.5` / `Opus`; the catalog's label wins when it has one.
+ * user picked (`opus`) becomes the name Claude's own list gives it (`Opus 5.5`); before that list
+ * is known, or for a name it does not hold, the id is made readable (`prettyModelId`).
  */
-import { aliasCovers, catalogModel, DEFAULT_MODEL_ID } from "./model-catalog";
+import { knownBackendModels } from "@/lib/features/agent-backends";
+import { aliasCovers, modelOfId } from "./live-models";
+import { DEFAULT_BACKEND_ID } from "./backends";
+import { DEFAULT_MODEL_ID } from "./model-ids";
 
 import { prettyModelId } from "@/lib/model-name";
 
@@ -10,14 +14,16 @@ export { prettyModelId };
 
 export function shortModelName(id: string | null | undefined): string {
   if (!id || id === DEFAULT_MODEL_ID) return "Default";
-  const known = catalogModel(id);
-  if (known && !known.alias) return known.label;
-  if (known) return known.label;
-  return prettyModelId(id);
+  const listed = modelOfId(knownBackendModels(DEFAULT_BACKEND_ID), id)?.label;
+  // before the list is known an alias is only its family's name (`opus`)
+  return listed ?? (/^[a-z]+$/.test(id) ? id[0]!.toUpperCase() + id.slice(1) : prettyModelId(id));
 }
 
-/** Does what the CLI reported match what was asked for? Aliases match their family. */
+/** Does what the CLI reported match what was asked for? An alias matches the model it resolves to
+ *  (Claude's list says which). With no list known there is nothing to compare, so no mismatch is
+ *  claimed. */
 export function reportedMatches(requested: string | null, reported: string | null): boolean {
   if (!requested || !reported) return true; // default: whatever the CLI picked is right
-  return aliasCovers(requested, reported);
+  const known = knownBackendModels(DEFAULT_BACKEND_ID);
+  return known.length === 0 || aliasCovers(known, requested, reported);
 }

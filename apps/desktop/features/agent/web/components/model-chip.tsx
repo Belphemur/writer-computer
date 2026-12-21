@@ -1,10 +1,11 @@
-import { EFFORT_LEVELS } from "@/lib/features/agent-backends";
+import { EFFORT_LEVELS, knownBackendModels } from "@/lib/features/agent-backends";
 import { setAgentChatModel, setAgentDefaultModel } from "@features/agent/web/hooks/agent-api";
 import { useChatModel } from "@features/agent/web/hooks/use-agent";
 import { useChatModelChoices } from "@features/agent/web/hooks/use-enabled-agent-models";
 import type { ChatId } from "@features/agent/web/lib/events";
 import { reportedMatches, shortModelName } from "@features/agent/web/lib/model-label";
-import { DEFAULT_MODEL_ID } from "@features/agent/web/lib/model-catalog";
+import { aliasCovers } from "@features/agent/web/lib/live-models";
+import { DEFAULT_MODEL_ID } from "@features/agent/web/lib/model-ids";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { ChipMenu, ChipMenuItem, ChipMenuRadio } from "./chip-menu";
 import { ModelList } from "./model-list";
@@ -18,14 +19,15 @@ export function ModelChip({ chatId }: { chatId: ChatId }) {
   const { choice, reported, sessionModel, pending, backendId } = useChatModel(chatId);
   const backend = backendOrDefault(backendId);
   const models = useChatModelChoices(backendId, { currentModel: choice.model, sessionModel });
-  // a live list names its models; Claude's ids are shortened by `shortModelName`
+  // the list names its models; an id it does not hold (a reported one) is shortened by `shortModelName`
   const nameOf = (id: string) =>
-    backend.modelsSource === "live" && id !== DEFAULT_MODEL_ID
+    id !== DEFAULT_MODEL_ID
       ? (models.find((m) => m.id === id)?.label ?? shortModelName(id))
       : shortModelName(id);
   const requestedId = choice.model ?? DEFAULT_MODEL_ID;
   const current = models.find((m) => m.id === requestedId);
   const matches = reportedMatches(choice.model, reported);
+  const known = knownBackendModels(backend.id);
   // Pending: the selection, at once. Applied: what the CLI says it runs (it wins over the request).
   const shownId = pending ? requestedId : (reported ?? requestedId);
   // "off" is said of the model the chip names, never of a request the CLI did not run (after a
@@ -34,7 +36,7 @@ export function ModelChip({ chatId }: { chatId: ChatId }) {
     shownId === requestedId
       ? current
       : (models.find((m) => m.id === shownId) ??
-        models.find((m) => m.id !== DEFAULT_MODEL_ID && reportedMatches(m.id, shownId)));
+        models.find((m) => m.id !== DEFAULT_MODEL_ID && aliasCovers(known, m.id, shownId)));
   const off = shown?.off === true;
   const label = nameOf(shownId) + (off ? ", off" : "");
 

@@ -502,6 +502,7 @@ impl Settings {
         settings.migrate_content_width()?;
         settings.migrate_agent_cheap_tier()?;
         settings.migrate_code_files_keys()?;
+        settings.migrate_claude_enabled_models()?;
 
         Ok(settings)
     }
@@ -682,6 +683,51 @@ impl Settings {
             self.reset_global(old)?;
         }
         Ok(())
+    }
+
+    /// One-time migration: Claude's models come from the CLI now, on unless switched off, so the
+    /// allowlist `agent.enabled-models` (default `default, opus, sonnet, haiku`) becomes two lists
+    /// (no live list is known here, so "listed" means the allowlist's own default aliases):
+    /// `agent.claude.disabled-models` holds the listed aliases the user took out, and
+    /// `agent.claude.custom-models` every other name they had put in (a pinned version or a name of
+    /// their own, still passed as `--model`). Without the old key nothing changes (a user who never
+    /// touched it has nothing switched off). The old key is dropped; an already-set new key wins.
+    /// A failed write keeps the old key so a later launch can retry.
+    fn migrate_claude_enabled_models(&mut self) -> std::io::Result<()> {
+        const OLD_KEY: &str = "agent.enabled-models";
+        const DISABLED: &str = "agent.claude.disabled-models";
+        const CUSTOM: &str = "agent.claude.custom-models";
+        const LISTED: [&str; 3] = ["opus", "sonnet", "haiku"];
+        let Some(old) = self.global.get(OLD_KEY).cloned() else {
+            return Ok(());
+        };
+        // a list is repeated keys; a single entry reads back as a plain string
+        let enabled: Option<Vec<String>> = match &old {
+            ConfigValue::List(l) => Some(l.clone()),
+            ConfigValue::String(s) => Some(vec![s.clone()]),
+            _ => None,
+        };
+        if let Some(enabled) = enabled {
+            let on = |name: &str| enabled.iter().any(|e| e == name);
+            let disabled: Vec<String> = LISTED
+                .iter()
+                .filter(|name| !on(name))
+                .map(|name| name.to_string())
+                .collect();
+            let mut custom: Vec<String> = Vec::new();
+            for name in &enabled {
+                let known = name == "default" || LISTED.contains(&name.as_str());
+                if !known && !name.trim().is_empty() && !custom.contains(name) {
+                    custom.push(name.clone());
+                }
+            }
+            for (key, list) in [(DISABLED, disabled), (CUSTOM, custom)] {
+                if !list.is_empty() && !self.global.contains_key(key) {
+                    self.set_global(key, ConfigValue::List(list))?;
+                }
+            }
+        }
+        self.reset_global(OLD_KEY)
     }
 
     /// One-time migration: read theme from old `preferences.json` (tauri-plugin-store format)
@@ -1243,6 +1289,75 @@ mod tests {
         assert_eq!(cheap(&again), Some(ConfigValue::String("opus".into())));
     }
 
+    /// The old allowlist becomes "switched off" and "custom" lists, once, losslessly.
+    #[test]
+    fn test_claude_enabled_models_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        let raw = || std::fs::read_to_string(&config_path).unwrap();
+        // a single entry reads back as a plain string
+        let list = |s: &Settings, key: &str| match s.get(key) {
+            Some(ConfigValue::List(l)) => l.clone(),
+            Some(ConfigValue::String(v)) => vec![v.clone()],
+            _ => Vec::new(),
+        };
+        let load = |old: &str| {
+            std::fs::write(&config_path, old).unwrap();
+            Settings::new(dir.path().to_path_buf()).unwrap()
+        };
+
+        // never changed: no key, nothing switched off, no custom model, nothing written
+        let s = load("appearance.theme = dark\n");
+        assert!(list(&s, "agent.claude.disabled-models").is_empty());
+        assert!(list(&s, "agent.claude.custom-models").is_empty());
+        assert!(!raw().contains("agent.claude"));
+
+        // the default list stored as it is: the same, and the old key is dropped
+        let s = load("agent.enabled-models = default\nagent.enabled-models = opus\nagent.enabled-models = sonnet\nagent.enabled-models = haiku\n");
+        assert!(list(&s, "agent.claude.disabled-models").is_empty());
+        assert!(list(&s, "agent.claude.custom-models").is_empty());
+        assert!(!raw().contains("agent.enabled-models"));
+
+        // a listed model the user removed is switched off; the others stay on
+        let s = load("agent.enabled-models = default\nagent.enabled-models = sonnet\n");
+        assert_eq!(list(&s, "agent.claude.disabled-models"), ["opus", "haiku"]);
+        assert!(list(&s, "agent.claude.custom-models").is_empty());
+
+        // a pinned or custom name they had enabled stays usable as a custom model, once
+        let s = load(
+            "agent.enabled-models = default\nagent.enabled-models = opus\nagent.enabled-models = sonnet\nagent.enabled-models = haiku\nagent.enabled-models = claude-opus-5-5\nagent.enabled-models = my-org/x\nagent.enabled-models = my-org/x\n",
+        );
+        assert!(list(&s, "agent.claude.disabled-models").is_empty());
+        assert_eq!(
+            list(&s, "agent.claude.custom-models"),
+            ["claude-opus-5-5", "my-org/x"]
+        );
+
+        // only `default` left (a single entry reads back as a plain string): all three switched off
+        let s = load("agent.enabled-models = default\n");
+        assert_eq!(
+            list(&s, "agent.claude.disabled-models"),
+            ["opus", "sonnet", "haiku"]
+        );
+
+        // both at once, and already-set new keys win; idempotent on the next start
+        let s = load(
+            "agent.enabled-models = default\nagent.enabled-models = claude-sonnet-5-5\nagent.claude.custom-models = mine\n",
+        );
+        assert_eq!(
+            list(&s, "agent.claude.disabled-models"),
+            ["opus", "sonnet", "haiku"]
+        );
+        assert_eq!(list(&s, "agent.claude.custom-models"), ["mine"]);
+        let again = Settings::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(list(&again, "agent.claude.custom-models"), ["mine"]);
+        assert_eq!(
+            list(&again, "agent.claude.disabled-models"),
+            ["opus", "sonnet", "haiku"]
+        );
+        assert!(!raw().contains("agent.enabled-models"));
+    }
+
     #[test]
     fn test_code_files_keys_migration() {
         let dir = tempfile::tempdir().unwrap();
@@ -1370,15 +1485,11 @@ mod tests {
             !agent.is_empty(),
             "the agent fragment is merged into the schema"
         );
-        assert_eq!(
-            defaults.get("agent.enabled-models"),
-            Some(&ConfigValue::List(vec![
-                "default".into(),
-                "opus".into(),
-                "sonnet".into(),
-                "haiku".into()
-            ]))
-        );
+        // Claude's models are on unless switched off: both lists start empty
+        for key in ["agent.claude.disabled-models", "agent.claude.custom-models"] {
+            assert_eq!(defaults.get(key), Some(&ConfigValue::List(vec![])), "{key}");
+        }
+        assert!(!defaults.contains_key("agent.enabled-models"));
         for d in &agent {
             assert_eq!(
                 d.scope,

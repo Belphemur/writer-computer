@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ChipMenu } from "@features/agent/web/components/chip-menu";
 import { MODEL_SEARCH_THRESHOLD, ModelList } from "@features/agent/web/components/model-list";
-import type { ModelChoice } from "@features/agent/web/lib/model-catalog";
+import type { ModelChoice } from "@features/agent/web/lib/model-ids";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
