@@ -780,7 +780,7 @@ fn bound_note_cuts_from_the_front_of_the_body_when_the_front_matter_is_near_the_
         "n".repeat(200)
     ));
     let body_start = crate::index::frontmatter::split(&t).body_start;
-    let max = body_start + TRUNCATED_TAIL_LEN + 40;
+    let max = body_start + TRUNCATED_TAIL_LEN + 30;
     let b = bound_note(&t, max).unwrap();
     assert!(b.len() <= max, "{} bytes > {max}", b.len());
     assert!(b.starts_with("---\nwriter-chat-id:"), "front matter intact");
