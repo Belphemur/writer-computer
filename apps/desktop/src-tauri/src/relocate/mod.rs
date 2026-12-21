@@ -190,7 +190,7 @@ fn plan_with(
         index.is_some() && update_links && linkable_place(&src.rel) && linkable_place(&to_rel);
     let must_validate = match scope {
         MoveScope::Strict => !is_dir,
-        MoveScope::Authorized => linked && !is_dir && kinds::is_note_path(&src.rel),
+        MoveScope::Authorized => linked && !is_dir && kinds::is_markdown_path(&src.rel),
     };
     if must_validate {
         validate_file_name(name_of(&to_rel))?;
@@ -233,17 +233,21 @@ fn plan_with(
         return Ok(plan);
     };
 
-    let before = index
+    let cached = index
         .cached_paths()
         .map_err(|e| VaultOpError::Io(e.to_string()))?;
     plan.linked = true;
-    // the files of a kind whose feature is off: the index lists none of them, the vault is walked
-    let unlisted = unlisted_link_files(root, &before);
+    // the files of a kind whose feature is off: the index lists none of them, the vault is walked,
+    // and they take part in the resolution of every link like any listed file
+    let unlisted = unlisted_link_files(root, &cached);
+    let mut before: PathIndex = (*cached).clone();
+    for path in &unlisted {
+        before.insert(path.clone());
+    }
     plan.moved = if is_dir {
         let prefix = format!("{}/", src.rel);
         before
             .paths()
-            .chain(unlisted.iter())
             .filter_map(|p| {
                 p.strip_prefix(&prefix)
                     .map(|rest| (p.clone(), format!("{to_rel}/{rest}")))
@@ -252,7 +256,7 @@ fn plan_with(
     } else {
         Moves::from([(src.rel.clone(), to_rel.clone())])
     };
-    let mut after: PathIndex = (*before).clone();
+    let mut after: PathIndex = before.clone();
     for old in plan.moved.keys() {
         after.remove(old);
     }
@@ -278,7 +282,7 @@ fn plan_with(
             sources.insert(old.clone());
         }
     }
-    sources.extend(named_referrers(root, &before, &unlisted, &plan.moved));
+    sources.extend(named_referrers(root, &cached, &unlisted, &plan.moved));
     let moves = plan.moved.clone();
     for s in sources {
         let Some((_, links)) = kinds::link_kind_of(&s) else {
@@ -380,10 +384,23 @@ fn named_referrers(
             let Ok(c) = vault_ops::confine(root, rel) else {
                 return false;
             };
-            std::fs::metadata(&c.abs).is_ok_and(|m| m.len() <= cap)
-                && vault_ops::read_text(&c.abs)
-                    .map(|t| crate::index::resolve::lower(&t))
-                    .is_ok_and(|t| names.iter().any(|n| t.contains(n.as_str())))
+            if std::fs::metadata(&c.abs).map_or(true, |m| m.len() > cap) {
+                return false;
+            }
+            let mentions = |t: &str| {
+                let t = crate::index::resolve::lower(t);
+                names.iter().any(|n| t.contains(n.as_str()))
+            };
+            let Ok(bytes) = std::fs::read(&c.abs) else {
+                return false;
+            };
+            // the text names it, or the links the kind's own reader finds do (a link inside an
+            // encoded block, or spelled with escapes, is not in the raw text)
+            std::str::from_utf8(&bytes).is_ok_and(mentions)
+                || kinds::link_kind_of(rel)
+                    .and_then(|(kind, _)| kind.extract.as_ref())
+                    .and_then(|e| (e.run)(Path::new(rel), &bytes).ok())
+                    .is_some_and(|x| x.links.iter().any(|l| mentions(l)))
         })
         .cloned()
         .collect()

@@ -149,9 +149,11 @@ fn patch_elements(
         counts.skipped += text_counts.skipped;
         if changed {
             if let Some((a, b)) = span("version") {
-                if let Ok(v) = json[a..b].parse::<u64>() {
-                    edits.push((a, b, (v + 1).to_string()));
-                }
+                // a version that cannot move on would let an open tab keep the old link: the
+                // drawing is refused, not rewritten in part
+                let next = next_version(&json[a..b])
+                    .ok_or_else(|| "an element version cannot be advanced".to_string())?;
+                edits.push((a, b, next));
             }
         }
     }
@@ -164,6 +166,18 @@ fn patch_elements(
         out.replace_range(a..b, &text);
     }
     Ok(Some(Patched { json: out, counts }))
+}
+
+/// The JSON number `literal` plus one, as the number: an integer in any spelling JSON allows
+/// (`3`, `3.0`, `3e0`); `None` when it is not a whole number that can be advanced exactly.
+fn next_version(literal: &str) -> Option<String> {
+    if let Ok(v) = literal.parse::<u64>() {
+        return v.checked_add(1).map(|n| n.to_string());
+    }
+    let v: f64 = literal.parse().ok()?;
+    // below 2^53 every integer is exact in an f64
+    (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v < 9_007_199_254_740_991.0)
+        .then(|| format!("{}", v as u64 + 1))
 }
 
 /// A cursor over JSON text that finds the byte span of every value without building any: the
@@ -266,10 +280,11 @@ impl<'a> Cursor<'a> {
         }
         loop {
             let (a, b) = self.string()?;
-            // the raw key: the keys of a drawing are plain words
-            let key = std::str::from_utf8(&self.b[a + 1..b - 1])
-                .map_err(|_| ())?
-                .to_string();
+            // the decoded name (`"li\u006ek"` is `link`), the span stays the value's own
+            let key: String = std::str::from_utf8(&self.b[a..b])
+                .ok()
+                .and_then(|k| serde_json::from_str(k).ok())
+                .ok_or(())?;
             self.eat(b':')?;
             out.push((key, self.value(depth)?));
             match self.peek() {
@@ -384,6 +399,32 @@ mod tests {
                 .is_none()
         );
         assert!(patch_elements("{ nope", &to_new).is_err());
+    }
+
+    #[test]
+    fn a_version_that_cannot_move_on_refuses_the_drawing_and_other_spellings_move_on() {
+        let one = |v: &str| format!(r#"{{"elements":[{{"version":{v},"link":"[[Old]]"}}]}}"#);
+        for (v, want) in [("3", "4"), ("3.0", "4"), ("3e0", "4"), ("0", "1")] {
+            let p = patch_elements(&one(v), &to_new).unwrap().unwrap();
+            assert!(
+                p.json.contains(&format!(r#""version":{want},"#)),
+                "{v}: {}",
+                p.json
+            );
+        }
+        for v in ["18446744073709551615", "2.5", "-1", "1e400"] {
+            assert!(patch_elements(&one(v), &to_new).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn member_names_are_matched_decoded() {
+        let json = r#"{"el\u0065ments":[{"id":"a","ver\u0073ion":2,"li\u006ek":"[[Old]]"}]}"#;
+        let p = patch_elements(json, &to_new).unwrap().unwrap();
+        assert_eq!(
+            p.json,
+            r#"{"el\u0065ments":[{"id":"a","ver\u0073ion":3,"li\u006ek":"[[New]]"}]}"#
+        );
     }
 
     #[test]

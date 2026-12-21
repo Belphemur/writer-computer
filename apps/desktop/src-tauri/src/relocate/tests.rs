@@ -682,3 +682,42 @@ fn move_path_counts_the_files_it_could_not_read() {
     let m = move_path(&root, Some(&index), MoveScope::Strict, "Old.md", "New.md").unwrap();
     assert_eq!((m.files, m.unreadable), (1, 1));
 }
+
+#[test]
+fn a_link_between_two_unlisted_files_follows_a_folder_move() {
+    let policy = crate::code_files::Policy {
+        features_off: ["excalidraw".to_string()].into(),
+        ..Default::default()
+    };
+    crate::code_files::with_policy_for_test(policy, || {
+        let target = drawing().replace("[[Old", "[[x");
+        let ref_ = drawing().replace("[[Old", "[[docs/Target.excalidraw");
+        let (_v, _d, root, index) = vault(&[
+            ("docs/Target.excalidraw", target.as_str()),
+            ("docs/Ref.excalidraw", ref_.as_str()),
+        ]);
+        let p = plan(&root, &index, "docs", "notes", true).unwrap();
+        apply(&p).unwrap();
+        let text = fs::read_to_string(root.join("notes/Ref.excalidraw")).unwrap();
+        assert!(text.contains("[[notes/Target.excalidraw]]"), "{text}");
+    });
+}
+
+#[test]
+fn an_authorized_rename_of_a_drawing_note_still_validates_its_name() {
+    let (_v, _d, root, index) = vault(&[
+        ("S.excalidraw.md", "x\n"),
+        ("Home.md", "[[S.excalidraw]]\n"),
+    ]);
+    let go = |to: &str| {
+        move_path(
+            &root,
+            Some(&index),
+            MoveScope::Authorized,
+            "S.excalidraw.md",
+            to,
+        )
+    };
+    assert!(go("a#b.excalidraw.md").is_err());
+    assert!(go("fine.excalidraw.md").is_ok());
+}

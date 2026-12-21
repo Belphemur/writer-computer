@@ -352,18 +352,15 @@ pub fn kind_of_path(policy: &Policy, rel: &str) -> Option<&'static FileKind> {
 pub fn link_kind_of(rel: &str) -> Option<(&'static FileKind, LinkRewrite)> {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     // a `.markdown` file is no listed kind but is a note to a rename, as it always was
-    let kind = longest_suffix_kind(name, |_| true).or_else(|| {
-        crate::vault_ops::is_markdown_rel(rel)
-            .then(|| by_id(NOTE))
-            .flatten()
-    })?;
+    let kind = longest_suffix_kind(name, |_| true)
+        .or_else(|| is_markdown_path(rel).then(|| by_id(NOTE)).flatten())?;
     kind.links.map(|links| (kind, links))
 }
 
-/// Is the file at vault-relative `rel` a note to a rename: the kind whose entry rewrites it is the
-/// note kind (what a name must be valid for, to be linked).
-pub fn is_note_path(rel: &str) -> bool {
-    link_kind_of(rel).is_some_and(|(kind, _)| kind.id == NOTE)
+/// Is the file at vault-relative `rel` a Markdown file (a note, a drawing note, a `.markdown`
+/// file): one whose name a link must be able to carry, so a rename validates it.
+pub fn is_markdown_path(rel: &str) -> bool {
+    crate::vault_ops::is_markdown_rel(rel)
 }
 
 /// Are the referrers of the kind found by scanning the names in the vault's files: the entry says
@@ -636,7 +633,11 @@ mod tests {
         }
         // the one fallback: a `.markdown` file is a note to a rename, though no kind lists it
         assert_eq!(link_kind_of("x.markdown").map(|(k, _)| k.id), Some("note"));
-        assert!(is_note_path("x.markdown") && is_note_path("a.md") && !is_note_path("t.base"));
+        assert!(
+            is_markdown_path("x.markdown")
+                && is_markdown_path("a.excalidraw.md")
+                && !is_markdown_path("t.base")
+        );
         // a closed gate does not hide the entry
         let mut off = Policy::default();
         off.features_off.insert("excalidraw".into());

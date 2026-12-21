@@ -270,3 +270,44 @@ fn a_drawing_note_with_no_data_block_is_a_note_and_a_damaged_block_is_left_alone
     apply(&p).unwrap();
     assert_eq!(v.read("Dmg.excalidraw.md"), damaged);
 }
+
+#[test]
+fn feature_off_discovery_reads_what_the_kinds_own_reader_finds() {
+    // a link only inside a compressed block (no Markdown copy of it), and one spelled with a JSON
+    // escape in a plain drawing: neither is in the raw text, both are found with the feature off
+    let data = r#"{"type":"excalidraw","version":2,"elements":[{"id":"linkAAAA","type":"rectangle","version":3,"isDeleted":false,"link":"[[Old]]"}],"appState":{},"files":{}}"#;
+    let only_in_block = format!(
+        "---\n\n---\n# Excalidraw Data\n\n%%\n## Drawing\n```compressed-json\n{}\n```\n%%\n",
+        compress_to_base64(data)
+    );
+    assert!(!only_in_block.to_lowercase().contains("old"));
+    let escaped = scene_json().replace("[[Old]]", "[[\\u004fld]]");
+    let off = Policy {
+        features_off: ["excalidraw".to_string()].into(),
+        ..Policy::default()
+    };
+    with_policy_for_test(off, || {
+        let v = vault(&[
+            ("Old.md", "# Old\n"),
+            ("Block.excalidraw.md", &only_in_block),
+            ("Esc.excalidraw", &escaped),
+        ]);
+        v.rename("Old.md", "New.md");
+        let block = links_in(&v.read("Block.excalidraw.md"), "Block.excalidraw.md");
+        assert!(
+            block.contains(&("linkAAAA".into(), "[[New]]".into())),
+            "{block:?}"
+        );
+        assert!(v.read("Esc.excalidraw").contains("[[New]]"));
+    });
+}
+
+#[test]
+fn a_mistyped_data_fence_is_a_damaged_block_not_an_absent_one() {
+    let note = drawing_note(&scene_json(), Enc::Json, "\n", "Old").replace("```json", "```jsno");
+    let v = vault(&[("Old.md", "# Old\n"), ("Odd.excalidraw.md", &note)]);
+    let p = plan(&v.root, &v.index, "Old.md", "New.md", true).unwrap();
+    assert_eq!(p.unreadable, ["Odd.excalidraw.md"]);
+    apply(&p).unwrap();
+    assert_eq!(v.read("Odd.excalidraw.md"), note);
+}

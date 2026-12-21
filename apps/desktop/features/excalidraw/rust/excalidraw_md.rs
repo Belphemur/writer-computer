@@ -44,14 +44,11 @@ impl Encoding {
     }
 }
 
-/// Does the drawing note `text` hold a `## Drawing` data block at all? Without one there is
-/// nothing for the Markdown to disagree with: it is a note like any other.
+/// Does the drawing note `text` hold a `## Drawing` heading at all? Without one there is nothing
+/// for the Markdown to disagree with: it is a note like any other. With one, whatever follows it
+/// (a fence the codec does not know, an unclosed one) is a damaged block, not an absent one.
 pub fn has_data_block(text: &str) -> bool {
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<&str> = text.split(eol).collect();
-    lines
-        .windows(2)
-        .any(|w| trim_cr(w[0]) == "## Drawing" && fence_encoding(w[1]).is_some())
+    text.lines().any(|l| trim_cr(l) == "## Drawing")
 }
 
 pub fn format_of(path: &str) -> Option<Format> {
