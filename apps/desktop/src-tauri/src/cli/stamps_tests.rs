@@ -227,11 +227,12 @@ fn the_values_come_from_the_history() {
 fn the_vault_switch_is_said() {
     let (_d, w) = W::plain();
     w.write("a.md", "# A\n");
-    assert!(w.ok(&[]).contains("vault keeps the keys: no"));
-    assert_eq!(w.json(&[])["keepsKeys"], false);
-    w.write(".writer/config", "workspace.note-timestamps = true\n");
+    // on by default: a vault that stored nothing keeps them
     assert!(w.ok(&[]).contains("vault keeps the keys: yes"));
     assert_eq!(w.json(&[])["keepsKeys"], true);
+    w.write(".writer/config", "workspace.note-timestamps = false\n");
+    assert!(w.ok(&[]).contains("vault keeps the keys: no"));
+    assert_eq!(w.json(&[])["keepsKeys"], false);
 }
 
 // ---- no history ---------------------------------------------------------------------------------
@@ -1225,6 +1226,7 @@ fn a_stored_value_that_is_not_text_is_shown_as_its_kind_and_never_as_its_text() 
 #[test]
 fn the_last_lines_say_the_file_times_are_the_runs_and_to_turn_the_setting_on_when_it_is_off() {
     let (_d, w) = W::plain();
+    w.write(".writer/config", "workspace.note-timestamps = false\n");
     w.write("a.md", "# A\n");
     w.set_mtime("a.md", T1);
     let out = w.ok(&["apply"]);
@@ -1242,9 +1244,8 @@ fn the_last_lines_say_the_file_times_are_the_runs_and_to_turn_the_setting_on_whe
         tail[0].contains("turn on workspace.note-timestamps"),
         "{out}"
     );
-    // with the setting on, the second line is not there
+    // with the setting on (the default), the second line is not there
     let (_d, w) = W::plain();
-    w.write(".writer/config", "workspace.note-timestamps = true\n");
     w.write("a.md", "# A\n");
     let out = w.ok(&["apply"]);
     assert!(
