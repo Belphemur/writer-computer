@@ -1682,6 +1682,82 @@ fn a_refused_dialog_stores_no_shell_rule_and_the_card_stays_open() {
     );
 }
 
+/// What the card says when "Always allow" of a shell command could not be saved: a refusal the
+/// user can act on says itself (an over-long rule, a budget, no store), a declined dialog says so,
+/// and only a real store failure says the keychain, never in the store's own words or with the
+/// rule. Each leaves the card open.
+#[test]
+fn a_refused_always_allow_says_why_and_the_keychain_only_when_it_was_the_keychain() {
+    use crate::plugin_secrets::Refusal;
+    // every refusal of the table says itself on the card
+    let mut cases: Vec<(String, String)> = Refusal::ALL
+        .iter()
+        .map(|r| (r.error(), r.sentence()))
+        .collect();
+    cases.extend([
+        (
+            crate::secret_confirm::UNAVAILABLE.to_string(),
+            crate::secret_confirm::UNAVAILABLE.to_string(),
+        ),
+        (
+            crate::secret_confirm::DECLINED.to_string(),
+            "Not confirmed in the dialog; nothing was saved".to_string(),
+        ),
+        (
+            // the store's own words (a path, the OS's reason) never reach the card
+            "keychain locked: /Users/someone/Library/Keychains/login.keychain-db".to_string(),
+            "Writer could not save the approval in the system keychain".to_string(),
+        ),
+    ]);
+    for persist in [PermissionPersist::Project, PermissionPersist::Session] {
+        for (error, shown) in &cases {
+            let mut h = Harness::new(&["permission-deny"], "normal");
+            let approvals = Arc::new(FakeApprovals::default());
+            *approvals.fail_with.lock() = Some(error.to_string());
+            h.sessions.ports().set_approvals(approvals.clone());
+            h.start(CHAT);
+            h.send(CHAT, "x");
+            let id = match h.next(CHAT, "request", |e| {
+                matches!(e, AgentEvent::PermissionRequest { .. })
+            }) {
+                AgentEvent::PermissionRequest { request_id, .. } => request_id,
+                _ => unreachable!(),
+            };
+            let r = h.sessions.permission(
+                "w",
+                CHAT,
+                &id,
+                PermissionDecision::Allow,
+                Some(persist),
+                Some(vec!["python3 -c 'print(2)'".to_string()]),
+                None,
+            );
+            assert_eq!(&r.unwrap_err().0, shown, "{persist:?} {error}");
+            assert!(approvals.shell.lock().is_empty());
+        }
+    }
+}
+
+/// The failure line says which choice and which kind, with counts and a length: nothing of the
+/// rule, a path or a name.
+#[test]
+fn the_failed_approval_log_line_carries_no_rule_text() {
+    let rule = "aws ecr get-login-password --profile secret-prod".to_string();
+    let line =
+        super::runner::approval_log_line("always", "rule-too-long", std::slice::from_ref(&rule));
+    assert_eq!(
+        line,
+        "agent: approval not saved: choice=always kind=rule-too-long items=1 longest=48"
+    );
+    assert!(!line.contains("aws") && !line.contains("secret-prod"));
+    // every kind a refusal can have is one of the fixed names
+    for e in ["EPERM: other", "keychain locked /x/y"] {
+        let (kind, shown) = super::runner::approval_refusal(e);
+        assert_eq!(kind, "store");
+        assert!(!shown.contains("/x/y"));
+    }
+}
+
 /// Without the hook (a CLI that cannot run it) the gate still comes first: a saved rule never
 /// answers a command the gate would rewrite or deny, it stays a card.
 #[test]
@@ -5429,6 +5505,8 @@ fn a_chat_starts_on_the_backend_it_asked_for_and_is_judged_by_its_session_id_rul
 struct FakeApprovals {
     approved: parking_lot::Mutex<Vec<(PathBuf, Vec<String>)>>,
     fail_write: std::sync::atomic::AtomicBool,
+    /// An error every save answers with (the store's or a refusal's own words), when set.
+    fail_with: parking_lot::Mutex<Option<String>>,
     /// The native dialog of "Allow for this chat": what it was asked, and whether it is declined.
     chat_asked: parking_lot::Mutex<Vec<Vec<String>>>,
     chat_asked_grants: parking_lot::Mutex<Vec<(Vec<String>, bool)>>,
@@ -5454,6 +5532,9 @@ impl super::ports::ApprovalsPort for FakeApprovals {
     }
 
     fn approve(&self, project: &Path, names: &[String]) -> Result<(), String> {
+        if let Some(e) = self.fail_with.lock().clone() {
+            return Err(e);
+        }
         if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("keychain locked".into());
         }
@@ -5473,6 +5554,9 @@ impl super::ports::ApprovalsPort for FakeApprovals {
     }
 
     fn confirm_shell_chat(&self, _rules: &[String]) -> Result<(), String> {
+        if let Some(e) = self.fail_with.lock().clone() {
+            return Err(e);
+        }
         if self.decline_shell.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("EPERM: not confirmed in the dialog; nothing was changed".into());
         }
@@ -5480,6 +5564,9 @@ impl super::ports::ApprovalsPort for FakeApprovals {
     }
 
     fn allow_shell(&self, project: &Path, rules: &[String]) -> Result<(), String> {
+        if let Some(e) = self.fail_with.lock().clone() {
+            return Err(e);
+        }
         if self.decline_shell.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("EPERM: not confirmed in the dialog; nothing was changed".into());
         }

@@ -349,6 +349,23 @@ function hasOpenQuestion(chat: Chat): boolean {
   );
 }
 
+/** The error of an answer that could not be saved ends with its card (`ChatError.answering`): when
+ *  `requestId` resolves, or with no id (the turn ended) whichever card it was. */
+const withoutAnswerError = (chat: Chat, requestId?: string): Chat =>
+  chat.error?.answering && (requestId === undefined || chat.error.answering === requestId)
+    ? { ...chat, error: null }
+    : chat;
+
+/** A permission or question card with this request id is still open in the chat. */
+export const isRequestOpen = (chat: Chat, requestId: string): boolean =>
+  chat.pendingPermissions.some((p) => p.requestId === requestId) ||
+  chat.turns.some((t) =>
+    t.blocks.some(
+      (b) =>
+        b.kind === "tool" && b.question?.status === "pending" && b.question.requestId === requestId,
+    ),
+  );
+
 function afterPermissionChange(chat: Chat, pending: PermissionView[]): Chat {
   let state: AgentSessionState = chat.state;
   const waiting = pending.length > 0 || hasOpenQuestion(chat);
@@ -678,7 +695,10 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
                   : "interrupted",
         }));
       }
-      return afterPermissionChange(next, removePending(next, event.requestId));
+      return withoutAnswerError(
+        afterPermissionChange(next, removePending(next, event.requestId)),
+        event.requestId,
+      );
     }
 
     case "secret-request":
@@ -773,7 +793,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
     }
 
     case "question-resolved": {
-      if (!event.toolCallId) return chat;
+      if (!event.toolCallId) return withoutAnswerError(chat, event.requestId);
       const next = patchTool(chat, event.toolCallId, (b) =>
         b.question
           ? {
@@ -788,7 +808,10 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
             }
           : b,
       );
-      return afterPermissionChange(next, chat.pendingPermissions);
+      return withoutAnswerError(
+        afterPermissionChange(next, chat.pendingPermissions),
+        event.requestId,
+      );
     }
 
     case "usage": {
@@ -840,7 +863,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       // a normal end can leave a background run going; a stopped or failed turn ends its runs
       const closed = event.reason === "completed" ? finished : endRunning(finished, now, "stopped");
       return {
-        ...closed,
+        ...withoutAnswerError(closed),
         pendingPermissions: [],
         state: chat.state === "error" || chat.state === "ended" ? chat.state : "idle",
         banner: null,

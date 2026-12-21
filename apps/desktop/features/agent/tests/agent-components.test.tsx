@@ -22,6 +22,7 @@ vi.mock("@/lib/tauri", () => ({
 }));
 
 import { AgentPane } from "@features/agent/web/components/agent-pane";
+import { ErrorCard } from "@features/agent/web/components/error-card";
 import { PermissionCard } from "@features/agent/web/components/permission-card";
 import { PinnedStack } from "@features/agent/web/components/pinned-stack";
 import type { Chat } from "@features/agent/web/hooks/use-agent";
@@ -39,6 +40,8 @@ import {
   typeInComposer,
 } from "@features/agent/tests/helpers/agent-composer";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
+import { createChat, reduceEvent } from "@features/agent/web/lib/reduce";
+import type { AgentEvent } from "@features/agent/web/lib/events";
 import type { Block, PermissionView } from "@features/agent/web/lib/transcript";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -287,6 +290,33 @@ describe("AgentPane", () => {
       expect(chat().pendingPermissions[0]?.tool).not.toBe("Write");
     });
 
+    it("Cmd+Shift+Enter on a card that cannot save Always allow does nothing", async () => {
+      await running();
+      const tooLong = {
+        type: "addRules" as const,
+        behavior: "allow" as const,
+        destination: "localSettings" as const,
+        proposal: "exact" as const,
+        rules: [{ toolName: "Bash", ruleContent: "x".repeat(1500) }],
+      };
+      act(() =>
+        useAgentStore.setState((s) => {
+          const c = s.chats[s.activeChatId!]!;
+          const pending = c.pendingPermissions.map((p) => ({ ...p, suggestions: [tooLong] }));
+          return { chats: { ...s.chats, [c.chatId]: { ...c, pendingPermissions: pending } } };
+        }),
+      );
+      const permission = vi.spyOn(mock, "permission");
+      key($("[data-agent-composer]")!, "Enter", { metaKey: true, shiftKey: true });
+      await flush(10);
+      expect(permission).not.toHaveBeenCalled();
+      expect(chat().pendingPermissions).toHaveLength(1);
+      // Cmd+Enter still allows once
+      key($("[data-agent-composer]")!, "Enter", { metaKey: true });
+      await flush(10);
+      expect(permission).toHaveBeenCalledTimes(1);
+    });
+
     it("is a plain send while idle, and the send button's tooltip names the shortcut", async () => {
       await openPane();
       type(null, "hello");
@@ -494,6 +524,90 @@ const REQ: PermissionView = {
   ],
 };
 
+// An answer the store could not take (a refusal of "Always allow") is the card's own error: Retry
+// would send the turn's message again, so it is never offered, and the error ends with its card.
+describe("ErrorCard Retry", () => {
+  const withError = (answering: boolean, state: Chat["state"] = "idle"): Chat => ({
+    ...createChat("c"),
+    state,
+    error: {
+      kind: "unknown",
+      message: "Too long to save",
+      retryable: !answering,
+      ...(answering ? { answering: "r1" } : {}),
+      at: 0,
+    },
+  });
+  it("is not offered for an answer that could not be saved, in any state", async () => {
+    await act(async () => root.render(<ErrorCard chat={withError(false)} />));
+    expect(button("Retry")).toBeDefined();
+    for (const state of ["idle", "awaiting-permission"] as const) {
+      await act(async () => root.render(<ErrorCard chat={withError(true, state)} />));
+      expect($("[data-agent-error]")!.textContent).toContain("Too long to save");
+      expect(button("Retry")).toBeUndefined();
+    }
+  });
+  it("a refused answer is that error, and it goes with the card and the turn", async () => {
+    configureAgentRuntimeForTests({
+      ...mock,
+      permission: async () => {
+        throw "Too long to always allow";
+      },
+    } as typeof mock);
+    useAgentStore.setState({ activeChatId: "c" });
+    const open = (ids: string[]): Chat => ({
+      ...createChat("c"),
+      pendingPermissions: ids.map((id) => ({ ...REQ, requestId: id })),
+    });
+    useAgentStore.setState({ chats: { c: open(["r1", "r2"]) } });
+    await useAgentStore.getState().decidePermission("r1", "allow", "project");
+    const refused = useAgentStore.getState().chats.c!.error!;
+    expect(refused).toMatchObject({ message: "Too long to always allow", answering: "r1" });
+    expect(refused.retryable).toBe(false);
+    expect(refused.answering).toBe("r1");
+    // another card resolving does not take the failed card's explanation away
+    const other1 = reduceEvent(
+      { ...open(["r1", "r2"]), error: refused },
+      { type: "permission-resolved", requestId: "r2", resolution: "allowed" } as AgentEvent,
+      1,
+    );
+    expect(other1.error).toEqual(refused);
+    // a rejection that arrives after its card is gone leaves nothing behind
+    useAgentStore.setState({ chats: { c: open(["r2"]) } });
+    await useAgentStore.getState().decidePermission("r1", "allow", "project");
+    expect(useAgentStore.getState().chats.c!.error).toBeNull();
+    // the card resolves (answered again, or by the turn): the error is gone
+    const resolved = reduceEvent(
+      { ...open(["r1"]), error: refused },
+      { type: "permission-resolved", requestId: "r1", resolution: "allowed" } as AgentEvent,
+      1,
+    );
+    expect(resolved.error).toBeNull();
+    // and a turn that ends first takes it too
+    const finished = reduceEvent(
+      { ...createChat("c"), error: refused },
+      {
+        type: "turn-finished",
+        reason: "completed",
+        durationMs: 1,
+        isError: false,
+        errors: [],
+      } as AgentEvent,
+      1,
+    );
+    expect(finished.error).toBeNull();
+    // an ordinary error stays
+    const { answering: _answering, ...other } = { ...refused, retryable: true };
+    expect(
+      reduceEvent(
+        { ...createChat("c"), error: other },
+        { type: "permission-resolved", requestId: "r1", resolution: "allowed" } as AgentEvent,
+        1,
+      ).error,
+    ).toEqual(other);
+  });
+});
+
 describe("PermissionCard", () => {
   let decided: unknown[][];
   beforeEach(() => {
@@ -523,6 +637,34 @@ describe("PermissionCard", () => {
     expect(button("Allow once")).toBeDefined();
     expect(button("Always allow")).toBeDefined();
     expect(button("Deny")).toBeDefined();
+  });
+
+  it("offers no Always allow for a command too long to save, and presses nothing", async () => {
+    const long = {
+      ...REQ,
+      suggestions: [
+        {
+          type: "addRules" as const,
+          behavior: "allow" as const,
+          destination: "localSettings" as const,
+          proposal: "exact" as const,
+          rules: [{ toolName: "Bash", ruleContent: "x".repeat(1500) }],
+        },
+      ],
+    };
+    await mount(long);
+    const always = button("Always allow") as HTMLButtonElement;
+    expect(always.disabled).toBe(true);
+    expect($("[data-agent-permission]")!.textContent).toContain("Too long to always allow.");
+    // no other choice here, so no arrow over an empty menu, and the hint names no choice
+    expect(button("More always-allow choices")).toBeUndefined();
+    expect($("[data-agent-permission]")!.textContent).not.toContain("this chat");
+    await act(async () => always.click());
+    expect(decided).toEqual([]);
+    // an ordinary command keeps it, with no hint
+    await mount();
+    expect((button("Always allow") as HTMLButtonElement).disabled).toBe(false);
+    expect($("[data-agent-permission]")!.textContent).not.toContain("Too long");
   });
 
   // ADR 2026-12-16: a Writer tool's card reads as before the registry described its rows

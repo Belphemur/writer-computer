@@ -27,7 +27,7 @@ import {
   type Draft,
 } from "@features/agent/web/hooks/use-agent";
 import type { ContextRef } from "@features/agent/web/lib/events";
-import { alwaysChoice } from "@features/agent/web/lib/tool-kinds";
+import { alwaysChoice, alwaysTooLong } from "@features/agent/web/lib/tool-kinds";
 import {
   searchMentions,
   specialMentions,
@@ -424,6 +424,9 @@ export function Composer({
       const req = chat.pendingPermissions[0];
       if (req && e.key === "Enter") {
         e.preventDefault();
+        // "always" never turns into another answer: a card that cannot save it (its hint says why)
+        // waits for the user's own choice
+        if (e.shiftKey && alwaysTooLong(req.suggestions)) return true;
         const always = e.shiftKey ? alwaysChoice(req.suggestions) : undefined;
         void decideAgentPermission(
           req.requestId,

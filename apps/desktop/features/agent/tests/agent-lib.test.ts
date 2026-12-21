@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { PermissionSuggestion } from "@features/agent/web/lib/events";
 import { describe, expect, it, vi } from "vite-plus/test";
 import writerCommands from "@shared/agent-tools/writer-commands.json";
 import { contextRefLabel, estimateTokens } from "@features/agent/web/lib/context-text";
@@ -16,6 +17,8 @@ import {
   KIND_LABEL,
   overChars,
   permissionChoices,
+  alwaysChoice,
+  alwaysTooLong,
   permissionKind,
   permissionSummary,
   primaryArg,
@@ -73,6 +76,60 @@ describe("tool kinds", () => {
     ).toEqual(["accept-edits"]);
     expect(permissionChoices([])).toEqual([]);
     expect(permissionChoices([{ type: "addRules", behavior: "deny", rules: [] }])).toEqual([]);
+  });
+  // a rule over `shared/shell-rule-limits.json` cannot be kept for good: no project choice, so the
+  // press cannot fail on the store's limit (the chat's choice stays, it stores nothing)
+  it("offers no project choice for a rule over the limit, and says so", () => {
+    const rule = (n: number) => `${"x".repeat(n - 2)}:*`;
+    const addRule = (n: number): PermissionSuggestion[] => [
+      {
+        type: "addRules",
+        behavior: "allow",
+        destination: "localSettings",
+        rules: [{ toolName: "Bash", ruleContent: rule(n) }],
+      },
+    ];
+    expect(permissionChoices(addRule(1024)).map((c) => c.persist)).toEqual(["project", "session"]);
+    expect(alwaysTooLong(addRule(1024))).toBe(false);
+    expect(permissionChoices(addRule(1025)).map((c) => c.persist)).toEqual(["session"]);
+    expect(alwaysTooLong(addRule(1025))).toBe(true);
+    expect(alwaysChoice(addRule(1025))).toBeUndefined();
+    // the exact-command proposal of a long command: nothing to offer, and the card says why
+    const exact: PermissionSuggestion[] = [
+      {
+        type: "addRules",
+        behavior: "allow",
+        destination: "localSettings",
+        proposal: "exact",
+        rules: [{ toolName: "Bash", ruleContent: "x".repeat(1500) }],
+      },
+    ];
+    expect(permissionChoices(exact)).toEqual([]);
+    expect(alwaysTooLong(exact)).toBe(true);
+    // only the shell tool's rules are limited (Writer keeps no other tool's): the table's role says
+    const readRule: PermissionSuggestion[] = [
+      {
+        type: "addRules",
+        behavior: "allow",
+        destination: "localSettings",
+        rules: [{ toolName: "Read", ruleContent: "x".repeat(1500) }],
+      },
+    ];
+    expect(permissionChoices(readRule).map((c) => c.persist)).toEqual(["project", "session"]);
+    expect(alwaysTooLong(readRule)).toBe(false);
+    // characters, not UTF-16 units: 1024 emoji fit
+    expect(
+      alwaysTooLong(
+        addRule(1024).map((s) => ({
+          ...s,
+          rules: [{ toolName: "Bash", ruleContent: "😀".repeat(1024) }],
+        })),
+      ),
+    ).toBe(false);
+    // a request with no rule to offer is not "too long"
+    expect(alwaysTooLong([{ type: "setMode", mode: "acceptEdits", destination: "session" }])).toBe(
+      false,
+    );
   });
   it("words the card body per tool kind", () => {
     const base = {

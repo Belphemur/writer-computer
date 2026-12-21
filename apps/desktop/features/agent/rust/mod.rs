@@ -107,11 +107,11 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
         let store = self
             .0
             .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .ok_or_else(|| "no secret store".to_string())?;
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
         let confirm = self
             .0
             .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| "no confirmation dialog".to_string())?;
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
         crate::secret_confirm::approve_always(&store, &*confirm.0, &Self::project(project), names)
     }
 
@@ -127,11 +127,11 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
         let store = self
             .0
             .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .ok_or_else(|| "no secret store".to_string())?;
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
         let confirm = self
             .0
             .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| "no confirmation dialog".to_string())?;
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
         crate::secret_confirm::approve_shell_always(
             &store,
             &*confirm.0,
@@ -151,7 +151,7 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
         let confirm = self
             .0
             .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| "no confirmation dialog".to_string())?;
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
         crate::secret_confirm::approve_shell_for_chat(&*confirm.0, rules)
     }
 
@@ -165,7 +165,7 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
         let confirm = self
             .0
             .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| "no confirmation dialog".to_string())?;
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
         crate::secret_confirm::approve_for_chat(&*confirm.0, names, folders, online)
     }
 }

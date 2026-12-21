@@ -312,8 +312,21 @@ describe("store: answering", () => {
   it("shows the error when the backend refuses (already resolved)", async () => {
     useAgentStore.getState().openPane();
     vi.spyOn(mock, "answerQuestion").mockRejectedValue(new Error("unknown or already resolved"));
+    // a card that is not open (resolved meanwhile) has nothing left to explain
     await useAgentStore.getState().answerQuestion("q1", null);
-    const s = useAgentStore.getState();
-    expect(s.chats[s.activeChatId!]!.error?.message).toContain("already resolved");
+    let s = useAgentStore.getState();
+    expect(s.chats[s.activeChatId!]!.error).toBeNull();
+    // an open one shows it, tied to its request
+    const id = s.activeChatId!;
+    useAgentStore.setState({
+      chats: {
+        ...s.chats,
+        [id]: { ...s.chats[id]!, pendingPermissions: [{ requestId: "q1" } as never] },
+      },
+    });
+    await useAgentStore.getState().answerQuestion("q1", null);
+    s = useAgentStore.getState();
+    expect(s.chats[id]!.error?.message).toContain("already resolved");
+    expect(s.chats[id]!.error?.answering).toBe("q1");
   });
 });

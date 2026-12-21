@@ -7,16 +7,12 @@ use super::super::sessions;
 use super::root_of;
 use crate::agent::backend::{Backend, HelperCtx};
 use crate::agent::mcp_menu::{McpMenu, Snapshot, Switches};
-use crate::agent::session::{AgentSessions, Rejected};
+use crate::agent::session::AgentSessions;
 use crate::commands::blocking;
 use crate::config;
 use crate::error::AppError;
 use std::path::Path;
 use tauri::{Runtime, Webview};
-
-fn rejected(r: Rejected) -> AppError {
-    AppError::InvalidPath(r.0)
-}
 
 /// Runs `f` where the backend's program runs for window `label`'s vault; `None` when the program
 /// is not found.
@@ -54,7 +50,9 @@ pub async fn agent_mcp_servers<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         let sessions = sessions(&app)?;
-        let backend = sessions.backend_for(backend.as_deref()).map_err(rejected)?;
+        let backend = sessions
+            .backend_for(backend.as_deref())
+            .map_err(AppError::from)?;
         let Some(spec) = backend.ops().mcp_switches() else {
             return Ok(None);
         };
@@ -89,7 +87,9 @@ pub async fn agent_mcp_apply<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         let sessions = sessions(&app)?;
-        let backend = sessions.backend_for(backend.as_deref()).map_err(rejected)?;
+        let backend = sessions
+            .backend_for(backend.as_deref())
+            .map_err(AppError::from)?;
         if backend.ops().mcp_switches().is_none() {
             return Ok(());
         }
