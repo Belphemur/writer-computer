@@ -25,14 +25,19 @@ impl From<EditError> for VaultOpError {
 }
 
 /// The change `e` made, its lines as they are on disk: `written` is the text the stamp wrote when
-/// it is not `e.text` (`vault_ops::write_note`), whose front matter it grew or created, and the
-/// lines below it moved by as many as it gained (the stamp touches nothing else).
+/// it is not `e.text` (`vault_ops::write_note`), whose front matter it grew, created or shrank
+/// (a multiline entry replaced by one line), and the lines below it moved by the signed
+/// difference (the stamp touches nothing else).
 fn change(path: String, e: &Edited, written: Option<&str>) -> Change {
-    let newlines = |t: &str| t.matches('\n').count();
-    let shift = written.map_or(0, |w| newlines(w).saturating_sub(newlines(&e.text)));
+    let newlines = |t: &str| t.matches('\n').count() as i64;
+    let shift = written.map_or(0, |w| newlines(w) - newlines(&e.text));
     Change {
         path,
-        lines: e.lines.iter().map(|l| (*l + shift) as u32).collect(),
+        lines: e
+            .lines
+            .iter()
+            .map(|l| (*l as i64 + shift).max(1) as u32)
+            .collect(),
     }
 }
 

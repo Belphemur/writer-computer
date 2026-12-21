@@ -6,7 +6,7 @@ use super::format::{list_lines, render, Table};
 use super::registry::{self, CommandSpec};
 use super::{CliError, Ctx, Target};
 use crate::bases::document::Document;
-use crate::bases::query::{pushdown_hint, BaseQueryResult, CompareOp};
+use crate::bases::query::{equality_properties, pushdown_hint, BaseQueryResult, CompareOp};
 use crate::bases::value::Value;
 use crate::index::bases_source::run_base_view;
 use crate::index::patch::{self, ValueType};
@@ -205,6 +205,19 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
             n += 1;
         }
     }
+    // Writer sets both keys when it creates the note, so a view filtered on one would not match
+    // the note just made: refuse rather than report a creation that is not in the view
+    let root = ctx.root()?;
+    if vault_ops::keeps_note(root, &c.rel) {
+        if let Some(key) = equality_properties(&filters)
+            .into_iter()
+            .find(|p| crate::note_stamp::is_stamp_key(p))
+        {
+            return Err(CliError::fail(format!(
+                "Writer keeps {key}: a note created from a view filtered on it would not match"
+            )));
+        }
+    }
     if let Some(parent) = c.abs.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -234,6 +247,6 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
         text = patch::set_property(&text, "tags", &Json::Array(tags), Some(ValueType::List))
             .map_err(vault_ops::VaultOpError::from)?;
     }
-    vault_ops::write_note(ctx.root()?, &c.rel, &text, vault_ops::Origin::Edit)?;
+    vault_ops::write_note(root, &c.rel, &text, vault_ops::Origin::Edit)?;
     Ok(format!("Created {}\n", c.rel))
 }

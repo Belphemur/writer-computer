@@ -349,22 +349,43 @@ fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Opt
         .min(now_ms + MAX_AHEAD_MS);
     let mut text = put(new, UPDATED_AT, &format_instant(at))?;
     // `created_at` is set once: the entry the note had is the entry it keeps, whatever the new
-    // text says of it (its own value even when it is not a date, none when it had none)
+    // text says of it (its own line, comment and spelling included, or none when it had none)
     if let Some(props) = old_props.as_deref() {
+        let before = patch::read_properties(&text).ok()?;
+        let others = |ps: &[NoteProperty]| -> Vec<NoteProperty> {
+            ps.iter()
+                .filter(|q| q.name != CREATED_AT)
+                .cloned()
+                .collect()
+        };
         text = match props.iter().find(|p| p.name == CREATED_AT) {
-            Some(p) => match p
-                .value
-                .as_str()
-                .filter(|v| datetime::parse_date_parts(v).is_some())
-            {
-                Some(date) => put(&text, CREATED_AT, date)?,
-                None => patch::set_property(&text, CREATED_AT, &p.value, None).ok()?,
-            },
-            None => match patch::remove_property(&text, CREATED_AT) {
-                Ok(t) => t,
-                Err(PatchError::NotFound(_)) => text,
-                Err(_) => return None,
-            },
+            Some(p) => {
+                let raw = patch::raw_entry(old, CREATED_AT).ok()??;
+                let next = patch::put_raw_entry(&text, CREATED_AT, &raw).ok()?;
+                // the restored entry must read back as the old property and leave the rest as
+                // the stamp left it
+                let after = patch::read_properties(&next).ok()?;
+                let restored = after.iter().find(|q| q.name == CREATED_AT)?;
+                if restored.value != p.value
+                    || restored.vtype != p.vtype
+                    || others(&after) != others(&before)
+                {
+                    return None;
+                }
+                next
+            }
+            None => {
+                let next = match patch::remove_property(&text, CREATED_AT) {
+                    Ok(t) => t,
+                    Err(PatchError::NotFound(_)) => text.clone(),
+                    Err(_) => return None,
+                };
+                let after = patch::read_properties(&next).ok()?;
+                if after.iter().any(|q| q.name == CREATED_AT) || others(&after) != others(&before) {
+                    return None;
+                }
+                next
+            }
         };
     }
     Some(text)
@@ -907,6 +928,89 @@ mod tests {
             let out = stamp_at(Some(old), &format!("{brought}{body}"));
             assert_eq!(value_of(&out, CREATED_AT), None, "{body:?}");
         }
+    }
+
+    #[test]
+    fn created_at_keeps_its_own_entry_comment_and_spelling() {
+        let old = "---\ncreated_at: 2026-12-01T10:00:00Z   # imported\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        // a writer changes the line
+        let changed = old
+            .replace(
+                "2026-12-01T10:00:00Z   # imported",
+                "2030-01-01T00:00:00Z # edited",
+            )
+            .replace("Body", "More");
+        let out = stamp_at(Some(old), &changed);
+        assert!(
+            out.contains("created_at: 2026-12-01T10:00:00Z   # imported\n"),
+            "{out}"
+        );
+        assert!(!out.contains("2030-01-01"), "{out}");
+        // a writer removes the line, and one with another spelling stays as it was written
+        let dropped = old
+            .replace("created_at: 2026-12-01T10:00:00Z   # imported\n", "")
+            .replace("Body", "More");
+        let out = stamp_at(Some(old), &dropped);
+        assert!(
+            out.contains("created_at: 2026-12-01T10:00:00Z   # imported\n"),
+            "{out}"
+        );
+        let old = "---\ncreated_at: \"2026-12-01\" # kept\n---\nBody\n";
+        let changed = old.replace("\"2026-12-01\" # kept", "2030-01-01");
+        let out = stamp_at(Some(old), &changed);
+        assert!(out.contains("created_at: \"2026-12-01\" # kept\n"), "{out}");
+    }
+
+    #[test]
+    fn created_at_keeps_multiline_flow_crlf_and_refuses_broken_old_layouts() {
+        // multiline list and map values are restored whole
+        let old = "---\ncreated_at:\n  - 2026-12-01\n  - 2026-12-02\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let changed = old
+            .replace("  - 2026-12-02", "  - 2030-01-01")
+            .replace("Body", "More");
+        let out = stamp_at(Some(old), &changed);
+        assert!(
+            out.contains("created_at:\n  - 2026-12-01\n  - 2026-12-02\nupdated_at:"),
+            "{out}"
+        );
+        assert!(!out.contains("2030-01-01"), "{out}");
+        let old =
+            "---\ncreated_at:\n  source: imported\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let changed = old
+            .replace("  source: imported", "  source: edited")
+            .replace("Body", "More");
+        let out = stamp_at(Some(old), &changed);
+        assert!(out.contains("  source: imported\n"), "{out}");
+        assert!(!out.contains("source: edited"), "{out}");
+        // a flow-map value and its comment stay as written
+        let old = "---\ncreated_at: {source: imported} # kept\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let changed = old
+            .replace("{source: imported} # kept", "{source: edited}")
+            .replace("Body", "More");
+        let out = stamp_at(Some(old), &changed);
+        assert!(
+            out.contains("created_at: {source: imported} # kept\n"),
+            "{out}"
+        );
+        // CRLF old and new keep CRLF and the old comment
+        let old = "---\r\ncreated_at: 2026-12-01 # imported\r\nupdated_at: 2026-12-10T09:00:00Z\r\n---\r\nBody\r\n";
+        let changed = old
+            .replace("2026-12-01 # imported", "2030-01-01")
+            .replace("Body", "More");
+        let out = stamp_at(Some(old), &changed);
+        assert!(
+            out.contains("created_at: 2026-12-01 # imported\r\n"),
+            "{out:?}"
+        );
+        assert!(!out.contains("2030-01-01"), "{out:?}");
+        // a duplicate created_at fails closed: the new text is written as given
+        let old = "---\ncreated_at: 2026-12-01\ncreated_at: 2026-12-02\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let new = old.replace("Body", "More");
+        assert_eq!(stamp_at(Some(old), &new), new);
+        // an unsupported old layout (a flow root mapping) fails closed too
+        let old = "---\n{created_at: 2026-12-01}\n---\nBody\n";
+        let new = old.replace("Body", "More");
+        assert_eq!(stamp_at(Some(old), &new), new);
     }
 
     #[test]

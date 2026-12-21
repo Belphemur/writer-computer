@@ -1019,16 +1019,25 @@ fn section_starts(text: &str, from: usize) -> Vec<usize> {
     v
 }
 
+const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
+
 /// Drop the oldest messages until the note fits `max` bytes, recording how many in a
-/// `writer:trimmed` marker; a single message that is still too large is cut.
-pub fn bound_note(text: &str, max: usize) -> String {
+/// `writer:trimmed` marker; a single message that is still too large is cut. The front matter
+/// is never cut: a note whose front matter leaves no room for the marker is refused.
+pub fn bound_note(text: &str, max: usize) -> Result<String> {
     if text.len() <= max {
-        return text.to_string();
+        return Ok(text.to_string());
     }
     let body_start = frontmatter::split(text).body_start;
+    let head = &text[..body_start];
+    if head.len() + TRUNCATED_TAIL.len() > max {
+        return Err(ChatStoreError::Invalid(
+            "the chat note's front matter is too large for its size limit".into(),
+        ));
+    }
     let starts = section_starts(text, body_start);
     let Some(&first) = starts.first() else {
-        return cut_at_boundary(text, max);
+        return Ok(cut_at_boundary(text, max));
     };
     let before = &text[body_start..first];
     let already = parse_body(before).trimmed;
@@ -1038,9 +1047,12 @@ pub fn bound_note(text: &str, max: usize) -> String {
         .find(|l| comment_payload(l, "session-changes").is_some())
         .map(|l| format!("{l}\n"))
         .unwrap_or_default();
-    let head = &text[..body_start];
     // Keep the longest suffix of whole sections that fits with the marker.
     let reserve = head.len() + 80 + session.len();
+    if reserve > max {
+        // the trimmed marker does not fit beside the front matter; cut the body instead
+        return Ok(cut_at_boundary(text, max));
+    }
     let mut keep_from = starts.len() - 1;
     let mut size = text.len() - starts[keep_from];
     while keep_from > 0 {
@@ -1063,18 +1075,19 @@ pub fn bound_note(text: &str, max: usize) -> String {
     out.push_str(&text[starts[keep_from]..]);
     if out.len() > max {
         // One message alone is over the bound.
-        return cut_at_boundary(&out, max);
+        return Ok(cut_at_boundary(&out, max));
     }
-    out
+    Ok(out)
 }
 
+/// Cut `text` at `max - TRUNCATED_TAIL.len()`, on a character boundary; the caller has checked
+/// that the front matter (`head`) fits before that point, so the cut never lands inside it.
 fn cut_at_boundary(text: &str, max: usize) -> String {
-    const TAIL: &str = "\n\n<!-- writer:truncated -->\n";
-    let mut cut = max.saturating_sub(TAIL.len()).min(text.len());
+    let mut cut = max.saturating_sub(TRUNCATED_TAIL.len()).min(text.len());
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}{TAIL}", &text[..cut])
+    format!("{}{TRUNCATED_TAIL}", &text[..cut])
 }
 
 fn target_path(
@@ -1217,7 +1230,7 @@ pub fn save_with(
     } else {
         text
     };
-    let text = bound_note(&finish_newline(&text), MAX_NOTE_BYTES);
+    let text = finish_newline(&text);
     let meta =
         meta_from_text(&text)?.ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
     let abs = match existing {
@@ -1232,7 +1245,11 @@ pub fn save_with(
         }
     };
     on_write.wrote(&abs);
-    vault_ops::write_note_at(root, &abs, &text, vault_ops::Origin::Edit)?;
+    // bound after the stamp added its keys, so the saved note (front matter included) fits
+    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
+        bound_note(&stamped, MAX_NOTE_BYTES).map_err(|e| VaultOpError::Invalid(e.to_string()))
+    };
+    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
     remember(root, chat_id, &abs);
     // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
     set_baseline(root, chat_id, window, body_of(&markdown));

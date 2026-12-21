@@ -3,7 +3,7 @@
 // Limits: Rust scopes these commands to the workspace root; `read_directory` hides dotfiles;
 // there is no binary read/write command yet, so readBinary/writeBinary are not provided.
 import { invoke } from "@tauri-apps/api/core";
-import type { DirEntry, FileContent } from "@/types/fs";
+import type { DirEntry, FileContent, WriteResult } from "@/types/fs";
 import { traceIpc } from "../ipc-trace";
 import type { VaultEntry, VaultIo, VaultStat } from "./vault";
 
@@ -61,7 +61,8 @@ export function createTauriVaultIo(root: string, name: string): VaultIo {
       return (await call<FileContent>("read_file", { path: abs(path) })).content;
     },
     async writeText(path, content) {
-      await call("write_file", { path: abs(path), content });
+      const result = await call<WriteResult>("write_file", { path: abs(path), content });
+      return result?.written ?? content;
     },
     list: listDir,
     async stat(path): Promise<VaultStat | null> {

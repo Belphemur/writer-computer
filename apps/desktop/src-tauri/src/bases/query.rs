@@ -333,16 +333,46 @@ fn eval_filter(c: &Compiled, it: &Interp) -> Result<bool, FilterFailure> {
 // Pushdown extraction
 // ---------------------------------------------------------------------------
 
-fn conjuncts<'a>(f: &'a Filter, out: &mut Vec<&'a str>) {
-    match f {
-        Filter::Expr(s) => out.push(s),
-        Filter::And(v) => v.iter().for_each(|x| conjuncts(x, out)),
-        // or / not: nothing can be pushed down safely
-        Filter::Or(_) | Filter::Not(_) => {}
+/// The parsed AND-conjuncts of `filters`: top-level `Filter::And` groups and inline `&&` inside
+/// an expression, in order. `Or` and `Not` are left out (nothing can be pushed down or relied on).
+fn conjunct_exprs(filters: &[&Filter]) -> Vec<Expr> {
+    fn sources<'a>(f: &'a Filter, out: &mut Vec<&'a str>) {
+        match f {
+            Filter::Expr(s) => out.push(s),
+            Filter::And(v) => v.iter().for_each(|x| sources(x, out)),
+            Filter::Or(_) | Filter::Not(_) => {}
+        }
     }
+    fn split(expr: Expr, out: &mut Vec<Expr>) {
+        match expr {
+            Expr::Binary(BinaryOp::And, l, r) => {
+                split(*l, out);
+                split(*r, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut srcs = Vec::new();
+    for f in filters {
+        sources(f, &mut srcs);
+    }
+    let mut out = Vec::new();
+    for src in srcs {
+        if let Ok(ast) = parser::parse(src) {
+            split(ast, &mut out);
+        }
+    }
+    out
 }
 
-fn property_name(e: &Expr) -> Option<String> {
+fn is_file_properties(e: &Expr) -> bool {
+    matches!(e, Expr::Member(o, n) if n == "properties" && matches!(&**o, Expr::Ident(ns) if ns == "file"))
+}
+
+/// The note property a direct comparison reads (`name`, `note.name`, `note["name"]`). Wrappers
+/// that change the compared value (`date(name)`, `name.date()`, `file.properties.name`) are left
+/// to the verification pass of `pushdown_hint`.
+fn direct_property_name(e: &Expr) -> Option<String> {
     match e {
         Expr::Ident(n) if !matches!(n.as_str(), "file" | "note" | "formula" | "this") => {
             Some(n.clone())
@@ -350,6 +380,59 @@ fn property_name(e: &Expr) -> Option<String> {
         Expr::Member(o, n) if matches!(&**o, Expr::Ident(ns) if ns == "note") => Some(n.clone()),
         Expr::Index(o, i) => match (&**o, &**i) {
             (Expr::Ident(ns), Expr::Str(k)) if ns == "note" => Some(k.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The note property an expression refers to, including directly wrapped references:
+/// `note.<name>`, `note["<name>"]`, `file.properties.<name>`, member chains on a property
+/// (`note.created_at.date()`, `created_at.year`) and global calls such as `date(created_at)`.
+fn property_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Ident(n) if !matches!(n.as_str(), "file" | "note" | "formula" | "this") => {
+            Some(n.clone())
+        }
+        Expr::Member(o, n) => {
+            if matches!(&**o, Expr::Ident(ns) if ns == "note") || is_file_properties(o) {
+                return Some(n.clone());
+            }
+            let namespace = matches!(
+                &**o,
+                Expr::Ident(ns)
+                    if matches!(ns.as_str(), "file" | "note" | "formula" | "this" | "task")
+            );
+            if namespace {
+                None
+            } else {
+                property_name(o)
+            }
+        }
+        Expr::Index(o, i) => match (&**o, &**i) {
+            (Expr::Ident(ns), Expr::Str(k)) if ns == "note" => Some(k.clone()),
+            (o, Expr::Str(k)) if is_file_properties(o) => Some(k.clone()),
+            (o, Expr::Str(_)) => {
+                let namespace = matches!(
+                    o,
+                    Expr::Ident(ns)
+                        if matches!(ns.as_str(), "file" | "note" | "formula" | "this" | "task")
+                );
+                if namespace {
+                    None
+                } else {
+                    property_name(o)
+                }
+            }
+            _ => None,
+        },
+        Expr::Call(callee, args) => match &**callee {
+            Expr::Ident(n)
+                if !matches!(n.as_str(), "file" | "note" | "formula" | "this" | "task") =>
+            {
+                args.first().and_then(property_name)
+            }
+            Expr::Member(recv, _) => property_name(recv),
             _ => None,
         },
         _ => None,
@@ -392,18 +475,30 @@ fn compare_op(op: BinaryOp) -> Option<CompareOp> {
     })
 }
 
+/// Properties compared equal in the AND-conjuncts of `filters` (either side, whatever the other
+/// side is—a literal, `date(...)`—including what `pushdown_hint` does not push down): what
+/// `base:create` refuses when Writer owns the key and would overwrite it at creation.
+pub fn equality_properties(filters: &[&Filter]) -> Vec<String> {
+    let mut out = Vec::new();
+    for ast in conjunct_exprs(filters) {
+        if let Expr::Binary(op, l, r) = &ast {
+            if compare_op(*op) == Some(CompareOp::Eq) {
+                if let Some(p) = property_name(l).or_else(|| property_name(r)) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Hint from the AND-conjuncts of the effective filters. Anything not
 /// recognised is simply left for the verification pass.
 pub fn pushdown_hint(filters: &[&Filter]) -> PushdownHint {
-    let mut srcs = Vec::new();
-    for f in filters {
-        conjuncts(f, &mut srcs);
-    }
     let mut hint = PushdownHint::default();
-    for src in srcs {
-        let Ok(ast) = parser::parse(src) else {
-            continue;
-        };
+    for ast in conjunct_exprs(filters) {
         match &ast {
             Expr::Call(callee, args) => {
                 if let Expr::Member(recv, m) = &**callee {
@@ -438,13 +533,13 @@ pub fn pushdown_hint(filters: &[&Filter]) -> PushdownHint {
                         continue;
                     }
                 }
-                if let (Some(p), Some(v)) = (property_name(l), literal(r)) {
+                if let (Some(p), Some(v)) = (direct_property_name(l), literal(r)) {
                     hint.comparisons.push(Comparison {
                         property: p,
                         op: cop,
                         value: v,
                     });
-                } else if let (Some(v), Some(p)) = (literal(l), property_name(r)) {
+                } else if let (Some(v), Some(p)) = (literal(l), direct_property_name(r)) {
                     hint.comparisons.push(Comparison {
                         property: p,
                         op: flip(cop),

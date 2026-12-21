@@ -38,7 +38,8 @@ export interface VaultIo {
   readonly basePath: string;
   readonly name: string;
   readText(path: string): Promise<string>;
-  writeText(path: string, content: string): Promise<void>;
+  /** Returns the text that reached the disk (the stamped text when Writer changed it). */
+  writeText(path: string, content: string): Promise<string>;
   list(dir: string): Promise<VaultEntry[]>;
   stat(path: string): Promise<VaultStat | null>;
   mkdir(path: string): Promise<void>;
@@ -124,10 +125,10 @@ export class DataAdapter {
   read(path: string): Promise<string> {
     return this.io.readText(this.p(path));
   }
-  async write(path: string, data: string): Promise<void> {
+  async write(path: string, data: string): Promise<string> {
     recordPluginMutation(callerPluginId(), this.p(path), "write");
     await this.ensureParent(this.p(path));
-    await this.io.writeText(this.p(path), data);
+    return this.io.writeText(this.p(path), data);
   }
   async append(path: string, data: string): Promise<void> {
     const p = this.p(path);
@@ -136,8 +137,7 @@ export class DataAdapter {
   }
   async process(path: string, fn: (data: string) => string): Promise<string> {
     const next = fn(await this.read(path));
-    await this.write(path, next);
-    return next;
+    return this.write(path, next);
   }
   async readBinary(path: string): Promise<ArrayBuffer> {
     return this.io.readBinary ? this.io.readBinary(this.p(path)) : unsupported("readBinary");
@@ -475,17 +475,17 @@ export class Vault extends Events {
     return node;
   }
 
-  async modify(file: TFile, data: string): Promise<void> {
+  async modify(file: TFile, data: string): Promise<string> {
     recordPluginMutation(callerPluginId(), file.path, "modify");
-    await this.io.writeText(file.path, data);
+    const written = await this.io.writeText(file.path, data);
     await this.refreshStat(file);
     this.trigger("modify", file);
+    return written;
   }
 
   async process(file: TFile, fn: (data: string) => string): Promise<string> {
     const next = fn(await this.read(file));
-    await this.modify(file, next);
-    return next;
+    return this.modify(file, next);
   }
 
   async append(file: TFile, data: string): Promise<void> {
