@@ -94,7 +94,7 @@ export function OpencodeSettingsPanel() {
   const backend = useRegistryItems(agentBackendContributions).find(
     (b) => b.backendId === OPENCODE_BACKEND_ID,
   );
-  const { state, reload } = useBackendModels(backend ?? null);
+  const { state, reload } = useBackendModels(backend ?? null, { refreshOnMount: true });
   const disabledStored = settings[OPENCODE_KEYS.disabledModels];
   const disabled = useMemo(() => stringList(disabledStored), [disabledStored]);
   const model = text(settings[OPENCODE_KEYS.model]);

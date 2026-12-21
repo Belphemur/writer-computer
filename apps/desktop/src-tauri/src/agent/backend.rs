@@ -25,14 +25,14 @@ use super::title::{ClaudeAsker, TitleAsker};
 use super::tool_table::ToolTable;
 use super::transport::{Transport, TransportInit};
 use crate::features::scope::Spawner;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 /// One model of a backend's own list, as the model chip and Settings need it. Only these fields
 /// cross: whatever else the program's answer carried (the account, ids, paths) is dropped when it
 /// is parsed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModel {
     /// What is stored as the chat's model and passed as `--model`.
@@ -283,7 +283,9 @@ impl BackendOps for ClaudeOps {
     /// The `initialize` answer of a one-shot process in the temp folder (no chat, no turn, no
     /// project or user setting files): its `models`.
     fn models(&self, spawner: &Spawner, program: &Path) -> Result<Vec<AgentModel>, ModelsFailure> {
-        let stdout = match binary::run_capture(
+        // the answer is the first line: a program that answers and then does not end still gave
+        // the list (its exit status says nothing)
+        let stdout = binary::run_capture_partial(
             spawner,
             program,
             &build_models_args(),
@@ -291,11 +293,8 @@ impl BackendOps for ClaudeOps {
             Some(&encode_models_request()),
             MODELS_TIMEOUT,
             MODELS_MAX_BYTES,
-        ) {
-            // the exit status says nothing: the answer is on stdout, or it is not
-            Some((_, out)) => out,
-            None => return Err(ModelsFailure::Failed),
-        };
+        )
+        .ok_or(ModelsFailure::Failed)?;
         parse_models(&stdout)
     }
 
@@ -429,7 +428,7 @@ mod tests {
         std::fs::write(dir.join("answer.json"), answer).unwrap();
         let program = dir.join("claude");
         let tail = if hang {
-            "echo $$ > \"$d/pid\"\nexec sleep 30\n"
+            "cat \"$d/answer.json\"\necho $$ > \"$d/pid\"\nexec sleep 30\n"
         } else {
             "cat \"$d/answer.json\"\n"
         };
@@ -509,6 +508,76 @@ mod tests {
             .unwrap()
             .success();
         assert!(!alive, "the child outlived the call");
+    }
+
+    /// A program that answers and then does not end still gave its list: the timeout kills it and
+    /// what it printed is read.
+    #[test]
+    fn a_program_that_answers_and_then_hangs_still_gives_its_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
+        let program = fake_models_program(dir.path(), &answer_line(rows), true);
+        let models = ClaudeOps.models(&Spawner::detached(), &program).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "opus");
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the child outlived the call");
+    }
+
+    /// The answer of the program is kept for the next start of the app; a failure keeps nothing.
+    #[test]
+    fn an_answer_is_kept_and_a_failure_keeps_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let answer = serde_json::json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"models","response":{
+                "account":{"email":"secret@example.com"},
+                "models":[{"value":"opus","displayName":"Opus 5.5"}]}}})
+        .to_string();
+        std::fs::write(bin.path().join("answer.json"), answer).unwrap();
+        let program = bin.path().join("claude");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nread line\ncat \"$(dirname \"$0\")/answer.json\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spawner = Spawner::detached();
+        let got = super::super::model_cache::ask_and_keep(
+            &ClaudeOps,
+            &spawner,
+            &program,
+            Some(data.path()),
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            super::super::model_cache::read(data.path(), "claude"),
+            Some(got)
+        );
+        let raw = std::fs::read_to_string(data.path().join("agent-models/claude.json")).unwrap();
+        assert!(!raw.contains("secret"), "{raw}");
+        // a program that cannot answer later leaves the last list in place
+        let failed = super::super::model_cache::ask_and_keep(
+            &ClaudeOps,
+            &spawner,
+            Path::new("/no/such/claude"),
+            Some(data.path()),
+            "claude",
+        );
+        assert_eq!(failed, Err(ModelsFailure::Failed));
+        assert_eq!(
+            super::super::model_cache::read(data.path(), "claude").unwrap()[0].id,
+            "opus"
+        );
     }
 
     #[test]

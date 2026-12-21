@@ -10,6 +10,7 @@
 import {
   isModelOn,
   isProviderOff,
+  knownBackendModels,
   loadBackendModels,
   resolveModel,
   selectableEfforts,
@@ -34,6 +35,19 @@ export function aliasCovers(models: readonly BackendModel[], alias: string, id: 
 export function effortLevelsOf(models: readonly BackendModel[], id: string): string[] | null {
   const m = models.find((x) => x.id === id);
   return m ? selectableEfforts(m.variants) : null;
+}
+
+/** The effort a start sends: `effort` when the model `id` of the list takes it, else none. A model
+ *  the list does not describe (a name the user typed) or a list not known yet takes any. The one
+ *  rule of the start and of Settings' default effort (it shows what will be sent). */
+export function effortFor(
+  models: readonly BackendModel[],
+  id: string,
+  effort: string | null,
+): string | null {
+  if (!effort) return null;
+  const levels = effortLevelsOf(models, id);
+  return levels === null || levels.includes(effort) ? effort : null;
 }
 
 /** The model of the list a running id belongs to: the id itself, else an alias that resolves to
@@ -131,13 +145,22 @@ export function liveModelChoices(
 /** What a start sends as the model and effort. A blank model of a live backend with no default of
  *  its own is resolved here (the first enabled model of its list) and always passed; the effort is
  *  kept only when that model takes it. Throws when nothing is available, or when the model asked
- *  for is switched off (no start is made). A backend whose blank is its own default (Claude) and
- *  any other backend: as is, with no wait on its list: the start never waits on the CLI's answer. */
+ *  for is switched off (no start is made). A backend whose blank is its own default (Claude) keeps
+ *  its model as is and drops an effort the last list known says the model does not take, with no
+ *  wait on any list: the start never waits on the CLI. A start asks the backend again when its
+ *  last answer was a failure (`retryFailure`). */
 export async function resolveStartModel(
   backend: AgentBackendDescriptor,
   choice: { model: string | null; effort: string | null },
 ): Promise<{ model: string | null; effort: string | null }> {
-  if (backend.modelsSource !== "live" || backend.blankModel === "backend-default") return choice;
+  if (backend.modelsSource !== "live") return choice;
+  if (backend.blankModel === "backend-default") {
+    const known = knownBackendModels(backend.id);
+    return {
+      model: choice.model,
+      effort: effortFor(known, choice.model ?? DEFAULT_MODEL_ID, choice.effort),
+    };
+  }
   const { settings } = useSettingsStore.getState();
   const disabled = settingList(settings, backend.keys.disabledModels);
   const offProviders = settingList(settings, backend.keys.disabledProviders);
@@ -150,7 +173,10 @@ export async function resolveStartModel(
     if (disabled.includes(slug)) throw new Error(`The model ${slug} is switched off in ${where}`);
     if (offProviders.length > 0) {
       const known = (
-        await loadBackendModels({ backendId: backend.id, models: backend.models })
+        await loadBackendModels(
+          { backendId: backend.id, models: backend.models },
+          { retryFailure: true },
+        )
       ).find((m) => m.id === slug);
       if (known && isProviderOff(known, offProviders)) {
         throw new Error(`The provider of ${slug} is switched off in ${where}`);
@@ -158,7 +184,10 @@ export async function resolveStartModel(
     }
     return choice;
   }
-  const models = await loadBackendModels({ backendId: backend.id, models: backend.models });
+  const models = await loadBackendModels(
+    { backendId: backend.id, models: backend.models },
+    { retryFailure: true },
+  );
   const model = resolveModel(models, disabled, null, offProviders);
   if (!model) {
     throw new Error(`No ${backend.label} model is available. Turn one on in Settings > Agent.`);

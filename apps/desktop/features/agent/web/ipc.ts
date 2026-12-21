@@ -48,6 +48,8 @@ export interface AgentCommands {
   agent_detect_binary: Command<"agent_detect_binary", { binaryOverride?: Opt<string> }>;
   /** The models the backend's program lists (null: Claude's). */
   agent_list_models: Command<"agent_list_models", { backend?: Opt<string> }>;
+  /** The last list the backend's program gave, read without running it (null: never). */
+  agent_known_models: Command<"agent_known_models", { backend?: Opt<string> }>;
   agent_start: Command<
     "agent_start",
     {

@@ -118,10 +118,13 @@ export const matchesQuery = (query: string, ...words: (string | undefined)[]): b
   );
 };
 
-/** A list setting as strings (a value that is not a list is empty). One reader for every place a
- *  backend's list settings are read. */
+/** A list setting as strings, blank entries left out (a value that is not a list is empty: the
+ *  settings layer gives every list setting as a list, one entry or none included). The one list
+ *  reader of the web: a backend's lists, the agent's tool rules. */
 export const stringList = (value: unknown): string[] =>
-  Array.isArray(value) ? value.filter((x): x is string => typeof x === "string") : [];
+  Array.isArray(value)
+    ? value.filter((x): x is string => typeof x === "string" && x.trim() !== "")
+    : [];
 
 /** The one enabled rule: the backend has the model on and the user has not switched it off (the
  *  models are on unless listed, `src/lib/switches.ts`). */
@@ -201,8 +204,12 @@ export interface AgentBackendContribution {
    *  through this backend (the card's own line is neutral and shared by every backend). */
   shellNote?: string;
   detect(binaryOverride: string | null): Promise<DetectedProgram>;
-  /** The live list for the model chip and the models table; rejects when the backend cannot say. */
+  /** The live list for the model chip and the models table, asked of the backend now; rejects when
+   *  it cannot say. */
   models(): Promise<BackendModel[]>;
+  /** The last list the backend gave, read without asking it (a backend whose program is slow to
+   *  ask keeps it). Absent: the chip loads `models`. */
+  known?(): Promise<BackendModel[]>;
   /** The body of the Settings > Agent tab (lazy; rendered inside the feature's error boundary). */
   settingsPanel: () => Promise<ComponentType>;
   /** The backend's tool table (`features/<id>/tools.json`, the shape of `shared/agent-tools/*.json`). */
@@ -219,20 +226,28 @@ export const agentBackendContributions = new OwnedRegistry<OwnedAgentBackend>();
 type ModelSource = {
   backendId?: string;
   id?: string;
+  /** Asks the backend (its server, or its program): the answer is the current list. */
   models?: () => Promise<BackendModel[]>;
+  /** The last list the backend gave, read without asking it (Claude's kept in the app data).
+   *  Absent: a passive reader has only `models`. */
+  known?: () => Promise<BackendModel[]>;
 };
 
 const cache = new Map<string, Promise<BackendModel[]>>();
-/** The one fetch running per backend: a load and a refresh that find it share it, so a repeated
- *  trigger never starts a second one. */
+/** The one fetch of the backend that is running: a load and a refresh that find it share it, so a
+ *  repeated trigger never starts a second one. */
 const inflight = new Map<string, Promise<BackendModel[]>>();
 /** The last list a fetch brought, kept when a later fetch fails (and for code outside React). */
 const lastKnown = new Map<string, readonly BackendModel[]>();
 /** Why the last fetch failed; cleared by the next success or by an invalidation. */
 const failures = new Map<string, { message: string; at: number }>();
+/** Backends whose first load found no known list and asked the backend once: never again from a
+ *  passive reader, whatever the answer (only `refreshBackendModels` asks after that). */
+const askedCold = new Set<string>();
 /** How long a passive reader (a chip mounting) takes the last failure as the answer instead of
- *  starting another fetch: a program that cannot list its models is not run again for every chat
- *  switched to. Retry, Re-detect and opening Settings (`refreshBackendModels`) always ask. */
+ *  starting another fetch: a server that cannot list its models is not asked again for every chat
+ *  switched to. Retry, Re-detect and opening Settings (`refreshBackendModels`) and a start
+ *  (`retryFailure`) always ask. */
 const FAILURE_REUSE_MS = 30_000;
 /** Readers that must load again (an invalidation, a fresh list), and readers that only re-render
  *  (a fetch started, a refresh failed). */
@@ -245,8 +260,8 @@ const tell = (listeners: Set<() => void>) => {
   for (const listener of Array.from(listeners)) listener();
 };
 
-/** The one fetch. An empty list (a server still settling) is never kept; a failure keeps the last
- *  list and says why (`backendModelsFailure`). */
+/** The one fetch that asks the backend. An empty list (a server still settling) is never kept; a
+ *  failure keeps the last list and says why (`backendModelsFailure`). */
 function fetchModels(key: string, models: () => Promise<BackendModel[]>): Promise<BackendModel[]> {
   const p = models();
   inflight.set(key, p);
@@ -276,16 +291,47 @@ function fetchModels(key: string, models: () => Promise<BackendModel[]>): Promis
   return p;
 }
 
-/** The backend's list, fetched once per session. An empty list (a server still settling) is not
- *  kept: the next call asks again; a failure is answered again for a few seconds, then asked
- *  again. */
-export function loadBackendModels(backend: ModelSource): Promise<BackendModel[]> {
+/** A backend that keeps its last list: read it (never asking the backend); with none known, ask
+ *  once (the first launch after an update), and never again from here after a failure. The read
+ *  is not a fetch (`inflight` is for asking): a refresh running meanwhile is not shared with it,
+ *  so the last list shows at once. */
+function readKnown(key: string, backend: ModelSource): Promise<BackendModel[]> {
+  const p = (async () => {
+    const list = await backend.known!();
+    if (list.length > 0) return list;
+    if (askedCold.has(key)) return [];
+    askedCold.add(key);
+    return refreshBackendModels(backend);
+  })();
+  cache.set(key, p);
+  p.then(
+    (list) => {
+      if (cache.get(key) !== p) return;
+      if (list.length === 0) cache.delete(key);
+      else lastKnown.set(key, list);
+      tell(changed);
+    },
+    () => cache.get(key) === p && cache.delete(key),
+  );
+  return p;
+}
+
+/** The backend's list for a passive reader (the model chip, a Settings page showing it): fetched
+ *  once per session. An empty list (a server still settling) is not kept: the next call asks
+ *  again; a failure is answered again for a few seconds, then asked again. A backend with a
+ *  `known` list (Claude) is read from it and is never asked again after the first call found none.
+ *  `retryFailure`: a caller that must have an answer now (a start) ignores the last failure. */
+export function loadBackendModels(
+  backend: ModelSource,
+  opts: { retryFailure?: boolean } = {},
+): Promise<BackendModel[]> {
   const key = keyOf(backend);
   if (!backend.models) return Promise.resolve([]);
-  const kept = cache.get(key) ?? inflight.get(key);
+  const kept = cache.get(key) ?? (backend.known ? undefined : inflight.get(key));
   if (kept) return kept;
+  if (backend.known) return readKnown(key, backend);
   const failed = failures.get(key);
-  if (failed && Date.now() - failed.at < FAILURE_REUSE_MS) {
+  if (!opts.retryFailure && failed && Date.now() - failed.at < FAILURE_REUSE_MS) {
     return Promise.reject(new Error(failed.message));
   }
   const p = fetchModels(key, backend.models);
@@ -295,8 +341,9 @@ export function loadBackendModels(backend: ModelSource): Promise<BackendModel[]>
 
 /** Asks the backend for its list again (opening its Settings, Re-detect) while readers keep the
  *  last list: a fetch already running is the answer, never a second one. A fresh list replaces the
- *  cached one and the readers load it; a failure keeps the cached one and is
- *  `backendModelsFailure`. Resolves with the list, rejects with the failure. */
+ *  cached one and the readers load it (told only when a list was kept: an empty answer starts no
+ *  second fetch); a failure keeps the cached one and is `backendModelsFailure`. Resolves with the
+ *  list, rejects with the failure. */
 export function refreshBackendModels(backend: ModelSource): Promise<BackendModel[]> {
   const key = keyOf(backend);
   if (!backend.models) return Promise.resolve([]);
@@ -304,7 +351,7 @@ export function refreshBackendModels(backend: ModelSource): Promise<BackendModel
   if (running) return running;
   const p = fetchModels(key, backend.models);
   void p.then(
-    () => tell(invalidated),
+    (list) => list.length > 0 && tell(invalidated),
     () => {}, // told through `backendModelsFailure`
   );
   return p;
@@ -344,6 +391,7 @@ export function onBackendModelsChanged(listener: () => void): () => void {
 }
 
 export const resetBackendModelsForTests = () => {
+  askedCold.clear();
   cache.clear();
   inflight.clear();
   lastKnown.clear();

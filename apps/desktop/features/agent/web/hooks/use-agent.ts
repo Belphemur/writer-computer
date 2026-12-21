@@ -14,6 +14,7 @@ import { useActiveFilePath } from "@/hooks/use-tabs";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import type { ChatId } from "@features/agent/web/lib/events";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
+import { useChatId } from "@features/agent/web/lib/chat-id-context";
 import { contextStatus, type ContextStatus } from "@features/agent/web/lib/context-usage";
 
 export type { SkillsEntry } from "@features/agent/web/stores/agent-store";
@@ -168,6 +169,13 @@ export function useChatModel(chatId: ChatId | null): {
     return { model: d.model, effort: d.effort };
   }, [backend, model, effort]);
   return { choice: own ?? base, reported, sessionModel, pending, backendId: backend.id };
+}
+
+/** The backend of the chat a transcript card belongs to (Claude's outside a chat). */
+export function useChatBackendId(): string {
+  const chatId = useChatId();
+  const id = useAgentStore((s) => (chatId ? s.chats[chatId]?.backendId : undefined));
+  return backendOrDefault(id).id;
 }
 
 /** How full the chat's context window is (`web/lib/context-usage.ts`); null without a chat. */

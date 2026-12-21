@@ -16,6 +16,8 @@ import { memoryOverview } from "@features/agent/tests/memory-fixture";
 import { mcpMenu } from "@features/agent/tests/mcp-fixture";
 import { CLAUDE_ROWS, LIST_MODELS } from "@features/agent/tests/helpers/claude-models";
 import { resetBackendModelsForTests } from "@/lib/features/agent-backends";
+import { backendById } from "@features/agent/web/lib/backends";
+import { resolveStartModel } from "@features/agent/web/lib/live-models";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
@@ -461,6 +463,31 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     openDropdown(dropdownTrigger("Default effort")!);
     expect(dropdownValues()).toEqual(["default", "low", "medium", "high", "xhigh"]);
     closeDropdown();
+  });
+
+  it("shows Default for a stored effort the model does not list, as a start sends it", async () => {
+    // `max` is stored; the default model's row names low to xhigh, so a start sends none
+    useSettingsStore.setState({
+      settings: { ...useSettingsStore.getState().settings, "agent.effort": "max" },
+    });
+    await mount();
+    await listed();
+    expect(dropdownText("Default effort")).toBe("Agent default");
+    const claude = backendById("claude")!;
+    expect(await resolveStartModel(claude, { model: null, effort: "max" })).toEqual({
+      model: null,
+      effort: null,
+    });
+    // a level it does list shows as itself
+    useSettingsStore.setState({
+      settings: { ...useSettingsStore.getState().settings, "agent.effort": "high" },
+    });
+    await flush();
+    expect(dropdownText("Default effort")).toBe("High");
+    expect(await resolveStartModel(claude, { model: null, effort: "high" })).toEqual({
+      model: null,
+      effort: "high",
+    });
   });
 
   it("Default model and Default effort write the same values the selects wrote", async () => {

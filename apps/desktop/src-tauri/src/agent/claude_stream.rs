@@ -1371,28 +1371,29 @@ pub(super) fn is_safe_value(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && !s.contains('\0') && !s.contains('\n')
 }
 
+/// The flags of every one-shot `claude -p` call (the chat title, the model list): nothing saved to
+/// the CLI's session history, no tools, no setting files, no skills and no MCP servers loaded. One
+/// list so a call can never be missing one.
+const ONE_SHOT_HYGIENE: [&str; 7] = [
+    "--no-session-persistence",
+    "--tools",
+    "",
+    "--setting-sources",
+    "",
+    "--disable-slash-commands",
+    "--strict-mcp-config",
+];
+
 /// The argv of the one-shot chat-title call (`claude -p`, the prompt on stdin): a single turn
 /// with no tools, no setting files, no skills, no MCP servers and nothing saved to the CLI's
 /// session history, JSON output (`result`, `is_error`, `total_cost_usd`). `model` `None` keeps the
 /// CLI's default. Verified against claude 2.1.325 (spec "Automatic chat titles").
 pub fn build_title_args(model: Option<&str>, system_prompt: &str) -> Result<Vec<String>, String> {
-    let mut a: Vec<String> = [
-        "-p",
-        "--output-format",
-        "json",
-        "--max-turns",
-        "1",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--setting-sources",
-        "",
-        "--disable-slash-commands",
-        "--strict-mcp-config",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut a: Vec<String> = ["-p", "--output-format", "json", "--max-turns", "1"]
+        .iter()
+        .chain(ONE_SHOT_HYGIENE.iter())
+        .map(|s| s.to_string())
+        .collect();
     if let Some(model) = model.filter(|m| !m.is_empty()) {
         if !is_safe_value(model) {
             return Err("invalid model name".into());
@@ -1423,15 +1424,9 @@ pub fn build_models_args() -> Vec<String> {
         "--output-format",
         "stream-json",
         "--verbose",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--setting-sources",
-        "",
-        "--disable-slash-commands",
-        "--strict-mcp-config",
     ]
     .iter()
+    .chain(ONE_SHOT_HYGIENE.iter())
     .map(|s| s.to_string())
     .collect()
 }
@@ -3984,6 +3979,16 @@ mod tests {
         }
     }
 
+    /// The parsed rows, as the command returns them to the web: the web's tests read this file
+    /// (`shared/agent-golden/claude-models.json`) instead of a copy of the fixture. Regenerate
+    /// with `WRITER_UPDATE_GOLDEN=1 cargo test golden`.
+    #[test]
+    fn the_parsed_model_list_is_the_golden_the_web_tests_read() {
+        let models = parse_models(&models_stdout(models_fixture())).unwrap();
+        let json = serde_json::to_string_pretty(&models).unwrap() + "\n";
+        crate::agent::golden_tests::check_file(&golden_dir(), "claude-models.json", &json);
+    }
+
     /// The last row has no `supportsEffort` and no levels: absent means no.
     #[test]
     fn a_model_that_does_not_say_it_takes_effort_does_not() {
@@ -4048,16 +4053,31 @@ mod tests {
             json!({"type":"control_request","request_id":"models","request":{"subtype":"initialize"}})
         );
         let args = build_models_args();
-        for flag in [
-            "--no-session-persistence",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-        ] {
-            assert!(args.iter().any(|a| a == flag), "{flag}");
-        }
         let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert_eq!(args[at("--setting-sources") + 1], "");
         assert_eq!(args[at("--tools") + 1], "");
+    }
+
+    /// The flags that keep a one-shot call from reading or saving anything are one list, asserted
+    /// once: both calls carry exactly it, in order, as a block of their argv.
+    #[test]
+    fn every_one_shot_call_carries_the_same_hygiene_flags() {
+        let hygiene: Vec<String> = ONE_SHOT_HYGIENE.iter().map(|s| s.to_string()).collect();
+        for flag in [
+            "--no-session-persistence",
+            "--tools",
+            "--setting-sources",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+        ] {
+            assert!(hygiene.iter().any(|h| h == flag), "{flag}");
+        }
+        for args in [build_models_args(), build_title_args(None, "sys").unwrap()] {
+            assert!(
+                args.windows(hygiene.len()).any(|w| w == hygiene.as_slice()),
+                "{args:?}"
+            );
+        }
     }
 
     fn hook_fixture() -> Value {

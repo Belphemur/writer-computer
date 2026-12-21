@@ -37,34 +37,134 @@ import { serveClaudeModels } from "@features/agent/tests/helpers/claude-models";
 
 describe("model labels", () => {
   it("shortens ids and compares aliases with the reported model", () => {
-    expect(shortModelName(null)).toBe("Default");
+    expect(shortModelName(null, "claude")).toBe("Default");
     // no list known yet: the id made readable, and no mismatch claimed
-    expect(shortModelName("opus")).toBe("Opus");
-    expect(shortModelName("claude-opus-5-5")).toBe("Opus 5.5");
-    expect(shortModelName("claude-fable-6-0-20270101")).toBe("Fable 6.0");
-    expect(shortModelName("my/custom")).toBe("my/custom");
-    expect(reportedMatches("opus", "claude-haiku-5-5")).toBe(true);
-    expect(reportedMatches(null, "claude-haiku-5-5")).toBe(true);
+    expect(shortModelName("opus", "claude")).toBe("Opus");
+    expect(shortModelName("claude-opus-5-5", "claude")).toBe("Opus 5.5");
+    expect(shortModelName("claude-fable-6-0-20270101", "claude")).toBe("Fable 6.0");
+    expect(shortModelName("my/custom", "claude")).toBe("my/custom");
+    expect(reportedMatches("opus", "claude-haiku-5-5", "claude")).toBe(true);
+    expect(reportedMatches(null, "claude-haiku-5-5", "claude")).toBe(true);
   });
 
   it("names and compares models by Claude's own list once it is known", async () => {
     serveClaudeModels();
     await loadBackendModels(backendById("claude")!);
     // the list's own names, for an alias and for the id it resolves to
-    expect(shortModelName("opus")).toBe("Opus 5.5");
-    expect(shortModelName("claude-fable-5-2")).toBe("Fable 5.2");
-    expect(shortModelName("claude-haiku-4-5-20251001")).toBe("Haiku 4.5");
-    expect(shortModelName("my/custom")).toBe("my/custom");
+    expect(shortModelName("opus", "claude")).toBe("Opus 5.5");
+    expect(shortModelName("claude-fable-5-2", "claude")).toBe("Fable 5.2");
+    expect(shortModelName("claude-haiku-4-5-20251001", "claude")).toBe("Haiku 4.5");
+    expect(shortModelName("my/custom", "claude")).toBe("my/custom");
     // an alias covers the id it resolves to, and nothing that merely contains its name
-    expect(reportedMatches("opus", "claude-opus-5-5")).toBe(true);
-    expect(reportedMatches("opus", "claude-opus-5-5[1m]")).toBe(true);
-    expect(reportedMatches("opus", "claude-haiku-5-5")).toBe(false);
-    expect(reportedMatches("opus", "claude-opus-4-1")).toBe(false);
-    expect(reportedMatches("haiku", "claude-haiku-4-5-20251001")).toBe(false);
-    expect(reportedMatches("claude-sonnet-5-5", "claude-sonnet-5-5")).toBe(true);
-    expect(reportedMatches("default", "claude-fable-5-2")).toBe(true);
-    expect(reportedMatches(null, "claude-haiku-5-5")).toBe(true);
+    expect(reportedMatches("opus", "claude-opus-5-5", "claude")).toBe(true);
+    expect(reportedMatches("opus", "claude-opus-5-5[1m]", "claude")).toBe(true);
+    expect(reportedMatches("opus", "claude-haiku-5-5", "claude")).toBe(false);
+    expect(reportedMatches("opus", "claude-opus-4-1", "claude")).toBe(false);
+    expect(reportedMatches("haiku", "claude-haiku-4-5-20251001", "claude")).toBe(false);
+    expect(reportedMatches("claude-sonnet-5-5", "claude-sonnet-5-5", "claude")).toBe(true);
+    expect(reportedMatches("default", "claude-fable-5-2", "claude")).toBe(true);
+    expect(reportedMatches(null, "claude-haiku-5-5", "claude")).toBe(true);
     resetBackendModelsForTests();
+  });
+});
+
+describe("model labels by backend", () => {
+  it("name and compare by the list of the chat's own backend", async () => {
+    serveClaudeModels();
+    await loadBackendModels(backendById("claude")!);
+    expect(shortModelName("opus", "claude")).toBe("Opus 5.5");
+    // another backend has no list known: its ids are only made readable, and nothing is compared
+    expect(shortModelName("opus", "opencode")).toBe("Opus");
+    expect(reportedMatches("opus", "claude-haiku-5-5", "claude")).toBe(false);
+    expect(reportedMatches("opus", "claude-haiku-5-5", "opencode")).toBe(true);
+    resetBackendModelsForTests();
+  });
+});
+
+describe("the model chip with no list kept (first launch after the update)", () => {
+  let container: HTMLElement;
+  let root: Root;
+  const flush = async (ms = 0) =>
+    act(async () => void (await new Promise((r) => setTimeout(r, ms))));
+  const mount = async () => {
+    root = createRoot(container);
+    await act(async () => root.render(<AgentPane />));
+    await flush();
+  };
+  beforeEach(async () => {
+    const mock = createMockAgentClient({ goldens: goldens as unknown as Goldens });
+    configureAgentRuntimeForTests(mock);
+    useSettingsStore.setState({ settings: {}, setSetting: vi.fn(async () => {}) } as never);
+    usePaneStore.setState({ open: false, width: AGENT_PANE_DEFAULT_WIDTH });
+    useAgentStore.setState({
+      chats: {},
+      order: [],
+      activeChatId: null,
+      drafts: {},
+      queued: {},
+      modes: {},
+      chatModels: {},
+      modelPending: {},
+      notes: {},
+      resuming: {},
+      skills: {},
+      cliCatalog: null,
+      view: "chat",
+      backend: "tauri",
+      binaries: {
+        claude: {
+          found: true,
+          path: "/x",
+          version: "1",
+          source: "path",
+          searched: [],
+          authenticated: true,
+          account: null,
+        },
+      },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    act(() => useAgentStore.getState().openPane());
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("asks the CLI once, and keeps the list it gets", async () => {
+    const served = serveClaudeModels({ kept: null });
+    await mount();
+    expect(served.asked).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+    await mount();
+    expect(served.asked).toHaveBeenCalledTimes(1);
+    act(() => document.querySelector<HTMLElement>("[data-agent-model-chip]")!.click());
+    expect(document.body.textContent).toContain("Opus 5.5");
+  });
+
+  it("after a failure it is never asked again by the chip: Default and the custom models stay", async () => {
+    const served = serveClaudeModels({
+      kept: null,
+      listed: new Error("the program did not answer"),
+    });
+    useSettingsStore.setState({
+      settings: { "agent.claude.custom-models": ["my-model"] },
+    } as never);
+    await mount();
+    expect(served.asked).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 3; i++) {
+      act(() => root.unmount());
+      await mount();
+    }
+    expect(served.asked).toHaveBeenCalledTimes(1);
+    act(() => document.querySelector<HTMLElement>("[data-agent-model-chip]")!.click());
+    const labels = [...document.querySelectorAll("[role=menuitemradio]")].map(
+      (b) => b.textContent ?? "",
+    );
+    expect(labels.some((l) => l.includes("Default"))).toBe(true);
+    expect(labels.some((l) => l.includes("my-model"))).toBe(true);
+    expect(labels.some((l) => l.includes("Opus"))).toBe(false);
   });
 });
 
@@ -74,6 +174,7 @@ describe("the model chip", () => {
   let setModel: ReturnType<typeof vi.fn>;
   let start: ReturnType<typeof vi.fn>;
   let setSetting: ReturnType<typeof vi.fn>;
+  let served: ReturnType<typeof serveClaudeModels>;
   const $ = (sel: string) => document.querySelector<HTMLElement>(sel);
   const $$ = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
   const flush = async (ms = 0) =>
@@ -101,7 +202,7 @@ describe("the model chip", () => {
   };
 
   beforeEach(async () => {
-    serveClaudeModels();
+    served = serveClaudeModels();
     const mock = createMockAgentClient({ goldens: goldens as unknown as Goldens });
     setModel = vi.fn(async () => {});
     start = vi.fn(mock.start);
@@ -154,6 +255,19 @@ describe("the model chip", () => {
     const labels = $$("[role=menuitemradio]").map((b) => b.textContent);
     expect(labels.some((l) => l!.includes("Opus"))).toBe(true);
     expect($("[role=menuitemradio][aria-checked=true]")!.textContent).toContain("Default");
+  });
+
+  it("reads the list Writer kept and never runs the CLI for the chip", async () => {
+    expect(served.known).toHaveBeenCalled();
+    expect(served.asked).not.toHaveBeenCalled();
+    // opening the menu, another chat's chip and a new mount ask nothing either
+    act(() => chip().click());
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => root.render(<AgentPane />));
+    await flush();
+    expect(chip()).not.toBeNull();
+    expect(served.asked).not.toHaveBeenCalled();
   });
 
   it("switching a model off in settings updates the open menu at once", () => {

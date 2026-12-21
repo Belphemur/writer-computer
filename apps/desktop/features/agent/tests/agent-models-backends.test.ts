@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   backendById,
   claudeModelRow,
@@ -16,12 +16,22 @@ import {
 } from "@features/agent/web/lib/model-ids";
 import {
   aliasCovers,
+  effortFor,
   effortLevelsOf,
   liveModelChoices,
   modelOfId,
   resolveStartModel,
 } from "@features/agent/web/lib/live-models";
-import { withCustomModels, type BackendModel } from "@/lib/features/agent-backends";
+import {
+  loadBackendModels,
+  resetBackendModelsForTests,
+  settingList,
+  stringList,
+  withCustomModels,
+  type BackendModel,
+} from "@/lib/features/agent-backends";
+import { useSettingsStore } from "@/stores/settings-store";
+import type { AgentBackendDescriptor } from "@features/agent/web/lib/backends";
 import { CLAUDE_ROWS } from "./helpers/claude-models";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
 
@@ -233,5 +243,108 @@ describe("Claude's models come from the CLI, not from a catalog", () => {
       effort: null,
     });
     expect(DEFAULT_MODEL_ID).toBe("default");
+  });
+});
+
+describe("the one list reader", () => {
+  it("reads a list as it comes from the settings layer, one entry or none included", () => {
+    expect(stringList(["haiku"])).toEqual(["haiku"]);
+    expect(stringList([])).toEqual([]);
+    expect(stringList(["a", "", "  ", "b"])).toEqual(["a", "b"]);
+    expect(stringList(["a", 1, null, "b"])).toEqual(["a", "b"]);
+    // Rust gives every list setting as a list: anything else is no list, never a guessed split
+    expect(stringList("haiku")).toEqual([]);
+    expect(stringList("a\nb")).toEqual([]);
+    expect(stringList(undefined)).toEqual([]);
+    expect(
+      settingList({ "agent.claude.disabled-models": ["haiku"] }, "agent.claude.disabled-models"),
+    ).toEqual(["haiku"]);
+    expect(settingList({}, undefined)).toEqual([]);
+  });
+});
+
+describe("the effort a start sends", () => {
+  const LIST = CLAUDE_ROWS.map(claudeModelRow);
+  const claude = () => backendById("claude")!;
+
+  beforeEach(() => resetBackendModelsForTests());
+
+  it("keeps a level the model lists, and drops one it does not (Settings shows the same)", () => {
+    // the default row and opus list low..xhigh: `max` is not one of them
+    expect(effortFor(LIST, "default", "xhigh")).toBe("xhigh");
+    expect(effortFor(LIST, "default", "max")).toBeNull();
+    expect(effortFor(LIST, "opus", "max")).toBeNull();
+    expect(effortFor(LIST, "opus", "high")).toBe("high");
+    // a model with no effort takes none
+    expect(effortFor(LIST, "claude-haiku-4-5-20251001", "high")).toBeNull();
+    // no level asked, or a name the list does not describe (any is tried)
+    expect(effortFor(LIST, "opus", null)).toBeNull();
+    expect(effortFor(LIST, "my-model", "max")).toBe("max");
+    expect(effortFor([], "opus", "max")).toBe("max");
+  });
+
+  it("a start drops an effort the known list excludes, with no wait on the list", async () => {
+    // nothing known yet: as is
+    expect(await resolveStartModel(claude(), { model: "opus", effort: "max" })).toEqual({
+      model: "opus",
+      effort: "max",
+    });
+    await loadBackendModels({ backendId: "claude", models: async () => LIST });
+    expect(await resolveStartModel(claude(), { model: "opus", effort: "max" })).toEqual({
+      model: "opus",
+      effort: null,
+    });
+    expect(await resolveStartModel(claude(), { model: null, effort: "max" })).toEqual({
+      model: null,
+      effort: null,
+    });
+    expect(await resolveStartModel(claude(), { model: null, effort: "xhigh" })).toEqual({
+      model: null,
+      effort: "xhigh",
+    });
+    expect(
+      await resolveStartModel(claude(), { model: "claude-haiku-4-5-20251001", effort: "high" }),
+    ).toEqual({ model: "claude-haiku-4-5-20251001", effort: null });
+    expect(await resolveStartModel(claude(), { model: "my-model", effort: "max" })).toEqual({
+      model: "my-model",
+      effort: "max",
+    });
+  });
+});
+
+describe("a start after a failed chip load", () => {
+  beforeEach(() => {
+    resetBackendModelsForTests();
+    useSettingsStore.setState({ settings: {} } as never);
+  });
+
+  it("asks the backend again instead of failing with the chip's memo", async () => {
+    const answers = [
+      new Error("the server was not up"),
+      [{ id: "m1", label: "M1", variants: [], available: true }],
+    ];
+    const models = vi.fn(async () => {
+      const next = answers.shift()!;
+      if (next instanceof Error) throw next;
+      return next as BackendModel[];
+    });
+    const backend = {
+      id: "x",
+      label: "X",
+      modelsSource: "live",
+      blankModel: "first-listed",
+      keys: { binaryPath: "", model: "", effort: "", tiers: {} },
+      models,
+    } as unknown as AgentBackendDescriptor;
+    // the chip's load fails, and the next passive reader is told the same for a while
+    await expect(loadBackendModels({ backendId: "x", models })).rejects.toThrow("not up");
+    await expect(loadBackendModels({ backendId: "x", models })).rejects.toThrow("not up");
+    expect(models).toHaveBeenCalledTimes(1);
+    // a start must have its answer: it asks again
+    expect(await resolveStartModel(backend, { model: null, effort: null })).toEqual({
+      model: "m1",
+      effort: null,
+    });
+    expect(models).toHaveBeenCalledTimes(2);
   });
 });

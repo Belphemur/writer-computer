@@ -188,8 +188,6 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
       supported: null,
       minVersion: null,
     }),
-    // the recorded sessions name their own model: no list to offer
-    listModels: async () => [],
     start: async ({ chatId }) => ({ chatId, sessionId: "00000000-0000-4000-8000-000000000001" }),
     send: (a) => send(a),
     // The demo has no live turn to join: a steer plays as a message that follows the running one.

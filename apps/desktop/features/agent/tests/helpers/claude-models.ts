@@ -1,79 +1,44 @@
-// Claude's own model list as the CLI's `initialize` answer gave it (claude 2.1.353; the same six
-// rows as `src-tauri/src/agent/fixtures/claude-initialize-models.json`, as the command returns
-// them), served through the mocked `invoke` so the neutral loader runs for real.
+// Claude's own model list as the CLI's `initialize` answer gave it (claude 2.1.353), as the command
+// returns it: read from the golden the Rust parser writes (`shared/agent-golden/claude-models.json`,
+// `WRITER_UPDATE_GOLDEN=1 cargo test golden`), never a second copy of the rows. Served through the
+// mocked `invoke` so the neutral loader runs for real.
 import { vi } from "vite-plus/test";
 import { invoke } from "@tauri-apps/api/core";
 import { resetBackendModelsForTests } from "@/lib/features/agent-backends";
 import type { AgentModel } from "@features/agent/web/lib/events";
+import golden from "@shared/agent-golden/claude-models.json";
 
-const LEVELS = ["low", "medium", "high", "xhigh"];
-
-export const CLAUDE_ROWS: AgentModel[] = [
-  {
-    id: "default",
-    resolvesTo: "claude-fable-5-2",
-    label: "Default (recommended)",
-    description: "Fable 5.2 \u00b7 Org default",
-    supportsEffort: true,
-    effortLevels: LEVELS,
-  },
-  {
-    id: "opus",
-    resolvesTo: "claude-opus-5-5",
-    label: "Opus 5.5",
-    description: "For complex work and everyday tasks",
-    supportsEffort: true,
-    effortLevels: LEVELS,
-  },
-  {
-    id: "sonnet",
-    resolvesTo: "claude-sonnet-5-5",
-    label: "Sonnet 5.5",
-    description: "Most efficient for simpler tasks",
-    supportsEffort: true,
-    effortLevels: LEVELS,
-  },
-  {
-    id: "fable",
-    resolvesTo: "claude-fable-5-2",
-    label: "Fable 5.2",
-    description: "For your toughest challenges \u00b7 Org default",
-    supportsEffort: true,
-    effortLevels: LEVELS,
-  },
-  {
-    id: "haiku",
-    resolvesTo: "claude-haiku-5-5",
-    label: "Haiku 5.5",
-    description: "Fastest for quick answers",
-    supportsEffort: true,
-    effortLevels: LEVELS,
-  },
-  {
-    // no `supportsEffort` in the answer: no effort
-    id: "claude-haiku-4-5-20251001",
-    resolvesTo: "claude-haiku-4-5-20251001",
-    label: "Haiku 4.5",
-    description: "Fastest for quick answers",
-    supportsEffort: false,
-    effortLevels: [],
-  },
-];
+export const CLAUDE_ROWS = golden as AgentModel[];
 
 export const LIST_MODELS = "plugin:agent|agent_list_models";
+export const KNOWN_MODELS = "plugin:agent|agent_known_models";
 
-/** Answers the list command (with `rows`, or a rejection when `rows` is an Error), and everything
- *  else as the test's own `invoke` did. Starts from an empty cache. Returns the calls to it. */
-export function serveClaudeModels(rows: AgentModel[] | Error = CLAUDE_ROWS) {
+/** Serves the two list commands as Rust does, and everything else as the test's own `invoke` did.
+ *  `kept`: the list Writer has on disk (`agent_known_models`; null: it never had one);
+ *  `listed`: what asking the CLI (`agent_list_models`) answers, or a rejection. A successful ask
+ *  is kept, as Rust keeps it. Starts from an empty web cache. Returns the calls to each. */
+export function serveClaudeModels({
+  kept = CLAUDE_ROWS,
+  listed = CLAUDE_ROWS,
+}: { kept?: AgentModel[] | null; listed?: AgentModel[] | Error } = {}) {
   resetBackendModelsForTests();
   const mocked = vi.mocked(invoke);
   const previous = mocked.getMockImplementation();
+  const known = vi.fn();
   const asked = vi.fn();
+  let onDisk = kept;
   mocked.mockImplementation(async (cmd, args, opts) => {
-    if (cmd !== LIST_MODELS) return previous?.(cmd, args, opts);
-    asked();
-    if (rows instanceof Error) throw rows;
-    return rows;
+    if (cmd === KNOWN_MODELS) {
+      known();
+      return onDisk;
+    }
+    if (cmd === LIST_MODELS) {
+      asked();
+      if (listed instanceof Error) throw listed;
+      onDisk = listed;
+      return listed;
+    }
+    return previous?.(cmd, args, opts);
   });
-  return asked;
+  return { known, asked };
 }

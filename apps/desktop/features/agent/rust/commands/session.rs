@@ -14,6 +14,7 @@ use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::chat_store::id8;
 use crate::agent::cli_launcher;
 use crate::agent::events::*;
+use crate::agent::model_cache;
 use crate::agent::ports::InjectAgentsMd;
 use crate::agent::project_context::SourceIndex;
 use crate::agent::session::{Sink, StartParams, StartedIds};
@@ -121,9 +122,14 @@ pub async fn agent_detect_binary<R: Runtime>(
     blocking(move || Ok(binary::detect(&spawner, override_path.as_deref()))).await
 }
 
+/// One program probe at a time in the app: two callers that meet share it.
+static MODEL_PROBES: crate::agent::model_cache::Probes = crate::agent::model_cache::Probes::new();
+
 /// `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
-/// own `initialize` answer), asked once in the temp folder with no chat and no turn. A failure says
-/// why in a few words and logs its class only; the web keeps the last list it had.
+/// own `initialize` answer), asked once in the temp folder with no chat and no turn, and kept as
+/// the last known list (`agent_known_models`). The one command that runs the program for its
+/// list: Settings (opening it, Retry, Re-detect) and the first launch with no list known. A
+/// failure says why in a few words and logs its class only; the web keeps the last list it had.
 #[tauri::command]
 pub async fn agent_list_models<R: Runtime>(
     backend: Option<String>,
@@ -138,23 +144,59 @@ pub async fn agent_list_models<R: Runtime>(
             .map_err(AppError::from)?;
         let override_path =
             crate::config::global_string(&app, &label, backend.ops().binary_setting());
-        let program = backend
-            .ops()
-            .find(override_path.as_deref())
-            .ok_or_else(|| {
-                log::warn!(target: "agent", "agent: model list failed: the program was not found");
-                AppError::Refused("the program was not found".into())
-            })?;
-        backend
-            .ops()
-            .models(&sessions.spawner(), &program)
-            .inspect(|models| {
+        let data_dir = app.path().app_data_dir().ok();
+        let kept = || {
+            data_dir
+                .as_deref()
+                .and_then(|dir| model_cache::read(dir, backend.id))
+        };
+        MODEL_PROBES.run(
+            || kept().map(Ok),
+            || {
+                let program = backend
+                    .ops()
+                    .find(override_path.as_deref())
+                    .ok_or_else(|| {
+                        log::warn!(target: "agent", "agent: model list failed: the program was not found");
+                        AppError::Refused("the program was not found".into())
+                    })?;
+                let models = model_cache::ask_and_keep(
+                    backend.ops(),
+                    &sessions.spawner(),
+                    &program,
+                    data_dir.as_deref(),
+                    backend.id,
+                )
+                .map_err(|failure| {
+                    log::warn!(target: "agent", "agent: model list failed: {}", failure.describe());
+                    AppError::Refused(failure.describe().into())
+                })?;
                 log::debug!(target: "agent", "agent: {} models listed", models.len());
-            })
-            .map_err(|failure| {
-                log::warn!(target: "agent", "agent: model list failed: {}", failure.describe());
-                AppError::Refused(failure.describe().into())
-            })
+                Ok(models)
+            },
+        )
+    })
+    .await
+}
+
+/// `{ backend?: string | null }` -> the last list the backend's program gave (kept in the app
+/// data by `agent_list_models`), or null when Writer never had one. Reads a file: the program is
+/// never run. What the model chip asks, so it never starts the program when a list is known.
+#[tauri::command]
+pub async fn agent_known_models<R: Runtime>(
+    backend: Option<String>,
+    app: tauri::AppHandle<R>,
+) -> Result<Option<Vec<AgentModel>>, AppError> {
+    blocking(move || {
+        let sessions = super::super::sessions(&app)?;
+        let backend = sessions
+            .backend_for(backend.as_deref())
+            .map_err(AppError::from)?;
+        Ok(app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| model_cache::read(&dir, backend.id)))
     })
     .await
 }

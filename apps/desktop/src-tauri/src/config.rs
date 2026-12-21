@@ -74,6 +74,10 @@ fn parse_value(s: &str) -> ConfigValue {
 /// - Blank lines are ignored
 /// - Format: `key = value`
 /// - Repeated keys accumulate into a List
+/// - A key whose default is a List is a List whatever the number of occurrences: one line is a
+///   list of one (a blank value is an empty list), never a plain string, so every reader (Rust and
+///   the web) sees the same type. Keys with no default (or read without `defaults`) keep the
+///   plain rule: one occurrence is a scalar.
 fn parse_config_with_defaults(
     content: &str,
     defaults: Option<&HashMap<String, ConfigValue>>,
@@ -90,7 +94,15 @@ fn parse_config_with_defaults(
             let key = key.trim().to_string();
             let value_str = value.trim().to_string();
 
-            if let Some(list) = list_keys.get_mut(&key) {
+            if matches!(
+                defaults.and_then(|values| values.get(&key)),
+                Some(ConfigValue::List(_))
+            ) {
+                let list = list_keys.entry(key).or_default();
+                if !value_str.is_empty() {
+                    list.push(value_str);
+                }
+            } else if let Some(list) = list_keys.get_mut(&key) {
                 // Already seen this key — it's a list
                 list.push(value_str);
             } else if let Some(previous) = map.remove(&key) {
@@ -691,7 +703,7 @@ impl Settings {
     /// `agent.claude.disabled-models` holds the listed aliases the user took out, and
     /// `agent.claude.custom-models` every other name they had put in (a pinned version or a name of
     /// their own, still passed as `--model`). Without the old key nothing changes (a user who never
-    /// touched it has nothing switched off). The old key is dropped; an already-set new key wins.
+    /// touched it has nothing switched off). The old key is dropped; a new list already set keeps its entries and the old ones are added after them.
     /// A failed write keeps the old key so a later launch can retry.
     fn migrate_claude_enabled_models(&mut self) -> std::io::Result<()> {
         const OLD_KEY: &str = "agent.enabled-models";
@@ -701,7 +713,8 @@ impl Settings {
         let Some(old) = self.global.get(OLD_KEY).cloned() else {
             return Ok(());
         };
-        // a list is repeated keys; a single entry reads back as a plain string
+        // the old key has no default any more: a list is repeated keys and a single entry reads
+        // back as a plain string
         let enabled: Option<Vec<String>> = match &old {
             ConfigValue::List(l) => Some(l.clone()),
             ConfigValue::String(s) => Some(vec![s.clone()]),
@@ -721,9 +734,21 @@ impl Settings {
                     custom.push(name.clone());
                 }
             }
-            for (key, list) in [(DISABLED, disabled), (CUSTOM, custom)] {
-                if !list.is_empty() && !self.global.contains_key(key) {
-                    self.set_global(key, ConfigValue::List(list))?;
+            for (key, derived) in [(DISABLED, disabled), (CUSTOM, custom)] {
+                // a list already set (by a build that wrote the new keys) keeps its entries; the
+                // old allowlist's are added after them
+                let mut merged: Vec<String> = match self.global.get(key) {
+                    Some(ConfigValue::List(l)) => l.clone(),
+                    _ => Vec::new(),
+                };
+                let had = merged.len();
+                for name in derived {
+                    if !merged.contains(&name) {
+                        merged.push(name);
+                    }
+                }
+                if merged.len() > had {
+                    self.set_global(key, ConfigValue::List(merged))?;
                 }
             }
         }
@@ -1295,11 +1320,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config");
         let raw = || std::fs::read_to_string(&config_path).unwrap();
-        // a single entry reads back as a plain string
+        // the new keys are lists whatever their length: a String here is a failure
         let list = |s: &Settings, key: &str| match s.get(key) {
             Some(ConfigValue::List(l)) => l.clone(),
-            Some(ConfigValue::String(v)) => vec![v.clone()],
-            _ => Vec::new(),
+            None => Vec::new(),
+            other => panic!("{key} is not a list: {other:?}"),
         };
         let load = |old: &str| {
             std::fs::write(&config_path, old).unwrap();
@@ -1333,14 +1358,15 @@ mod tests {
             ["claude-opus-5-5", "my-org/x"]
         );
 
-        // only `default` left (a single entry reads back as a plain string): all three switched off
+        // only `default` left (a single entry): all three switched off
         let s = load("agent.enabled-models = default\n");
         assert_eq!(
             list(&s, "agent.claude.disabled-models"),
             ["opus", "sonnet", "haiku"]
         );
 
-        // both at once, and already-set new keys win; idempotent on the next start
+        // both at once; a new list already set keeps its entries and the old ones join it (a
+        // single custom name read back is a list of one); idempotent on the next start
         let s = load(
             "agent.enabled-models = default\nagent.enabled-models = claude-sonnet-5-5\nagent.claude.custom-models = mine\n",
         );
@@ -1348,14 +1374,78 @@ mod tests {
             list(&s, "agent.claude.disabled-models"),
             ["opus", "sonnet", "haiku"]
         );
-        assert_eq!(list(&s, "agent.claude.custom-models"), ["mine"]);
+        assert_eq!(
+            list(&s, "agent.claude.custom-models"),
+            ["mine", "claude-sonnet-5-5"]
+        );
         let again = Settings::new(dir.path().to_path_buf()).unwrap();
-        assert_eq!(list(&again, "agent.claude.custom-models"), ["mine"]);
+        assert_eq!(
+            list(&again, "agent.claude.custom-models"),
+            ["mine", "claude-sonnet-5-5"]
+        );
         assert_eq!(
             list(&again, "agent.claude.disabled-models"),
             ["opus", "sonnet", "haiku"]
         );
         assert!(!raw().contains("agent.enabled-models"));
+    }
+
+    /// A list setting is a list whatever the number of lines: one line is a list of one (a
+    /// number-like or boolean-like entry too), a blank one an empty list; a key with no list
+    /// default keeps the scalar reading.
+    #[test]
+    fn a_list_setting_with_one_entry_is_a_list() {
+        let defaults = default_settings();
+        let read = |raw: &str, key: &str| {
+            parse_config_with_defaults(raw, Some(&defaults))
+                .remove(key)
+                .unwrap()
+        };
+        let one = ConfigValue::List(vec!["haiku".into()]);
+        assert_eq!(
+            read(
+                "agent.claude.disabled-models = haiku\n",
+                "agent.claude.disabled-models"
+            ),
+            one
+        );
+        assert_eq!(
+            read(
+                "agent.claude.custom-models = 5\n",
+                "agent.claude.custom-models"
+            ),
+            ConfigValue::List(vec!["5".into()])
+        );
+        assert_eq!(
+            read(
+                "agent.claude.disabled-models = a\nagent.claude.disabled-models = b\nagent.claude.disabled-models = c\n",
+                "agent.claude.disabled-models"
+            ),
+            ConfigValue::List(vec!["a".into(), "b".into(), "c".into()])
+        );
+        assert_eq!(
+            read(
+                "agent.claude.disabled-models =\n",
+                "agent.claude.disabled-models"
+            ),
+            ConfigValue::List(vec![])
+        );
+        // a single-entry list survives a write and a read (what a restart does)
+        let written = serialize_config(
+            &HashMap::from([("agent.claude.disabled-models".to_string(), one.clone())]),
+            "",
+        );
+        assert_eq!(read(&written, "agent.claude.disabled-models"), one);
+        // read without defaults (the CLI's readers), and a scalar key, are as before
+        assert_eq!(
+            parse_config("agent.claude.disabled-models = haiku\n")
+                .remove("agent.claude.disabled-models"),
+            Some(ConfigValue::String("haiku".into()))
+        );
+        assert_eq!(
+            read("agent.model = opus\n", "agent.model"),
+            ConfigValue::String("opus".into())
+        );
     }
 
     #[test]

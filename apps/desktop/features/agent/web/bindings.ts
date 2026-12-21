@@ -16,9 +16,17 @@ export const commands = {
 	 */
 	agentDetectBinary: (binaryOverride: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentBinaryInfo>("plugin:agent|agent_detect_binary", { binaryOverride }, options),
 	/**
+	 * `{ backend?: string | null }` -> the last list the backend's program gave (kept in the app
+	 * data by `agent_list_models`), or null when Writer never had one. Reads a file: the program is
+	 * never run. What the model chip asks, so it never starts the program when a list is known.
+	 */
+	agentKnownModels: (backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentModel[] | null>("plugin:agent|agent_known_models", { backend }, options),
+	/**
 	 * `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
-	 * own `initialize` answer), asked once in the temp folder with no chat and no turn. A failure says
-	 * why in a few words and logs its class only; the web keeps the last list it had.
+	 * own `initialize` answer), asked once in the temp folder with no chat and no turn, and kept as
+	 * the last known list (`agent_known_models`). The one command that runs the program for its
+	 * list: Settings (opening it, Retry, Re-detect) and the first launch with no list known. A
+	 * failure says why in a few words and logs its class only; the web keeps the last list it had.
 	 */
 	agentListModels: (backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentModel[]>("plugin:agent|agent_list_models", { backend }, options),
 	agentStart: (chatId: string, projectPath: string | null, resumeSessionId: string | null, settings: AgentSettings, appendSystemPrompt: string | null, backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<StartedIds>("plugin:agent|agent_start", { chatId, projectPath, resumeSessionId, settings, appendSystemPrompt, backend }, options),

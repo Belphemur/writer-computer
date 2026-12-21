@@ -22,6 +22,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<AgentEventEnvelope>()
         .commands(collect_commands![
             session::agent_detect_binary::<Wry>,
+            session::agent_known_models::<Wry>,
             session::agent_list_models::<Wry>,
             session::agent_start::<Wry>,
             session::agent_send::<Wry>,

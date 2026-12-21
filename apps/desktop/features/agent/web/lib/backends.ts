@@ -19,7 +19,7 @@ import {
 import type { AgentBinaryInfo, AgentModel } from "./events";
 import { agentSettingDefault } from "./setting-default";
 import { claudeTierSettingKey, AGENT_TIERS } from "./agent-roles";
-import { createTauriAgentClient, type AgentClient } from "./client";
+import { createTauriAgentClient, createTauriModelsClient, type AgentClient } from "./client";
 
 export type BackendGlyph = string;
 
@@ -56,6 +56,7 @@ export type AgentBackendDescriptor = {
   /** Absent (Claude): the agent's own `agent_detect_binary`. */
   detect?: AgentBackendContribution["detect"];
   models?: AgentBackendContribution["models"];
+  known?: AgentBackendContribution["known"];
   settingsPanel?: AgentBackendContribution["settingsPanel"];
   toolTable?: unknown;
   /** The feature that contributed it (error boundary of its panel). */
@@ -80,12 +81,20 @@ export const claudeModelRow = (m: AgentModel): BackendModel => ({
   available: true,
 });
 
-/** Claude's own list, from the CLI (`agent_list_models`: one `initialize`, no turn). Rejects with
- *  why it could not, or when the answer is not a list. */
+/** Claude's own list, asked of the CLI now (`agent_list_models`: one `initialize`, no turn; Rust
+ *  keeps the answer). Only Settings asks (opening it, Retry, Re-detect), and the first launch with
+ *  no list known. Rejects with why it could not, or when the answer is not a list. */
 async function listClaudeModels(): Promise<BackendModel[]> {
-  const rows = await createTauriAgentClient().listModels({ backend: null });
+  const rows = await createTauriModelsClient().listModels({ backend: null });
   if (!Array.isArray(rows)) throw new Error("Claude gave no model list");
   return rows.map(claudeModelRow);
+}
+
+/** Claude's last list, read from Writer's app data (`agent_known_models`): never runs the CLI.
+ *  Empty when Writer never had one. */
+async function knownClaudeModels(): Promise<BackendModel[]> {
+  const rows = await createTauriModelsClient().knownModels({ backend: null });
+  return Array.isArray(rows) ? rows.map(claudeModelRow) : [];
 }
 
 const CLAUDE: AgentBackendDescriptor = {
@@ -109,6 +118,7 @@ const CLAUDE: AgentBackendDescriptor = {
   modelsSource: "live",
   blankModel: "backend-default",
   models: listClaudeModels,
+  known: knownClaudeModels,
   chatIdIsSession: true,
   effortRestarts: true,
 };
@@ -148,6 +158,7 @@ const fromContribution = (c: OwnedAgentBackend): AgentBackendDescriptor => ({
   effortRestarts: false,
   detect: c.detect,
   models: c.models,
+  known: c.known,
   settingsPanel: c.settingsPanel,
   toolTable: c.toolTable,
   owner: c.owner,

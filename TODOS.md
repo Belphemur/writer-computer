@@ -165,6 +165,7 @@
 - Line Width: migrate a vault's own `editor.content-width` (`.writer/config`) at workspace load, at the effective font size and zoom; today only the global layer migrates (PR #37 review).
 - Config: write the global and workspace config files atomically (temp file and rename) instead of `std::fs::write` (PR #37 review).
 - Review: existing `Archive/` folders are now left out of search by default (decided in auto mode, review)
+- Review (live Claude model list, decided in auto mode, 2026-12-21): a model the CLI lists is on unless switched off (`agent.claude.disabled-models`, custom names in `agent.claude.custom-models`; `agent.enabled-models` migrated once and removed); the last list is kept in `<app data>/agent-models/claude.json` and the CLI is asked without Settings only when Writer has none; a stored effort the model does not offer (`max`) is not sent and shows as Default; every list setting with one entry now loads as a list, and `agent.allowed-tools` written as one newline-separated string is no longer split. Never run in a real window after the fix pass: first launch asking once, Settings showing the kept list while refreshing, the chip never asking. Left: stop the probe at the first answer instead of waiting for the CLI to exit; refresh on window focus.
 
 **Worth doing next (ranked)**
 

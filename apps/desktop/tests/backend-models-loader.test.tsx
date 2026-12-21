@@ -12,6 +12,7 @@ import {
   isBackendModelsFetching,
   knownBackendModels,
   loadBackendModels,
+  onBackendModelsInvalidated,
   refreshBackendModels,
   resetBackendModelsForTests,
   type BackendModel,
@@ -231,5 +232,160 @@ describe("useBackendModels", () => {
     await flush();
     expect(seen.state).toMatchObject({ status: "ready", models: [{ id: "kept" }] });
     expect(seen.failure).toBe("later failure");
+  });
+});
+
+/** A backend like Claude: `known()` reads the list Writer kept, `models()` asks the program. */
+function keptBackend(kept: BackendModel[]) {
+  let onDisk = kept;
+  const known = vi.fn(async () => onDisk);
+  const asks: { resolve: (m: BackendModel[]) => void; reject: (e: Error) => void }[] = [];
+  const models = vi.fn(
+    () =>
+      new Promise<BackendModel[]>((resolve, reject) => {
+        asks.push({
+          resolve: (m) => {
+            if (m.length > 0) onDisk = m;
+            resolve(m);
+          },
+          reject,
+        });
+      }),
+  );
+  return { backend: { backendId: "kept", models, known }, asks, models, known };
+}
+
+describe("a backend that keeps its last list", () => {
+  beforeEach(() => resetBackendModelsForTests());
+
+  it("a passive reader reads the kept list and never asks the backend", async () => {
+    const { backend, models, known } = keptBackend([model("kept")]);
+    expect(await loadBackendModels(backend)).toEqual([model("kept")]);
+    expect(await loadBackendModels(backend)).toEqual([model("kept")]);
+    expect(known).toHaveBeenCalledTimes(1);
+    expect(models).not.toHaveBeenCalled();
+    expect(knownBackendModels("kept")).toEqual([model("kept")]);
+  });
+
+  it("with nothing kept it asks once; after a failure a passive reader never asks again", async () => {
+    vi.useFakeTimers();
+    try {
+      const { backend, asks, models } = keptBackend([]);
+      const first = loadBackendModels(backend);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(models).toHaveBeenCalledTimes(1);
+      asks[0]!.reject(new Error("the program did not answer"));
+      await expect(first).rejects.toThrow("the program did not answer");
+      // at once, and long after the failure: the chip asks nothing and has no list (the reason
+      // stays on `backendModelsFailure`)
+      expect(await loadBackendModels(backend)).toEqual([]);
+      expect(backendModelsFailure("kept")).toBe("the program did not answer");
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(await loadBackendModels(backend)).toEqual([]);
+      expect(await loadBackendModels(backend)).toEqual([]);
+      expect(models).toHaveBeenCalledTimes(1);
+      // only an explicit ask (Settings, Retry) does, and a list it brings is then the known one
+      const again = refreshBackendModels(backend);
+      expect(models).toHaveBeenCalledTimes(2);
+      asks[1]!.resolve([model("fresh")]);
+      await again;
+      expect(await loadBackendModels(backend)).toEqual([model("fresh")]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the first launch's two readers share one ask", async () => {
+    const { backend, asks, models } = keptBackend([]);
+    const a = loadBackendModels(backend);
+    const b = loadBackendModels(backend);
+    await act(async () => await new Promise((r) => setTimeout(r, 0)));
+    expect(models).toHaveBeenCalledTimes(1);
+    asks[0]!.resolve([model("x")]);
+    expect(await a).toEqual(await b);
+  });
+
+  it("a refresh asks the backend even while the kept list is being read", async () => {
+    const { backend, asks, models } = keptBackend([model("kept")]);
+    const passive = loadBackendModels(backend);
+    const ask = refreshBackendModels(backend);
+    expect(models).toHaveBeenCalledTimes(1);
+    expect(await passive).toEqual([model("kept")]);
+    asks[0]!.resolve([model("fresh")]);
+    expect(await ask).toEqual([model("fresh")]);
+  });
+
+  it("Settings shows the kept list at once while the backend is asked, then the fresh one", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let seen!: ReturnType<typeof useBackendModels>;
+    const { backend, asks, models } = keptBackend([model("kept")]);
+    function Page() {
+      seen = useBackendModels(backend, { refreshOnMount: true });
+      return null;
+    }
+    await act(async () => root.render(<Page />));
+    expect(models).toHaveBeenCalledTimes(1);
+    expect(seen.refreshing).toBe(true);
+    expect(seen.state).toMatchObject({ status: "ready", models: [{ id: "kept" }] });
+    await act(async () => asks[0]!.resolve([model("fresh")]));
+    await act(async () => await new Promise((r) => setTimeout(r, 0)));
+    expect(seen.refreshing).toBe(false);
+    expect(seen.state).toMatchObject({ status: "ready", models: [{ id: "fresh" }] });
+    act(() => root.unmount());
+    container.remove();
+  });
+});
+
+describe("what a refresh tells the readers", () => {
+  beforeEach(() => resetBackendModelsForTests());
+
+  it("an empty answer is not kept and starts no second fetch", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const { backend, asks, models } = deferredBackend();
+    function Page() {
+      useBackendModels(backend, { refreshOnMount: true });
+      return null;
+    }
+    await act(async () => root.render(<Page />));
+    expect(models).toHaveBeenCalledTimes(1);
+    await act(async () => asks[0]!.resolve([]));
+    await act(async () => await new Promise((r) => setTimeout(r, 0)));
+    expect(models).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("a kept list tells the readers once; the list they already have is not asked again", async () => {
+    const { backend, asks, models } = deferredBackend();
+    const told = vi.fn();
+    const off = onBackendModelsInvalidated(told);
+    const first = loadBackendModels(backend);
+    asks[0]!.resolve([model("x")]);
+    await first;
+    // a chip mounting later (no refresh) reads the cached list: nothing is asked
+    await loadBackendModels(backend);
+    expect(models).toHaveBeenCalledTimes(1);
+    const ask = refreshBackendModels(backend);
+    asks[1]!.resolve([model("y")]);
+    await ask;
+    expect(told).toHaveBeenCalledTimes(1);
+    off();
+  });
+
+  it("a start asks again after a passive failure, which the memo answers for readers", async () => {
+    const { backend, asks, models } = deferredBackend();
+    const chip = loadBackendModels(backend);
+    asks[0]!.reject(new Error("the server was not up"));
+    await expect(chip).rejects.toThrow();
+    await expect(loadBackendModels(backend)).rejects.toThrow("the server was not up");
+    expect(models).toHaveBeenCalledTimes(1);
+    const start = loadBackendModels(backend, { retryFailure: true });
+    expect(models).toHaveBeenCalledTimes(2);
+    asks[1]!.resolve([model("x")]);
+    expect(await start).toEqual([model("x")]);
   });
 });

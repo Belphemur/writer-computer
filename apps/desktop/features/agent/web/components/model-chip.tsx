@@ -22,11 +22,11 @@ export function ModelChip({ chatId }: { chatId: ChatId }) {
   // the list names its models; an id it does not hold (a reported one) is shortened by `shortModelName`
   const nameOf = (id: string) =>
     id !== DEFAULT_MODEL_ID
-      ? (models.find((m) => m.id === id)?.label ?? shortModelName(id))
-      : shortModelName(id);
+      ? (models.find((m) => m.id === id)?.label ?? shortModelName(id, backend.id))
+      : shortModelName(id, backend.id);
   const requestedId = choice.model ?? DEFAULT_MODEL_ID;
   const current = models.find((m) => m.id === requestedId);
-  const matches = reportedMatches(choice.model, reported);
+  const matches = reportedMatches(choice.model, reported, backend.id);
   const known = knownBackendModels(backend.id);
   // Pending: the selection, at once. Applied: what the CLI says it runs (it wins over the request).
   const shownId = pending ? requestedId : (reported ?? requestedId);

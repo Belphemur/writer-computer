@@ -25,7 +25,7 @@
     {
       "key": "agent.effort",
       "label": "Effort",
-      "description": "Reasoning effort passed as --effort. Default leaves it to the CLI.",
+      "description": "Reasoning effort passed as --effort. Default leaves it to the CLI. A level the model does not list is not passed.",
       "category": "Agent",
       "type": "enum",
       "options": ["default", "low", "medium", "high", "xhigh", "max"],

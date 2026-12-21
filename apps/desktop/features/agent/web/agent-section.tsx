@@ -11,7 +11,7 @@ import {
 } from "@/lib/features/agent-backends";
 import { useBackendModels } from "@/hooks/use-backend-models";
 import { useSettingList } from "@features/agent/web/hooks/use-enabled-agent-models";
-import { effortLevelsOf } from "@features/agent/web/lib/live-models";
+import { effortFor, effortLevelsOf } from "@features/agent/web/lib/live-models";
 import { FeaturePane } from "@/components/feature-pane";
 import {
   deriveBackendStatus,
@@ -316,6 +316,9 @@ export function AgentSection() {
   // the levels the chosen model offers; one the list does not describe may take any
   const levels = effortLevelsOf(models, modelId);
   const effortOk = levels === null || levels.length > 0;
+  // what a start sends (`effortFor`, the rule of the start): a stored level the model does not
+  // list shows as Default because it is not sent
+  const effortSent = effortFor(models, modelId, effort === "default" ? null : effort);
   const effortOptions = EFFORT_OPTIONS.filter(
     (o) => o.value === "default" || levels === null || levels.includes(o.value),
   );
@@ -422,9 +425,7 @@ export function AgentSection() {
               <Dropdown
                 ariaLabel="Default effort"
                 disabled={!effortOk}
-                value={
-                  effortOk && effortOptions.some((o) => o.value === effort) ? effort : "default"
-                }
+                value={effortSent ?? "default"}
                 options={effortOptions}
                 onChange={(level) => void setSetting("agent.effort", level)}
               />
