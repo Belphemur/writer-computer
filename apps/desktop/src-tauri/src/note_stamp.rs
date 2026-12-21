@@ -16,6 +16,8 @@
 //! Nothing here touches the disk but [`keeps`], which reads the vault's config. The one write path
 //! that calls [`stamp`] is `vault_ops::write_note`.
 
+pub mod stamper;
+
 use crate::agent::memory::VAULT_MEMORY_REL;
 use crate::bases::datetime::{self, DateParts};
 use crate::code_files;
@@ -24,7 +26,8 @@ use crate::index::note::content_hash;
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::local_time::Zone;
 use serde_json::Value as Json;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// The property holding the instant a note was created.
 pub const CREATED_AT: &str = "created_at";
@@ -81,18 +84,72 @@ impl Stamping {
 /// the two keys kept in this vault? Hidden and off until the phases that make it safe have landed
 /// (spec "Phases"); a vault's own file, so every device on it agrees.
 pub const SETTING_KEY: &str = "workspace.note-timestamps";
-/// The switch's value in a vault whose config does not name it (the schema's default; a test pins
-/// the two together, reading the schema once per write would cost a parse).
-pub const DEFAULT_KEPT: bool = false;
-
-/// Does the vault at `root` keep `created_at` and `updated_at` (its switch, [`SETTING_KEY`])?
-/// Read at each write: a small file, and a change in Settings or by another device takes effect at
-/// once.
-pub fn keeps(root: &Path) -> bool {
-    crate::config::read_workspace_bool(root, SETTING_KEY).unwrap_or(DEFAULT_KEPT)
+/// The switch's value in a vault whose config does not name it: the schema's default, the one
+/// place it is written (turning stamping on by default is that one line), read once.
+pub fn default_kept() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        crate::config::default_settings()
+            .get(SETTING_KEY)
+            .and_then(crate::config::ConfigValue::as_bool)
+            .unwrap_or(false)
+    })
 }
 
-/// Folders at the vault root that hold no notes of the vault's own.
+/// Does the vault at `root` keep `created_at` and `updated_at` (its switch, [`SETTING_KEY`])?
+///
+/// Asked at each eligible write, so it is cached: one stat of `.writer/config` (its modified time
+/// and size) decides whether the cached answer still holds, and the settings write drops the entry
+/// ([`forget_switch`]). The cache holds no second copy of the setting's truth: the file is read
+/// again whenever it is not the one the answer came from.
+pub fn keeps(root: &Path) -> bool {
+    let print = std::fs::metadata(crate::config::workspace_config_path(root))
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    let mut cache = SWITCH_CACHE.lock();
+    if let Some(e) = cache.get(root).filter(|e| e.print == print) {
+        return e.kept;
+    }
+    let kept = crate::config::read_workspace_bool(root, SETTING_KEY).unwrap_or_else(default_kept);
+    cache.insert(root.to_path_buf(), SwitchEntry { print, kept });
+    kept
+}
+
+static SWITCH_CACHE: parking_lot::Mutex<BTreeMap<PathBuf, SwitchEntry>> =
+    parking_lot::Mutex::new(BTreeMap::new());
+
+struct SwitchEntry {
+    print: Option<(Option<std::time::SystemTime>, u64)>,
+    kept: bool,
+}
+
+/// Drops the cached answer of [`keeps`] for `root`: the settings write calls it, so a change takes
+/// effect at the next write even within one tick of the file's modified time.
+pub fn forget_switch(root: &Path) {
+    SWITCH_CACHE.lock().remove(root);
+}
+
+/// Which notes of a vault a sync could not settle (`.writer/git/conflicts.json`): a provider the
+/// Git feature answers, so the stamp keys' owner never reads its module. The feature installs it
+/// from its `start` and the `writer` CLI from its own setup (`features::git::apply_for_cli`); while
+/// none is installed no note is conflicted.
+pub type ConflictSource = fn(&Path) -> Vec<String>;
+
+static CONFLICTS: parking_lot::RwLock<Option<ConflictSource>> = parking_lot::RwLock::new(None);
+
+/// Installs (`Some`) or retracts (`None`) the conflicts provider.
+pub fn provide_conflicts(source: Option<ConflictSource>) {
+    *CONFLICTS.write() = source;
+}
+
+/// Is the note at `rel` conflicted in the vault `root` (a conflicted note is not stamped until its
+/// conflict is resolved)?
+pub fn is_conflicted(root: &Path, rel: &str) -> bool {
+    let source = *CONFLICTS.read();
+    source.is_some_and(|paths| paths(root).iter().any(|p| p == rel))
+}
+
+/// Folders that hold no notes of the vault's own, at the vault root or at any depth.
 const TOOL_FOLDERS: [&str; 5] = [".agents", ".claude", ".obsidian", ".git", ".writer"];
 
 /// Is `rel_path` an agent memory file, under `.writer/memory/` (`agent::memory::VAULT_MEMORY_REL`)?
@@ -110,13 +167,6 @@ fn is_vault_chat_note(rel_path: &str) -> bool {
         && rel_path.rsplit_once('/').map(|(dir, _)| dir) == Some(code_files::VAULT_CHATS_DIR)
 }
 
-/// Does Writer keep `updated_at` current in the vaults it indexes? `false` until the phase that
-/// stamps edits is live (spec phases 3 and 4, the vault setting): before it the property says
-/// nothing of when a note was last saved in the app, so no reader may order by it
-/// ([`index_updated_at`]). Flipping it is the one change that makes recents and search ranking
-/// read the property.
-pub const STAMPING_LIVE: bool = false;
-
 /// Is `name` one of the two keys Writer owns?
 pub fn is_stamp_key(name: &str) -> bool {
     KEYS.contains(&name)
@@ -133,8 +183,9 @@ fn has_suffix_ci(name: &str, suffix: &str) -> bool {
 /// Every `.md` file of the vault does, chat notes, `project.md` files and agent memory files
 /// included. Not: a file whose name ends in `.excalidraw.md` (tested by suffix, never by file
 /// kind, so it holds with the drawings feature off), any other extension (`.base` included), and
-/// anything under `.agents/`, `.claude/`, `.obsidian/`, `.git/` or `.writer/` at the vault root,
-/// other than `.writer/memory/` and the notes of `.writer/chats/`.
+/// anything under `.agents/`, `.claude/`, `.obsidian/`, `.git/` or `.writer/` at any depth (a
+/// project's own skills and agent files included), other than `.writer/memory/` and the notes of
+/// `.writer/chats/` of the vault root.
 pub fn eligible(rel_path: &str) -> bool {
     debug_assert!(
         !rel_path.starts_with('/'),
@@ -148,11 +199,24 @@ pub fn eligible(rel_path: &str) -> bool {
     if name.len() <= ".md".len() {
         return false;
     }
-    let first = rel_path.split('/').next().unwrap_or("");
-    if rel_path.contains('/') && TOOL_FOLDERS.contains(&first) {
+    // a tool folder at the root holds no notes of the vault's own but the two exceptions; one at
+    // any depth (a project's `.agents/skills`, a nested `.obsidian`) holds none at all
+    let folders = rel_path.split('/').count().saturating_sub(1);
+    let in_tool_folder = rel_path
+        .split('/')
+        .take(folders)
+        .any(|segment| TOOL_FOLDERS.contains(&segment));
+    if in_tool_folder {
         return is_memory_file(rel_path) || is_vault_chat_note(rel_path);
     }
     true
+}
+
+/// Is `rel_path` a note Writer's background passes may stamp (the watcher's stamper and an agent
+/// turn's end): [`eligible`] and not an agent memory file, which only Writer's own writes stamp
+/// (ADR "decided by the maintainer on 2026-12-18").
+pub fn stampable_in_background(rel_path: &str) -> bool {
+    eligible(rel_path) && !is_memory_file(rel_path)
 }
 
 /// The UTC instant (epoch milliseconds) a stored value stands for.
@@ -207,8 +271,8 @@ pub struct Facts {
 }
 
 /// The `files.updated_at` of a note: what recents and search ranking order by. The property's
-/// instant only where Writer keeps it current in this vault (`writer_keeps_it`,
-/// [`STAMPING_LIVE`]), else the file's own modified time: an old value that nothing refreshes must
+/// instant only where Writer keeps it current in this vault (`writer_keeps_it`, the vault's
+/// switch [`keeps`]), else the file's own modified time: an old value that nothing refreshes must
 /// never sink a note that was just edited. The raw instants stay in [`Facts`] for Bases.
 pub fn index_updated_at(facts: &Facts, mtime: i64, writer_keeps_it: bool) -> i64 {
     match facts.updated_at {
@@ -313,6 +377,20 @@ pub fn stamp(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> S
     stamped(old, new, now_ms, zone).unwrap_or_else(|| new.to_string())
 }
 
+/// What the note `text` becomes when Writer stamps an edit some other program made to it, at the
+/// instant `at_ms`: `updated_at` is `at_ms` (never backwards, never more than a day ahead: the
+/// rule of [`stamp`]), everything else stays byte for byte, `created_at` included. `None` when the
+/// note cannot be stamped safely (an unterminated or unparsable front matter, a key twice, a
+/// layout the patcher does not rewrite). A note with no front matter gets a block. Pure.
+pub fn stamp_in_place(text: &str, at_ms: i64, zone: Option<Zone>) -> Option<String> {
+    if frontmatter::is_unterminated(text) {
+        return None;
+    }
+    let props = patch::read_properties(text).ok()?;
+    stamp_text(text, props.iter().any(|p| is_stamp_key(&p.name)))?;
+    updated(text, Some(&props), text, at_ms, zone)
+}
+
 fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Option<String> {
     // a block that opens and never closes is no front matter the patcher can edit: it would put a
     // second block in front of it
@@ -338,8 +416,20 @@ fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Opt
         let keyed = new_props.iter().any(|p| is_stamp_key(&p.name));
         return Some(if old_keyed || keyed { old } else { new }.to_string());
     }
+    updated(old, old_props.as_deref(), new, now_ms, zone)
+}
+
+/// `new` with `updated_at` moved to `now_ms` (never backwards from `old`'s) and `created_at` put
+/// back as `old` has it: the part of a stamp that follows "something besides the two keys
+/// differs". `old_props` are `old`'s properties when they parse.
+fn updated(
+    old: &str,
+    old_props: Option<&[NoteProperty]>,
+    new: &str,
+    now_ms: i64,
+    zone: Option<Zone>,
+) -> Option<String> {
     let before = old_props
-        .as_deref()
         .and_then(|p| instant_of(p, UPDATED_AT, zone))
         .filter(|&at| plausible(at, now_ms));
     // the bump past a stored value just inside the limit stays inside it: the next edit must not
@@ -350,7 +440,7 @@ fn stamped(old: Option<&str>, new: &str, now_ms: i64, zone: Option<Zone>) -> Opt
     let mut text = put(new, UPDATED_AT, &format_instant(at))?;
     // `created_at` is set once: the entry the note had is the entry it keeps, whatever the new
     // text says of it (its own line, comment and spelling included, or none when it had none)
-    if let Some(props) = old_props.as_deref() {
+    if let Some(props) = old_props {
         let before = patch::read_properties(&text).ok()?;
         let others = |ps: &[NoteProperty]| -> Vec<NoteProperty> {
             ps.iter()
@@ -442,6 +532,64 @@ mod tests {
     }
 
     #[test]
+    fn the_tool_folders_at_any_depth_are_not_eligible() {
+        // a project's own skills and agent files never get the two keys, nor does a nested
+        // `.obsidian` or `.writer` (only the vault root's `.writer/memory` and `.writer/chats` do)
+        for p in [
+            "Projects/Demo/.agents/skills/x/SKILL.md",
+            "Projects/Demo/.claude/agents/a.md",
+            "a/b/.claude/skills/s/SKILL.md",
+            "Projects/Demo/.obsidian/notes.md",
+            "Projects/Demo/.writer/notes.md",
+            "Projects/Demo/.writer/memory/user.md",
+            "Projects/Demo/.writer/chats/c.md",
+            "x/.git/info/x.md",
+        ] {
+            assert!(!eligible(p), "{p} should not be eligible");
+        }
+        // the folder's own name as a note, or a lookalike, is an ordinary note
+        assert!(eligible("Notes/claude.md"));
+        assert!(eligible("Notes/.claude-notes/a.md"));
+        assert!(eligible(
+            "Projects/Demo/.chats/2026-12-18-1200-x-abcd1234.md"
+        ));
+    }
+
+    #[test]
+    fn an_agent_memory_file_is_stamped_by_writers_own_writes_only() {
+        let memory = format!("{VAULT_MEMORY_REL}/user.md");
+        assert!(eligible(&memory));
+        assert!(!stampable_in_background(&memory));
+        assert!(stampable_in_background("Notes/a.md"));
+        assert!(!stampable_in_background("Notes/a.base"));
+    }
+
+    #[test]
+    fn stamping_an_outside_edit_sets_only_updated_at() {
+        let at = utc(2026, 12, 18, 9, 30, 0);
+        let note = "---\ntitle: T\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-02T10:00:00Z\n---\nBody\n";
+        let out = stamp_in_place(note, at, Some(Zone::UTC)).unwrap();
+        assert_eq!(
+            out,
+            "---\ntitle: T\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-18T09:30:00Z\n---\nBody\n"
+        );
+        // never backwards: a stored value ahead of the file's time moves one second on
+        let ahead = "---\nupdated_at: 2026-12-18T10:00:00Z\n---\nBody\n";
+        assert_eq!(
+            stamp_in_place(ahead, at, Some(Zone::UTC)).unwrap(),
+            "---\nupdated_at: 2026-12-18T10:00:01Z\n---\nBody\n"
+        );
+        // no front matter: a block, and no `created_at` (only the migration fills it)
+        assert_eq!(
+            stamp_in_place("Body\n", at, Some(Zone::UTC)).unwrap(),
+            "---\nupdated_at: 2026-12-18T09:30:00Z\n---\nBody\n"
+        );
+        // a note the patcher cannot rewrite is left alone
+        assert!(stamp_in_place("---\nupdated_at: 1\nupdated_at: 2\n---\n", at, None).is_none());
+        assert!(stamp_in_place("---\ntitle: x\nBody\n", at, None).is_none());
+    }
+
+    #[test]
     fn a_drawing_note_is_excluded_by_its_suffix_alone() {
         assert!(!eligible("Drawing.excalidraw.md"));
         assert!(!eligible("Folder/Arch.EXCALIDRAW.md"));
@@ -497,8 +645,7 @@ mod tests {
             updated_at: Some(1_000),
             ..Facts::default()
         };
-        // stamping is not live: the file time, whatever the property says
-        assert_eq!(index_updated_at(&f, 9_000, STAMPING_LIVE), 9_000);
+        // the vault does not keep it: the file time, whatever the property says
         assert_eq!(index_updated_at(&f, 9_000, false), 9_000);
         // live: the property
         assert_eq!(index_updated_at(&f, 9_000, true), 1_000);
@@ -510,9 +657,9 @@ mod tests {
     fn agent_memory_files_are_the_exception() {
         assert!(eligible(".writer/memory/user.md"));
         assert!(eligible(".writer/memory/topics/rust.md"));
-        // only at the vault root: a nested folder of the same name is the vault's own
-        assert!(eligible("Projects/.writer/notes.md"));
-        assert!(eligible("docs/.claude/notes.md"));
+        // only at the vault root: a nested `.writer` holds no notes of the vault's own either
+        assert!(!eligible("Projects/.writer/notes.md"));
+        assert!(!eligible("docs/.claude/notes.md"));
     }
 
     #[test]
@@ -1166,10 +1313,12 @@ mod tests {
             .iter()
             .find(|s| s["key"] == SETTING_KEY)
             .expect("the switch is in the schema");
-        assert_eq!(def["default"].as_bool(), Some(DEFAULT_KEPT));
-        assert_eq!(def["hidden"].as_bool(), Some(true));
+        // the one place the default is written: the schema (the flip to on is that line)
+        assert_eq!(def["default"].as_bool(), Some(default_kept()));
+        assert_eq!(def["scope"], "workspace");
+        assert!(def.get("hidden").is_none());
         let dir = tempfile::TempDir::new().unwrap();
-        assert!(!keeps(dir.path()));
+        assert_eq!(keeps(dir.path()), default_kept());
         std::fs::create_dir_all(dir.path().join(".writer")).unwrap();
         std::fs::write(
             dir.path().join(".writer/config"),

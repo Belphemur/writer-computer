@@ -8,6 +8,7 @@ import * as editorApi from "./editor-api";
 import * as tauri from "@/lib/tauri";
 import { claimsExternalChange } from "@/lib/external-changes";
 import { cancelSave, isSaveInFlight } from "@/lib/save";
+import { isStampOnlyChange } from "@/lib/note-timestamps";
 import { isWorkspaceEventCurrent, type WorkspaceIdentity } from "@/lib/workspace-events";
 import { getWorkspaceEventIdentity } from "./workspace-api";
 import type { WriteResult } from "@/types/fs";
@@ -51,10 +52,16 @@ export function useFileWatcher() {
       if (claimsExternalChange(path, kind)) return;
       if (isSaveInFlight(path)) return;
 
-      cancelSave(path);
       void tauri.readFile(path).then((content) => {
         const latest = editorApi.getOpenFiles().get(path);
         if (!latest || content.content === latest.diskContent) return;
+        // Writer's stamper changed the two keys and nothing else: the buffer takes them in place,
+        // dirty or not, and any pending save of its text stands (no reload, no lost typing)
+        if (isStampOnlyChange(latest.diskContent, content.content)) {
+          editorApi.markSaved(path, content.content, latest.isDirty, true);
+          return;
+        }
+        cancelSave(path);
         if (WATCHER_DEBUG) console.debug("[watcher] reload-from-disk", path);
         editorApi.reloadFromDisk(path, content.content);
       });

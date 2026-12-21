@@ -297,12 +297,19 @@ impl Vaults {
     /// answer nothing, the extensions are retracted and the vaults are forgotten.
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        // the stampers go with the vaults: nothing is written and nothing is waited for
+        for vault in self.inner.lock().values() {
+            crate::note_stamp::stamper::unregister(&vault.root);
+        }
         self.inner.lock().clear();
         self.turn_starts.lock().clear();
     }
 
     pub fn open(&self, label: &str, root: &Path) {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // one stamper per vault root, never per window: where Writer's git is live, an edit by
+        // another program is stamped (spec `SPECs/note-timestamps-spec.md` rule 6)
+        crate::note_stamp::stamper::register(&root);
         self.inner.lock().insert(
             label.to_string(),
             Vault {
@@ -332,6 +339,7 @@ impl Vaults {
         };
         if last {
             self.turn_starts.lock().retain(|(r, _), _| *r != root);
+            crate::note_stamp::stamper::unregister(&root);
         }
         Some(root)
     }
@@ -407,6 +415,15 @@ impl Vaults {
             .lock()
             .get(label)
             .is_some_and(|v| v.cadence.held(Instant::now()))
+    }
+
+    /// An agent turn runs in any window of the vault at `root`: the stamper waits (a rewrite
+    /// between the agent's read and its next edit would break the backend's own file tools).
+    pub fn turn_running_at(&self, root: &Path) -> bool {
+        self.inner
+            .lock()
+            .values()
+            .any(|v| v.root == root && v.cadence.turn_running())
     }
 
     pub fn turn_running(&self, label: &str) -> bool {
@@ -816,12 +833,50 @@ pub fn sync_ignore_lines<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str
     }
 }
 
+/// One pass of the stamper of the window's vault (`note_stamp::stamper`): it writes the outside
+/// edits that have been quiet for 5 seconds, only where Writer's git is live (set up, not paused,
+/// no merge or rebase) and the vault keeps the two keys, never while an agent turn or a sync runs
+/// (it waits), and forgets what it holds when the vault stops qualifying. Costs nothing while it
+/// holds nothing.
+fn stamp_pass(v: &Vaults, label: &str) {
+    let Some(root) = v.root_of(label) else { return };
+    let Some(stamper) = crate::note_stamp::stamper::of(&root).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let live = crate::note_stamp::keeps(&root) && active(&root);
+    let gate = stamp_gate(v, label, &root, live);
+    let zone = crate::local_time::Zone::system().ok();
+    let polled = stamper.poll(&root, crate::index::now_ms(), zone, gate);
+    if polled.stamped > 0 {
+        log::debug!(target: "git", "git: stamped {} note(s) edited by another program", polled.stamped);
+    }
+}
+
+/// What the stamper may do now: nothing and forget (`live` is false: the vault does not keep the
+/// keys or Writer's git is not live in it), wait (an agent turn or a sync runs in it), or go.
+fn stamp_gate(
+    v: &Vaults,
+    label: &str,
+    root: &Path,
+    live: bool,
+) -> crate::note_stamp::stamper::Gate {
+    use crate::note_stamp::stamper::Gate;
+    if !live {
+        Gate::Off
+    } else if v.turn_running_at(root) || v.is_syncing(label) {
+        Gate::Wait
+    } else {
+        Gate::Go
+    }
+}
+
 /// One pass of the ticker over every window.
 pub fn tick<R: Runtime>(app: &AppHandle<R>, now: Instant) {
     let Some(v) = vaults(app) else { return };
     for label in v.labels() {
         auto_setup_once(app, &v, &label);
         sync_ignore_lines(app, &v, &label);
+        stamp_pass(&v, &label);
         let cfg = config_of(app, &label);
         let action = v.with(&label, |vault| {
             let paused = !active(&vault.root);
@@ -1108,5 +1163,88 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
                 .cadence
                 .turn_ended(&args.chat_id, args.turn, Instant::now(), commit)
         });
+    }
+}
+
+#[cfg(test)]
+mod stamper_tests {
+    use super::*;
+    use crate::note_stamp::stamper;
+
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        (d, r)
+    }
+
+    #[test]
+    fn one_stamper_per_vault_root_lives_while_any_window_has_the_vault_open() {
+        let (_d, r) = root();
+        let v = Vaults::default();
+        v.open("a", &r);
+        v.open("b", &r);
+        let first = stamper::of(&r).expect("opened");
+        assert!(Arc::ptr_eq(&first, &stamper::of(&r).unwrap()));
+        assert_eq!(v.close("a"), Some(r.clone()));
+        assert!(stamper::of(&r).is_some(), "the other window still has it");
+        v.close("b");
+        assert!(stamper::of(&r).is_none());
+        // an exit forgets every vault's stamper without waiting for anything
+        v.open("c", &r);
+        v.shutdown();
+        assert!(stamper::of(&r).is_none());
+    }
+
+    #[test]
+    fn the_stamper_goes_only_where_git_is_live_and_waits_while_a_turn_or_a_sync_runs() {
+        use crate::note_stamp::stamper::Gate;
+        let (_d, r) = root();
+        let v = Vaults::default();
+        v.open("a", &r);
+        assert_eq!(stamp_gate(&v, "a", &r, false), Gate::Off);
+        assert_eq!(stamp_gate(&v, "a", &r, true), Gate::Go);
+        v.with("a", |vault| {
+            vault
+                .cadence
+                .turn_started("chat", 1, Instant::now(), Instant::now())
+        });
+        assert!(v.turn_running_at(&r));
+        assert_eq!(stamp_gate(&v, "a", &r, true), Gate::Wait);
+        // not live wins over a running turn: nothing is kept for later
+        assert_eq!(stamp_gate(&v, "a", &r, false), Gate::Off);
+        // a window of another vault is not held by it
+        let (_e, other) = root();
+        v.open("b", &other);
+        assert!(!v.turn_running_at(&other));
+        assert_eq!(stamp_gate(&v, "b", &other, true), Gate::Go);
+        assert!(v.begin_sync("b"));
+        assert_eq!(stamp_gate(&v, "b", &other, true), Gate::Wait);
+    }
+
+    #[test]
+    fn a_pass_over_a_vault_where_git_is_not_set_up_forgets_what_waits_and_writes_nothing() {
+        let (_d, r) = root();
+        std::fs::create_dir_all(r.join(".writer")).unwrap();
+        std::fs::write(
+            r.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        crate::note_stamp::forget_switch(&r);
+        std::fs::write(r.join("a.md"), "x\n").unwrap();
+        let v = Vaults::default();
+        v.open("a", &r);
+        let s = stamper::of(&r).unwrap();
+        s.observe(
+            vec![stamper::Candidate {
+                rel: "a.md".into(),
+                stamp_hash: 1,
+                updated_at: None,
+            }],
+            0,
+        );
+        stamp_pass(&v, "a");
+        assert!(s.is_empty());
+        assert_eq!(std::fs::read_to_string(r.join("a.md")).unwrap(), "x\n");
     }
 }

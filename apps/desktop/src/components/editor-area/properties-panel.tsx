@@ -40,7 +40,8 @@ import { AddPropertyRow } from "./add-property-row";
 import { BodyTags } from "./body-tags";
 import { PropertyTypeControl } from "./property-type-control";
 import { Chevron, KEY_COLUMN, PinRowButton, RemoveRowButton, ROW } from "./property-chip";
-import { isStampKey, isStampRow } from "@/lib/note-timestamps";
+import { isOwnedRow, isStampKey } from "@/lib/note-timestamps";
+import { useNoteTimestampsKept } from "@/hooks/use-note-timestamps-kept";
 import { PinnedChips } from "./pinned-chips";
 import { isPinnable, isPinned, orderRows, pinnedRows } from "./pinned-properties";
 import { PropertyKey, PropertyValue, type PropertyActions } from "./property-value";
@@ -74,6 +75,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
   const [adding, setAdding] = useState(false);
   const bodyId = useId();
   const typeInfo = usePropertyTypesStore((s) => s.byKey);
+  const kept = useNoteTimestampsKept();
   const loadTypes = usePropertyTypesStore((s) => s.load);
   const setType = usePropertyTypesStore((s) => s.setType);
   const setPinned = usePropertyTypesStore((s) => s.setPinned);
@@ -247,7 +249,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
                   const { type, mixed } = typeOf(row);
                   const fits = rowFitsType(row, type);
                   // Writer's own timestamps (a key that holds a date): no type, no rename, no remove, no editor
-                  const owned = isStampRow(row);
+                  const owned = isOwnedRow(row, kept);
                   return (
                     <li key={row.key} className={ROW}>
                       <span className="-mr-2.5 flex self-center">

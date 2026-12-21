@@ -879,6 +879,33 @@ impl ChangeStore {
                     end_bytes += size;
                 }
             }
+            // Writer stamps the notes the turn changed (a rename is not a change of the note),
+            // and the end image of each is read again: the card, Undo and the Git history see the
+            // stamped text (`vault_ops::stamp_turn_note`, spec `SPECs/note-timestamps-spec.md`)
+            for e in plan(&turn.files)
+                .iter()
+                .filter(|e| matches!(e.status, ChangeStatus::Added | ChangeStatus::Modified))
+            {
+                let f = &mut turn.files[e.main];
+                let pre = match &f.pre {
+                    Snap::Text(t) => t.clone(),
+                    _ => continue,
+                };
+                if !vault_ops::stamp_turn_note(&turn.root, &f.rel, &f.abs, pre.as_deref()) {
+                    continue;
+                }
+                let was = f.end.bytes();
+                budget += was;
+                end_bytes -= was;
+                f.end = read_snap(&f.abs, true);
+                let size = f.end.bytes();
+                if size > budget {
+                    f.end = read_snap(&f.abs, false);
+                } else {
+                    budget -= size;
+                    end_bytes += size;
+                }
+            }
         }
         let entries = plan(&turn.files);
         let summaries: Vec<FileChangeSummary> =

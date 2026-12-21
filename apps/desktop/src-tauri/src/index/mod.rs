@@ -14,6 +14,7 @@
 pub mod bases_source;
 mod build;
 pub(crate) mod edges;
+pub(crate) mod exempt;
 mod extract;
 pub(crate) mod frontmatter;
 pub mod fts;
@@ -183,6 +184,41 @@ impl Shared {
     pub fn cancelled(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.external_cancel.load(Ordering::Relaxed)
     }
+
+    /// Recomputes `files.updated_at` when the vault's switch (`note_stamp::keeps`) is not the one
+    /// the rows were last computed under (spec rule 9: the column is the property's instant only
+    /// where Writer keeps it current, else the file's mtime). Unchanged files are skipped by
+    /// mtime, so a scan alone would never refresh them: the raw instant is in `files.stamp_at`,
+    /// so this reads no file and writes none. Runs on the writer thread before each job.
+    fn sync_kept(&self, conn: &Connection) {
+        let kept = crate::note_stamp::keeps(&self.root);
+        let want = if kept { "1" } else { "0" };
+        match schema::meta(conn, "stamps_kept") {
+            Ok(Some(v)) if v == want => return,
+            // a database just built: its rows are computed under the switch as it is now
+            Ok(None) => {
+                if let Err(e) = schema::set_meta(conn, "stamps_kept", want) {
+                    log::warn!("vault index: could not record the note times' switch: {e}");
+                }
+                return;
+            }
+            _ => {}
+        }
+        let done = conn
+            .execute(
+                "UPDATE files SET updated_at = CASE WHEN ?1 AND stamp_at IS NOT NULL \
+                 THEN stamp_at ELSE mtime END",
+                [kept],
+            )
+            .and_then(|_| schema::set_meta(conn, "stamps_kept", want));
+        match done {
+            Ok(()) => {
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+                notify(self, Vec::new(), true);
+            }
+            Err(e) => log::warn!("vault index: could not refresh the note times: {e}"),
+        }
+    }
 }
 
 type Reply<T> = Option<SyncSender<Result<T, IndexError>>>;
@@ -191,6 +227,8 @@ enum Job {
     Scan(Reply<ScanStats>),
     Paths(Vec<PathBuf>, Reply<Vec<String>>),
     Fts(FtsMaintenance, Reply<()>),
+    /// The vault's note-timestamps switch may have changed (`Shared::sync_kept`).
+    Switch,
     Shutdown,
 }
 
@@ -259,6 +297,7 @@ impl Index {
             .to_str()
             .ok_or_else(|| IndexError::Invalid("workspace path is not valid UTF-8".into()))?
             .to_string();
+        paths::remember_app_data_dir(&params.app_data_dir);
         let db_path = index_db_path(&params.app_data_dir, &root);
         let opened = schema::open_or_rebuild(&db_path, &root_str)?;
         let shared = Arc::new(Shared {
@@ -413,6 +452,12 @@ impl Index {
 
     /// Re-index absolute `paths` and wait. Returns the vault-relative paths
     /// that were written or removed.
+    /// The vault's note-timestamps switch may have changed: recompute `files.updated_at` now
+    /// (otherwise the next job does).
+    pub fn refresh_stamp_switch(&self) -> Result<(), IndexError> {
+        self.jobs.send(Job::Switch).map_err(|_| IndexError::Closed)
+    }
+
     pub fn index_paths_blocking(&self, paths: Vec<PathBuf>) -> Result<Vec<String>, IndexError> {
         let (tx, rx) = sync_channel(1);
         self.send(Job::Paths(paths, Some(tx)))?;
@@ -460,7 +505,9 @@ fn worker_main(
     for job in rx {
         match job {
             Job::Shutdown => break,
+            Job::Switch => shared.sync_kept(&conn),
             Job::Scan(reply) => {
+                shared.sync_kept(&conn);
                 shared.status.lock().scanning = true;
                 let result = build::scan(&mut conn, &shared, &mut paths);
                 let mut st = shared.status.lock();
@@ -498,6 +545,7 @@ fn worker_main(
                 }
             }
             Job::Paths(abs, reply) => {
+                shared.sync_kept(&conn);
                 let result = if shared.cancelled() {
                     Err(IndexError::Cancelled)
                 } else {

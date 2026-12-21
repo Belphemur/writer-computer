@@ -8,7 +8,8 @@ import { useWikiSuggest, WikiLinkButton } from "./property-wikilink";
 import { RelationshipsField } from "./relationships-field";
 import { UrlField } from "./url-field";
 import { isUrlRow } from "@/lib/url-property";
-import { isStampRow } from "@/lib/note-timestamps";
+import { isOwnedRow } from "@/lib/note-timestamps";
+import { useNoteTimestampsKept } from "@/hooks/use-note-timestamps-kept";
 import { formatStoredDate } from "@/lib/stored-date";
 import { useDateFormat } from "@/hooks/use-date-format";
 import { PropertyEnumSelect } from "./enum-select";
@@ -448,7 +449,8 @@ function PropertyField({
   type,
   afterChips,
 }: FieldProps & { type?: PropertyType; afterChips?: ReactNode }) {
-  if (actions.path.length === 0 && isStampRow(row)) return <StampField row={row} />;
+  const kept = useNoteTimestampsKept();
+  if (actions.path.length === 0 && isOwnedRow(row, kept)) return <StampField row={row} />;
   if (
     type === "relationships" &&
     (row.kind === "link" || row.kind === "empty" || (row.kind === "list" && row.editable))

@@ -91,3 +91,70 @@ describe("the watcher after a stamped save", () => {
     expect(after.isDirty).toBe(false);
   });
 });
+
+describe("the watcher after Writer's stamper stamped an outside edit", () => {
+  const OPENED = "---\nupdated_at: 2026-12-10T09:00:00Z\n---\nfirst draft";
+  const STAMP = "---\nupdated_at: 2026-12-18T19:42:07Z\n---\nfirst draft";
+
+  async function open(onDisk: () => string) {
+    vi.mocked(invoke).mockImplementation((command) =>
+      command === "read_file"
+        ? Promise.resolve({ path: "/vault/a.md", content: onDisk(), modified_at: 1 })
+        : Promise.resolve(null),
+    );
+    await useEditorStore.getState().openFile("/vault/a.md");
+  }
+
+  /** Unsaved typing, with no save started (the debounce has not fired). */
+  const type = (content: string) =>
+    useEditorStore.setState((state) => {
+      const files = new Map(state.openFiles);
+      files.set("/vault/a.md", { ...files.get("/vault/a.md")!, content, isDirty: true });
+      return { openFiles: files };
+    });
+
+  const changed = async () => {
+    handlers.get("fs:file-changed")!({
+      payload: { path: "/vault/a.md", kind: "modified", workspace: { root: "/vault", epoch: 3 } },
+    });
+    await vi.advanceTimersByTimeAsync(10);
+  };
+
+  it("takes the two values in place without reloading a clean note", async () => {
+    let disk = OPENED;
+    await open(() => disk);
+    const version = useEditorStore.getState().openFiles.get("/vault/a.md")!.reloadVersion;
+    disk = STAMP;
+    await changed();
+    const file = useEditorStore.getState().openFiles.get("/vault/a.md")!;
+    expect(file.reloadVersion).toBe(version);
+    expect(file.diskContent).toBe(STAMP);
+    expect(file.frontmatter).toContain("2026-12-18T19:42:07Z");
+    expect(file.isDirty).toBe(false);
+  });
+
+  it("keeps the unsaved typing of a dirty note and the save that is pending", async () => {
+    let disk = OPENED;
+    await open(() => disk);
+    // typed, and the save has not started: the note is dirty when the stamp arrives
+    type("first draft, typed since");
+    disk = STAMP;
+    await changed();
+    const file = useEditorStore.getState().openFiles.get("/vault/a.md")!;
+    expect(file.content).toBe("first draft, typed since");
+    expect(file.isDirty).toBe(true);
+    expect(file.diskContent).toBe(STAMP);
+    expect(file.frontmatter).toContain("2026-12-18T19:42:07Z");
+  });
+
+  it("still reloads a note another program really edited", async () => {
+    let disk = OPENED;
+    await open(() => disk);
+    type("typed");
+    disk = STAMP.replace("first draft", "someone else wrote this");
+    await changed();
+    const file = useEditorStore.getState().openFiles.get("/vault/a.md")!;
+    expect(file.content).toBe("someone else wrote this");
+    expect(file.isDirty).toBe(false);
+  });
+});

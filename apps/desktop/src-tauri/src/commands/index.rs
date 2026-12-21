@@ -228,6 +228,26 @@ pub fn feed(
     }
 }
 
+/// The vault's note-timestamps switch was written in window `label`: forget the cached answer and
+/// have the window's index recompute `files.updated_at` now (`Shared::sync_kept`; the other
+/// windows' indexes do it before their next job). Nothing is written to any note.
+pub fn stamp_switch_changed(app: &tauri::AppHandle, label: &str) {
+    let Some(registry) = app.try_state::<IndexRegistry>() else {
+        return;
+    };
+    let entry = registry
+        .entries
+        .lock()
+        .get(label)
+        .map(|e| (e.root.clone(), Arc::clone(&e.index)));
+    if let Some((root, index)) = entry {
+        crate::note_stamp::forget_switch(&root);
+        if let Err(e) = index.refresh_stamp_switch() {
+            log::warn!("index: could not refresh the note times for window {label}: {e}");
+        }
+    }
+}
+
 /// A window closed: stop its index (off-thread; joining waits for the writer).
 pub fn stop_window(app: &tauri::AppHandle, label: &str) {
     let Some(registry) = app.try_state::<IndexRegistry>() else {

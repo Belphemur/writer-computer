@@ -135,9 +135,11 @@ fn place(root: &Path, rel: &str) -> Result<vault_ops::Confined> {
     vault_ops::confine_with(root, rel, super::sync::PROTECTED).map_err(io)
 }
 
-/// Writes `bytes` at `rel` through the one atomic write.
+/// Writes `bytes` at `rel` through the one atomic write (`Mechanical`).
 fn put(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
-    vault_ops::write_bytes_creating(&place(root, rel)?.abs, bytes).map_err(io)
+    let at = place(root, rel)?;
+    // a merge result is not an edit of the note: its exemption is recorded first
+    vault_ops::write_bytes_mechanical(root, &at.rel, &at.abs, bytes, true).map_err(io)
 }
 
 fn remove(root: &Path, rel: &str) -> Result<()> {

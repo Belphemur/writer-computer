@@ -1632,3 +1632,88 @@ fn a_scripts_copy_back_lands_in_the_changes_card_and_undo_restores_it() {
     );
     assert!(!root.join("Reports/new.md").exists());
 }
+
+// ---- a turn's changed notes are stamped before the end images are read (phase 4) ---------------
+
+fn keep(root: &Path) {
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    std::fs::write(
+        root.join(".writer/config"),
+        "workspace.note-timestamps = true\n",
+    )
+    .unwrap();
+    crate::note_stamp::forget_switch(root);
+}
+
+const FOUND: &str = "---\ntitle: T\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+
+#[test]
+fn the_turns_notes_are_stamped_before_the_card_reads_them_and_undo_restores_what_the_turn_found() {
+    let (_d, root) = vault();
+    keep(&root);
+    let store = ChangeStore::default();
+    std::fs::write(root.join("a.md"), FOUND).unwrap();
+    cap(&store, &root, "Edit", "a.md");
+    cap(&store, &root, "Write", "new.md");
+    // the backend's own file tools wrote the text; Writer has not stamped anything yet
+    std::fs::write(
+        root.join("a.md"),
+        FOUND.replace("Body", "Body, by the agent"),
+    )
+    .unwrap();
+    std::fs::write(root.join("new.md"), "---\ntitle: N\n---\nNew\n").unwrap();
+    let s = finish(&store).unwrap();
+    let edited = std::fs::read_to_string(root.join("a.md")).unwrap();
+    assert!(edited.contains("Body, by the agent"));
+    assert!(edited.contains("created_at: 2026-12-01T10:00:00Z"));
+    assert!(
+        !edited.contains("2026-12-10T09:00:00Z"),
+        "updated_at moved: {edited}"
+    );
+    let created = std::fs::read_to_string(root.join("new.md")).unwrap();
+    assert!(created.contains("created_at: 20") && created.contains("updated_at: 20"));
+    // the card diffs the stamped text, and Undo sees the disk as the end image
+    let d = store.detail(CHAT, &s.turn_id, &root).unwrap();
+    let card = d.files.iter().find(|f| f.summary.path == "a.md").unwrap();
+    assert_eq!(card.undo, UndoState::Available);
+    assert!(card
+        .rows
+        .iter()
+        .any(|r| r.text.starts_with("updated_at: 20")));
+    let out = store
+        .revert(CHAT, &s.turn_id, &root, &["a.md".into(), "new.md".into()])
+        .unwrap();
+    assert!(
+        out.iter().all(|o| o.result == RevertResult::Reverted),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), FOUND);
+    assert!(!root.join("new.md").exists());
+}
+
+#[test]
+fn a_rename_a_turn_made_is_not_an_edit_and_a_vault_that_does_not_keep_the_keys_is_untouched() {
+    let (_d, root) = vault();
+    keep(&root);
+    let store = ChangeStore::default();
+    std::fs::write(root.join("old.md"), FOUND).unwrap();
+    cap(&store, &root, "Write", "moved.md");
+    cap(&store, &root, "Edit", "old.md");
+    std::fs::write(root.join("moved.md"), FOUND).unwrap();
+    std::fs::remove_file(root.join("old.md")).unwrap();
+    let s = finish(&store).unwrap();
+    assert_eq!(s.files[0].status, ChangeStatus::Renamed);
+    assert_eq!(
+        std::fs::read_to_string(root.join("moved.md")).unwrap(),
+        FOUND
+    );
+    // the switch off: the text is what the backend wrote
+    let (_e, off) = vault();
+    let store = ChangeStore::default();
+    std::fs::write(off.join("a.md"), FOUND).unwrap();
+    cap(&store, &off, "Edit", "a.md");
+    let by_agent = FOUND.replace("Body", "Body, by the agent");
+    std::fs::write(off.join("a.md"), &by_agent).unwrap();
+    finish(&store).unwrap();
+    assert_eq!(std::fs::read_to_string(off.join("a.md")).unwrap(), by_agent);
+}

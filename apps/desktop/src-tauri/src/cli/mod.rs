@@ -807,6 +807,7 @@ pub fn run_main(argv: &[String], cwd: &Path) -> u8 {
     if let Ok(dir) = env.data_dir() {
         crate::features::code_files::apply_for_cli(&dir);
         crate::features::icons::apply_for_cli(&dir);
+        crate::features::git::apply_for_cli(&dir);
     }
     let out = execute(argv, cwd, &env);
     if out.code != 0 {

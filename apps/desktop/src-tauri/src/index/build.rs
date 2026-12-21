@@ -52,6 +52,33 @@ pub(crate) struct ExistingRow {
     kind: String,
     /// The file's text was indexed: a content gate that opens or closes re-indexes it too.
     text_indexed: bool,
+    /// What the row held of the note's stamp (`files.stamp_hash`, `files.stamp_at`): the old side
+    /// of the stamper's candidate rule.
+    stamp_hash: Option<i64>,
+    stamp_at: Option<i64>,
+}
+
+/// What one pass over files knows besides the files: the listing policy, the zone a zone-less
+/// stamp is read in, whether the vault keeps `updated_at` (it decides `files.updated_at`,
+/// `note_stamp::keeps`) and whether the stamper looks for candidates (`note_stamp::stamper`).
+/// Taken once per pass, so no file asks again.
+pub(crate) struct Pass {
+    pub policy: crate::code_files::Policy,
+    pub zone: Option<crate::local_time::Zone>,
+    pub kept: bool,
+    pub track: bool,
+}
+
+impl Pass {
+    pub(crate) fn of(shared: &Shared) -> Pass {
+        let track = note_stamp::stamper::tracking(&shared.root);
+        Pass {
+            policy: shared.policy(),
+            zone: shared.zone(),
+            kept: note_stamp::keeps(&shared.root),
+            track,
+        }
+    }
 }
 
 /// A non-note file with a text extractor (a PDF, a code file): its text columns, and the hash of
@@ -105,6 +132,11 @@ pub(crate) struct FileRecord {
     created_at: i64,
     updated_at: i64,
     stamp_hash: Option<i64>,
+    /// The `updated_at` property's own instant (`files.stamp_at`).
+    stamp_at: Option<i64>,
+    /// The note changed under the stamper's rule (an outside edit, `note_stamp::stamper`), when the
+    /// pass looks for them; the write drops it when an exemption accounts for the change.
+    candidate: Option<note_stamp::stamper::Candidate>,
     existed: bool,
     /// The id of the kind the file is indexed as, `""` when it is not listed (`index::kinds`).
     kind: &'static str,
@@ -195,9 +227,9 @@ fn process_file(
     meta: &Metadata,
     existing: Option<&ExistingRow>,
     trust_mtime: bool,
-    policy: &crate::code_files::Policy,
-    zone: Option<crate::local_time::Zone>,
+    pass: &Pass,
 ) -> Outcome {
+    let (policy, zone) = (&pass.policy, pass.zone);
     let size = meta.len() as i64;
     let mtime = ms(meta.modified()).unwrap_or(0);
     // Creation time is unavailable on some filesystems; mtime is the only
@@ -214,7 +246,7 @@ fn process_file(
     let same_kind = existing.is_some_and(|e| e.kind == kind_id && e.text_indexed == has_text);
     let is_md = ext == "md";
 
-    let record = |content, facts: note_stamp::Facts| {
+    let record = |content, facts: note_stamp::Facts, candidate| {
         Outcome::Record(Box::new(FileRecord {
             path: rel.to_string(),
             name: name.clone(),
@@ -225,8 +257,10 @@ fn process_file(
             ctime,
             mtime,
             created_at: facts.created_at.unwrap_or(ctime),
-            updated_at: note_stamp::index_updated_at(&facts, mtime, note_stamp::STAMPING_LIVE),
+            updated_at: note_stamp::index_updated_at(&facts, mtime, pass.kept),
             stamp_hash: facts.stamp_hash,
+            stamp_at: facts.updated_at,
+            candidate,
             existed: existing.is_some(),
             kind: kind_id,
             has_fts: has_text,
@@ -244,6 +278,7 @@ fn process_file(
                 None => Content::MetaOnly(None),
             },
             note_stamp::Facts::default(),
+            None,
         );
     }
     if same_stat && same_kind && trust_mtime && existing.is_some_and(|e| e.hash.is_some()) {
@@ -255,6 +290,7 @@ fn process_file(
             return record(
                 Content::ReadError(format!("read error: {e}")),
                 note_stamp::Facts::default(),
+                None,
             )
         }
     };
@@ -271,6 +307,7 @@ fn process_file(
                 record(
                     Content::MetaOnly(Some(hash)),
                     note_stamp::facts(rel, &text, zone),
+                    None,
                 )
             };
         }
@@ -306,7 +343,30 @@ fn process_file(
         }
     }
     let facts = note_stamp::facts(rel, &text, zone);
-    record(Content::Parsed(Box::new(note), hash), facts)
+    let candidate = pass
+        .track
+        .then(|| candidate_of(rel, existing, &facts))
+        .flatten();
+    record(Content::Parsed(Box::new(note), hash), facts, candidate)
+}
+
+/// The stamper's candidate rule (ADR 2026-12-18 section 5): the note's `stamp_hash` changed from a
+/// non-null old value and its `updated_at` property did not. A row with no old hash (a first
+/// build, a rebuild, a note that was not parseable) is no candidate, and neither is a note whose
+/// stamp is not Writer's to keep in the background (an agent memory file).
+fn candidate_of(
+    rel: &str,
+    existing: Option<&ExistingRow>,
+    now: &note_stamp::Facts,
+) -> Option<note_stamp::stamper::Candidate> {
+    let old = existing?;
+    let (before, after) = (old.stamp_hash?, now.stamp_hash?);
+    (before != after && old.stamp_at == now.updated_at && note_stamp::stampable_in_background(rel))
+        .then(|| note_stamp::stamper::Candidate {
+            rel: rel.to_string(),
+            stamp_hash: after,
+            updated_at: now.updated_at,
+        })
 }
 
 /// The walker over the vault under one policy snapshot, so a scan sees a single policy even when a
@@ -352,13 +412,15 @@ pub(crate) fn load_existing(
                 hash: r.get(3)?,
                 kind: r.get(4)?,
                 text_indexed: r.get(5)?,
+                stamp_hash: r.get(6)?,
+                stamp_at: r.get(7)?,
             },
         ))
     };
     match range {
         None => {
             let mut st =
-                conn.prepare("SELECT path, mtime, size, body_hash, kind, text_indexed FROM files")?;
+                conn.prepare("SELECT path, mtime, size, body_hash, kind, text_indexed, stamp_hash, stamp_at FROM files")?;
             for row in st.query_map([], map)? {
                 let (p, e) = row?;
                 out.insert(p, e);
@@ -366,7 +428,7 @@ pub(crate) fn load_existing(
         }
         Some((lo, hi)) => {
             let mut st = conn.prepare(
-                "SELECT path, mtime, size, body_hash, kind, text_indexed FROM files WHERE path >= ?1 AND path < ?2",
+                "SELECT path, mtime, size, body_hash, kind, text_indexed, stamp_hash, stamp_at FROM files WHERE path >= ?1 AND path < ?2",
             )?;
             for row in st.query_map([lo, hi], map)? {
                 let (p, e) = row?;
@@ -410,6 +472,9 @@ pub(crate) struct WriteReport {
     /// `(vault-relative path, message)` for every record that could not be written. The
     /// rest of the batch is unaffected.
     pub failed: Vec<(String, String)>,
+    /// The notes written that another program changed and no exemption accounts for, for the
+    /// stamper (delivered after the batch is committed).
+    pub candidates: Vec<note_stamp::stamper::Candidate>,
 }
 
 /// Upsert records inside the caller's transaction. When `resolver` is given,
@@ -428,6 +493,7 @@ pub(crate) fn write_records(
     let mut report = WriteReport {
         ids: Vec::with_capacity(records.len()),
         failed: Vec::new(),
+        candidates: Vec::new(),
     };
     // A path can reach one batch twice (a directory event plus a file event inside it): the second
     // write finds the row the first created, so it must replace its children, not insert them again
@@ -456,6 +522,15 @@ pub(crate) fn write_records(
         };
         conn.execute_batch("RELEASE index_record")?;
         report.ids.push(id);
+        if let Some(c) = &rec.candidate {
+            // a write Writer made on purpose (a sync, a restore, a link rewrite) is not an outside
+            // edit: its exemption is consumed here, where the content is first seen
+            if !report.failed.iter().any(|(p, _)| *p == rec.path)
+                && !super::exempt::take(conn, &c.rel, c.stamp_hash)?
+            {
+                report.candidates.push(c.clone());
+            }
+        }
     }
     Ok(report)
 }
@@ -471,7 +546,7 @@ fn write_record(
             let id: i64 = conn
                 .prepare_cached(
                     "UPDATE files SET size=?2, ctime=?3, mtime=?4, body_hash=COALESCE(?5, body_hash), \
-                     kind=?6, text_indexed=?7, created_at=?8, updated_at=?9, stamp_hash=?10 \
+                     kind=?6, text_indexed=?7, created_at=?8, updated_at=?9, stamp_hash=?10, stamp_at=?11 \
                      WHERE path=?1 RETURNING id",
                 )?
                 .query_row(
@@ -485,7 +560,8 @@ fn write_record(
                         rec.has_fts,
                         rec.created_at,
                         rec.updated_at,
-                        rec.stamp_hash
+                        rec.stamp_hash,
+                        rec.stamp_at
                     ],
                     |r| r.get(0),
                 )?;
@@ -587,21 +663,22 @@ fn insert_file(
 ) -> Result<i64, IndexError> {
     Ok(conn
         .prepare_cached(
-            "INSERT INTO files(path,name,basename,ext,folder,size,ctime,mtime,fm_json,fm_error,body_hash,words,chars,kind,text_indexed,created_at,updated_at,stamp_hash) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) \
+            "INSERT INTO files(path,name,basename,ext,folder,size,ctime,mtime,fm_json,fm_error,body_hash,words,chars,kind,text_indexed,created_at,updated_at,stamp_hash,stamp_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19) \
              ON CONFLICT(path) DO UPDATE SET name=excluded.name, basename=excluded.basename, ext=excluded.ext, \
                folder=excluded.folder, size=excluded.size, ctime=excluded.ctime, mtime=excluded.mtime, \
                fm_json=excluded.fm_json, fm_error=excluded.fm_error, body_hash=excluded.body_hash, \
                words=excluded.words, chars=excluded.chars, kind=excluded.kind, \
                text_indexed=excluded.text_indexed, created_at=excluded.created_at, \
-               updated_at=excluded.updated_at, stamp_hash=excluded.stamp_hash \
+               updated_at=excluded.updated_at, stamp_hash=excluded.stamp_hash, \
+               stamp_at=excluded.stamp_at \
              RETURNING id",
         )?
         .query_row(
             params![
                 rec.path, rec.name, rec.basename, rec.ext, rec.folder, rec.size, rec.ctime,
                 rec.mtime, fm_json, fm_error, hash, words, chars, rec.kind, rec.has_fts,
-                rec.created_at, rec.updated_at, rec.stamp_hash
+                rec.created_at, rec.updated_at, rec.stamp_hash, rec.stamp_at
             ],
             |r| r.get(0),
         )?)
@@ -732,8 +809,8 @@ pub(crate) fn scan(
     let root = shared.root.clone();
     let walker_shared = Arc::clone(shared);
     let walker_existing = Arc::clone(&existing);
-    let policy = shared.policy();
-    let zone = shared.zone();
+    let pass = Arc::new(Pass::of(shared));
+    let policy = pass.policy.clone();
     let walker = std::thread::spawn(move || {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().min(8))
@@ -747,6 +824,7 @@ pub(crate) fn scan(
                 let shared = Arc::clone(&walker_shared);
                 let existing = Arc::clone(&walker_existing);
                 let policy = policy.clone();
+                let pass = Arc::clone(&pass);
                 Box::new(move |entry| {
                     if shared.cancelled() {
                         return WalkState::Quit;
@@ -787,8 +865,7 @@ pub(crate) fn scan(
                         &meta,
                         existing.get(&rel_str),
                         true,
-                        &policy,
-                        zone,
+                        &pass,
                     ) {
                         Outcome::Unchanged => Item::Unchanged(rel_str),
                         Outcome::Record(r) => Item::Record(r),
@@ -819,6 +896,7 @@ pub(crate) fn scan(
     // Files written and files that did not exist before: what the edge resolution below needs.
     let mut written_ids: Vec<i64> = Vec::new();
     let mut added: Vec<String> = Vec::new();
+    let mut candidates: Vec<note_stamp::stamper::Candidate> = Vec::new();
 
     for item in rx.iter() {
         if write_error.is_some() {
@@ -881,6 +959,7 @@ pub(crate) fn scan(
                     match flush(conn, &mut batch) {
                         Ok(report) => {
                             written_ids.extend(report.ids);
+                            candidates.extend(report.candidates);
                             push_failures(&mut stats, report.failed);
                         }
                         Err(e) => write_error = Some(e),
@@ -901,6 +980,7 @@ pub(crate) fn scan(
     if !batch.is_empty() {
         let report = flush(conn, &mut batch)?;
         written_ids.extend(report.ids);
+        candidates.extend(report.candidates);
         push_failures(&mut stats, report.failed);
     }
 
@@ -929,7 +1009,10 @@ pub(crate) fn scan(
         )?;
     }
     super::schema::set_meta(&tx, "built_at", &now_ms().to_string())?;
+    // an entry nothing consumed in a day is dropped (`index::exempt`)
+    super::exempt::prune(&tx, now_ms())?;
     tx.commit()?;
+    note_stamp::stamper::deliver(&shared.root, candidates, now_ms());
 
     stats.duration_ms = started.elapsed().as_millis() as u64;
     let full = was_empty || changed.len() > MAX_NOTIFIED_PATHS;
@@ -965,8 +1048,8 @@ pub(crate) fn index_paths(
     let mut records: Vec<Box<FileRecord>> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
     let mut handled: HashSet<&PathBuf> = HashSet::new();
-    let policy = shared.policy();
-    let zone = shared.zone();
+    let pass = Pass::of(shared);
+    let policy = pass.policy.clone();
 
     for abs in abs_paths {
         if !handled.insert(abs) {
@@ -998,15 +1081,9 @@ pub(crate) fn index_paths(
             Ok(meta) if meta.is_file() && rel_is_indexed_with(&policy, rel, Some(false)) => {
                 let existing =
                     load_existing(conn, Some((rel_str.clone(), format!("{rel_str}\0"))))?;
-                if let Outcome::Record(r) = process_file(
-                    abs,
-                    &rel_str,
-                    &meta,
-                    existing.get(&rel_str),
-                    false,
-                    &policy,
-                    zone,
-                ) {
+                if let Outcome::Record(r) =
+                    process_file(abs, &rel_str, &meta, existing.get(&rel_str), false, &pass)
+                {
                     records.push(r);
                 }
             }
@@ -1035,7 +1112,7 @@ pub(crate) fn index_paths(
                         .map_err(|e| IndexError::Internal(e.to_string()))?;
                     seen.insert(p.clone());
                     if let Outcome::Record(rec) =
-                        process_file(entry.path(), &p, &m, existing.get(&p), false, &policy, zone)
+                        process_file(entry.path(), &p, &m, existing.get(&p), false, &pass)
                     {
                         records.push(rec);
                     }
@@ -1073,7 +1150,7 @@ pub(crate) fn index_paths(
     let tx = conn.transaction()?;
     super::fts::delete_files(&tx, &removed)?;
     // Per-note failures are isolated, logged and marked inside `write_records`.
-    write_records(&tx, &records, Some(paths))?;
+    let report = write_records(&tx, &records, Some(paths))?;
     if set_changed {
         // Edges of the notes written above were resolved against the new file set already.
         edges::resolve_after_changes(
@@ -1089,6 +1166,7 @@ pub(crate) fn index_paths(
         )?;
     }
     tx.commit()?;
+    note_stamp::stamper::deliver(&shared.root, report.candidates, now_ms());
 
     let mut changed: Vec<String> = records.iter().map(|r| r.path.clone()).collect();
     changed.extend(removed);

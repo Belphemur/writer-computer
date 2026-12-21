@@ -463,7 +463,9 @@ pub fn restore(repo: &Repo, root: &Path, path: &str, rev: &str, device: &str) ->
         }
         None => {
             let bytes = repo.blob(&wanted_id)?;
-            vault_ops::write_bytes(&confined.abs, &bytes).map_err(|e| Error::Git(e.to_string()))?;
+            // a restore is not an edit of the note: its exemption is recorded first
+            vault_ops::write_bytes_mechanical(root, &confined.rel, &confined.abs, &bytes, false)
+                .map_err(|e| Error::Git(e.to_string()))?;
         }
     }
     let title = confined

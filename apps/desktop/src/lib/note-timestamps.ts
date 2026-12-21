@@ -15,17 +15,28 @@ import { parseStoredDate } from "@/lib/stored-date";
 
 export const STAMP_KEYS: readonly string[] = stamp.keys;
 
+/** The vault switch (`.writer/config`): are the two keys kept in this vault? Rust's
+ *  `note_stamp::SETTING_KEY`, from the same file. */
+export const NOTE_TIMESTAMPS_SETTING = stamp.setting;
+
 /** Is `key` one of the two keys? Exactly: `Updated_At` is an ordinary property. */
 export function isStampKey(key: string): boolean {
   return STAMP_KEYS.includes(key);
 }
 
-/** A top-level row holding one of the two keys with a value that is a stored date: shown as a
- *  read-only date. An empty or garbled value is an ordinary row, editable and removable. */
+/** A top-level row holding one of the two keys with a value that is a stored date: shown in
+ *  local time (an instant, whatever its kind says). An empty or garbled value is an ordinary row. */
 export function isStampRow(row: PropertyRow): boolean {
   return (
     isStampKey(row.key) && typeof row.value === "string" && parseStoredDate(row.value) !== null
   );
+}
+
+/** A row Writer owns: a stamp row in a vault that keeps the two keys (`kept`, the switch), shown
+ *  read-only with no type, rename or remove. Where nothing keeps them (the switch is off) Rust
+ *  refuses nothing, so the row is an ordinary one that can be edited. */
+export function isOwnedRow(row: PropertyRow, kept: boolean): boolean {
+  return kept && isStampRow(row);
 }
 
 /** The line range of the top-level entry `key` of a front matter, `null` when it has none (or the
@@ -72,4 +83,30 @@ export function adoptStamp(live: string | null, written: string): string | null 
     if (openMap(next).ok) text = next;
   }
   return text === (live ?? "") ? live : text;
+}
+
+/** A raw note with its two keys' entries taken out, as Rust's `stamp_hash` reads it (an empty
+ *  front matter counts as none). A note the web does not split (CRLF, a BOM) keeps all its text
+ *  in `body`, so two of them never compare equal unless they are the same text. */
+function withoutStamps(raw: string): { frontmatter: string; body: string } {
+  const parsed = parseFrontmatter(raw);
+  let frontmatter = parsed.frontmatter ?? "";
+  for (const key of STAMP_KEYS) {
+    const range = entryRange(frontmatter, key);
+    if (range) frontmatter = removeLines(frontmatter, range[0], range[1]);
+  }
+  return { frontmatter: frontmatter.trim() === "" ? "" : frontmatter, body: parsed.body };
+}
+
+/**
+ * Did `after` differ from `before` in the two keys' entries only? What Writer's stamper does to a
+ * note another program edited (`SPECs/note-timestamps-spec.md`, rule 6): the editor takes the two
+ * values in place (`markSaved` with `stamped`) instead of reloading the note, so unsaved typing is
+ * never dropped for a stamp. `false` for equal texts.
+ */
+export function isStampOnlyChange(before: string, after: string): boolean {
+  if (before === after) return false;
+  const a = withoutStamps(before);
+  const b = withoutStamps(after);
+  return a.frontmatter === b.frontmatter && a.body === b.body;
 }

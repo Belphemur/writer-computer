@@ -194,6 +194,36 @@ pub struct ProjectUpdate {
     pub touch_last_used: bool,
 }
 
+impl ProjectUpdate {
+    /// Only the last-used time moves: bookkeeping Writer does when a chat starts, not an edit of
+    /// the note (it must not move `project.md`'s `updated_at`, spec `SPECs/note-timestamps-spec.md`).
+    /// Destructured whole, so a new field cannot be forgotten here.
+    fn is_bookkeeping(&self) -> bool {
+        let ProjectUpdate {
+            name,
+            description,
+            inclusions,
+            exclusions,
+            web_urls,
+            youtube_urls,
+            agent_mode,
+            icon,
+            color,
+            touch_last_used,
+        } = self;
+        *touch_last_used
+            && name.is_none()
+            && description.is_none()
+            && inclusions.is_none()
+            && exclusions.is_none()
+            && web_urls.is_none()
+            && youtube_urls.is_none()
+            && agent_mode.is_none()
+            && icon.is_none()
+            && color.is_none()
+    }
+}
+
 /// Milliseconds since the epoch, the `now_ms` every project write takes.
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -1099,12 +1129,12 @@ pub fn update(root: &Path, rel: &str, up: &ProjectUpdate, now_ms: i64) -> Res<Pr
         next = set(&next, KEY_LAST_USED, Json::from(now_ms))?;
     }
     if next != text {
-        vault_ops::write_note_at(
-            &root,
-            &c.abs.join(PROJECT_FILE),
-            &next,
-            vault_ops::Origin::Edit,
-        )?;
+        let origin = if up.is_bookkeeping() {
+            vault_ops::Origin::Mechanical
+        } else {
+            vault_ops::Origin::Edit
+        };
+        vault_ops::write_note_at(&root, &c.abs.join(PROJECT_FILE), &next, origin)?;
     }
     read(&root, &c.rel)
 }
@@ -1755,6 +1785,50 @@ custom: value\n---\nfree notes\n";
     fn the_color_list_is_the_shared_one() {
         assert_eq!(project_colors().len(), 8);
         assert!(project_colors().iter().all(|c| valid_color(c)));
+    }
+
+    #[test]
+    fn a_chat_start_does_not_move_the_projects_updated_at_but_an_edit_does() {
+        let (_d, root) = vault();
+        let dir = root.join("U");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(root.join(".writer")).unwrap();
+        std::fs::write(
+            root.join(".writer/config"),
+            "workspace.note-timestamps = true\n",
+        )
+        .unwrap();
+        crate::note_stamp::forget_switch(&root);
+        let text = "---\ncopilot-project-id: id1\ncopilot-project-name: U\ncreated_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-10T09:00:00Z\n---\nbody\n";
+        std::fs::write(dir.join("project.md"), text).unwrap();
+        let touch = ProjectUpdate {
+            touch_last_used: true,
+            ..Default::default()
+        };
+        assert!(touch.is_bookkeeping());
+        update(&root, "U", &touch, NOW).unwrap();
+        let after = std::fs::read_to_string(dir.join("project.md")).unwrap();
+        assert!(
+            after.contains("updated_at: 2026-12-10T09:00:00Z"),
+            "{after}"
+        );
+        assert!(
+            after.contains(&NOW.to_string()),
+            "the last-used time was written: {after}"
+        );
+        // a rename is an edit of the note: stamped
+        let rename = ProjectUpdate {
+            name: Some("V".into()),
+            touch_last_used: true,
+            ..Default::default()
+        };
+        assert!(!rename.is_bookkeeping());
+        update(&root, "U", &rename, NOW + 1).unwrap();
+        let edited = std::fs::read_to_string(dir.join("project.md")).unwrap();
+        assert!(
+            !edited.contains("updated_at: 2026-12-10T09:00:00Z"),
+            "{edited}"
+        );
     }
 
     #[test]

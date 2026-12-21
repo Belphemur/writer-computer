@@ -55,6 +55,14 @@ use tauri::{AppHandle, Runtime};
 
 pub struct Git;
 
+/// The `writer` CLI process has no feature lifecycle: with Git on in the global config it installs
+/// the same conflicts provider `start` does, so a CLI write never stamps a conflicted note.
+pub(crate) fn apply_for_cli(data_dir: &std::path::Path) {
+    if crate::features::cli_enabled(data_dir, runtime::ID) {
+        crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+    }
+}
+
 static SKILLS: &[BundledSkill] = &[BundledSkill {
     name: "writer-git",
     query: false,
@@ -91,6 +99,10 @@ impl<R: Runtime> Feature<R> for Git {
     }
 
     fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+        // the Git feature answers which notes a sync could not settle, for the stamp keys' owner
+        // (`note_stamp::provide_conflicts`); retracted when the feature stops
+        crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        scope.on_stop(|| crate::note_stamp::provide_conflicts(None));
         let vaults = scope.manage(runtime::Vaults::default());
         let weak = Arc::downgrade(&vaults);
         scope.on_stop({
