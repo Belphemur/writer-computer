@@ -6,6 +6,7 @@ import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
 import {
   EFFORT_OPTIONS,
   isModelOn,
+  refreshBackendModels,
   withCustomModels,
   type BackendModel,
 } from "@/lib/features/agent-backends";
@@ -271,14 +272,18 @@ export function AgentSection() {
   const override = text(settings[backend.keys.binaryPath], "");
   const { status, redetect: detect } = useBackendStatus(backend, override);
   // The built-in layout lists the backend's own models: the list is asked again whenever the page
-  // opens (the last one shows meanwhile) and on Re-detect; a backend with its own panel keeps its own.
-  const listsModels = backend.modelsSource === "live" && !(backend.settingsPanel && backend.owner);
+  // opens (the last one shows meanwhile); a backend with its own panel does that in its panel.
+  // Re-detect asks again for either, through the one loader.
+  const live = backend.modelsSource === "live";
+  const listsModels = live && !(backend.settingsPanel && backend.owner);
   const {
     state: modelsState,
-    refresh: refreshModels,
     refreshing: refreshingModels,
     failure: modelsFailure,
   } = useBackendModels(listsModels ? backend : null, { refreshOnMount: true });
+  const refreshModels = useCallback(() => {
+    if (live) refreshBackendModels(backend).catch(() => {}); // the reason is `failure`
+  }, [live, backend]);
   const redetect = useCallback(async () => {
     refreshModels();
     await detect();

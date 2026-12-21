@@ -280,6 +280,9 @@ describe("the effort a start sends", () => {
     // no level asked, or a name the list does not describe (any is tried)
     expect(effortFor(LIST, "opus", null)).toBeNull();
     expect(effortFor(LIST, "my-model", "max")).toBe("max");
+    // a full id the CLI reported (a restored chat) has the limits of the alias that resolves to it
+    expect(effortFor(LIST, "claude-opus-5-5", "max")).toBeNull();
+    expect(effortFor(LIST, "claude-opus-5-5[1m]", "high")).toBe("high");
     expect(effortFor([], "opus", "max")).toBe("max");
   });
 

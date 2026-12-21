@@ -320,6 +320,9 @@ pub fn run_capture_partial(
     max_out: u64,
 ) -> Option<String> {
     let (cmd, opts) = capture_command(program, args, cwd, stdin_text, timeout, max_out);
+    // a wrapper that answers, leaves a background process holding the pipe and exits must still
+    // give its answer: the group is ended with the program
+    let opts = opts.kill_group_on_exit();
     let done = process_run::run_to_end(spawner, cmd, &opts, process_run::Keep::Ends).ok()?;
     Some(done.output.stdout)
 }

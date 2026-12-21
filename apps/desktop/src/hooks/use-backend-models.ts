@@ -16,6 +16,8 @@ export type BackendModelsState =
   | { status: "ready"; models: BackendModel[] }
   | { status: "error"; message: string };
 
+const LOADING: BackendModelsState = { status: "loading" };
+
 type Source = { backendId?: string; id?: string; models?: () => Promise<BackendModel[]> };
 
 /** The live model list of an agent backend, through the one shared loader: the chip and a
@@ -36,10 +38,16 @@ export function useBackendModels(
   refreshing: boolean;
   failure: string | null;
 } {
-  const [state, setState] = useState<BackendModelsState>({ status: "loading" });
+  const key = backend ? (backend.backendId ?? backend.id ?? "") : "";
+  // the state is the answer of one backend: a reader that moves to another (a composer switching
+  // chats) never shows the previous one's list while the new one loads
+  const [loaded, setLoaded] = useState<{ key: string; state: BackendModelsState }>({
+    key,
+    state: LOADING,
+  });
+  const state = loaded.key === key ? loaded.state : LOADING;
   const [version, setVersion] = useState(0);
   const [, render] = useState(0);
-  const key = backend ? (backend.backendId ?? backend.id ?? "") : "";
   useEffect(() => onBackendModelsInvalidated(() => setVersion((v) => v + 1)), []);
   useEffect(() => onBackendModelsChanged(() => render((n) => n + 1)), []);
   const refreshOnMount = opts.refreshOnMount === true;
@@ -51,12 +59,16 @@ export function useBackendModels(
   useEffect(() => {
     if (!backend) return;
     let cancelled = false;
-    setState((s) => (s.status === "ready" ? s : { status: "loading" }));
+    // a reload of the same backend keeps its list on screen; another backend starts loading
+    setLoaded((l) => (l.key === key && l.state.status === "ready" ? l : { key, state: LOADING }));
     loadBackendModels(backend).then(
-      (models) => !cancelled && setState({ status: "ready", models }),
+      (models) => !cancelled && setLoaded({ key, state: { status: "ready", models } }),
       (e: unknown) =>
         !cancelled &&
-        setState({ status: "error", message: e instanceof Error ? e.message : String(e) }),
+        setLoaded({
+          key,
+          state: { status: "error", message: e instanceof Error ? e.message : String(e) },
+        }),
     );
     return () => {
       cancelled = true;

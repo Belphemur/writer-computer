@@ -443,6 +443,23 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     expect(useSettingsStore.getState().settings["agent.claude.custom-models"]).toEqual([]);
   });
 
+  it("removing a custom model also takes it out of the switched-off list", async () => {
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        "agent.claude.custom-models": ["my-org/x"],
+        "agent.claude.disabled-models": ["my-org/x", "fable"],
+      },
+    });
+    await mount();
+    await listed();
+    await act(async () => buttonByText("Remove", q('[data-agent-model="my-org/x"]')!)!.click());
+    await flush();
+    const settings = useSettingsStore.getState().settings;
+    expect(settings["agent.claude.custom-models"]).toEqual([]);
+    expect(settings["agent.claude.disabled-models"]).toEqual(["fable"]);
+  });
+
   it("greys the effort select out for a model the CLI gives no effort levels", async () => {
     useSettingsStore.setState({
       settings: {

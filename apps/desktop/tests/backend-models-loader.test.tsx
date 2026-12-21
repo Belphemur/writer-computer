@@ -212,6 +212,24 @@ describe("useBackendModels", () => {
     expect(seen.state).toMatchObject({ status: "ready", models: [{ id: "new" }] });
   });
 
+  it("a reader that moves to another backend never shows the first one's list", async () => {
+    const one = deferredBackend();
+    const two = {
+      backend: { backendId: "two", models: vi.fn(() => new Promise<BackendModel[]>(() => {})) },
+    };
+    await act(async () => root.render(<Probe backend={one.backend} />));
+    await act(async () => one.asks[0]!.resolve([model("first")]));
+    await flush();
+    expect(seen.state).toMatchObject({ status: "ready", models: [{ id: "first" }] });
+    // the second one is still loading: nothing of the first is returned meanwhile
+    await act(async () => root.render(<Probe backend={two.backend} />));
+    expect(seen.state).toEqual({ status: "loading" });
+    // and back: the first one's list is read again from the shared loader
+    await act(async () => root.render(<Probe backend={one.backend} />));
+    await flush();
+    expect(seen.state).toMatchObject({ status: "ready", models: [{ id: "first" }] });
+  });
+
   it("a failed refresh keeps the list on screen with the reason; with none, it is an error", async () => {
     const { backend, asks } = deferredBackend();
     await act(async () => root.render(<Probe backend={backend} refreshOnMount />));

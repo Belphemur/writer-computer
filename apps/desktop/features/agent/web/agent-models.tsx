@@ -67,8 +67,17 @@ export function AgentModels({
       return;
     }
     setError(null);
-    if (!rows.some((m) => m.id === id)) onCustomChange([...custom, id]);
+    if (!rows.some((m) => m.id === id)) {
+      onCustomChange([...custom, id]);
+      forgetOff(id);
+    }
     setName("");
+  }
+
+  /** A name taken out of the switched-off list: a custom model added again, or removed, never
+   *  comes back (or stays) off with no sign of why. */
+  function forgetOff(id: string) {
+    if (disabled.includes(id)) onDisabledChange(disabled.filter((d) => d !== id));
   }
 
   return (
@@ -143,7 +152,10 @@ export function AgentModels({
                 <button
                   type="button"
                   aria-label={`Remove ${m.id}`}
-                  onClick={() => onCustomChange(custom.filter((c) => c !== m.id))}
+                  onClick={() => {
+                    onCustomChange(custom.filter((c) => c !== m.id));
+                    forgetOff(m.id);
+                  }}
                   className="shrink-0 rounded-md px-1.5 text-[12px] text-[var(--text-muted)] hover:bg-[var(--item-hover-bg)]"
                 >
                   Remove

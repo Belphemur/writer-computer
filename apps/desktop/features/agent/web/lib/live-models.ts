@@ -31,9 +31,11 @@ export function aliasCovers(models: readonly BackendModel[], alias: string, id: 
 }
 
 /** The effort levels the model `id` of the list offers (Writer's `EFFORT_LEVELS` among its
- *  variants), or null when the list does not describe it (a name the user typed): any is tried. */
+ *  variants), or null when the list does not describe it (a name the user typed): any is tried.
+ *  A full id the CLI reported (`claude-opus-5-5`) is the model of the alias that resolves to it
+ *  (`modelOfId`), so a restored chat keeps that model's limits. */
 export function effortLevelsOf(models: readonly BackendModel[], id: string): string[] | null {
-  const m = models.find((x) => x.id === id);
+  const m = modelOfId(models, id);
   return m ? selectableEfforts(m.variants) : null;
 }
 

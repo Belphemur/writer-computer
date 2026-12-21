@@ -122,9 +122,6 @@ pub async fn agent_detect_binary<R: Runtime>(
     blocking(move || Ok(binary::detect(&spawner, override_path.as_deref()))).await
 }
 
-/// One program probe at a time in the app: two callers that meet share it.
-static MODEL_PROBES: crate::agent::model_cache::Probes = crate::agent::model_cache::Probes::new();
-
 /// `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
 /// own `initialize` answer), asked once in the temp folder with no chat and no turn, and kept as
 /// the last known list (`agent_known_models`). The one command that runs the program for its
@@ -150,8 +147,10 @@ pub async fn agent_list_models<R: Runtime>(
                 .as_deref()
                 .and_then(|dir| model_cache::read(dir, backend.id))
         };
-        MODEL_PROBES.run(
-            || kept().map(Ok),
+        // two callers that meet share one probe of the same program (`Probes`)
+        sessions.model_probes().run(
+            override_path.as_deref().unwrap_or(""),
+            kept,
             || {
                 let program = backend
                     .ops()

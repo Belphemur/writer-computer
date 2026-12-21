@@ -1441,7 +1441,8 @@ pub fn encode_models_request() -> String {
 /// `description`, `supportsEffort` (absent: no) and `supportedEffortLevels`. Unknown fields are
 /// ignored and the rest of the answer (the account, ids, commands) is dropped here, never kept; a
 /// row with no usable `value` is left out. An answer without a `models` array is
-/// [`ModelsFailure::NotListed`] (a CLI too old to say), never an empty list; an error answer or no
+/// [`ModelsFailure::NotListed`] (a CLI too old to say), and so is one with no usable row: never an
+/// empty list, which the web would take for a settled answer and show no reason for; an error answer or no
 /// answer is [`ModelsFailure::Failed`]. Pinned by `fixtures/claude-initialize-models.json`.
 pub fn parse_models(stdout: &str) -> Result<Vec<AgentModel>, ModelsFailure> {
     let answer = stdout
@@ -1457,7 +1458,11 @@ pub fn parse_models(stdout: &str) -> Result<Vec<AgentModel>, ModelsFailure> {
     let rows = answer["response"]["response"]["models"]
         .as_array()
         .ok_or(ModelsFailure::NotListed)?;
-    Ok(rows.iter().filter_map(model_row).collect())
+    let models: Vec<AgentModel> = rows.iter().filter_map(model_row).collect();
+    if models.is_empty() {
+        return Err(ModelsFailure::NotListed);
+    }
+    Ok(models)
 }
 
 fn model_row(row: &Value) -> Option<AgentModel> {
@@ -4024,7 +4029,15 @@ mod tests {
             "subtype":"success","request_id":"models","response":{"commands":[]}}})
         .to_string();
         assert_eq!(parse_models(&line), Err(ModelsFailure::NotListed));
-        assert_eq!(parse_models(&models_stdout(json!([]))), Ok(vec![]));
+        // an empty array, or rows with no usable value, says nothing either: a reason is shown
+        assert_eq!(
+            parse_models(&models_stdout(json!([]))),
+            Err(ModelsFailure::NotListed)
+        );
+        assert_eq!(
+            parse_models(&models_stdout(json!([{"displayName": "no value"}]))),
+            Err(ModelsFailure::NotListed)
+        );
     }
 
     #[test]

@@ -530,6 +530,40 @@ mod tests {
         assert!(!alive, "the child outlived the call");
     }
 
+    /// A wrapper that answers, leaves a background process holding its output and exits still
+    /// gives its list at once (not after the reader's wait), and the leftover is ended.
+    #[test]
+    fn a_wrapper_that_leaves_a_background_process_still_gives_its_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
+        std::fs::write(dir.path().join("answer.json"), answer_line(rows)).unwrap();
+        let program = dir.path().join("claude");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nread line\ncat \"$d/answer.json\"\n\
+             sleep 30 &\necho $! > \"$d/pid\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let began = std::time::Instant::now();
+        let models = ClaudeOps.models(&Spawner::detached(), &program).unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(4),
+            "waited for the leftover"
+        );
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the background process outlived the call");
+    }
+
     /// The answer of the program is kept for the next start of the app; a failure keeps nothing.
     #[test]
     fn an_answer_is_kept_and_a_failure_keeps_nothing() {

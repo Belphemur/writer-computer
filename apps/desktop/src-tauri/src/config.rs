@@ -147,6 +147,22 @@ pub fn parse_config(content: &str) -> HashMap<String, ConfigValue> {
     parse_config_with_defaults(content, None)
 }
 
+/// The lines of one setting: a line per list item, one line otherwise. An empty list is one blank
+/// line (`key = `), which reads back as the empty list of a key whose default is a list: leaving it
+/// out would bring the default back, so an explicit "none" (every rule cleared) would not survive
+/// the next write.
+fn push_entries(out: &mut String, key: &str, value: &ConfigValue) {
+    match value {
+        ConfigValue::List(items) if items.is_empty() => out.push_str(&format!("{key} = \n")),
+        ConfigValue::List(items) => {
+            for item in items {
+                out.push_str(&format!("{key} = {item}\n"));
+            }
+        }
+        _ => out.push_str(&format!("{key} = {}\n", value_to_string(value))),
+    }
+}
+
 /// Serialize a config map back to plain-text, preserving comments and
 /// structure from the original content. New keys are appended at the end.
 pub fn serialize_config(values: &HashMap<String, ConfigValue>, original: &str) -> String {
@@ -167,16 +183,7 @@ pub fn serialize_config(values: &HashMap<String, ConfigValue>, original: &str) -
                 continue;
             }
             if let Some(value) = values.get(&key) {
-                match value {
-                    ConfigValue::List(items) => {
-                        for item in items {
-                            result.push_str(&format!("{} = {}\n", key, item));
-                        }
-                    }
-                    _ => {
-                        result.push_str(&format!("{} = {}\n", key, value_to_string(value)));
-                    }
-                }
+                push_entries(&mut result, &key, value);
                 written_keys.insert(key);
             }
             // If key is not in values, it was removed — skip the line
@@ -190,16 +197,7 @@ pub fn serialize_config(values: &HashMap<String, ConfigValue>, original: &str) -
     // Append any new keys not in the original
     for (key, value) in values {
         if !written_keys.contains(key) {
-            match value {
-                ConfigValue::List(items) => {
-                    for item in items {
-                        result.push_str(&format!("{} = {}\n", key, item));
-                    }
-                }
-                _ => {
-                    result.push_str(&format!("{} = {}\n", key, value_to_string(value)));
-                }
-            }
+            push_entries(&mut result, key, value);
         }
     }
 
@@ -1651,6 +1649,38 @@ mod tests {
                 "Bash(git status)".into(),
                 "Edit".into()
             ]))
+        );
+    }
+
+    /// A list the user emptied (a blank `agent.allowed-tools =` line, or every rule removed) stays
+    /// empty through an unrelated write: the default list is not brought back.
+    #[test]
+    fn test_an_empty_list_override_survives_another_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config"), "agent.allowed-tools =\n").unwrap();
+        let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            settings.get("agent.allowed-tools"),
+            Some(&ConfigValue::List(vec![]))
+        );
+        settings
+            .set_global("appearance.theme", ConfigValue::String("dark".into()))
+            .unwrap();
+        let reread = Settings::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reread.get("agent.allowed-tools"),
+            Some(&ConfigValue::List(vec![]))
+        );
+        // set to nothing from here: the same
+        let mut again = Settings::new(dir.path().to_path_buf()).unwrap();
+        again
+            .set_global("agent.disallowed-tools", ConfigValue::List(vec![]))
+            .unwrap();
+        assert_eq!(
+            Settings::new(dir.path().to_path_buf())
+                .unwrap()
+                .get("agent.disallowed-tools"),
+            Some(&ConfigValue::List(vec![]))
         );
     }
 

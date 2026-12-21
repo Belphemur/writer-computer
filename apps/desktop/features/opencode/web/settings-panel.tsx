@@ -94,7 +94,9 @@ export function OpencodeSettingsPanel() {
   const backend = useRegistryItems(agentBackendContributions).find(
     (b) => b.backendId === OPENCODE_BACKEND_ID,
   );
-  const { state, reload } = useBackendModels(backend ?? null, { refreshOnMount: true });
+  const { state, reload, refresh, failure } = useBackendModels(backend ?? null, {
+    refreshOnMount: true,
+  });
   const disabledStored = settings[OPENCODE_KEYS.disabledModels];
   const disabled = useMemo(() => stringList(disabledStored), [disabledStored]);
   const model = text(settings[OPENCODE_KEYS.model]);
@@ -183,12 +185,18 @@ export function OpencodeSettingsPanel() {
           Loading models…
         </p>
       )}
-      {state.status === "error" && (
+      {(state.status === "error" || failure) && (
+        // no list at all (Retry forgets everything) or a list kept after a refresh that failed
+        // (Retry asks again; the rows stay)
         <div role="alert" data-opencode-error className="flex items-center gap-3 px-4 pb-3">
           <span className="min-w-0 flex-1 break-words text-[13px] text-[var(--danger)]">
-            Could not load models: {state.message}
+            Could not load models: {state.status === "error" ? state.message : failure}
           </span>
-          <button type="button" className={BUTTON} onClick={reload}>
+          <button
+            type="button"
+            className={BUTTON}
+            onClick={state.status === "error" ? reload : refresh}
+          >
             Retry
           </button>
         </div>

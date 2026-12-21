@@ -83,32 +83,44 @@ pub fn ask_and_keep(
 }
 
 /// One probe of a program at a time. A caller that arrives while one runs waits for it and takes
-/// the list it kept (`reuse`) instead of running a second program; with nothing kept (it failed)
-/// it probes itself.
+/// the list it kept (`reuse`) only when that probe succeeded and asked the same program (`key`):
+/// after a failure, or for another program, it probes itself, so a failed refresh is never
+/// answered with an older list as if it were the new one.
 #[derive(Default)]
 pub struct Probes {
-    running: Mutex<()>,
+    /// Held for the length of a probe; what it holds is the last probe that succeeded.
+    running: Mutex<Option<Success>>,
     finished: AtomicU64,
 }
 
-impl Probes {
-    pub const fn new() -> Self {
-        Self {
-            running: Mutex::new(()),
-            finished: AtomicU64::new(0),
-        }
-    }
+/// The probe that last succeeded: its place in `finished` and the program it asked.
+struct Success {
+    at: u64,
+    key: String,
+}
 
-    pub fn run<T>(&self, reuse: impl FnOnce() -> Option<T>, probe: impl FnOnce() -> T) -> T {
+impl Probes {
+    pub fn run<T, E>(
+        &self,
+        key: &str,
+        reuse: impl FnOnce() -> Option<T>,
+        probe: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let seen = self.finished.load(Ordering::SeqCst);
-        let _turn = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if self.finished.load(Ordering::SeqCst) != seen {
+        let mut turn = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if turn.as_ref().is_some_and(|s| s.at > seen && s.key == key) {
             if let Some(kept) = reuse() {
-                return kept;
+                return Ok(kept);
             }
         }
         let answer = probe();
-        self.finished.fetch_add(1, Ordering::SeqCst);
+        let at = self.finished.fetch_add(1, Ordering::SeqCst) + 1;
+        if answer.is_ok() {
+            *turn = Some(Success {
+                at,
+                key: key.to_string(),
+            });
+        }
         answer
     }
 }
@@ -204,7 +216,7 @@ mod tests {
     /// Two callers that meet share one probe: the second takes the first's kept answer.
     #[test]
     fn concurrent_callers_share_one_probe() {
-        let probes = Arc::new(Probes::new());
+        let probes = Arc::new(Probes::default());
         let kept = Arc::new(Mutex::new(None::<u32>));
         let ran = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = (0..4)
@@ -213,28 +225,65 @@ mod tests {
                 std::thread::spawn(move || {
                     let kept_for_reuse = kept.clone();
                     probes.run(
+                        "claude",
                         move || *kept_for_reuse.lock().unwrap(),
                         || {
                             ran.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(std::time::Duration::from_millis(150));
                             *kept.lock().unwrap() = Some(7);
-                            7
+                            Ok::<u32, String>(7)
                         },
                     )
                 })
             })
             .collect();
         for t in threads {
-            assert_eq!(t.join().unwrap(), 7);
+            assert_eq!(t.join().unwrap(), Ok(7));
         }
         assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 
-    /// A probe that kept nothing (it failed) is not shared: the next caller asks itself.
+    /// A probe that failed is not shared, even when an older list is kept: the waiting caller
+    /// asks itself and gets its own answer (never the old list as a success).
     #[test]
-    fn a_failed_probe_is_not_shared() {
-        let probes = Probes::new();
-        assert_eq!(probes.run(|| None::<u32>, || 1), 1);
-        assert_eq!(probes.run(|| None, || 2), 2);
+    fn a_failed_probe_is_not_shared_and_the_old_list_is_not_its_answer() {
+        let probes = Arc::new(Probes::default());
+        let ran = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let (probes, ran) = (probes.clone(), ran.clone());
+                std::thread::spawn(move || {
+                    probes.run(
+                        "claude",
+                        // an older list is on disk
+                        || Some(1u32),
+                        || {
+                            ran.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            Err::<u32, String>("failed".into())
+                        },
+                    )
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Err("failed".to_string()));
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+    }
+
+    /// A probe of one program is not the answer of a caller that asks another (two windows with
+    /// different binary overrides).
+    #[test]
+    fn a_probe_of_another_program_is_not_shared() {
+        let probes = Probes::default();
+        let seen = probes.finished.load(Ordering::SeqCst);
+        assert_eq!(probes.run("/a/claude", || None, || Ok::<u32, ()>(1)), Ok(1));
+        // a caller that began waiting before the first finished, for another program
+        probes.finished.store(seen, Ordering::SeqCst);
+        assert_eq!(
+            probes.run("/b/claude", || Some(1), || Ok::<u32, ()>(2)),
+            Ok(2)
+        );
     }
 }
