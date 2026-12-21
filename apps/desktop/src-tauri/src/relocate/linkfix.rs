@@ -6,6 +6,7 @@
 //! (same scanner as the index). Pure text transforms; the commands do the I/O.
 
 use crate::index::frontmatter::fm_span;
+use crate::index::kinds::{LinkRewrite, LinkSource, Referrers, Unparsable};
 use crate::index::markdown::{
     fence_closes, fence_open, mask_code_spans, percent_decode, scan_links, LinkKind, ParsedLink,
 };
@@ -342,6 +343,33 @@ pub fn rewrite_text(
         })
         .collect();
     apply_found(text, found, src_before, src_after, &one(mv), before, after)
+}
+
+/// The note kind's entry in the file-kind registry: the links of a note, found by the index.
+pub const NOTE_LINKS: LinkRewrite = LinkRewrite {
+    rewrite: rewrite_note_kind,
+    referrers: Referrers::Backlinks,
+};
+
+/// The base kind's entry: a `.base` is not link-indexed, so its referrers are found by name.
+pub const BASE_LINKS: LinkRewrite = LinkRewrite {
+    rewrite: rewrite_base_kind,
+    referrers: Referrers::NameScan,
+};
+
+fn rewrite_note_kind(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {
+    Ok(rewrite_text_many(
+        s.text,
+        s.src,
+        s.src_after,
+        s.moves,
+        s.before,
+        s.after,
+    ))
+}
+
+fn rewrite_base_kind(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {
+    Ok(rewrite_base_text(s.text, s.src, s.moves, s.before, s.after))
 }
 
 /// [`rewrite_text`] for a move of several files at once (a folder).

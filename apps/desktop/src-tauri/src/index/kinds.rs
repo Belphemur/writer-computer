@@ -14,6 +14,8 @@
 //! it to decide what to extract.
 
 use crate::code_files::Policy;
+use crate::index::resolve::PathIndex;
+use crate::relocate::linkfix::{self, Moves, Rewrite};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -133,6 +135,48 @@ pub struct PathRule {
     pub leads_to: fn(&Policy, &str) -> bool,
 }
 
+/// How the links of the files of one kind are found and rewritten when a file is renamed or moved
+/// (ADR 2026-12-21, spec `SPECs/link-rewrite-by-file-kind-spec.md`): the write side of what
+/// [`FileKind::extract`] reads. `relocate/` asks the registry and names no format.
+#[derive(Clone, Copy)]
+pub struct LinkRewrite {
+    pub rewrite: RewriteLinks,
+    pub referrers: Referrers,
+}
+
+/// The input of a [`RewriteLinks`]: one file about to be rewritten, and the move.
+pub struct LinkSource<'a> {
+    /// The file's text, read again for this rewrite.
+    pub text: &'a str,
+    /// The file's vault-relative path before the move, and after it (they differ when the file
+    /// itself moves: its relative links follow it).
+    pub src: &'a str,
+    pub src_after: &'a str,
+    /// Where each moved file goes.
+    pub moves: &'a Moves,
+    /// The vault's paths before the move and after it: every link is resolved against both.
+    pub before: &'a PathIndex,
+    pub after: &'a PathIndex,
+}
+
+/// The kind cannot read the file (it does not parse): nothing is rewritten, the file is reported
+/// as unreadable and left as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unparsable;
+
+/// The new text of a file with the links to the moved files retargeted, and the number of links
+/// changed and skipped. Pure: it writes nothing (`relocate::apply` is the one write path).
+pub type RewriteLinks = fn(&LinkSource<'_>) -> Result<Rewrite, Unparsable>;
+
+/// How the files of a kind that may link to a moved file are found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Referrers {
+    /// The index holds the kind's links (`edges`): the backlinks of the moved files.
+    Backlinks,
+    /// The index does not: every file of the kind whose text holds the name of a moved file.
+    NameScan,
+}
+
 pub struct FileKind {
     /// The stable key of `kind:` and of the UI.
     pub id: &'static str,
@@ -159,6 +203,9 @@ pub struct FileKind {
     pub index_as: IndexAs,
     pub text: TextSource,
     pub extract: Option<Extract>,
+    /// How a rename rewrites the links in a file of this kind (`None`: the kind's files are never
+    /// rewritten). Used whether the kind's feature is on or off, like the kind's suffixes.
+    pub links: Option<LinkRewrite>,
 }
 
 /// The id of the agent chat note kind.
@@ -186,6 +233,7 @@ static CORE_KINDS: [FileKind; 3] = [
         index_as: IndexAs::Full,
         text: TextSource::Disk,
         extract: None,
+        links: Some(linkfix::NOTE_LINKS),
     },
     FileKind {
         id: "image",
@@ -202,6 +250,7 @@ static CORE_KINDS: [FileKind; 3] = [
         index_as: IndexAs::Full,
         text: TextSource::None,
         extract: None,
+        links: None,
     },
     // An agent chat note (ADR 2026-12-01): owned by a path rule (`code_files::rel_is_chat_note`),
     // never by a suffix, so `matches` is empty and only [`kind_of_path`] returns it. It is indexed
@@ -225,6 +274,9 @@ static CORE_KINDS: [FileKind; 3] = [
         },
         text: TextSource::Disk,
         extract: None,
+        // a chat note is a note to the rename: its links are rewritten like any note's, by the
+        // note kind's entry (a `.md` suffix, see [`link_rewrite_of`])
+        links: None,
     },
 ];
 
@@ -325,6 +377,41 @@ pub fn kind_of_path(policy: &Policy, rel: &str) -> Option<&'static FileKind> {
         return Some(owner).filter(|k| gate_open(policy, &k.listed_by));
     }
     kind_of(policy, rel.rsplit('/').next().unwrap_or(rel))
+}
+
+/// The kind whose entry says how the links in the file at vault-relative `rel` are rewritten on a
+/// rename, with the entry. The kind is found by file name alone, the longest suffix across the whole
+/// registry, whatever the gates say: an entry is compiled-in data like a suffix, so a rename
+/// rewrites the same files with a kind's feature off as with it on (ADR 2026-12-21). A chat note
+/// is a `.md` file here: a note. `None`: nothing rewrites links in such a file.
+pub fn link_kind_of(rel: &str) -> Option<(&'static FileKind, LinkRewrite)> {
+    let lower = rel.rsplit('/').next().unwrap_or(rel).to_lowercase();
+    let mut best: Option<(usize, &'static FileKind)> = None;
+    for kind in registry() {
+        for suffix in kind.matches {
+            if has_suffix(&lower, suffix) && best.is_none_or(|(len, _)| suffix.len() > len) {
+                best = Some((suffix.len(), kind));
+            }
+        }
+    }
+    let kind = best?.1;
+    kind.links.map(|links| (kind, links))
+}
+
+/// Are the referrers of the kind found by scanning the names in the vault's files: the entry says
+/// so, or its files are not listed under `policy` (its feature is off), so the index holds none of
+/// their links.
+pub fn scans_by_name(policy: &Policy, kind: &FileKind) -> bool {
+    kind.links
+        .is_some_and(|l| l.referrers == Referrers::NameScan || !gate_open(policy, &kind.listed_by))
+}
+
+/// Does a kind with a link entry have files the index does not list under `policy`? Then the
+/// vault is walked for them (the index cannot name them).
+pub fn has_unlisted_link_kind(policy: &Policy) -> bool {
+    registry()
+        .iter()
+        .any(|k| k.links.is_some() && !gate_open(policy, &k.listed_by))
 }
 
 /// Is the file at vault-relative `rel` of a scoped kind (a chat note)? Whatever edits or lists

@@ -1,0 +1,363 @@
+//! How a rename rewrites the links in a drawing: the `drawing` kind's entry in the file-kind
+//! registry (`FileKind::links`, ADR 2026-12-21, spec `SPECs/link-rewrite-by-file-kind-spec.md`),
+//! beside the codec it goes through.
+//!
+//! A drawing holds a link in more than one place. A plain `.excalidraw` holds it in the JSON: the
+//! `link` of an element, and the text of a text element. A `.excalidraw.md` holds the same in its
+//! `## Drawing` block and writes them again as Markdown (`## Element Links`, `## Text Elements`,
+//! `## Embedded Files`), where the note's own rewriter finds them. Both are rewritten and by the
+//! same rule, so the two places agree: the editor reads the block and writes the Markdown from it,
+//! so a block left behind would put the old link back on the next save.
+//!
+//! Edits are byte-minimal. The data is patched as JSON text (the string literal of a changed
+//! `link`, and the `version` of its element, nothing else), never parsed and written again; a
+//! `compressed-json` block is decompressed, patched and compressed again, so only its bytes
+//! change. An element whose link changed moves its `version` on (`reconcile` takes the higher
+//! version), so a tab that has the drawing open takes the new link through the live reload and
+//! never saves the old one back. A drawing that does not parse is refused (`Unparsable`) and left
+//! as it is.
+
+use super::excalidraw_md::{self as md, Format};
+use crate::index::kinds::{LinkRewrite, LinkSource, Referrers, Unparsable};
+use crate::relocate::linkfix::{rewrite_text_many, Rewrite};
+
+/// The kind's entry: the index holds the links of a drawing (`Extracted::links`), so its referrers
+/// are the backlinks; with the feature off the registry scans by name instead.
+pub const LINKS: LinkRewrite = LinkRewrite {
+    rewrite,
+    referrers: Referrers::Backlinks,
+};
+
+fn rewrite(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {
+    let format = md::format_of(s.src).ok_or(Unparsable)?;
+    // a drawing that does not read is not rewritten in part
+    md::parse(s.text, format).map_err(|_| Unparsable)?;
+    // the Markdown of a drawing note: its sections and everything the user typed around the data
+    // (the data block is a code fence: the note's rewriter leaves it alone)
+    let markdown = match format {
+        Format::Md => rewrite_text_many(s.text, s.src, s.src_after, s.moves, s.before, s.after),
+        Format::Plain => Rewrite {
+            text: s.text.to_string(),
+            changed: 0,
+            skipped: 0,
+        },
+    };
+    let mut data = Counts::default();
+    let text = md::edit_data(&markdown.text, format, |json| {
+        let patched = patch_elements(json, &|t| {
+            rewrite_text_many(t, s.src, s.src_after, s.moves, s.before, s.after)
+        })?;
+        Ok(patched.map(|p| {
+            data = p.counts;
+            p.json
+        }))
+    })
+    .map_err(|_| Unparsable)?;
+    // the same link is in the data and in its Markdown line: it counts once
+    Ok(Rewrite {
+        text,
+        changed: markdown.changed.max(data.changed),
+        skipped: markdown.skipped + data.skipped,
+    })
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    changed: usize,
+    skipped: usize,
+}
+
+struct Patched {
+    json: String,
+    counts: Counts,
+}
+
+/// The strings of an element that can hold a link: its `link`, and the text of a text element
+/// (`text` as drawn, `originalText` as typed, the same links). Only the first two are counted: the
+/// third repeats the second.
+const LINK_KEYS: [(&str, bool); 3] = [("link", true), ("text", true), ("originalText", false)];
+
+/// The drawing data `json` with the links of its live elements rewritten by `rewrite_string`, or
+/// `None` when no link changed. Errors on JSON this scanner cannot read.
+fn patch_elements(
+    json: &str,
+    rewrite_string: &dyn Fn(&str) -> Rewrite,
+) -> Result<Option<Patched>, String> {
+    let bad = |_: ()| "the drawing data is not valid".to_string();
+    let mut top = Cursor::at(json, 0);
+    let members = top.object().map_err(bad)?;
+    let Some((_, (start, end))) = members.into_iter().find(|(k, _)| k == "elements") else {
+        return Ok(None);
+    };
+    let items = Cursor::at(json, start).array().map_err(bad)?;
+    debug_assert!(end >= start);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut counts = Counts::default();
+    for (s, e) in items {
+        if !json[s..e].starts_with('{') {
+            continue;
+        }
+        let members = Cursor::at(json, s).object().map_err(bad)?;
+        let span = |name: &str| members.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+        if span("isDeleted").is_some_and(|(a, b)| &json[a..b] == "true") {
+            continue;
+        }
+        let mut changed = false;
+        for (key, counted) in LINK_KEYS {
+            let Some((a, b)) = span(key).filter(|(a, _)| json[*a..].starts_with('"')) else {
+                continue;
+            };
+            let value: String = serde_json::from_str(&json[a..b]).map_err(|e| e.to_string())?;
+            let r = rewrite_string(&value);
+            if counted {
+                counts.skipped += r.skipped;
+            }
+            if r.changed == 0 {
+                continue;
+            }
+            if counted {
+                counts.changed += r.changed;
+            }
+            let literal = serde_json::to_string(&r.text).map_err(|e| e.to_string())?;
+            edits.push((a, b, literal));
+            changed = true;
+        }
+        if changed {
+            if let Some((a, b)) = span("version") {
+                if let Ok(v) = json[a..b].parse::<u64>() {
+                    edits.push((a, b, (v + 1).to_string()));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = json.to_string();
+    for (a, b, text) in edits.into_iter().rev() {
+        out.replace_range(a..b, &text);
+    }
+    Ok(Some(Patched { json: out, counts }))
+}
+
+/// A cursor over JSON text that finds the byte span of every value without building any: the
+/// patch needs where a string or a number sits, which a parsed value does not say.
+struct Cursor<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+type Span = (usize, usize);
+
+/// Deeper than any drawing: a guard against a stack overflow on hostile data.
+const MAX_DEPTH: usize = 64;
+
+impl<'a> Cursor<'a> {
+    fn at(json: &'a str, i: usize) -> Self {
+        Cursor {
+            b: json.as_bytes(),
+            i,
+        }
+    }
+
+    fn ws(&mut self) {
+        while self.b.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, c: u8) -> Result<(), ()> {
+        self.ws();
+        if self.b.get(self.i) == Some(&c) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.ws();
+        self.b.get(self.i).copied()
+    }
+
+    /// The span of the string literal at the cursor, quotes included.
+    fn string(&mut self) -> Result<Span, ()> {
+        self.eat(b'"')?;
+        let start = self.i - 1;
+        while let Some(&c) = self.b.get(self.i) {
+            self.i += 1;
+            match c {
+                b'\\' => self.i += 1,
+                b'"' => return Ok((start, self.i)),
+                _ => {}
+            }
+        }
+        Err(())
+    }
+
+    /// The span of any value at the cursor.
+    fn value(&mut self, depth: usize) -> Result<Span, ()> {
+        if depth > MAX_DEPTH {
+            return Err(());
+        }
+        let start = {
+            self.ws();
+            self.i
+        };
+        match self.peek().ok_or(())? {
+            b'"' => {
+                self.string()?;
+            }
+            b'{' => {
+                self.members(depth + 1)?;
+            }
+            b'[' => {
+                self.items(depth + 1)?;
+            }
+            _ => {
+                while self
+                    .b
+                    .get(self.i)
+                    .is_some_and(|c| !c.is_ascii_whitespace() && !b",]}".contains(c))
+                {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(());
+                }
+            }
+        }
+        Ok((start, self.i))
+    }
+
+    fn members(&mut self, depth: usize) -> Result<Vec<(String, Span)>, ()> {
+        self.eat(b'{')?;
+        let mut out = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(out);
+        }
+        loop {
+            let (a, b) = self.string()?;
+            // the raw key: the keys of a drawing are plain words
+            let key = std::str::from_utf8(&self.b[a + 1..b - 1])
+                .map_err(|_| ())?
+                .to_string();
+            self.eat(b':')?;
+            out.push((key, self.value(depth)?));
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn items(&mut self, depth: usize) -> Result<Vec<Span>, ()> {
+        self.eat(b'[')?;
+        let mut out = Vec::new();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(out);
+        }
+        loop {
+            out.push(self.value(depth)?);
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    /// The members of the object at the cursor: each key (as written) and the span of its value.
+    fn object(&mut self) -> Result<Vec<(String, Span)>, ()> {
+        self.members(0)
+    }
+
+    /// The spans of the items of the array at the cursor.
+    fn array(&mut self) -> Result<Vec<Span>, ()> {
+        self.items(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_new(t: &str) -> Rewrite {
+        let changed = t.matches("[[Old]]").count();
+        Rewrite {
+            text: t.replace("[[Old]]", "[[New]]"),
+            changed,
+            skipped: 0,
+        }
+    }
+
+    #[test]
+    fn the_cursor_finds_spans_through_nesting_escapes_and_literals() {
+        let json = r#"{"a": [1, {"k": "x\"y]"}, null], "link" : "[[Old]]", "n":-1.5e3, "t":true}"#;
+        let members = Cursor::at(json, 0).object().unwrap();
+        let keys: Vec<&str> = members.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["a", "link", "n", "t"]);
+        let span = |k: &str| {
+            let (a, b) = members.iter().find(|(n, _)| n == k).unwrap().1;
+            &json[a..b]
+        };
+        assert_eq!(span("link"), r#""[[Old]]""#);
+        assert_eq!(span("n"), "-1.5e3");
+        assert_eq!(span("t"), "true");
+        assert!(span("a").starts_with('[') && span("a").ends_with(']'));
+        for bad in ["{", r#"{"a" 1}"#, r#"{"a":}"#, r#"{"a":[1,}"#, r#"{"a":"x"#] {
+            assert!(Cursor::at(bad, 0).object().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_link_literal_and_the_version_change_and_escapes_stay_right() {
+        let json = r#"{"elements":[{"id":"a","version":9,"link":"[[Old]]","note":"[[Old]]"},{"id":"b","version":2,"isDeleted":true,"link":"[[Old]]"},{"id":"c","link":"[[Old]]"}],"files":{}}"#;
+        let p = patch_elements(json, &to_new).unwrap().unwrap();
+        assert_eq!(
+            p.json,
+            r#"{"elements":[{"id":"a","version":10,"link":"[[New]]","note":"[[Old]]"},{"id":"b","version":2,"isDeleted":true,"link":"[[Old]]"},{"id":"c","link":"[[New]]"}],"files":{}}"#,
+            "an element with no version is not given one, a deleted one and other keys are left"
+        );
+        assert_eq!(
+            p.counts,
+            Counts {
+                changed: 2,
+                skipped: 0
+            }
+        );
+        // a replacement that needs JSON escaping is escaped
+        let quote = |t: &str| Rewrite {
+            text: t.replace("[[Old]]", "[[Say \"hi\" \\ here]]"),
+            changed: 1,
+            skipped: 0,
+        };
+        let p = patch_elements(r#"{"elements":[{"link":"[[Old]]"}]}"#, &quote)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p.json,
+            r#"{"elements":[{"link":"[[Say \"hi\" \\ here]]"}]}"#
+        );
+        let v: serde_json::Value = serde_json::from_str(&p.json).unwrap();
+        assert_eq!(v["elements"][0]["link"], "[[Say \"hi\" \\ here]]");
+        // nothing to change: no output
+        assert!(
+            patch_elements(r#"{"elements":[{"link":"[[Other]]"}]}"#, &to_new)
+                .unwrap()
+                .is_none()
+        );
+        assert!(patch_elements("{ nope", &to_new).is_err());
+    }
+}

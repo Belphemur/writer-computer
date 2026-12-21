@@ -118,6 +118,7 @@ pub static KINDS: [FileKind; 1] = [FileKind {
         run: extract,
         max_bytes: || MAX_BYTES,
     }),
+    links: None,
 }];
 
 /// A one-text-object-per-page PDF, built in memory for tests (nothing is fetched or checked in).

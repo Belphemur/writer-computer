@@ -450,3 +450,143 @@ fn the_staged_commit_and_the_rollback_run_under_the_note_write_lock() {
         "a stamper cannot rename in between"
     );
 }
+
+/// A plain drawing whose element links `[[Old]]`: the one fixture the registry-wide tests below
+/// need that is not Markdown.
+const DRAWING: &str = r#"{"type":"excalidraw","version":2,"elements":[{"id":"a","type":"rectangle","version":1,"link":"[[Old]]"},{"id":"b","type":"rectangle","version":1,"link":"[[Old#H|a]]"}],"appState":{},"files":{}}"#;
+
+#[test]
+fn a_drawing_whose_commit_fails_is_restored_with_everything_else() {
+    use std::cell::Cell;
+    let (_v, _d, root, index) = vault(&[
+        ("Old.md", "o\n"),
+        ("Home.md", "[[Old]]\n"),
+        ("Arch.excalidraw", DRAWING),
+    ]);
+    let p = plan(&root, &index, "Old.md", "New.md", true).unwrap();
+    assert_eq!(p.edits.len(), 2, "the drawing and the note");
+    let calls = Cell::new(0);
+    let e = apply_with(&p, &|temp, target| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            Err(std::io::Error::other("injected"))
+        } else {
+            fs::rename(temp, target)
+        }
+    })
+    .unwrap_err();
+    assert!(e.changed.is_empty() && !e.moved, "{e}");
+    assert!(root.join("Old.md").exists() && !root.join("New.md").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("Home.md")).unwrap(),
+        "[[Old]]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("Arch.excalidraw")).unwrap(),
+        DRAWING
+    );
+    let strays = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".~"))
+        .count();
+    assert_eq!(strays, 0);
+}
+
+#[test]
+fn a_rename_with_a_feature_off_rewrites_the_same_files_as_with_it_on() {
+    let files = [
+        ("Old.md", "o\n"),
+        ("Home.md", "[[Old]]\n"),
+        ("q.base", "x: link(\"Old\")\n"),
+        ("Arch.excalidraw", DRAWING),
+    ];
+    let edits = |off: &[&str]| {
+        let policy = crate::code_files::Policy {
+            features_off: off.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        crate::code_files::with_policy_for_test(policy, || {
+            let (_v, _d, root, index) = vault(&files);
+            let p = plan(&root, &index, "Old.md", "New.md", true).unwrap();
+            let mut e: Vec<_> = p
+                .edits
+                .iter()
+                .map(|e| (e.rel.clone(), e.after.clone(), e.links))
+                .collect();
+            e.sort();
+            e
+        })
+    };
+    let on = edits(&[]);
+    assert_eq!(on.len(), 3, "{on:?}");
+    assert_eq!(edits(&["bases"]), on);
+    assert_eq!(edits(&["excalidraw"]), on);
+    assert_eq!(edits(&["bases", "excalidraw"]), on);
+}
+
+/// Every kind that reads links (an extractor) and rewrites them (an entry) has a fixture here: the
+/// file text and a path, with the links of `[[Old]]` and `[[Old#H|a]]` the extractor reports. A
+/// kind added with both fails the first test until it has one.
+fn link_fixtures() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![("drawing", "Arch.excalidraw", DRAWING)]
+}
+
+#[test]
+fn what_a_kind_reads_as_a_link_its_entry_rewrites() {
+    use crate::index::kinds::{registry, LinkSource};
+    use crate::index::resolve::PathIndex;
+    let fixtures = link_fixtures();
+    let mut tested = 0;
+    for kind in registry() {
+        let (Some(extract), Some(links)) = (&kind.extract, &kind.links) else {
+            continue;
+        };
+        let (_, path, text) = fixtures
+            .iter()
+            .find(|(id, _, _)| *id == kind.id)
+            .unwrap_or_else(|| panic!("kind {} reads and rewrites links: add a fixture", kind.id));
+        let read = |text: &str| {
+            (extract.run)(Path::new(path), text.as_bytes())
+                .unwrap()
+                .links
+        };
+        assert_eq!(read(text), ["[[Old]]", "[[Old#H|a]]"], "{}", kind.id);
+        let before = PathIndex::from_paths(["Old.md".to_string(), path.to_string()]);
+        let after = PathIndex::from_paths(["New.md".to_string(), path.to_string()]);
+        let moves = Moves::from([("Old.md".to_string(), "New.md".to_string())]);
+        let rw = (links.rewrite)(&LinkSource {
+            text,
+            src: path,
+            src_after: path,
+            moves: &moves,
+            before: &before,
+            after: &after,
+        })
+        .unwrap();
+        assert_eq!(rw.changed, 2, "{}", kind.id);
+        assert_eq!(read(&rw.text), ["[[New]]", "[[New#H|a]]"], "{}", kind.id);
+        tested += 1;
+    }
+    assert!(tested >= 1);
+}
+
+#[test]
+fn relocate_names_no_file_format() {
+    // the dispatcher knows no suffix and no kind id: the registry says what rewrites a file
+    let source = include_str!("mod.rs");
+    let code = source.split("#[cfg(test)]").next().unwrap();
+    let mut words: Vec<String> = Vec::new();
+    for kind in crate::index::kinds::registry() {
+        words.push(format!("\"{}\"", kind.id));
+        words.extend(kind.matches.iter().map(|m| format!("\"{m}\"")));
+    }
+    for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+        for w in &words {
+            assert!(
+                !line.contains(w.as_str()),
+                "relocate/mod.rs names {w}: {line}"
+            );
+        }
+    }
+}
