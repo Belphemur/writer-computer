@@ -741,6 +741,57 @@ fn a_chat_note_whose_front_matter_leaves_no_room_is_refused() {
 }
 
 #[test]
+fn bound_note_drops_the_session_list_before_the_newest_messages() {
+    let mut t = note(ID, None, "Big", 1);
+    for i in 0..10 {
+        t.push_str(&format!(
+            "\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"s{i}\",\"at\":{i}}} -->\n\nmessage-{i} {}\n",
+            "x".repeat(200)
+        ));
+    }
+    let list = format!(
+        r#"<!-- writer:session-changes {{"files":[{{"path":"{}","status":"modified","added":1,"removed":0}}]}} -->"#,
+        "a".repeat(4000)
+    );
+    let before_first_message = t.find("\n## user").unwrap();
+    t.insert_str(before_first_message, &format!("\n{list}\n"));
+    let b = bound_note(&t, 2_000).unwrap();
+    assert!(b.len() <= 2_000, "{} bytes", b.len());
+    let (_, body) = parse_note(&b).unwrap();
+    assert!(body.trimmed > 0, "the trimmed count is recorded");
+    assert_eq!(body.turns.last().unwrap().id, "s9", "newest kept");
+    assert!(!b.contains("message-0"), "oldest dropped");
+    assert!(
+        !b.contains("session-changes"),
+        "the list is dropped to make room"
+    );
+    assert!(b.starts_with("---\nwriter-chat-id:"));
+}
+
+#[test]
+fn bound_note_cuts_from_the_front_of_the_body_when_the_front_matter_is_near_the_max() {
+    let mut t = note(ID, None, "Cap", 1);
+    t.push_str(&format!(
+        "\n## user · 2026-11-17 09:12\nOLDEST {}\n",
+        "o".repeat(200)
+    ));
+    t.push_str(&format!(
+        "\n## user · 2026-11-17 09:12\n{} NEWEST-END\n",
+        "n".repeat(200)
+    ));
+    let body_start = crate::index::frontmatter::split(&t).body_start;
+    let max = body_start + TRUNCATED_TAIL_LEN + 40;
+    let b = bound_note(&t, max).unwrap();
+    assert!(b.len() <= max, "{} bytes > {max}", b.len());
+    assert!(b.starts_with("---\nwriter-chat-id:"), "front matter intact");
+    assert!(b.contains("NEWEST-END"), "newest tail kept");
+    assert!(!b.contains("OLDEST"), "oldest dropped");
+    assert!(parse_note(&b).is_ok());
+}
+
+const TRUNCATED_TAIL_LEN: usize = "\n\n<!-- writer:truncated -->\n".len();
+
+#[test]
 fn bound_note_keeps_the_session_changes_list_it_trims_around() {
     let list = r#"<!-- writer:session-changes {"files":[{"path":"a.md","status":"modified","added":1,"removed":0}]} -->"#;
     let mut t = big_note(700);

@@ -432,6 +432,9 @@ fn property_name(e: &Expr) -> Option<String> {
             {
                 args.first().and_then(property_name)
             }
+            // Predicate methods test a value instead of reading it (`created_at.isType("date")`
+            // is true for any stamped instant), so their result does not pin the property's value.
+            Expr::Member(_, m) if matches!(m.as_str(), "isType" | "isTruthy" | "isEmpty") => None,
             Expr::Member(recv, _) => property_name(recv),
             _ => None,
         },
@@ -483,7 +486,7 @@ pub fn equality_properties(filters: &[&Filter]) -> Vec<String> {
     for ast in conjunct_exprs(filters) {
         if let Expr::Binary(op, l, r) = &ast {
             if compare_op(*op) == Some(CompareOp::Eq) {
-                if let Some(p) = property_name(l).or_else(|| property_name(r)) {
+                for p in [property_name(l), property_name(r)].into_iter().flatten() {
                     if !out.contains(&p) {
                         out.push(p);
                     }

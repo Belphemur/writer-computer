@@ -1050,8 +1050,40 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
     // Keep the longest suffix of whole sections that fits with the marker.
     let reserve = head.len() + 80 + session.len();
     if reserve > max {
-        // the trimmed marker does not fit beside the front matter; cut the body instead
-        return Ok(cut_at_boundary(text, max));
+        // The front matter and the changed-notes list leave no room for the marker. Drop the
+        // list (the marker records the dropped count), still keep the newest whole sections and
+        // cut only the oldest or the tail of the newest, never the front matter or newest start.
+        let marker =
+            |dropped: u32| format!("\n<!-- writer:trimmed {{\"messages\":{dropped}}} -->\n");
+        let prefix_len =
+            |dropped: u32| head.len() + usize::from(!head.ends_with('\n')) + marker(dropped).len();
+        let mut keep_from = starts.len() - 1;
+        let mut size = text.len() - starts[keep_from];
+        while keep_from > 0 {
+            let candidate = size + (starts[keep_from] - starts[keep_from - 1]);
+            if prefix_len((keep_from - 1) as u32 + already) + candidate > max {
+                break;
+            }
+            keep_from -= 1;
+            size = candidate;
+        }
+        let dropped = keep_from as u32 + already;
+        let mut out = String::with_capacity(prefix_len(dropped) + size);
+        out.push_str(head);
+        if !head.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&marker(dropped));
+        out.push_str(&text[starts[keep_from]..]);
+        if out.len() <= max {
+            return Ok(out);
+        }
+        // The newest section alone is over the room left by the front matter and the marker, or
+        // the marker itself does not fit: cut from the front of the body, keeping the newest text.
+        if prefix_len(dropped) + TRUNCATED_TAIL.len() <= max {
+            return Ok(cut_at_boundary(&out, max));
+        }
+        return Ok(cut_body_front(text, body_start, head, max));
     }
     let mut keep_from = starts.len() - 1;
     let mut size = text.len() - starts[keep_from];
@@ -1088,6 +1120,18 @@ fn cut_at_boundary(text: &str, max: usize) -> String {
         cut -= 1;
     }
     format!("{}{TRUNCATED_TAIL}", &text[..cut])
+}
+
+/// Cut `text` from the front of its body, keeping `head` (the front matter) and the newest tail
+/// that fits with the truncation marker. The caller has checked that `head` and
+/// [`TRUNCATED_TAIL`] fit `max`.
+fn cut_body_front(text: &str, body_start: usize, head: &str, max: usize) -> String {
+    let tail_budget = max.saturating_sub(head.len() + TRUNCATED_TAIL.len());
+    let mut start = text.len().saturating_sub(tail_budget).max(body_start);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{}{}{TRUNCATED_TAIL}", head, &text[start..])
 }
 
 fn target_path(

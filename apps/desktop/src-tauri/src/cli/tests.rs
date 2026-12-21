@@ -1770,6 +1770,8 @@ fn base_create_refuses_an_equality_filter_on_a_kept_timestamp_key() {
             "Inline",
             "file.inFolder(\"Inbox\") && updated_at == \"2026-01-01T00:00:00Z\"",
         ),
+        ("EqualRight", "title == updated_at"),
+        ("EqualLeft", "updated_at == title"),
         ("WrappedDate", "date(created_at) == date(\"2026-01-01\")"),
         (
             "WrappedMethod",
@@ -1779,6 +1781,7 @@ fn base_create_refuses_an_equality_filter_on_a_kept_timestamp_key() {
             "WrappedFile",
             "file.properties.updated_at == \"2026-01-01T00:00:00Z\"",
         ),
+        ("MethodReadsValue", "created_at.toString() == \"x\""),
     ] {
         let base =
             format!("filters:\n  and:\n    - {filter}\nviews:\n  - type: table\n    name: T\n");
@@ -1789,6 +1792,13 @@ fn base_create_refuses_an_equality_filter_on_a_kept_timestamp_key() {
     }
     assert!(!t.exists("Inbox/Denied.md"));
     assert!(!t.exists("Denied.md"));
+    // A type predicate reads the stamp's type, not its instant: the created date satisfies it.
+    t.write(
+        "Typed.base",
+        "filters:\n  and:\n    - created_at.isType(\"date\") == true\nviews:\n  - type: table\n    name: T\n",
+    );
+    t.ok(&["base:create", "file=Typed", "name=TypedNote"]);
+    assert!(t.exists("TypedNote.md"));
     // the switch off and an ineligible note keep today's behavior
     t.write(".writer/config", "workspace.note-timestamps = false\n");
     t.ok(&["base:create", "file=Inbox", "name=Allowed"]);
