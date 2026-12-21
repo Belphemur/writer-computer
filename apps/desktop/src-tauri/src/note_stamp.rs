@@ -988,6 +988,28 @@ mod tests {
     }
 
     #[test]
+    fn created_at_keeps_a_keep_chomped_scalar_with_no_trailing_blank_line() {
+        let old = "---\ncreated_at: |+\n  la\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";
+        let old_value = value_of(old, CREATED_AT).unwrap();
+        assert_eq!(old_value, "la\n");
+        // the replacement adds a blank line after the entry: it must not extend the restored
+        // scalar, or the read-back rejects and the edit survives without updated_at advancing
+        let changed = "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-10T09:00:00Z\n---\nMore\n";
+        let out = stamp_at(Some(old), changed);
+        assert_eq!(
+            value_of(&out, CREATED_AT).as_deref(),
+            Some(old_value.as_str()),
+            "{out:?}"
+        );
+        assert_eq!(
+            value_of(&out, UPDATED_AT).as_deref(),
+            Some(NOW_TEXT),
+            "{out:?}"
+        );
+        assert!(out.contains("More"), "{out:?}");
+    }
+
+    #[test]
     fn created_at_keeps_multiline_flow_crlf_and_refuses_broken_old_layouts() {
         // multiline list and map values are restored whole
         let old = "---\ncreated_at:\n  - 2026-12-01\n  - 2026-12-02\nupdated_at: 2026-12-10T09:00:00Z\n---\nBody\n";

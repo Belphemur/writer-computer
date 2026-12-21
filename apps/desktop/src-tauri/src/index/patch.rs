@@ -1336,8 +1336,11 @@ pub(crate) fn put_raw_entry(text: &str, name: &str, entry: &str) -> Result<Strin
                 ));
             }
             // The restored entry carries its own trailing blank lines (a keep-chomped scalar's
-            // value): drop the blank lines the replacement had there so they are not doubled.
-            if lines.last().is_some_and(String::is_empty) {
+            // value): drop the blank lines the replacement had there so they are not doubled
+            // or gained. A keep-chomped scalar absorbs any blank line that follows it in the
+            // replacement, even when the restored entry itself has none.
+            let keep_chomped = opens_keep_chomped_scalar(first, name);
+            if keep_chomped || lines.last().is_some_and(|l| l.trim().is_empty()) {
                 let next = keys.get(*idx + 1).map_or(usize::MAX, |k| k.1);
                 let limit = next.min(starts.len() - 1);
                 while range.end < limit
@@ -1759,5 +1762,36 @@ mod tests {
         assert_eq!(names, ["b", "a"]);
         assert!(read_properties("no fm").unwrap().is_empty());
         assert!(read_properties("---\nk: [oops\n---\n").is_err());
+    }
+
+    #[test]
+    fn raw_keep_chomped_entry_consumes_replacement_blank_lines() {
+        let old = "---\ncreated_at: |+\n  la\nupdated_at: 2026-12-01\n---\nBody\n";
+        let raw = raw_entry(old, "created_at").unwrap().unwrap();
+        assert_eq!(raw, "created_at: |+\n  la");
+        // the replacement adds a blank line the old entry did not have: it is consumed, not
+        // absorbed into the restored scalar's value
+        let replacement = "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-01\n---\nMore\n";
+        let out = put_raw_entry(replacement, "created_at", &raw).unwrap();
+        assert_eq!(
+            out,
+            "---\ncreated_at: |+\n  la\nupdated_at: 2026-12-01\n---\nMore\n"
+        );
+        // a whitespace-only trailing line in the entry still consumes the replacement's blanks
+        let spaced = format!("{raw}\n ");
+        let out = put_raw_entry(replacement, "created_at", &spaced).unwrap();
+        assert_eq!(
+            out,
+            "---\ncreated_at: |+\n  la\n \nupdated_at: 2026-12-01\n---\nMore\n"
+        );
+        // an entry with its own trailing blank keeps it and drops the replacement's
+        let old = "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-01\n---\nBody\n";
+        let raw = raw_entry(old, "created_at").unwrap().unwrap();
+        assert_eq!(raw, "created_at: |+\n  la\n");
+        let out = put_raw_entry(replacement, "created_at", &raw).unwrap();
+        assert_eq!(
+            out,
+            "---\ncreated_at: |+\n  la\n\nupdated_at: 2026-12-01\n---\nMore\n"
+        );
     }
 }
