@@ -115,6 +115,7 @@ mod tests {
             index_as: IndexAs::Full,
             text: TextSource::Stored,
             extract: None,
+            links: None,
         }
     }
 

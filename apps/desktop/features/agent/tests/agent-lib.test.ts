@@ -342,7 +342,7 @@ describe("settings", () => {
     expect(
       agentSettingsFrom({
         "agent.permission-mode": "plan",
-        "agent.allowed-tools": "Bash(ls)\n\nRead",
+        "agent.allowed-tools": ["Bash(ls)", "  ", "Read"],
       }),
     ).toMatchObject({ permissionMode: "plan", allowedTools: ["Bash(ls)", "Read"] });
     expect(agentSettingsFrom({ "agent.permission-mode": "bypassPermissions" }).permissionMode).toBe(

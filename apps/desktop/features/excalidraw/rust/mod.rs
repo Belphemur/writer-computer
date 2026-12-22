@@ -23,6 +23,7 @@ mod excalidraw_md;
 mod extract;
 mod ipc;
 mod layout;
+mod link_rewrite;
 mod lint;
 mod lz;
 mod previews;

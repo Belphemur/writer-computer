@@ -26,6 +26,8 @@ const call = agentCommand as unknown as (c: string, a?: object) => Promise<unkno
 const settings = {} as AgentSettings;
 const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
   agent_detect_binary: { binaryOverride: null },
+  agent_list_models: { backend: null },
+  agent_known_models: { backend: null },
   agent_start: {
     chatId: "c",
     projectPath: null,

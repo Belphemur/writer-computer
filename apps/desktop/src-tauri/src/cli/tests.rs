@@ -2146,6 +2146,40 @@ fn rename_dry_run_and_opt_out_write_nothing_to_links() {
 }
 
 #[test]
+fn a_rename_lists_and_rewrites_the_links_inside_drawings() {
+    let t = linky_vault();
+    let drawing = r#"{"type":"excalidraw","version":2,"elements":[{"id":"a","type":"rectangle","version":1,"link":"[[Old Name]]"}],"appState":{},"files":{}}"#;
+    t.write("Arch.excalidraw", drawing);
+    let out = t.ok(&["move", "file=Old Name", "name=New", "dry-run"]);
+    assert!(out.contains("  Arch.excalidraw (1 link)"), "{out}");
+    assert_eq!(
+        t.read("Arch.excalidraw"),
+        drawing,
+        "a dry run writes nothing"
+    );
+    let json = t.ok(&[
+        "move",
+        "file=Old Name",
+        "name=New",
+        "dry-run",
+        "format=json",
+    ]);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(v["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["path"] == "Arch.excalidraw" && e["links"] == 1));
+    t.ok(&["move", "file=Old Name", "name=New"]);
+    assert_eq!(
+        t.read("Arch.excalidraw"),
+        drawing
+            .replace("[[Old Name]]", "[[New]]")
+            .replace("\"version\":1", "\"version\":2")
+    );
+}
+
+#[test]
 fn rename_validates_names_and_never_overwrites() {
     let t = linky_vault();
     for bad in [

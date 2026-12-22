@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { type PropertyRow } from "@/lib/frontmatter-properties";
 import { isWikiLink } from "@/lib/wiki-links";
 import { linkHandlers } from "@/lib/link-activation";
@@ -9,8 +9,10 @@ import { RelationshipsField } from "./relationships-field";
 import { UrlField } from "./url-field";
 import { isUrlRow } from "@/lib/url-property";
 import { isOwnedRow } from "@/lib/note-timestamps";
-import { formatStoredDate } from "@/lib/stored-date";
+import { blurEndsEdit } from "@/lib/edit-blur";
+import { formatStoredDate, parseStoredDate, storedToInputValue } from "@/lib/stored-date";
 import { useDateFormat } from "@/hooks/use-date-format";
+import { useStampTooltip } from "./use-stamp-tooltip";
 import { PropertyEnumSelect } from "./enum-select";
 import type { SearchResult } from "@/types/fs";
 import type { PropertyType } from "@/lib/property-types";
@@ -47,8 +49,12 @@ export interface PropertyActions {
   removeUrl: (row: PropertyRow, index: number) => boolean;
 }
 
-/** Enter commits, Escape reverts, and neither reaches the editor's key handlers. */
-function commitKeys(commit: (el: HTMLInputElement) => void) {
+/** Enter commits, Escape reverts (`revert` undoes what the field wrote before Escape: the one
+ *  that writes on every change), and neither reaches the editor's key handlers. */
+function commitKeys(
+  commit: (el: HTMLInputElement) => void,
+  revert?: (el: HTMLInputElement) => void,
+) {
   return (e: KeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation();
     if (e.key === "Enter") {
@@ -58,6 +64,7 @@ function commitKeys(commit: (el: HTMLInputElement) => void) {
     } else if (e.key === "Escape") {
       e.preventDefault();
       e.currentTarget.value = e.currentTarget.defaultValue;
+      revert?.(e.currentTarget);
       e.currentTarget.blur();
     }
   };
@@ -80,7 +87,8 @@ function TextField({
   actions,
   type = "text",
   step,
-}: FieldProps & { type?: string; step?: number }) {
+  onEnd,
+}: FieldProps & { type?: string; step?: number; onEnd?: () => void }) {
   const stored = row.value === null ? "" : String(row.value);
   const commit = (el: HTMLInputElement) => {
     if (el.value === el.defaultValue) return;
@@ -102,6 +110,7 @@ function TextField({
     <>
       <input
         key={stored}
+        ref={onEnd ? focusOnMount : undefined}
         type={type}
         step={step}
         aria-label={`${rowLabel(row, actions)} value`}
@@ -109,7 +118,10 @@ function TextField({
         placeholder="empty"
         spellCheck={false}
         onInput={type === "text" ? suggest.onInput : undefined}
-        onBlur={(e) => commit(e.currentTarget)}
+        onBlur={(e) => {
+          commit(e.currentTarget);
+          if (onEnd && blurEndsEdit(document)) onEnd();
+        }}
         onKeyDown={(e) => !suggest.onKeyDown(e) && keys(e)}
         className={`${FIELD} ${row.placeholder ? "font-mono" : ""}`}
       />
@@ -118,25 +130,152 @@ function TextField({
   );
 }
 
-function DateField({ row, actions, time }: FieldProps & { time: boolean }) {
-  const stored = String(row.value ?? "");
-  const spaced = / /.test(stored);
-  const seconds = /:\d{2}:\d{2}$/.test(stored);
-  const shown = time ? stored.replace(" ", "T") : stored;
+/** A stored date at rest: its text in the display format setting (`formatStoredDate`, as every
+ *  other surface shows it), and its editor once it is clicked (Enter or Space on the text button
+ *  too; `startEditing` for a popover that opens it at once). `editor` gets `end`, which returns
+ *  the field to its text; after Enter or Escape the text button takes focus back, after a click
+ *  elsewhere it does not. */
+function StoredDateField({
+  row,
+  actions,
+  startEditing = false,
+  editor,
+}: FieldProps & { startEditing?: boolean; editor: (end: () => void) => ReactNode }) {
+  const [editing, setEditing] = useState(startEditing);
+  const format = useDateFormat();
+  const button = useRef<HTMLButtonElement>(null);
+  const byKey = useRef(false);
+  useEffect(() => {
+    if (!editing && byKey.current) {
+      byKey.current = false;
+      button.current?.focus();
+    }
+  }, [editing]);
+  if (editing) {
+    return (
+      // `contents`: no box of its own, it only sees the key before the editor's handlers do
+      <span
+        className="contents"
+        onKeyDownCapture={(e) => {
+          if (e.key === "Enter" || e.key === "Escape") byKey.current = true;
+        }}
+      >
+        {editor(() => {
+          if (startEditing) byKey.current = false;
+          else setEditing(false);
+        })}
+      </span>
+    );
+  }
+  const shown = formatStoredDate(String(row.value ?? ""), format);
+  return (
+    <button
+      ref={button}
+      type="button"
+      aria-label={`Edit ${rowLabel(row, actions)}: ${shown}`}
+      onClick={() => setEditing(true)}
+      className="min-w-0 truncate rounded px-1 -mx-1 text-left text-[13px] leading-[1.4] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-border)]"
+    >
+      {shown}
+    </button>
+  );
+}
+
+/** Focus a date input as it mounts and open its picker in the same click (the click that mounts
+ *  it still has the user activation `showPicker` needs; a refusal leaves the focused input). */
+function openDateInput(el: HTMLInputElement | null) {
+  if (!el) return;
+  el.focus();
+  try {
+    el.showPicker?.();
+  } catch {
+    // no user activation (keyboard route, a popover opened a moment ago): the input is focused
+  }
+}
+
+/** The native control of a `date` / `datetime` row. It writes on every change (the same stored
+ *  text as before: the space and the seconds the value had are kept); Escape puts back the text
+ *  the row held when the edit began, Enter ends it. */
+function DateEditor({
+  row,
+  actions,
+  time,
+  startEditing,
+  end,
+}: FieldProps & { time: boolean; startEditing: boolean; end: () => void }) {
+  const entry = useRef(String(row.value ?? "")).current; // the stored text held on entry
+  const written = useRef<string | null>(null); // the text this editor last wrote, still the row's
+  const spaced = / /.test(entry);
+  const seconds = /:\d{2}:\d{2}$/.test(entry);
+  const keys = commitKeys(
+    () => {},
+    () => {
+      // only a value this editor wrote is put back: a change from outside (a reload) is kept
+      if (written.current !== null && String(row.value ?? "") === written.current)
+        actions.setValue(row.key, entry);
+    },
+  );
   return (
     <input
-      key={stored}
+      ref={openDateInput}
       type={time ? "datetime-local" : "date"}
       step={time && seconds ? 1 : undefined}
       aria-label={`${rowLabel(row, actions)} value`}
-      defaultValue={shown}
+      defaultValue={
+        storedToInputValue(entry, time ? "datetime" : "date", undefined, { seconds }) ?? ""
+      }
       onChange={(e) => {
         const v = e.currentTarget.value;
         if (v === "") return;
-        actions.setValue(row.key, time && spaced ? v.replace("T", " ") : v);
+        written.current = time && spaced ? v.replace("T", " ") : v;
+        actions.setValue(row.key, written.current);
       }}
-      onKeyDown={(e) => e.stopPropagation()}
+      onBlur={() => {
+        if (blurEndsEdit(document)) end();
+      }}
+      onKeyDown={(e) => {
+        // a popover owns Enter (the chip closes it); the field's own Enter ends the edit
+        if (startEditing && e.key === "Enter") e.stopPropagation();
+        else keys(e);
+      }}
       className={`${FIELD} flex-none`}
+    />
+  );
+}
+
+/** A date or datetime row. */
+function DateField({
+  row,
+  actions,
+  time,
+  startEditing = false,
+}: FieldProps & { time: boolean; startEditing?: boolean }) {
+  return (
+    <StoredDateField
+      row={row}
+      actions={actions}
+      startEditing={startEditing}
+      editor={(end) => (
+        <DateEditor row={row} actions={actions} time={time} startEditing={startEditing} end={end} />
+      )}
+    />
+  );
+}
+
+/** A text row that holds a stored date the date control cannot hold unchanged (a `Z` or an
+ *  offset, a fraction): the same text at rest, and the plain text field on click, so nothing of
+ *  the stored zone is lost. */
+function DateTextField({
+  row,
+  actions,
+  startEditing = false,
+}: FieldProps & { startEditing?: boolean }) {
+  return (
+    <StoredDateField
+      row={row}
+      actions={actions}
+      startEditing={startEditing}
+      editor={(end) => <TextField row={row} actions={actions} onEnd={end} />}
     />
   );
 }
@@ -227,6 +366,9 @@ function ChipsField({ row, actions, after }: FieldProps & { after?: ReactNode })
   const input = useRef<HTMLInputElement>(null);
   const suggest = useWikiSuggest();
   const tagString = row.kind === "tagString";
+  const format = useDateFormat();
+  // a list item that is a stored date shows in the display format (a tag is a name, never one)
+  const itemText = (item: string) => (row.kind === "list" ? formatStoredDate(item, format) : item);
   const add = (el: HTMLInputElement) => {
     const raw = el.value.trim();
     if (raw === "") return;
@@ -249,7 +391,7 @@ function ChipsField({ row, actions, after }: FieldProps & { after?: ReactNode })
           {isWikiLink(item) ? (
             <WikiLinkButton value={item} />
           ) : (
-            <span className="min-w-0 break-words">{item}</span>
+            <span className="min-w-0 break-words">{itemText(item)}</span>
           )}
           <ChipRemove label={item} onRemove={() => remove(i)} />
         </span>
@@ -412,8 +554,17 @@ export function PropertyValue({
   actions,
   type,
   afterChips,
-}: FieldProps & { type?: PropertyType; afterChips?: ReactNode }) {
-  const field = <PropertyField row={row} actions={actions} type={type} afterChips={afterChips} />;
+  startEditing,
+}: FieldProps & { type?: PropertyType; afterChips?: ReactNode; startEditing?: boolean }) {
+  const field = (
+    <PropertyField
+      row={row}
+      actions={actions}
+      type={type}
+      afterChips={afterChips}
+      startEditing={startEditing}
+    />
+  );
   // A chips row places `afterChips` among its own chips; any other value (`tags:` empty, a text
   // or a number) shows them after it.
   const chipsRow =
@@ -430,17 +581,25 @@ export function PropertyValue({
   );
 }
 
-/** `created_at` and `updated_at`: Writer's own UTC instants, shown in local time with no editor
- *  (the stored text is the tooltip). */
+/** `created_at` and `updated_at`: Writer's own UTC instants, shown in local time in the date
+ *  format setting with no editor. Hover or keyboard focus shows the full local time with seconds
+ *  (the stored text under it, `useStampTooltip`), anchored on the text itself; a screen reader
+ *  reads the same full value after the short one. */
 function StampField({ row }: { row: PropertyRow }) {
   const stored = String(row.value);
   const format = useDateFormat();
+  const { full, triggerProps, tooltip } = useStampTooltip(stored);
   return (
-    <span
-      title={stored}
-      className="min-w-0 flex-1 truncate text-[13px] leading-[1.4] text-[var(--text-primary)]"
-    >
-      {formatStoredDate(stored, format)}
+    <span className="min-w-0 flex-1">
+      <span
+        {...triggerProps}
+        tabIndex={0}
+        className="inline-block max-w-full truncate rounded align-top text-[13px] leading-[1.4] text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-border)]"
+      >
+        {formatStoredDate(stored, format)}
+        <span className="sr-only">, {full}</span>
+      </span>
+      {tooltip}
     </span>
   );
 }
@@ -450,7 +609,8 @@ function PropertyField({
   actions,
   type,
   afterChips,
-}: FieldProps & { type?: PropertyType; afterChips?: ReactNode }) {
+  startEditing,
+}: FieldProps & { type?: PropertyType; afterChips?: ReactNode; startEditing?: boolean }) {
   if (actions.path.length === 0 && isOwnedRow(row, actions.keepsStamps)) {
     return <StampField row={row} />;
   }
@@ -472,9 +632,9 @@ function PropertyField({
     case "checkbox":
       return <CheckboxField row={row} actions={actions} />;
     case "date":
-      return <DateField row={row} actions={actions} time={false} />;
+      return <DateField row={row} actions={actions} time={false} startEditing={startEditing} />;
     case "datetime":
-      return <DateField row={row} actions={actions} time />;
+      return <DateField row={row} actions={actions} time startEditing={startEditing} />;
     case "link":
     case "url":
       return <LinkField row={row} actions={actions} />;
@@ -495,6 +655,11 @@ function PropertyField({
         <ReadOnlyField row={row} />
       );
     case "text":
+      return typeof row.value === "string" && parseStoredDate(row.value) !== null ? (
+        <DateTextField row={row} actions={actions} startEditing={startEditing} />
+      ) : (
+        <TextField row={row} actions={actions} />
+      );
     case "empty":
       return <TextField row={row} actions={actions} />;
     default:

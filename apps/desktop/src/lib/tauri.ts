@@ -77,6 +77,8 @@ export interface RelocateResult {
   links: number;
   files: number;
   skipped: number;
+  /** Files holding links to what moved that could not be read: left as they are, links not updated. */
+  unreadable: number;
   /** False when the index was still building: the file moved but links were not updated. */
   linksUpdated: boolean;
 }

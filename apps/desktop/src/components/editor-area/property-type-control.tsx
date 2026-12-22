@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Tick02Icon } from "@hugeicons/core-free-icons";
 import { menuTypes, MISMATCH_ICON, PROPERTY_TYPES, type PropertyType } from "@/lib/property-types";
+import type { IconSvgElement } from "@hugeicons/react";
 import { AnchoredPopover } from "./anchored-popover";
 
 interface TypeMenuProps {
@@ -74,6 +75,14 @@ export function PropertyTypeMenu({ current, anchorRef, onPick, onClose }: TypeMe
   );
 }
 
+/** The box of a row's type icon, the control and the mark alike. */
+const TYPE_BOX = "flex h-5 w-5 shrink-0 items-center justify-center self-center";
+
+/** The icon of a property type at the start of a row (one size and stroke for both users). */
+function TypeGlyph({ icon }: { icon: IconSvgElement }) {
+  return <HugeiconsIcon icon={icon} size={14} color="currentColor" strokeWidth={1.75} />;
+}
+
 interface TypeControlProps {
   name: string;
   type: PropertyType;
@@ -117,16 +126,11 @@ export function PropertyTypeControl({
         data-mismatch={fits ? undefined : ""}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => setOpen((o) => !o)}
-        className={`flex h-5 w-5 shrink-0 items-center justify-center self-center rounded transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-border)] ${
+        className={`${TYPE_BOX} rounded transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-border)] ${
           fits ? "text-[var(--text-icon-muted)]" : "text-[var(--warning)]"
         }`}
       >
-        <HugeiconsIcon
-          icon={fits ? def.icon : MISMATCH_ICON}
-          size={14}
-          color="currentColor"
-          strokeWidth={1.75}
-        />
+        <TypeGlyph icon={fits ? def.icon : MISMATCH_ICON} />
       </button>
       {open && (
         <PropertyTypeMenu
@@ -140,5 +144,21 @@ export function PropertyTypeControl({
         />
       )}
     </>
+  );
+}
+
+/** The type icon of a row Writer owns (`created_at`, `updated_at`): the datetime icon of the one
+ *  registry, as a mark with no menu (the type is not the user's to change). */
+export function OwnedTypeMark({ name }: { name: string }) {
+  const def = PROPERTY_TYPES.datetime;
+  return (
+    <span
+      role="img"
+      aria-label={`${name}: ${def.label}`}
+      data-type="datetime"
+      className={`${TYPE_BOX} text-[var(--text-icon-muted)]`}
+    >
+      <TypeGlyph icon={def.icon} />
+    </span>
   );
 }

@@ -629,13 +629,17 @@ function refusedModelFrom(events: readonly AgentEvent[]): { using: string | null
 
 /** Does a batch confirm the chat's pending model? The CLI refusing it settles it too; otherwise a
  *  `session-started` or turn `usage` naming a model that matches the choice does. */
-function confirmsModel(events: readonly AgentEvent[], choice: ChatModelChoice | undefined) {
+function confirmsModel(
+  events: readonly AgentEvent[],
+  choice: ChatModelChoice | undefined,
+  backendId: string,
+) {
   return events.some(
     (e) =>
       e.type === "model-refused" ||
       ((e.type === "session-started" || e.type === "usage") &&
         !!e.model &&
-        reportedMatches(choice?.model ?? null, e.model)),
+        reportedMatches(choice?.model ?? null, e.model, backendId)),
   );
 }
 
@@ -2129,7 +2133,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
             // a process that ended can no longer confirm the pick: the next one starts with it
             s.modelPending[chatId] &&
             (events.some((e) => e.type === "session-ended") ||
-              confirmsModel(events, s.chatModels[chatId]))
+              confirmsModel(events, s.chatModels[chatId], chat.backendId))
               ? omitKey(s.modelPending, chatId)
               : s.modelPending,
           chatModels: refused

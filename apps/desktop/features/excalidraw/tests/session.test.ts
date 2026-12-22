@@ -279,6 +279,19 @@ describe("reloading a change from outside", () => {
     expect(t.save).toHaveBeenCalled();
   });
 
+  it("takes the link a rename rewrote on disk and does not save the old one back", async () => {
+    // the rename (`link_rewrite.rs`) rewrites the link and moves the element's version on
+    const t = await opened([el("a", 3, { link: "[[Old]]" })]);
+    t.setDisk([el("a", 4, { link: "[[New]]" })]);
+    await t.session.reload();
+    t.advance(1000);
+    expect(t.canvas.elements.find((e) => e.id === "a")!.link).toBe("[[New]]");
+    // what is on the canvas is what is on disk: nothing to save, so nothing writes the old link
+    expect(t.session.hasUnsavedChanges).toBe(false);
+    await t.session.flush();
+    expect(t.save).not.toHaveBeenCalled();
+  });
+
   it("ignores the echo of its own write", async () => {
     const t = await opened([el("a")]);
     t.session.handleChange([el("a"), el("b")], { viewBackgroundColor: "#ffffff" }, {});

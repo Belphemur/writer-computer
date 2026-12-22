@@ -14,6 +14,8 @@
 //! it to decide what to extract.
 
 use crate::code_files::Policy;
+use crate::index::link_rewrite::{LinkRewrite, Referrers};
+use crate::relocate::linkfix;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -159,7 +161,13 @@ pub struct FileKind {
     pub index_as: IndexAs,
     pub text: TextSource,
     pub extract: Option<Extract>,
+    /// How a rename rewrites the links in a file of this kind (`None`: the kind's files are never
+    /// rewritten). Used whether the kind's feature is on or off, like the kind's suffixes.
+    pub links: Option<LinkRewrite>,
 }
+
+/// The id of the note kind.
+pub const NOTE: &str = "note";
 
 /// The id of the agent chat note kind.
 pub const CHAT: &str = "chat";
@@ -174,7 +182,7 @@ const CHAT_TEXT_KEYS: [&str; 2] = [
 /// The kinds core owns. Notes are parsed by the note parser, not an extractor.
 static CORE_KINDS: [FileKind; 3] = [
     FileKind {
-        id: "note",
+        id: NOTE,
         label: "Notes",
         icon: "File02Icon",
         matches: &[".md"],
@@ -186,6 +194,7 @@ static CORE_KINDS: [FileKind; 3] = [
         index_as: IndexAs::Full,
         text: TextSource::Disk,
         extract: None,
+        links: Some(linkfix::NOTE_LINKS),
     },
     FileKind {
         id: "image",
@@ -202,6 +211,7 @@ static CORE_KINDS: [FileKind; 3] = [
         index_as: IndexAs::Full,
         text: TextSource::None,
         extract: None,
+        links: None,
     },
     // An agent chat note (ADR 2026-12-01): owned by a path rule (`code_files::rel_is_chat_note`),
     // never by a suffix, so `matches` is empty and only [`kind_of_path`] returns it. It is indexed
@@ -225,6 +235,9 @@ static CORE_KINDS: [FileKind; 3] = [
         },
         text: TextSource::Disk,
         extract: None,
+        // a chat note is a note to the rename: its links are rewritten like any note's, by the
+        // note kind's entry (a `.md` suffix, see [`link_kind_of`])
+        links: None,
     },
 ];
 
@@ -288,24 +301,28 @@ fn has_suffix(lower: &str, suffix: &str) -> bool {
 /// comes after every suffix match. A kind whose gate is closed falls through to the next, so a
 /// drawing note is a plain note while the drawing feature is off.
 pub fn kind_of(policy: &Policy, name: &str) -> Option<&'static FileKind> {
+    if let Some(kind) = longest_suffix_kind(name, |k| gate_open(policy, &k.listed_by)) {
+        return Some(kind);
+    }
+    registry().iter().copied().find(|k| {
+        gate_open(policy, &k.listed_by) && k.names.is_some_and(|r| r.matches(policy, name))
+    })
+}
+
+/// The kind with the longest fixed suffix `name` ends in, among the kinds `admit` accepts: the one
+/// rule of "which kind owns this file name", asked by [`kind_of`] (the kinds whose gate is open)
+/// and by [`link_kind_of`] (every kind).
+fn longest_suffix_kind(name: &str, admit: impl Fn(&FileKind) -> bool) -> Option<&'static FileKind> {
     let lower = name.to_lowercase();
     let mut best: Option<(usize, &'static FileKind)> = None;
-    for kind in registry() {
-        if !gate_open(policy, &kind.listed_by) {
-            continue;
-        }
+    for kind in registry().iter().copied().filter(|k| admit(k)) {
         for suffix in kind.matches {
             if has_suffix(&lower, suffix) && best.is_none_or(|(len, _)| suffix.len() > len) {
                 best = Some((suffix.len(), kind));
             }
         }
     }
-    if let Some((_, kind)) = best {
-        return Some(kind);
-    }
-    registry().iter().copied().find(|k| {
-        gate_open(policy, &k.listed_by) && k.names.is_some_and(|r| r.matches(policy, name))
-    })
+    best.map(|(_, kind)| kind)
 }
 
 /// The kind id stored in `files.kind` for `name`: the kind's id, or `""` when it is not listed.
@@ -325,6 +342,41 @@ pub fn kind_of_path(policy: &Policy, rel: &str) -> Option<&'static FileKind> {
         return Some(owner).filter(|k| gate_open(policy, &k.listed_by));
     }
     kind_of(policy, rel.rsplit('/').next().unwrap_or(rel))
+}
+
+/// The kind whose entry says how the links in the file at vault-relative `rel` are rewritten on a
+/// rename, with the entry. The kind is found by file name alone, the longest suffix across the whole
+/// registry, whatever the gates say: an entry is compiled-in data like a suffix, so a rename
+/// rewrites the same files with a kind's feature off as with it on (ADR 2026-12-21). A chat note
+/// is a `.md` file here: a note. `None`: nothing rewrites links in such a file.
+pub fn link_kind_of(rel: &str) -> Option<(&'static FileKind, LinkRewrite)> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    // a `.markdown` file is no listed kind but is a note to a rename, as it always was
+    let kind = longest_suffix_kind(name, |_| true)
+        .or_else(|| is_markdown_path(rel).then(|| by_id(NOTE)).flatten())?;
+    kind.links.map(|links| (kind, links))
+}
+
+/// Is the file at vault-relative `rel` a Markdown file (a note, a drawing note, a `.markdown`
+/// file): one whose name a link must be able to carry, so a rename validates it.
+pub fn is_markdown_path(rel: &str) -> bool {
+    crate::vault_ops::is_markdown_rel(rel)
+}
+
+/// Are the referrers of the kind found by scanning the names in the vault's files: the entry says
+/// so, or its files are not listed under `policy` (its feature is off), so the index holds none of
+/// their links.
+pub fn scans_by_name(policy: &Policy, kind: &FileKind) -> bool {
+    kind.links
+        .is_some_and(|l| l.referrers == Referrers::NameScan || !gate_open(policy, &kind.listed_by))
+}
+
+/// Does a kind with a link entry have files the index does not list under `policy`? Then the
+/// vault is walked for them (the index cannot name them).
+pub fn has_unlisted_link_kind(policy: &Policy) -> bool {
+    registry()
+        .iter()
+        .any(|k| k.links.is_some() && !gate_open(policy, &k.listed_by))
 }
 
 /// Is the file at vault-relative `rel` of a scoped kind (a chat note)? Whatever edits or lists
@@ -558,6 +610,42 @@ mod tests {
                 k.icon
             );
         }
+    }
+
+    #[test]
+    fn the_link_lookup_and_the_listing_lookup_are_one_rule() {
+        let open = Policy::default();
+        for name in [
+            "a.md",
+            "Sketch.excalidraw.md",
+            "Sketch.EXCALIDRAW.MD",
+            "Sketch.excalidraw",
+            "t.base",
+            "p.pdf",
+            "Dir/a.md",
+        ] {
+            let listed = kind_of(&open, name).filter(|k| k.links.is_some());
+            assert_eq!(
+                link_kind_of(name).map(|(k, _)| k.id),
+                listed.map(|k| k.id),
+                "{name}"
+            );
+        }
+        // the one fallback: a `.markdown` file is a note to a rename, though no kind lists it
+        assert_eq!(link_kind_of("x.markdown").map(|(k, _)| k.id), Some("note"));
+        assert!(
+            is_markdown_path("x.markdown")
+                && is_markdown_path("a.excalidraw.md")
+                && !is_markdown_path("t.base")
+        );
+        // a closed gate does not hide the entry
+        let mut off = Policy::default();
+        off.features_off.insert("excalidraw".into());
+        assert!(kind_of(&off, "S.excalidraw").is_none());
+        assert_eq!(
+            link_kind_of("S.excalidraw").map(|(k, _)| k.id),
+            Some("drawing")
+        );
     }
 
     #[test]
