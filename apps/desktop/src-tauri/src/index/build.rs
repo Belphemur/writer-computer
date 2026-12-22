@@ -331,12 +331,21 @@ fn process_file(
             note.fts.stored = text.stored;
             note.fts.body_skipped = false;
             // the links the file's own text already shows (a drawing note lists its element
-            // links under `## Element Links`) are not counted twice
+            // links under `## Element Links`) are not counted twice. Only the links the text
+            // showed are candidates; one pushed from the extractor is never matched again.
             let mut shown: Vec<bool> = vec![false; note.links.len()];
             for l in extracted_links(&out.links) {
-                let at = note.links.iter().enumerate().position(|(i, x)| {
-                    !shown[i] && !x.in_fm && x.link.raw == l.link.raw && x.link.kind == l.link.kind
-                });
+                let at = note
+                    .links
+                    .iter()
+                    .take(shown.len())
+                    .enumerate()
+                    .position(|(i, x)| {
+                        !shown[i]
+                            && !x.in_fm
+                            && x.link.raw == l.link.raw
+                            && x.link.kind == l.link.kind
+                    });
                 match at {
                     Some(i) => shown[i] = true,
                     None => note.links.push(l),
