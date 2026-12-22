@@ -462,7 +462,7 @@ fn delete_permanent_and_missing() {
 fn search_formats_regex_case_and_limit() {
     let t = T::new();
     assert_eq!(t.ok(&["search", "query=needle"]), "Projects/Beta.md\n");
-    assert_eq!(t.ok(&["search", "query=needle", "case"]), "");
+    assert_eq!(t.ok(&["search", "query=needle", "case"]), "No matches\n");
     assert_eq!(
         t.ok(&["search", "query=Needle", "case"]),
         "Projects/Beta.md\n"
@@ -476,7 +476,10 @@ fn search_formats_regex_case_and_limit() {
         t.ok(&["search", "query=beta", "limit=1"]),
         "Projects/Beta.md\n" // ranked: the file name matches
     );
-    assert_eq!(t.ok(&["search", "query=alpha", "path=Archive"]), "");
+    assert_eq!(
+        t.ok(&["search", "query=alpha", "path=Archive"]),
+        "No matches (path=Archive)\n"
+    );
     assert_eq!(
         t.ok(&["search", "query=needle", "format=json"]),
         "[\n  \"Projects/Beta.md\"\n]\n"
@@ -547,7 +550,36 @@ fn search_score_text_keeps_a_path_with_a_space_whole_and_no_hits_print_nothing()
         t.ok(&["search", "query=quokka", "score"]),
         "1.00 text My Note.md\n"
     );
-    assert_eq!(t.ok(&["search", "query=nothingmatches", "score"]), "");
+    assert_eq!(
+        t.ok(&["search", "query=nothingmatches", "score"]),
+        "No matches\n"
+    );
+    // JSON stays a valid empty result
+    assert_eq!(
+        t.ok(&["search", "query=nothingmatches", "format=json"]),
+        "[]\n"
+    );
+    // a no-hit message names the scope and the filters, so silence is never a failure
+    assert_eq!(
+        t.ok(&[
+            "search",
+            "query=tag:nope OR nothingmatches",
+            "path=Projects"
+        ]),
+        "No matches (path=Projects, tag:nope)\n"
+    );
+    // a negated filter keeps its minus in the message
+    assert_eq!(
+        t.ok(&["search", "query=nothingmatches -tag:nope"]),
+        "No matches (-tag:nope)\n"
+    );
+    // a zero-hit regex scan says so too, not nothing
+    assert!(t
+        .ok(&["search:context", "query=/^## (Zzz|Qqq)/"])
+        .starts_with("No matches"));
+    // a filter with only negated words is a filter query: listed, never scored as text
+    let scored = t.ok(&["search", "query=tag:work -nothingmatches", "score"]);
+    assert!(!scored.contains("text"), "{scored}");
 }
 
 #[test]
@@ -599,7 +631,7 @@ fn search_context_score_carries_the_files_relevance() {
     // a filters-only query has no lines, so nothing to score
     assert_eq!(
         t.ok(&["search:context", "query=path:Projects", "score"]),
-        ""
+        "No lines: the query has no words to find (filters and where= only select files); add a word, or use search to list the files\n"
     );
     // unchanged without the flag
     let j = json_of(&t, &["search:context", "query=task", "format=json"]);
@@ -646,13 +678,13 @@ fn search_score_denominator_is_the_best_hit_of_the_whole_query_not_of_a_page() {
 fn search_uses_the_full_text_index_with_its_query_language() {
     let t = T::new();
     // Ranked, whole words (no substring), prefix with `*`, phrases, exclusion, OR.
-    assert_eq!(t.ok(&["search", "query=needl"]), "");
+    assert_eq!(t.ok(&["search", "query=needl"]), "No matches\n");
     assert_eq!(t.ok(&["search", "query=needl*"]), "Projects/Beta.md\n");
     assert_eq!(
         t.ok(&["search", "query=\"\"beta body\"\""]),
         "Projects/Beta.md\n"
     );
-    assert_eq!(t.ok(&["search", "query=\"\"body beta\"\""]), "");
+    assert_eq!(t.ok(&["search", "query=\"\"body beta\"\""]), "No matches\n");
     assert_eq!(
         t.ok(&[
             "search",
@@ -678,9 +710,14 @@ fn search_uses_the_full_text_index_with_its_query_language() {
         t.ok(&["search:context", "query=needle", "format=json"]),
         "[\n  {\n    \"path\": \"Projects/Beta.md\",\n    \"line\": 6,\n    \"text\": \"beta body with the word Needle\"\n  }\n]\n"
     );
-    assert_eq!(t.ok(&["search:context", "query=needle", "case"]), "");
+    assert_eq!(
+        t.ok(&["search:context", "query=needle", "case"]),
+        "No matches\n"
+    );
     // A query of filters alone has no lines to show: nothing, without paging through the vault.
-    assert_eq!(t.ok(&["search:context", "query=tag:x"]), "");
+    assert!(t
+        .ok(&["search:context", "query=tag:x"])
+        .starts_with("No lines:"));
     assert!(!crate::index::has_text_terms("tag:x").unwrap());
     assert!(!crate::index::has_text_terms("-kind:pdf").unwrap());
     assert!(crate::index::has_text_terms("tag:x word").unwrap());
@@ -2288,7 +2325,7 @@ fn search_finds_a_note_by_its_title_override_and_prints_only_paths() {
     );
     // clearing the override removes it from search too
     t.ok(&["title", "file=Spec", "clear"]);
-    assert_eq!(t.ok(&["search", "query=Zephyrine"]), "");
+    assert_eq!(t.ok(&["search", "query=Zephyrine"]), "No matches\n");
 }
 
 #[test]
@@ -2906,4 +2943,208 @@ fn a_list_fact_is_computed_once_per_list() {
     ask();
     ask();
     assert_eq!(asked.get(), 4);
+}
+
+#[test]
+fn search_where_filters_on_properties_with_the_bases_language() {
+    let t = T::new();
+    // alone: every file the filter accepts, no lines
+    assert_eq!(
+        t.ok(&["search", "where=status == \"done\""]),
+        "Projects/Beta.md\n"
+    );
+    assert_eq!(
+        t.ok(&[
+            "search",
+            "where=priority >= 1 && due < date(\"2025-01-01\")"
+        ]),
+        "Projects/Alpha.md\n"
+    );
+    assert_eq!(
+        t.ok(&["search", "where=aliases.contains(\"Al\")"]),
+        "Projects/Alpha.md\n"
+    );
+    assert_eq!(
+        t.ok(&["search", "where=file.hasTag(\"project\")", "format=json"]),
+        "[\n  \"Projects/Alpha.md\"\n]\n"
+    );
+    // ANDed with the text: a word both notes hold, narrowed by the filter
+    assert_eq!(
+        t.ok(&["search", "query=beta", "where=status == \"active\""]),
+        "Projects/Alpha.md\n"
+    );
+    // with the scope and the boolean query
+    assert_eq!(
+        t.ok(&[
+            "search",
+            "query=needle OR plan",
+            "where=priority == 1",
+            "path=Projects"
+        ]),
+        "Projects/Beta.md\n"
+    );
+    assert_eq!(
+        t.ok(&["search:context", "query=needle", "where=status == \"done\""]),
+        "Projects/Beta.md:6: beta body with the word Needle\n"
+    );
+    // nothing accepted says so, naming the filter
+    assert_eq!(
+        t.ok(&["search", "where=status == \"nope\""]),
+        "No matches (where=status == \"nope\")\n"
+    );
+    assert_eq!(
+        t.ok(&["search", "where=status == \"nope\"", "format=json"]),
+        "[]\n"
+    );
+    assert_eq!(
+        t.ok(&["search", "where=status == \"done\"", "total"]),
+        "1\n"
+    );
+}
+
+#[test]
+fn search_where_errors_name_the_cause_and_never_return_an_empty_result() {
+    let t = T::new();
+    // a syntax error carries the engine's position and the expression
+    let o = t.run(&["search", "where=status =="]);
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(
+        o.stderr.contains("where `status ==`") && o.stderr.contains("column"),
+        "{}",
+        o.stderr
+    );
+    // an evaluation error is an explicit error too (a filter error is an error state, never a miss)
+    let o = t.run(&["search", "where=nosuchfunction(1)"]);
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("nosuchfunction"), "{}", o.stderr);
+    // neither query nor where, and a regex scan with where, are usage errors
+    assert_eq!(t.code(&["search"]).0, 2);
+    assert_eq!(
+        t.code(&["search", "query=/beta/", "where=priority == 1"]).0,
+        2
+    );
+}
+
+#[test]
+fn functions_lists_the_filter_language_from_the_engines_own_table() {
+    let t = T::new();
+    let all = t.ok(&["functions"]);
+    assert!(all.contains("hasTag") && all.contains("contains"), "{all}");
+    let one = t.ok(&["functions", "name=hasTag"]);
+    assert_eq!(one.lines().count(), 1, "{one}");
+    assert!(one.contains("[on file]"), "{one}");
+    let (code, out) = t.code(&["functions", "name=zzz"]);
+    assert_ne!(code, 0);
+    assert!(out.contains("no function named zzz"), "{out}");
+    let j = json_of(&t, &["functions", "name=hasTag", "format=json"]);
+    assert_eq!(j[0]["name"], "hasTag");
+}
+
+/// The language is written once (`index::query_help`, built from the filter registry): the CLI help, the MCP
+/// tool schema, the skill and the spec must all carry its operators, every filter key and the
+/// `where` argument, so a new filter or operator that is not documented everywhere fails here.
+#[test]
+fn the_query_language_is_documented_the_same_everywhere() {
+    let help = crate::index::query_help();
+    let operators = [
+        "AND",
+        "OR",
+        "NOT",
+        "( )",
+        "NOT > AND > OR",
+        "uppercase",
+        "tag:budget OR",
+    ];
+    let keys = crate::index::filter_keys();
+    for k in &keys {
+        assert!(help.contains(&format!("{k}:")), "QUERY_HELP lacks {k}:");
+    }
+    for o in operators {
+        assert!(help.contains(o), "QUERY_HELP lacks {o}");
+    }
+    let search = |name: &str| {
+        super::registry::commands()
+            .find(|c| c.name == name)
+            .unwrap()
+    };
+    for name in ["search", "search:context"] {
+        let spec = search(name);
+        let q = spec.params.iter().find(|p| p.name == "query").unwrap();
+        assert_eq!(q.text(), help, "{name} query= is not the one text");
+        for p in ["query", "where", "path", "limit", "format"] {
+            let param = spec.params.iter().find(|x| x.name == p).unwrap();
+            assert!(
+                param.text().len() > 20,
+                "{name} {p}= has no real description"
+            );
+        }
+        let w = spec.params.iter().find(|p| p.name == "where").unwrap();
+        assert!(w.desc.contains("Bases") && w.desc.contains("writer functions"));
+        assert!(
+            !spec
+                .params
+                .iter()
+                .find(|p| p.name == "query")
+                .unwrap()
+                .required
+        );
+        for flag in ["case", "score"] {
+            assert!(
+                spec.flags.iter().any(|f| f.0 == flag && f.1.len() > 20),
+                "{name} {flag}"
+            );
+        }
+    }
+    // the skill and the spec carry the same operators and every key
+    let root = env!("CARGO_MANIFEST_DIR");
+    let skill = fs::read_to_string(format!("{root}/skills/writer-search/SKILL.md")).unwrap();
+    let spec = fs::read_to_string(format!("{root}/../../../SPECs/search-spec.md")).unwrap();
+    for (what, text) in [
+        ("the writer-search skill", &skill),
+        ("search-spec.md", &spec),
+    ] {
+        for k in &keys {
+            assert!(text.contains(&format!("`{k}:")), "{what} lacks {k}:");
+        }
+        for o in ["`AND`", "`OR`", "`NOT`", "where", "NOT` > `AND` > `OR"] {
+            assert!(text.contains(o), "{what} lacks {o}");
+        }
+    }
+    // every filter row of the skill and the spec is the registry's, line by line (the generated
+    // tables), and its doc is in the help
+    for (what, text) in [
+        ("the writer-search skill", &skill),
+        ("search-spec.md", &spec),
+    ] {
+        for (keys, doc) in crate::index::filter_rows() {
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with(&format!("| {keys} "))
+                        && l.contains(&format!("| {doc} "))),
+                "{what} has no row for {keys}: {doc}"
+            );
+            assert!(
+                help.contains(doc.split(':').next().unwrap()),
+                "help lacks {doc}"
+            );
+        }
+    }
+    // the kinds the help names are the registry's unscoped ones; the spec states the limits
+    let scoped = crate::index::kinds::scoped_ids();
+    for id in crate::index::kinds::ids() {
+        if !scoped.contains(&id) {
+            assert!(help.contains(id), "QUERY_HELP lacks kind {id}");
+        }
+    }
+    for (name, n) in [
+        ("CASE_SCAN_CAP", crate::index::CASE_SCAN_CAP),
+        ("MAX_QUERY_CHARS", crate::index::MAX_QUERY_CHARS),
+        ("MAX_TERMS", crate::index::MAX_TERMS),
+        ("MAX_DEPTH", crate::index::MAX_DEPTH),
+    ] {
+        assert!(
+            spec.contains(&n.to_string()),
+            "search-spec.md lacks {name} ({n})"
+        );
+    }
 }

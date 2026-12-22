@@ -32,7 +32,10 @@ pub mod rank;
 pub(crate) mod resolve;
 mod schema;
 mod search;
+mod search_filters;
+mod search_plan;
 mod search_query;
+mod search_where;
 pub mod snapshot;
 pub(crate) mod yaml;
 
@@ -72,8 +75,17 @@ pub use paths::{cli_app_data_dir, index_db_path, vault_key, INDEX_DIR_ENV, RELEA
 pub use query::*;
 pub use schema::{schema_version, PARSER_VERSION};
 pub use search::{
-    has_text_terms, relevance, MatchKind, Relevance, SearchHit, SearchOptions, SearchPage, Snippet,
+    filter_labels, has_text_terms, relevance, MatchKind, Relevance, SearchHit, SearchOptions,
+    SearchPage, Snippet, CASE_SCAN_CAP,
 };
+pub use search_filters::{filter_rows, query_help};
+pub use search_query::{MAX_DEPTH, MAX_QUERY_CHARS, MAX_TERMS};
+
+/// Every filter key of the query language (`tag`, `path`, `folder`...).
+pub fn filter_keys() -> Vec<&'static str> {
+    search_filters::all_keys()
+}
+pub use search_where::{resolve_filter, search_filtered};
 pub use snapshot::GraphSnapshot;
 
 use parking_lot::Mutex;

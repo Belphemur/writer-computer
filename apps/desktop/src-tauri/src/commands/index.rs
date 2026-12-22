@@ -474,7 +474,7 @@ pub async fn index_search(
         if options.recency {
             options.opened = crate::commands::recents::opened_under(&app, index.root());
         }
-        index.search(&request.query, &options).map_err(app_err)
+        crate::index::search_filtered(&index, &request.query, &options).map_err(app_err)
     })
     .await
 }

@@ -47,7 +47,7 @@ See [references/commands.md](references/commands.md) for every command with its 
 | Vault      | `vault`, `vaults`                                                                                                                                                                   |
 | Files      | `files`, `file`, `folders`, `folder`                                                                                                                                                |
 | Content    | `read`, `create`, `append`, `prepend`, `move`, `title`, `delete`                                                                                                                    |
-| Search     | `search`, `search:context`                                                                                                                                                          |
+| Search     | `search`, `search:context`, `functions`                                                                                                                                             |
 | Properties | `properties`, `property:set`, `property:read`, `property:remove`                                                                                                                    |
 | Tags       | `tags`, `tag`                                                                                                                                                                       |
 | Tasks      | `tasks`, `task:add`, `task:done`, `task:edit`                                                                                                                                       |

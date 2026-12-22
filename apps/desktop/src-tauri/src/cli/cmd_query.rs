@@ -60,12 +60,25 @@ impl Matcher {
     }
 }
 
+/// The query, which may be left out when `where=` filters on properties alone.
 fn require_query(args: &Args) -> Result<&str, CliError> {
-    let q = args.require("query")?;
-    if q.is_empty() {
-        return Err(CliError::Usage("query= must not be empty".into()));
+    let q = args.get("query").unwrap_or("");
+    if q.is_empty() && args.get("where").is_none_or(|w| w.trim().is_empty()) {
+        return Err(CliError::Usage(
+            "query= (words, filters) or where= (a property filter) is required".into(),
+        ));
     }
     Ok(q)
+}
+
+fn regex_refuses_where(args: &Args) -> Result<(), CliError> {
+    match args.get("where") {
+        Some(_) => Err(CliError::Usage(
+            "where= does not combine with a /regex/ query (a scan, not the index); use words"
+                .into(),
+        )),
+        None => Ok(()),
+    }
 }
 
 fn regex_files(ctx: &Ctx, args: &Args) -> Result<Vec<crate::index::FileRow>, CliError> {
@@ -103,6 +116,8 @@ fn fts_collect(
         max_snippets: Some(max_snippets),
         ..SearchOptions::default()
     };
+    opts.bases_filter = args.get("where").map(str::to_string);
+    crate::index::resolve_filter(index, query, &mut opts)?;
     let mut out: Vec<SearchHit> = Vec::new();
     let mut counted = 0usize;
     loop {
@@ -126,6 +141,7 @@ pub fn search(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     let mut hits: Vec<String> = Vec::new();
     let mut rel: Vec<Relevance> = Vec::new();
     if let Some(m) = Matcher::regex(query, args.flag("case"))? {
+        regex_refuses_where(args)?;
         let root = ctx.root()?.to_path_buf();
         for row in regex_files(ctx, args)? {
             if limit.is_some_and(|l| hits.len() >= l) {
@@ -165,6 +181,8 @@ pub fn search(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
                 .map(|(path, r)| json!({"path": path, "score": r.score, "match": r.kind.as_str()}))
                 .collect();
             format!("{}\n", json_pretty(&Json::Array(v)))
+        } else if hits.is_empty() {
+            no_matches(args, query)
         } else {
             list_lines(
                 hits.iter()
@@ -175,8 +193,55 @@ pub fn search(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     }
     Ok(if format == "json" {
         format!("{}\n", json_pretty(&json!(hits)))
+    } else if hits.is_empty() {
+        no_matches(args, query)
     } else {
         list_lines(hits)
+    })
+}
+
+/// What a text-format search prints for no hits, so silence is never read as a failure: `No
+/// matches`, naming the folder scope and the filters of the query when it had any.
+fn no_matches(args: &Args, query: &str) -> String {
+    let mut scope: Vec<String> = args
+        .get("path")
+        .map(|p| format!("path={p}"))
+        .into_iter()
+        .collect();
+    scope.extend(crate::index::filter_labels(query).unwrap_or_default());
+    scope.extend(args.get("where").map(|w| format!("where={w}")));
+    if scope.is_empty() {
+        "No matches\n".to_string()
+    } else {
+        format!("No matches ({})\n", scope.join(", "))
+    }
+}
+
+/// `writer functions`: the functions of the filter language, from the engine's own table.
+pub fn functions(_ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError> {
+    let format = args.format(spec)?;
+    let name = args.get("name");
+    let infos: Vec<_> = crate::bases::functions::function_infos()
+        .into_iter()
+        .filter(|f| name.is_none_or(|n| f.name == n))
+        .collect();
+    if infos.is_empty() {
+        return Err(CliError::fail(format!(
+            "no function named {}; run `writer functions` for the list",
+            name.unwrap_or("")
+        )));
+    }
+    Ok(if format == "json" {
+        format!("{}\n", json_pretty(&json!(infos)))
+    } else {
+        list_lines(infos.iter().map(|f| {
+            let on = if f.kind == "global" {
+                String::new()
+            } else {
+                format!(" [on {}]", f.receivers.join("|"))
+            };
+            format!("{}{on}: {}", f.signature, f.doc)
+        }))
     })
 }
 
@@ -218,6 +283,7 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
     let scored = args.flag("score");
     let mut hits: Vec<Located> = Vec::new();
     if let Some(m) = Matcher::regex(query, args.flag("case"))? {
+        regex_refuses_where(args)?;
         let root = ctx.root()?.to_path_buf();
         'files: for row in regex_files(ctx, args)? {
             let text = match vault_ops::read_text(&root.join(&row.path)) {
@@ -294,6 +360,13 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
             })
             .collect();
         format!("{}\n", json_pretty(&Json::Array(v)))
+    } else if hits.is_empty() {
+        if Matcher::regex(query, false)?.is_some() || crate::index::has_text_terms(query)? {
+            no_matches(args, query)
+        } else {
+            // filters and where= alone list files, never lines
+            "No lines: the query has no words to find (filters and where= only select files); add a word, or use search to list the files\n".to_string()
+        }
     } else {
         list_lines(hits.into_iter().map(|h| {
             // `score match ` first (`0.92 text `, `- regex `): fixed tokens, then the line as ever.

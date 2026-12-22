@@ -501,6 +501,9 @@ pub struct IndexSource {
     env: Rc<Env>,
     this_path: Option<String>,
     narrow: bool,
+    /// A condition over `files f` every file candidate must also satisfy (a search's own scope
+    /// and text hits: `index::search_where`), with its bound values.
+    scope: Option<(String, Vec<SqlValue>)>,
     /// Candidates returned by the last `candidates` call (tests, diagnostics).
     pub last_candidates: Cell<usize>,
 }
@@ -527,8 +530,15 @@ impl IndexSource {
             }),
             this_path,
             narrow: true,
+            scope: None,
             last_candidates: Cell::new(0),
         })
+    }
+
+    /// Only the files that also satisfy `sql` (over `files f`, all values bound) are candidates.
+    pub fn with_scope(mut self, sql: String, args: Vec<SqlValue>) -> Self {
+        self.scope = Some((sql, args));
+        self
     }
 
     /// Disable SQL narrowing (full scan); the differential tests compare both.
@@ -679,7 +689,14 @@ impl RowSource for IndexSource {
             (Vec::new(), Vec::new())
         };
         match hint.rows {
-            RowKind::Files => self.file_candidates(&conds, &args),
+            RowKind::Files => {
+                let (mut conds, mut args) = (conds, args);
+                if let Some((sql, scope_args)) = &self.scope {
+                    conds.push(sql.clone());
+                    args.extend(scope_args.iter().cloned());
+                }
+                self.file_candidates(&conds, &args)
+            }
             RowKind::Tasks => self.task_candidates(&conds, &args),
         }
     }
@@ -811,11 +828,27 @@ pub fn run_base_view(
     this_path: Option<&str>,
     clock: &dyn Clock,
 ) -> Res<BaseQueryResult> {
-    let source = IndexSource::new(
+    run_base_view_in(index, doc, view, this_path, clock, None)
+}
+
+/// [`run_base_view`] over only the files that also satisfy `scope` (a condition over `files f`
+/// with its bound values: a search's own scope and text hits, see `IndexSource::with_scope`).
+pub fn run_base_view_in(
+    index: &Arc<Index>,
+    doc: &Document,
+    view: Option<&str>,
+    this_path: Option<&str>,
+    clock: &dyn Clock,
+    scope: Option<(String, Vec<SqlValue>)>,
+) -> Res<BaseQueryResult> {
+    let mut source = IndexSource::new(
         Arc::clone(index),
         clock.zone(),
         this_path.map(str::to_string),
     )?;
+    if let Some((sql, args)) = scope {
+        source = source.with_scope(sql, args);
+    }
     let source = source.with_today(Day::from_local_ms(clock.now_local_ms()));
     let result = run_view(doc, view, &source, clock, &QueryOptions::default());
     match source.take_error() {
