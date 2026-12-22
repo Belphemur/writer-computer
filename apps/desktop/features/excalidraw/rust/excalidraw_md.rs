@@ -44,6 +44,13 @@ impl Encoding {
     }
 }
 
+/// Does the drawing note `text` hold a `## Drawing` heading at all? Without one there is nothing
+/// for the Markdown to disagree with: it is a note like any other. With one, whatever follows it
+/// (a fence the codec does not know, an unclosed one) is a damaged block, not an absent one.
+pub fn has_data_block(text: &str) -> bool {
+    text.lines().any(|l| trim_cr(l) == "## Drawing")
+}
+
 pub fn format_of(path: &str) -> Option<Format> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".excalidraw.md") {
@@ -253,16 +260,22 @@ fn parse_text_elements(layout: &Layout) -> BTreeMap<String, String> {
     out
 }
 
-fn decode_body(body: &str, encoding: Encoding) -> Result<Value, String> {
-    let json = match encoding {
+/// The drawing data of a `## Drawing` fence body as JSON text: the body itself, or its
+/// decompressed text when it is `compressed-json`.
+fn body_json(body: &str, encoding: Encoding) -> Result<String, String> {
+    match encoding {
         Encoding::CompressedJson => {
             let squeezed: String = body.split_whitespace().collect();
             lz::decompress_from_base64(&squeezed)
                 .filter(|s| !s.is_empty())
-                .ok_or("the compressed drawing could not be read")?
+                .ok_or_else(|| "the compressed drawing could not be read".into())
         }
-        Encoding::Json => body.to_string(),
-    };
+        Encoding::Json => Ok(body.to_string()),
+    }
+}
+
+fn decode_body(body: &str, encoding: Encoding) -> Result<Value, String> {
+    let json = body_json(body, encoding)?;
     let value: Value =
         serde_json::from_str(&json).map_err(|e| format!("the drawing data is not valid: {e}"))?;
     as_scene(value)
@@ -302,6 +315,44 @@ pub fn parse(text: &str, format: Format) -> Result<Parsed, String> {
         embedded: parse_embedded(&layout),
         text: text.to_string(),
     })
+}
+
+/// The drawing data of `text` as JSON text: the file itself for a plain drawing, the `## Drawing`
+/// block of a drawing note, decompressed when it is `compressed-json`.
+fn data_json(text: &str, format: Format) -> Result<String, String> {
+    if format == Format::Plain {
+        return Ok(text.to_string());
+    }
+    let layout = locate(text)?;
+    let body = layout.lines[layout.fence_open + 1..layout.fence_close].join("\n");
+    body_json(&body, layout.encoding)
+}
+
+/// `text` with its drawing data replaced by `edit` of it, nothing else touched: front matter, the
+/// text above the data, every section and the line ending stay byte for byte, and the data keeps
+/// its encoding (a `compressed-json` block is compressed again). `edit` gets the data as JSON text
+/// and returns the new JSON text, or `None` when it changed nothing (the file is returned as it
+/// is, a compressed block is not re-encoded). The rewrite of the links on a rename
+/// (`link_rewrite.rs`) goes through here.
+pub fn edit_data(
+    text: &str,
+    format: Format,
+    edit: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let json = data_json(text, format)?;
+    let Some(edited) = edit(&json)? else {
+        return Ok(text.to_string());
+    };
+    if format == Format::Plain {
+        return Ok(edited);
+    }
+    let layout = locate(text)?;
+    let mut lines: Vec<String> = layout.lines.iter().map(|l| l.to_string()).collect();
+    lines.splice(
+        layout.fence_open + 1..layout.fence_close,
+        body_rows(&edited, layout.encoding),
+    );
+    Ok(lines.join(layout.eol))
 }
 
 // ---------- writing ----------
@@ -431,11 +482,15 @@ fn tab_json(scene: &Value) -> String {
 }
 
 fn encode_body(scene: &Value, encoding: Encoding) -> Vec<String> {
-    let json = tab_json(scene);
+    body_rows(&tab_json(scene), encoding)
+}
+
+/// The rows of the `## Drawing` fence for the drawing data `json`.
+fn body_rows(json: &str, encoding: Encoding) -> Vec<String> {
     if encoding == Encoding::Json {
         return json.split('\n').map(str::to_string).collect();
     }
-    let base64 = lz::compress_to_base64(&json);
+    let base64 = lz::compress_to_base64(json);
     let mut rows = Vec::new();
     let bytes = base64.as_bytes();
     for (n, chunk) in bytes.chunks(COMPRESSED_ROW).enumerate() {

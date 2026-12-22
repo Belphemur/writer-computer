@@ -69,6 +69,8 @@ static KINDS: [FileKind; 1] = [FileKind {
     index_as: IndexAs::Full,
     text: TextSource::None,
     extract: None,
+    // a base names files in its YAML and is not link-indexed: found by name
+    links: Some(crate::relocate::linkfix::BASE_LINKS),
 }];
 
 impl<R: Runtime> Feature<R> for Bases {

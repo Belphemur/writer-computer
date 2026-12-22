@@ -867,4 +867,5 @@ fn previews_are_private_and_old_ones_are_swept() {
 }
 
 mod diagram;
+mod rename;
 mod update;

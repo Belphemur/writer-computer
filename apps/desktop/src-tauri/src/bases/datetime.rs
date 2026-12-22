@@ -598,6 +598,102 @@ const TOKENS: &[&str] = &[
     "ss", "s", "SSS", "SS", "S", "A", "a", "ZZ", "Z", "X", "x",
 ];
 
+/// A pattern taken apart: the tokens of [`TOKENS`] and the literal text between them (`[...]`
+/// text, a `\`-escaped character, any other character).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PatternItem {
+    Token(&'static str),
+    Literal(String),
+}
+
+fn parse_pattern(fmt: &str) -> Vec<PatternItem> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(end) = chars[i + 1..].iter().position(|&ch| ch == ']') {
+                items.push(PatternItem::Literal(
+                    chars[i + 1..i + 1 + end].iter().collect(),
+                ));
+                i += end + 2;
+                continue;
+            }
+        }
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            items.push(PatternItem::Literal(chars[i + 1].to_string()));
+            i += 2;
+            continue;
+        }
+        let rest: String = chars[i..chars.len().min(i + 4)].iter().collect();
+        match TOKENS.iter().find(|t| rest.starts_with(**t)) {
+            Some(t) => {
+                items.push(PatternItem::Token(t));
+                i += t.chars().count();
+            }
+            None => {
+                items.push(PatternItem::Literal(chars[i].to_string()));
+                i += 1;
+            }
+        }
+    }
+    items
+}
+
+/// The tokens that say something about a time of day, a zone or an instant: a value with no time
+/// (a date alone) has none of these ([`date_only_items`]).
+#[cfg(test)]
+const TIME_TOKENS: &[&str] = &[
+    "H", "HH", "h", "hh", "k", "kk", "m", "mm", "s", "ss", "S", "SS", "SSS", "A", "a", "Z", "ZZ",
+    "X", "x",
+];
+
+#[cfg(test)]
+fn is_time_token(item: &PatternItem) -> bool {
+    matches!(item, PatternItem::Token(t) if TIME_TOKENS.contains(t))
+}
+
+#[cfg(test)]
+fn is_date_token(item: &PatternItem) -> bool {
+    matches!(item, PatternItem::Token(t) if !TIME_TOKENS.contains(t))
+}
+
+/// The pattern of a value with no time: its time part removed (`SPECs/document-date-display-spec.md`
+/// "Custom pattern, date alone"; the TypeScript twin is `dateOnlyItems`). The date tokens split the
+/// pattern into runs of literal text and time tokens; a run holding a time token is the time part:
+/// at the start or the end of the pattern it goes whole (its literal text with it), between two
+/// date tokens it keeps the literal text before its first time token, once, as the separator.
+/// Runs with no time token stay. `None` when no date token is left to show.
+#[cfg(test)]
+fn date_only_items(items: &[PatternItem]) -> Option<Vec<PatternItem>> {
+    if !items.iter().any(is_date_token) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut run: Vec<PatternItem> = Vec::new();
+    let mut seen_date = false;
+    // `separator`: the run sits between two date tokens
+    fn flush(run: &mut Vec<PatternItem>, out: &mut Vec<PatternItem>, separator: bool) {
+        match run.iter().position(is_time_token) {
+            None => out.append(run),
+            Some(first_time) if separator => out.extend(run.drain(..first_time)),
+            Some(_) => {}
+        }
+        run.clear();
+    }
+    for item in items {
+        if is_date_token(item) {
+            flush(&mut run, &mut out, seen_date);
+            out.push(item.clone());
+            seen_date = true;
+        } else {
+            run.push(item.clone());
+        }
+    }
+    flush(&mut run, &mut out, false);
+    Some(out)
+}
+
 /// Moment-style `format()`. Text inside `[...]` is literal; characters that
 /// are not tokens pass through. The offset in force at the date in `zone` feeds `Z`, `ZZ`, `X`, `x`.
 pub fn format_date(ms: i64, fmt: &str, zone: impl Into<Zone>) -> String {
@@ -606,39 +702,45 @@ pub fn format_date(ms: i64, fmt: &str, zone: impl Into<Zone>) -> String {
 
 /// [`format_date`] of a date whose exact instant may be known (see [`Placed::utc_ms`]).
 pub fn format_date_at(ms: i64, utc_ms: Option<i64>, fmt: &str, zone: impl Into<Zone>) -> String {
-    let offset_min = offset_of(ms, utc_ms, zone.into());
+    render_items(ms, utc_ms, &parse_pattern(fmt), zone.into())
+}
+
+/// A date as the display format setting's custom pattern shows it: [`format_date_at`], except that
+/// a date alone (`has_time` false) never prints a time it does not have, its pattern's time part
+/// removed ([`date_only_items`]; no date token left, the ISO date). The twin of the web's
+/// `formatStoredDate`, pinned by `shared/date-format-vectors.json`. No Rust surface shows the
+/// setting's pattern today, so this is the pinned twin only (tests); the first one that does calls
+/// it. An explicit `format()` in a Bases formula keeps [`format_date_at`]: what it asks for is what
+/// it prints.
+#[cfg(test)]
+pub fn format_date_shown(
+    ms: i64,
+    utc_ms: Option<i64>,
+    has_time: bool,
+    fmt: &str,
+    zone: impl Into<Zone>,
+) -> String {
+    let items = parse_pattern(fmt);
+    if has_time {
+        return render_items(ms, utc_ms, &items, zone.into());
+    }
+    match date_only_items(&items) {
+        Some(items) => render_items(ms, utc_ms, &items, zone.into()),
+        None => iso_string(ms, false),
+    }
+}
+
+fn render_items(ms: i64, utc_ms: Option<i64>, items: &[PatternItem], zone: Zone) -> String {
+    let offset_min = offset_of(ms, utc_ms, zone);
     let ms = ms.clamp(-MAX_ABS_MS, MAX_ABS_MS);
     let c = civil_from_ms(ms);
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            if let Some(end) = chars[i + 1..].iter().position(|&ch| ch == ']') {
-                out.extend(&chars[i + 1..i + 1 + end]);
-                i += end + 2;
-                continue;
-            }
-        }
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        let rest: String = chars[i..chars.len().min(i + 4)].iter().collect();
-        let tok = TOKENS.iter().find(|t| rest.starts_with(**t));
-        match tok {
-            Some(t) => {
-                out.push_str(&render_token(t, &c, ms, offset_min));
-                i += t.chars().count();
-            }
-            None => {
-                out.push(chars[i]);
-                i += 1;
-            }
-        }
-    }
-    out
+    items
+        .iter()
+        .map(|item| match item {
+            PatternItem::Token(t) => render_token(t, &c, ms, offset_min),
+            PatternItem::Literal(text) => text.clone(),
+        })
+        .collect()
 }
 
 fn render_token(t: &str, c: &Civil, ms: i64, offset_min: i32) -> String {
@@ -876,9 +978,32 @@ mod tests {
             };
             let parts =
                 parse_date_parts(input).unwrap_or_else(|| panic!("{input:?} is not a date"));
-            let got = format_date(parts.wall_ms, format, zone);
+            let got = format_date_shown(parts.wall_ms, None, parts.has_time, format, zone);
             assert_eq!(got, want, "{input:?} with {format:?}");
         }
+    }
+
+    /// The display form drops the time part of a date alone; a Bases formula's `format()` is an
+    /// explicit request and prints what it asks for (a date alone is its midnight there).
+    #[test]
+    fn a_date_alone_loses_its_time_part_in_the_display_but_not_in_a_formula() {
+        let day = parse_date_parts("2020-09-15").unwrap();
+        let shown = |fmt: &str| format_date_shown(day.wall_ms, None, false, fmt, 0);
+        assert_eq!(shown("DD/MM/YYYY HH:mm"), "15/09/2020");
+        assert_eq!(shown("HH:mm - DD/MM"), "15/09");
+        assert_eq!(shown("DD HH:mm YYYY"), "15 2020");
+        assert_eq!(shown("DD [HH] MM"), "15 HH 09");
+        assert_eq!(shown("HH:mm"), "2020-09-15");
+        assert_eq!(
+            format_date(day.wall_ms, "DD/MM/YYYY HH:mm", 0),
+            "15/09/2020 00:00"
+        );
+        // with a time, the display form is the plain one
+        let at = parse_date_parts("2020-09-15T08:05:09").unwrap();
+        assert_eq!(
+            format_date_shown(at.wall_ms, None, true, "DD/MM/YYYY HH:mm", 0),
+            "15/09/2020 08:05"
+        );
     }
 
     #[test]

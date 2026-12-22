@@ -95,11 +95,14 @@ function TrayLine({
   run,
   now,
   open,
+  backendId,
   onToggle,
 }: {
   run: TrayRun;
   now: number;
   open: boolean;
+  /** The chat's backend: it names the models. */
+  backendId: string;
   onToggle: () => void;
 }) {
   const bodyId = useId();
@@ -137,7 +140,7 @@ function TrayLine({
             <StateGlyph state={run.state} />
             {running ? (
               <>
-                {model && <span data-agent-tray-model>{shortModelName(model)} ·</span>}
+                {model && <span data-agent-tray-model>{shortModelName(model, backendId)} ·</span>}
                 {elapsed !== null && (
                   <span data-agent-tray-elapsed>{formatDuration(elapsed)} ·</span>
                 )}
@@ -330,6 +333,7 @@ export function SubagentTray({ chat }: { chat: Chat }) {
                   run={run}
                   now={now}
                   open={openId === run.id}
+                  backendId={chat.backendId}
                   onToggle={() => setOpenId(openId === run.id ? null : run.id)}
                 />
               ))}

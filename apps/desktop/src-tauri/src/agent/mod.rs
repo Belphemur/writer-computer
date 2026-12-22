@@ -36,6 +36,7 @@ pub mod live_runs;
 pub mod mcp_menu;
 pub mod mcp_wiring;
 pub mod memory;
+pub mod model_cache;
 pub mod pending_delete;
 pub mod permission_rules;
 pub mod permission_update;

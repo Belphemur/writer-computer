@@ -29,7 +29,7 @@ import {
   type SubagentState,
 } from "@features/agent/web/lib/subagents";
 import type { SubagentResume } from "@features/agent/web/lib/transcript";
-import { readChatTurns } from "@features/agent/web/hooks/use-agent";
+import { readChatTurns, useChatBackendId } from "@features/agent/web/hooks/use-agent";
 import { Ico } from "./agent-icon";
 import { mountTurn } from "./transcript-window-registry";
 import { AssistantText, MarkdownParts, renderFinishedParts } from "./assistant-text";
@@ -294,6 +294,7 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
   // the report of the latest run; while it works again the earlier ones are at their dividers
   const summary = shownSummary(run);
   const model = subagentModel(run);
+  const backendId = useChatBackendId();
   const parts = listedParts(run);
   const counts = subagentCounts(listedRows(parts));
   // nothing to open onto: no rows and no divider (a run that only handed back says nothing more
@@ -337,7 +338,7 @@ export function SubagentCard({ run }: { run: SubagentSegmentData }) {
               title={model}
               className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-text-muted"
             >
-              {shortModelName(model)}
+              {shortModelName(model, backendId)}
             </span>
           )}
           <span className="ml-auto flex shrink-0 items-center gap-1 text-[11px] text-text-muted">

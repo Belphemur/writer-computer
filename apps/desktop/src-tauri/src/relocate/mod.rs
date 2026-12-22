@@ -13,10 +13,11 @@
 pub mod linkfix;
 pub mod retitle;
 
+use crate::index::kinds;
+use crate::index::link_rewrite::{LinkSource, Moves};
 use crate::index::resolve::PathIndex;
 use crate::index::Index;
 use crate::vault_ops::{self, VaultOpError};
-use linkfix::{rewrite_base_text, rewrite_text_many, Moves};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -189,7 +190,7 @@ fn plan_with(
         index.is_some() && update_links && linkable_place(&src.rel) && linkable_place(&to_rel);
     let must_validate = match scope {
         MoveScope::Strict => !is_dir,
-        MoveScope::Authorized => linked && !is_dir && vault_ops::is_markdown_rel(&src.rel),
+        MoveScope::Authorized => linked && !is_dir && kinds::is_markdown_path(&src.rel),
     };
     if must_validate {
         validate_file_name(name_of(&to_rel))?;
@@ -232,10 +233,17 @@ fn plan_with(
         return Ok(plan);
     };
 
-    let before = index
+    let cached = index
         .cached_paths()
         .map_err(|e| VaultOpError::Io(e.to_string()))?;
     plan.linked = true;
+    // the files of a kind whose feature is off: the index lists none of them, the vault is walked,
+    // and they take part in the resolution of every link like any listed file
+    let unlisted = unlisted_link_files(root, &cached);
+    let mut before: PathIndex = (*cached).clone();
+    for path in &unlisted {
+        before.insert(path.clone());
+    }
     plan.moved = if is_dir {
         let prefix = format!("{}/", src.rel);
         before
@@ -248,17 +256,19 @@ fn plan_with(
     } else {
         Moves::from([(src.rel.clone(), to_rel.clone())])
     };
-    let mut after: PathIndex = (*before).clone();
+    let mut after: PathIndex = before.clone();
     for old in plan.moved.keys() {
         after.remove(old);
     }
     for new in plan.moved.values() {
         after.insert(new.clone());
     }
-    // Candidates: notes the index says link to a moved file, the moved notes themselves (their
-    // relative links follow them) and every `.base` (bases are not link-indexed). Each is
-    // re-parsed and every link re-resolved, so a stale index row can only cause a missed file,
-    // never a wrong edit. Chat notes are notes like any other: every link is rewritten.
+    // Candidates: the files the index says link to a moved file, the moved files themselves (their
+    // relative links follow them) and the files of a kind whose referrers are found by name. What
+    // rewrites a file is its kind's entry in the file-kind registry (`index::kinds`), found by its
+    // name: this function knows no format. Each candidate is re-read and every link re-resolved,
+    // so a stale index row can only cause a missed file, never a wrong edit. Chat notes are notes
+    // like any other: every link is rewritten.
     let mut sources: BTreeSet<String> = BTreeSet::new();
     for old in plan.moved.keys() {
         sources.extend(
@@ -268,34 +278,16 @@ fn plan_with(
                 .into_iter()
                 .map(|b| b.source),
         );
-        if vault_ops::is_markdown_rel(old) {
+        if kinds::link_kind_of(old).is_some() {
             sources.insert(old.clone());
         }
     }
-    // a base names files in its YAML: look at one only when its text holds the name of something
-    // that moves (the cheap test before the parse), compared the way links resolve
-    // (`bucket_key`: NFC, lowercase, the note extension dropped)
-    let names: Vec<String> = plan
-        .moved
-        .keys()
-        .map(|p| crate::index::resolve::bucket_key(p))
-        .collect();
-    for base in before.paths().filter(|p| is_base(p)) {
-        let named = vault_ops::confine(root, base)
-            .ok()
-            .and_then(|c| vault_ops::read_text(&c.abs).ok())
-            .map(|t| crate::index::resolve::lower(&t))
-            .is_some_and(|t| names.iter().any(|n| t.contains(n.as_str())));
-        if named {
-            sources.insert(base.clone());
-        }
-    }
+    sources.extend(named_referrers(root, &cached, &unlisted, &plan.moved));
     let moves = plan.moved.clone();
     for s in sources {
-        let is_note = vault_ops::is_markdown_rel(&s);
-        if !is_note && !is_base(&s) {
+        let Some((_, links)) = kinds::link_kind_of(&s) else {
             continue;
-        }
+        };
         let abs = vault_ops::confine(root, &s)?.abs;
         let text = match vault_ops::read_text(&abs) {
             Ok(t) => t,
@@ -305,10 +297,17 @@ fn plan_with(
             }
         };
         let s_after = moves.get(&s).map_or(s.as_str(), String::as_str);
-        let rw = if is_note {
-            rewrite_text_many(&text, &s, s_after, &moves, &before, &after)
-        } else {
-            rewrite_base_text(&text, &s, &moves, &before, &after)
+        let rewritten = (links.rewrite)(&LinkSource {
+            text: &text,
+            src: &s,
+            src_after: s_after,
+            moves: &moves,
+            before: &before,
+            after: &after,
+        });
+        let Ok(rw) = rewritten else {
+            plan.unreadable.push(s);
+            continue;
         };
         plan.skipped += rw.skipped;
         if rw.changed > 0 {
@@ -323,8 +322,88 @@ fn plan_with(
     Ok(plan)
 }
 
-fn is_base(rel: &str) -> bool {
-    rel.to_ascii_lowercase().ends_with(".base")
+/// The files of a kind with a link entry that the index does not list (its feature is off), found
+/// by walking the vault as the index would with every feature on. Empty, with no walk, while every
+/// such kind is listed.
+fn unlisted_link_files(root: &Path, listed: &PathIndex) -> Vec<String> {
+    let policy = crate::code_files::policy();
+    if !kinds::has_unlisted_link_kind(&policy) {
+        return Vec::new();
+    }
+    let open = crate::code_files::Policy {
+        features_off: Default::default(),
+        ..policy.clone()
+    };
+    let known: BTreeSet<&String> = listed.paths().collect();
+    crate::index::walk_builder_with(root, open)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let rel = e.path().strip_prefix(root).ok()?;
+            Some(rel.to_string_lossy().replace('\\', "/"))
+        })
+        .filter(|rel| {
+            kinds::link_kind_of(rel).is_some_and(|(kind, _)| kinds::scans_by_name(&policy, kind))
+                && !known.contains(rel)
+        })
+        .collect()
+}
+
+/// The files of the kinds whose referrers are found by name (`kinds::scans_by_name`: a `.base`, or a
+/// kind whose feature is off, so the index holds none of its links) that mention a moved file: the
+/// text holds the name of something that moves, compared the way links resolve (`bucket_key`: NFC,
+/// lowercase, the note extension dropped), the cheap test before the kind's rewrite parses it. A
+/// file above its kind's read guard (`Extract::max_bytes`, the one the index applies) is never
+/// read, with the feature on or off.
+fn named_referrers(
+    root: &Path,
+    listed: &PathIndex,
+    unlisted: &[String],
+    moved: &Moves,
+) -> BTreeSet<String> {
+    let policy = crate::code_files::policy();
+    let scanned = |rel: &str| {
+        kinds::link_kind_of(rel).is_some_and(|(kind, _)| kinds::scans_by_name(&policy, kind))
+    };
+    let candidates: BTreeSet<&String> = listed
+        .paths()
+        .filter(|p| scanned(p))
+        .chain(unlisted.iter().filter(|p| scanned(p)))
+        .collect();
+    let names: Vec<String> = moved
+        .keys()
+        .map(|p| crate::index::resolve::bucket_key(p))
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|rel| {
+            let cap = kinds::link_kind_of(rel)
+                .and_then(|(kind, _)| kind.extract.as_ref().map(|e| (e.max_bytes)()))
+                .unwrap_or(u64::MAX);
+            let Ok(c) = vault_ops::confine(root, rel) else {
+                return false;
+            };
+            if std::fs::metadata(&c.abs).map_or(true, |m| m.len() > cap) {
+                return false;
+            }
+            let mentions = |t: &str| {
+                let t = crate::index::resolve::lower(t);
+                names.iter().any(|n| t.contains(n.as_str()))
+            };
+            let Ok(bytes) = std::fs::read(&c.abs) else {
+                return false;
+            };
+            // the text names it, or the links the kind's own reader finds do (a link inside an
+            // encoded block, or spelled with escapes, is not in the raw text)
+            std::str::from_utf8(&bytes).is_ok_and(mentions)
+                || kinds::link_kind_of(rel)
+                    .and_then(|(kind, _)| kind.extract.as_ref())
+                    .and_then(|e| (e.run)(Path::new(rel), &bytes).ok())
+                    .is_some_and(|x| x.links.iter().any(|l| mentions(l)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// What an I/O failure left behind (empty lists: the vault is as it was).
@@ -556,6 +635,9 @@ pub struct Moved {
     pub links: usize,
     pub files: usize,
     pub skipped: usize,
+    /// Files that hold links to what moved but that their kind could not read: left as they are
+    /// (their links are not updated).
+    pub unreadable: usize,
     /// False when the move was done alone (no index, or it was still building): a partial link
     /// graph would miss referrers, so no link was touched.
     pub links_updated: bool,
@@ -597,10 +679,17 @@ pub fn move_path(
     let ready = index.filter(|i| i.is_ready());
     let plan = plan_with(&root, ready, from, to, true, scope)?;
     apply(&plan).map_err(|e| VaultOpError::Io(e.to_string()))?;
+    if !plan.unreadable.is_empty() {
+        log::warn!(
+            "rename: {} file(s) could not be read and keep their old links",
+            plan.unreadable.len()
+        );
+    }
     Ok(Moved {
         links: plan.links(),
         files: plan.edits.len(),
         skipped: plan.skipped,
+        unreadable: plan.unreadable.len(),
         links_updated: plan.linked,
     })
 }

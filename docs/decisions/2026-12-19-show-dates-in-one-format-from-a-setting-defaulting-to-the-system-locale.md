@@ -140,3 +140,10 @@ text broke paste-back (`parseCellText` reads the stored grammar): the default `s
 unparseable, ISO omits the year in the current year, and custom patterns can drop seconds and the
 offset. The clipboard is the stored text changing never with the setting, so a copied date pastes
 back losslessly; a list copies its dates in stored text too.
+
+## Amended 2026-12-21 (a date alone never shows a time; decided in auto mode, review)
+
+A date alone never shows a time under a custom pattern (the pattern's time tokens and their
+separator are dropped, rule in `SPECs/document-date-display-spec.md`), and every date a panel or
+chip shows, list items and `Z` or offset text rows included, goes through the one formatter. An
+explicit Bases formula (`date.format(...)`) is not display and is unchanged.

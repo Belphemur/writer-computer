@@ -17,6 +17,7 @@
 //!
 //! The mapper never keeps or logs content; it only keeps ids.
 
+use super::backend::{AgentModel, ModelsFailure};
 use super::bash_rules;
 use super::claude_adapter::ClaudeAdapter;
 use super::events::*;
@@ -1370,28 +1371,29 @@ pub(super) fn is_safe_value(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && !s.contains('\0') && !s.contains('\n')
 }
 
+/// The flags of every one-shot `claude -p` call (the chat title, the model list): nothing saved to
+/// the CLI's session history, no tools, no setting files, no skills and no MCP servers loaded. One
+/// list so a call can never be missing one.
+const ONE_SHOT_HYGIENE: [&str; 7] = [
+    "--no-session-persistence",
+    "--tools",
+    "",
+    "--setting-sources",
+    "",
+    "--disable-slash-commands",
+    "--strict-mcp-config",
+];
+
 /// The argv of the one-shot chat-title call (`claude -p`, the prompt on stdin): a single turn
 /// with no tools, no setting files, no skills, no MCP servers and nothing saved to the CLI's
 /// session history, JSON output (`result`, `is_error`, `total_cost_usd`). `model` `None` keeps the
 /// CLI's default. Verified against claude 2.1.325 (spec "Automatic chat titles").
 pub fn build_title_args(model: Option<&str>, system_prompt: &str) -> Result<Vec<String>, String> {
-    let mut a: Vec<String> = [
-        "-p",
-        "--output-format",
-        "json",
-        "--max-turns",
-        "1",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--setting-sources",
-        "",
-        "--disable-slash-commands",
-        "--strict-mcp-config",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut a: Vec<String> = ["-p", "--output-format", "json", "--max-turns", "1"]
+        .iter()
+        .chain(ONE_SHOT_HYGIENE.iter())
+        .map(|s| s.to_string())
+        .collect();
     if let Some(model) = model.filter(|m| !m.is_empty()) {
         if !is_safe_value(model) {
             return Err("invalid model name".into());
@@ -1405,6 +1407,90 @@ pub fn build_title_args(model: Option<&str>, system_prompt: &str) -> Result<Vec<
     a.push("--system-prompt".into());
     a.push(system_prompt.into());
     Ok(a)
+}
+
+/// The request id of the one-shot model list ([`encode_models_request`], [`parse_models`]).
+const MODELS_REQUEST_ID: &str = "models";
+
+/// The argv of the one-shot model list: a session in stream-json that is only asked
+/// [`encode_models_request`] and ends at the end of its stdin, with nothing saved to the CLI's
+/// session history and no setting files, skills or MCP servers loaded. No user message is ever
+/// written, so there is no turn and no token spent. Verified against claude 2.1.353.
+pub fn build_models_args() -> Vec<String> {
+    [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]
+    .iter()
+    .chain(ONE_SHOT_HYGIENE.iter())
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// The one stdin line of the model list: a plain `initialize`.
+pub fn encode_models_request() -> String {
+    encode_initialize(MODELS_REQUEST_ID, None, &[])
+}
+
+/// The models of the `initialize` answer found in `stdout` (stream-json lines): `response.response
+/// .models`, each row's `value` (what `--model` takes), `resolvedModel`, `displayName`,
+/// `description`, `supportsEffort` (absent: no) and `supportedEffortLevels`. Unknown fields are
+/// ignored and the rest of the answer (the account, ids, commands) is dropped here, never kept; a
+/// row with no usable `value` is left out. An answer without a `models` array is
+/// [`ModelsFailure::NotListed`] (a CLI too old to say), and so is one with no usable row: never an
+/// empty list, which the web would take for a settled answer and show no reason for; an error answer or no
+/// answer is [`ModelsFailure::Failed`]. Pinned by `fixtures/claude-initialize-models.json`.
+pub fn parse_models(stdout: &str) -> Result<Vec<AgentModel>, ModelsFailure> {
+    let answer = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| {
+            v["type"] == "control_response" && v["response"]["request_id"] == MODELS_REQUEST_ID
+        })
+        .ok_or(ModelsFailure::Failed)?;
+    if answer["response"]["subtype"] != "success" {
+        return Err(ModelsFailure::Failed);
+    }
+    let rows = answer["response"]["response"]["models"]
+        .as_array()
+        .ok_or(ModelsFailure::NotListed)?;
+    let models: Vec<AgentModel> = rows.iter().filter_map(model_row).collect();
+    if models.is_empty() {
+        return Err(ModelsFailure::NotListed);
+    }
+    Ok(models)
+}
+
+fn model_row(row: &Value) -> Option<AgentModel> {
+    let text = |key: &str| {
+        row[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+    };
+    let id = text("value").filter(|v| is_safe_value(v))?;
+    let effort_levels = row["supportedEffortLevels"]
+        .as_array()
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(|l| l.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(AgentModel {
+        label: text("displayName").unwrap_or_else(|| id.clone()),
+        resolves_to: text("resolvedModel"),
+        description: text("description"),
+        supports_effort: row["supportsEffort"].as_bool().unwrap_or(false),
+        effort_levels,
+        id,
+    })
 }
 
 /// The argv after the program name. Fixed flags first; everything user-supplied is validated so
@@ -3838,6 +3924,171 @@ mod tests {
                 got,
                 Err("this launch is not implemented for claude".to_string()),
                 "{launch:?}"
+            );
+        }
+    }
+
+    /// The `models` of a real `initialize` answer (claude 2.1.353, six rows, nothing else of the
+    /// answer kept), inside the lines a real stdout holds: an unrelated line, the answer with the
+    /// account and ids Writer must never keep, and a trailing line.
+    fn models_stdout(models: Value) -> String {
+        [
+            json!({"type":"system","subtype":"init","session_id":"secret-session"}),
+            json!({"type":"control_response","response":{
+                "subtype":"success","request_id":"models","response":{
+                    "account":{"email":"secret@example.com"},
+                    "stored_login_organization_uuid":"secret-org",
+                    "pid":4242,
+                    "commands":[{"name":"secret-command"}],
+                    "models":models}}}),
+            json!({"type":"result","subtype":"success"}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    fn models_fixture() -> Value {
+        serde_json::from_str(include_str!("fixtures/claude-initialize-models.json")).unwrap()
+    }
+
+    #[test]
+    fn the_model_list_is_read_from_a_real_initialize_answer() {
+        let models = parse_models(&models_stdout(models_fixture())).unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "default",
+                "opus",
+                "sonnet",
+                "fable",
+                "haiku",
+                "claude-haiku-4-5-20251001"
+            ]
+        );
+        let default = &models[0];
+        assert_eq!(default.resolves_to.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(default.label, "Default (recommended)");
+        assert_eq!(
+            default.description.as_deref(),
+            Some("Fable 5.2 \u{b7} Org default")
+        );
+        assert!(default.supports_effort);
+        assert_eq!(default.effort_levels, ["low", "medium", "high", "xhigh"]);
+        // the account, the organisation, the pid and the commands do not cross
+        let kept = format!("{models:?}");
+        for marker in ["secret", "4242", "example.com"] {
+            assert!(!kept.contains(marker), "a fixture marker was kept");
+        }
+    }
+
+    /// The parsed rows, as the command returns them to the web: the web's tests read this file
+    /// (`shared/agent-golden/claude-models.json`) instead of a copy of the fixture. Regenerate
+    /// with `WRITER_UPDATE_GOLDEN=1 cargo test golden`.
+    #[test]
+    fn the_parsed_model_list_is_the_golden_the_web_tests_read() {
+        let models = parse_models(&models_stdout(models_fixture())).unwrap();
+        let json = serde_json::to_string_pretty(&models).unwrap() + "\n";
+        crate::agent::golden_tests::check_file(&golden_dir(), "claude-models.json", &json);
+    }
+
+    /// The last row has no `supportsEffort` and no levels: absent means no.
+    #[test]
+    fn a_model_that_does_not_say_it_takes_effort_does_not() {
+        let models = parse_models(&models_stdout(models_fixture())).unwrap();
+        let old = models.last().unwrap();
+        assert_eq!(old.id, "claude-haiku-4-5-20251001");
+        assert!(!old.supports_effort && old.effort_levels.is_empty());
+        assert_eq!(old.label, "Haiku 4.5");
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored_and_a_row_without_a_usable_value_is_left_out() {
+        let rows = json!([
+            {"value":"opus","futureField":{"a":1},"displayName":"Opus 5.5"},
+            {"displayName":"no value"},
+            {"value":"--model","displayName":"a flag"},
+            {"value":"   "},
+            {"value":"sonnet"},
+            "not an object"
+        ]);
+        let models = parse_models(&models_stdout(rows)).unwrap();
+        let shown: Vec<_> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.label.as_str()))
+            .collect();
+        // a row with no displayName is named by its value
+        assert_eq!(shown, [("opus", "Opus 5.5"), ("sonnet", "sonnet")]);
+    }
+
+    #[test]
+    fn an_answer_with_no_models_is_not_an_empty_list() {
+        let line = json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"models","response":{"commands":[]}}})
+        .to_string();
+        assert_eq!(parse_models(&line), Err(ModelsFailure::NotListed));
+        // an empty array, or rows with no usable value, says nothing either: a reason is shown
+        assert_eq!(
+            parse_models(&models_stdout(json!([]))),
+            Err(ModelsFailure::NotListed)
+        );
+        assert_eq!(
+            parse_models(&models_stdout(json!([{"displayName": "no value"}]))),
+            Err(ModelsFailure::NotListed)
+        );
+    }
+
+    #[test]
+    fn an_error_or_no_answer_is_a_failure() {
+        let error = json!({"type":"control_response","response":{
+            "subtype":"error","request_id":"models","error":"secret reason"}})
+        .to_string();
+        assert_eq!(parse_models(&error), Err(ModelsFailure::Failed));
+        assert_eq!(parse_models(""), Err(ModelsFailure::Failed));
+        assert_eq!(
+            parse_models("not json\n{\"type\":\"result\"}"),
+            Err(ModelsFailure::Failed)
+        );
+        // an answer to another request is not ours
+        let other = error.replace("\"models\"", "\"r9\"");
+        assert_eq!(parse_models(&other), Err(ModelsFailure::Failed));
+    }
+
+    /// One `initialize`, no user message: nothing can start a turn, and no file of the user's is
+    /// read or saved.
+    #[test]
+    fn the_model_list_asks_initialize_only_and_loads_nothing() {
+        let sent: Value = serde_json::from_str(&encode_models_request()).unwrap();
+        assert_eq!(
+            sent,
+            json!({"type":"control_request","request_id":"models","request":{"subtype":"initialize"}})
+        );
+        let args = build_models_args();
+        let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert_eq!(args[at("--setting-sources") + 1], "");
+        assert_eq!(args[at("--tools") + 1], "");
+    }
+
+    /// The flags that keep a one-shot call from reading or saving anything are one list, asserted
+    /// once: both calls carry exactly it, in order, as a block of their argv.
+    #[test]
+    fn every_one_shot_call_carries_the_same_hygiene_flags() {
+        let hygiene: Vec<String> = ONE_SHOT_HYGIENE.iter().map(|s| s.to_string()).collect();
+        for flag in [
+            "--no-session-persistence",
+            "--tools",
+            "--setting-sources",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+        ] {
+            assert!(hygiene.iter().any(|h| h == flag), "{flag}");
+        }
+        for args in [build_models_args(), build_title_args(None, "sys").unwrap()] {
+            assert!(
+                args.windows(hygiene.len()).any(|w| w == hygiene.as_slice()),
+                "{args:?}"
             );
         }
     }

@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { filterOptions, sectionsOf, type DropdownOption } from "@/components/dropdown/filter";
 import { orderByProvider } from "@/lib/features/agent-backends";
 import { ChipMenuRadio } from "./chip-menu";
-import type { ModelChoice } from "@features/agent/web/lib/model-catalog";
+import type { ModelChoice } from "@features/agent/web/lib/model-ids";
 
 /** Over this many models the menu has a search field. */
 export const MODEL_SEARCH_THRESHOLD = 8;

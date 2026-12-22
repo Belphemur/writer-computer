@@ -59,6 +59,7 @@ pub static KINDS: [FileKind; 1] = [FileKind {
         run: extract,
         max_bytes: cf::max_read_bytes,
     }),
+    links: None,
 }];
 
 #[cfg(test)]

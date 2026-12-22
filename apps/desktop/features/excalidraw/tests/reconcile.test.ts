@@ -34,6 +34,13 @@ describe("reconcile", () => {
     expect(byId).toEqual({ a: 1, b: 2 });
   });
 
+  it("a link a rename rewrote on disk (its version moved on) replaces the canvas's copy", () => {
+    const local = [el("a", 3, { link: "[[Old]]" })];
+    const m = reconcile(local, [el("a", 4, { link: "[[New]]" })], baseOf(local));
+    expect(m.elements[0]!.link).toBe("[[New]]");
+    expect(m.changed).toBe(true);
+  });
+
   it("on equal versions the lower versionNonce wins, so both sides settle the same way", () => {
     const mine = el("a", 2, { versionNonce: 5, x: "mine" });
     const theirs = el("a", 2, { versionNonce: 9, x: "theirs" });
