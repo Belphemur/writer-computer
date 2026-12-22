@@ -792,10 +792,17 @@ fn write_children(
         st.execute(params![id, h.level, h.text, h.line])?;
     }
     let mut st = conn.prepare_cached(
-        "INSERT INTO blocks(file_id,block_id,kind,start_line,end_line,id_line) VALUES(?1,?2,'table',?3,?4,?5)",
+        "INSERT INTO blocks(file_id,block_id,kind,start_line,end_line,id_line) VALUES(?1,?2,?3,?4,?5,?6)",
     )?;
     for b in &note.blocks {
-        st.execute(params![id, b.id, b.start_line, b.end_line, b.id_line])?;
+        st.execute(params![
+            id,
+            b.id,
+            b.kind,
+            b.start_line,
+            b.end_line,
+            b.id_line
+        ])?;
     }
     let mut st = conn.prepare_cached(
         "INSERT INTO inline_fields(file_id,line,key,canonical_key,raw,wrapping) VALUES(?1,?2,?3,?4,?5,?6)",

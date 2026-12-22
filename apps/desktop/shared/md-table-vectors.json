@@ -234,6 +234,21 @@
         "align": [null, null],
         "rows": [["`x", "y`"]]
       }
+    },
+    {
+      "name": "a setext heading is no table",
+      "lines": ["Title", "---"],
+      "expect": null
+    },
+    {
+      "name": "a heading with a pipe is no table",
+      "lines": ["# H | x", "--- | ---"],
+      "expect": null
+    },
+    {
+      "name": "a delimiter without a pipe is no table",
+      "lines": ["a | b", "---"],
+      "expect": null
     }
   ],
   "plain": [
@@ -316,6 +331,10 @@
     {
       "source": "$1,200",
       "text": "$1,200"
+    },
+    {
+      "source": "[[N\\|x]]",
+      "text": "x"
     }
   ]
 }

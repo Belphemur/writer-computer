@@ -148,11 +148,24 @@ pub fn delimiter_row(line: &str) -> Option<Vec<Align>> {
     )
 }
 
-/// Whether `header` and `delimiter` open a table: a delimiter row whose cell count equals the
-/// header's (the GFM rule, and the one the editor's parser applies).
+/// Whether `line` has a pipe that is not escaped (`\|`).
+fn has_pipe(line: &str) -> bool {
+    let b = line.as_bytes();
+    (0..b.len()).any(|i| b[i] == b'|' && !is_escaped_at(b, i))
+}
+
+/// Whether `header` and `delimiter` open a table, the rule the editor's parser applies: both
+/// have an unescaped pipe, the header line is paragraph text (not a heading, a quote, a list item
+/// or a rule: `markdown_mask`'s reading), and the delimiter row has as many cells as the header.
+/// So `Title` over `---` is a setext heading and `# H | x` a heading, never tables.
 pub fn starts_table(header: &str, delimiter: &str) -> bool {
-    delimiter_row(delimiter)
-        .is_some_and(|d| d.len() == split_row(header.trim_start_matches(SPACE)).len())
+    let header = strip_indent(header);
+    let delimiter = strip_indent(delimiter);
+    has_pipe(header)
+        && has_pipe(delimiter)
+        && crate::markdown_mask::line_classes(header).first()
+            == Some(&crate::markdown_mask::LineClass::Text)
+        && delimiter_row(delimiter).is_some_and(|d| d.len() == split_row(header).len())
 }
 
 fn strip_indent(line: &str) -> &str {
@@ -166,11 +179,11 @@ pub fn parse_table(lines: &[&str]) -> Option<Table> {
     if lines.len() < 2 {
         return None;
     }
-    let delim = delimiter_row(strip_indent(lines[1]))?;
-    let header = split_row(strip_indent(lines[0]));
-    if header.len() != delim.len() {
+    if !starts_table(lines[0], lines[1]) {
         return None;
     }
+    let delim = delimiter_row(strip_indent(lines[1]))?;
+    let header = split_row(strip_indent(lines[0]));
     let body: Vec<Vec<String>> = lines[2..]
         .iter()
         .map(|l| split_row(strip_indent(l)))
@@ -270,88 +283,71 @@ pub fn plain_text(source: &str) -> String {
 pub struct NamedTable {
     /// The id as written, without its caret.
     pub id: String,
+    /// What the id names, as the index stores it (`blocks.kind`): `table`.
+    pub kind: &'static str,
     pub start_line: u32,
     pub end_line: u32,
     pub id_line: u32,
 }
 
-/// Whether a line that is not blank ends a table's body instead of being one more row: a heading,
-/// a quote, a list item or a thematic break starts another block (the GFM rule the editor's parser
-/// applies; a line without a pipe is otherwise a one-cell row).
-fn starts_other_block(line: &str) -> bool {
-    let t = line.trim_start_matches(SPACE);
-    if line.len() - t.len() >= 4 {
-        return false;
-    }
-    let hashes = t.chars().take_while(|&c| c == '#').count();
-    if (1..=6).contains(&hashes)
-        && t[hashes..]
-            .chars()
-            .next()
-            .is_none_or(|c| c == ' ' || c == '\t')
-    {
-        return true;
-    }
-    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    let rule = compact.len() >= 3
-        && compact
-            .chars()
-            .next()
-            .is_some_and(|c| matches!(c, '-' | '*' | '_'))
-        && compact.chars().all(|c| compact.starts_with(c));
-    rule || t.starts_with('>') || crate::tasks::grammar::list_line(t).is_some()
-}
-
 /// Every table of `text` (a whole note, front matter included) that a block id names, in order.
-/// Tables and ids inside front matter, code, math, comments and HTML blocks are not read. A note
-/// with no line that is only a block id costs one pass over its lines and no Markdown scan.
+/// Only a table that is a block of the note itself counts (not one in a quote, a callout or a list
+/// item, and not an indented one), as the editor's tree has it. Tables and ids inside front
+/// matter, code, math, comments and HTML blocks are not read. A note with no line that is only a
+/// block id costs one pass over its lines and no Markdown scan.
 pub fn named_tables(text: &str) -> Vec<NamedTable> {
+    use crate::markdown_mask::{line_classes, standalone_block_id, LineClass};
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
-    if !lines
-        .iter()
-        .any(|l| crate::markdown_mask::standalone_block_id(l).is_some())
-    {
+    if !lines.iter().any(|l| standalone_block_id(l).is_some()) {
         return Vec::new();
     }
-    let opaque = crate::markdown_mask::opaque_lines(text);
-    let blank = |k: usize| lines[k].trim().is_empty();
+    let class = line_classes(text);
+    // a line that is one more row of a table's paragraph (a lazy `2. x` included)
+    let row = |k: usize| {
+        matches!(
+            class[k],
+            LineClass::Text | LineClass::ListItem { interrupts: false }
+        )
+    };
     let id_at = |k: usize| {
-        (k < lines.len() && !opaque[k])
-            .then(|| crate::markdown_mask::standalone_block_id(lines[k]))
+        (k < lines.len() && class[k] == LineClass::Text)
+            .then(|| standalone_block_id(lines[k]))
             .flatten()
     };
-    // the id line stands alone: a blank line, the end, or a construct that interrupts a paragraph
-    let ends_after = |k: usize| k + 1 >= lines.len() || blank(k + 1) || opaque[k + 1];
+    // the id stands alone: a blank line, the end of the note or a code fence after it
+    // (`standsAlone` in `lib/block-ids.ts`)
+    let alone = |k: usize| {
+        k + 1 >= lines.len() || matches!(class[k + 1], LineClass::Blank | LineClass::Fence)
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < lines.len() {
-        let opens =
-            !opaque[i] && !opaque[i + 1] && !blank(i) && starts_table(lines[i], lines[i + 1]);
+        let top_level = !lines[i].starts_with([' ', '\t']);
+        let opens = class[i] == LineClass::Text
+            && row(i + 1)
+            && top_level
+            && starts_table(lines[i], lines[i + 1]);
         if !opens {
             i += 1;
             continue;
         }
         let mut j = i + 2;
-        while j < lines.len()
-            && !opaque[j]
-            && !blank(j)
-            && id_at(j).is_none()
-            && !starts_other_block(lines[j])
-        {
+        while j < lines.len() && row(j) && !(id_at(j).is_some() && alone(j)) {
             j += 1;
         }
         let end = j - 1;
         let mut k = j;
-        while k < lines.len() && !opaque[k] && blank(k) {
+        while k < lines.len() && class[k] == LineClass::Blank {
             k += 1;
         }
-        if let Some(id) = id_at(k).filter(|_| ends_after(k)) {
+        if let Some(id) = id_at(k).filter(|_| alone(k)) {
             out.push(NamedTable {
                 id: id.to_string(),
+                kind: "table",
                 start_line: i as u32 + 1,
                 end_line: end as u32 + 1,
                 id_line: k as u32 + 1,
@@ -379,14 +375,25 @@ pub fn table_by_block_id(text: &str, id: &str) -> Option<Table> {
 }
 
 /// [`table_by_block_id`] over the saved note `input` (vault-relative, or absolute inside `root`),
-/// confined to the vault. `Ok(None)` when the note has no table with that id.
+/// confined to the vault and read with the size and binary guards every opened file has
+/// (`code_files::read_text_guarded`). `Ok(None)` when the note has no table with that id.
 pub fn read_table_by_block_id(
     root: &std::path::Path,
     input: &str,
     id: &str,
 ) -> Result<Option<Table>, crate::vault_ops::VaultOpError> {
-    let note = crate::vault_ops::confine_markdown(root, input)?;
-    let text = crate::vault_ops::read_text(&note.abs)?;
+    use crate::vault_ops::VaultOpError;
+    let note = crate::vault_ops::confine(root, input)?;
+    if !crate::vault_ops::is_markdown_rel(&note.rel) {
+        return Err(VaultOpError::Invalid(format!(
+            "{} is not a markdown note; a table source is a note's table",
+            note.rel
+        )));
+    }
+    let text = crate::code_files::read_text_guarded(&note.abs).map_err(|e| match e {
+        crate::code_files::GuardError::Io(m) if !note.abs.exists() => VaultOpError::NotFound(m),
+        e => VaultOpError::Invalid(format!("{}: {e}", note.rel)),
+    })?;
     Ok(table_by_block_id(&text, id))
 }
 
@@ -614,5 +621,33 @@ mod tests {
         );
         assert!(read_table_by_block_id(&root, "../Budget.md", "t").is_err());
         assert!(read_table_by_block_id(&root, "Missing.md", "t").is_err());
+        // a table source is a note: the refusal says so, not something about properties
+        std::fs::write(root.join("data.csv"), "a,b\n").unwrap();
+        let err = read_table_by_block_id(&root, "data.csv", "t")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a table source"), "{err}");
+        // the size guard every opened file has
+        let big = std::fs::File::create(root.join("Big.md")).unwrap();
+        big.set_len(crate::code_files::max_read_bytes() + 1)
+            .unwrap();
+        let err = read_table_by_block_id(&root, "Big.md", "t")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn a_table_starts_only_where_the_editor_starts_one() {
+        assert!(!starts_table("Title", "---"), "a setext heading");
+        assert!(!starts_table("# H | x", "--- | ---"), "a heading");
+        assert!(!starts_table("- a | b", "--- | ---"), "a list item");
+        assert!(!starts_table("a | b", "---"), "a delimiter without a pipe");
+        assert!(starts_table("a | b", "--- | ---"));
+    }
+
+    #[test]
+    fn the_kind_is_carried_by_the_located_table() {
+        assert_eq!(named_tables("| a |\n| - |\n\n^t\n")[0].kind, "table");
     }
 }

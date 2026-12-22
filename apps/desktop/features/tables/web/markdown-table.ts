@@ -165,6 +165,12 @@ export function scanRow(s: string): CellSpan[] {
 }
 
 const DELIMITER_CELL = /^:?-+:?$/;
+const ATX_HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+
+function hasPipe(s: string): boolean {
+  for (let i = 0; i < s.length; i++) if (s[i] === "|" && !isEscapedAt(s, i)) return true;
+  return false;
+}
 
 function delimiterCells(s: string): CellSpan[] | null {
   if (!s.includes("-") || !/^[\s|:-]+$/.test(s)) return null;
@@ -208,9 +214,14 @@ export function parseTable(lines: readonly string[], headerStart?: number): Mark
     if (firstPrefix.length !== prefix.length) firstPrefix = splitPrefix(lines[0]);
   }
 
-  const delim = delimiterCells(lines[1].slice(prefix.length));
+  const headerText = lines[0].slice(firstPrefix.length);
+  const delimText = lines[1].slice(prefix.length);
+  // the editor's parser rule (and the Rust reader's, `md_table::starts_table`): both rows have an
+  // unescaped pipe and the header is not a heading, so `Title` over `---` and `# H | x` are no tables
+  if (!hasPipe(headerText) || !hasPipe(delimText) || ATX_HEADING.test(headerText)) return null;
+  const delim = delimiterCells(delimText);
   if (!delim) return null;
-  const header = scanRow(lines[0].slice(firstPrefix.length)).map((c) => c.text);
+  const header = scanRow(headerText).map((c) => c.text);
   if (header.length !== delim.length) return null;
 
   const body = lines

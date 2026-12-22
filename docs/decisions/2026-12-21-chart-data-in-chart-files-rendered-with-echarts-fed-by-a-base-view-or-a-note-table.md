@@ -167,3 +167,13 @@ Four phases, one at a time, each validated and reviewed before the next.
 - Research of 2026-12-21 (prior art and libraries; several sizes are estimates and some pages did not load): Obsidian has no official chart view in Bases, community plugins add chart views mostly on ECharts; Mermaid's charts take inline numbers only; the common spec across tools is type, source, x, y, group, aggregation.
 - Revisit when: a real need for a chart with the app closed (a pure-Rust renderer or a sidecar), for CSV or JSON sources, or for options beyond the spec.
 - 2026-12-21: accepted by the maintainer ("everything is approved").
+
+## Amended 2026-12-21 (phase 1 as built; decided in auto mode, review)
+
+- A table's block id follows Obsidian's rule: `^id` alone on a line with a blank line before and after. An id written
+  directly under the last row (no blank line) is also read as naming the table, so an existing id is never turned into a
+  row by the table editor; Writer itself only ever writes the spaced form.
+- Ids match without regard to case, and a repeated id names the first table. Only a top-level table can be named; a
+  table inside a quote, callout or list item is not, and an id after it belongs to that quote or list.
+- The index holds the ids in a `blocks` table (schema 11); the web reveal reads the editor's own syntax tree and the Rust
+  reader the one Markdown scanner (`markdown_mask`), pinned together by shared vectors.

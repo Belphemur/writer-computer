@@ -7,6 +7,7 @@
 // Public shape only (obsidian.d.ts `SectionCache`, `ListItemCache`). Approximations are listed
 // in README.md: no setext headings, no footnote definitions, lists inside block quotes are
 // reported but their parent chain is per quote.
+import { trailingBlockId } from "@/lib/block-ids";
 import type { Pos } from "./vault";
 
 export interface SectionCache {
@@ -33,7 +34,6 @@ const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)(\[(.)\](?:\s+|$))?/;
 const FENCE = /^(\s*)(`{3,}|~{3,})/;
 const HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
 const THEMATIC = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
-const BLOCK_ID = /(?:^|\s)\^([A-Za-z0-9-]+)\s*$/;
 const TABLE_DELIM = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const QUOTE = /^\s{0,3}>/;
 
@@ -81,7 +81,7 @@ export function parseNoteStructure(
 
   const addSection = (type: string, from: number, to: number): void => {
     const section: SectionCache = { type, position: pos(from, to) };
-    const id = BLOCK_ID.exec(lines[to])?.[1];
+    const id = trailingBlockId(lines[to]);
     if (id && type !== "list") section.id = id;
     sections.push(section);
   };
@@ -125,7 +125,7 @@ export function parseNoteStructure(
         },
       };
       if (m[4] !== undefined) item.task = m[5];
-      const id = BLOCK_ID.exec(lines[end])?.[1];
+      const id = trailingBlockId(lines[end]);
       if (id) item.id = id;
       listItems.push(item);
       stack.push({ indent, line: i });

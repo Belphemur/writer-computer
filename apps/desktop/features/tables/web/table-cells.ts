@@ -30,6 +30,7 @@ import {
 } from "./table-state";
 import {
   applyTableEdit,
+  blockEnd,
   exitTable,
   gridFromClipboard,
   isBlankRow,
@@ -522,10 +523,15 @@ function leaveTable(host: TableHost, cell: HTMLElement, how: Leave) {
   if (!ctx) return;
   const { view } = host;
   const { doc } = view.state;
-  if (how === "exit" || (how === "below" && ctx.to >= doc.length)) {
+  // an id written directly under the last row is the table's name, not a line to type on: going
+  // below steps past it (`blockEnd`); after a blank line the caret lands on that blank line
+  const end = blockEnd(view.state, ctx);
+  const below =
+    end > ctx.to && doc.lineAt(end).number === doc.lineAt(ctx.to).number + 1 ? end : ctx.to;
+  if (how === "exit" || (how === "below" && below >= doc.length)) {
     view.dispatch(view.state.update(exitTable(view.state, ctx, ctx.table)));
   } else if (how === "below") {
-    view.dispatch({ selection: EditorSelection.cursor(ctx.to + 1), scrollIntoView: true });
+    view.dispatch({ selection: EditorSelection.cursor(below + 1), scrollIntoView: true });
   } else if (ctx.from > 0) {
     view.dispatch({ selection: EditorSelection.cursor(ctx.from - 1), scrollIntoView: true });
   } else {

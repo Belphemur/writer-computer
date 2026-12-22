@@ -3,7 +3,8 @@
 // table editor makes: the commands, Tab and Enter, leaving the table, paste and format on leave.
 // Written after a blank line (Obsidian's form) the id is outside the `Table` node and no rewrite
 // reaches it. Written directly under the last row, GFM takes it for one more row; the editor's
-// grammar (`blockIdAfterTableExtension`) ends the table there instead, so it stays as written.
+// grammar (`blockIdAfterTableExtension`, in the editor's real list `prosemarkMarkdownSyntaxExtensions`
+// used here) ends the table there instead, so it stays as written.
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
 import { EditorView } from "@codemirror/view";
@@ -11,7 +12,8 @@ import { ensureSyntaxTree } from "@codemirror/language";
 import { GFM } from "@lezer/markdown";
 import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 
-import { blockIdAfterTableExtension } from "@/lib/prosemark-core/markdown/blockIdAfterTable";
+import { prosemarkMarkdownSyntaxExtensions } from "@/lib/prosemark-core/markdown";
+import { tableDecorations } from "../web/table-decorations";
 import {
   exitTable,
   pasteIntoTable,
@@ -25,16 +27,20 @@ import {
 
 const views: EditorView[] = [];
 
-function makeView(doc: string, cursorAt: string, grammar = true): EditorView {
+function makeView(doc: string, cursorAt: string, grammar = true, rendered = false): EditorView {
   const parent = document.createElement("div");
   document.body.appendChild(parent);
-  const extensions = grammar ? [GFM, blockIdAfterTableExtension] : [GFM];
+  const extensions = grammar ? [GFM, prosemarkMarkdownSyntaxExtensions] : [GFM];
   const view = new EditorView({
     parent,
     state: EditorState.create({
       doc,
       selection: EditorSelection.cursor(doc.indexOf(cursorAt) + cursorAt.length),
-      extensions: [markdown({ extensions }), tableEditing()],
+      extensions: [
+        markdown({ extensions }),
+        tableEditing(),
+        ...(rendered ? [tableDecorations()] : []),
+      ],
     }),
   });
   ensureSyntaxTree(view.state, doc.length, 1000);
@@ -177,5 +183,68 @@ describe.each([
     const v = make(doc, "| 1");
     runTableCommand(v, "table.delete");
     expect(text(v)).toBe("Intro\n\n\nAfter");
+  });
+});
+
+describe("an id that names something else is left alone", () => {
+  test.each([
+    ["a quoted table", "> Callout\n> | a |\n> | - |\n> | 1 |\n\n^callout-id\n\nAfter"],
+    ["a table in a list item", "- item\n\n  | a |\n  | - |\n  | 1 |\n\n^list-id\n\nAfter"],
+    // The id sits inside the item, right after the table: only a top-level table is named.
+    [
+      "a table with an id in its list item",
+      "- item\n\n  | a |\n  | - |\n  | 1 |\n\n  ^in-item\n\nAfter",
+    ],
+  ])("deleting %s keeps the id of its container", (_name, doc) => {
+    const v = makeView(doc, "| 1");
+    expect(tableContextAt(v.state)).not.toBeNull();
+    const id = lines(v).find((l) => l.trim().startsWith("^"))!;
+    runTableCommand(v, "table.delete");
+    expect(lines(v)).toContain(id);
+    expect(text(v)).not.toContain("| a");
+  });
+});
+
+describe("a code fence right after the id", () => {
+  const FENCED = "Intro\n\n| a |\n| - |\n| 1 |\n\n^t\n```\ncode\n```";
+  test("the id still names the table: delete takes it, leaving puts the caret below it", () => {
+    const d = makeView(FENCED, "| 1");
+    runTableCommand(d, "table.delete");
+    expect(text(d)).toBe("Intro\n\n```\ncode\n```");
+    const e = makeView(FENCED, "| 1");
+    const ctx = tableContextAt(e.state)!;
+    e.dispatch(e.state.update(exitTable(e.state, ctx, ctx.table)));
+    const caret = e.state.doc.lineAt(e.state.selection.main.head).number;
+    expect(caret).toBeGreaterThan(lines(e).indexOf("^t") + 1);
+    expect(lines(e)).toContain("^t");
+  });
+});
+
+describe("the grammar cuts a table only at an id that stands alone", () => {
+  test("an id glued between rows stays a row", () => {
+    const v = makeView("| a |\n| - |\n^abc\n| 2 |\n\nAfter", "| 2");
+    expect(tableContextAt(v.state)?.table.rows.map((r) => r[0])).toEqual(["^abc", "2"]);
+  });
+  test("a paragraph with a delimiter-like line is not cut", () => {
+    const v = makeView("text\n|---|---|\n^abc\n\nAfter", "text");
+    expect(tableContextAt(v.state)).toBeNull();
+  });
+});
+
+describe("leaving the rendered table below", () => {
+  test("steps past an id written directly under the last row", () => {
+    const v = makeView(DIRECT, "Intro", true, true);
+    const widget = v.contentDOM.querySelector<HTMLElement>(".cm-table-widget")!;
+    const last = widget.querySelector<HTMLElement>(
+      '[data-row="1"][data-col="0"] .cm-table-cell-text',
+    )!;
+    last.focus();
+    last.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    last.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+    );
+    const line = v.state.doc.lineAt(v.state.selection.main.head);
+    expect(line.number).toBeGreaterThan(lines(v).indexOf("^sales-q3") + 1);
+    expectIdKept(v, "direct");
   });
 });

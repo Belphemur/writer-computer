@@ -74,12 +74,15 @@ Built 2026-12-21.
 
 From Obsidian's help, "Link to a block in a note" (help.obsidian.md/links, source `obsidianmd/obsidian-help`, `en/Linking notes and files/Internal links.md`): for structured blocks (lists, quotations, callouts, tables) "the block identifier should be on a separate line, with a blank line before and after"; "Block identifiers can only consist of the letters A-Z and a-z, the digits 0-9, and dashes." The same page warns that links to parts of quotations, callouts and tables are not supported (a link names the whole table).
 
-What Writer reads (`md_table::named_tables`, its web twin `findBlockLine` in `src/lib/block-ids.ts`, both pinned by `shared/block-id-vectors.json`):
+What Writer reads (`md_table::named_tables` in the index; the editor reads its own syntax tree, `findBlockTarget` in `src/lib/block-ids.ts`; both pinned by `shared/block-id-vectors.json`):
 
-- A line that holds only `^id` (blanks around it allowed; letters, digits, dashes) names the table above it when one or more blank lines separate them, and the line after the id is blank or the end of the note. Text glued under the id makes it part of a paragraph: no block id.
-- **The id directly under the last row (no blank line)** names the table too. GFM would read that line as one more row; Writer never does: the editor's grammar ends the table there (`prosemark-core/markdown/blockIdAfterTable.ts`), the line stays as written, and the index reads it the same way. This form is Writer's rule, not Obsidian's documented one.
-- A table's rows end at a blank line or at a line that starts another block (a heading, a quote, a list item, a thematic break); an id after such a block names that block, not the table.
-- Front matter, fenced and indented code, math blocks, `%%` and `<!-- -->` comments and HTML blocks hold no table and no id (`markdown_mask::opaque_lines`, the one Markdown scanner). A quoted or listed table is not read.
+- A line that holds only `^id` (blanks around it allowed; letters, digits, dashes) names the table above it when one or more blank lines separate them, and the id **stands alone**: the line after it is blank, opens a code fence, or there is none. Text glued under the id makes it part of a paragraph: no block id. One predicate per side: `standsAlone` (TS), the `alone` check over `markdown_mask::line_classes` (Rust).
+- **The id directly under the last row (no blank line)** names the table too, when it stands alone. GFM would read that line as one more row; Writer does not: the editor's grammar ends the table there (`prosemark-core/markdown/blockIdAfterTable.ts`, only for a leaf Lezer took as a table, testing the line itself first so a non-id line costs nothing), the line stays as written, and the index reads it the same way. An id glued between two rows, or followed by text, stays a row. This form is Writer's rule, not Obsidian's documented one.
+- **Writer reads the direct form but only ever writes the spaced form** (table, blank line, `^id`). Nothing in phase 1 writes an id; a later writer (phase 2's "name this table") must write the spaced form.
+- A table starts only where the editor starts one: a header row and a delimiter row that each hold an unescaped `|`, with the same number of cells, the header not indented (indented is code) and not another block (a setext or ATX heading, `# H | x`, is no table). Its rows end at a blank line or at a line that starts another block (`markdown_mask::line_classes`: a heading, a quote, a fence, a thematic break, a list item that interrupts a paragraph; a lazy `2. x` stays a row); an id after such a block names nothing.
+- Only a table of the note itself is named: a table inside a quote, a callout or a list item is not read, and an id after its container names the container (Writer leaves it alone).
+- Front matter, fenced and indented code, math blocks, `%%` and `<!-- -->` comments and HTML blocks hold no table and no id (`markdown_mask`, the one Markdown scanner; an id inside a `%%` or `<!-- -->` comment names nothing).
+- A paragraph, list item or task line ending with ` ^id` is revealed at that line by a link (the editor's tree; the index keeps only tables in phase 1).
 - Ids match without regard to case (Obsidian's block cache is keyed lowercase); a repeated id in a note names its first table.
 
 ### Index
@@ -90,7 +93,7 @@ What Writer reads (`md_table::named_tables`, its web twin `findBlockLine` in `sr
 
 ### Reading the table
 
-`md_table` (Tauri-free) reads a table's lines into a header, alignments and rows of cells, each with its source text and a plain-text form (`plain_text`); `table_by_block_id(text, id)` and `read_table_by_block_id(root, path, id)` (the saved note, confined to the vault) give "the table `^id` names" for phase 2, from the file, never from a stale index range. It is pinned to the `tables` feature's reader (`scanRow`, `parseTable`, `plainCellText`) by `shared/md-table-vectors.json`, which both sides pass. Known shared defects, pinned not endorsed: `snake_case` reads as `snakecase` (an underscore inside a word is taken for emphasis; phase 2 matches columns by name, so this will bite); a row longer than the header widens the table (GFM cuts it); a pipe inside inline code splits the cell unless written `\|` (the GFM rule, but surprising).
+`md_table` (Tauri-free) reads a table's lines into a header, alignments and rows of cells, each with its source text and a plain-text form (`plain_text`); `table_by_block_id(text, id)` and `read_table_by_block_id(root, path, id)` (the saved note, confined to the vault, refused unless it is a Markdown note, read with the 20 MiB cap of `code_files::read_text_guarded`) give "the table `^id` names" for phase 2, from the file, never from a stale index range. It is pinned to the `tables` feature's reader (`scanRow`, `parseTable`, `plainCellText`) by `shared/md-table-vectors.json`, which both sides pass. Known shared defects, pinned not endorsed: `snake_case` reads as `snakecase` (an underscore inside a word is taken for emphasis; phase 2 matches columns by name, so this will bite); a row longer than the header widens the table (GFM cuts it); a pipe inside inline code splits the cell unless written `\|` (the GFM rule, but surprising).
 
 ### Links
 
@@ -99,7 +102,7 @@ What Writer reads (`md_table::named_tables`, its web twin `findBlockLine` in `sr
 
 ### The table editor
 
-Every edit (the commands, Tab and Enter, paste, format on leave, the rendered table's cells) rewrites only the `Table` node, so an id after a blank line was always kept; an id directly under the last row was read as a row and the next rewrite made it `| ^id |  |`. Now that line ends the table, so no edit reaches it. Leaving the table (Escape, Mod-Enter, Enter on an empty last row) puts the caret below the id, never between the table and it. Deleting the table deletes its id line with it. Tests: `features/tables/tests/table-block-id.test.ts`.
+Every edit (the commands, Tab and Enter, paste, format on leave, the rendered table's cells) rewrites only the `Table` node, so an id after a blank line was always kept; an id directly under the last row was read as a row and the next rewrite made it `| ^id |  |`. Now that line ends the table, so no edit reaches it. Leaving the table (Escape, Mod-Enter, Enter on an empty last row) puts the caret below the id, never between the table and it. Deleting a top-level table deletes its id line with it; deleting a table inside a quote, a callout or a list keeps the container's id. With a code fence right after the id, delete and leave act as with a blank line. Tests: `features/tables/tests/table-block-id.test.ts`.
 
 ## Links
 

@@ -45,7 +45,7 @@ import {
   type MarkdownTable,
   type TableCursor,
 } from "./markdown-table";
-import { blockIdLineAfter } from "@/lib/block-ids";
+import { blockIdLineOf } from "@/lib/block-ids";
 import { isCommunityPluginRunning } from "@/lib/community-plugins";
 import { getTableEditorView, setTableContextProbe, setTableEditorView } from "./active";
 import {
@@ -135,13 +135,13 @@ export function tableNodeLines(
   };
 }
 
-function tableNodeAt(state: EditorState, pos: number): { from: number; to: number } | null {
+function tableNodeAt(state: EditorState, pos: number): SyntaxNode | null {
   const tree =
     ensureSyntaxTree(state, Math.min(state.doc.length, pos + 1), 25) ?? syntaxTree(state);
-  let table: { from: number; to: number } | null = null;
+  let table: SyntaxNode | null = null;
   for (let n: SyntaxNode | null = tree.resolveInner(pos, 1); n; n = n.parent) {
     if (CODE_NODES.has(n.name)) return null;
-    if (n.name === "Table" && !table) table = { from: n.from, to: n.to };
+    if (n.name === "Table" && !table) table = n;
   }
   return table;
 }
@@ -518,14 +518,17 @@ function exitBelow(
 }
 
 /**
- * Where the table's block ends: the line of the `^id` that names it (`lib/block-ids.ts`) when
- * there is one, else its last row. Leaving or deleting the table goes past the id, so the id stays
- * right under its table (or goes with it) and never ends up naming the next paragraph.
+ * Where the table's block ends: the line of the `^id` that names it (`blockIdLineOf`) when the
+ * table is a block of the note itself and an id names it, else its last row. A table in a quote,
+ * a callout or a list is never named by the id after its container, so that id is left alone.
+ * Leaving or deleting the table goes past its own id, so the id stays right under its table (or
+ * goes with it) and never ends up naming the next paragraph.
  */
-function blockEnd(state: EditorState, ctx: TableContext): number {
-  const { doc } = state;
-  const id = blockIdLineAfter((n) => doc.line(n).text, doc.lines, doc.lineAt(ctx.to).number);
-  return id === null ? ctx.to : doc.line(id).to;
+export function blockEnd(state: EditorState, ctx: TableContext): number {
+  const line = state.doc.lineAt(ctx.from);
+  const node = tableNodeAt(state, line.from + line.text.indexOf("|"));
+  const id = node ? blockIdLineOf(state, node) : null;
+  return id === null ? ctx.to : id.to;
 }
 
 export function exitTable(

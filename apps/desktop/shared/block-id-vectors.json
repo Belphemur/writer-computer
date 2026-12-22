@@ -1,5 +1,5 @@
 {
-  "comment": "Block ids that name a table (SPECs/charts-spec.md, Block ids on tables). `lines`: a line and the id it holds alone (`^id`, letters A-Z a-z, digits, dashes; Obsidian's rule), else null. `documents`: a note, an id, and the 1-based line range [header, last row] of the table that id names, else null. Read by src-tauri/src/md_table.rs (named_tables, markdown_mask::standalone_block_id) and tests/block-ids.test.ts (standaloneBlockId; findBlockLine gives the header line).",
+  "comment": "Block ids that name a table (SPECs/charts-spec.md, Block ids on tables). `lines`: a line and the id it holds alone (`^id`, letters A-Z a-z, digits, dashes; Obsidian's rule), else null. `documents`: a note, an id, and the 1-based line range [header, last row] of the table that id names, else null. The id stands alone when the line after it is blank, a code fence or the end. Read by src-tauri/src/md_table.rs (named_tables, markdown_mask::standalone_block_id) and tests/block-ids.test.ts, which asks the editor's own syntax tree (findBlockTarget: the header line of the Table node the id names), so the index and the editor agree on every document here.",
   "lines": [
     {
       "line": "^abc",
@@ -150,6 +150,78 @@
     {
       "name": "a table inside a code fence",
       "text": "```\n| a |\n| - |\n```\n\n^t\n",
+      "id": "t",
+      "table": null
+    },
+    {
+      "name": "a fence right after the id",
+      "text": "| a |\n| - |\n\n^t\n```\ncode\n```\n",
+      "id": "t",
+      "table": [1, 2]
+    },
+    {
+      "name": "a heading glued above the table",
+      "text": "# H\n| a |\n| - |\n\n^t\n",
+      "id": "t",
+      "table": [2, 3]
+    },
+    {
+      "name": "a paragraph glued above the table",
+      "text": "para\n| a |\n| - |\n\n^t\n",
+      "id": "t",
+      "table": [2, 3]
+    },
+    {
+      "name": "an indented table is code",
+      "text": "Intro\n\n    | a |\n    | - |\n\n^t\n",
+      "id": "t",
+      "table": null
+    },
+    {
+      "name": "a lazy `2. x` under a table is a row",
+      "text": "| a |\n| - |\n2. x\n\n^t\n",
+      "id": "t",
+      "table": [1, 3]
+    },
+    {
+      "name": "a list item under a table ends it",
+      "text": "| a |\n| - |\n- x\n\n^t\n",
+      "id": "t",
+      "table": null
+    },
+    {
+      "name": "a quoted table names nothing",
+      "text": "> | a |\n> | - |\n\n^t\n",
+      "id": "t",
+      "table": null
+    },
+    {
+      "name": "a table in a list item names nothing",
+      "text": "- item\n\n  | a |\n  | - |\n\n^t\n",
+      "id": "t",
+      "table": null
+    },
+    {
+      "name": "an id glued between rows is a row",
+      "text": "| a |\n| - |\n^abc\n| 2 |\n\n^t\n",
+      "id": "t",
+      "table": [1, 4]
+    },
+    {
+      "name": "an id glued between rows names nothing",
+      "text": "| a |\n| - |\n^abc\n| 2 |\n\n^t\n",
+      "id": "abc",
+      "table": null
+    },
+    {
+      "name": "text under a glued id makes both rows",
+      "text": "| a |\n| - |\n^t\ntext\n",
+      "id": "t",
+      "table": null
+    },
+    {
+      "name": "a setext heading is no table",
+      "text": "Title\n---\n\n^t\n",
       "id": "t",
       "table": null
     }
