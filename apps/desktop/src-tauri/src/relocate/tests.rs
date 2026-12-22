@@ -450,3 +450,274 @@ fn the_staged_commit_and_the_rollback_run_under_the_note_write_lock() {
         "a stamper cannot rename in between"
     );
 }
+
+/// A plain drawing whose elements link `[[Old]]` and `[[Old#H|a]]`: the drawing kind's own contract
+/// fixture (a file that is not Markdown, for the tests below that need one).
+fn drawing() -> &'static str {
+    crate::index::kinds::by_id("drawing")
+        .and_then(|k| k.links)
+        .and_then(|l| l.fixture)
+        .expect("the drawing kind has a fixture")
+        .1
+}
+
+#[test]
+fn a_drawing_whose_commit_fails_is_restored_with_everything_else() {
+    use std::cell::Cell;
+    let (_v, _d, root, index) = vault(&[
+        ("Old.md", "o\n"),
+        ("Home.md", "[[Old]]\n"),
+        ("Arch.excalidraw", drawing()),
+    ]);
+    let p = plan(&root, &index, "Old.md", "New.md", true).unwrap();
+    assert_eq!(p.edits.len(), 2, "the drawing and the note");
+    let calls = Cell::new(0);
+    let e = apply_with(&p, &|temp, target| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            Err(std::io::Error::other("injected"))
+        } else {
+            fs::rename(temp, target)
+        }
+    })
+    .unwrap_err();
+    assert!(e.changed.is_empty() && !e.moved, "{e}");
+    assert!(root.join("Old.md").exists() && !root.join("New.md").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("Home.md")).unwrap(),
+        "[[Old]]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("Arch.excalidraw")).unwrap(),
+        drawing()
+    );
+    let strays = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".~"))
+        .count();
+    assert_eq!(strays, 0);
+}
+
+#[test]
+fn a_rename_with_a_feature_off_rewrites_the_same_files_as_with_it_on() {
+    let files = [
+        ("Old.md", "o\n"),
+        ("Home.md", "[[Old]]\n"),
+        ("q.base", "x: link(\"Old\")\n"),
+        ("Arch.excalidraw", drawing()),
+    ];
+    let edits = |off: &[&str]| {
+        let policy = crate::code_files::Policy {
+            features_off: off.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        crate::code_files::with_policy_for_test(policy, || {
+            let (_v, _d, root, index) = vault(&files);
+            let p = plan(&root, &index, "Old.md", "New.md", true).unwrap();
+            let mut e: Vec<_> = p
+                .edits
+                .iter()
+                .map(|e| (e.rel.clone(), e.after.clone(), e.links))
+                .collect();
+            e.sort();
+            e
+        })
+    };
+    let on = edits(&[]);
+    assert_eq!(on.len(), 3, "{on:?}");
+    assert_eq!(edits(&["bases"]), on);
+    assert_eq!(edits(&["excalidraw"]), on);
+    assert_eq!(edits(&["bases", "excalidraw"]), on);
+}
+
+#[test]
+fn what_a_kind_reads_as_a_link_its_entry_rewrites() {
+    use crate::index::kinds::registry;
+    use crate::index::link_rewrite::LinkSource;
+    use crate::index::resolve::PathIndex;
+    let mut tested = 0;
+    for kind in registry() {
+        let (Some(extract), Some(links)) = (&kind.extract, &kind.links) else {
+            continue;
+        };
+        let (path, text) = links.fixture.unwrap_or_else(|| {
+            panic!(
+                "kind {} reads and rewrites links: give its entry a fixture",
+                kind.id
+            )
+        });
+        let read = |text: &str| {
+            (extract.run)(Path::new(path), text.as_bytes())
+                .unwrap()
+                .links
+        };
+        assert_eq!(read(text), ["[[Old]]", "[[Old#H|a]]"], "{}", kind.id);
+        let before = PathIndex::from_paths(["Old.md".to_string(), path.to_string()]);
+        let after = PathIndex::from_paths(["New.md".to_string(), path.to_string()]);
+        let moves = Moves::from([("Old.md".to_string(), "New.md".to_string())]);
+        let rw = (links.rewrite)(&LinkSource {
+            text,
+            src: path,
+            src_after: path,
+            moves: &moves,
+            before: &before,
+            after: &after,
+        })
+        .unwrap();
+        assert_eq!(rw.changed, 2, "{}", kind.id);
+        assert_eq!(read(&rw.text), ["[[New]]", "[[New#H|a]]"], "{}", kind.id);
+        tested += 1;
+    }
+    assert!(tested >= 1);
+}
+
+#[test]
+fn relocate_names_no_file_format() {
+    // the dispatcher knows no suffix and no kind id: the registry says what rewrites a file
+    let source = include_str!("mod.rs");
+    let code = source.split("#[cfg(test)]").next().unwrap();
+    let mut words: Vec<String> = Vec::new();
+    for kind in crate::index::kinds::registry() {
+        words.push(format!("\"{}\"", kind.id));
+        words.extend(kind.matches.iter().map(|m| format!("\"{m}\"")));
+    }
+    // nor a test of one: the registry answers "which kind is this file"
+    words.push("is_markdown_rel".into());
+    words.push("ends_with(\"".into());
+    for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+        for w in &words {
+            assert!(
+                !line.contains(w.as_str()),
+                "relocate/mod.rs names {w}: {line}"
+            );
+        }
+    }
+}
+
+/// A folder move with a feature off: the files of the switched-off kind are moved and rewritten at
+/// their new place, like the ones the index lists.
+#[test]
+fn a_folder_move_with_a_feature_off_rewrites_its_unlisted_files_at_their_new_place() {
+    let policy = |off: &str| crate::code_files::Policy {
+        features_off: [off.to_string()].into(),
+        ..Default::default()
+    };
+    let drawing_text = drawing().replace("[[Old", "[[docs/Old");
+    for (off, file, text, want) in [
+        (
+            "excalidraw",
+            "docs/Arch.excalidraw",
+            drawing_text.as_str(),
+            drawing_text
+                .replace("[[docs/Old", "[[notes/Old")
+                .replace("\"version\":1", "\"version\":2"),
+        ),
+        (
+            "bases",
+            "docs/q.base",
+            "x: link(\"docs/Old\")\n",
+            "x: link(\"notes/Old\")\n".to_string(),
+        ),
+    ] {
+        crate::code_files::with_policy_for_test(policy(off), || {
+            let (_v, _d, root, index) = vault(&[("docs/Old.md", "o\n"), (file, text)]);
+            let p = plan(&root, &index, "docs", "notes", true).unwrap();
+            apply(&p).unwrap_or_else(|e| panic!("{off}: {e}"));
+            let moved = file.replace("docs/", "notes/");
+            assert_eq!(
+                fs::read_to_string(root.join(&moved)).unwrap(),
+                want,
+                "{off}"
+            );
+            assert!(!root.join("docs").exists());
+        });
+    }
+}
+
+#[test]
+fn a_markdown_file_that_is_no_listed_kind_is_still_a_note_to_a_rename() {
+    let (_v, _d, root, index) = vault(&[("n/Src.markdown", "[[./Side]]\n"), ("n/Side.md", "s\n")]);
+    let p = plan(&root, &index, "n/Src.markdown", "deep/Src.markdown", true).unwrap();
+    apply(&p).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("deep/Src.markdown")).unwrap(),
+        "[[../n/Side]]\n"
+    );
+}
+
+#[test]
+fn a_drawing_above_the_read_guard_is_never_read_with_the_feature_on_or_off() {
+    let big = format!(
+        "{}{}",
+        drawing()
+            .replacen("\"link\":\"[[Old]]\"", "\"link\":\"[[Old]]\",\"pad\":\"", 1)
+            .trim_end_matches("}")
+            .trim_end_matches("]"),
+        "x".repeat(usize::try_from(crate::code_files::max_read_bytes()).unwrap() + 1)
+    );
+    let edits = |off: &[&str]| {
+        let policy = crate::code_files::Policy {
+            features_off: off.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        crate::code_files::with_policy_for_test(policy, || {
+            let (_v, _d, root, index) = vault(&[("Old.md", "o\n"), ("Big.excalidraw", &big)]);
+            let p = plan(&root, &index, "Old.md", "New.md", true).unwrap();
+            (p.edits.len(), p.unreadable.len())
+        })
+    };
+    assert_eq!(edits(&[]), (0, 0));
+    assert_eq!(edits(&["excalidraw"]), (0, 0));
+}
+
+#[test]
+fn move_path_counts_the_files_it_could_not_read() {
+    let (_v, _d, root, index) = vault(&[
+        ("Old.md", "o\n"),
+        ("Home.md", "[[Old]]\n"),
+        ("Arch.excalidraw", drawing()),
+    ]);
+    fs::write(root.join("Arch.excalidraw"), "{ broken [[Old]]").unwrap();
+    let m = move_path(&root, Some(&index), MoveScope::Strict, "Old.md", "New.md").unwrap();
+    assert_eq!((m.files, m.unreadable), (1, 1));
+}
+
+#[test]
+fn a_link_between_two_unlisted_files_follows_a_folder_move() {
+    let policy = crate::code_files::Policy {
+        features_off: ["excalidraw".to_string()].into(),
+        ..Default::default()
+    };
+    crate::code_files::with_policy_for_test(policy, || {
+        let target = drawing().replace("[[Old", "[[x");
+        let ref_ = drawing().replace("[[Old", "[[docs/Target.excalidraw");
+        let (_v, _d, root, index) = vault(&[
+            ("docs/Target.excalidraw", target.as_str()),
+            ("docs/Ref.excalidraw", ref_.as_str()),
+        ]);
+        let p = plan(&root, &index, "docs", "notes", true).unwrap();
+        apply(&p).unwrap();
+        let text = fs::read_to_string(root.join("notes/Ref.excalidraw")).unwrap();
+        assert!(text.contains("[[notes/Target.excalidraw]]"), "{text}");
+    });
+}
+
+#[test]
+fn an_authorized_rename_of_a_drawing_note_still_validates_its_name() {
+    let (_v, _d, root, index) = vault(&[
+        ("S.excalidraw.md", "x\n"),
+        ("Home.md", "[[S.excalidraw]]\n"),
+    ]);
+    let go = |to: &str| {
+        move_path(
+            &root,
+            Some(&index),
+            MoveScope::Authorized,
+            "S.excalidraw.md",
+            to,
+        )
+    };
+    assert!(go("a#b.excalidraw.md").is_err());
+    assert!(go("fine.excalidraw.md").is_ok());
+}

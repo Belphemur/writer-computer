@@ -6,6 +6,7 @@
 //! (same scanner as the index). Pure text transforms; the commands do the I/O.
 
 use crate::index::frontmatter::fm_span;
+use crate::index::link_rewrite::{LinkRewrite, LinkSource, Moves, Referrers, Rewrite, Unparsable};
 use crate::index::markdown::{
     fence_closes, fence_open, mask_code_spans, percent_decode, scan_links, LinkKind, ParsedLink,
 };
@@ -14,18 +15,6 @@ use crate::index::resolve::PathIndex;
 pub struct Move<'a> {
     pub old: &'a str,
     pub new: &'a str,
-}
-
-/// Where each moved file goes: the one file of a file move, every file of a folder move. A link
-/// that resolves (before the move) to a key is retargeted to its value.
-pub type Moves = std::collections::HashMap<String, String>;
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Rewrite {
-    pub text: String,
-    pub changed: usize,
-    /// Links that point at the file but whose text could not be located.
-    pub skipped: usize,
 }
 
 fn folder_of(path: &str) -> &str {
@@ -342,6 +331,37 @@ pub fn rewrite_text(
         })
         .collect();
     apply_found(text, found, src_before, src_after, &one(mv), before, after)
+}
+
+/// The note kind's entry in the file-kind registry: the links of a note, found by the index.
+pub const NOTE_LINKS: LinkRewrite = LinkRewrite {
+    rewrite: rewrite_note_kind,
+    referrers: Referrers::Backlinks,
+    #[cfg(test)]
+    fixture: None,
+};
+
+/// The base kind's entry: a `.base` is not link-indexed, so its referrers are found by name.
+pub const BASE_LINKS: LinkRewrite = LinkRewrite {
+    rewrite: rewrite_base_kind,
+    referrers: Referrers::NameScan,
+    #[cfg(test)]
+    fixture: None,
+};
+
+fn rewrite_note_kind(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {
+    Ok(rewrite_text_many(
+        s.text,
+        s.src,
+        s.src_after,
+        s.moves,
+        s.before,
+        s.after,
+    ))
+}
+
+fn rewrite_base_kind(s: &LinkSource<'_>) -> Result<Rewrite, Unparsable> {
+    Ok(rewrite_base_text(s.text, s.src, s.moves, s.before, s.after))
 }
 
 /// [`rewrite_text`] for a move of several files at once (a folder).

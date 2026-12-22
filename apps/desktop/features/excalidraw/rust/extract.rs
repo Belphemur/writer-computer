@@ -5,6 +5,7 @@
 //! backlinks and the graph see them for `.excalidraw` and `.excalidraw.md` alike.
 
 use super::excalidraw_md::{self, Format};
+use super::link_rewrite;
 use crate::code_files as cf;
 use crate::index::kinds::{Extract, ExtractError, Extracted, FileKind, Gate, IndexAs, TextSource};
 use std::path::Path;
@@ -61,6 +62,7 @@ pub static KINDS: [FileKind; 1] = [FileKind {
         run: extract,
         max_bytes,
     }),
+    links: Some(link_rewrite::LINKS),
 }];
 
 #[cfg(test)]

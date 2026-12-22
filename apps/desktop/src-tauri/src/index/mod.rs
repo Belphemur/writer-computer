@@ -21,6 +21,7 @@ pub mod fts;
 pub mod graph;
 pub mod inline_fields;
 pub mod kinds;
+pub mod link_rewrite;
 pub(crate) mod markdown;
 pub mod names;
 pub(crate) mod note;

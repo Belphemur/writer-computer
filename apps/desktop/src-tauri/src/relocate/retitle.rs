@@ -87,7 +87,7 @@ pub fn plan(
         is_dir: false,
         linked: true,
         // the note's own edit is written like a moved note's, after nothing moved
-        moved: super::linkfix::Moves::from([(src.rel.clone(), src.rel.clone())]),
+        moved: crate::index::link_rewrite::Moves::from([(src.rel.clone(), src.rel.clone())]),
         case_only: false,
         edits: Vec::new(),
         skipped: 0,
