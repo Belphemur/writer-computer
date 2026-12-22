@@ -367,6 +367,17 @@ pub(super) fn conditions(named: &[String], o: &SearchOptions) -> Res<(String, Ve
 }
 
 impl Index {
+    /// Whether the file at `path` satisfies `cond` (a condition over `files f`, bound by `args`).
+    fn accepted_by(&self, path: &str, cond: &str, args: &[SqlValue]) -> Res<bool> {
+        let sql = format!("SELECT 1 FROM files f WHERE f.path = ? AND ({cond})");
+        self.read(|c| {
+            let mut binds: Vec<SqlValue> = vec![path.to_string().into()];
+            binds.extend(args.iter().cloned());
+            let mut st = c.prepare_cached(&sql)?;
+            Ok(st.exists(params_from_iter(binds))?)
+        })
+    }
+
     /// Ranked full-text search. Never fails on odd input: the query is
     /// translated by [`parse_query`] (only size limits are `Invalid`).
     pub fn search(&self, query: &str, opts: &SearchOptions) -> Res<SearchPage> {
@@ -489,6 +500,7 @@ impl Index {
         let snippet_len = opts.snippet_len.unwrap_or(DEFAULT_SNIPPET_LEN) as usize;
         let max_snippets = opts.max_snippets.unwrap_or(DEFAULT_SNIPPETS) as usize;
         let mut hits = Vec::with_capacity(raw.len());
+        let via_filters = if case { plan.via_filters() } else { None };
         let matcher = if case || max_snippets > 0 {
             Some(LineMatcher::new()?)
         } else {
@@ -517,10 +529,19 @@ impl Index {
                 }
                 _ => (Vec::new(), false),
             };
+            let mut score = r.score;
             if case && !unscored {
                 snippets.retain_mut(|s| keep_case_matches(s, &plan.positives));
                 if snippets.is_empty() {
-                    continue;
+                    // no line has the exact spelling: the file stays only when a filter branch
+                    // accepts it without its text (`Foo OR tag:x`), then it is an unscored hit
+                    let Some((via, via_args)) = &via_filters else {
+                        continue;
+                    };
+                    if !self.accepted_by(&r.path, via, via_args)? {
+                        continue;
+                    }
+                    score = 0.0;
                 }
                 snippets.truncate(max_snippets);
             }
@@ -530,7 +551,7 @@ impl Index {
                 title_override: r.title_override,
                 folder: r.folder,
                 kind: r.kind,
-                score: r.score,
+                score,
                 fuzzy: false,
                 snippets,
                 stale,

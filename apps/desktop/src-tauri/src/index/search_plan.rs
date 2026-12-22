@@ -239,6 +239,37 @@ impl Plan {
         (sql, binds)
     }
 
+    /// The condition the query's filter branches alone satisfy: every scoring text leaf is false,
+    /// an excluded one stays. `None` when the query has no filter, so no file can match through
+    /// one (`Foo OR tag:x` is satisfied by a tagged file whatever its text says).
+    pub fn via_filters(&self) -> Option<(String, Vec<SqlValue>)> {
+        fn has_filter(n: &Node) -> bool {
+            match n {
+                Node::Leaf(_) => false,
+                Node::Filter(_) => true,
+                Node::Not(x) => has_filter(x),
+                Node::And(c) | Node::Or(c) => c.iter().any(has_filter),
+            }
+        }
+        if !has_filter(&self.node) {
+            return None;
+        }
+        let mut binds = Vec::new();
+        let sql = self.render(
+            &self.node,
+            &mut |i, binds| {
+                if self.leaves[i].scoring {
+                    "0".to_string()
+                } else {
+                    binds.push(self.leaves[i].fts.clone().into());
+                    "f.id IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?)".to_string()
+                }
+            },
+            &mut binds,
+        );
+        Some((sql, binds))
+    }
+
     /// The leaf that must match for any file to match (a conjunct from the root): it drives the
     /// query as the old flat query's `MATCH` did.
     fn driver(&self) -> Option<usize> {

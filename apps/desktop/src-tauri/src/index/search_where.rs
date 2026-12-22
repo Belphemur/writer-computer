@@ -27,6 +27,8 @@ pub fn resolve_filter(index: &Arc<Index>, query: &str, opts: &mut SearchOptions)
     if src.trim().is_empty() {
         return Ok(());
     }
+    // a bad expression is an error whatever the text matches: checked before any early return
+    check_functions(&src)?;
     let expr = parse_query(query, opts.as_you_type)?;
     // the files the search itself accepts: its text and filters, its scope; no query is every file
     let (pred, mut args, named) = match Plan::compile(&expr) {
@@ -42,7 +44,6 @@ pub fn resolve_filter(index: &Arc<Index>, query: &str, opts: &mut SearchOptions)
     };
     let (opt_sql, opt_args) = conditions(&named, opts)?;
     args.extend(opt_args);
-    check_functions(&src)?;
     let zone = crate::local_time::Zone::system()
         .map_err(|e| IndexError::Internal(format!("local time zone: {e}")))?;
     let mut doc = Document::default();
@@ -83,26 +84,52 @@ pub fn search_filtered(
 /// where it is.
 fn check_functions(src: &str) -> Res<()> {
     use crate::bases::ast::Expr as B;
-    let Ok(ast) = crate::bases::parser::parse(src) else {
-        return Ok(());
+    use crate::bases::functions::FunctionInfo;
+    let ast = match crate::bases::parser::parse(src) {
+        Ok(ast) => ast,
+        Err(e) => {
+            // the wording of the engine's own filter syntax error
+            let (line, col) = e.line_col(src);
+            return Err(IndexError::Invalid(format!(
+                "where `{src}`: {} (line {line}, column {col})",
+                e.message
+            )));
+        }
     };
     let infos = crate::bases::functions::function_infos();
-    fn walk(e: &B, infos: &[crate::bases::functions::FunctionInfo], bad: &mut Option<String>) {
+    /// `Some(message)` when no function of that kind and name takes `n` arguments.
+    fn check(infos: &[FunctionInfo], kind: &str, name: &str, n: usize) -> Option<String> {
+        let same: Vec<&FunctionInfo> = infos
+            .iter()
+            .filter(|f| f.kind == kind && f.name == name)
+            .collect();
+        if same.is_empty() {
+            return Some(format!("unknown function {name}()"));
+        }
+        if same
+            .iter()
+            .any(|f| n >= f.min_args && f.max_args.is_none_or(|m| n <= m))
+        {
+            return None;
+        }
+        Some(format!("{name}() does not take {n} argument(s)"))
+    }
+    fn walk(e: &B, infos: &[FunctionInfo], bad: &mut Option<String>) {
         match e {
             B::Call(callee, args) => {
                 match &**callee {
-                    B::Ident(n) if !infos.iter().any(|f| f.kind == "global" && f.name == *n) => {
-                        bad.get_or_insert_with(|| n.clone());
+                    B::Ident(n) => {
+                        if let Some(m) = check(infos, "global", n, args.len()) {
+                            bad.get_or_insert(m);
+                        }
                     }
-                    B::Member(_, m)
-                        if !infos.iter().any(|f| f.kind == "method" && f.name == *m) =>
-                    {
-                        bad.get_or_insert_with(|| m.clone());
+                    B::Member(recv, m) => {
+                        if let Some(msg) = check(infos, "method", m, args.len()) {
+                            bad.get_or_insert(msg);
+                        }
+                        walk(recv, infos, bad);
                     }
                     other => walk(other, infos, bad),
-                }
-                if let B::Member(recv, _) = &**callee {
-                    walk(recv, infos, bad);
                 }
                 args.iter().for_each(|a| walk(a, infos, bad));
             }
@@ -118,8 +145,8 @@ fn check_functions(src: &str) -> Res<()> {
     let mut bad = None;
     walk(&ast, &infos, &mut bad);
     match bad {
-        Some(name) => Err(IndexError::Invalid(format!(
-            "where `{src}`: unknown function {name}(); `writer functions` lists them"
+        Some(msg) => Err(IndexError::Invalid(format!(
+            "where `{src}`: {msg}; `writer functions` lists them"
         ))),
         None => Ok(()),
     }

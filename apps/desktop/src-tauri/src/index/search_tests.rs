@@ -1643,3 +1643,58 @@ fn deeply_nested_not_is_bounded_like_parentheses() {
         Err(IndexError::Invalid(_))
     ));
 }
+
+#[test]
+fn an_explicit_and_ends_a_run_of_alternative_filters() {
+    use super::search_query::{parse_query, Expr};
+    // `kind:pdf` stays required: only filters of one run are alternatives
+    let Expr::And(v) = parse_query("kind:pdf AND tag:budget kind:code", false).unwrap() else {
+        panic!("an AND of three");
+    };
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(v.iter().all(|e| matches!(e, Expr::Filter(_))));
+    // the implicit run is still alternatives
+    assert!(matches!(
+        parse_query("kind:pdf kind:code", false).unwrap(),
+        Expr::Or(_)
+    ));
+}
+
+#[test]
+fn a_bad_where_is_an_error_even_when_the_query_selects_nothing() {
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    for (q, w, what) in [
+        ("zzzznomatch", "file.hasTag()", "does not take 0"),
+        ("-draft", "nosuchfunction(1)", "unknown function"),
+        ("-draft", "status ==", "column"),
+    ] {
+        let IndexError::Invalid(msg) = filtered(&index, q, w).unwrap_err() else {
+            panic!("{w}: Invalid");
+        };
+        assert!(msg.contains(what), "{w}: {msg}");
+    }
+}
+
+#[test]
+fn case_keeps_a_file_a_filter_branch_accepts_even_when_its_text_has_another_spelling() {
+    let v = V::new();
+    v.write(
+        "A.md",
+        "---\ntags: [budget]\n---\nonly lowercase waste here\n",
+    );
+    v.write("B.md", "no tag, lowercase waste too\n");
+    v.write("C.md", "Waste with the capital\n");
+    let index = v.index();
+    let case = SearchOptions {
+        case_sensitive: true,
+        ..Default::default()
+    };
+    let page = index.search("Waste OR tag:budget", &case).unwrap();
+    let paths: Vec<&str> = page.hits.iter().map(|h| h.path.as_str()).collect();
+    assert!(paths.contains(&"A.md"), "{paths:?}");
+    assert!(paths.contains(&"C.md"), "{paths:?}");
+    assert!(!paths.contains(&"B.md"), "{paths:?}");
+    let a = page.hits.iter().find(|h| h.path == "A.md").unwrap();
+    assert!(a.snippets.is_empty() && a.score == 0.0);
+}

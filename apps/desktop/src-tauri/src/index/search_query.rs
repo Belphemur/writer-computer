@@ -468,6 +468,10 @@ fn alternatives(ops: Vec<(Expr, bool)>) -> Vec<Expr> {
     let mut out: Vec<Expr> = Vec::new();
     let mut groups: Vec<(&'static search_filters::FilterSpec, usize)> = Vec::new();
     for (e, explicit) in ops {
+        // an explicit `AND` ends every run: `kind:pdf AND tag:x kind:code` keeps the pdf required
+        if explicit {
+            groups.clear();
+        }
         if let Expr::Filter(f) = &e {
             let spec = f.spec();
             if spec.alternatives && !explicit {
