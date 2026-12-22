@@ -347,6 +347,8 @@ struct Parser {
     toks: Vec<Tok>,
     pos: usize,
     strict: bool,
+    /// `NOT`s and groups open now: bounded by [`MAX_DEPTH`] like the parentheses.
+    depth: usize,
 }
 
 fn dangling(op: &str) -> IndexError {
@@ -415,7 +417,15 @@ impl Parser {
         match tok {
             Tok::Not => {
                 self.pos += 1;
-                match self.unary()? {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return Err(IndexError::Invalid(format!(
+                        "search query nests NOT and parentheses more than {MAX_DEPTH} deep"
+                    )));
+                }
+                let inner = self.unary();
+                self.depth -= 1;
+                match inner? {
                     Some(e) => Ok(Some(Expr::negate(e))),
                     None if self.strict => Err(IndexError::Invalid(
                         "`NOT` needs a term after it; write -word or NOT word".into(),
@@ -497,14 +507,17 @@ pub fn parse_query(input: &str, as_you_type: bool) -> Result<Expr, IndexError> {
     }
     .lex()?;
     if as_you_type && !input.ends_with(char::is_whitespace) {
+        // an excluded word is no prefix candidate, written `-har` or `NOT har`
+        let after_not = toks.len() >= 2 && matches!(toks[toks.len() - 2], Tok::Not);
         if let Some(Tok::Atom(Expr::Term(t), true)) = toks.last_mut() {
-            t.prefix = true;
+            t.prefix = !after_not;
         }
     }
     let mut p = Parser {
         toks,
         pos: 0,
         strict: !as_you_type,
+        depth: 0,
     };
     let mut parts = Vec::new();
     loop {
@@ -707,6 +720,8 @@ mod tests {
             panic!()
         };
         assert!(matches!(&v[1], Expr::Term(x) if x.prefix));
+        // `-har` and `NOT har` are the same while typing: an exclusion is never a prefix
+        assert_eq!(a("alpha -har"), a("alpha NOT har"));
         assert!(
             matches!(&a("alpha har ")  , Expr::And(v) if matches!(&v[1], Expr::Term(x) if !x.prefix))
         );

@@ -192,7 +192,7 @@ pub fn input_schema(spec: &CommandSpec, env: &Env) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for p in spec.params_in(env) {
-        let mut prop = string_property(p.desc);
+        let mut prop = string_property(p.text());
         if p.name == "format" && !spec.formats.is_empty() {
             prop["enum"] = json!(spec.formats);
         }
@@ -1207,7 +1207,7 @@ mod tests {
             assert_eq!(required, want_required, "{}", spec.name);
             for p in spec.params_in(&env) {
                 assert_eq!(props[p.name]["type"], "string");
-                assert_eq!(props[p.name]["description"], p.desc);
+                assert_eq!(props[p.name]["description"], p.text());
                 if p.name == "format" && !spec.formats.is_empty() {
                     assert_eq!(props[p.name]["enum"], json!(spec.formats), "{}", spec.name);
                 }
@@ -1465,7 +1465,7 @@ mod tests {
             let props = &t["inputSchema"]["properties"];
             assert_eq!(
                 props["query"]["description"],
-                crate::index::QUERY_HELP,
+                crate::index::query_help(),
                 "{name}"
             );
             for key in crate::index::filter_keys() {

@@ -507,16 +507,15 @@
     },
     "functions": {
       "tool": "functions",
-      "kind": "read",
+      "kind": "search",
       "past": "Listed functions",
       "present": "Listing functions",
       "noun": [
-        "note",
-        "notes"
+        "search",
+        "searches"
       ],
       "title": [],
-      "card": "read",
-      "readsFile": true,
+      "card": "search",
       "params": [
         {
           "name": "name",

@@ -249,19 +249,28 @@ pub fn relevance(hits: &[SearchHit], has_text: bool) -> Vec<Relevance> {
         .map(|h| h.score)
         .fold(0.0_f64, f64::max);
     hits.iter()
-        .map(|h| Relevance {
-            score: (!h.fuzzy).then(|| {
-                if best > 0.0 {
+        .map(|h| {
+            if h.fuzzy {
+                return Relevance {
+                    score: None,
+                    kind: MatchKind::Fuzzy,
+                };
+            }
+            // beside a scored hit, a score of 0 is a file found only through a filter branch
+            if best > 0.0 && h.score <= 0.0 {
+                return Relevance {
+                    score: None,
+                    kind: MatchKind::Filter,
+                };
+            }
+            Relevance {
+                score: Some(if best > 0.0 {
                     ((h.score / best).clamp(0.0, 1.0) * 100.0).round() / 100.0
                 } else {
                     0.0
-                }
-            }),
-            kind: if h.fuzzy {
-                MatchKind::Fuzzy
-            } else {
-                MatchKind::Text
-            },
+                }),
+                kind: MatchKind::Text,
+            }
         })
         .collect()
 }
@@ -276,7 +285,13 @@ pub fn has_text_terms(query: &str) -> Res<bool> {
 pub fn filter_labels(query: &str) -> Res<Vec<String>> {
     let expr = parse_query(query, false)?;
     let mut out = Vec::new();
-    expr.walk_filters(true, &mut |f, _| out.push(f.label()));
+    expr.walk_filters(true, &mut |f, positive| {
+        out.push(if positive {
+            f.label()
+        } else {
+            format!("-{}", f.label())
+        })
+    });
     Ok(out)
 }
 
@@ -407,11 +422,11 @@ impl Index {
                 ""
             };
             let sql = format!(
-                "SELECT f.path, f.basename, f.folder, f.body_hash, \
+                "{}SELECT f.path, f.basename, f.folder, f.body_hash, \
                         {} AS score, f.mtime, {TITLE_OVERRIDE_SQL}, \
                         f.kind, f.size, f.updated_at \
                  FROM {} WHERE {}{cond_sql} ORDER BY score DESC, {tie}f.path LIMIT {lim} OFFSET {off}",
-                scored.score, scored.from, scored.where_
+                scored.with, scored.score, scored.from, scored.where_
             );
             let mut args = scored.binds.clone();
             args.extend(cond_args.iter().cloned());
@@ -480,7 +495,10 @@ impl Index {
             None
         };
         for r in raw {
+            // a file found only through a filter branch has no score and no lines to show
+            let unscored = r.score <= 0.0;
             let (mut snippets, stale) = match (&matcher, &plan.line_expr) {
+                _ if unscored => (Vec::new(), false),
                 (Some(m), Some(expr)) => {
                     let max = if case { usize::MAX } else { max_snippets };
                     match kinds::by_id(&r.kind).map_or(TextSource::Disk, |k| k.text) {
@@ -499,7 +517,7 @@ impl Index {
                 }
                 _ => (Vec::new(), false),
             };
-            if case {
+            if case && !unscored {
                 snippets.retain_mut(|s| keep_case_matches(s, &plan.positives));
                 if snippets.is_empty() {
                     continue;

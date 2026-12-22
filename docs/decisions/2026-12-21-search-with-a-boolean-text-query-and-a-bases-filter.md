@@ -10,7 +10,7 @@ decision-makers: Writer maintainers
 
 Search runs on the vault index (`src-tauri/src/index/`, FTS5 table `notes_fts`, spec [`SPECs/search-spec.md`](../../SPECs/search-spec.md), ADR [2026-11-15](2026-11-15-fts5-note-content-search-design.md)). One parser (`index/search_query.rs`) serves the search dialog, the palette, `writer search`, `writer search:context` and the agent's search tool.
 
-On 2026-12-21 an agent in a real chat called the tool with `tag:aws-cost OR "hidden cost" OR "waste" OR "unattached" OR "idle"` inside a folder and got an empty answer with no message. The language at that date:
+On 2026-12-21 an agent in a real chat called the tool with a query of the shape `tag:budget OR "hidden cost" OR "waste"` inside a folder and got an empty answer with no message. The language at that date:
 
 - `OR` joins text terms only. `AND`, `NOT`, `(` and `)` are read as plain text.
 - Filters (`tag:`, `path:`, `folder:`, `file:`, `kind:`, `ext:`) are always ANDed with the whole query, so `tag:x OR "phrase"` silently means `tag:x AND "phrase"`.
@@ -62,7 +62,7 @@ Chosen options: **T1** and **P1** (P1 chosen by the maintainer on 2026-12-21 ove
    - The flat queries of before are a special case of the tree. There is no second query path.
 3. **Ranking and snippets**: unchanged for text matches. A file matched only through a filter branch of an `OR` (no text hit) comes after the text matches, in the order filter-only queries already use (opened first, then newest modified), with no snippet.
 4. **Properties: the `where` argument**, on `search` and `search:context`, in the CLI and the agent tool.
-   - Its value is one Bases filter expression, the language of `.base` files: `status == "open" && file.hasTag("aws-cost")`, `note["due date"] < now()`, the functions of `bases/functions.rs`.
+   - Its value is one Bases filter expression, the language of `.base` files: `status == "open" && file.hasTag("budget")`, `note["due date"] < now()`, the functions of `bases/functions.rs`.
    - It is parsed and evaluated by the Bases engine through the index-backed row source. Equality, types, dates, links and `file.*` fields are whatever Bases does; search restates none of it. `created_at` and `updated_at` are properties like any other.
    - The result is the text query's hits ANDed with the filter. `where` alone lists every file the filter accepts, in the filter-only order, with no snippets.
    - Text and properties are only ever ANDed. ORing a property with a text term is out of scope.
@@ -94,7 +94,7 @@ Chosen options: **T1** and **P1** (P1 chosen by the maintainer on 2026-12-21 ove
 
 ### Verification
 
-- [ ] `writer search` with `tag:aws-cost OR "hidden cost" OR waste` returns the notes that have the tag or contain a phrase.
+- [ ] `writer search` with `tag:budget OR "hidden cost" OR waste` returns the notes that have the tag or contain a phrase.
 - [ ] `(a OR b) c`, `a OR b c`, `NOT a b` and nested groups return the sets precedence predicts, each pinned by a test.
 - [ ] Every search test that existed before this change passes without an edit to its expectations.
 - [ ] 1,500 random strings, operator-heavy ones included, never produce an SQL or FTS5 error.

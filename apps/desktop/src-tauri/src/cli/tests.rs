@@ -568,6 +568,18 @@ fn search_score_text_keeps_a_path_with_a_space_whole_and_no_hits_print_nothing()
         ]),
         "No matches (path=Projects, tag:nope)\n"
     );
+    // a negated filter keeps its minus in the message
+    assert_eq!(
+        t.ok(&["search", "query=nothingmatches -tag:nope"]),
+        "No matches (-tag:nope)\n"
+    );
+    // a zero-hit regex scan says so too, not nothing
+    assert!(t
+        .ok(&["search:context", "query=/^## (Zzz|Qqq)/"])
+        .starts_with("No matches"));
+    // a filter with only negated words is a filter query: listed, never scored as text
+    let scored = t.ok(&["search", "query=tag:work -nothingmatches", "score"]);
+    assert!(!scored.contains("text"), "{scored}");
 }
 
 #[test]
@@ -2987,19 +2999,19 @@ fn functions_lists_the_filter_language_from_the_engines_own_table() {
     let one = t.ok(&["functions", "name=hasTag"]);
     assert_eq!(one.lines().count(), 1, "{one}");
     assert!(one.contains("[on file]"), "{one}");
-    assert!(t
-        .ok(&["functions", "name=zzz"])
-        .starts_with("No function named zzz"));
+    let (code, out) = t.code(&["functions", "name=zzz"]);
+    assert_ne!(code, 0);
+    assert!(out.contains("no function named zzz"), "{out}");
     let j = json_of(&t, &["functions", "name=hasTag", "format=json"]);
     assert_eq!(j[0]["name"], "hasTag");
 }
 
-/// The language is written once (`index::QUERY_HELP`, the filter registry): the CLI help, the MCP
+/// The language is written once (`index::query_help`, built from the filter registry): the CLI help, the MCP
 /// tool schema, the skill and the spec must all carry its operators, every filter key and the
 /// `where` argument, so a new filter or operator that is not documented everywhere fails here.
 #[test]
 fn the_query_language_is_documented_the_same_everywhere() {
-    let help = crate::index::QUERY_HELP;
+    let help = crate::index::query_help();
     let operators = [
         "AND",
         "OR",
@@ -3007,7 +3019,7 @@ fn the_query_language_is_documented_the_same_everywhere() {
         "( )",
         "NOT > AND > OR",
         "uppercase",
-        "tag:aws-cost OR",
+        "tag:budget OR",
     ];
     let keys = crate::index::filter_keys();
     for k in &keys {
@@ -3024,10 +3036,13 @@ fn the_query_language_is_documented_the_same_everywhere() {
     for name in ["search", "search:context"] {
         let spec = search(name);
         let q = spec.params.iter().find(|p| p.name == "query").unwrap();
-        assert_eq!(q.desc, help, "{name} query= is not the one text");
+        assert_eq!(q.text(), help, "{name} query= is not the one text");
         for p in ["query", "where", "path", "limit", "format"] {
             let param = spec.params.iter().find(|x| x.name == p).unwrap();
-            assert!(param.desc.len() > 20, "{name} {p}= has no real description");
+            assert!(
+                param.text().len() > 20,
+                "{name} {p}= has no real description"
+            );
         }
         let w = spec.params.iter().find(|p| p.name == "where").unwrap();
         assert!(w.desc.contains("Bases") && w.desc.contains("writer functions"));
@@ -3060,5 +3075,42 @@ fn the_query_language_is_documented_the_same_everywhere() {
         for o in ["`AND`", "`OR`", "`NOT`", "where", "NOT` > `AND` > `OR"] {
             assert!(text.contains(o), "{what} lacks {o}");
         }
+    }
+    // every filter row of the skill and the spec is the registry's, line by line (the generated
+    // tables), and its doc is in the help
+    for (what, text) in [
+        ("the writer-search skill", &skill),
+        ("search-spec.md", &spec),
+    ] {
+        for (keys, doc) in crate::index::filter_rows() {
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with(&format!("| {keys} "))
+                        && l.contains(&format!("| {doc} "))),
+                "{what} has no row for {keys}: {doc}"
+            );
+            assert!(
+                help.contains(doc.split(':').next().unwrap()),
+                "help lacks {doc}"
+            );
+        }
+    }
+    // the kinds the help names are the registry's unscoped ones; the spec states the limits
+    let scoped = crate::index::kinds::scoped_ids();
+    for id in crate::index::kinds::ids() {
+        if !scoped.contains(&id) {
+            assert!(help.contains(id), "QUERY_HELP lacks kind {id}");
+        }
+    }
+    for (name, n) in [
+        ("CASE_SCAN_CAP", crate::index::CASE_SCAN_CAP),
+        ("MAX_QUERY_CHARS", crate::index::MAX_QUERY_CHARS),
+        ("MAX_TERMS", crate::index::MAX_TERMS),
+        ("MAX_DEPTH", crate::index::MAX_DEPTH),
+    ] {
+        assert!(
+            spec.contains(&n.to_string()),
+            "search-spec.md lacks {name} ({n})"
+        );
     }
 }

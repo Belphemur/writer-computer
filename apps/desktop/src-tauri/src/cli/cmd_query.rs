@@ -226,10 +226,10 @@ pub fn functions(_ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, 
         .filter(|f| name.is_none_or(|n| f.name == n))
         .collect();
     if infos.is_empty() {
-        return Ok(format!(
-            "No function named {}; run `writer functions` for the list\n",
+        return Err(CliError::fail(format!(
+            "no function named {}; run `writer functions` for the list",
             name.unwrap_or("")
-        ));
+        )));
     }
     Ok(if format == "json" {
         format!("{}\n", json_pretty(&json!(infos)))
@@ -361,7 +361,7 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
             .collect();
         format!("{}\n", json_pretty(&Json::Array(v)))
     } else if hits.is_empty() {
-        if crate::index::has_text_terms(query)? || Matcher::regex(query, false)?.is_some() {
+        if Matcher::regex(query, false)?.is_some() || crate::index::has_text_terms(query)? {
             no_matches(args, query)
         } else {
             // filters and where= alone list files, never lines

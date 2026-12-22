@@ -23,23 +23,30 @@ writer search:context query=<query> [path=<folder>] [limit=<n>] [format=text|jso
 
 Terms are separated by spaces and ANDed. Matching is by whole word, case-insensitive, and folds accents (`resume` finds `Résumé`). Operators are **uppercase only**: `or`, `and` and `not` are ordinary words.
 
-| Write                     | Meaning                                                                                                                                                     |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `word`                    | notes containing the word                                                                                                                                   |
-| `"two words"`             | the exact phrase                                                                                                                                            |
-| `plan*`                   | prefix: `plan`, `planning`, `plans` (there is no stemming)                                                                                                  |
-| `a b`, `a AND b`          | both (`AND` is implicit between adjacent terms)                                                                                                             |
-| `a OR b`                  | either                                                                                                                                                      |
-| `NOT a`, `-a`, `-"a b"`   | exclude files containing it                                                                                                                                 |
-| `( )`                     | group, nested up to 8 deep: `(a OR b) c`                                                                                                                    |
-| `tag:project`, `tag:#a/b` | notes with that tag; nested tags match their ancestors                                                                                                      |
-| `path:Projects/2025`      | path contains the text (`folder:` is a synonym; quote it if it has spaces: `path:"my dir"`)                                                                 |
-| `file:recipe`             | file name contains the text                                                                                                                                 |
-| `kind:pdf`                | that file kind: `note`, `pdf`, `code`, `drawing`, `image`, `base`; repeated `kind:` (and `ext:`) are alternatives; an unknown kind is an error listing them |
-| `ext:py`                  | that file extension, without the dot                                                                                                                        |
-| `/regex/`                 | the whole query is a regular expression scan (see below)                                                                                                    |
+| Write                   | Meaning                                                    |
+| ----------------------- | ---------------------------------------------------------- |
+| `word`                  | notes containing the word                                  |
+| `"two words"`           | the exact phrase                                           |
+| `plan*`                 | prefix: `plan`, `planning`, `plans` (there is no stemming) |
+| `a b`, `a AND b`        | both (`AND` is implicit between adjacent terms)            |
+| `a OR b`                | either                                                     |
+| `NOT a`, `-a`, `-"a b"` | exclude files containing it                                |
+| `( )`                   | group, nested up to 8 deep: `(a OR b) c`                   |
+| `/regex/`               | the whole query is a regular expression scan (see below)   |
 
-Precedence is `NOT` > `AND` > `OR`, and parentheses override it: `a OR b c` is `a OR (b AND c)`. **Filters are terms like any other**, so they work inside `OR`, `NOT` and groups: `tag:aws-cost OR "hidden cost" OR waste` finds notes with the tag **or** either text; `(tag:a OR tag:b) -kind:pdf`; `waste NOT path:Archive`. The `path=` parameter is different: it limits the whole query to a folder.
+<!-- BEGIN GENERATED: filters (cargo test skill_doc) -->
+
+| Filter                                       | Matches                                                                                                                         |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `path:Projects/2025`, `folder:Projects/2025` | path contains the text; quote it if it has spaces, `path:"my dir"`                                                              |
+| `file:recipe`                                | file name contains the text                                                                                                     |
+| `tag:project`                                | notes with that tag; nested tags match their ancestors                                                                          |
+| `kind:pdf`                                   | that file kind; repeated uses are alternatives; an unknown kind is an error listing them: note, image, base, code, drawing, pdf |
+| `ext:py`                                     | that file extension, without the dot; repeated uses are alternatives                                                            |
+
+<!-- END GENERATED: filters -->
+
+Precedence is `NOT` > `AND` > `OR`, and parentheses override it: `a OR b c` is `a OR (b AND c)`. **Filters are terms like any other**, so they work inside `OR`, `NOT` and groups: `tag:budget OR "hidden cost" OR waste` finds notes with the tag **or** either text; `(tag:a OR tag:b) -kind:pdf`; `waste NOT path:Archive`. The `path=` parameter is different: it limits the whole query to a folder.
 
 Rules and limits:
 
@@ -49,7 +56,7 @@ Rules and limits:
 - No `line:`/`section:` operators. Words like `NEAR` or `:` inside text are plain data.
 - At most 2000 characters, 64 terms and filters, 8 levels of parentheses; beyond that it is an error (exit 1).
 - Title matches rank highest, then headings, tags, property values and body text.
-- `case` makes spelling exact (and accents significant). It examines at most the 5000 best matches, and a file found only through a filter branch has no line to check, so it is left out.
+- `case` makes spelling exact (and accents significant). It examines only the best matches (`truncated` says when more existed), and a file found only through a filter branch has no line to check, so it is kept, unscored, with no line.
 - `/regex/` (the query starts and ends with `/`) scans note text and file names line by line in path order, case-insensitive unless `case` is given. It has no lookaround and does not combine with `where`. It covers Markdown notes only; use it only when words and prefixes cannot express the pattern.
 - No hits prints `No matches` (with the folder and filters it had), never nothing; `format=json` prints `[]`.
 
@@ -59,7 +66,7 @@ Rules and limits:
 
 ```
 writer search 'where=status == "open"'
-writer search 'query=budget' 'where=file.hasTag("aws-cost") && created_at > date("2026-01-01")'
+writer search 'query=budget' 'where=file.hasTag("budget") && created_at > date("2026-01-01")'
 writer search:context 'query=invoice' 'where=note["due date"] < today()' path=Finance
 writer search 'where=aliases.contains("Plan")'
 ```

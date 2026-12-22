@@ -828,11 +828,27 @@ pub fn run_base_view(
     this_path: Option<&str>,
     clock: &dyn Clock,
 ) -> Res<BaseQueryResult> {
-    let source = IndexSource::new(
+    run_base_view_in(index, doc, view, this_path, clock, None)
+}
+
+/// [`run_base_view`] over only the files that also satisfy `scope` (a condition over `files f`
+/// with its bound values: a search's own scope and text hits, see `IndexSource::with_scope`).
+pub fn run_base_view_in(
+    index: &Arc<Index>,
+    doc: &Document,
+    view: Option<&str>,
+    this_path: Option<&str>,
+    clock: &dyn Clock,
+    scope: Option<(String, Vec<SqlValue>)>,
+) -> Res<BaseQueryResult> {
+    let mut source = IndexSource::new(
         Arc::clone(index),
         clock.zone(),
         this_path.map(str::to_string),
     )?;
+    if let Some((sql, args)) = scope {
+        source = source.with_scope(sql, args);
+    }
     let source = source.with_today(Day::from_local_ms(clock.now_local_ms()));
     let result = run_view(doc, view, &source, clock, &QueryOptions::default());
     match source.take_error() {

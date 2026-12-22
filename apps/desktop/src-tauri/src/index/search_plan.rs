@@ -44,6 +44,8 @@ pub struct Plan {
 
 /// The page query's pieces (`SELECT ... {from} WHERE {where_}`); `binds` follow the text order.
 pub struct Scored {
+    /// `WITH l1 AS MATERIALIZED (...) ` or empty: the other leaves, each run once.
+    pub with: String,
     pub from: String,
     pub where_: String,
     pub score: String,
@@ -215,10 +217,11 @@ impl Plan {
         })
     }
 
-    /// The query has text to match (so files are ranked and have lines); without it the query
-    /// lists the files its filters accept.
+    /// The query has text a file must contain (a leaf that is not excluded), so files are ranked
+    /// and have lines; without it the query lists the files its filters accept, whatever it
+    /// excludes (`tag:x -draft` is a filter query).
     pub fn has_text(&self) -> bool {
-        !self.leaves.is_empty()
+        self.leaves.iter().any(|l| l.scoring)
     }
 
     /// The condition without scores: a leaf is `f.id IN (...MATCH ?)`. Used for counts and for the
@@ -253,17 +256,19 @@ impl Plan {
     /// score), other leaves are left-joined subqueries.
     pub fn scored(&self) -> Scored {
         let driver = self.driver();
-        let (mut from, mut from_binds) = (String::new(), Vec::new());
+        let (mut with, mut from, mut from_binds) = (Vec::new(), String::new(), Vec::new());
         let mut score = Vec::new();
         for (i, leaf) in self.leaves.iter().enumerate() {
             if Some(i) == driver {
                 score.push(format!("-bm25(notes_fts, {BM25_WEIGHTS})"));
                 continue;
             }
-            from.push_str(&format!(
-                " LEFT JOIN (SELECT rowid AS id, -bm25(notes_fts, {BM25_WEIGHTS}) AS s \
-                 FROM notes_fts WHERE notes_fts MATCH ?) l{i} ON l{i}.id = f.id"
+            // MATERIALIZED: a plain subquery is flattened and FTS5 would run once per outer row
+            with.push(format!(
+                "l{i} AS MATERIALIZED (SELECT rowid AS id, -bm25(notes_fts, {BM25_WEIGHTS}) AS s \
+                 FROM notes_fts WHERE notes_fts MATCH ?)"
             ));
+            from.push_str(&format!(" LEFT JOIN l{i} ON l{i}.id = f.id"));
             from_binds.push(SqlValue::from(leaf.fts.clone()));
             if leaf.scoring {
                 score.push(format!("COALESCE(l{i}.s, 0)"));
@@ -293,6 +298,11 @@ impl Plan {
         };
         from_binds.extend(where_binds);
         Scored {
+            with: if with.is_empty() {
+                String::new()
+            } else {
+                format!("WITH {} ", with.join(", "))
+            },
             from: format!("{base}{from}"),
             where_,
             score: if score.is_empty() {

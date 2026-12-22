@@ -7,14 +7,13 @@
 //! the files the search already accepts (plus its own pushdown of the expression); the paths it
 //! accepts then restrict the ordinary ranked search (`SearchOptions::only_paths`).
 
-use super::bases_source::IndexSource;
+use super::bases_source::run_base_view_in;
 use super::search::{conditions, SearchOptions};
 use super::search_plan::Plan;
 use super::search_query::{parse_query, Expr};
 use super::{Index, IndexError};
 use crate::bases::context::SystemClock;
 use crate::bases::document::{Document, Filter};
-use crate::bases::query::{run_view, QueryOptions};
 use std::sync::Arc;
 
 type Res<T> = Result<T, IndexError>;
@@ -43,28 +42,25 @@ pub fn resolve_filter(index: &Arc<Index>, query: &str, opts: &mut SearchOptions)
     };
     let (opt_sql, opt_args) = conditions(&named, opts)?;
     args.extend(opt_args);
+    check_functions(&src)?;
     let zone = crate::local_time::Zone::system()
         .map_err(|e| IndexError::Internal(format!("local time zone: {e}")))?;
-    let source = IndexSource::new(Arc::clone(index), zone, None)?
-        .with_scope(format!("({pred}){opt_sql}"), args);
     let mut doc = Document::default();
     doc.filters = Some(Filter::Expr(src.clone()));
-    let result = run_view(
+    let result = run_base_view_in(
+        index,
         &doc,
         None,
-        &source,
+        None,
         &SystemClock { zone },
-        &QueryOptions::default(),
-    );
+        Some((format!("({pred}){opt_sql}"), args)),
+    )?;
     if let Some(e) = result.error {
         let mut msg = format!("where `{src}`: {}", e.message);
         if let Some(p) = e.path {
             msg.push_str(&format!(" (in {p})"));
         }
         return Err(IndexError::Invalid(msg));
-    }
-    if let Some(e) = source.take_error() {
-        return Err(IndexError::Internal(e));
     }
     opts.only_paths = Some(Arc::new(result.rows.into_iter().map(|r| r.path).collect()));
     Ok(())
@@ -79,4 +75,52 @@ pub fn search_filtered(
     let mut opts = opts.clone();
     resolve_filter(index, query, &mut opts)?;
     index.search(query, &opts)
+}
+
+/// An unknown function or method in `src` is an error whatever the data is: the engine reports it
+/// per row, so a filter that no file reaches would otherwise answer "no matches". The names are
+/// the engine's own table (`bases::functions`). A syntax error is left to the engine, which says
+/// where it is.
+fn check_functions(src: &str) -> Res<()> {
+    use crate::bases::ast::Expr as B;
+    let Ok(ast) = crate::bases::parser::parse(src) else {
+        return Ok(());
+    };
+    let infos = crate::bases::functions::function_infos();
+    fn walk(e: &B, infos: &[crate::bases::functions::FunctionInfo], bad: &mut Option<String>) {
+        match e {
+            B::Call(callee, args) => {
+                match &**callee {
+                    B::Ident(n) if !infos.iter().any(|f| f.kind == "global" && f.name == *n) => {
+                        bad.get_or_insert_with(|| n.clone());
+                    }
+                    B::Member(_, m)
+                        if !infos.iter().any(|f| f.kind == "method" && f.name == *m) =>
+                    {
+                        bad.get_or_insert_with(|| m.clone());
+                    }
+                    other => walk(other, infos, bad),
+                }
+                if let B::Member(recv, _) = &**callee {
+                    walk(recv, infos, bad);
+                }
+                args.iter().for_each(|a| walk(a, infos, bad));
+            }
+            B::Member(r, _) | B::Unary(_, r) => walk(r, infos, bad),
+            B::Index(a, b) | B::Binary(_, a, b) => {
+                walk(a, infos, bad);
+                walk(b, infos, bad);
+            }
+            B::List(v) => v.iter().for_each(|a| walk(a, infos, bad)),
+            _ => {}
+        }
+    }
+    let mut bad = None;
+    walk(&ast, &infos, &mut bad);
+    match bad {
+        Some(name) => Err(IndexError::Invalid(format!(
+            "where `{src}`: unknown function {name}(); `writer functions` lists them"
+        ))),
+        None => Ok(()),
+    }
 }

@@ -15,6 +15,9 @@ pub struct ParamSpec {
     pub name: &'static str,
     pub required: bool,
     pub desc: &'static str,
+    /// The description when it is built at run time (the search query's language, from the filter
+    /// registry): read through [`ParamSpec::text`], never `desc`.
+    pub live: Option<fn() -> &'static str>,
     /// Taken as written (no `\n` unescaping, no quote stripping), and `@<vault file>` or `-`
     /// (stdin) stand for its text (`cli/mod.rs`, `resolve_verbatim_inputs`). Exclusive with
     /// `literal`. A JSON document is
@@ -106,6 +109,11 @@ impl Show {
 }
 
 impl ParamSpec {
+    /// What the parameter's description says: `live` when it has one, else `desc`.
+    pub fn text(&self) -> &'static str {
+        self.live.map_or(self.desc, |f| f())
+    }
+
     /// How the value reads ([`Show`]): what the parameter sets, else by rule from what it already
     /// declares: a standard-input parameter is code, a literal one JSON (shown as text when it does
     /// not parse), any other text.
@@ -474,6 +482,7 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         name,
         required: false,
         desc,
+        live: None,
         verbatim: false,
         literal: false,
         stdin: false,
@@ -549,6 +558,7 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         name,
         required: true,
         desc,
+        live: None,
         verbatim: false,
         literal: false,
         stdin: false,
@@ -572,16 +582,17 @@ pub(crate) const fn hidden(p: ParamSpec) -> ParamSpec {
     ParamSpec { hidden: true, ..p }
 }
 
-/// The query of the two search commands: the one text of the language (`index::QUERY_HELP`).
+/// The query of the two search commands: the one text of the language (`index::query_help`).
 const QUERY: ParamSpec = ParamSpec {
     show: Some(Show::Query),
-    ..p("query", crate::index::QUERY_HELP)
+    live: Some(crate::index::query_help),
+    ..p("query", "")
 };
 
 /// The properties argument of the two search commands (`index::search_where`): one Bases filter.
 const WHERE: ParamSpec = p(
     "where",
-    "a filter on properties in the Bases language (the expressions of a .base file's filters), ANDed with query; it works without a query, then lists every file it accepts. Examples: status == \"open\"; file.hasTag(\"aws-cost\") && created_at > date(\"2026-01-01\"); note[\"due date\"] < today(); aliases.contains(\"Plan\"). A PDF or code file has no properties. Property names: `writer properties types`; functions: `writer functions`. A syntax or evaluation error is reported, never an empty result",
+    "a filter on properties in the Bases language (the expressions of a .base file's filters), ANDed with query; it works without a query, then lists every file it accepts. Examples: status == \"open\"; file.hasTag(\"budget\") && created_at > date(\"2026-01-01\"); note[\"due date\"] < today(); aliases.contains(\"Plan\"). A PDF or code file has no properties. Property names: `writer properties types`; functions: `writer functions`. A syntax or evaluation error is reported, never an empty result",
 );
 
 /// The scope argument of the two search commands, and how it differs from `path:` in the query.
@@ -592,7 +603,7 @@ const SEARCH_PATH: ParamSpec = p(
 const SEARCH_FORMAT: ParamSpec = p("format", "text (default) | json");
 const SEARCH_CASE: (&str, &str) = (
     "case",
-    "match the exact case and accents of the words (examines the 5000 best matches; a file found only through a filter branch of an OR has no matching line and is left out)",
+    "match the exact case and accents of the words (examines only the best matches; a file found only through a filter branch of an OR has no matching line and is kept, unscored)",
 );
 
 /// A Python program run in Writer's sandbox: `run_python`'s `code`, and `skill_update`'s (ADR
@@ -1021,7 +1032,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     )
     },
     CommandSpec {
-        row: row(Kind::Read, "Listed functions", "Listing functions"),
+        row: row(Kind::Search, "Listed functions", "Listing functions"),
         ..cmd!(
         "functions",
         "Search",
@@ -1765,7 +1776,7 @@ fn help_text(spec: &CommandSpec, env: &super::Env) -> String {
             out.push_str(&format!(
                 "  {:<10} {}{}\n",
                 format!("{}=", p.name),
-                p.desc,
+                p.text(),
                 if p.required { " (required)" } else { "" }
             ));
         }

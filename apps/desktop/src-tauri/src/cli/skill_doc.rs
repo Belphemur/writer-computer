@@ -29,9 +29,9 @@ fn is_standard(p: &ParamSpec) -> bool {
 fn param_text(p: &ParamSpec) -> String {
     let desc = match (p.required, is_standard(p) || p.desc.is_empty()) {
         (true, true) => "required".to_string(),
-        (true, false) => format!("required; {}", p.desc),
+        (true, false) => format!("required; {}", p.text()),
         (false, true) => String::new(),
-        (false, false) => p.desc.to_string(),
+        (false, false) => p.text().to_string(),
     };
     if desc.is_empty() {
         format!("`{}=`", p.name)
@@ -77,7 +77,30 @@ pub fn reference_block() -> String {
     out
 }
 
-/// The group table of `SKILL.md`, padded the way the formatter pads Markdown tables.
+/// A two-column Markdown table padded the way the formatter pads it.
+fn pad_table(head: (&str, &str), rows: &[(String, String)]) -> String {
+    let w0 = rows
+        .iter()
+        .map(|r| r.0.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(head.0.chars().count());
+    let w1 = rows
+        .iter()
+        .map(|r| r.1.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(head.1.chars().count());
+    let line = |a: &str, b: &str| format!("| {a:<w0$} | {b:<w1$} |\n");
+    let mut out = line(head.0, head.1);
+    out.push_str(&format!("| {} | {} |\n", "-".repeat(w0), "-".repeat(w1)));
+    for (g, names) in rows {
+        out.push_str(&line(g, names));
+    }
+    out
+}
+
+/// The group table of `SKILL.md`.
 pub fn table_block() -> String {
     let rows: Vec<(String, String)> = groups()
         .into_iter()
@@ -86,25 +109,13 @@ pub fn table_block() -> String {
             (g.to_string(), names.join(", "))
         })
         .collect();
-    let w0 = rows
-        .iter()
-        .map(|r| r.0.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("Group".len());
-    let w1 = rows
-        .iter()
-        .map(|r| r.1.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("Commands".len());
-    let line = |a: &str, b: &str| format!("| {a:<w0$} | {b:<w1$} |\n");
-    let mut out = line("Group", "Commands");
-    out.push_str(&format!("| {} | {} |\n", "-".repeat(w0), "-".repeat(w1)));
-    for (g, names) in &rows {
-        out.push_str(&line(g, names));
-    }
-    out
+    pad_table(("Group", "Commands"), &rows)
+}
+
+/// The filter table of the `writer-search` skill and of `SPECs/search-spec.md`, from the filter
+/// registry (`index::filter_rows`, the same entries the query help is built from).
+pub fn filters_table() -> String {
+    pad_table(("Filter", "Matches"), &crate::index::filter_rows())
 }
 
 const BEGIN: &str = "<!-- BEGIN GENERATED: ";
@@ -126,9 +137,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn skill_file(rel: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("skills/writer-cli")
-            .join(rel)
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
     }
 
     /// Each generated block of each file equals what the registry produces now.
@@ -136,8 +145,14 @@ mod tests {
     fn the_skill_command_lists_match_the_registry() {
         let update = std::env::var_os("WRITER_UPDATE_GOLDEN").is_some();
         for (rel, name, body) in [
-            ("references/commands.md", "commands", reference_block()),
-            ("SKILL.md", "groups", table_block()),
+            (
+                "skills/writer-cli/references/commands.md",
+                "commands",
+                reference_block(),
+            ),
+            ("skills/writer-cli/SKILL.md", "groups", table_block()),
+            ("skills/writer-search/SKILL.md", "filters", filters_table()),
+            ("../../../SPECs/search-spec.md", "filters", filters_table()),
         ] {
             let path = skill_file(rel);
             let current = std::fs::read_to_string(&path).unwrap();
@@ -148,7 +163,7 @@ mod tests {
             } else {
                 assert!(
                     current == fresh,
-                    "skills/writer-cli/{rel} is stale: run `WRITER_UPDATE_GOLDEN=1 cargo test skill_doc`, review the diff and bump BUNDLE_VERSION"
+                    "{rel} is stale: run `WRITER_UPDATE_GOLDEN=1 cargo test skill_doc`, review the diff and bump BUNDLE_VERSION"
                 );
             }
         }

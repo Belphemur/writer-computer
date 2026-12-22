@@ -75,9 +75,10 @@ pub use query::*;
 pub use schema::{schema_version, PARSER_VERSION};
 pub use search::{
     filter_labels, has_text_terms, relevance, MatchKind, Relevance, SearchHit, SearchOptions,
-    SearchPage, Snippet,
+    SearchPage, Snippet, CASE_SCAN_CAP,
 };
-pub use search_filters::QUERY_HELP;
+pub use search_filters::{filter_rows, query_help};
+pub use search_query::{MAX_DEPTH, MAX_QUERY_CHARS, MAX_TERMS};
 
 /// Every filter key of the query language (`tag`, `path`, `folder`...).
 pub fn filter_keys() -> Vec<&'static str> {
