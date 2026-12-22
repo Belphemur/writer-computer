@@ -440,6 +440,13 @@ impl Index {
         self.send(Job::Scan(None))
     }
 
+    /// Tests outside `index/`: index under `policy` (a feature switched off) instead of the
+    /// process-wide one, from the next scan on (`Shared::policy`).
+    #[cfg(test)]
+    pub(crate) fn set_policy_for_test(&self, policy: Option<crate::code_files::Policy>) {
+        *self.shared.policy_override.lock() = policy;
+    }
+
     /// Scan and wait for the result.
     pub fn refresh_blocking(&self) -> Result<ScanStats, IndexError> {
         let (tx, rx) = sync_channel(1);

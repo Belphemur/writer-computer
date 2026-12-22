@@ -1,0 +1,533 @@
+//! The feature as a whole: its manifest against what it contributes, the CLI help against the
+//! model's keys, the four `writer chart:*` commands through the real argument parser on a
+//! synthetic vault (a note's table and a base's view), the kill switch, and a rename of a chart's
+//! source through `relocate` with the feature on and off.
+
+use super::*;
+use crate::cli::{execute, Env, Outcome, EXIT_FAIL, EXIT_OK, EXIT_USAGE};
+use crate::code_files::{with_policy_for_test, Policy};
+use crate::features::Manifest;
+use crate::index::Index;
+use crate::relocate::{apply, plan};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use tempfile::TempDir;
+
+const BUDGET: &str = "# Budget\n\n| month | unit_price | **Revenue** | cost |\n| --- | --- | --- | --- |\n| 2026-01-01 | 3 | 1,200 | $400 |\n| 2026-02-01 | 4 | 900 | n/a |\n| 2026-03-01 | 5 | 1,500 | $500 |\n\n^sales-q3\n\nA paragraph ^para\n";
+
+const BASE: &str = "filters:\n  and:\n    - file.inFolder(\"Projects\")\nviews:\n  - type: table\n    name: Open\n    order:\n      - file.name\n      - status\n      - hours\n";
+
+const OVER_TABLE: &str = r#"{"type":"line","source":"[[Budget#^sales-q3]]","x":"month","y":[{"field":"Revenue"},{"field":"unit_price","label":"Price","axis":"right"}]}"#;
+
+const OVER_BASE: &str = r#"{"type":"bar","source":"[[Projects.base#Open]]","x":"status","y":[{"field":"hours","aggregate":"sum"}]}"#;
+
+struct Vault {
+    vault: TempDir,
+    data: TempDir,
+}
+
+impl Vault {
+    fn new() -> Vault {
+        let v = Vault {
+            vault: TempDir::new().unwrap(),
+            data: TempDir::new().unwrap(),
+        };
+        std::fs::create_dir_all(v.vault.path().join(".obsidian")).unwrap();
+        for (rel, text) in [
+            ("Budget.md", BUDGET),
+            ("Projects.base", BASE),
+            ("Projects/A.md", "---\nstatus: open\nhours: 3\n---\n"),
+            ("Projects/B.md", "---\nstatus: done\nhours: 2\n---\n"),
+            ("Projects/C.md", "---\nstatus: open\nhours: 5\n---\n"),
+        ] {
+            v.write(rel, text);
+        }
+        v
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let abs = self.path(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(abs, text).unwrap();
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.vault.path().join(rel)
+    }
+
+    fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.path(rel)).unwrap()
+    }
+
+    fn run(&self, line: &[&str]) -> Outcome {
+        let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
+        execute(
+            &argv,
+            self.vault.path(),
+            &Env::for_tests(Some(self.data.path().to_path_buf())),
+        )
+    }
+
+    fn ok(&self, line: &[&str]) -> String {
+        let o = self.run(line);
+        assert_eq!(o.code, EXIT_OK, "{line:?}: {}", o.stderr);
+        o.stdout
+    }
+
+    fn fail(&self, line: &[&str]) -> String {
+        let o = self.run(line);
+        assert_eq!(o.code, EXIT_FAIL, "{line:?}: {}", o.stdout);
+        o.stderr
+    }
+
+    fn json(&self, line: &[&str]) -> Value {
+        serde_json::from_str(&self.ok(line)).unwrap()
+    }
+
+    fn index(&self) -> Index {
+        Index::open_for_cli(self.vault.path(), Some(self.data.path())).unwrap()
+    }
+
+    /// The vault's index as the app keeps it with `policy` in force (a feature switched off).
+    fn index_under(&self, policy: Policy) -> Index {
+        let index = self.index();
+        index.set_policy_for_test(Some(policy));
+        index.refresh_blocking().unwrap();
+        index
+    }
+}
+
+fn spec(json: &str) -> String {
+    format!("spec={json}")
+}
+
+// ---------- the manifest and the model ----------
+
+#[test]
+fn the_manifest_names_exactly_what_the_feature_contributes() {
+    let raw: Value = serde_json::from_str(include_str!("../feature.json")).unwrap();
+    let strings = |v: &Value| -> BTreeSet<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    };
+    let commands: BTreeSet<String> = cli::COMMANDS.iter().map(|c| c.name.to_string()).collect();
+    assert_eq!(strings(&raw["rust"]["cliCommands"]), commands);
+    assert!(cli::COMMANDS
+        .iter()
+        .all(|c| c.feature == Some("charts") && c.group == "Charts"));
+    let m: Manifest = serde_json::from_value(raw).unwrap();
+    assert_eq!(m.id, "charts");
+    assert_eq!(
+        crate::index::kinds::kind_id_of(&Policy::default(), "Rev.chart"),
+        "chart"
+    );
+}
+
+#[test]
+fn the_help_and_the_messages_name_every_key_and_word_of_the_model() {
+    use chart_file::{Aggregate, Axis, ChartType, KEYS, SERIES_KEYS};
+    for k in KEYS.iter().chain(SERIES_KEYS) {
+        assert!(
+            cli::SPEC_HELP.contains(&format!("\"{}\"", k.name)),
+            "the spec help lacks {}",
+            k.name
+        );
+    }
+    let all = [
+        ChartType::words(),
+        Aggregate::words(),
+        Axis::words(),
+        table::ColumnType::words(),
+    ]
+    .join(", ");
+    for w in all.split(", ") {
+        assert!(cli::SPEC_HELP.contains(w), "the spec help lacks {w}");
+    }
+    let doc = KEYS.iter().find(|k| k.name == "source").unwrap().doc;
+    assert!(doc.contains(&source::forms()), "{doc}");
+    for s in source::SOURCES {
+        assert!(cli::SPEC_HELP.contains(s.form), "{}", s.form);
+    }
+}
+
+// ---------- the commands ----------
+
+#[test]
+fn create_writes_a_chart_over_a_note_table_and_never_overwrites() {
+    let v = Vault::new();
+    let out = v.ok(&["chart:create", "path=Charts/Revenue", &spec(OVER_TABLE)]);
+    assert_eq!(
+        out,
+        "Created Charts/Revenue.chart: line chart, 2 series, 3 points from [[Budget#^sales-q3]]\n"
+    );
+    assert_eq!(
+        v.read("Charts/Revenue.chart"),
+        "type: line\nsource: \"[[Budget#^sales-q3]]\"\nx: month\ny:\n  - field: Revenue\n  - field: unit_price\n    label: Price\n    axis: right\n"
+    );
+    let err = v.fail(&[
+        "chart:create",
+        "path=Charts/Revenue.chart",
+        &spec(OVER_TABLE),
+    ]);
+    assert!(
+        err.contains("path: Charts/Revenue.chart already exists; chart:update changes it"),
+        "{err}"
+    );
+}
+
+#[test]
+fn check_lists_every_problem_of_the_file_and_the_source_and_writes_nothing() {
+    let v = Vault::new();
+    let bad = r#"{"type":"donut","source":"[[Budget#^sales-q3]]","x":"mont","y":[{"field":"cots"},{"field":"Revenue","aggregate":"mean"}],"colour":"red"}"#;
+    let err = v.fail(&["chart:create", "path=Bad", &spec(bad), "check"]);
+    assert_eq!(
+        err,
+        "writer: Bad.chart: 4 problems:\n  type: \"donut\" is not one of bar, line, area, pie, scatter\n  y[1].aggregate: \"mean\" is not one of count, sum, avg, min, max\n  x: no column \"mont\" in the source; columns: month, unit_price, Revenue, cost\n  y[0].field: no column \"cots\" in the source; columns: month, unit_price, Revenue, cost\n"
+    );
+    assert!(!v.path("Bad.chart").exists());
+    let out = v.ok(&["chart:create", "path=Good", &spec(OVER_TABLE), "check"]);
+    assert!(
+        out.starts_with("OK: would create Good.chart: line chart"),
+        "{out}"
+    );
+    assert!(!v.path("Good.chart").exists(), "check writes nothing");
+    // a spec that is not JSON is a usage error
+    assert_eq!(
+        v.run(&["chart:create", "path=X", "spec={"]).code,
+        EXIT_USAGE
+    );
+    assert_eq!(
+        v.run(&["chart:create", "path=X", "spec=[1]"]).code,
+        EXIT_USAGE
+    );
+}
+
+#[test]
+fn a_source_that_does_not_resolve_says_what_it_looked_for() {
+    let v = Vault::new();
+    let with = |source: &str| OVER_TABLE.replace("[[Budget#^sales-q3]]", source);
+    for (source, want) in [
+        ("[[Budget#^nope]]", "source: No table `^nope` in Budget"),
+        (
+            "[[Budget#^para]]",
+            "source: `^para` in Budget is not on a table",
+        ),
+        (
+            "[[Missing#^sales-q3]]",
+            "source: no note \"Missing\" in the vault",
+        ),
+        (
+            "[[Gone.base#V]]",
+            "source: no base \"Gone.base\" in the vault",
+        ),
+        ("[[Projects.base#Nope]]", "source: Projects.base:"),
+        (
+            "[[Budget#Heading]]",
+            "source: [[Budget#Heading]] names neither",
+        ),
+    ] {
+        let err = v.fail(&["chart:create", "path=X", &spec(&with(source)), "check"]);
+        assert!(err.contains(want), "{source}: {err}");
+    }
+}
+
+#[test]
+fn create_reads_a_base_view_through_the_engine() {
+    let v = Vault::new();
+    let out = v.ok(&["chart:create", "path=Hours", &spec(OVER_BASE)]);
+    assert_eq!(
+        out,
+        "Created Hours.chart: bar chart, 1 series, 2 points from [[Projects.base#Open]]\n"
+    );
+    let d = v.json(&["chart:data", "path=Hours", "format=json"]);
+    assert_eq!(
+        d["source"],
+        json!({"link": "[[Projects.base#Open]]", "kind": "base", "path": "Projects.base"})
+    );
+    assert_eq!(
+        d["columns"],
+        json!([
+            {"name": "file.name", "type": "text"},
+            {"name": "status", "type": "text"},
+            {"name": "hours", "type": "number"}
+        ])
+    );
+    assert_eq!(d["header"], json!(["status", "hours"]));
+    assert_eq!(d["rows"], json!([["open", 8], ["done", 2]]));
+    assert_eq!(d["series"][0]["aggregate"], "sum");
+}
+
+#[test]
+fn a_base_view_is_read_with_the_bases_feature_off() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=Charts/Hours", &spec(OVER_BASE)]);
+    let policy = off(&["bases"]);
+    with_policy_for_test(policy.clone(), || {
+        let index = std::sync::Arc::new(v.index_under(policy));
+        let file = chart_file::ChartFile::parse(&v.read("Charts/Hours.chart")).unwrap();
+        let clock = crate::bases::context::FixedClock::at_in(
+            "2026-12-21T10:00:00",
+            crate::local_time::Zone::Fixed(0),
+        );
+        let root = v.vault.path().canonicalize().unwrap();
+        let env = source::SourceEnv {
+            root: &root,
+            index: &index,
+            clock: &clock,
+            from: "Charts/Hours.chart",
+        };
+        let data = series::chart_data(&env, &file.check().spec).unwrap();
+        assert_eq!(data.path, "Projects.base");
+        let rows: Vec<Vec<Value>> = data
+            .drawn
+            .rows
+            .iter()
+            .map(series::Drawn::row_json)
+            .collect();
+        assert_eq!(
+            rows,
+            [vec![json!("open"), json!(8)], vec![json!("done"), json!(2)]]
+        );
+    });
+}
+
+#[test]
+fn update_changes_the_keys_given_and_null_removes_one() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=R", &spec(OVER_TABLE)]);
+    let before = v.read("R.chart");
+    let out = v.ok(&[
+        "chart:update",
+        "path=R.chart",
+        &spec(r#"{"type":"bar"}"#),
+        "check",
+    ]);
+    assert_eq!(
+        out,
+        "OK: would update type in R.chart: bar chart, 2 series, 3 points from [[Budget#^sales-q3]] (nothing written)\n"
+    );
+    assert_eq!(v.read("R.chart"), before, "check writes nothing");
+    for flags in [&["check"][..], &[]] {
+        let mut line = vec![
+            "chart:update",
+            "path=R.chart",
+            r#"spec={"type":"bar","title":"Revenue","x":null}"#,
+        ];
+        line.extend(flags);
+        let err = v.fail(&line);
+        assert!(err.contains("x: missing"), "{err}");
+    }
+    assert_eq!(v.read("R.chart"), before, "a refused update writes nothing");
+    let out = v.ok(&[
+        "chart:update",
+        "path=R",
+        &spec(r#"{"type":"bar","title":"Revenue","y":[{"field":"Revenue"}]}"#),
+    ]);
+    assert_eq!(
+        out,
+        "Updated type, title, y in R.chart: bar chart, 1 series, 3 points from [[Budget#^sales-q3]]\n"
+    );
+    assert_eq!(
+        v.read("R.chart"),
+        "type: bar\nsource: \"[[Budget#^sales-q3]]\"\nx: month\ny:\n  - field: Revenue\ntitle: Revenue\n"
+    );
+    let out = v.ok(&["chart:update", "path=R", &spec(r#"{"title":null}"#)]);
+    assert!(out.starts_with("Updated title in R.chart"), "{out}");
+    assert!(!v.read("R.chart").contains("title"));
+    assert!(v
+        .fail(&["chart:update", "path=Nope", &spec("{}")])
+        .contains("file not found: Nope.chart"));
+}
+
+#[test]
+fn read_prints_the_spec_and_with_json_its_path_and_source() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=R", &spec(OVER_TABLE)]);
+    v.write("R.chart", &format!("{}colour: red\n", v.read("R.chart")));
+    let text: Value = serde_json::from_str(&v.ok(&["chart:read", "path=R"])).unwrap();
+    assert_eq!(text["type"], "line");
+    assert_eq!(
+        text["colour"], "red",
+        "unknown keys are printed as they are"
+    );
+    let j = v.json(&["chart:read", "path=R", "format=json"]);
+    assert_eq!(j["path"], "R.chart");
+    assert_eq!(j["spec"], text);
+    assert_eq!(
+        j["source"],
+        json!({"link": "[[Budget#^sales-q3]]", "kind": "table", "path": "Budget.md"})
+    );
+    // read takes the file as it is, problems included
+    v.write("Broken.chart", "type: donut\nsource: \"[[Nowhere#^x]]\"\n");
+    let j = v.json(&["chart:read", "path=Broken", "format=json"]);
+    assert_eq!(
+        j["source"],
+        json!({"link": "[[Nowhere#^x]]", "kind": "table", "path": null})
+    );
+    v.write("NotYaml.chart", "- a\n");
+    assert!(v.fail(&["chart:read", "path=NotYaml"]).contains("mapping"));
+}
+
+#[test]
+fn data_prints_the_drawn_table_the_source_rows_and_the_warnings() {
+    let v = Vault::new();
+    v.ok(&[
+        "chart:create",
+        "path=C",
+        &spec(r#"{"type":"bar","source":"[[Budget#^sales-q3]]","x":"month","y":[{"field":"cost"}],"columns":{"cost":"number"}}"#),
+    ]);
+    let out = v.ok(&["chart:data", "path=C"]);
+    assert_eq!(
+        out,
+        "C.chart: bar chart, 1 series, 3 points from [[Budget#^sales-q3]]\nsource: a note's table in Budget.md\ncolumns: month (date), unit_price (number), Revenue (number), cost (number)\n\nmonth       cost\n2026-01-01  400\n2026-02-01\n2026-03-01  500\n\nwarning: row 2, cost: \"n/a\" is not a number; left out\n"
+    );
+    let j = v.json(&["chart:data", "path=C", "format=json", "limit=1"]);
+    assert_eq!(j["rows"], json!([["2026-01-01", 400]]));
+    assert_eq!(j["total"], 3);
+    assert_eq!(
+        j["warnings"],
+        json!(["row 2, cost: \"n/a\" is not a number; left out"])
+    );
+    assert_eq!(j["x"], json!({"name": "month", "type": "date"}));
+    let raw = v.json(&["chart:data", "path=C", "format=json", "raw"]);
+    assert_eq!(
+        raw["header"],
+        json!(["month", "unit_price", "Revenue", "cost"])
+    );
+    assert_eq!(raw["rows"][1], json!(["2026-02-01", 4, 900, null]));
+    assert!(raw.get("series").is_none());
+    let text = v.ok(&["chart:data", "path=C", "limit=2"]);
+    assert!(text.contains("(2 of 3 rows)"), "{text}");
+    assert_eq!(v.run(&["chart:data", "path=C", "limit=0"]).code, EXIT_USAGE);
+}
+
+#[test]
+fn a_column_named_with_an_underscore_is_named_as_written() {
+    let v = Vault::new();
+    v.ok(&[
+        "chart:create",
+        "path=P",
+        &spec(r#"{"type":"scatter","source":"[[Budget#^sales-q3]]","x":"unit_price","y":[{"field":"Revenue"}]}"#),
+    ]);
+    let j = v.json(&["chart:data", "path=P", "format=json"]);
+    assert_eq!(j["header"], json!(["unit_price", "Revenue"]));
+    assert_eq!(
+        j["columns"][1],
+        json!({"name": "unit_price", "type": "number"})
+    );
+    assert_eq!(j["rows"][0], json!([3, 1200]));
+    // the name the message lists is the one a key takes
+    let err = v.fail(&[
+        "chart:create",
+        "path=Q",
+        &spec(r#"{"type":"bar","source":"[[Budget#^sales-q3]]","x":"unitprice","y":[{"field":"Revenue"}]}"#),
+    ]);
+    assert!(
+        err.contains("columns: month, unit_price, Revenue, cost"),
+        "{err}"
+    );
+}
+
+#[test]
+fn switched_off_every_command_says_so_and_writes_nothing() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=R", &spec(OVER_TABLE)]);
+    std::fs::write(
+        v.data.path().join("config"),
+        "features.charts.enabled = false\n",
+    )
+    .unwrap();
+    for line in [
+        &["chart:create", "path=Z", &spec(OVER_TABLE)][..],
+        &["chart:update", "path=R", &spec("{}")],
+        &["chart:read", "path=R"],
+        &["chart:data", "path=R"],
+    ] {
+        let err = v.fail(line);
+        assert!(err.contains("the charts feature is turned off"), "{err}");
+    }
+    assert!(!v.path("Z.chart").exists());
+}
+
+// ---------- links and the rename ----------
+
+#[test]
+fn a_chart_is_in_the_backlinks_of_its_note_and_its_base() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=T", &spec(OVER_TABLE)]);
+    v.ok(&["chart:create", "path=B", &spec(OVER_BASE)]);
+    let index = v.index();
+    let sources = |p: &str| -> Vec<String> {
+        index
+            .backlinks(p)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.source)
+            .collect()
+    };
+    assert_eq!(sources("Budget.md"), ["T.chart"]);
+    assert_eq!(sources("Projects.base"), ["B.chart"]);
+}
+
+/// Renames `from` to `to` in the vault through `relocate`, under `policy` (the index too).
+fn rename(v: &Vault, policy: Policy, from: &str, to: &str) {
+    with_policy_for_test(policy.clone(), || {
+        let index = v.index_under(policy);
+        let root = v.vault.path().canonicalize().unwrap();
+        let p = plan(&root, &index, from, to, true).unwrap();
+        apply(&p).unwrap();
+    });
+}
+
+fn off(ids: &[&str]) -> Policy {
+    Policy {
+        features_off: ids.iter().map(|s| s.to_string()).collect(),
+        ..Policy::default()
+    }
+}
+
+#[test]
+fn renaming_the_note_or_the_base_rewrites_the_source_with_the_feature_on_or_off() {
+    for features_off in [&[][..], &["charts"], &["bases"], &["charts", "bases"]] {
+        let v = Vault::new();
+        v.ok(&["chart:create", "path=Charts/T", &spec(OVER_TABLE)]);
+        v.ok(&["chart:create", "path=Charts/B", &spec(OVER_BASE)]);
+        let table_before = v.read("Charts/T.chart");
+        rename(&v, off(features_off), "Budget.md", "Money/Budget 2026.md");
+        rename(
+            &v,
+            off(features_off),
+            "Projects.base",
+            "Work/Projects list.base",
+        );
+        assert_eq!(
+            v.read("Charts/T.chart"),
+            table_before.replace("[[Budget#^sales-q3]]", "[[Budget 2026#^sales-q3]]"),
+            "off: {features_off:?}"
+        );
+        assert!(
+            v.read("Charts/B.chart")
+                .contains("source: \"[[Projects list.base#Open]]\""),
+            "off: {features_off:?}: {}",
+            v.read("Charts/B.chart")
+        );
+        // and the charts still draw
+        v.ok(&["chart:data", "path=Charts/T"]);
+        v.ok(&["chart:data", "path=Charts/B"]);
+    }
+}
+
+#[test]
+fn a_moved_chart_keeps_reading_its_source() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=T", &spec(OVER_TABLE)]);
+    let before = v.read("T.chart");
+    rename(&v, Policy::default(), "T.chart", "Deep/Down/T.chart");
+    assert_eq!(v.read("Deep/Down/T.chart"), before);
+    let out = v.ok(&["chart:data", "path=Deep/Down/T"]);
+    assert!(out.contains("3 points"), "{out}");
+}

@@ -2,7 +2,7 @@
 
 Decision: [ADR 2026-12-21, chart data in `.chart` files, rendered with ECharts, fed by a base view or a note's table](../docs/decisions/2026-12-21-chart-data-in-chart-files-rendered-with-echarts-fed-by-a-base-view-or-a-note-table.md). Feature folder `apps/desktop/features/charts/`, kill switch `features.charts.enabled` (on by default). Model: [`excalidraw-spec.md`](excalidraw-spec.md). Frame and scroll rules: `docs/design.md`. Clicks: [`link-activation-spec.md`](link-activation-spec.md).
 
-Status: specified 2026-12-21; phase 1 built 2026-12-21. Four phases, one at a time; each phase updates this file with what it built and its "Not verified" list.
+Status: specified 2026-12-21; phase 1 built 2026-12-21; phase 2 built 2026-12-21 (Rust only: the file model, the sources, the table model, the commands, the file kind and its link rewrite; see "Phase 2 as built"). Four phases, one at a time; each phase updates this file with what it built and its "Not verified" list.
 
 ## What it does
 
@@ -37,7 +37,7 @@ title: Revenue and cost
 - A pie takes `x` as the slices' names and the first `y` as their values.
 - Unknown keys are kept when Writer rewrites the file and are reported by `check`. There is no way to pass raw ECharts options.
 
-The exact keys and their validation live in one place, the Rust model (`features/charts/rust/chart_file.rs`); the skill, the CLI help and this section are generated from or checked against it.
+The exact keys and their validation live in one place, the Rust model (`features/charts/rust/chart_file.rs`, `KEYS` and `SERIES_KEYS`); the skill, the CLI help and this section are generated from or checked against it (a test holds `chart:create`'s `spec=` help to every key and word of the model).
 
 ## Sources
 
@@ -65,6 +65,40 @@ Every source resolves to one table model: named columns, each with a type (`numb
 ### Not in the first version
 
 CSV files, JSON files, values written in the chart file, search results. The registry leaves room for them.
+
+## Phase 2 as built
+
+Built 2026-12-21. The Rust half of the feature `charts` (`apps/desktop/features/charts/`, kill switch `features.charts.enabled`, on by default), all Tauri-free; no Tauri command, event or hook yet (no plugin, no capability file).
+
+| File                                      | What it is                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rust/chart_file.rs`                      | The file model: `KEYS` / `SERIES_KEYS`, the strict reading `ChartFile::check` (every problem with its key; unknown keys are warnings), the lenient `source_link`, and the rewrite (`update`: a value replaces, `null` removes; a new key takes its place in `KEYS`, an unknown one goes last). Read with the index's YAML front end (`index::yaml`), written with the YAML emitter: key order and unknown keys are kept, comments are not (as for `.base` files). |
+| `rust/source.rs`                          | The source registry `SOURCES` (`base`: a base's view, `table`: a note's table): how each claims a link, finds its file and reads its rows.                                                                                                                                                                                                                                                                                                                        |
+| `rust/table.rs`                           | The one table model and `type_table`, the one pass that names, types and converts the cells of every source (inference, `columns:` overrides, the number grammar, the warnings).                                                                                                                                                                                                                                                                                  |
+| `rust/series.rs`                          | The spec against the source's columns (`check_columns`) and what a chart draws (`draw`: rows without an `x` left out, grouping, aggregation, sort, limit); `chart_data` is the pipeline.                                                                                                                                                                                                                                                                          |
+| `rust/extract.rs`, `rust/link_rewrite.rs` | The file kind `chart` (`.chart`, found by its title, its `source` reported as its link) and its rename rewrite.                                                                                                                                                                                                                                                                                                                                                   |
+| `rust/cli.rs`                             | `chart:create`, `chart:update`, `chart:read`, `chart:data`.                                                                                                                                                                                                                                                                                                                                                                                                       |
+
+### Rules decided while building
+
+- **Column names.** A base's column is named by the property's canonical id (`Column.key`: `month` for `note.month`, `file.name`, `formula.x`). A note table's column is named by its header cell's plain text **with its underscores kept**: the shared reader's `plain_text` drops every `_` (the known defect of phase 1), so `unit_price` would read `unitprice` and a chart could not name the column it sees. The same rule reads every cell (`source::cell_text`), so `foo_bar` as a category stays `foo_bar`; `**Revenue**` reads `Revenue`, `[[note|Sales]]` reads `Sales`, and `_emphasis_` keeps its underscores. Columns match exactly (case counts). The names `chart:data` prints, the ones the errors list and the ones `x` / `y[].field` take are the same strings.
+- An empty header is `column <n>` (its position); a repeated one gets a number (`cost`, `cost 2`); each is a warning.
+- A column's type: its `columns:` override, else every value agrees (an empty cell decides nothing), else `text`. A base's values keep the engine's type (a text property `"12"` stays text). A value that does not fit is a warning (`row 2, cost: "n/a" is not a number; left out`, at most five per column, then a count) and no value.
+- Numbers: digits with an optional fraction, commas between groups of three, a leading sign, a leading or trailing currency sign, a trailing `%`. No exponent, no `1.234,5`.
+- Dates: the Bases grammar (`YYYY-MM-DD`, optional time, optional offset placed on the local clock of the OS zone).
+- `y`: every series has an aggregate, or none does (a problem otherwise). Without one each row is a point; with one, rows that share an `x` and a `group` value combine, in the order they first appear. `count` counts the values present in its field (any type); `sum`, `avg`, `min`, `max` take numbers and give no value without any. A series needs a number column unless its aggregate is `count`.
+- Series names: the label (else the field); with `group`, the group value (one series) or `label: value` (several); a row with no group value is `(none)`.
+- `sort`: `x`, `-x`, a series field or `-field` (no value last); with `group`, `x` only. `limit` applies after the sort.
+- A pie draws its first series (a warning when there are more); `group` with a pie is a problem; `stack` with a pie or a scatter is a warning. A scatter's `x` is a number or a date column. A series cannot be a pie.
+- **Source resolution.** The link resolves from the chart's path with the index (`resolve_link`). A base the index does not hold is read as a path from the vault's root. A base runs with `this` the base (when the index lists it). A note table is read from the saved note; a missing id is "No table `^id` in Note", an id that ends some other line of the note is "`^id` in Note is not on a table".
+- **The rename.** The `source` value is found on its top-level line, rewritten by the note rewriter and written back in its own quotes (a bare `[[x]]` becomes double-quoted); nothing else of the file changes. A `source` written as a block scalar or inside a flow mapping is counted as skipped and left. The referrers are the backlinks (the index holds a chart's link); with the feature off, the name scan.
+- `chart:create` refuses an existing path (no overwrite flag). `create` and `update` validate the file and read the source and refuse with every problem; a refused `update` writes nothing. `check` writes nothing and prints `OK: would …` and the warnings. Warnings print on stdout as `warning: …` lines.
+- `chart:read` prints the file as JSON (unknown keys included, problems allowed); `format=json` is `{path, spec, source: {link, kind, path}}` (`kind` `base` or `table`, `path` null when it does not resolve).
+- `chart:data` prints the summary, the source, the typed columns, the drawn table (`raw`: the source's rows) and the warnings; `format=json` is `{path, type, source, columns, raw, header, rows, total, warnings}` plus `x` and `series` when not `raw`; `limit=` caps the rows printed (`total` stays).
+
+### Not built in phase 2 (phase 3)
+
+- The `chart_table` Tauri command the web will call (the ADR's phase 2 list): it needs the plugin, the capability file, the bindings and `web/ipc.ts`, so it lands with the view. `series::chart_data` is the function it will wrap.
 
 ## Block ids on tables (core, phase 1)
 
@@ -169,3 +203,10 @@ Phase 1:
 - What Obsidian does with a repeated id in one note; Writer takes the first.
 - In a real window: following `[[Note#^id]]` from the editor, a table cell, the fullscreen table, the backlinks and an Obsidian plugin's `openLinkText` scrolls to the table (unit-tested through `anchorPosition`, `linkAnchor` and `openPathAtAnchor`, not in the GUI); a `^id` line under a rendered table shows as a plain line below the widget.
 - The Obsidian host's metadata cache has no `blocks` (`vault.ts` builds headings only), so a plugin's `resolveSubpath(cache, "#^id")` still returns null.
+
+Phase 2:
+
+- Nothing in a real window: there is no view yet. The `.chart` files are listed in the sidebar and search while the feature is on, with no page to open them (phase 3).
+- A vault whose index was built with `bases` off from the start: the tests switch the feature off on an index built with it on (the base keeps its row), so the fallback that reads an unresolved base link as a path from the vault's root is not exercised by a test; with it, a bare base name in a subfolder would not resolve.
+- A chart's link in the graph view (the index edge is tested through `backlinks`, the graph is not driven).
+- A large base (thousands of rows) through `chart:data`: the warnings are capped, the run time is not measured.

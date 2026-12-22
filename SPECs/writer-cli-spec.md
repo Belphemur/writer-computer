@@ -950,6 +950,17 @@ Group **Excalidraw**, contributed by the `excalidraw` feature (`feature: Some("e
 
 Writes keep unknown sections and front matter byte for byte and never touch `.obsidian/`.
 
+### Chart commands
+
+Group **Charts**, contributed by the `charts` feature (`feature: Some("charts")`, so they say "turned off" when the feature is off); they work with Writer closed. Spec: [`charts-spec.md`](./charts-spec.md) ("Commands", "Phase 2 as built").
+
+| Command        | Params and flags                                       | Does                                                                                                                |
+| -------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `chart:create` | `path=`, `spec=` (JSON), `check`                       | New `.chart` from a spec; refuses an existing path; validates the file and reads its source, listing every problem. |
+| `chart:update` | `path=`, `spec=` (JSON, `null` removes a key), `check` | Changes the keys given, validated like `create`; a refused update writes nothing.                                   |
+| `chart:read`   | `path=`, `format=text\|json`                           | The file as JSON (unknown keys included); `json` adds the path and the resolved source.                             |
+| `chart:data`   | `path=`, `format=text\|json`, `limit=`, `raw`          | The source's typed columns, the rows the chart draws after grouping and aggregation (`raw`: before), the warnings.  |
+
 ### The channel
 
 - **Endpoint.** Unix: `ipc/ipc.sock` and `ipc/ipc.token` in a dedicated `ipc/` folder of the app data dir, the folder `0700` (created if missing, mode corrected if wrong; the app data dir itself is never chmod-ed), the socket and token `0600`; the server also checks the peer's uid. Windows: the named pipe `\\.\pipe\writer-<hash of the user SID>` created with the descriptor `D:P(A;;GA;;;<user SID>)`, remote clients rejected, first instance exclusive (`ipc/windows.rs`, no new crate, never compiled or run on Windows so far). One server per app process, started after the features and stopped at exit (`RunEvent::Exit`), which removes the socket and the token. At startup a socket that refuses connections is stale and is unlinked; one that answers belongs to a live Writer and is left alone (no second server); a path that is not a socket is never deleted; a socket path over 100 bytes (macOS allows 104) is refused with an error naming the too-long data dir; a test checks the real default path fits. A launch that cannot make the endpoint safe runs without the socket and logs a warning.

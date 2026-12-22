@@ -134,6 +134,8 @@ mod nesting_tests;
 mod agent;
 #[path = "../../../features/bases/rust/mod.rs"]
 pub(crate) mod bases;
+#[path = "../../../features/charts/rust/mod.rs"]
+pub(crate) mod charts;
 #[path = "../../../features/code-files/rust/mod.rs"]
 pub(crate) mod code_files;
 #[path = "../../../features/dataview/rust/mod.rs"]
@@ -414,6 +416,7 @@ pub fn registry<R: Runtime>() -> Vec<&'static dyn Feature<R>> {
     vec![
         &agent::Agent,
         &bases::Bases,
+        &charts::Charts,
         &code_files::CodeFiles,
         &dataview::Dataview,
         &excalidraw::Excalidraw,
@@ -1459,6 +1462,7 @@ mod tests {
             [
                 "agent",
                 "bases",
+                "charts",
                 "code-files",
                 "dataview",
                 "excalidraw",
@@ -1525,8 +1529,8 @@ mod tests {
         let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
             plan(registry::<Wry>(), &reloaded).len(),
-            17,
-            "the agent, bases, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, skills, spellcheck and tasks still start"
+            18,
+            "the agent, bases, charts, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, skills, spellcheck and tasks still start"
         );
         // an unrelated write keeps the line instead of tripping over it
         s.set_global(
@@ -2077,6 +2081,10 @@ mod tests {
                 "base:views",
                 "base:create",
                 "base:query",
+                "chart:create",
+                "chart:update",
+                "chart:read",
+                "chart:data",
                 "dql",
                 "excalidraw:create",
                 "excalidraw:add",
@@ -2117,6 +2125,8 @@ mod tests {
                     "agent"
                 } else if c.name.starts_with("excalidraw:") {
                     "excalidraw"
+                } else if c.name.starts_with("chart:") {
+                    "charts"
                 } else if c.name.starts_with("git:") {
                     "git"
                 } else if c.name.starts_with("icon:") {
@@ -2160,7 +2170,7 @@ mod tests {
             .all(|c| c.is_ascii_digit()));
         assert_eq!(
             crate::cli::registry::commands().count(),
-            crate::cli::registry::COMMANDS.len() + 41
+            crate::cli::registry::COMMANDS.len() + 45
         );
         assert_eq!(
             crate::managed_skills::all_skills().count(),

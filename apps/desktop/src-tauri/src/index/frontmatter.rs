@@ -292,22 +292,26 @@ fn split_tag_string(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The link `[[x]]` a value is when it was written without quotes: a flow list holding a flow list
+/// holding `x`. The one reading of that shape, for front matter and for any other YAML Writer
+/// reads links from (a chart's `source`).
+pub(crate) fn unquoted_link(node: &YNode) -> Option<String> {
+    let YNode::Seq(outer) = node else { return None };
+    let [YNode::Seq(inner)] = outer.as_slice() else {
+        return None;
+    };
+    let [YNode::Str { s, .. }] = inner.as_slice() else {
+        return None;
+    };
+    Some(format!("[[{s}]]"))
+}
+
 /// `[[Note]]` written without quotes is a flow list holding a flow list holding `Note`. Obsidian
 /// reads that shape as the link, so the index does too: such a value, or such a list item (the
 /// `- [[x]]` line), becomes the string `[[x]]`. Writer itself always writes the quoted form.
 fn fold_unquoted_links(node: YNode) -> YNode {
     fn as_link(node: &YNode) -> Option<YNode> {
-        let YNode::Seq(outer) = node else { return None };
-        let [YNode::Seq(inner)] = outer.as_slice() else {
-            return None;
-        };
-        let [YNode::Str { s, .. }] = inner.as_slice() else {
-            return None;
-        };
-        Some(YNode::Str {
-            s: format!("[[{s}]]"),
-            quoted: false,
-        })
+        unquoted_link(node).map(|s| YNode::Str { s, quoted: false })
     }
     fn fold_value(value: YNode) -> YNode {
         if let Some(link) = as_link(&value) {

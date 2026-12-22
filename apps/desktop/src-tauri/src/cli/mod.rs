@@ -82,6 +82,23 @@ impl CliError {
     }
 }
 
+/// The one message for a list of problems a command found (a single one stays a plain line):
+/// `3 problems:` and each on its own indented line. Every command that validates a whole input
+/// (the drawing and chart specs) lists them this way.
+pub fn problems_message(problems: &[String]) -> String {
+    match problems {
+        [one] => one.clone(),
+        many => format!(
+            "{} problems:\n{}",
+            many.len(),
+            many.iter()
+                .map(|p| format!("  {p}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    }
+}
+
 /// What `writer` says when a command needs the app and none is running.
 pub const NOT_RUNNING: &str = "Writer is not running";
 

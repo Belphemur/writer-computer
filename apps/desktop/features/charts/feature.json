@@ -1,0 +1,16 @@
+{
+  "id": "charts",
+  "name": "Charts",
+  "version": "1.0.0",
+  "description": "Charts in .chart files, fed by a view of a base or a table in a note, and agent commands (writer chart:*).",
+  "enabledByDefault": true,
+  "activation": ["onFileKind:chart"],
+  "memory": {
+    "level": "low",
+    "note": "Nothing runs in the background. The writer chart commands are read at launch; a chart's data is read when a command asks for it."
+  },
+  "rust": {
+    "cliCommands": ["chart:create", "chart:update", "chart:read", "chart:data"],
+    "fileKinds": ["chart"]
+  }
+}

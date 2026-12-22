@@ -59,6 +59,7 @@ See [references/commands.md](references/commands.md) for every command with its 
 | Meta       | `mcp`, `tool`, `shell_gate`, `codemode_gate`, `help`, `version`                                                                                                                     |
 | Agent      | `project:archive`, `project:unarchive`                                                                                                                                              |
 | Bases      | `bases`, `base:views`, `base:create`, `base:query`                                                                                                                                  |
+| Charts     | `chart:create`, `chart:update`, `chart:read`, `chart:data`                                                                                                                          |
 | Dataview   | `dql`                                                                                                                                                                               |
 | Excalidraw | `excalidraw:create`, `excalidraw:add`, `excalidraw:update`, `excalidraw:read`, `excalidraw:lint`, `excalidraw:export`, `excalidraw:preview`                                         |
 | Git        | `git:status`, `git:log`, `git:diff`, `git:show`, `git:restore`, `git:sync`, `git:resolve`, `git:commit`                                                                             |

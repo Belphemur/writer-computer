@@ -1,0 +1,499 @@
+//! From the table model to what a chart draws (`SPECs/charts-spec.md` "The file"): the checks of
+//! the spec against the source's columns, then grouping, aggregation, sorting and the limit, in
+//! one place for both sources, so `chart:data` prints exactly what the view will draw. Tauri-free.
+
+use super::chart_file::{Aggregate, Axis, ChartSpec, ChartType, Problem, SortBy};
+use super::source::{self, SourceEnv, SourceKind};
+use super::table::{Column, ColumnType, Datum, Table};
+use serde_json::{json, Value as Json};
+
+/// One series as drawn: a `y` entry, split by a `group` value when there is one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnSeries {
+    pub name: String,
+    pub field: String,
+    pub group: Option<String>,
+    pub aggregate: Option<Aggregate>,
+    pub kind: ChartType,
+    pub axis: Axis,
+}
+
+/// One point of the x axis and each series' value there (`None`: no value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnRow {
+    pub x: Datum,
+    pub values: Vec<Option<f64>>,
+}
+
+/// What a chart draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drawn {
+    pub x: Column,
+    pub series: Vec<DrawnSeries>,
+    pub rows: Vec<DrawnRow>,
+    pub warnings: Vec<String>,
+}
+
+impl Drawn {
+    /// The names of the drawn table's columns: the x column, then each series.
+    pub fn header(&self) -> Vec<String> {
+        std::iter::once(self.x.name.clone())
+            .chain(self.series.iter().map(|s| s.name.clone()))
+            .collect()
+    }
+
+    pub fn row_json(row: &DrawnRow) -> Vec<Json> {
+        std::iter::once(row.x.json())
+            .chain(
+                row.values
+                    .iter()
+                    .map(|v| v.map_or(Json::Null, super::table::number_json)),
+            )
+            .collect()
+    }
+}
+
+/// A chart's data: the source it read and the two tables, the source's and the drawn one.
+pub struct ChartData {
+    pub kind: &'static SourceKind,
+    pub path: String,
+    pub table: Table,
+    pub drawn: Drawn,
+}
+
+/// Reads a chart's source and draws it; every problem of the spec against the source, listed.
+pub fn chart_data(env: &SourceEnv<'_>, spec: &ChartSpec) -> Result<ChartData, Vec<Problem>> {
+    let r = source::resolve(env, &spec.source, &spec.columns)
+        .map_err(|m| vec![Problem::new("source", m)])?;
+    let problems = check_columns(spec, &r.table);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    Ok(ChartData {
+        kind: r.kind,
+        path: r.path,
+        drawn: draw(spec, &r.table),
+        table: r.table,
+    })
+}
+
+/// Every key of the spec that names a column the source does not have, or one of the wrong type.
+pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let missing = |name: &str| {
+        format!(
+            "no column \"{name}\" in the source; columns: {}",
+            table.names()
+        )
+    };
+    let column = |name: &str| table.column(name).map(|i| &table.columns[i]);
+    if !spec.x.is_empty() {
+        match column(&spec.x) {
+            None => out.push(Problem::new("x", missing(&spec.x))),
+            Some(c)
+                if spec.kind == ChartType::Scatter
+                    && !matches!(c.ty, ColumnType::Number | ColumnType::Date) =>
+            {
+                out.push(Problem::new(
+                    "x",
+                    format!(
+                        "a scatter needs a number or date column; \"{}\" is {}",
+                        c.name,
+                        c.ty.name()
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for s in &spec.y {
+        let key = format!("y[{}].field", s.at);
+        match column(&s.field) {
+            None => out.push(Problem::new(key, missing(&s.field))),
+            Some(c) if c.ty != ColumnType::Number && s.aggregate != Some(Aggregate::Count) => {
+                out.push(Problem::new(
+                    key,
+                    format!(
+                        "\"{}\" is {}; a series needs a number column, or aggregate: count",
+                        c.name,
+                        c.ty.name()
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(g) = &spec.group {
+        if column(g).is_none() {
+            out.push(Problem::new("group", missing(g)));
+        }
+    }
+    for (name, _) in &spec.columns {
+        if column(name).is_none() {
+            out.push(Problem::new(format!("columns.{name}"), missing(name)));
+        }
+    }
+    out
+}
+
+/// What a row without a `group` value is grouped as.
+const NO_GROUP: &str = "(none)";
+
+/// Draws a spec that [`check_columns`] passed over `table`. Rows without an `x` value are left out
+/// (a warning counts them). With an aggregate every series combines the rows that share an `x`
+/// and a `group` value, in the order they first appear; without one each row is a point. A pie
+/// draws its first series only.
+pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
+    let col = |name: &str| table.column(name).expect("checked by check_columns");
+    let xi = col(&spec.x);
+    let gi = spec.group.as_deref().map(col);
+    let y = match spec.kind {
+        ChartType::Pie => &spec.y[..spec.y.len().min(1)],
+        _ => &spec.y[..],
+    };
+    let yi: Vec<usize> = y.iter().map(|s| col(&s.field)).collect();
+    let group_of = |row: &[Option<Datum>]| {
+        gi.map(|g| {
+            row[g]
+                .as_ref()
+                .map_or_else(|| NO_GROUP.to_string(), Datum::text)
+        })
+    };
+    let rows: Vec<&Vec<Option<Datum>>> = table.rows.iter().filter(|r| r[xi].is_some()).collect();
+    let mut warnings = Vec::new();
+    let skipped = table.rows.len() - rows.len();
+    if skipped > 0 {
+        warnings.push(format!(
+            "{skipped} {} no {} value; left out",
+            if skipped == 1 { "row has" } else { "rows have" },
+            spec.x
+        ));
+    }
+    // the groups, in the order they first appear
+    let mut groups: Vec<Option<String>> = Vec::new();
+    for r in &rows {
+        let g = group_of(r);
+        if !groups.contains(&g) {
+            groups.push(g);
+        }
+    }
+    if groups.is_empty() {
+        groups.push(None);
+    }
+    let series: Vec<DrawnSeries> = y
+        .iter()
+        .flat_map(|s| {
+            groups.iter().map(move |g| DrawnSeries {
+                name: match g {
+                    None => s.name().to_string(),
+                    Some(g) if y.len() == 1 => g.clone(),
+                    Some(g) => format!("{}: {g}", s.name()),
+                },
+                field: s.field.clone(),
+                group: g.clone(),
+                aggregate: s.aggregate,
+                kind: s.kind.unwrap_or(spec.kind),
+                axis: s.axis,
+            })
+        })
+        .collect();
+    // the series a row's values go to: each y in its row's group
+    let slot = |yk: usize, g: &Option<String>| {
+        yk * groups.len() + groups.iter().position(|x| x == g).unwrap_or(0)
+    };
+    let mut out: Vec<DrawnRow> = Vec::new();
+    if spec.aggregates() {
+        let mut keys: Vec<String> = Vec::new();
+        let mut acc: Vec<(Datum, Vec<Acc>)> = Vec::new();
+        for r in &rows {
+            let x = r[xi].clone().expect("rows have an x value");
+            let key = x.text();
+            let at = match keys.iter().position(|k| *k == key) {
+                Some(at) => at,
+                None => {
+                    keys.push(key);
+                    acc.push((x, vec![Acc::default(); series.len()]));
+                    acc.len() - 1
+                }
+            };
+            let g = group_of(r);
+            for (yk, &c) in yi.iter().enumerate() {
+                acc[at].1[slot(yk, &g)].add(r[c].as_ref());
+            }
+        }
+        out.extend(acc.into_iter().map(|(x, accs)| {
+            DrawnRow {
+                x,
+                values: accs
+                    .iter()
+                    .zip(&series)
+                    .map(|(a, s)| a.result(s.aggregate.expect("every series aggregates")))
+                    .collect(),
+            }
+        }));
+    } else {
+        for r in &rows {
+            let g = group_of(r);
+            let mut values = vec![None; series.len()];
+            for (yk, &c) in yi.iter().enumerate() {
+                values[slot(yk, &g)] = number(r[c].as_ref());
+            }
+            out.push(DrawnRow {
+                x: r[xi].clone().expect("rows have an x value"),
+                values,
+            });
+        }
+    }
+    if let Some(sort) = &spec.sort {
+        let by = match &sort.by {
+            SortBy::X => None,
+            SortBy::Field(f) => series.iter().position(|s| s.field == *f),
+        };
+        out.sort_by(|a, b| {
+            let o = match by {
+                None => a.x.compare(&b.x),
+                Some(i) => match (a.values[i], b.values[i]) {
+                    (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+                    // no value goes last, whichever way
+                    (None, Some(_)) => return std::cmp::Ordering::Greater,
+                    (Some(_), None) => return std::cmp::Ordering::Less,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+            };
+            if sort.descending {
+                o.reverse()
+            } else {
+                o
+            }
+        });
+    }
+    if let Some(limit) = spec.limit {
+        out.truncate(limit);
+    }
+    Drawn {
+        x: table.columns[xi].clone(),
+        series,
+        rows: out,
+        warnings,
+    }
+}
+
+fn number(d: Option<&Datum>) -> Option<f64> {
+    match d {
+        Some(Datum::Number(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// The running combination of one series' values in one bucket.
+#[derive(Debug, Clone, Copy, Default)]
+struct Acc {
+    /// Values present (of any type: what `count` counts).
+    present: usize,
+    numbers: usize,
+    sum: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl Acc {
+    fn add(&mut self, d: Option<&Datum>) {
+        if d.is_none() {
+            return;
+        }
+        self.present += 1;
+        if let Some(n) = number(d) {
+            self.numbers += 1;
+            self.sum += n;
+            self.min = Some(self.min.map_or(n, |m| m.min(n)));
+            self.max = Some(self.max.map_or(n, |m| m.max(n)));
+        }
+    }
+
+    /// `count` counts the values present (0 for none); the others are no value without a number.
+    fn result(&self, a: Aggregate) -> Option<f64> {
+        match a {
+            Aggregate::Count => Some(self.present as f64),
+            Aggregate::Sum => (self.numbers > 0).then_some(self.sum),
+            Aggregate::Avg => (self.numbers > 0).then(|| self.sum / self.numbers as f64),
+            Aggregate::Min => self.min,
+            Aggregate::Max => self.max,
+        }
+    }
+}
+
+/// The JSON of the drawn table, as `chart:data` prints it.
+pub fn drawn_json(d: &Drawn) -> Json {
+    json!({
+        "x": {"name": d.x.name, "type": d.x.ty.name()},
+        "series": d.series.iter().map(|s| json!({
+            "name": s.name,
+            "field": s.field,
+            "group": s.group,
+            "aggregate": s.aggregate.map(Aggregate::name),
+            "type": s.kind.name(),
+            "axis": s.axis.name(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::charts::chart_file::ChartFile;
+    use crate::features::charts::table::{type_table, RawCell, RawRow, RawTable};
+    use crate::local_time::Zone;
+
+    fn table(columns: &[&str], rows: &[&[&str]]) -> Table {
+        type_table(
+            RawTable {
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                rows: rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| RawRow {
+                        label: format!("row {}", i + 1),
+                        cells: r
+                            .iter()
+                            .map(|c| match *c {
+                                "" => RawCell::Empty,
+                                c => RawCell::Text(c.into()),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                warnings: vec![],
+            },
+            &[],
+            Zone::Fixed(0),
+        )
+    }
+
+    fn spec(yaml: &str) -> ChartSpec {
+        let c = ChartFile::parse(&format!("source: \"[[B#^t]]\"\n{yaml}"))
+            .unwrap()
+            .check();
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        c.spec
+    }
+
+    fn sales() -> Table {
+        table(
+            &["month", "region", "revenue", "cost"],
+            &[
+                &["2026-01-01", "north", "10", "4"],
+                &["2026-01-01", "south", "5", "1"],
+                &["2026-02-01", "north", "7", ""],
+                &["", "north", "99", "99"],
+                &["2026-02-01", "south", "3", "2"],
+                &["2026-01-01", "north", "1", "1"],
+            ],
+        )
+    }
+
+    fn values(d: &Drawn) -> Vec<(String, Vec<Option<f64>>)> {
+        d.rows
+            .iter()
+            .map(|r| (r.x.text(), r.values.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn without_an_aggregate_each_row_is_a_point_and_rows_without_x_are_left_out() {
+        let s = spec(
+            "type: line\nx: month\ny:\n  - field: revenue\n  - field: cost\n    label: Costs\n",
+        );
+        let d = draw(&s, &sales());
+        assert_eq!(d.header(), ["month", "revenue", "Costs"]);
+        assert_eq!(d.rows.len(), 5);
+        assert_eq!(d.rows[2].values, [Some(7.0), None]);
+        assert_eq!(d.warnings, ["1 row has no month value; left out"]);
+    }
+
+    #[test]
+    fn an_aggregate_combines_rows_by_x_and_group_in_first_seen_order() {
+        let s = spec(
+            "type: bar\nx: month\ngroup: region\ny:\n  - field: revenue\n    aggregate: sum\n",
+        );
+        let d = draw(&s, &sales());
+        assert_eq!(d.header(), ["month", "north", "south"]);
+        assert_eq!(
+            values(&d),
+            [
+                ("2026-01-01".into(), vec![Some(11.0), Some(5.0)]),
+                ("2026-02-01".into(), vec![Some(7.0), Some(3.0)]),
+            ]
+        );
+        let s = spec("type: bar\nx: region\ny:\n  - field: cost\n    aggregate: avg\n  - field: cost\n    aggregate: count\n    label: n\n  - field: revenue\n    aggregate: max\n");
+        let d = draw(&s, &sales());
+        assert_eq!(
+            values(&d),
+            [
+                (
+                    "north".into(),
+                    vec![Some(104.0 / 3.0), Some(3.0), Some(99.0)]
+                ),
+                ("south".into(), vec![Some(1.5), Some(2.0), Some(5.0)]),
+            ],
+            "the row without a month counts by region; an empty cost is not counted"
+        );
+    }
+
+    #[test]
+    fn with_several_series_and_a_group_each_series_is_named_by_both() {
+        let s = spec("type: bar\nx: month\ngroup: region\ny:\n  - field: revenue\n    aggregate: sum\n  - field: cost\n    aggregate: min\n");
+        let d = draw(&s, &sales());
+        assert_eq!(
+            d.header(),
+            [
+                "month",
+                "revenue: north",
+                "revenue: south",
+                "cost: north",
+                "cost: south"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_and_limit_apply_last() {
+        let s = spec("type: bar\nx: region\ny:\n  - field: revenue\n    aggregate: sum\nsort: -revenue\nlimit: 1\n");
+        assert_eq!(
+            values(&draw(&s, &sales())),
+            [("north".into(), vec![Some(117.0)])]
+        );
+        let s = spec("type: bar\nx: month\ny:\n  - field: revenue\n    aggregate: sum\nsort: -x\n");
+        let d = draw(&s, &sales());
+        assert_eq!(d.rows[0].x.text(), "2026-02-01");
+    }
+
+    #[test]
+    fn a_pie_draws_its_first_series() {
+        let s = spec("type: pie\nx: region\ny:\n  - field: revenue\n    aggregate: sum\n  - field: cost\n    aggregate: sum\n");
+        assert_eq!(draw(&s, &sales()).header(), ["region", "revenue"]);
+    }
+
+    #[test]
+    fn every_column_problem_is_listed_with_its_key() {
+        let s = spec("type: scatter\nx: region\ngroup: zone\ncolumns:\n  revnue: number\ny:\n  - field: cots\n  - field: region\n");
+        let got: Vec<String> = check_columns(&s, &sales())
+            .iter()
+            .map(Problem::to_string)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "x: a scatter needs a number or date column; \"region\" is text",
+                "y[0].field: no column \"cots\" in the source; columns: month, region, revenue, cost",
+                "y[1].field: \"region\" is text; a series needs a number column, or aggregate: count",
+                "group: no column \"zone\" in the source; columns: month, region, revenue, cost",
+                "columns.revnue: no column \"revnue\" in the source; columns: month, region, revenue, cost",
+            ]
+        );
+        let s = spec("type: bar\nx: month\ny:\n  - field: region\n    aggregate: count\n");
+        assert!(
+            check_columns(&s, &sales()).is_empty(),
+            "count takes any column"
+        );
+    }
+}
