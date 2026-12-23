@@ -38,6 +38,7 @@
     "@tauri-apps/plugin-store": "catalog:",
     "cmdk": "catalog:",
     "dompurify": "catalog:",
+    "echarts": "catalog:",
     "graphology": "catalog:",
     "graphology-communities-louvain": "catalog:",
     "graphology-layout-forceatlas2": "catalog:",
