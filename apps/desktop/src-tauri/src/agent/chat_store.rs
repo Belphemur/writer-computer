@@ -1137,6 +1137,19 @@ pub fn summary_of_path(root: &Path, rel: &str) -> Result<ChatSummary> {
     Ok(summary_of(root, &abs, &meta))
 }
 
+/// A chat note is never a symlink: the store does not follow a leaf symlink out of the vault
+/// (a synced `.chats/*.md` link could read or overwrite a file outside it).
+fn reject_symlink_leaf(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ChatStoreError::Invalid(
+            "a chat note cannot be a symlink".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The note of `chat_id`, or `None`. Uses the location cache, then the vault's own chats folder,
 /// then a walk; candidates are matched by the `-<id8>.md` suffix and confirmed by the id in the
 /// frontmatter.
@@ -1147,6 +1160,7 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
         .get(&(root.to_path_buf(), chat_id.to_string()))
         .cloned()
     {
+        reject_symlink_leaf(&p)?;
         if p.is_file() {
             log::debug!(target: "agent", "agent: chat {} found in the location cache", id8(chat_id));
             return Ok(Some(p));
@@ -1173,6 +1187,7 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
                 continue;
             }
             let path = entry.path();
+            reject_symlink_leaf(&path)?;
             if let Ok(Some(meta)) = read_meta(&path) {
                 if meta.chat_id.eq_ignore_ascii_case(chat_id) {
                     remember(root, chat_id, &path);
@@ -1215,6 +1230,7 @@ fn remove_optional_key(text: &str, name: &str) -> Result<String> {
 /// Write the note at `abs` through the one note write path with the store's size bound and own-write
 /// mark; returns the exact text committed (after the bound and any stamping).
 fn write_store_note(root: &Path, abs: &Path, text: &str, on_write: OnWrite) -> Result<String> {
+    reject_symlink_leaf(abs)?;
     let mut final_text: Option<String> = None;
     let mut shape = |stamped: String| -> std::result::Result<String, VaultOpError> {
         let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
@@ -1424,6 +1440,7 @@ pub fn adopt_owned_handoff(
             abs
         }
     };
+    reject_symlink_leaf(&abs)?;
     // the one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite)
     let mut exact = |t: String| {
         on_write.wrote(&abs);
@@ -1909,6 +1926,7 @@ pub fn save_with(
             abs
         }
     };
+    reject_symlink_leaf(&abs)?;
     // bound after the stamp added its keys, so the saved note (front matter included) fits;
     // the own-write marker is recorded only once the bound accepts the text (a refusal writes
     // nothing), still before the file mutation itself

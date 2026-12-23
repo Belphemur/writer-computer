@@ -56,7 +56,6 @@ export type ChatSessionInfo = {
   sessionId: string;
   cliVersion: string | null;
   model: string | null;
-  projectPath?: string | null;
 };
 
 export function newNoteState(

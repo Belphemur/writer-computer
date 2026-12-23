@@ -592,22 +592,24 @@ pub struct NoteState {
 }
 
 #[cfg(test)]
-static NOTE_STATE_CLONES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static NOTE_STATE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn note_state_clones() -> usize {
-    NOTE_STATE_CLONES.load(std::sync::atomic::Ordering::SeqCst)
+    NOTE_STATE_CLONES.with(|c| c.get())
 }
 
 #[cfg(test)]
 pub(crate) fn reset_note_state_clones() {
-    NOTE_STATE_CLONES.store(0, std::sync::atomic::Ordering::SeqCst);
+    NOTE_STATE_CLONES.with(|c| c.set(0));
 }
 
 impl Clone for NoteState {
     fn clone(&self) -> Self {
         #[cfg(test)]
-        NOTE_STATE_CLONES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        NOTE_STATE_CLONES.with(|c| c.set(c.get() + 1));
         Self {
             meta: self.meta.clone(),
             messages: self.messages.clone(),
@@ -2073,6 +2075,7 @@ pub fn parse_note(text: &str) -> Result<NoteState, String> {
 }
 
 /// Capped replay of the note's turns (mirror of `chat_store::replay_seed` over the parsed note).
+// used by phase 4 host handoff (the host `ChatPort::replay_seed` calls it; TODOS.md server mode)
 pub fn replay_seed(markdown: &str, max_tokens: usize) -> String {
     chat_store::replay_seed(markdown, max_tokens).text
 }

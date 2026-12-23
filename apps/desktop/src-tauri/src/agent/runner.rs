@@ -2057,7 +2057,6 @@ impl Session {
                     session_id: g.session_id.clone(),
                     cli_version: g.launch.cli_version.clone(),
                     model: model.clone(),
-                    project_path: self.project_path.clone(),
                 });
             }
             AgentEvent::TextDelta { .. }

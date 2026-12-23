@@ -1000,6 +1000,77 @@ fn session_start_strips_a_trailing_handoff_comment_once() {
     assert_eq!(load(&root, ID).unwrap().1, after);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_chat_note_is_refused_and_the_outside_target_is_untouched() {
+    use std::os::unix::fs::symlink;
+    let (_d, root) = vault();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("note.md");
+    let base = fixture("basic.md");
+    let owned = patch::set_property(
+        &patch::set_property(&base, K_OWNER, &json!("dev-a"), None).unwrap(),
+        K_OWNER_EPOCH,
+        &json!(1),
+        None,
+    )
+    .unwrap();
+    std::fs::write(&outside, &owned).unwrap();
+    let chats = root.join("Projects/Demo/.chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    let link = chats.join(format!("note-{}.md", id8(ID)));
+    symlink(&outside, &link).unwrap();
+    let before = std::fs::read_to_string(&outside).unwrap();
+
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let incoming = before.replace("Plan the Q4 review", "Stolen");
+    assert!(
+        save_with(&root, ID, &incoming, None, &expected, &Quiet).is_err(),
+        "save_with refuses a symlinked leaf"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
+
+    assert!(
+        handoff(
+            &root,
+            ID,
+            &expected,
+            "dev-b",
+            comment("dev-b", "Goal: carry on."),
+            5000,
+            &Quiet,
+        )
+        .is_err(),
+        "handoff refuses a symlinked leaf"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
+
+    let adopt_md = patch::set_property(
+        &patch::set_property(&before, K_OWNER, &json!("dev-b"), None).unwrap(),
+        K_OWNER_EPOCH,
+        &json!(2),
+        None,
+    )
+    .unwrap();
+    assert!(
+        adopt_owned_handoff(&root, ID, "dev-b", &adopt_md, 2, &Quiet).is_err(),
+        "adopt_owned_handoff refuses a symlinked leaf"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
+
+    std::fs::write(&outside, &base).unwrap();
+    assert!(
+        claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).is_err(),
+        "claim_if_unowned refuses a symlinked leaf"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), base);
+    assert!(meta_from_text(&std::fs::read_to_string(&outside).unwrap())
+        .unwrap()
+        .unwrap()
+        .owner
+        .is_none());
+}
+
 #[test]
 fn adopt_owned_handoff_replay_is_idempotent_and_refuses_moved_content() {
     let (_d, root) = vault();

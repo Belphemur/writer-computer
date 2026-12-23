@@ -2159,7 +2159,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
                 sessionId: e.sessionId,
                 cliVersion: e.cliVersion ?? null,
                 model: e.model ?? null,
-                projectPath: chat.projectPath,
               });
         let written = s.written;
         let queued = s.queued;

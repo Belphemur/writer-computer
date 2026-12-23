@@ -223,7 +223,6 @@ impl ChatNoteWriter {
                 session_id: session_id.clone(),
                 cli_version: cli_version.clone(),
                 model: model.clone(),
-                project_path: slot.chat.project_path.clone(),
             };
             slot.chat.session = Some(chat_fold::SessionFacts {
                 session_id: session_id.clone(),

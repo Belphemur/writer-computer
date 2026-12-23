@@ -30,6 +30,7 @@ pub const FALLBACK_TOKENS: usize = chat_store::DEFAULT_REPLAY_TOKENS;
 /// per-call wait ([`TEXT_TIMEOUT`]) or what is left, whichever is less.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 180 });
 /// A reply shorter than this is not a summary (an agent that answered like a title).
+// used by phase 4 host handoff (the host summary step reads it; TODOS.md server mode)
 pub const MIN_SUMMARY_CHARS: usize = 120;
 /// A reply is cut here: a summary is a page, and the card is edited by hand.
 pub const MAX_SUMMARY_CHARS: usize = 16_000;
@@ -153,6 +154,7 @@ fn usable(text: &str) -> Option<String> {
 /// The handoff summary stored in the note: the agent's (or the replay's) text plus Writer's
 /// `## Notes` list, bounded at [`MAX_SUMMARY_CHARS`] in all, cutting the Notes list first (and at a
 /// line boundary so a heading or bullet is never cut in half).
+// used by phase 4 host handoff (the host handoff writer calls it; TODOS.md server mode)
 pub fn handoff_summary(text: &str, notes: &Notes) -> String {
     let base = text.trim_end();
     let section = notes.section();

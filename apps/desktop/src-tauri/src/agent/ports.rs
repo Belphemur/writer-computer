@@ -98,8 +98,6 @@ pub struct ChatSessionInfo {
     pub cli_version: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
-    pub project_path: Option<String>,
 }
 
 /// Lane 3. Project context and working directory.
@@ -711,7 +709,6 @@ mod tests {
             session_id: "ses-new".into(),
             cli_version: Some("2.1.346".into()),
             model: Some("claude-opus-5".into()),
-            project_path: Some("Projects/Demo".into()),
         };
         chats.session_started(&root, "main", &info);
         let path = chat_store::find(&root, OWNER_ID).unwrap().unwrap();
@@ -765,7 +762,6 @@ mod tests {
             session_id: "ses-new".into(),
             cli_version: Some("2.1.346".into()),
             model: None,
-            project_path: Some("Projects/Demo".into()),
         };
         chats.session_started(&root, "main", &info);
         let after = chat_store::load(&root, OWNER_ID).unwrap().1;
@@ -872,7 +868,6 @@ mod tests {
             session_id: session.into(),
             cli_version: Some("2.1.346".into()),
             model: None,
-            project_path: Some("Projects/Demo".into()),
         }
     }
 

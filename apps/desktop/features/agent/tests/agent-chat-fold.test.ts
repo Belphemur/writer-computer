@@ -290,7 +290,6 @@ describe("handoff comment and session start", () => {
       sessionId: "ses-new",
       cliVersion: "2.1.346",
       model: "claude-sonnet-5-5",
-      projectPath: null,
     };
     const once = applySessionStarted(state, info);
     expect(once.handoff).toBeUndefined();
@@ -330,7 +329,6 @@ describe("handoff comment and session start", () => {
       sessionId: "ses-1",
       cliVersion: "2.1.346",
       model: null,
-      projectPath: null,
     });
     const after = buildNote(
       {

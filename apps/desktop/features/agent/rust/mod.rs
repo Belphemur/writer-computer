@@ -246,8 +246,8 @@ fn start_in<R: Runtime>(
         .ok_or_else(|| "points are not installed".to_string())?;
     let state = AgentSessions::with_spawner(Timing::default(), scope.spawner(), points)?;
     state.ports().set_project(Arc::new(ProjectLibrary));
-    // the desktop chat store port: session start marks/maintains the window's own-write view
-    state.ports().set_chats(Arc::new(desktop_chats(app)));
+    // the desktop chat store port is installed by the shared launch assembly (`assemble_start`)
+    // on every `agent_start`, not here
     // the MCP servers switched off are read from the window's settings at each spawn
     state
         .ports()

@@ -245,13 +245,14 @@ pub async fn agent_load_chat<R: Runtime>(
     let root = root_of(&app, &webview)?;
     let window = webview.label().to_string();
     let own = WindowWrites::new(&app, &webview);
-    let device = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .and_then(|dir| crate::device::id(&dir).ok());
     blocking(move || {
         log::debug!(target: "agent", "agent: load chat {short} started on the blocking pool after {}ms", entered.elapsed().as_millis());
+        // device::id may create the app data folder and write the id: keep it on the blocking pool
+        let device = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| crate::device::id(&dir).ok());
         claim_on_open(&root, &chat_id, device.as_deref(), &own);
         let loaded = chat_store::load_for_pane(&root, &chat_id, &window)
             .map(|(summary, markdown)| LoadedChat { summary, markdown })

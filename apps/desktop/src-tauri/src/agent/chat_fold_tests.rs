@@ -332,7 +332,6 @@ fn apply_session_started_clears_handoff_once_and_keeps_a_missing_model() {
         session_id: "ses-new".into(),
         cli_version: Some("2.1.346".into()),
         model: Some("claude-sonnet-5-5".into()),
-        project_path: None,
     };
     let once = apply_session_started(note, &info);
     assert!(once.handoff.is_none());
