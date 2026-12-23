@@ -72,6 +72,11 @@ pub(crate) fn check_note_owner(
     chat_id: &str,
     device: Option<&str>,
 ) -> Result<(), AppError> {
+    if device.is_some_and(|d| d.trim().is_empty()) {
+        return Err(store_err(ChatStoreError::Invalid(
+            "the device id is empty".into(),
+        )));
+    }
     let meta = match chat_store::load(root, chat_id) {
         Ok((_, markdown)) => chat_store::meta_from_text(&markdown).map_err(store_err)?,
         Err(ChatStoreError::NotFound(_)) => return Ok(()),
@@ -94,6 +99,13 @@ pub(crate) fn save_chat_in(
     device: Option<&str>,
     on_write: chat_store::OnWrite,
 ) -> Result<ChatSummary, AppError> {
+    // an empty/whitespace device id has no identity to write or claim under: refuse before any
+    // write (a new note must not be created unowned only for the claim to fail)
+    if device.is_some_and(|d| d.trim().is_empty()) {
+        return Err(store_err(ChatStoreError::Invalid(
+            "the device id is empty".into(),
+        )));
+    }
     check_note_owner(root, chat_id, device)?;
     let summary = chat_store::save_with(root, chat_id, markdown, title_hint, expected, on_write)
         .map_err(store_err)?;
@@ -1417,6 +1429,68 @@ mod tests {
         assert!(mine(&again, &root, &s.path));
         // nothing was marked that was not written
         assert!(!mine(&again, &root, "Projects/Demo/other.md"));
+    }
+
+    #[test]
+    fn save_chat_in_refuses_an_empty_device_id_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+        let id = "aaaaaaaa-0000-4000-8000-00000000000d";
+        let note =
+            include_str!("../../../../tests/fixtures/agent-chat-notes/basic.md").replace(ID, id);
+        for bad in ["", "   ", "\t "] {
+            let err = save_chat_in(
+                &root,
+                id,
+                &note,
+                None,
+                &chat_store::ExpectedWriter::none(),
+                Some(bad),
+                &chat_store::Quiet,
+            )
+            .unwrap_err();
+            assert!(matches!(err, AppError::InvalidPath(_)), "{bad:?}: {err:?}");
+            assert!(
+                chat_store::find(&root, id).unwrap().is_none(),
+                "no note for {bad:?}"
+            );
+        }
+        // an existing legacy note is refused too and its bytes stay untouched
+        let (_dir2, legacy_root) = vault_with_chat();
+        let before = chat_store::load(&legacy_root, ID).unwrap().1;
+        let changed = before.replace("Plan the Q4 review", "Bad device title");
+        let err = save_chat_in(
+            &legacy_root,
+            ID,
+            &changed,
+            None,
+            &chat_store::ExpectedWriter::none(),
+            Some("  "),
+            &chat_store::Quiet,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+        assert_eq!(chat_store::load(&legacy_root, ID).unwrap().1, before);
+        // None still saves and leaves the note unowned
+        let s = save_chat_in(
+            &root,
+            id,
+            &note,
+            None,
+            &chat_store::ExpectedWriter::none(),
+            None,
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(s.owner, None);
+        assert_eq!(s.owner_epoch, None);
+        let disk = chat_store::load(&root, id).unwrap().1;
+        assert!(chat_store::meta_from_text(&disk)
+            .unwrap()
+            .unwrap()
+            .owner
+            .is_none());
     }
 
     #[test]

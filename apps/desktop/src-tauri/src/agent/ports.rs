@@ -258,7 +258,7 @@ impl ChatPort for DesktopChats {
         let expected = ExpectedWriter::from_meta(&meta);
         let writes = self.writes_for(label);
         let device = (self.device_id)();
-        match chat_store::update_session_fields(
+        match chat_store::update_session_fields_result(
             root,
             &info.chat_id,
             &expected,
@@ -268,7 +268,14 @@ impl ChatPort for DesktopChats {
             true,
             &writes,
         ) {
-            Ok(_) | Err(chat_store::ChatStoreError::OwnershipChanged { .. }) => {}
+            // the comment was stripped on disk: the pane baseline must follow, or a later disk
+            // link retarget cannot be proven against its old handoff-bearing body
+            Ok(Some(updated)) => {
+                if let Some(text) = updated.text {
+                    chat_store::adopt_for_pane(root, &info.chat_id, label, &text);
+                }
+            }
+            Ok(None) | Err(chat_store::ChatStoreError::OwnershipChanged { .. }) => {}
             Err(_) => warn_session_write(),
         }
     }
@@ -293,7 +300,7 @@ impl ChatPort for DesktopChats {
         let expected = ExpectedWriter::from_meta(&meta);
         let writes = self.writes_for(label);
         let device = (self.device_id)();
-        match chat_store::update_session_fields(
+        match chat_store::update_session_fields_result(
             root,
             chat_id,
             &expected,
@@ -303,7 +310,12 @@ impl ChatPort for DesktopChats {
             false,
             &writes,
         ) {
-            Ok(_) | Err(chat_store::ChatStoreError::OwnershipChanged { .. }) => {}
+            Ok(Some(updated)) => {
+                if let Some(text) = updated.text {
+                    chat_store::adopt_for_pane(root, chat_id, label, &text);
+                }
+            }
+            Ok(None) | Err(chat_store::ChatStoreError::OwnershipChanged { .. }) => {}
             Err(_) => warn_session_write(),
         }
     }
@@ -754,6 +766,117 @@ mod tests {
         // a repeat with the same session is a no-op (idempotent)
         chats.session_started(&root, "main", &info);
         assert_eq!(chat_store::load(&root, OWNER_ID).unwrap().1, after);
+    }
+
+    #[test]
+    fn desktop_chats_session_started_refreshes_the_pane_baseline_for_carried_links() {
+        let (_d, root) = owner_vault();
+        let loaded = {
+            owned_handoff_note(&root, None, "Goal: carry on.");
+            chat_store::load_for_pane(&root, OWNER_ID, "main")
+                .unwrap()
+                .1
+        };
+        assert!(loaded.contains("writer:handoff"));
+        assert!(loaded.contains("[[Plan]]"));
+        let state: Arc<WorkspaceState> = Arc::new(WorkspaceState::default());
+        let s = Arc::clone(&state);
+        let chats = DesktopChats::new(
+            Arc::new(move |_| Some(Arc::clone(&s))),
+            Arc::new(|| Some("dev-b".into())),
+        );
+        let info = ChatSessionInfo {
+            chat_id: OWNER_ID.into(),
+            session_id: "ses-new".into(),
+            cli_version: Some("2.1.346".into()),
+            model: None,
+        };
+        chats.session_started(&root, "main", &info);
+        let after = chat_store::load(&root, OWNER_ID).unwrap().1;
+        assert!(!after.contains("writer:handoff"));
+        // another device retargets the note's link on disk
+        let path = chat_store::find(&root, OWNER_ID).unwrap().unwrap();
+        let retargeted = after.replace("[[Plan]]", "[[Renamed]]");
+        assert_ne!(retargeted, after);
+        std::fs::write(&path, &retargeted).unwrap();
+        // the pane saves its text (with the old link) plus a new message: the refreshed baseline
+        // proves the retarget and carries it
+        let meta = chat_store::meta_from_text(&after).unwrap().unwrap();
+        let pane = format!(
+            "{}\n\n## user · 2026-11-17 09:30\n<!-- writer:msg {{\"id\":\"m-extra\",\"at\":1794907800000}} -->\n\nnext\n",
+            after.trim_end()
+        );
+        chat_store::save_with(
+            &root,
+            OWNER_ID,
+            &pane,
+            None,
+            &ExpectedWriter::from_meta(&meta),
+            &PaneWrites { window: "main" },
+        )
+        .unwrap();
+        let saved = chat_store::load(&root, OWNER_ID).unwrap().1;
+        assert!(saved.contains("[[Renamed]]"), "{saved}");
+        assert!(saved.contains("next"), "{saved}");
+    }
+
+    #[test]
+    fn a_no_op_session_started_leaves_the_pane_baseline_unchanged() {
+        let (_d, root) = owner_vault();
+        owned_handoff_note(&root, None, "Goal: carry on.");
+        let state: Arc<WorkspaceState> = Arc::new(WorkspaceState::default());
+        let s = Arc::clone(&state);
+        let chats = DesktopChats::new(
+            Arc::new(move |_| Some(Arc::clone(&s))),
+            Arc::new(|| Some("dev-b".into())),
+        );
+        let info = ChatSessionInfo {
+            chat_id: OWNER_ID.into(),
+            session_id: "ses-new".into(),
+            cli_version: Some("2.1.346".into()),
+            model: None,
+        };
+        chats.session_started(&root, "main", &info);
+        let after = chat_store::load(&root, OWNER_ID).unwrap().1;
+        let meta = chat_store::meta_from_text(&after).unwrap().unwrap();
+        let expected = ExpectedWriter::from_meta(&meta);
+        let pane = format!(
+            "{}\n\n## user · 2026-11-17 09:30\n<!-- writer:msg {{\"id\":\"m-extra\",\"at\":1794907800000}} -->\n\nmine\n",
+            after.trim_end()
+        );
+        chat_store::save_with(
+            &root,
+            OWNER_ID,
+            &pane,
+            None,
+            &expected,
+            &PaneWrites { window: "main" },
+        )
+        .unwrap();
+        // another device retargets the link on disk
+        let path = chat_store::find(&root, OWNER_ID).unwrap().unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        let retargeted = disk.replace("[[Plan]]", "[[Renamed]]");
+        assert_ne!(retargeted, disk);
+        std::fs::write(&path, &retargeted).unwrap();
+        // a repeat session_started is a no-op on disk and must not clobber the pane baseline
+        chats.session_started(&root, "main", &info);
+        let next = format!(
+            "{}\n\n## user · 2026-11-17 09:31\n<!-- writer:msg {{\"id\":\"m-extra2\",\"at\":1794907860000}} -->\n\nmore\n",
+            pane.trim_end()
+        );
+        chat_store::save_with(
+            &root,
+            OWNER_ID,
+            &next,
+            None,
+            &expected,
+            &PaneWrites { window: "main" },
+        )
+        .unwrap();
+        let saved = chat_store::load(&root, OWNER_ID).unwrap().1;
+        assert!(saved.contains("[[Renamed]]"), "{saved}");
+        assert!(saved.contains("more"), "{saved}");
     }
 
     #[test]

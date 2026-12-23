@@ -286,6 +286,10 @@ pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
     if !ownership_shape_ok(meta) {
         return Err(ownership_changed(meta));
     }
+    // an empty/whitespace device id is no identity: never write a legacy note under it
+    if device.is_some_and(|d| d.trim().is_empty()) {
+        return Err(ownership_changed(meta));
+    }
     match meta.owner.as_deref() {
         None => Ok(()),
         Some(owner) if device == Some(owner) => Ok(()),
@@ -1416,6 +1420,13 @@ fn write_store_note(root: &Path, abs: &Path, text: &str, on_write: OnWrite) -> R
     Ok(final_text.unwrap_or_else(|| text.to_string()))
 }
 
+/// What [`update_session_fields_result`] wrote: the refreshed summary and, when the note's text
+/// changed, the exact final text now on disk (the pane baseline's authority).
+pub struct SessionFieldsUpdate {
+    pub summary: ChatSummary,
+    pub text: Option<String>,
+}
+
 /// Update the session keys of an existing note under the store's write lock: the one fenced
 /// read-modify-write `ChatPort::session_started` / `session_replaced` use, so a concurrent pane
 /// save's body is never lost and a stale expectation or non-owner device writes nothing. When
@@ -1432,6 +1443,33 @@ pub fn update_session_fields(
     strip_handoff: bool,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
+    Ok(update_session_fields_result(
+        root,
+        chat_id,
+        expected,
+        device,
+        session_id,
+        cli_version,
+        strip_handoff,
+        on_write,
+    )?
+    .map(|u| u.summary))
+}
+
+/// [`update_session_fields`] that also returns the exact final text when this call changed it
+/// (`None` on a no-op write), so the session-start ports can refresh the pane baseline without a
+/// lossy re-read.
+#[allow(clippy::too_many_arguments)]
+pub fn update_session_fields_result(
+    root: &Path,
+    chat_id: &str,
+    expected: &ExpectedWriter,
+    device: Option<&str>,
+    session_id: &str,
+    cli_version: Option<&str>,
+    strip_handoff: bool,
+    on_write: OnWrite,
+) -> Result<Option<SessionFieldsUpdate>> {
     check_id(chat_id)?;
     let _guard = write_lock().lock();
     let Some(abs) = find(root, chat_id)? else {
@@ -1458,11 +1496,19 @@ pub fn update_session_fields(
     }
     if next == text {
         remember(root, chat_id, &abs);
-        return finish(root, &abs).map(Some);
+        let summary = finish(root, &abs)?;
+        return Ok(Some(SessionFieldsUpdate {
+            summary,
+            text: None,
+        }));
     }
-    write_store_note(root, &abs, &next, on_write)?;
+    let final_text = write_store_note(root, &abs, &next, on_write)?;
     remember(root, chat_id, &abs);
-    finish(root, &abs).map(Some)
+    let summary = finish(root, &abs)?;
+    Ok(Some(SessionFieldsUpdate {
+        summary,
+        text: Some(final_text),
+    }))
 }
 
 /// Claim a legacy (unowned) note for `device_id`: set the owner keys with epoch 1. Idempotent

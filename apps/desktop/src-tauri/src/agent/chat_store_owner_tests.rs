@@ -2122,3 +2122,12 @@ fn handoff_refuses_an_unclean_target_device_id_without_writing() {
     let props = patch::read_properties(&final_md).unwrap();
     assert_eq!(prop_str(&props, K_OWNER).as_deref(), Some("dev-b"));
 }
+
+#[test]
+fn owner_allows_treats_an_empty_or_whitespace_device_id_as_no_identity() {
+    let meta = meta_from_text(&fixture("basic.md")).unwrap().unwrap();
+    assert!(meta.owner.is_none());
+    assert!(owner_allows(&meta, Some("")).is_err());
+    assert!(owner_allows(&meta, Some("   ")).is_err());
+    assert!(owner_allows(&meta, None).is_ok());
+}
