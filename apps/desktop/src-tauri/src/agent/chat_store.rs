@@ -229,11 +229,19 @@ pub struct ChatMeta {
     pub owner_at: Option<i64>,
 }
 
+/// The complete ownership-key shape (spec 3.1): an owned note has both owner and epoch
+/// (`owner-at` is optional on older notes); a legacy note has none of the three. A lone owner,
+/// epoch or `-owner-at` is malformed.
+fn ownership_shape_ok(meta: &ChatMeta) -> bool {
+    (meta.owner.is_some() && meta.owner_epoch.is_some())
+        || (meta.owner.is_none() && meta.owner_epoch.is_none() && meta.owner_at.is_none())
+}
+
 /// Whether `device` may write a note with `meta` (spec 3.1): a legacy note (no owner) is writable
 /// by any device; an owned note only by its owner. The one device-owner rule every write entry
 /// point calls.
 pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
-    if meta.owner.is_some() != meta.owner_epoch.is_some() {
+    if !ownership_shape_ok(meta) {
         return Err(ownership_changed(meta));
     }
     match meta.owner.as_deref() {
@@ -871,20 +879,34 @@ fn rel_string(root: &Path, abs: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Confine a vault-relative chat path with the store's no-links rule: any symlink component
+/// (`.writer`, a project folder, `.chats`, the note leaf) is refused, never followed. One seam
+/// for every chat read and write.
+fn confine_chat(root: &Path, rel: &str) -> Result<PathBuf> {
+    Ok(vault_ops::confine_with(root, rel, &[])?.abs)
+}
+
+/// [`confine_chat`] for a path the store holds absolute.
+fn confine_chat_abs(root: &Path, abs: &Path) -> Result<PathBuf> {
+    let rel = rel_string(root, abs)
+        .ok_or_else(|| ChatStoreError::Invalid("a chat path is outside the vault".into()))?;
+    confine_chat(root, &rel)
+}
+
 /// The chats folder for a project (vault-relative folder, confined and existing) or for the
 /// vault root. `root` must be canonical. The folder itself is not created here.
 pub fn chats_dir(root: &Path, project_path: Option<&str>) -> Result<PathBuf> {
     match project_path.map(str::trim).filter(|p| !p.is_empty()) {
-        None => Ok(root.join(VAULT_CHATS_DIR)),
+        None => confine_chat(root, VAULT_CHATS_DIR),
         Some(p) => {
-            let c = vault_ops::confine(root, p)?;
+            let c = vault_ops::confine_with(root, p, &[])?;
             if !c.abs.is_dir() {
                 return Err(ChatStoreError::NotFound(format!(
                     "project folder {} does not exist",
                     c.rel
                 )));
             }
-            Ok(c.abs.join(PROJECT_CHATS_DIR))
+            confine_chat(root, &format!("{}/{}", c.rel, PROJECT_CHATS_DIR))
         }
     }
 }
@@ -909,9 +931,10 @@ pub fn is_chat_note_path(rel: &str) -> bool {
 /// walk is bounded.
 pub fn all_chat_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let own = root.join(VAULT_CHATS_DIR);
-    if own.is_dir() {
-        out.push(own);
+    if let Ok(own) = confine_chat(root, VAULT_CHATS_DIR) {
+        if own.is_dir() {
+            out.push(own);
+        }
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
@@ -926,13 +949,15 @@ pub fn all_chat_dirs(root: &Path) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
-            if !ft.is_dir() {
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if name == PROJECT_CHATS_DIR {
-                out.push(entry.path());
+                if let Ok(chats) = confine_chat_abs(root, &entry.path()) {
+                    out.push(chats);
+                }
             } else if crate::vault_ops::is_hidden_name(name) {
                 continue;
             } else if depth < MAX_WALK_DEPTH {
@@ -1129,7 +1154,7 @@ pub fn summary_of_path(root: &Path, rel: &str) -> Result<ChatSummary> {
     if !is_chat_note_path(rel) {
         return Err(ChatStoreError::NotFound("not a chat note".into()));
     }
-    let abs = vault_ops::confine(root, rel)?.abs;
+    let abs = confine_chat(root, rel)?;
     let meta = read_meta(&abs)?
         .filter(|m| is_valid_chat_id(&m.chat_id))
         .ok_or_else(|| ChatStoreError::NotFound("not a chat note".into()))?;
@@ -1137,33 +1162,21 @@ pub fn summary_of_path(root: &Path, rel: &str) -> Result<ChatSummary> {
     Ok(summary_of(root, &abs, &meta))
 }
 
-/// A chat note is never a symlink: the store does not follow a leaf symlink out of the vault
-/// (a synced `.chats/*.md` link could read or overwrite a file outside it).
-fn reject_symlink_leaf(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(ChatStoreError::Invalid(
-            "a chat note cannot be a symlink".into(),
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// The note of `chat_id`, or `None`. Uses the location cache, then the vault's own chats folder,
 /// then a walk; candidates are matched by the `-<id8>.md` suffix and confirmed by the id in the
 /// frontmatter.
 pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
     check_id(chat_id)?;
-    if let Some(p) = cache()
+    let cached = cache()
         .lock()
         .get(&(root.to_path_buf(), chat_id.to_string()))
-        .cloned()
-    {
-        reject_symlink_leaf(&p)?;
-        if p.is_file() {
-            log::debug!(target: "agent", "agent: chat {} found in the location cache", id8(chat_id));
-            return Ok(Some(p));
+        .cloned();
+    if let Some(p) = cached {
+        if let Ok(safe) = confine_chat_abs(root, &p) {
+            if safe.is_file() {
+                log::debug!(target: "agent", "agent: chat {} found in the location cache", id8(chat_id));
+                return Ok(Some(safe));
+            }
         }
         forget(root, chat_id);
     }
@@ -1187,7 +1200,7 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
                 continue;
             }
             let path = entry.path();
-            reject_symlink_leaf(&path)?;
+            let path = confine_chat_abs(root, &path)?;
             if let Ok(Some(meta)) = read_meta(&path) {
                 if meta.chat_id.eq_ignore_ascii_case(chat_id) {
                     remember(root, chat_id, &path);
@@ -1230,7 +1243,8 @@ fn remove_optional_key(text: &str, name: &str) -> Result<String> {
 /// Write the note at `abs` through the one note write path with the store's size bound and own-write
 /// mark; returns the exact text committed (after the bound and any stamping).
 fn write_store_note(root: &Path, abs: &Path, text: &str, on_write: OnWrite) -> Result<String> {
-    reject_symlink_leaf(abs)?;
+    let confined = confine_chat_abs(root, abs)?;
+    let abs = confined.as_path();
     let mut final_text: Option<String> = None;
     let mut shape = |stamped: String| -> std::result::Result<String, VaultOpError> {
         let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
@@ -1309,19 +1323,22 @@ pub fn claim_if_unowned(
     let text = read_whole(&abs)?;
     let meta = meta_from_text(&text)?
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
-    match &meta.owner {
-        None => {
-            let mut t = set(&text, K_OWNER, &json!(device_id))?;
-            t = set(&t, K_OWNER_EPOCH, &json!(1))?;
-            t = set(&t, K_OWNER_AT, &json!(now))?;
-            let t = finish_newline(&t);
-            write_store_note(root, &abs, &t, on_write)?;
-            remember(root, chat_id, &abs);
-            finish(root, &abs)
-        }
-        Some(owner) if owner == device_id && meta.owner_epoch.is_some() => finish(root, &abs),
-        Some(_) => Err(ownership_changed(&meta)),
+    if meta.owner.is_none() {
+        // the one ownership-shape rule: a half-owned note (an epoch or `owner-at` without an
+        // owner) is refused, never claimed
+        owner_allows(&meta, Some(device_id))?;
+        let mut t = set(&text, K_OWNER, &json!(device_id))?;
+        t = set(&t, K_OWNER_EPOCH, &json!(1))?;
+        t = set(&t, K_OWNER_AT, &json!(now))?;
+        let t = finish_newline(&t);
+        write_store_note(root, &abs, &t, on_write)?;
+        remember(root, chat_id, &abs);
+        return finish(root, &abs);
     }
+    if meta.owner.as_deref() == Some(device_id) && meta.owner_epoch.is_some() {
+        return finish(root, &abs);
+    }
+    Err(ownership_changed(&meta))
 }
 
 /// The one ownership-change write (`handoff`): under the write lock re-read the disk note,
@@ -1440,7 +1457,7 @@ pub fn adopt_owned_handoff(
             abs
         }
     };
-    reject_symlink_leaf(&abs)?;
+    let abs = confine_chat_abs(root, &abs)?;
     // the one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite)
     let mut exact = |t: String| {
         on_write.wrote(&abs);
@@ -1789,12 +1806,19 @@ fn ownership_changed(meta: &ChatMeta) -> ChatStoreError {
     }
 }
 
+fn ownership_changed_expected(expected: &ExpectedWriter) -> ChatStoreError {
+    ChatStoreError::OwnershipChanged {
+        owner: expected.owner.clone(),
+        epoch: expected.epoch,
+    }
+}
+
 /// The fence of a regular write: the expectation is what the writer loaded. An owned disk must
 /// match its owner and epoch exactly; a legacy disk (no owner keys) is only writable by a writer
 /// that loaded the legacy state (no expectation), never by a stale owned one. A disk carrying
 /// only one of the two ownership keys is malformed and refused.
 fn check_writer(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
-    if disk.owner.is_some() != disk.owner_epoch.is_some() {
+    if !ownership_shape_ok(disk) {
         return Err(ownership_changed(disk));
     }
     if disk.owner.is_none() {
@@ -1886,6 +1910,11 @@ pub fn save_with(
             }
         }
         None => {
+            // a missing note cannot be recreated by a writer that loaded an owned state: the
+            // note it knew is gone, so only an unowned expectation may create one (spec 3.1)
+            if expected.owner.is_some() || expected.epoch.is_some() {
+                return Err(ownership_changed_expected(expected));
+            }
             let mut t = markdown.clone();
             let title = prop_str(&incoming, K_TITLE)
                 .or_else(|| title_hint.map(str::to_string))
@@ -1926,7 +1955,7 @@ pub fn save_with(
             abs
         }
     };
-    reject_symlink_leaf(&abs)?;
+    let abs = confine_chat_abs(root, &abs)?;
     // bound after the stamp added its keys, so the saved note (front matter included) fits;
     // the own-write marker is recorded only once the bound accepts the text (a refusal writes
     // nothing), still before the file mutation itself
@@ -2200,6 +2229,7 @@ fn apply_action(
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     let abs = require(root, chat_id)?;
+    let abs = confine_chat_abs(root, &abs)?;
     let disk_meta = read_meta(&abs)?
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
     check_writer(&disk_meta, expected)?;
@@ -2385,6 +2415,9 @@ fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: On
             if right {
                 continue;
             }
+            let Ok(path) = confine_chat_abs(root, &path) else {
+                continue;
+            };
             on_write.wrote(&path);
             let written = vault_ops::rewrite_note(root, &path, |t| {
                 patch::set_property(t, PROP_BRANCHED_FROM, &value, None)

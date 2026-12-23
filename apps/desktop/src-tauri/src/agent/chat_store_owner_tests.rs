@@ -1138,3 +1138,261 @@ fn adopt_owned_handoff_replay_is_idempotent_and_refuses_moved_content() {
     assert_eq!(load(&root, ID).unwrap().1, after_save);
     assert!(load(&root, ID).unwrap().1.contains("Newer message."));
 }
+
+fn vault_chat_note() -> String {
+    let mut t = fixture("basic.md");
+    for key in [K_PROJECT, K_PROJECT_PATH] {
+        if let Ok(without) = patch::remove_property(&t, key) {
+            t = without;
+        }
+    }
+    t
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_vault_chats_folder_is_refused_and_escapes_nothing() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_d, root) = vault();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".writer")).unwrap();
+    symlink(&outside, root.join(VAULT_CHATS_DIR)).unwrap();
+
+    let note = vault_chat_note();
+    assert!(chats_dir(&root, None).is_err());
+    assert!(all_chat_dirs(&root)
+        .iter()
+        .all(|d| !d.starts_with(&outside)));
+    let writes = AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, Ordering::SeqCst);
+    };
+    assert!(
+        save_with(&root, ID, &note, None, &ExpectedWriter::none(), &count).is_err(),
+        "save refuses a symlinked chats folder"
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert!(
+        std::fs::read_dir(&outside).unwrap().next().is_none(),
+        "nothing was created outside the vault"
+    );
+
+    // an owned note planted in the outside target is never seen by find/load
+    let planted = patch::set_property(
+        &patch::set_property(&note, K_OWNER, &json!("dev-a"), None).unwrap(),
+        K_OWNER_EPOCH,
+        &json!(1),
+        None,
+    )
+    .unwrap();
+    let outside_path = outside.join(format!("2026-11-17-0912-plan-{}.md", id8(ID)));
+    std::fs::write(&outside_path, &planted).unwrap();
+    assert!(find(&root, ID).unwrap().is_none());
+    assert!(matches!(load(&root, ID), Err(ChatStoreError::NotFound(_))));
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    assert!(matches!(
+        claim_if_unowned(&root, ID, "dev-a", 2000, &Quiet),
+        Err(ChatStoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        handoff(
+            &root,
+            ID,
+            &expected,
+            "dev-b",
+            comment("dev-b", "Goal"),
+            5000,
+            &Quiet,
+        ),
+        Err(ChatStoreError::NotFound(_))
+    ));
+    assert!(adopt_owned_handoff(&root, ID, "dev-a", &planted, 1, &Quiet).is_err());
+    assert_eq!(std::fs::read_to_string(&outside_path).unwrap(), planted);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_project_chats_folder_is_refused_and_escapes_nothing() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_d, root) = vault();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().canonicalize().unwrap();
+    symlink(&outside, root.join("Projects/Demo/.chats")).unwrap();
+
+    let note = fixture("basic.md");
+    assert!(chats_dir(&root, Some("Projects/Demo")).is_err());
+    let writes = AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, Ordering::SeqCst);
+    };
+    assert!(
+        save_with(&root, ID, &note, None, &ExpectedWriter::none(), &count).is_err(),
+        "save refuses a symlinked project chats folder"
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    assert!(find(&root, ID).unwrap().is_none());
+    assert!(matches!(load(&root, ID), Err(ChatStoreError::NotFound(_))));
+    assert!(list(
+        &root,
+        &ListOptions {
+            scope: ListScope::Project(Some("Projects/Demo".into())),
+            include_archived: true,
+            query: None,
+        }
+    )
+    .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_inside_the_vault_are_refused_too() {
+    use std::os::unix::fs::symlink;
+    let (_d, root) = vault();
+    let real_writer = root.join("RealWriter");
+    std::fs::create_dir_all(real_writer.join("chats")).unwrap();
+    symlink(&real_writer, root.join(".writer")).unwrap();
+    assert!(
+        chats_dir(&root, None).is_err(),
+        "a .writer link inside the vault is still a link"
+    );
+    assert!(save_with(
+        &root,
+        ID,
+        &vault_chat_note(),
+        None,
+        &ExpectedWriter::none(),
+        &Quiet,
+    )
+    .is_err());
+
+    // a project folder that is itself a symlink to another vault folder is refused
+    let (_d2, root2) = vault();
+    let real_project = root2.join("RealProject");
+    std::fs::create_dir_all(real_project.join(".chats")).unwrap();
+    symlink(&real_project, root2.join("Projects/Linked")).unwrap();
+    assert!(chats_dir(&root2, Some("Projects/Linked")).is_err());
+
+    // a leaf symlink to another note in the vault is refused (existing test covers outside)
+    let (_d3, root3) = vault();
+    std::fs::create_dir_all(root3.join("Projects/Demo/.chats")).unwrap();
+    let target = root3.join("Other.md");
+    let target_text = fixture("basic.md");
+    std::fs::write(&target, &target_text).unwrap();
+    let leaf = root3.join(format!("Projects/Demo/.chats/x-{}.md", id8(ID)));
+    symlink(&target, &leaf).unwrap();
+    assert!(find(&root3, ID).is_err());
+    assert!(save_with(
+        &root3,
+        ID,
+        &target_text,
+        None,
+        &ExpectedWriter::none(),
+        &Quiet,
+    )
+    .is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), target_text);
+}
+
+#[test]
+fn a_normal_nested_project_path_still_saves() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join("Projects/Demo/Nested")).unwrap();
+    let note = fixture("basic.md");
+    let nested = note.replace(
+        "writer-chat-project-path: Projects/Demo",
+        "writer-chat-project-path: Projects/Demo/Nested",
+    );
+    let s = save(&root, ID, &nested, None).unwrap();
+    assert!(s.path.starts_with("Projects/Demo/Nested/.chats/"));
+    let path = find(&root, ID).unwrap().unwrap();
+    assert!(path.starts_with(root.join("Projects/Demo/Nested/.chats")));
+    assert_eq!(load(&root, ID).unwrap().0.chat_id, ID);
+}
+
+#[test]
+fn claim_refuses_a_half_owned_note_and_leaves_its_bytes_unchanged() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cases: Vec<Vec<(&str, Value)>> = vec![
+        vec![(K_OWNER_EPOCH, json!(7))],
+        vec![(K_OWNER, json!("dev-a"))],
+        vec![(K_OWNER_AT, json!(900))],
+    ];
+    for props in cases {
+        let (_d, root) = vault();
+        legacy(&root);
+        let path = find(&root, ID).unwrap().unwrap();
+        let mut bad = load(&root, ID).unwrap().1;
+        for (key, value) in &props {
+            bad = patch::set_property(&bad, key, value, None).unwrap();
+        }
+        std::fs::write(&path, &bad).unwrap();
+        let err = claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::OwnershipChanged { .. }),
+            "{props:?}: {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad, "{props:?}");
+    }
+
+    // a legacy both-absent note is still claimed at epoch 1
+    let (_d, root) = vault();
+    legacy(&root);
+    let claimed = claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    assert_eq!(claimed.owner.as_deref(), Some("dev-a"));
+    assert_eq!(claimed.owner_epoch, Some(1));
+
+    // a same-device complete pair is a no-op with no write
+    let writes = AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, Ordering::SeqCst);
+    };
+    let again = claim_if_unowned(&root, ID, "dev-a", 2000, &count).unwrap();
+    assert_eq!(again.owner_epoch, Some(1));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn save_with_refuses_to_resurrect_a_deleted_note_for_an_owned_expectation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let owned = load(&root, ID).unwrap().1;
+    let path = find(&root, ID).unwrap().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(find(&root, ID).unwrap().is_none());
+
+    let stale = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let incoming = owned.replace("Plan the Q4 review", "Resurrected");
+    let writes = AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, Ordering::SeqCst);
+    };
+    let err = save_with(&root, ID, &incoming, None, &stale, &count).unwrap_err();
+    match err {
+        ChatStoreError::OwnershipChanged { owner, epoch } => {
+            assert_eq!(owner.as_deref(), Some("dev-a"));
+            assert_eq!(epoch, Some(1));
+        }
+        other => panic!("expected OwnershipChanged, got {other:?}"),
+    }
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert!(find(&root, ID).unwrap().is_none());
+    // a half expectation naming only an epoch is refused too
+    let half = ExpectedWriter::at(None, Some(1));
+    assert!(matches!(
+        save_with(&root, ID, &incoming, None, &half, &Quiet),
+        Err(ChatStoreError::OwnershipChanged { .. })
+    ));
+    assert!(find(&root, ID).unwrap().is_none());
+
+    // only an unowned expectation creates a note (and claim_if_unowned then claims it)
+    save_with(&root, ID, &incoming, None, &ExpectedWriter::none(), &Quiet).unwrap();
+    let s = claim_if_unowned(&root, ID, "dev-a", 2000, &Quiet).unwrap();
+    assert_eq!(s.owner.as_deref(), Some("dev-a"));
+    assert_eq!(s.owner_epoch, Some(1));
+}
