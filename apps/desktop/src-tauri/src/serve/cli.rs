@@ -9,7 +9,7 @@ use crate::serve::health::{self, HealthReporter};
 use crate::serve::{ServeHost, SERVE_LABEL};
 use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -208,7 +208,55 @@ pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
     }
 }
 
-fn serve(options: ServeOptions) -> ExitCode {
+/// Resolve `path` as the OS would without creating anything: every existing prefix is
+/// canonicalized (symlinks followed), missing trailing names stay, and `true` says the walk
+/// passed through `vault`.
+fn resolve_without_creating(path: &Path, vault: &Path) -> (PathBuf, bool) {
+    let mut cur = PathBuf::new();
+    let mut through_vault = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => cur.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if let Ok(canonical) = cur.canonicalize() {
+                    cur = canonical;
+                }
+            }
+        }
+        through_vault |= cur.starts_with(vault);
+    }
+    (cur, through_vault)
+}
+
+/// Create the host's data dir and confine it against the vault (both paths canonical): neither
+/// may contain the other and the path may not pass through the vault, so a synced symlink in
+/// the vault cannot redirect the host's private state (SPECs/server-mode-spec.md 2.1). Returns
+/// the canonical data dir so every later join uses the resolved path.
+pub(crate) fn prepare_data_dir(vault: &Path, data_dir: &Path) -> Result<PathBuf, String> {
+    let (resolved, through_vault) = resolve_without_creating(data_dir, vault);
+    if through_vault || resolved.starts_with(vault) || vault.starts_with(&resolved) {
+        return Err("the data directory must be outside the vault".into());
+    }
+    std::fs::create_dir_all(&resolved)
+        .map_err(|e| format!("cannot create the data directory ({})", e.kind()))?;
+    let canonical = resolved
+        .canonicalize()
+        .map_err(|e| format!("the data directory could not be resolved ({})", e.kind()))?;
+    if !canonical.is_dir() {
+        return Err("the data directory must be a directory".into());
+    }
+    if canonical.starts_with(vault) || vault.starts_with(&canonical) {
+        return Err("the data directory must be outside the vault".into());
+    }
+    Ok(canonical)
+}
+
+fn serve(mut options: ServeOptions) -> ExitCode {
     // The one place that marks this process as the pinned host: every identity entry then keeps
     // `<data-dir>/device-id` across host-name changes (SPECs/server-mode-spec.md 2.1).
     crate::device::set_host_mode(true);
@@ -219,13 +267,15 @@ fn serve(options: ServeOptions) -> ExitCode {
             return ExitCode::from(EXIT_FAIL);
         }
     };
-    if let Err(e) = std::fs::create_dir_all(&options.data_dir) {
-        eprintln!(
-            "writer serve: cannot create the data directory ({})",
-            e.kind()
-        );
-        return ExitCode::from(EXIT_FAIL);
-    }
+    let data_dir = match prepare_data_dir(&vault, &options.data_dir) {
+        Ok(dir) => dir,
+        Err(why) => {
+            eprintln!("writer serve: {why}");
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
+    options.vault = vault;
+    options.data_dir = data_dir;
     // The data dir is the host's private state (SPECs/server-mode-spec.md 2.1); best effort.
     crate::plugins::make_private_dir(&options.data_dir);
     let _ = crate::logging::init_host(&options.data_dir, crate::logging::APP_PREFIX, true);
@@ -236,13 +286,14 @@ fn serve(options: ServeOptions) -> ExitCode {
         env!("CARGO_PKG_VERSION"),
         options.listen
     );
-    let code = run_host(&options, vault);
+    let code = run_host(&options);
     log::info!(target: "serve", "writer serve exited");
     crate::logging::shutdown();
     code
 }
 
-fn run_host(options: &ServeOptions, vault: PathBuf) -> ExitCode {
+fn run_host(options: &ServeOptions) -> ExitCode {
+    let vault = &options.vault;
     let mut settings = match Settings::new_with_schema(options.data_dir.clone(), HostKind::Host) {
         Ok(settings) => settings,
         Err(e) => {
@@ -271,7 +322,7 @@ fn run_host(options: &ServeOptions, vault: PathBuf) -> ExitCode {
     host.set_features(Arc::clone(&features));
     host.with_settings(|settings| crate::features::install_roots(&host, &features, settings));
 
-    if crate::workspace::open_host(&host, SERVE_LABEL, &vault).is_err() {
+    if crate::workspace::open_host(&host, SERVE_LABEL, vault).is_err() {
         log::error!(target: "serve", "the vault could not be opened");
         eprintln!("writer serve: the vault could not be opened");
         let until = Instant::now() + crate::close::CLOSE_TOTAL;

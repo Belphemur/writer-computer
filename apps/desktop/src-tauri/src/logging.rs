@@ -532,6 +532,10 @@ pub fn init_app() {
 const RUNNING_FILE: &str = "writer.running";
 
 pub(crate) fn pid_alive(pid: u32) -> bool {
+    // kill(0, 0) targets the caller's process group on Unix: pid 0 is never a live host.
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks that the process exists.
@@ -809,6 +813,7 @@ mod tests {
     fn running_marker_holds_our_pid_and_stale_pid_is_not_alive() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(RUNNING_FILE), "999999999").unwrap();
+        assert!(!pid_alive(0));
         assert!(!pid_alive(999_999_999));
         assert!(pid_alive(std::process::id()));
         mark_running(tmp.path());

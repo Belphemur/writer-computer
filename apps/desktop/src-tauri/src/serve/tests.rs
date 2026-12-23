@@ -157,6 +157,53 @@ fn serve_host_refuses_a_data_dir_where_it_cannot_store_its_identity() {
 }
 
 #[test]
+fn prepare_data_dir_refuses_the_vault_and_a_symlink_inside_it_without_creating_or_chmodding() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = root.path().join("vault");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let vault = vault.canonicalize().unwrap();
+
+    // The vault itself, a path inside it and the vault's parent are refused before any creation.
+    for bad in [
+        vault.clone(),
+        vault.join("data"),
+        root.path().canonicalize().unwrap(),
+    ] {
+        let err = crate::serve::cli::prepare_data_dir(&vault, &bad).unwrap_err();
+        assert!(err.contains("outside the vault"), "{bad:?}: {err}");
+    }
+    assert!(!vault.join("data").exists());
+
+    // A synced symlink inside the vault pointing at an outside dir redirects nothing: both the
+    // link and a path below it are refused, the target stays empty and its mode untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside, vault.join("data")).unwrap();
+        for bad in [vault.join("data"), vault.join("data").join("nested")] {
+            let err = crate::serve::cli::prepare_data_dir(&vault, &bad).unwrap_err();
+            assert!(err.contains("outside the vault"), "{bad:?}: {err}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "nothing created in the symlink's target"
+        );
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the target was not chmodded");
+    }
+
+    // A data dir outside the vault is created and returned canonical.
+    let good = root.path().join("data");
+    let canonical = crate::serve::cli::prepare_data_dir(&vault, &good).unwrap();
+    assert_eq!(canonical, good.canonicalize().unwrap());
+    assert!(canonical.is_dir());
+}
+
+#[test]
 fn serve_never_names_a_tauri_type() {
     let forbidden = [
         concat!("tau", "ri::"),

@@ -79,10 +79,10 @@ pub fn check_record(
     if !record.vault_open {
         return Err("the vault is not open".into());
     }
-    if !alive(record.pid) {
+    if record.pid <= 1 || !alive(record.pid) {
         return Err("the host process is not running".into());
     }
-    if now_ms.saturating_sub(record.last_tick_ms) > FRESH_MS {
+    if now_ms.abs_diff(record.last_tick_ms) > FRESH_MS {
         return Err("the health record is stale".into());
     }
     Ok(())
@@ -226,6 +226,18 @@ mod tests {
         assert!(check_record(&record(now), now, |_| false)
             .unwrap_err()
             .contains("not running"));
+        // A clock that stepped back (or a hand-edited record) leaves a future tick: stale too.
+        assert!(check_record(&record(now + FRESH_MS + 1), now, |_| true)
+            .unwrap_err()
+            .contains("stale"));
+        // pid 0 (a process group on Unix) and pid 1 (init) are never the host.
+        for pid in [0, 1] {
+            let mut impossible = record(now);
+            impossible.pid = pid;
+            assert!(check_record(&impossible, now, |_| true)
+                .unwrap_err()
+                .contains("not running"));
+        }
     }
 
     #[test]

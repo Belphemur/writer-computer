@@ -425,6 +425,40 @@ fn writer_serve_usage_and_bad_vault_exit_codes() {
 }
 
 #[test]
+fn writer_serve_refuses_a_data_dir_inside_the_vault() {
+    let fx = fixture();
+    let vault_str = fx.vault.to_string_lossy().into_owned();
+    let names = |dir: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = names(&fx.vault);
+    for data in [fx.vault.clone(), fx.vault.join("data")] {
+        let data_str = data.to_string_lossy().into_owned();
+        let out = fx.run(&["serve", "--vault", &vault_str, "--data-dir", &data_str]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("outside the vault"), "{stderr}");
+        assert!(
+            !stderr.contains(&data_str),
+            "no path in the error: {stderr}"
+        );
+        assert!(!fx.vault.join("data").exists());
+        assert!(!fx.vault.join("device-id").exists());
+        assert!(!fx.vault.join("logs").exists());
+        assert!(!fx.vault.join("control").exists());
+        assert_eq!(names(&fx.vault), before, "the vault is untouched");
+        assert!(fx.home_entries().is_empty());
+    }
+    assert!(!fx.data.exists(), "nothing was created for the data dir");
+}
+
+#[test]
 fn writer_serve_refuses_to_start_when_the_host_identity_cannot_be_stored() {
     let fx = fixture();
     // A directory where `<data-dir>/device-id` must be written: the identity cannot be stored
