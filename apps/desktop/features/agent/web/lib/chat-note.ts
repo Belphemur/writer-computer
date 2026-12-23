@@ -143,6 +143,8 @@ export type HandoffComment = {
 };
 
 export const MAX_HANDOFF_FROM_NAME_CHARS = 80;
+export const MAX_HANDOFF_REASON_CHARS = 120;
+const MAX_HANDOFF_SUMMARY_CHARS = 16_000;
 
 export type ChatNoteTool = {
   id: string;
@@ -442,7 +444,15 @@ function commentJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 }
 
-/** Cap the display name (an empty or oversized name is omitted; the seed falls back to the id). */
+function clampChars(s: string, max: number): string {
+  const chars = Array.from(s);
+  if (chars.length <= max) return s;
+  if (max <= 0) return "";
+  return `${chars.slice(0, max - 1).join("")}…`;
+}
+
+/** Bound the untrusted fields: empty or oversized display name omitted (the seed falls back to
+ *  the id); summary and reason cut at a character boundary with `…` when shortened. */
 function sanitizeHandoff(c: HandoffComment): HandoffComment {
   const out: HandoffComment = { ...c };
   if (out.fromName == null) delete out.fromName;
@@ -452,7 +462,9 @@ function sanitizeHandoff(c: HandoffComment): HandoffComment {
   ) {
     delete out.fromName;
   }
+  out.summary = clampChars(out.summary, MAX_HANDOFF_SUMMARY_CHARS);
   if (out.reason == null) delete out.reason;
+  else out.reason = clampChars(out.reason, MAX_HANDOFF_REASON_CHARS);
   return out;
 }
 
@@ -477,8 +489,12 @@ function isHandoffComment(v: unknown): v is HandoffComment {
     v !== null &&
     typeof c.from === "string" &&
     typeof c.to === "string" &&
-    Number.isFinite(c.epoch) &&
-    Number.isFinite(c.at) &&
+    typeof c.epoch === "number" &&
+    Number.isInteger(c.epoch) &&
+    c.epoch >= 0 &&
+    c.epoch <= 0xffffffff &&
+    typeof c.at === "number" &&
+    Number.isSafeInteger(c.at) &&
     (c.source === "agent" || c.source === "replay") &&
     typeof c.summary === "string" &&
     (c.fromName == null || typeof c.fromName === "string") &&

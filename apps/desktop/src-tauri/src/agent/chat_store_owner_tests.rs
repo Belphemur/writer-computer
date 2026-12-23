@@ -1396,3 +1396,43 @@ fn save_with_refuses_to_resurrect_a_deleted_note_for_an_owned_expectation() {
     assert_eq!(s.owner.as_deref(), Some("dev-a"));
     assert_eq!(s.owner_epoch, Some(1));
 }
+
+#[test]
+fn an_untrusted_handoff_comment_is_bounded_on_parse() {
+    let huge = "x".repeat(50_000);
+    let reason = "r".repeat(500);
+    let note = format!(
+        "---\nwriter-chat-id: {ID}\n---\n\n<!-- writer:handoff {{\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":1,\"at\":5,\"source\":\"agent\",\"reason\":\"{reason}\",\"summary\":\"{huge}\"}} -->\n"
+    );
+    let parsed = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let h = parsed.handoff.expect("parsed");
+    assert!(h.summary.chars().count() <= crate::agent::branch::MAX_SUMMARY_CHARS);
+    assert!(h.summary.ends_with('…'));
+    assert_eq!(
+        h.reason.as_deref().map(|r| r.chars().count()),
+        Some(MAX_HANDOFF_REASON_CHARS)
+    );
+    assert!(h.reason.as_deref().unwrap().ends_with('…'));
+
+    // a multi-byte cut lands on a character boundary and never panics
+    let multibyte = "é".repeat(50_000);
+    let note = format!(
+        "---\nwriter-chat-id: {ID}\n---\n\n<!-- writer:handoff {{\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":1,\"at\":5,\"source\":\"agent\",\"summary\":\"{multibyte}\"}} -->\n"
+    );
+    let h = parse_body(&note[frontmatter::split(&note).body_start..])
+        .handoff
+        .expect("parsed");
+    assert!(h.summary.chars().count() <= crate::agent::branch::MAX_SUMMARY_CHARS);
+    assert!(h.summary.ends_with('…'));
+    assert!(h.summary.is_char_boundary(h.summary.len()));
+
+    // a short valid comment is untouched
+    let short = comment("dev-b", "Goal");
+    let line = short.comment_line();
+    let note = format!("---\nwriter-chat-id: {ID}\n---\n\n{line}\n");
+    let h = parse_body(&note[frontmatter::split(&note).body_start..])
+        .handoff
+        .expect("parsed");
+    assert_eq!(h.summary, "Goal");
+    assert_eq!(h.reason, None);
+}

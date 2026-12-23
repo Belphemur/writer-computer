@@ -627,8 +627,9 @@ struct Inner {
     /// The first turn ended while a message was unacknowledged: `turn_active` is held for it.
     echo_hold: bool,
     seed: Option<String>,
-    /// The fresh-start seed was already asked of the chat port for this live session (never
-    /// re-seeded on a later start of the same session).
+    /// The fresh-start seed was already asked of the chat port and its fresh session was
+    /// established (`SessionStarted`); a start that ends before init leaves it false so the next
+    /// `NoSession` start asks again.
     fresh_seed_done: bool,
     /// Why the shell is the route of Writer's tools in this chat: Claude's `init` said Writer's
     /// MCP server is not connected (`tool_route`, ADR 2026-12-02). `None` while MCP is the route,
@@ -1346,7 +1347,6 @@ impl Session {
             if let Some(seed) = fresh_seed {
                 if !g.fresh_seed_done {
                     g.seed = seed;
-                    g.fresh_seed_done = true;
                 }
             }
             // a start for a message is activity; a restart Writer makes itself with nothing to
@@ -2042,6 +2042,9 @@ impl Session {
                     });
                 }
                 g.init_seen = true;
+                if !g.used_resume {
+                    g.fresh_seed_done = true;
+                }
                 g.session_model = model.clone();
                 g.resume_next = true;
                 if !session_id.is_empty() {

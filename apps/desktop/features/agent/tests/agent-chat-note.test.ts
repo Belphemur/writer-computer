@@ -600,4 +600,53 @@ describe("handoff comment parse", () => {
     expect(parsed.messages[0]!.text).toBe("After the comment.");
     expect(parsed.messages.every((m) => !m.text.includes("writer:handoff"))).toBe(true);
   });
+
+  it("drops handoff shapes Rust rejects (epoch out of u32, non-integer at)", () => {
+    const bad = [
+      { epoch: -1 },
+      { epoch: 1.5 },
+      { epoch: 4294967296 },
+      { at: 1.5 },
+      { at: Number.NaN },
+    ];
+    for (const over of bad) {
+      const comment = {
+        from: "dev-a",
+        to: "dev-b",
+        epoch: 2,
+        at: 5,
+        source: "agent",
+        summary: "Goal",
+        ...over,
+      };
+      const note = `---\nwriter-chat-id: ${ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {"id":"m1","at":1} -->\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify(comment)} -->\n`;
+      const parsed = parseChatNote(note);
+      expect(parsed.handoff, JSON.stringify(over)).toBeUndefined();
+      expect(serializeChatNote(parsed)).not.toContain("writer:handoff");
+    }
+    // a valid comment still parses and round-trips
+    const good = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":4294967295,"at":-5,"source":"agent","summary":"Goal"} -->\n`;
+    const parsed = parseChatNote(good);
+    expect(parsed.handoff?.epoch).toBe(4294967295);
+    expect(parsed.handoff?.at).toBe(-5);
+    expect(serializeChatNote(parsed)).toContain("writer:handoff");
+  });
+
+  it("clamps an oversized untrusted handoff summary and reason", () => {
+    const comment = {
+      from: "dev-a",
+      to: "dev-b",
+      epoch: 1,
+      at: 5,
+      source: "agent",
+      reason: "r".repeat(500),
+      summary: "é".repeat(50_000),
+    };
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify(comment)} -->\n`;
+    const parsed = parseChatNote(note);
+    expect(Array.from(parsed.handoff!.summary).length).toBeLessThanOrEqual(16_000);
+    expect(parsed.handoff!.summary.endsWith("…")).toBe(true);
+    expect(Array.from(parsed.handoff!.reason!).length).toBeLessThanOrEqual(120);
+    expect(parsed.handoff!.reason!.endsWith("…")).toBe(true);
+  });
 });

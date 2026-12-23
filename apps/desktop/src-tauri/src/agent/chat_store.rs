@@ -108,6 +108,8 @@ pub const K_OWNER_EPOCH: &str = "writer-chat-owner-epoch";
 pub const K_OWNER_AT: &str = "writer-chat-owner-at";
 /// The display-only name a handoff comment may carry (an oversized name is omitted).
 pub const MAX_HANDOFF_FROM_NAME_CHARS: usize = 80;
+/// The untrusted `reason` of a handoff comment is cut to this many characters.
+pub const MAX_HANDOFF_REASON_CHARS: usize = 120;
 /// The parent's chat id of a branched chat (its identity; the link below is its mirror).
 pub const K_PARENT: &str = "writer-chat-parent";
 /// The message a chat branched after; absent: the end of the parent.
@@ -393,7 +395,9 @@ impl HandoffComment {
         format!("<!-- writer:handoff {} -->", comment_json(&json))
     }
 
-    /// Cap the display name: an oversized name is omitted (the seed falls back to the device id).
+    /// Bound the untrusted fields: an empty or oversized display name is omitted (the seed falls
+    /// back to the device id); `summary` is cut to the branch summary cap and `reason` to
+    /// [`MAX_HANDOFF_REASON_CHARS`], both at a character boundary with `…` when shortened.
     pub fn sanitized(mut self) -> Self {
         if self
             .from_name
@@ -402,8 +406,26 @@ impl HandoffComment {
         {
             self.from_name = None;
         }
+        self.summary = clamp_chars(&self.summary, super::branch::MAX_SUMMARY_CHARS);
+        self.reason = self
+            .reason
+            .as_deref()
+            .map(|r| clamp_chars(r, MAX_HANDOFF_REASON_CHARS));
         self
     }
+}
+
+/// `s` cut to at most `max` characters (never inside a character), ending in `…` when cut.
+pub fn clamp_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
 }
 
 /// JSON that is safe inside an HTML comment: `<` and `>` become unicode escapes. One owner for
@@ -1371,13 +1393,6 @@ pub fn handoff(
     c.to = to_device_id.to_string();
     c.epoch = new_epoch;
     c.at = now;
-    if c.summary.chars().count() > super::branch::MAX_SUMMARY_CHARS {
-        c.summary = c
-            .summary
-            .chars()
-            .take(super::branch::MAX_SUMMARY_CHARS)
-            .collect();
-    }
     let mut t = set(&text, K_OWNER, &json!(to_device_id))?;
     t = set(&t, K_OWNER_EPOCH, &json!(new_epoch))?;
     t = set(&t, K_OWNER_AT, &json!(now))?;

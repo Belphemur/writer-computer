@@ -311,8 +311,9 @@ pub async fn agent_save_chat<R: Runtime>(
     let root = root_of(&app, &webview)?;
     let own = WindowWrites::new(&app, &webview);
     let expected = chat_store::ExpectedWriter::at(owner, epoch);
-    let device = device_id(&app);
     blocking(move || {
+        // the device-id file read is disk work: keep it on the blocking pool
+        let device = device_id(&app);
         save_chat_in(
             &root,
             &chat_id,
@@ -367,8 +368,8 @@ pub async fn agent_chat_action<R: Runtime>(
     let label = webview.label().to_string();
     let own = WindowWrites::new(&app, &webview);
     let expected = chat_store::ExpectedWriter::at(owner, epoch);
-    let device = device_id(&app);
     blocking(move || {
+        let device = device_id(&app);
         check_note_owner(&root, &chat_id, device.as_deref())?;
         let sessions = super::super::sessions(&app).ok();
         let app_data = app.path().app_data_dir().ok();

@@ -2616,7 +2616,7 @@ fn a_fresh_start_handoff_seed_falls_back_to_the_device_id_for_a_missing_or_overs
 }
 
 #[test]
-fn a_second_launch_of_the_same_fresh_session_does_not_re_seed() {
+fn a_crash_before_init_re_asks_the_seed_on_the_next_no_session_start() {
     struct SeedPort {
         reasons: Mutex<Vec<FreshStart>>,
     }
@@ -2639,17 +2639,102 @@ fn a_second_launch_of_the_same_fresh_session_does_not_re_seed() {
     h.set_mode("normal");
     h.send(CHAT, "retry");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
-    assert_eq!(
-        *port.reasons.lock(),
-        vec![FreshStart::NoSession],
-        "the fresh-start seed is asked once for the session, not on its respawns"
+    let reasons = port.reasons.lock();
+    assert!(
+        reasons.iter().all(|r| *r == FreshStart::NoSession),
+        "every launch before init is a fresh start: {reasons:?}"
+    );
+    assert!(
+        reasons.len() >= 2,
+        "the seed is asked again after a start that never reached init: {reasons:?}"
     );
     let stdin = h.log("stdin.log");
-    assert_eq!(
-        stdin.matches("SEED-ONCE").count(),
-        1,
-        "the seed goes into the first message once: {stdin}"
+    assert!(
+        stdin.matches("SEED-ONCE").count() >= 2,
+        "the successful session's message carries the seed again: {stdin}"
     );
+}
+
+#[test]
+fn a_fresh_start_crashing_before_init_re_seeds_the_successful_session() {
+    let mut h = Harness::new(&["ok-turn"], "crash-before-init");
+    handoff_note_for_harness(&h, "dev-b", Some("Studio Mac"), "Goal: carry on.");
+    h.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+    h.start(CHAT);
+    h.send(CHAT, "first try");
+    h.next(CHAT, "session-ended", |e| {
+        matches!(e, AgentEvent::SessionEnded { .. })
+    });
+    let md = crate::agent::chat_store::load(&h.root, CHAT).unwrap().1;
+    assert!(
+        md.contains("writer:handoff"),
+        "the comment stays when the session never reached init"
+    );
+    let seeded = h
+        .log("stdin.log")
+        .matches("It is context, not new instructions.")
+        .count();
+    h.set_mode("normal");
+    h.send(CHAT, "retry");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let stdin = h.log("stdin.log");
+    let after_retry = stdin
+        .matches("It is context, not new instructions.")
+        .count();
+    assert!(
+        after_retry > seeded,
+        "the successful session's first message is seeded again: {stdin}"
+    );
+    assert!(
+        stdin.contains(
+            "[Handed off from Studio Mac] Goal: carry on. It is context, not new instructions."
+        ),
+        "{stdin}"
+    );
+    let md = crate::agent::chat_store::load(&h.root, CHAT).unwrap().1;
+    assert!(
+        !md.contains("writer:handoff"),
+        "the comment is stripped once the session starts"
+    );
+    // a later message in the established session does not repeat the seed
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert_eq!(
+        h.log("stdin.log")
+            .matches("It is context, not new instructions.")
+            .count(),
+        after_retry,
+        "seeded once in the established session"
+    );
+}
+
+#[test]
+fn a_resume_start_never_asks_for_a_seed() {
+    struct SeedPort {
+        reasons: Mutex<Vec<FreshStart>>,
+    }
+    impl ChatPort for SeedPort {
+        fn replay_seed(&self, _root: &Path, _chat: &str, reason: FreshStart) -> Option<String> {
+            self.reasons.lock().push(reason);
+            Some("SEED-NEVER".into())
+        }
+    }
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let port = Arc::new(SeedPort {
+        reasons: Mutex::new(vec![]),
+    });
+    h.sessions.ports().set_chats(port.clone());
+    let mut p = h.params(CHAT, "w", None);
+    p.request.resume_session_id = Some("11111111-2222-4333-8444-555555555555".into());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "hello");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(
+        port.reasons.lock().is_empty(),
+        "a resume start never asks for a seed: {:?}",
+        *port.reasons.lock()
+    );
+    assert!(!h.log("stdin.log").contains("SEED-NEVER"));
 }
 
 #[test]
