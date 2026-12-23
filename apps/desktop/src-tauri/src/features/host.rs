@@ -11,6 +11,7 @@
 
 use super::points::Points;
 use super::runtime::Features;
+use super::Manifest;
 use crate::config::ConfigValue;
 use crate::plugin_secrets::PluginSecrets;
 use crate::state::AppState;
@@ -32,12 +33,50 @@ impl HostKind {
         matches!(self, HostKind::Host)
     }
 
-    /// May `manifest` be planned on this host (SPECs/server-mode-spec.md 2.2)? The desktop skips
-    /// a `hostOnly` feature even when its switch is on; the host runs only `host: true` features.
-    pub fn runs_feature(self, manifest: &super::Manifest) -> bool {
-        match self {
-            HostKind::Desktop => !manifest.host_only,
-            HostKind::Host => manifest.host,
+    /// May `manifest` run on this host (SPECs/server-mode-spec.md 2.2)? The desktop skips a
+    /// `hostOnly` feature even when its switch is on; the host runs only `host: true` features.
+    /// A nested feature runs only where its parent runs (ADR 2026-12-02: a child is live only
+    /// while its parent is), so on the host a `host: true` child of a parent without `host: true`
+    /// is not run, and on the desktop a child of a `hostOnly` parent is not. The one rule, read by
+    /// both `plan` and the live `reconcile_locked`.
+    pub fn runs_feature(self, manifest: &Manifest, all: &[Manifest]) -> bool {
+        let fits = |m: &Manifest| match self {
+            HostKind::Desktop => !m.host_only,
+            HostKind::Host => m.host,
+        };
+        if !fits(manifest) {
+            return false;
+        }
+        manifest
+            .parent
+            .as_deref()
+            .and_then(|parent| all.iter().find(|m| m.id == parent))
+            .is_none_or(fits)
+    }
+
+    /// One info line when a switched-on feature is skipped on the host (spec 2.2): the feature id
+    /// and, when the reason is its parent, the parent id only (never a path or a payload). The
+    /// desktop logs nothing for a skipped `hostOnly` feature.
+    pub fn log_skipped(self, manifest: &Manifest, all: &[Manifest]) {
+        if self != HostKind::Host {
+            return;
+        }
+        if !manifest.host {
+            log::info!(
+                "feature {} skipped on the host: it is not a host feature",
+                manifest.id
+            );
+        } else if let Some(parent) = manifest
+            .parent
+            .as_deref()
+            .and_then(|id| all.iter().find(|m| m.id == id))
+            .filter(|p| !p.host)
+        {
+            log::info!(
+                "feature {} skipped on the host: its parent {} is not a host feature",
+                manifest.id,
+                parent.id
+            );
         }
     }
 }

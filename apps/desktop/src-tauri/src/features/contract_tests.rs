@@ -581,26 +581,37 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
             );
         }
     }
-    // The shipped `host: true` set today is `python` (nested under `agent`, whose switch is on by
-    // default; `plan`'s parent gate reads the parent switch, not whether the parent is host).
+    // The shipped `host: true` set today is `python`, nested under `agent` whose manifest has no
+    // `host` flag. The parent-chain rule keeps a `host: true` child of a non-host parent out of
+    // the host plan, so the host plans nothing until `agent` is marked `host` (hook extraction).
     let host = ids(super::HostKind::Host);
-    assert_eq!(host, ["python"], "the host runs only host: true features");
-    for f in registry() {
-        let m = f.manifest().unwrap();
-        if m.host {
-            assert!(
-                host.contains(&m.id) == super::is_enabled(&settings, &m),
-                "{}: host plan disagrees with the switch",
-                m.id
-            );
-        } else {
-            assert!(
-                !host.contains(&m.id),
-                "{}: a feature without host: true is planned on the host",
-                m.id
-            );
-        }
+    assert!(
+        host.is_empty(),
+        "the host plans nothing until `agent` is marked host: {host:?}"
+    );
+    let all: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
+    let python = all.iter().find(|m| m.id == "python").unwrap();
+    let agent = all.iter().find(|m| m.id == "agent").unwrap();
+    assert!(python.host && !agent.host && python.parent.as_deref() == Some("agent"));
+    assert!(!super::HostKind::Host.runs_feature(python, &all));
+    for m in &all {
+        let expected =
+            super::HostKind::Host.runs_feature(m, &all) && super::is_enabled(&settings, m);
+        assert_eq!(
+            host.contains(&m.id),
+            expected,
+            "{}: host plan disagrees with host flags and switch",
+            m.id
+        );
     }
+    // a `host: true` child whose parent is not host-flagged is not planned on the host
+    let with_child: Vec<&'static dyn Feature> =
+        vec![&fixture::FixtureHello, &fixture::FixtureHostChild];
+    let child_plan: Vec<String> = super::plan(&with_child, &settings, super::HostKind::Host)
+        .into_iter()
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    assert!(child_plan.is_empty(), "{child_plan:?}");
 
     let shared = shared_schema();
     let defs: [&'static dyn Feature; 1] = [&fixture::FixtureHostOnly];

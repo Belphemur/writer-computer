@@ -7,7 +7,7 @@
 use super::lifecycle::Settle;
 use super::points::Points;
 use super::scope::FeatureScope;
-use super::{recovery, Boundary, Failure, Feature, Manifest, Status};
+use super::{recovery, Boundary, Failure, Feature, HostKind, Manifest, Status};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
@@ -282,10 +282,13 @@ pub struct Features {
     /// The launch's boot report (safe mode, crash-disabled settings).
     #[allow(dead_code)]
     pub(crate) boot: Boot,
+    /// Which host composed these features: the live lifecycle gates starts and stops on it
+    /// (`HostKind::runs_feature`), the same rule `plan` uses at launch.
+    pub(crate) host_kind: HostKind,
 }
 
 impl Features {
-    pub fn new(boot: Boot, all: Vec<&'static dyn Feature>) -> Self {
+    pub fn new(boot: Boot, all: Vec<&'static dyn Feature>, host_kind: HostKind) -> Self {
         let containment = Containment::new(Boot {
             files: boot.files.clone(),
             safe_mode: boot.safe_mode,
@@ -297,6 +300,7 @@ impl Features {
             running,
             points: Points::default(),
             boot,
+            host_kind,
         }
     }
 

@@ -22,6 +22,7 @@
 import schemaFile from "@shared/settings.schema.json";
 import { detectPlatform, type Platform } from "./platform";
 import { DESKTOP_MANIFESTS } from "./features/manifests";
+import type { FeatureManifest } from "./features/types";
 
 // ---------- Typed schema (contract) ----------
 
@@ -69,22 +70,32 @@ export type SettingDef = {
  *  (same entry shape as the shared file). Rust appends the same fragments in `config.rs`
  *  (`features::settings_fragments_of`), so both sides read one merged schema. The Features section
  *  renders a feature's entries under it. */
-const ALL_FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> = Object.fromEntries(
-  Object.entries(
-    import.meta.glob<{ settings: SettingDef[] }>("@features/*/settings.schema.json", {
-      eager: true,
-      import: "default",
-    }),
-  ).map(([path, fragment]) => [path.split("/").slice(-2)[0], fragment.settings]),
-);
+export const ALL_FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> =
+  Object.fromEntries(
+    Object.entries(
+      import.meta.glob<{ settings: SettingDef[] }>("@features/*/settings.schema.json", {
+        eager: true,
+        import: "default",
+      }),
+    ).map(([path, fragment]) => [path.split("/").slice(-2)[0], fragment.settings]),
+  );
+
+/** The fragments of the desktop-visible manifests (`manifests` is the desktop list): the one place
+ *  the desktop settings schema keeps a feature's settings, so a `hostOnly` fragment never enters
+ *  it (SPECs/server-mode-spec.md 2.2). */
+export function desktopFeatureSettings(
+  all: Readonly<Record<string, readonly SettingDef[]>>,
+  manifests: readonly Pick<FeatureManifest, "id">[],
+): Readonly<Record<string, readonly SettingDef[]>> {
+  const ids = new Set(manifests.map((m) => m.id));
+  return Object.fromEntries(Object.entries(all).filter(([id]) => ids.has(id)));
+}
 
 /** The settings each desktop-visible built-in feature contributes, by feature id. A `hostOnly`
  *  manifest is excluded through `DESKTOP_MANIFESTS` (the one manifest flag), so its keys never
  *  enter the desktop schema. */
-const desktopIds = new Set(DESKTOP_MANIFESTS.map((m) => m.id));
-export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> = Object.fromEntries(
-  Object.entries(ALL_FEATURE_SETTINGS).filter(([id]) => desktopIds.has(id)),
-);
+export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> =
+  desktopFeatureSettings(ALL_FEATURE_SETTINGS, DESKTOP_MANIFESTS);
 
 /** Core entries followed by every feature's fragment. */
 export const SETTINGS_SCHEMA: readonly SettingDef[] = [

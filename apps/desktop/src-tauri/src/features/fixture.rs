@@ -144,6 +144,26 @@ impl Feature for FixtureHostOnly {
     }
 }
 
+/// A `host: true` child of a parent without `host`: the host must not run it (a child is live
+/// only while its parent is, and its parent never runs there).
+pub const HOST_CHILD_MANIFEST: &str = r#"{
+  "id": "fixture-host-child",
+  "name": "Fixture host child",
+  "version": "0.0.0",
+  "description": "Test-only host child behind a non-host parent. Never shipped.",
+  "enabledByDefault": true,
+  "host": true,
+  "parent": "fixture-hello"
+}"#;
+
+pub struct FixtureHostChild;
+
+impl Feature for FixtureHostChild {
+    fn manifest_source(&self) -> &'static str {
+        HOST_CHILD_MANIFEST
+    }
+}
+
 pub fn registry() -> Vec<&'static dyn Feature> {
     vec![&FixtureHello, &FixtureOff]
 }

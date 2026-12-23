@@ -13,7 +13,12 @@ import {
   FEATURE_MANIFESTS,
   desktopManifests,
 } from "../src/lib/features/manifests";
-import { FEATURE_SETTINGS, SETTINGS_SCHEMA } from "../src/lib/settings-schema";
+import {
+  ALL_FEATURE_SETTINGS,
+  FEATURE_SETTINGS,
+  SETTINGS_SCHEMA,
+  desktopFeatureSettings,
+} from "../src/lib/settings-schema";
 import type { FeatureDefinition, FeatureManifest } from "../src/lib/features/types";
 import {
   fixtureSidebarFeature,
@@ -107,6 +112,37 @@ describe("host and hostOnly manifest flags (SPECs/server-mode-spec.md 2.2)", () 
   it("a hostOnly fragment generates no desktop settings key", () => {
     expect(SETTINGS_SCHEMA.some((d) => d.key.startsWith("fixture-host-only."))).toBe(false);
     expect(FEATURE_SETTINGS["fixture-host-only"]).toBeUndefined();
+  });
+
+  it("desktopFeatureSettings drops a hostOnly fragment and keeps a desktop manifest's", () => {
+    const fragment = [
+      {
+        key: "fixture-host-only.mode",
+        label: "Mode",
+        description: "Test only",
+        category: "Fixture",
+        scope: "global",
+        type: "string",
+        default: "off",
+      },
+    ] as const;
+    const all = { ...ALL_FEATURE_SETTINGS, [hostOnly.id]: fragment };
+    const kept = desktopFeatureSettings(all, desktopManifests([desktop, hostOnly]));
+    expect(kept[hostOnly.id]).toBeUndefined();
+    expect(kept[desktop.id]).toBe(ALL_FEATURE_SETTINGS[desktop.id]);
+    expect(Object.keys(kept)).toEqual([desktop.id]);
+  });
+
+  it("FEATURE_SETTINGS is the desktop manifests' intersection with the fragments", () => {
+    const desktopIds = new Set(DESKTOP_MANIFESTS.map((m) => m.id));
+    expect(Object.keys(FEATURE_SETTINGS).sort()).toEqual(
+      Object.keys(ALL_FEATURE_SETTINGS)
+        .filter((id) => desktopIds.has(id))
+        .sort(),
+    );
+    for (const id of Object.keys(FEATURE_SETTINGS)) {
+      expect(desktopIds.has(id)).toBe(true);
+    }
   });
 
   it("DESKTOP_MANIFESTS is FEATURE_MANIFESTS minus hostOnly manifests", () => {

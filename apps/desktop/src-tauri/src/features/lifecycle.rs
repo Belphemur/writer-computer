@@ -391,11 +391,18 @@ fn reconcile_locked(
         return Ok(());
     };
     let id = manifest.id.clone();
+    let all = all_manifests(features);
+    let runs = features.host_kind.runs_feature(&manifest, &all);
     let safe = features.containment.is_safe_mode();
-    let on = match trigger {
+    let switched = match trigger {
         Trigger::Launch => true,
         _ => super::switch_of(features, host, &manifest),
     };
+    // the host kind gates a live switch too: a feature this host does not run is never started
+    if !runs && switched && trigger == Trigger::Setting {
+        features.host_kind.log_skipped(&manifest, &all);
+    }
+    let on = runs && switched;
     let started = features.running.is_started(&id);
     let mut failed = features.containment.is_failed(&id);
     let failed_before = failed;

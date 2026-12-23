@@ -604,12 +604,12 @@ fn a_host_neutral_feature_starts_stops_and_hooks_on_a_test_host() {
         }
     }
     static PING: Ping = Ping;
-    let features = Arc::new(Features::new(Boot::none(), vec![&PING]));
+    let features = Arc::new(Features::new(Boot::none(), vec![&PING], HostKind::Desktop));
     let host = TestHost::new(Arc::clone(&features));
     host.set_window("serve", PathBuf::from("/vault"));
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    install_roots(&host, &features, &settings, HostKind::Desktop);
+    install_roots(&host, &features, &settings);
     assert!(is_live_host(&host, "ping"));
     assert_eq!(*OPENED.lock(), ["serve"]);
     assert!(host
@@ -642,11 +642,11 @@ fn a_bridged_feature_start_fails_closed_on_a_test_host() {
         }
     }
     static BRIDGED: Bridged = Bridged;
-    let features = Arc::new(Features::new(Boot::none(), vec![&BRIDGED]));
+    let features = Arc::new(Features::new(Boot::none(), vec![&BRIDGED], HostKind::Host));
     let host = TestHost::new(Arc::clone(&features));
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    install_roots(&host, &features, &settings, HostKind::Host);
+    install_roots(&host, &features, &settings);
     assert!(!lifecycle::is_started(&features, "bridged"));
     assert!(!is_live_host(&host, "bridged"));
     assert!(features.containment.is_failed("bridged"));
@@ -666,12 +666,114 @@ fn a_global_switch_is_read_without_a_window_on_a_test_host() {
         }
     }
     static SWITCHED: Switched = Switched;
-    let features = Arc::new(Features::new(Boot::none(), vec![&SWITCHED]));
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&SWITCHED],
+        HostKind::Desktop,
+    ));
     let host = TestHost::new(Arc::clone(&features));
     let m = SWITCHED.manifest().unwrap();
     assert!(super::switch_of(&features, &host, &m));
     host.set_global("features.switched.enabled", ConfigValue::Bool(false));
     assert!(!super::switch_of(&features, &host, &m));
+}
+
+/// The host kind gates the live start path too, not only the launch plan: a global switch
+/// written at runtime never starts a feature this host does not run, and never fails it.
+#[test]
+fn a_runtime_switch_never_starts_a_feature_the_host_kind_excludes() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    // desktop: hostOnly stays off even when its switch is written on
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Desktop,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    install_roots(&host, &features, &settings);
+    assert!(!lifecycle::is_started(&features, "fixture-host-only"));
+    host.set_global(
+        "features.fixture-host-only.enabled",
+        ConfigValue::Bool(true),
+    );
+    lifecycle::settings_written(&features, &host, "features.fixture-host-only.enabled");
+    assert!(!lifecycle::is_started(&features, "fixture-host-only"));
+    assert!(!features.containment.is_failed("fixture-host-only"));
+    // host: a feature without `host` stays off even when its switch is written on
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHello],
+        HostKind::Host,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    install_roots(&host, &features, &settings);
+    assert!(!lifecycle::is_started(&features, "fixture-hello"));
+    host.set_global("features.fixture-hello.enabled", ConfigValue::Bool(true));
+    lifecycle::settings_written(&features, &host, "features.fixture-hello.enabled");
+    assert!(!lifecycle::is_started(&features, "fixture-hello"));
+    assert!(!features.containment.is_failed("fixture-hello"));
+}
+
+/// The host invariant (spec 2.2): after `install_roots(Host)`, every started feature is live,
+/// every planned feature is started-and-live or failed, and a `host: true` child of a non-host
+/// parent is skipped with one info line naming both ids.
+#[test]
+fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
+    // `install_roots` leaves every unstarted registered feature in its `off` state: keep the
+    // process-wide code-files policy and icons switch off the other tests' path.
+    let _icons = crate::icons::TEST_SWITCH.lock();
+    let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    // the shipped registry has no host feature while `python`'s parent `agent` is not host
+    let shipped = Arc::new(Features::new(
+        Boot::none(),
+        registry().to_vec(),
+        HostKind::Host,
+    ));
+    let host = TestHost::new(Arc::clone(&shipped));
+    assert!(plan(registry(), &settings, HostKind::Host).is_empty());
+    install_roots(&host, &shipped, &settings);
+    assert!(lifecycle::started_ids(&shipped).is_empty());
+
+    // a fixture host child of a non-host parent is skipped; a plain host feature starts and is
+    // live; every started feature is live and every planned one is live or failed
+    let list: Vec<&'static dyn Feature> = vec![
+        &fixture::FixtureHello,
+        &fixture::FixtureHostOnly,
+        &fixture::FixtureHostChild,
+    ];
+    let features = Arc::new(Features::new(Boot::none(), list.clone(), HostKind::Host));
+    let host = TestHost::new(Arc::clone(&features));
+    let logged = super::containment_tests::captured_log(|| {
+        install_roots(&host, &features, &settings);
+    });
+    let planned: Vec<String> = plan(&list, &settings, HostKind::Host)
+        .into_iter()
+        .map(id_of)
+        .collect();
+    assert_eq!(planned, ["fixture-host-only"]);
+    assert_eq!(lifecycle::started_ids(&features), ["fixture-host-only"]);
+    assert!(is_live_host(&host, "fixture-host-only"));
+    assert!(!lifecycle::is_started(&features, "fixture-host-child"));
+    for f in plan(&list, &settings, HostKind::Host) {
+        let id = id_of(f);
+        assert!(
+            is_live_host(&host, &id) || features.containment.is_failed(&id),
+            "{id}: planned but neither live nor failed"
+        );
+    }
+    for id in lifecycle::started_ids(&features) {
+        assert!(is_live_host(&host, &id), "{id}: started but not live");
+    }
+    assert!(
+        logged.iter().any(
+            |l| l.contains("feature fixture-host-child skipped on the host")
+                && l.contains("fixture-hello")
+        ),
+        "the skip is logged with child and parent ids: {logged:?}"
+    );
 }
 
 /// Points driven on a Tauri-free `TestHost`: a feature extends a point and another provides an
@@ -705,11 +807,15 @@ fn points_extend_provide_and_retract_run_on_a_test_host() {
     }
     static EXTENDER: Extender = Extender;
     static ANSWERER: Answerer = Answerer;
-    let features = Arc::new(Features::new(Boot::none(), vec![&EXTENDER, &ANSWERER]));
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&EXTENDER, &ANSWERER],
+        HostKind::Desktop,
+    ));
     let host = TestHost::new(Arc::clone(&features));
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    install_roots(&host, &features, &settings, HostKind::Desktop);
+    install_roots(&host, &features, &settings);
     let points = host.points().unwrap();
     points.emit(&POINT, &"hi");
     assert_eq!(*HEARD.lock(), ["hi"]);
@@ -738,11 +844,15 @@ fn a_failing_feature_on_a_test_host_runs_its_cleanup() {
         }
     }
     static FAILING: Failing = Failing;
-    let features = Arc::new(Features::new(Boot::none(), vec![&FAILING]));
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&FAILING],
+        HostKind::Desktop,
+    ));
     let host = TestHost::new(Arc::clone(&features));
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    install_roots(&host, &features, &settings, HostKind::Desktop);
+    install_roots(&host, &features, &settings);
     assert!(is_live_host(&host, "failing"));
     assert!(features.points.extended_by(POINT.id, "failing"));
     super::fail_with(&features, &host, "failing", "test", false);

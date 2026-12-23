@@ -585,8 +585,13 @@ pub fn plan(
                 if let Err(e) = check_host_flags(&m) {
                     log::error!("feature manifest host flags are invalid, feature skipped: {e}");
                     false
+                } else if !host.runs_feature(&m, &all) {
+                    if switched_on(&m, &all, |m| is_enabled(settings, m)) {
+                        host.log_skipped(&m, &all);
+                    }
+                    false
                 } else {
-                    host.runs_feature(&m) && switched_on(&m, &all, |m| is_enabled(settings, m))
+                    switched_on(&m, &all, |m| is_enabled(settings, m))
                 }
             }
             Err(e) => {
@@ -1001,7 +1006,7 @@ fn id_of(f: &dyn Feature) -> String {
 /// for the updater plugin). A feature whose `start` or plugin fails is logged and skipped; the
 /// app and the other features keep starting. In safe mode (`boot`) no feature starts.
 pub fn install<R: Runtime>(app: &AppHandle<R>, settings: &Settings, boot: Boot) {
-    let features = Arc::new(Features::new(boot, registry().to_vec()));
+    let features = Arc::new(Features::new(boot, registry().to_vec(), HostKind::Desktop));
     app.manage(Arc::clone(&features));
     let host = TauriHost::new(app.clone(), Arc::clone(&features));
     let wanted: Vec<String> = registry().iter().map(|f| id_of(*f)).collect();
@@ -1011,7 +1016,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, settings: &Settings, boot: Boot) 
         .filter(|(_, id)| wanted.contains(id))
         .collect();
     add_plugins(app, &features, &host, handlers);
-    install_roots(&host, &features, settings, HostKind::Desktop);
+    install_roots(&host, &features, settings);
 }
 
 #[cfg(test)]
@@ -1030,7 +1035,7 @@ fn install_booted<R: Runtime>(
     settings: &Settings,
     boot: Boot,
 ) {
-    let features = Arc::new(Features::new(boot, features));
+    let features = Arc::new(Features::new(boot, features, HostKind::Desktop));
     app.manage(Arc::clone(&features));
     let host = TauriHost::new(app.clone(), Arc::clone(&features));
     let wanted: Vec<String> = features.all().iter().map(|f| id_of(*f)).collect();
@@ -1040,7 +1045,7 @@ fn install_booted<R: Runtime>(
         .filter(|(_, id)| wanted.contains(id))
         .collect();
     add_plugins(app, &features, &host, handlers);
-    install_roots(&host, &features, settings, HostKind::Desktop);
+    install_roots(&host, &features, settings);
 }
 
 fn add_plugins<R: Runtime>(
@@ -1073,16 +1078,12 @@ fn add_plugins<R: Runtime>(
 
 /// The host-neutral install core: starts the planned features, leaves the off flags of the others
 /// in their off state, and refreshes the skill bundle. Shared by the desktop [`install`] and a
-/// headless host (no Tauri plugin registration).
-pub fn install_roots(
-    host: &dyn Host,
-    features: &Arc<Features>,
-    settings: &Settings,
-    host_kind: HostKind,
-) {
+/// headless host (no Tauri plugin registration). The host kind is the one `features` was built
+/// with, so the launch plan and the live lifecycle cannot disagree.
+pub fn install_roots(host: &dyn Host, features: &Arc<Features>, settings: &Settings) {
     let safe_mode = features.containment.is_safe_mode();
     if !safe_mode {
-        let planned = plan(features.all(), settings, host_kind);
+        let planned = plan(features.all(), settings, features.host_kind);
         for (id, error) in lifecycle::start_planned(features, host, planned) {
             log::error!("feature {id} failed to start and is disabled for this session: {error}");
         }
@@ -1683,6 +1684,8 @@ mod tests {
         }
         let host_only = fixture::FixtureHostOnly.manifest().unwrap();
         assert!(host_only.host && host_only.host_only);
+        let child = fixture::FixtureHostChild.manifest().unwrap();
+        assert_eq!(check_host_flags(&child), Ok(()));
     }
 
     #[test]
