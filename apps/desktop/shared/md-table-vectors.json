@@ -1,5 +1,5 @@
 {
-  "comment": "Pipe-table reader vectors. `rows`: one row split into cell sources (scanRow). `tables`: the lines of a table into header, alignment (null, left, center or right) and rows of cell sources; expect null when the lines are no table (parseTable, unprefixed lines). `plain`: a cell source into the text a reader sees (plainCellText). Read by src-tauri/src/md_table.rs and features/tables/tests/markdown-table.test.ts. `snake_case` -> `snakecase` (a bug: an underscore inside a word is not emphasis) and a longer row widening the table are what both readers do today, pinned here, not endorsed (SPECs/charts-spec.md, Block ids on tables, Reading the table).",
+  "comment": "Pipe-table reader vectors. `rows`: one row split into cell sources (scanRow). `tables`: the lines of a table into header, alignment (null, left, center or right) and rows of cell sources; expect null when the lines are no table (parseTable, unprefixed lines). `plain`: a cell source into the text a reader sees (plainCellText). Read by src-tauri/src/md_table.rs and features/tables/tests/markdown-table.test.ts. Only paired emphasis and strikethrough marks go, code is as written, an escaped punctuation character is itself. A longer row widening the table is what both readers do today, pinned here, not endorsed (SPECs/charts-spec.md, Block ids on tables, Reading the table).",
   "rows": [
     {
       "name": "outer pipes",
@@ -318,7 +318,7 @@
     },
     {
       "source": "snake_case",
-      "text": "snakecase"
+      "text": "snake_case"
     },
     {
       "source": "plain text",
@@ -335,6 +335,134 @@
     {
       "source": "[[N\\|x]]",
       "text": "x"
+    },
+    {
+      "source": "2*3",
+      "text": "2*3"
+    },
+    {
+      "source": "10~20",
+      "text": "10~20"
+    },
+    {
+      "source": "5*",
+      "text": "5*"
+    },
+    {
+      "source": "~8",
+      "text": "~8"
+    },
+    {
+      "source": "~5~",
+      "text": "~5~"
+    },
+    {
+      "source": "unit\\_price",
+      "text": "unit_price"
+    },
+    {
+      "source": "unit_price_",
+      "text": "unit_price_"
+    },
+    {
+      "source": "~~3~~",
+      "text": "3"
+    },
+    {
+      "source": "***a***",
+      "text": "a"
+    },
+    {
+      "source": "__init__",
+      "text": "init"
+    },
+    {
+      "source": "_a_b_",
+      "text": "a_b"
+    },
+    {
+      "source": "2*3*4",
+      "text": "234"
+    },
+    {
+      "source": "2 * 3 * 4",
+      "text": "2 * 3 * 4"
+    },
+    {
+      "source": "2**3*4",
+      "text": "2**3*4"
+    },
+    {
+      "source": "*a **b* c**",
+      "text": "a b c"
+    },
+    {
+      "source": "*a _b* c_",
+      "text": "a _b c_"
+    },
+    {
+      "source": "**a*",
+      "text": "*a"
+    },
+    {
+      "source": "`2*3*4`",
+      "text": "2*3*4"
+    },
+    {
+      "source": "`` a`b ``",
+      "text": "a`b"
+    },
+    {
+      "source": "`a\\|b`",
+      "text": "a|b"
+    },
+    {
+      "source": "`open",
+      "text": "`open"
+    },
+    {
+      "source": "\\*a\\*",
+      "text": "*a*"
+    },
+    {
+      "source": "*a\\*",
+      "text": "*a*"
+    },
+    {
+      "source": "a\\b",
+      "text": "a\\b"
+    },
+    {
+      "source": "[[my_note_a]] and [[my_note_b]]",
+      "text": "my_note_a and my_note_b"
+    },
+    {
+      "source": "[**x**](http://a_b_c.example)",
+      "text": "x"
+    },
+    {
+      "source": "**[[Note]]**",
+      "text": "Note"
+    },
+    {
+      "source": "été_été_été",
+      "text": "été_été_été"
+    },
+    {
+      "source": "**été**",
+      "text": "été"
+    },
+    {
+      "source": "_été_ 😀*",
+      "text": "été 😀*"
+    },
+    {
+      "source": "**😀**",
+      "text": "😀"
+    },
+    {
+      "source": "€_5_",
+      "text": "€5"
     }
   ]
 }

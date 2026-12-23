@@ -570,11 +570,7 @@ fn write_bytes_atomic_gated(
         }
     }
     #[cfg(test)]
-    BEFORE_RENAME.with(|h| {
-        if let Some(f) = h.borrow().as_ref() {
-            f(file_path);
-        }
-    });
+    run_before_rename(file_path);
     if !gate() {
         let _ = fs::remove_file(&temp_path);
         return Ok(None);
@@ -602,6 +598,16 @@ pub fn write_bytes_impl_no_follow_gated(
 #[cfg(test)]
 pub(crate) fn before_rename_hook(hook: Option<BeforeRenameFn>) {
     BEFORE_RENAME.with(|h| *h.borrow_mut() = hook);
+}
+
+/// Runs the test's hook: every write that commits a temporary file calls it right before.
+#[cfg(test)]
+pub(crate) fn run_before_rename(path: &Path) {
+    BEFORE_RENAME.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(path);
+        }
+    });
 }
 
 /// [`write_file_impl`] for bytes (an exported PNG): the same atomic, link-following write.

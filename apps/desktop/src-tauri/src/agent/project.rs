@@ -737,45 +737,11 @@ fn list_within(
 // -------------------------------------------------------------------------------------------
 // Writing
 
-/// Write `content` to `abs` only if nothing is there (temp file + hard link: atomic, and the
-/// link fails when the destination exists). Returns whether the file was created.
+/// Write `content` to `abs` only if nothing is there (`vault_ops::create_bytes`), a new note of the
+/// vault stamped as a creation (`vault_ops::new_note_text`). Returns whether the file was created.
 fn create_new_file(root: &Path, abs: &Path, content: &str) -> Res<bool> {
-    use std::io::Write;
-    // a new note of the vault is stamped as a creation (`vault_ops::new_note_text`)
-    let content = &vault_ops::new_note_text(root, abs, content);
-    let dir = abs
-        .parent()
-        .ok_or_else(|| ProjectError::Invalid("no parent folder".into()))?;
-    let tmp = dir.join(format!(".~{}", uuid::Uuid::new_v4()));
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all().ok();
-    }
-    let linked = std::fs::hard_link(&tmp, abs);
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            // No hard links on this file system: fall back to an exclusive create.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(abs)
-            {
-                Ok(mut f) => {
-                    f.write_all(content.as_bytes())?;
-                    Ok(true)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e.into()),
-            }
-        }
-    }
+    let content = vault_ops::new_note_text(root, abs, content);
+    Ok(vault_ops::create_bytes(abs, content.as_bytes())?)
 }
 
 /// The `AGENTS.md` written when the user gave no instructions.

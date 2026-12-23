@@ -1,5 +1,5 @@
 {
-  "comment": "Block ids that name a table (SPECs/charts-spec.md, Block ids on tables). `lines`: a line and the id it holds alone (`^id`, letters A-Z a-z, digits, dashes; Obsidian's rule), else null. `documents`: a note, an id, and the 1-based line range [header, last row] of the table that id names, else null. The id stands alone when the line after it is blank, a code fence or the end. Read by src-tauri/src/md_table.rs (named_tables, markdown_mask::standalone_block_id) and tests/block-ids.test.ts, which asks the editor's own syntax tree (findBlockTarget: the header line of the Table node the id names), so the index and the editor agree on every document here.",
+  "comment": "Block ids that name a table (SPECs/charts-spec.md, Block ids on tables). `lines`: a line and the id it holds alone (`^id`, letters A-Z a-z, digits, dashes; Obsidian's rule), else null. `trailing`: a line and the id that ends it (` ^id`, or the whole line), else null. `documents`: a note, an id, and the 1-based line range [header, last row] of the table that id names, else null. The id stands alone when the line after it is blank, a code fence or the end. Read by src-tauri/src/md_table.rs (named_tables, markdown_mask::standalone_block_id and trailing_block_id) and tests/block-ids.test.ts, which asks the editor's own syntax tree (findBlockTarget: the header line of the Table node the id names), so the index and the editor agree on every document here.",
   "lines": [
     {
       "line": "^abc",
@@ -61,6 +61,19 @@
       "line": "> ^abc",
       "id": null
     }
+  ],
+  "trailing": [
+    { "line": "^abc", "id": "abc" },
+    { "line": "text ^abc", "id": "abc" },
+    { "line": "text\t^abc  ", "id": "abc" },
+    { "line": "- item ^Item-1", "id": "Item-1" },
+    { "line": "a ^b ^c", "id": "c" },
+    { "line": "text^abc", "id": null },
+    { "line": "text ^a_b", "id": null },
+    { "line": "text ^abc.", "id": null },
+    { "line": "`code ^abc`", "id": null },
+    { "line": "^", "id": null },
+    { "line": "", "id": null }
   ],
   "documents": [
     {

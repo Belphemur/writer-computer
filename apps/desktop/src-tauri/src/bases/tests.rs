@@ -1143,6 +1143,14 @@ fn document_round_trips_with_unknown_keys_and_order() {
 }
 
 #[test]
+fn a_whole_float_of_a_document_stays_a_float() {
+    let text = "views:\n  - type: map\n    name: M\n    zoom: 5.0\n    ratio: 0.5\n    size: 5\n";
+    let doc = Document::parse(text).unwrap();
+    assert_eq!(doc.to_yaml(), text);
+    assert_eq!(Document::parse(&doc.to_yaml()).unwrap(), doc);
+}
+
+#[test]
 fn document_is_lenient_but_explicit() {
     // empty and comment-only files are valid, empty documents
     assert_eq!(Document::parse("").unwrap().views.len(), 0);

@@ -618,6 +618,345 @@ fn switched_off_every_command_says_so_and_writes_nothing() {
     assert!(!v.path("Z.chart").exists());
 }
 
+// ---------- the writes ----------
+
+/// Runs `line` while another program saves `text` at `rel`, after the command validated and right
+/// before it commits its write.
+fn run_while_saving(v: &Vault, rel: &str, text: &'static str, line: &[&str]) -> Outcome {
+    let path = v.vault.path().canonicalize().unwrap().join(rel);
+    crate::commands::fs::before_rename_hook(Some(Box::new(move |target| {
+        if target == path {
+            std::fs::write(target, text).unwrap();
+        }
+    })));
+    let out = v.run(line);
+    crate::commands::fs::before_rename_hook(None);
+    let left = std::fs::read_dir(v.vault.path()).unwrap();
+    assert!(
+        !left
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".~")),
+        "no temporary file is left"
+    );
+    out
+}
+
+#[test]
+fn create_never_replaces_a_file_that_appears_while_it_validates() {
+    let v = Vault::new();
+    let line = ["chart:create", "path=R", &spec(OVER_TABLE)];
+    let o = run_while_saving(&v, "R.chart", "theirs\n", &line);
+    assert_eq!(o.code, EXIT_FAIL, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains("R.chart already exists; chart:update changes it"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(v.read("R.chart"), "theirs\n");
+}
+
+#[test]
+fn update_never_replaces_an_edit_saved_while_it_validates() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=R", &spec(OVER_TABLE)]);
+    let line = ["chart:update", "path=R", &spec(r#"{"title":"T"}"#)];
+    let o = run_while_saving(&v, "R.chart", "type: bar\n", &line);
+    assert_eq!(o.code, EXIT_FAIL, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains("R.chart changed on disk while the command ran; run it again"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(v.read("R.chart"), "type: bar\n");
+}
+
+#[test]
+fn update_says_what_a_rewrite_does_not_keep() {
+    let v = Vault::new();
+    let plain = "type: bar\nsource: \"[[Budget#^sales-q3]]\"\nx: month\ny:\n  - field: Revenue\ntitle: \"a # b\"\n";
+    v.write("P.chart", plain);
+    v.write("C.chart", &format!("# by hand\n{plain}"));
+    v.write("D.chart", &format!("{plain}---\nmore: 1\n"));
+    for (chart, warning) in [
+        ("P", None),
+        ("C", Some("warning: the comments of the file are not kept")),
+        (
+            "D",
+            Some("warning: the second YAML document of the file is not kept"),
+        ),
+    ] {
+        for flags in [&["check"][..], &[]] {
+            let path = format!("path={chart}");
+            let mut line = vec!["chart:update", &path, r#"spec={"stack":true}"#];
+            line.extend(flags);
+            let out = v.ok(&line);
+            assert_eq!(
+                out.lines().find(|l| l.starts_with("warning")),
+                warning,
+                "{chart} {flags:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_chart_or_base_above_the_read_limit_is_refused_unread() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=B", &spec(OVER_BASE)]);
+    for big in ["Big.chart", "Projects.base"] {
+        std::fs::File::create(v.path(big))
+            .unwrap()
+            .set_len(crate::code_files::max_read_bytes() + 1)
+            .unwrap();
+    }
+    for chart in ["path=Big", "path=B"] {
+        let err = v.fail(&["chart:data", chart]);
+        assert!(err.contains("too large"), "{chart}: {err}");
+    }
+}
+
+// ---------- the rules of the data ----------
+
+/// A vault with the note `T.md` whose table `^t` is `table`, and a chart over it.
+fn over(table: &str, chart: &str) -> Vault {
+    let v = Vault::new();
+    v.write("T.md", &format!("{table}\n\n^t\n"));
+    v.write("C.chart", &format!("source: \"[[T#^t]]\"\n{chart}"));
+    v
+}
+
+#[test]
+fn a_cell_with_a_lone_mark_is_never_another_number() {
+    let v = over(
+        "| m | unit\\_price | w |\n| --- | --- | --- |\n| a | 10~20 | **12** |\n| b | 2*3 | 1 |\n| c | 5* | 2 |\n| d | ~8 | 3 |",
+        "type: bar\nx: m\ny:\n  - field: w\n",
+    );
+    let raw = v.json(&["chart:data", "path=C", "format=json", "raw"]);
+    assert_eq!(
+        raw["columns"][1],
+        json!({"name": "unit_price", "type": "text"})
+    );
+    assert_eq!(
+        raw["rows"],
+        json!([
+            ["a", "10~20", 12],
+            ["b", "2*3", 1],
+            ["c", "5*", 2],
+            ["d", "~8", 3]
+        ])
+    );
+    v.ok(&[
+        "chart:update",
+        "path=C",
+        r#"spec={"y":[{"field":"unit_price"}],"columns":{"unit_price":"number"}}"#,
+    ]);
+    let out = v.ok(&["chart:data", "path=C"]);
+    assert!(
+        out.contains("warning: row 1, unit_price: \"10~20\" is not a number; left out"),
+        "{out}"
+    );
+}
+
+const REGIONS: &str = "| month | region | revenue | cost |\n| --- | --- | --- | --- |\n| Jan | north | 10 | |\n| Jan | south | 5 | 1 |\n| Feb | north | 7 | 2 |\n| Feb | south | 3 | 1 |";
+
+#[test]
+fn a_group_without_an_aggregate_shares_the_rows_of_an_x() {
+    let chart = "type: bar\nx: month\ngroup: region\nstack: true\ny:\n  - field: revenue\n";
+    let rows = |table: &str| {
+        let v = over(table, chart);
+        v.json(&["chart:data", "path=C", "format=json"])["rows"].clone()
+    };
+    assert_eq!(rows(REGIONS), json!([["Jan", 10, 5], ["Feb", 7, 3]]));
+    // the same x and the same group twice are two rows; the other group fills the first
+    assert_eq!(
+        rows(&REGIONS.replace("| Jan | south |", "| Jan | north | 4 | |\n| Jan | south |")),
+        json!([["Jan", 10, 5], ["Jan", 4, null], ["Feb", 7, 3]])
+    );
+}
+
+/// The values of one source row stay in one drawn row: a blank cell is not filled by a later row.
+#[test]
+fn a_blank_cell_of_a_group_is_not_filled_by_the_next_row() {
+    let v = over(
+        &REGIONS.replace(
+            "| Jan | south |",
+            "| Jan | north | 4 | 9 |\n| Jan | south |",
+        ),
+        "type: bar\nx: month\ngroup: region\ny:\n  - field: revenue\n  - field: cost\nlimit: 2\n",
+    );
+    assert_eq!(
+        v.json(&["chart:data", "path=C", "format=json"])["rows"],
+        json!([["Jan", 10, 5, null, 1], ["Jan", 4, null, 9, null]])
+    );
+}
+
+#[test]
+fn a_group_with_too_many_values_is_a_problem_of_the_group() {
+    let table = |n: usize| {
+        let rows: Vec<String> = (0..n).map(|i| format!("| a | k{i} | 1 |")).collect();
+        format!("| m | k | v |\n| --- | --- | --- |\n{}", rows.join("\n"))
+    };
+    let chart = "type: bar\nx: m\ngroup: k\ny:\n  - field: v\n";
+    let v = over(&table(50), chart);
+    v.ok(&["chart:data", "path=C"]);
+    let v = over(&table(51), chart);
+    let err = v.fail(&["chart:data", "path=C"]);
+    assert!(
+        err.contains("group: \"k\" has 51 values, so 51 series; a chart draws at most 50"),
+        "{err}"
+    );
+    // with other problems in the file it is listed too, and two series per value count twice
+    let v = over(
+        &table(26),
+        "type: bar\nx: m\ngroup: k\nlimit: 0\ny:\n  - field: v\n    aggregate: sum\n  - field: v\n    aggregate: max\n",
+    );
+    let err = v.fail(&["chart:data", "path=C"]);
+    assert!(
+        err.contains("limit: 0") && err.contains("group: \"k\" has 26 values, so 52 series"),
+        "{err}"
+    );
+}
+
+#[test]
+fn two_series_of_one_field_have_two_names() {
+    let v = over(
+        REGIONS,
+        "type: bar\nx: month\ny:\n  - field: revenue\n    aggregate: sum\n  - field: revenue\n    aggregate: count\n  - field: revenue\n    aggregate: sum\n",
+    );
+    let d = v.json(&["chart:data", "path=C", "format=json"]);
+    assert_eq!(
+        d["header"],
+        json!([
+            "month",
+            "revenue (sum)",
+            "revenue (count)",
+            "revenue (sum) 2"
+        ])
+    );
+    assert_eq!(
+        d["warnings"],
+        json!([
+            "two series are named \"revenue (sum)\"; the one at 3 is named \"revenue (sum) 2\""
+        ])
+    );
+    let err = v.fail(&[
+        "chart:update",
+        "path=C",
+        &spec(r#"{"sort":"-revenue"}"#),
+        "check",
+    ]);
+    assert!(
+        err.contains("sort: \"revenue\" is the field of 3 series, so it names no one order; give x or -x, or draw the field once"),
+        "{err}"
+    );
+}
+
+#[test]
+fn one_moment_written_two_ways_is_one_bucket() {
+    let v = over(
+        "| d | v |\n| --- | --- |\n| 2026-01-01 | 1 |\n| 2026-01-01 00:00 | 2 |\n| 2026-01-01 00:01 | 4 |",
+        "type: line\nx: d\ny:\n  - field: v\n    aggregate: sum\n",
+    );
+    assert_eq!(
+        v.json(&["chart:data", "path=C", "format=json"])["rows"],
+        json!([["2026-01-01", 3], ["2026-01-01T00:01:00", 4]])
+    );
+}
+
+#[test]
+fn a_generated_name_never_takes_a_written_one() {
+    let v = over(
+        "| | column 1 | b |\n| --- | --- | --- |\n| 1 | 2 | 3 |",
+        "type: bar\nx: b\ny:\n  - field: column 1\n",
+    );
+    let d = v.json(&["chart:data", "path=C", "format=json", "raw"]);
+    assert_eq!(d["header"], json!(["column 1 2", "column 1", "b"]));
+    assert_eq!(
+        v.json(&["chart:data", "path=C", "format=json"])["rows"],
+        json!([[3, 2]])
+    );
+}
+
+#[test]
+fn an_id_in_code_is_no_block() {
+    let v = Vault::new();
+    v.write(
+        "Code.md",
+        "```\nx ^t\n```\n\n%%\ny ^t\n%%\n\n- item ^Item\n",
+    );
+    let message = |id: &str| {
+        let s = OVER_TABLE.replace("Budget#^sales-q3", &format!("Code#^{id}"));
+        v.fail(&["chart:create", "path=X", &spec(&s), "check"])
+    };
+    assert!(message("t").contains("No table `^t` in Code"));
+    assert!(message("item").contains("`^item` in Code is not on a table"));
+}
+
+#[test]
+fn only_the_warnings_of_the_columns_a_chart_names_are_printed() {
+    let v = Vault::new();
+    v.write(
+        "F.base",
+        "filters:\n  and:\n    - file.inFolder(\"Projects\")\nformulas:\n  bad: nope(1)\nviews:\n  - type: table\n    name: V\n    order:\n      - status\n      - hours\n      - formula.bad\n",
+    );
+    let s = spec(r#"{"type":"bar","source":"[[F.base#V]]","x":"status","y":[{"field":"hours"}]}"#);
+    let created = v.ok(&["chart:create", "path=F", &s]);
+    assert!(!created.contains("warning"), "{created}");
+    assert!(!v.ok(&["chart:data", "path=F"]).contains("warning"));
+    assert!(v
+        .ok(&["chart:data", "path=F", "raw"])
+        .contains("warning: Projects/A.md, formula.bad: "));
+}
+
+/// A text property of a base stays text unless `columns:` says it is a number.
+#[test]
+fn a_column_type_override_reads_the_text_of_a_base() {
+    let v = Vault::new();
+    v.write(
+        "Projects/A.md",
+        "---\nstatus: open\nhours: \"1,200\"\n---\n",
+    );
+    v.write("Projects/B.md", "---\nstatus: done\nhours: \"soon\"\n---\n");
+    let s = OVER_BASE.replace("\"x\"", "\"columns\":{\"hours\":\"number\"},\"x\"");
+    let out = v.ok(&["chart:create", "path=H", &spec(&s)]);
+    assert!(
+        out.contains("warning: Projects/B.md, hours: \"soon\" is not a number; left out"),
+        "{out}"
+    );
+    assert_eq!(
+        v.json(&["chart:data", "path=H", "format=json"])["rows"],
+        json!([["open", 1205], ["done", null]])
+    );
+}
+
+#[test]
+fn a_scatter_takes_a_date_x() {
+    let v = Vault::new();
+    let s = OVER_TABLE.replace("line", "scatter");
+    v.ok(&["chart:create", "path=S", &spec(&s)]);
+    let d = v.json(&["chart:data", "path=S", "format=json"]);
+    assert_eq!(d["x"], json!({"name": "month", "type": "date"}));
+    assert_eq!(d["total"], 3);
+}
+
+#[test]
+fn text_sorts_without_regard_to_case_and_false_before_true() {
+    let xs = |cells: &str| {
+        let rows: Vec<String> = cells.split(' ').map(|c| format!("| {c} | 1 |")).collect();
+        let v = over(
+            &format!("| m | v |\n| --- | --- |\n{}", rows.join("\n")),
+            "type: bar\nx: m\nsort: x\ny:\n  - field: v\n",
+        );
+        let d = v.json(&["chart:data", "path=C", "format=json"]);
+        let rows = d["rows"].as_array().unwrap().clone();
+        json!(rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(xs("b Zoe a Bob B"), json!(["a", "B", "b", "Bob", "Zoe"]));
+    assert_eq!(xs("true false true"), json!([false, true, true]));
+}
+
 // ---------- links and the rename ----------
 
 #[test]
@@ -656,6 +995,25 @@ fn only_the_source_of_a_chart_is_a_link() {
         !tags.contains("money") && !tags.contains("tagged"),
         "{tags}"
     );
+}
+
+/// A chart saved with a byte order mark (a Windows editor) keeps its first key, its backlink and its
+/// place in a rename, which leaves the mark.
+#[test]
+fn a_chart_with_a_byte_order_mark_is_read_linked_and_renamed() {
+    let v = Vault::new();
+    v.write(
+        "T.chart",
+        "\u{feff}source: \"[[Budget#^sales-q3]]\"\ntype: bar\nx: month\ny:\n  - field: Revenue\n",
+    );
+    assert!(v
+        .ok(&["chart:data", "path=T"])
+        .contains("1 series, 3 points"));
+    assert_eq!(v.index().backlinks("Budget.md").unwrap().len(), 1);
+    rename(&v, Policy::default(), false, "Budget.md", "Plan.md");
+    assert!(v
+        .read("T.chart")
+        .starts_with("\u{feff}source: \"[[Plan#^sales-q3]]\"\ntype: bar\n"));
 }
 
 /// A hand-written chart (an unquoted source) follows a rename after an update rewrote it.

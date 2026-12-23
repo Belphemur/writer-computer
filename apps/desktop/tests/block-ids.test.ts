@@ -39,6 +39,9 @@ describe("shared block id vectors (block-id-vectors.json)", () => {
   test.each(vectors.lines.map((c) => [c.line, c] as const))("line %j", (_line, c) => {
     expect(standaloneBlockId(c.line)).toBe(c.id);
   });
+  test.each(vectors.trailing.map((c) => [c.line, c] as const))("trailing %j", (_line, c) => {
+    expect(trailingBlockId(c.line)).toBe(c.id);
+  });
   test.each(vectors.documents.map((c) => [c.name, c] as const))("%s", (_name, c) => {
     expect(tableLine(c.text, c.id)).toBe(c.table === null ? null : c.table[0]);
   });

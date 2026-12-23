@@ -11,8 +11,10 @@ use crate::cli::format::{json_pretty, render, Table};
 use crate::cli::registry::{
     cmd, p, path_param, req, reqj, suffixed, with_suffix, words, CommandSpec, ParamSpec, NO_FLAGS,
 };
-use crate::cli::{problems_message, CliError, Ctx};
-use crate::vault_ops::{self, Confined};
+use crate::cli::{plural, problems_message, write_back, CliError, Ctx};
+use crate::code_files::read_text_guarded;
+use crate::index::yaml;
+use crate::vault_ops::{self, Confined, Seen};
 use serde_json::{json, Map, Value as Json};
 
 const FEATURE: Option<&str> = Some("charts");
@@ -132,9 +134,23 @@ fn existing(ctx: &Ctx, args: &Args) -> Result<Confined, CliError> {
     Ok(c)
 }
 
-fn load(c: &Confined) -> Result<ChartFile, CliError> {
-    let text = vault_ops::read_text(&c.abs)?;
-    ChartFile::parse(&text).map_err(|e| CliError::fail(format!("{}: {e}", c.rel)))
+/// A chart's file, read with the size guard of every opened file.
+fn load(c: &Confined) -> Result<(ChartFile, String), CliError> {
+    let fail = |e: String| CliError::fail(format!("{}: {e}", c.rel));
+    let text = read_text_guarded(&c.abs).map_err(|e| fail(e.to_string()))?;
+    Ok((ChartFile::parse(&text).map_err(fail)?, text))
+}
+
+/// The line a rewrite of `text` prints when something of it is not kept.
+fn unkept_warning(text: &str) -> Option<String> {
+    let u = yaml::unkept(text);
+    let what = match (u.comments, u.documents) {
+        (false, false) => return None,
+        (true, false) => "the comments of the file are",
+        (false, true) => "the second YAML document of the file is",
+        (true, true) => "the comments and the second YAML document of the file are",
+    };
+    Some(format!("{what} not kept"))
 }
 
 /// `spec=` as a JSON object: text that is not one is a usage error.
@@ -168,7 +184,33 @@ fn with_env<T>(ctx: &Ctx, rel: &str, f: impl FnOnce(&SourceEnv<'_>) -> T) -> Res
 struct Valid {
     spec: ChartSpec,
     data: ChartData,
-    warnings: Vec<String>,
+    /// The warnings of the file.
+    of_file: Vec<String>,
+}
+
+impl Valid {
+    /// The warnings, in the order of the pipeline: the file's, the source's (only those about a
+    /// column the spec names, unless `all`; one about the whole source always) and the drawing's.
+    fn warnings(&self, all: bool) -> Vec<String> {
+        let table = &self.data.table;
+        let named = |i: usize| self.spec.names_column(&table.columns[i].name);
+        let of_source = table
+            .warnings
+            .iter()
+            .filter(|w| all || w.column.is_none_or(named))
+            .map(|w| &w.text);
+        self.of_file
+            .iter()
+            .chain(of_source)
+            .chain(&self.data.drawn.warnings)
+            .cloned()
+            .collect()
+    }
+
+    /// `warning: …` lines for a command's text: what bears on the chart as it is drawn.
+    fn warning_lines(&self) -> String {
+        warning_lines(&self.warnings(false))
+    }
 }
 
 fn validate(
@@ -180,7 +222,7 @@ fn validate(
     let Checked {
         spec,
         problems: own,
-        mut warnings,
+        warnings: of_file,
     } = file.check();
     let clean = problems.is_empty() && own.is_empty();
     let source_ok = !spec.source.is_empty() && !own.iter().any(|p| p.key == "source");
@@ -206,24 +248,16 @@ fn validate(
         (false, false) => None,
     };
     match data {
-        Some(data) if problems.is_empty() => {
-            warnings.extend(data.table.warnings.iter().cloned());
-            warnings.extend(data.drawn.warnings.iter().cloned());
-            Ok(Valid {
-                spec,
-                data,
-                warnings,
-            })
-        }
+        Some(data) if problems.is_empty() => Ok(Valid {
+            spec,
+            data,
+            of_file,
+        }),
         _ => Err(CliError::fail(format!(
             "{rel}: {}",
             problems_message(&problems.iter().map(Problem::to_string).collect::<Vec<_>>())
         ))),
     }
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// `line chart, 2 series, 12 points from [[Budget#^sales-q3]]`.
@@ -244,14 +278,17 @@ fn warning_lines(warnings: &[String]) -> String {
 pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let c = chart_path(ctx, args)?;
     let file = ChartFile::from_json(&Json::Object(spec_object(args)?)).map_err(CliError::Usage)?;
+    let exists = || {
+        Problem::new(
+            "path",
+            format!("{} already exists; chart:update changes it", c.rel),
+        )
+    };
     let mut pre = Vec::new();
     if c.abs.is_dir() {
         pre.push(Problem::new("path", format!("{} is a folder", c.rel)));
     } else if c.abs.exists() {
-        pre.push(Problem::new(
-            "path",
-            format!("{} already exists; chart:update changes it", c.rel),
-        ));
+        pre.push(exists());
     }
     let v = validate(ctx, &c.rel, &file, pre)?;
     if args.flag("check") {
@@ -259,15 +296,18 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             "OK: would create {}: {} (nothing written)\n{}",
             c.rel,
             summary(&v),
-            warning_lines(&v.warnings)
+            v.warning_lines()
         ));
     }
-    vault_ops::write_bytes_creating(&c.abs, file.to_yaml().as_bytes())?;
+    // the check again, as part of the write: the validation took time
+    if !vault_ops::create_bytes(&c.abs, file.to_yaml().as_bytes())? {
+        return Err(CliError::fail(format!("{}: {}", c.rel, exists())));
+    }
     Ok(format!(
         "Created {}: {}\n{}",
         c.rel,
         summary(&v),
-        warning_lines(&v.warnings)
+        v.warning_lines()
     ))
 }
 
@@ -279,9 +319,11 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             "spec= has no keys; give the keys to change (null removes one)".into(),
         ));
     }
-    let mut file = load(&c)?;
+    let seen = Seen::of(&c.abs)?;
+    let (mut file, text) = load(&c)?;
     file.update(&patch);
-    let v = validate(ctx, &c.rel, &file, Vec::new())?;
+    let mut v = validate(ctx, &c.rel, &file, Vec::new())?;
+    v.of_file.extend(unkept_warning(&text));
     let keys = patch.keys().cloned().collect::<Vec<_>>().join(", ");
     if args.flag("check") {
         return Ok(format!(
@@ -289,22 +331,22 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             keys,
             c.rel,
             summary(&v),
-            warning_lines(&v.warnings)
+            v.warning_lines()
         ));
     }
-    vault_ops::write_text(&c.abs, &file.to_yaml())?;
+    write_back(&c.rel, &c.abs, &file.to_yaml(), &seen)?;
     Ok(format!(
         "Updated {} in {}: {}\n{}",
         keys,
         c.rel,
         summary(&v),
-        warning_lines(&v.warnings)
+        v.warning_lines()
     ))
 }
 
 pub fn read(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError> {
     let c = existing(ctx, args)?;
-    let file = load(&c)?;
+    let (file, _) = load(&c)?;
     if args.format(spec)? == "text" {
         return Ok(format!("{}\n", json_pretty(&file.to_json())));
     }
@@ -345,14 +387,17 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
     };
     let raw = args.flag("raw");
     let c = existing(ctx, args)?;
-    let v = validate(ctx, &c.rel, &load(&c)?, Vec::new())?;
+    let v = validate(ctx, &c.rel, &load(&c)?.0, Vec::new())?;
     let (table, drawn) = (&v.data.table, &v.data.drawn);
-    let (header, rows): (Vec<String>, Vec<Vec<Json>>) = if raw {
+    let most = limit.unwrap_or(usize::MAX);
+    let (header, total, shown): (Vec<String>, usize, Vec<Vec<Json>>) = if raw {
         (
             table.columns.iter().map(|c| c.name.clone()).collect(),
+            table.rows.len(),
             table
                 .rows
                 .iter()
+                .take(most)
                 .map(|r| {
                     r.iter()
                         .map(|d| d.as_ref().map_or(Json::Null, |d| d.json()))
@@ -363,11 +408,15 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
     } else {
         (
             drawn.header(),
-            drawn.rows.iter().map(series::Drawn::row_json).collect(),
+            drawn.rows.len(),
+            drawn
+                .rows
+                .iter()
+                .take(most)
+                .map(series::Drawn::row_json)
+                .collect(),
         )
     };
-    let total = rows.len();
-    let shown: Vec<Vec<Json>> = rows.into_iter().take(limit.unwrap_or(usize::MAX)).collect();
     let columns: Vec<Json> = table
         .columns
         .iter()
@@ -384,7 +433,7 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
             "header": header,
             "rows": shown,
             "total": total,
-            "warnings": v.warnings,
+            "warnings": v.warnings(true),
         });
         if !raw {
             let d = series::drawn_json(drawn);
@@ -421,9 +470,10 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
     if printed < total {
         out.push_str(&format!("({printed} of {total} rows)\n"));
     }
-    if !v.warnings.is_empty() {
+    let warnings = v.warnings(raw);
+    if !warnings.is_empty() {
         out.push('\n');
-        out.push_str(&warning_lines(&v.warnings));
+        out.push_str(&warning_lines(&warnings));
     }
     Ok(out)
 }

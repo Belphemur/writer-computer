@@ -46,7 +46,7 @@ pub use clipboard::{Clipboard, SystemClipboard};
 pub use cmd_app::{AppLink, SocketLink};
 
 use crate::index::{Index, IndexError};
-use crate::vault_ops::{self, Confined, VaultOpError};
+use crate::vault_ops::{self, Confined, Seen, VaultOpError};
 use crate::writer_cli::Launcher;
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
@@ -97,6 +97,23 @@ pub fn problems_message(problems: &[String]) -> String {
                 .join("\n")
         ),
     }
+}
+
+/// `1 box`, `2 boxes`.
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Commits a command's rewrite of the file at `rel`, worked out from its text as `seen`: a failure
+/// when another program saved it since, whose text stays. For a file that is no note (a chart, a
+/// drawing): a note goes through `vault_ops::write_note`.
+pub fn write_back(rel: &str, abs: &Path, text: &str, seen: &Seen) -> Result<(), CliError> {
+    if vault_ops::write_bytes_if_unchanged(abs, text.as_bytes(), seen)? {
+        return Ok(());
+    }
+    Err(CliError::fail(format!(
+        "{rel} changed on disk while the command ran; run it again"
+    )))
 }
 
 /// What `writer` says when a command needs the app and none is running.

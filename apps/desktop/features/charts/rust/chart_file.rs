@@ -118,9 +118,15 @@ pub struct Series {
 }
 
 impl Series {
-    /// The series' name: its label, else its field.
-    pub fn name(&self) -> &str {
-        self.label.as_deref().unwrap_or(&self.field)
+    /// The series' name: its label, else its field, with its aggregate when another series of `all`
+    /// draws the same field (`cost (sum)`, `cost (count)`).
+    pub fn name(&self, all: &[Series]) -> String {
+        let repeated = || all.iter().filter(|s| s.field == self.field).count() > 1;
+        match (&self.label, self.aggregate) {
+            (Some(label), _) => label.clone(),
+            (None, Some(a)) if repeated() => format!("{} ({})", self.field, a.name()),
+            (None, _) => self.field.clone(),
+        }
     }
 }
 
@@ -151,6 +157,14 @@ impl ChartSpec {
             ChartType::Pie => &self.y[..self.y.len().min(1)],
             _ => &self.y,
         }
+    }
+
+    /// Does a key of the spec name the column `name`?
+    pub fn names_column(&self, name: &str) -> bool {
+        self.x == name
+            || self.group.as_deref() == Some(name)
+            || self.y.iter().any(|s| s.field == name)
+            || self.columns.iter().any(|(c, _)| c == name)
     }
 
     /// Do the series combine rows (they all have an aggregate)?
@@ -255,18 +269,13 @@ impl ChartFile {
 
     /// The file's text.
     pub fn to_yaml(&self) -> String {
-        let doc = yaml_of(&YNode::Map(self.keys.clone()));
-        let mut out = String::new();
-        // writing to a String cannot fail
-        let _ = yaml_rust2::YamlEmitter::new(&mut out).dump(&doc);
-        let body = out.strip_prefix("---\n").unwrap_or(&out);
+        let body = yaml::emit(&YNode::Map(self.keys.clone()));
         // the emitter quotes `y` for YAML 1.1 readers (a boolean there); Writer reads YAML 1.2,
         // where it is the key `y`, and the key is written as the spec shows it
-        let body = match body.strip_prefix("\"y\":") {
+        match body.strip_prefix("\"y\":") {
             Some(rest) => format!("y:{rest}"),
             None => body.replace("\n\"y\":", "\ny:"),
-        };
-        format!("{body}\n")
+        }
     }
 
     /// The file as JSON, keys in file order: what `chart:read` prints and `chart:create` takes.
@@ -577,6 +586,14 @@ impl Check {
             );
             return None;
         }
+        let of_field = fields.iter().filter(|f| **f == by).count();
+        if of_field > 1 {
+            self.problem(
+                "sort",
+                format!("\"{by}\" is the field of {of_field} series, so it names no one order; give x or -x, or draw the field once"),
+            );
+            return None;
+        }
         if spec.group.is_some() {
             self.problem("sort", "with group, a chart sorts by x only; give x or -x");
             return None;
@@ -657,28 +674,6 @@ fn node_of(v: &Json) -> YNode {
     }
 }
 
-/// A node as the YAML emitter writes it (it quotes a string that would read as something else).
-fn yaml_of(node: &YNode) -> yaml_rust2::Yaml {
-    use yaml_rust2::Yaml;
-    match node {
-        YNode::Null => Yaml::Null,
-        YNode::Bool(b) => Yaml::Boolean(*b),
-        YNode::Int(i) => Yaml::Integer(*i),
-        // `5.0` and `1e20`, which read back as floats (`{f}` would write them as whole numbers)
-        YNode::Float(f) => Yaml::Real(format!("{f:?}")),
-        YNode::Str { s, .. } | YNode::Date { raw: s, .. } | YNode::DateTime { raw: s, .. } => {
-            Yaml::String(s.clone())
-        }
-        YNode::Seq(items) => Yaml::Array(items.iter().map(yaml_of).collect()),
-        YNode::Map(pairs) => Yaml::Hash(
-            pairs
-                .iter()
-                .map(|(k, v)| (Yaml::String(k.clone()), yaml_of(v)))
-                .collect(),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,7 +702,7 @@ mod tests {
         assert_eq!(s.source, "[[Budget#^sales-q3]]");
         assert_eq!(s.x, "month");
         assert_eq!(s.y.len(), 2);
-        assert_eq!(s.y[1].name(), "Costs");
+        assert_eq!(s.y[1].name(&s.y), "Costs");
         assert_eq!(s.y[1].kind, Some(ChartType::Bar));
         assert_eq!(s.y[1].axis, Axis::Right);
         assert_eq!(s.group.as_deref(), Some("region"));

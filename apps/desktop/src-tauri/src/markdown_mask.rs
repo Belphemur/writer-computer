@@ -86,6 +86,19 @@ pub fn standalone_block_id(line: &str) -> Option<&str> {
     is_block_id(id).then_some(id)
 }
 
+/// The id that ends a line (` ^abc`, or a line that is only `^abc`): the name of a paragraph, a list
+/// item or a task. `None` for any other line. Whether the line is Markdown at all is
+/// [`line_classes`]' answer. The web's twin is `trailingBlockId`, pinned by
+/// `shared/block-id-vectors.json`.
+pub fn trailing_block_id(line: &str) -> Option<&str> {
+    let at = line.rfind('^')?;
+    let glued = line[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace());
+    (!glued).then(|| standalone_block_id(&line[at..])).flatten()
+}
+
 /// What a line of a note is to the one scanner ([`line_classes`]): enough for a reader of blocks
 /// (the tables a block id names, `md_table::named_tables`) to know where a block ends without a
 /// second copy of the Markdown rules.
@@ -917,13 +930,13 @@ fn inline_pass(
             }
             '^' => {
                 // a block id at the end of a line: ` ^abc123`
-                if prev.is_none_or(|p| p == ' ') {
-                    let le = line_end(i);
-                    let id = &chars[i + 1..le];
-                    if !id.is_empty() && id.iter().all(|c| is_block_id_char(*c)) {
-                        mask_range(masked, i..le);
-                        syntax.push(i..le);
-                        i = le;
+                if prev.is_none_or(char::is_whitespace) {
+                    let rest: String = chars[i..line_end(i)].iter().collect();
+                    if let Some(id) = standalone_block_id(&rest) {
+                        let e = i + 1 + id.len();
+                        mask_range(masked, i..e);
+                        syntax.push(i..e);
+                        i = e;
                         continue;
                     }
                 }

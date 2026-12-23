@@ -16,6 +16,7 @@ use crate::bases::document::Document;
 use crate::bases::value::Value;
 use crate::index::bases_source::run_base_view;
 use crate::index::Index;
+use crate::local_time::Zone;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -149,7 +150,7 @@ fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, S
     let abs = crate::vault_ops::confine(env.root, path)
         .map_err(|e| e.to_string())?
         .abs;
-    let text = crate::vault_ops::read_text(&abs).map_err(|e| format!("{path}: {e}"))?;
+    let text = crate::code_files::read_text_guarded(&abs).map_err(|e| format!("{path}: {e}"))?;
     let doc = Document::parse(&text).map_err(|e| format!("{path}: {e}"))?;
     // `this` is the base
     let result = run_base_view(env.index, &doc, p.sub.as_deref(), Some(path), env.clock)
@@ -166,6 +167,7 @@ fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, S
         .iter()
         .map(|w| format!("{path}: {w}"))
         .collect();
+    let zone = env.clock.zone();
     let columns: Vec<String> = result.columns.iter().map(|c| c.key.clone()).collect();
     let rows = result
         .rows
@@ -178,7 +180,7 @@ fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, S
             cells: row
                 .cells
                 .iter()
-                .map(|cell| base_cell(&cell.value, &cell.display))
+                .map(|cell| base_cell(&cell.value, &cell.display, zone))
                 .collect(),
         })
         .collect();
@@ -191,16 +193,13 @@ fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, S
 
 /// A value of the Bases engine as a cell: its type kept (a text property stays text); a list, a
 /// link or a file is its text; a failed formula is no value, with its message.
-fn base_cell(v: &Value, display: &str) -> RawCell {
+fn base_cell(v: &Value, display: &str, zone: Zone) -> RawCell {
     match v {
         Value::Null => RawCell::Empty,
         Value::Error(e) => RawCell::Invalid(e.message.clone()),
         Value::Bool(b) => RawCell::Value(Datum::Bool(*b)),
         Value::Number(n) if n.is_finite() => RawCell::Value(Datum::Number(*n)),
-        Value::Date(d) => RawCell::Value(Datum::Date {
-            ms: d.ms,
-            has_time: d.has_time,
-        }),
+        Value::Date(d) => RawCell::Value(Datum::date(d, zone)),
         Value::List(l) if l.is_empty() => RawCell::Empty,
         _ if display.trim().is_empty() => RawCell::Empty,
         _ => RawCell::Value(Datum::Text(display.to_string())),
@@ -219,7 +218,7 @@ fn read_note_table(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTa
             false => format!("No table `^{id}` in {}", p.target),
         })?;
     Ok(RawTable {
-        columns: table.header.iter().map(cell_text).collect(),
+        columns: table.header.iter().map(|c| c.text.clone()).collect(),
         rows: table
             .rows
             .iter()
@@ -228,9 +227,9 @@ fn read_note_table(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTa
                 label: format!("row {}", i + 1),
                 cells: row
                     .iter()
-                    .map(|c| match cell_text(c) {
-                        t if t.is_empty() => RawCell::Empty,
-                        t => RawCell::Text(t),
+                    .map(|c| match c.text.as_str() {
+                        "" => RawCell::Empty,
+                        t => RawCell::Text(t.to_string()),
                     })
                     .collect(),
             })
@@ -239,34 +238,20 @@ fn read_note_table(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTa
     })
 }
 
-/// Does some line of the note end with `^id` (a paragraph's or a list item's id, or an id line that
-/// names no table)? What tells "not on a table" from "no such id".
+/// Does some line of the note's text end with `^id` (a paragraph's or a list item's id, or an id
+/// line that names no table)? What tells "not on a table" from "no such id".
 fn names_a_block(root: &Path, path: &str, id: &str) -> bool {
+    use crate::markdown_mask::{line_classes, trailing_block_id, LineClass};
     let Ok(c) = crate::vault_ops::confine(root, path) else {
         return false;
     };
     let Ok(text) = crate::code_files::read_text_guarded(&c.abs) else {
         return false;
     };
-    let want = format!("^{}", id.to_lowercase());
-    text.lines().any(|l| {
-        let l = l.trim_end().to_lowercase();
-        l.strip_suffix(&want)
-            .is_some_and(|before| before.is_empty() || before.ends_with([' ', '\t']))
-    })
-}
-
-/// The text of a note table's cell as a chart reads it, a header's included: the cell's plain text
-/// (`md_table::plain_text`: links as their label, emphasis and code marks gone) with its
-/// underscores kept. `plain_text` takes an underscore for emphasis, so `unit_price` would read
-/// `unitprice` and a chart could not name the column it sees (`SPECs/charts-spec.md`, "Column
-/// names"); a chart keeps every underscore, `_emphasis_` included.
-pub fn cell_text(cell: &crate::md_table::Cell) -> String {
-    const KEEP: char = '\u{E000}';
-    if cell.source.contains(KEEP) {
-        return cell.text.clone();
-    }
-    crate::md_table::plain_text(&cell.source.replace('_', &KEEP.to_string())).replace(KEEP, "_")
+    text.split('\n')
+        .zip(line_classes(&text))
+        .filter(|(_, class)| !matches!(class, LineClass::Fence | LineClass::Opaque))
+        .any(|(line, _)| trailing_block_id(line).is_some_and(|i| i.eq_ignore_ascii_case(id)))
 }
 
 #[cfg(test)]
@@ -294,30 +279,6 @@ mod tests {
         assert_eq!(
             (p.target.as_str(), p.sub.as_deref()),
             ("Projects.base", Some("Open by month"))
-        );
-    }
-
-    #[test]
-    fn a_cell_keeps_its_underscores_and_drops_other_marks() {
-        let cell = |s: &str| crate::md_table::Cell {
-            source: s.into(),
-            text: crate::md_table::plain_text(s),
-        };
-        for (source, want) in [
-            ("unit_price", "unit_price"),
-            ("_emphasis_", "_emphasis_"),
-            ("**Revenue**", "Revenue"),
-            ("`code`", "code"),
-            ("[[my_note|Sales]]", "Sales"),
-            ("[[my_note]]", "my_note"),
-            ("a \\| b", "a | b"),
-        ] {
-            assert_eq!(cell_text(&cell(source)), want, "{source}");
-        }
-        assert_eq!(
-            cell(" unit_price").text,
-            "unitprice",
-            "the shared reader, for the record"
         );
     }
 }

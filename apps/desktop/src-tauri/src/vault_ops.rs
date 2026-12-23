@@ -408,17 +408,84 @@ pub fn write_bytes_no_follow(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpErro
         .map_err(from_app)
 }
 
-/// [`write_bytes_no_follow`] that replaces the file only while `gate`, asked right before the
-/// rename, says yes (`false` when it said no and nothing was replaced).
-pub(crate) fn write_bytes_no_follow_gated(
+/// The size and modified time a file had when it was read: how a rewrite tells that another program
+/// wrote it since. Taken before the read, so a write during the read counts too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    size: u64,
+    mtime_ms: i64,
+}
+
+impl Seen {
+    /// The file at `abs` as it is now, never through a link (`abs` is a confined path, whose links
+    /// are resolved).
+    pub fn of(abs: &Path) -> Result<Seen, VaultOpError> {
+        let m = std::fs::symlink_metadata(abs)?;
+        let mtime_ms = crate::index::ms(m.modified())
+            .ok_or_else(|| VaultOpError::Io("the file has no modified time".into()))?;
+        Ok(Seen {
+            size: m.len(),
+            mtime_ms,
+        })
+    }
+
+    /// Does the file at `abs` still have this size and modified time?
+    fn holds(&self, abs: &Path) -> bool {
+        Seen::of(abs).is_ok_and(|now| now == *self)
+    }
+}
+
+/// Replaces the file at `abs` only while it is as `seen`, asked right before the rename: `false`
+/// when another program wrote it since, whose bytes stay. A link planted at `abs` is not followed.
+pub fn write_bytes_if_unchanged(
     abs: &Path,
     bytes: &[u8],
-    gate: &dyn Fn() -> bool,
+    seen: &Seen,
 ) -> Result<bool, VaultOpError> {
     let s = abs_str(abs)?;
-    crate::commands::fs::write_bytes_impl_no_follow_gated(s, bytes, gate)
+    crate::commands::fs::write_bytes_impl_no_follow_gated(s, bytes, &|| seen.holds(abs))
         .map(|r| r.is_some())
         .map_err(from_app)
+}
+
+/// The one way to create a file that must not exist (its folder is made when missing): a temporary
+/// file is linked to `abs`, which fails when anything is there, so the file appears whole and one
+/// another program made meanwhile is never replaced. `false` when something was there.
+pub fn create_bytes(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
+    use std::io::{ErrorKind, Write};
+    create_parent(abs)?;
+    let dir = abs
+        .parent()
+        .ok_or_else(|| VaultOpError::Invalid("no parent folder".into()))?;
+    let write_new = |path: &Path| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        let written = f.write_all(bytes);
+        if written.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        written?;
+        f.sync_all().ok();
+        Ok(())
+    };
+    let tmp = dir.join(format!(".~{}", uuid::Uuid::new_v4()));
+    write_new(&tmp)?;
+    #[cfg(test)]
+    crate::commands::fs::run_before_rename(abs);
+    let linked = std::fs::hard_link(&tmp, abs);
+    let _ = std::fs::remove_file(&tmp);
+    let made = match linked {
+        // no hard links on this file system: an exclusive create, which never replaces either
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => write_new(abs),
+        other => other,
+    };
+    match made {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// [`write_bytes`] into a folder that is made first when missing.
@@ -913,12 +980,8 @@ pub(crate) fn rewrite_checked<S>(
     }
     // another program saved since the read: its text is not the one worked from, wait for its own
     // event
-    let unchanged = || {
-        std::fs::symlink_metadata(abs)
-            .ok()
-            .is_some_and(|m| m.len() == size && crate::index::ms(m.modified()) == Some(mtime_ms))
-    };
-    if !unchanged() {
+    let seen = Seen { size, mtime_ms };
+    if !seen.holds(abs) {
         if exempt {
             forget_exemption(root, rel, &out);
         }
@@ -926,7 +989,7 @@ pub(crate) fn rewrite_checked<S>(
     }
     // never through a link planted since the check, and checked again right before the rename
     // (after the temporary file is written, which is the long part)
-    match write_bytes_no_follow_gated(abs, out.as_bytes(), &unchanged) {
+    match write_bytes_if_unchanged(abs, out.as_bytes(), &seen) {
         Ok(true) => Ok(Rewrote::Wrote),
         Ok(false) => {
             if exempt {
@@ -1222,6 +1285,40 @@ mod tests {
         std::fs::write(r.join("a/n.md"), "---\nk: 1\n---\nx\n").unwrap();
         std::fs::write(r.join("a/pic.png"), "x").unwrap();
         (d, r)
+    }
+
+    #[test]
+    fn create_bytes_makes_the_folder_and_never_replaces_anything() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let abs = dir.path().join("a/b/new.txt");
+        assert!(create_bytes(&abs, b"one").unwrap());
+        assert!(!create_bytes(&abs, b"two").unwrap());
+        assert_eq!(std::fs::read(&abs).unwrap(), b"one");
+        assert!(!create_bytes(&dir.path().join("a/b"), b"x").unwrap());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("a/b/link");
+            std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+            assert!(!create_bytes(&link, b"x").unwrap(), "a dangling link");
+            assert!(!dir.path().join("gone").exists());
+            std::fs::remove_file(link).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(abs.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_written_or_removed_since_it_was_seen_is_not_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let abs = dir.path().join("f.txt");
+        std::fs::write(&abs, "one").unwrap();
+        let seen = Seen::of(&abs).unwrap();
+        assert!(write_bytes_if_unchanged(&abs, b"two!", &seen).unwrap());
+        assert!(!write_bytes_if_unchanged(&abs, b"three", &seen).unwrap());
+        assert_eq!(std::fs::read(&abs).unwrap(), b"two!");
+        let seen = Seen::of(&abs).unwrap();
+        std::fs::remove_file(&abs).unwrap();
+        assert!(!write_bytes_if_unchanged(&abs, b"three", &seen).unwrap());
+        assert!(!abs.exists());
     }
 
     #[test]
@@ -2339,11 +2436,10 @@ mod tests {
         );
     }
 
-    /// Every call of the `vault_ops` write helpers (`write_text`, `write_bytes*`) outside this file
+    /// Every call of the `vault_ops` write helpers (`write_text`, `write_bytes*`, `create_bytes`) outside this file
     /// is listed here with its reason: a new one fails this test, so it is looked at, and a note
     /// goes through [`write_note`]. It cannot see a write that does not use them: `relocate`'s
-    /// staged rewrites (phase 4, `Mechanical`), the exclusive creates of `agent/project.rs`
-    /// (`new_note_text`), the memory import (a copy, kept as it is), `dropped.rs` and the config
+    /// staged rewrites (phase 4, `Mechanical`), the memory import (a copy, kept as it is), `dropped.rs` and the config
     /// files, which are listed in the spec instead.
     #[test]
     fn no_other_code_writes_a_notes_bytes_through_vault_ops() {
@@ -2360,6 +2456,14 @@ mod tests {
             ("commands/workspace.rs", (2, "app data: window and workspace state")),
             ("managed_skills/user_dir.rs", (1, "the session bundle's plugin manifest")),
             ("git/ignore.rs", (4, "`.gitignore`, never a note")),
+            (
+                "agent/project.rs",
+                (1, "an exclusive create, stamped through `new_note_text`"),
+            ),
+            (
+                "cli/mod.rs",
+                (1, "`write_back`: a chart or a drawing, not eligible"),
+            ),
             ("agent/permission_rules.rs", (1, "a rules file, never a note")),
             ("git/mod.rs", (1, "device-local git files under .writer/git")),
             ("git/repo.rs", (1, "`.gitattributes`, never a note")),
@@ -2400,6 +2504,10 @@ mod tests {
                 (1, "a `.base` file, not a note"),
             ),
             (
+                "features/charts/rust/cli.rs",
+                (1, "a `.chart` file, not a note"),
+            ),
+            (
                 "features/excalidraw/rust/cli.rs",
                 (2, "a drawing, not eligible"),
             ),
@@ -2416,7 +2524,7 @@ mod tests {
             assert_eq!(
                 Some(*n),
                 want,
-                "{file}: {n} direct write(s) (vault_ops::write_text/write_bytes*, fs::write, write_file_impl); a note goes through write_note, anything else is listed with its reason"
+                "{file}: {n} direct write(s) (vault_ops::write_text/write_bytes*/create_bytes, fs::write, write_file_impl); a note goes through write_note, anything else is listed with its reason"
             );
         }
         for file in allowed.keys().chain(allowed_features.keys()) {
@@ -2482,6 +2590,7 @@ mod tests {
                     [
                         "vault_ops::write_text(",
                         "vault_ops::write_bytes",
+                        "vault_ops::create_bytes(",
                         "fs::write(",
                         "write_file_impl(",
                     ]

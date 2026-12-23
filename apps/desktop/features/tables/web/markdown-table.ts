@@ -10,7 +10,7 @@
 // The Rust twin is `src-tauri/src/md_table.rs` (what a chart reads from a note's table): `scanRow`,
 // `parseTable` and `plainCellText` pass the same vectors, `shared/md-table-vectors.json`.
 
-import { parseWikiLink, wikiLinkScanner } from "@/lib/wiki-links";
+import { matchWikiLinkAtStart, parseWikiLink } from "@/lib/wiki-links";
 
 export type Align = "left" | "center" | "right" | null;
 
@@ -474,18 +474,152 @@ export function setCell(t: MarkdownTable, row: number, col: number, text: string
   return out;
 }
 
-/** Cell text reduced to what a reader sees, for sorting: links, emphasis and code unwrapped. */
+/** A run of one delimiter character: a mark that may open or close emphasis (`Run` in Rust). */
+interface MarkRun {
+  /** Its characters' place in the text being built. */
+  at: number;
+  len: number;
+  mark: string;
+  opens: boolean;
+  closes: boolean;
+  /** Characters no pair used yet: an opener's go from its end, a closer's from its start. */
+  left: number;
+}
+
+const BLANK = /^\p{White_Space}$/u;
+const WORD = /^[\p{Alphabetic}\p{N}]$/u;
+
+/**
+ * CommonMark's flanking rules: a mark opens before text and closes after it, and an underscore
+ * never does either inside a word. Strikethrough is two tildes; one, or three, is text.
+ */
+function markRun(mark: string, len: number, at: number, before: string, after: string): MarkRun {
+  const punctuation = (c: string) => !WORD.test(c) && !BLANK.test(c);
+  const [blankB, blankA] = [BLANK.test(before), BLANK.test(after)];
+  const [punctB, punctA] = [punctuation(before), punctuation(after)];
+  const left = !blankA && (!punctA || blankB || punctB);
+  const right = !blankB && (!punctB || blankA || punctA);
+  const word = mark === "_";
+  const known = mark !== "~" || len === 2;
+  return {
+    at,
+    len,
+    mark,
+    opens: known && left && (!word || !right || punctB),
+    closes: known && right && (!word || !left || punctA),
+    left: len,
+  };
+}
+
+/** CommonMark's rule of three: `2**3*4` is no emphasis. */
+function pairs(opener: MarkRun, closer: MarkRun): boolean {
+  return (
+    opener.mark === "~" ||
+    !(opener.closes || closer.opens) ||
+    (opener.len + closer.len) % 3 !== 0 ||
+    (opener.len % 3 === 0 && closer.len % 3 === 0)
+  );
+}
+
+/** Empties in `out` the characters of the runs that pair up as emphasis or strikethrough. */
+function dropPairedMarks(out: string[], runs: MarkRun[]): void {
+  // the runs that may still open, one stack per mark
+  const open: Record<string, number[]> = { "*": [], _: [], "~": [] };
+  runs.forEach((closer, c) => {
+    const stack = open[closer.mark];
+    while (closer.closes && closer.left > 0) {
+      let top = stack.length - 1;
+      while (top >= 0 && !pairs(runs[stack[top]], closer)) top -= 1;
+      if (top < 0) break;
+      const o = stack[top];
+      // emphasis does not cross: what opened after this opener stays text
+      for (const s of Object.values(open)) while (s.length > 0 && s[s.length - 1] > o) s.pop();
+      const opener = runs[o];
+      const n = Math.min(opener.left, closer.left);
+      const from = opener.at + opener.left - n;
+      out.fill("", from, from + n);
+      const start = closer.at + closer.len - closer.left;
+      out.fill("", start, start + n);
+      opener.left -= n;
+      closer.left -= n;
+      if (opener.left === 0) stack.pop();
+    }
+    if (closer.opens && closer.left > 0) stack.push(c);
+  });
+}
+
+/** The code span at the start of `rest` (a backtick), or its run of backticks when none closes. */
+function codeSpan(rest: string): { code: string; len: number } {
+  const ticks = (from: number) => /^`*/.exec(rest.slice(from))![0].length;
+  const n = ticks(0);
+  for (let p = rest.indexOf("`", n); p !== -1;) {
+    const run = ticks(p);
+    // `\|` in code is a pipe: the table reads it first
+    if (run === n) return { code: rest.slice(n, p).replace(/\\\|/g, "|").trim(), len: p + n };
+    p = rest.indexOf("`", p + run);
+  }
+  return { code: rest.slice(0, n), len: n };
+}
+
+/**
+ * Cell text reduced to what a reader sees, for sorting: links show their label, emphasis,
+ * strikethrough and code marks go, `<br>` is a space, an escaped punctuation character is that
+ * character. Only marks that pair go (`2*3`, `10~20`, `5*` and `snake_case` are text), and what
+ * code holds is as written. The Rust twin is `md_table::plain_text`.
+ */
 export function plainCellText(cell: string): string {
-  return cell
-    .replace(
-      wikiLinkScanner(),
-      (_m, _embed: string, inner: string) => parseWikiLink(inner).displayText,
-    )
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/<br\s*\/?>/gi, " ")
-    .replace(/[*_~`]/g, "")
-    .replace(/\\([|\\])/g, "$1")
-    .trim();
+  const out: string[] = [];
+  const runs: MarkRun[] = [];
+  const put = (text: string) => {
+    for (const c of text) out.push(c);
+  };
+  let i = 0;
+  while (i < cell.length) {
+    const rest = cell.slice(i);
+    const escaped = /^\\([!-/:-@[-`{-~])/.exec(rest);
+    if (escaped) {
+      out.push(escaped[1]);
+      i += 2;
+      continue;
+    }
+    if (rest[0] === "`") {
+      const span = codeSpan(rest);
+      put(span.code);
+      i += span.len;
+      continue;
+    }
+    const marks = /^(?:\*+|_+|~+)/.exec(rest)?.[0];
+    if (marks) {
+      const before = Array.from(cell.slice(Math.max(0, i - 2), i)).pop() ?? " ";
+      const after = Array.from(rest.slice(marks.length, marks.length + 2))[0] ?? " ";
+      runs.push(markRun(marks[0], marks.length, out.length, before, after));
+      put(marks);
+      i += marks.length;
+      continue;
+    }
+    const wiki = matchWikiLinkAtStart(rest);
+    if (wiki) {
+      put(parseWikiLink(wiki.inner).displayText);
+      i += wiki.raw.length;
+      continue;
+    }
+    const link = /^!?\[([^\]]*)\]\([^)]*\)/.exec(rest);
+    if (link) {
+      put(plainCellText(link[1]));
+      i += link[0].length;
+      continue;
+    }
+    const lineBreak = /^<br\s*\/?>/i.exec(rest);
+    if (lineBreak) {
+      out.push(" ");
+      i += lineBreak[0].length;
+      continue;
+    }
+    out.push(rest[0]);
+    i += 1;
+  }
+  dropPairedMarks(out, runs);
+  return out.join("").trim();
 }
 
 function numericValue(text: string): number | null {

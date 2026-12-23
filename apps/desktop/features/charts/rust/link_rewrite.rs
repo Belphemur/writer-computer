@@ -88,8 +88,9 @@ struct Found {
 
 /// The value of the top-level `source:` line, when it is written on that line.
 fn find_source(text: &str) -> Option<Found> {
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
+    let body = crate::index::frontmatter::strip_bom(text);
+    let mut offset = text.len() - body.len();
+    for line in body.split_inclusive('\n') {
         let at = offset;
         offset += line.len();
         let body = line.trim_end_matches(['\n', '\r']);

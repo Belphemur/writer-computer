@@ -7,7 +7,7 @@
 //! (`shared/md-table-vectors.json`), so what the editor draws as a cell is what a chart reads.
 //!
 //! A cell keeps its source text (trimmed, `\|` escapes intact, inline formatting as written) and a
-//! plain-text form (links and emphasis unwrapped, `\|` a pipe). Only an unescaped pipe splits
+//! plain-text form (links and paired emphasis unwrapped, `\|` a pipe). Only an unescaped pipe splits
 //! cells, also inside inline code or a wiki link (the GFM rule). Leading and trailing pipes are
 //! optional. Rows are padded with empty cells to the widest row, as the editor does; a longer row
 //! widens the table instead of being cut (a behaviour GFM does not have, reported in
@@ -213,17 +213,17 @@ pub fn parse_table(lines: &[&str]) -> Option<Table> {
 
 fn wiki_link() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"!?\[\[([^\]\n]+?)\]\]").unwrap())
+    RE.get_or_init(|| Regex::new(r"^!?\[\[([^\]\n]+?)\]\]").unwrap())
 }
 
 fn md_link() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").unwrap())
+    RE.get_or_init(|| Regex::new(r"^!?\[([^\]]*)\]\([^)]*\)").unwrap())
 }
 
 fn line_break() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)<br\s*/?>").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)^<br\s*/?>").unwrap())
 }
 
 /// What a wiki link shows (`parseWikiLink(...).displayText` of the web): the alias, else the target
@@ -255,26 +255,171 @@ fn wiki_display(inner: &str) -> String {
     }
 }
 
-/// A cell's source reduced to what a reader sees: links show their label, emphasis, strike and
-/// code marks go, `<br>` is a space, `\|` is a pipe (`plainCellText` of the web).
-pub fn plain_text(source: &str) -> String {
-    let s = wiki_link().replace_all(source, |c: &regex_lite::Captures| wiki_display(&c[1]));
-    let s = md_link().replace_all(&s, "$1");
-    let s = line_break().replace_all(&s, " ");
-    let s: String = s
-        .chars()
-        .filter(|c| !matches!(c, '*' | '_' | '~' | '`'))
-        .collect();
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && matches!(chars.peek(), Some('|' | '\\')) {
-            out.push(chars.next().unwrap());
-        } else {
-            out.push(c);
+/// A run of one delimiter character in a cell: a mark that may open or close emphasis.
+struct Run {
+    /// Its characters' place in the text being built.
+    at: usize,
+    len: usize,
+    mark: char,
+    opens: bool,
+    closes: bool,
+    /// Its characters not used by a pair yet. An opener's are used from its end, a closer's from
+    /// its start.
+    left: usize,
+}
+
+/// Is `c` neither a letter, a digit nor a blank (what CommonMark's flanking rule calls punctuation)?
+fn is_mark_punctuation(c: char) -> bool {
+    !c.is_alphanumeric() && !c.is_whitespace()
+}
+
+impl Run {
+    /// The run of `mark` between `before` and `after`, with CommonMark's flanking rules: a mark
+    /// opens before text and closes after it, and an underscore never does either inside a word.
+    fn of(mark: char, len: usize, at: usize, before: char, after: char) -> Run {
+        let (blank_b, blank_a) = (before.is_whitespace(), after.is_whitespace());
+        let (punct_b, punct_a) = (is_mark_punctuation(before), is_mark_punctuation(after));
+        let left = !blank_a && (!punct_a || blank_b || punct_b);
+        let right = !blank_b && (!punct_b || blank_a || punct_a);
+        let word = mark == '_';
+        // strikethrough is two tildes; one, or three, is text (as the editor draws it)
+        let known = mark != '~' || len == 2;
+        Run {
+            at,
+            len,
+            mark,
+            opens: known && left && (!word || !right || punct_b),
+            closes: known && right && (!word || !left || punct_a),
+            left: len,
         }
     }
-    out.trim().to_string()
+
+    /// CommonMark's rule of three: `2**3*4` is no emphasis.
+    fn pairs_with(&self, closer: &Run) -> bool {
+        self.mark == '~'
+            || !(self.closes || closer.opens)
+            || !(self.len + closer.len).is_multiple_of(3)
+            || (self.len.is_multiple_of(3) && closer.len.is_multiple_of(3))
+    }
+}
+
+/// Clears from `out` the characters of the runs that pair up as emphasis or strikethrough.
+fn drop_paired_marks(out: &mut [Option<char>], runs: &mut [Run]) {
+    // the runs that may still open, one stack per mark
+    let mut open: [Vec<usize>; 3] = Default::default();
+    let stack = |mark: char| match mark {
+        '*' => 0,
+        '_' => 1,
+        _ => 2,
+    };
+    for c in 0..runs.len() {
+        let of = stack(runs[c].mark);
+        while runs[c].closes && runs[c].left > 0 {
+            let Some(found) = open[of].iter().rposition(|&o| runs[o].pairs_with(&runs[c])) else {
+                break;
+            };
+            let o = open[of][found];
+            // emphasis does not cross: what opened after this opener stays text
+            for s in &mut open {
+                while s.last().is_some_and(|&later| later > o) {
+                    s.pop();
+                }
+            }
+            let n = runs[o].left.min(runs[c].left);
+            let from = runs[o].at + runs[o].left - n;
+            out[from..from + n].fill(None);
+            let from = runs[c].at + runs[c].len - runs[c].left;
+            out[from..from + n].fill(None);
+            runs[o].left -= n;
+            runs[c].left -= n;
+            if runs[o].left == 0 {
+                open[of].pop();
+            }
+        }
+        if runs[c].opens && runs[c].left > 0 {
+            open[of].push(c);
+        }
+    }
+}
+
+/// A cell's source reduced to what a reader sees (`plainCellText` of the web): links show their
+/// label, emphasis, strikethrough and code marks go, `<br>` is a space, an escaped punctuation
+/// character is that character. Only marks that pair go (`2*3`, `10~20`, `5*` and `snake_case` are
+/// text), and what code holds is as written.
+pub fn plain_text(source: &str) -> String {
+    let mut out: Vec<Option<char>> = Vec::with_capacity(source.len());
+    let mut runs: Vec<Run> = Vec::new();
+    let mut i = 0;
+    while let Some(c) = source[i..].chars().next() {
+        let rest = &source[i..];
+        let put = |out: &mut Vec<Option<char>>, s: &str| out.extend(s.chars().map(Some));
+        match c {
+            '\\' => {
+                let next = rest[1..].chars().next();
+                let escaped = next.filter(char::is_ascii_punctuation);
+                out.push(Some(escaped.unwrap_or('\\')));
+                i += 1 + usize::from(escaped.is_some());
+                continue;
+            }
+            '`' => {
+                let (code, len) = code_span(rest);
+                put(&mut out, &code);
+                i += len;
+                continue;
+            }
+            '*' | '_' | '~' => {
+                let len = rest.chars().take_while(|x| *x == c).count();
+                let before = source[..i].chars().next_back().unwrap_or(' ');
+                let after = rest[len..].chars().next().unwrap_or(' ');
+                runs.push(Run::of(c, len, out.len(), before, after));
+                put(&mut out, &rest[..len]);
+                i += len;
+                continue;
+            }
+            '[' | '!' => {
+                if let Some(m) = wiki_link().captures(rest) {
+                    put(&mut out, &wiki_display(&m[1]));
+                    i += m[0].len();
+                    continue;
+                }
+                if let Some(m) = md_link().captures(rest) {
+                    put(&mut out, &plain_text(&m[1]));
+                    i += m[0].len();
+                    continue;
+                }
+            }
+            '<' => {
+                if let Some(m) = line_break().find(rest) {
+                    out.push(Some(' '));
+                    i += m.end();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(Some(c));
+        i += c.len_utf8();
+    }
+    drop_paired_marks(&mut out, &mut runs);
+    let text: String = out.into_iter().flatten().collect();
+    text.trim().to_string()
+}
+
+/// The code span at the start of `rest` (a backtick) as its text and its length, or the run of
+/// backticks itself when nothing closes it. `\|` in code is a pipe: the table reads it first.
+fn code_span(rest: &str) -> (String, usize) {
+    let ticks = |s: &str| s.bytes().take_while(|b| *b == b'`').count();
+    let n = ticks(rest);
+    let mut at = n;
+    while let Some(p) = rest[at..].find('`') {
+        let run = ticks(&rest[at + p..]);
+        if run == n {
+            let code = rest[n..at + p].replace("\\|", "|");
+            return (code.trim().to_string(), at + p + n);
+        }
+        at += p + run;
+    }
+    (rest[..n].to_string(), n)
 }
 
 /// A table of a note that a block id names. Lines are 1-based lines of the file, `start_line` the
@@ -297,7 +442,7 @@ pub struct NamedTable {
 /// block id costs one pass over its lines and no Markdown scan.
 pub fn named_tables(text: &str) -> Vec<NamedTable> {
     use crate::markdown_mask::{line_classes, standalone_block_id, LineClass};
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = crate::index::frontmatter::strip_bom(text);
     let lines: Vec<&str> = text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -365,7 +510,7 @@ pub fn table_by_block_id(text: &str, id: &str) -> Option<Table> {
     let named = named_tables(text)
         .into_iter()
         .find(|t| t.id.eq_ignore_ascii_case(id))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = crate::index::frontmatter::strip_bom(text);
     let lines: Vec<&str> = text
         .split('\n')
         .skip(named.start_line as usize - 1)
@@ -517,6 +662,7 @@ mod tests {
     #[derive(Deserialize)]
     struct BlockIdVectors {
         lines: Vec<IdLine>,
+        trailing: Vec<IdLine>,
         documents: Vec<IdDocument>,
     }
     #[derive(Deserialize)]
@@ -544,6 +690,15 @@ mod tests {
         for case in v.lines {
             assert_eq!(
                 crate::markdown_mask::standalone_block_id(&case.line),
+                case.id.as_deref(),
+                "{:?}",
+                case.line
+            );
+        }
+        assert!(v.trailing.len() >= 10);
+        for case in v.trailing {
+            assert_eq!(
+                crate::markdown_mask::trailing_block_id(&case.line),
                 case.id.as_deref(),
                 "{:?}",
                 case.line

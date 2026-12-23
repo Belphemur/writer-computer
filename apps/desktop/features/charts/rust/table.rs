@@ -6,6 +6,7 @@
 //! Tauri-free.
 
 use crate::bases::datetime;
+use crate::bases::value::{cmp_str, format_number, DateValue, Value};
 use crate::local_time::Zone;
 use serde_json::{json, Value as Json};
 
@@ -41,17 +42,47 @@ words!(
     ColumnType { Number "number", Date "date", Text "text", Boolean "boolean" }
 );
 
-/// One value of a cell. A date is local wall-clock milliseconds (the Bases engine's model), with
-/// whether it has a time.
+/// One value of a cell.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Datum {
     Number(f64),
-    Date { ms: i64, has_time: bool },
+    /// Local wall-clock milliseconds (the Bases engine's model), whether it has a time, and
+    /// whether it is the later of the two instants an hour repeated by a clock change has (only a
+    /// value written with an offset can say so).
+    Date {
+        ms: i64,
+        has_time: bool,
+        later: bool,
+    },
     Text(String),
     Bool(bool),
 }
 
+/// What two values share when they are one value of an axis or a group: a moment whatever way it
+/// was written (`2026-01-01`, `2026-01-01 00:00`), else the text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Key {
+    Moment(i64, bool),
+    Text(String),
+}
+
 impl Datum {
+    /// A date of the Bases engine, in the zone it was read with.
+    pub fn date(d: &DateValue, zone: Zone) -> Datum {
+        Datum::Date {
+            ms: d.ms,
+            has_time: d.has_time,
+            later: d.utc_ms.is_some_and(|u| u != zone.utc_of_local_ms(d.ms)),
+        }
+    }
+
+    pub fn key(&self) -> Key {
+        match self {
+            Datum::Date { ms, later, .. } => Key::Moment(*ms, *later),
+            other => Key::Text(other.text()),
+        }
+    }
+
     pub fn kind(&self) -> ColumnType {
         match self {
             Datum::Number(_) => ColumnType::Number,
@@ -61,11 +92,11 @@ impl Datum {
         }
     }
 
-    /// The value as text: what a label shows and what grouping compares.
+    /// The value as text: what a label shows.
     pub fn text(&self) -> String {
         match self {
-            Datum::Number(n) => number_text(*n),
-            Datum::Date { ms, has_time } => datetime::iso_string(*ms, *has_time),
+            Datum::Number(n) => format_number(*n),
+            Datum::Date { ms, has_time, .. } => datetime::iso_string(*ms, *has_time),
             Datum::Text(s) => s.clone(),
             Datum::Bool(b) => b.to_string(),
         }
@@ -79,38 +110,30 @@ impl Datum {
         }
     }
 
-    /// The order of `sort`: numbers and dates by value, text without regard to case (then by
-    /// bytes), `false` before `true`; values of different types by type.
+    /// The order of `sort`: numbers and dates by value, text in the order of the Bases engine,
+    /// `false` before `true`; values of different types by type.
     pub fn compare(&self, other: &Datum) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         match (self, other) {
             (Datum::Number(a), Datum::Number(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-            (Datum::Date { ms: a, .. }, Datum::Date { ms: b, .. }) => a.cmp(b),
+            (
+                Datum::Date {
+                    ms: a, later: la, ..
+                },
+                Datum::Date {
+                    ms: b, later: lb, ..
+                },
+            ) => (a, la).cmp(&(b, lb)),
             (Datum::Bool(a), Datum::Bool(b)) => a.cmp(b),
-            (Datum::Text(a), Datum::Text(b)) => a
-                .to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b)),
+            (Datum::Text(a), Datum::Text(b)) => cmp_str(a, b),
             (a, b) => (a.kind() as u8).cmp(&(b.kind() as u8)),
         }
     }
 }
 
-/// A whole number prints without a fraction.
-fn number_text(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 9.0e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
-}
-
+/// A number as JSON, written as its text is (a whole number without a fraction).
 pub fn number_json(n: f64) -> Json {
-    if n.fract() == 0.0 && n.abs() < 9.0e15 {
-        json!(n as i64)
-    } else {
-        json!(n)
-    }
+    serde_json::from_str(&format_number(n)).unwrap_or(Json::Null)
 }
 
 /// A cell as a source read it, before typing.
@@ -141,6 +164,13 @@ pub struct RawTable {
     pub warnings: Vec<String>,
 }
 
+/// What a source's table has to say, and the column it is about (`None`: the whole source).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Warning {
+    pub column: Option<usize>,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
     pub name: String,
@@ -152,7 +182,7 @@ pub struct Column {
 pub struct Table {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Option<Datum>>>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Warning>,
 }
 
 impl Table {
@@ -188,8 +218,18 @@ const WARNINGS_PER_COLUMN: usize = 5;
 /// empty cell decides nothing). A value that does not fit its column's type is a warning and no
 /// value, never a guess. `zone` places a date written with an offset on the local clock.
 pub fn type_table(raw: RawTable, overrides: &[(String, ColumnType)], zone: Zone) -> Table {
-    let mut warnings = raw.warnings;
-    let names = column_names(&raw.columns, &mut warnings);
+    let mut warnings: Vec<Warning> = raw
+        .warnings
+        .into_iter()
+        .map(|text| Warning { column: None, text })
+        .collect();
+    let mut warn = |column: usize, text: String| {
+        warnings.push(Warning {
+            column: Some(column),
+            text,
+        });
+    };
+    let names = column_names(&raw.columns, &mut warn);
     let mut columns = Vec::with_capacity(names.len());
     for (i, name) in names.into_iter().enumerate() {
         let ty = overrides
@@ -222,13 +262,15 @@ pub fn type_table(raw: RawTable, overrides: &[(String, ColumnType)], zone: Zone)
                 .collect()
         })
         .collect();
-    for ((count, listed), col) in misfits.into_iter().zip(&columns) {
+    for (i, ((count, listed), col)) in misfits.into_iter().zip(&columns).enumerate() {
         let shown = listed.len();
-        warnings.extend(listed);
+        for text in listed {
+            warn(i, text);
+        }
         if count > shown {
             let more = count - shown;
             let values = if more == 1 { "value" } else { "values" };
-            warnings.push(format!("{}: {more} more {values} left out", col.name));
+            warn(i, format!("{}: {more} more {values} left out", col.name));
         }
     }
     Table {
@@ -239,33 +281,62 @@ pub fn type_table(raw: RawTable, overrides: &[(String, ColumnType)], zone: Zone)
 }
 
 /// Final column names: an empty one is `column <n>` (its position), a repeated one gets a number
-/// (`cost`, `cost 2`); each rename is a warning.
-fn column_names(raw: &[String], warnings: &mut Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(raw.len());
-    for (i, name) in raw.iter().enumerate() {
-        let mut name = name.trim().to_string();
-        if name.is_empty() {
-            name = format!("column {}", i + 1);
-            warnings.push(format!(
-                "column {} has no name; it is named \"{name}\"",
-                i + 1
-            ));
-        }
-        if out.contains(&name) {
-            let base = name.clone();
-            let mut n = 2;
-            while out.contains(&format!("{base} {n}")) || raw.contains(&format!("{base} {n}")) {
-                n += 1;
+/// (`cost`, `cost 2`), and neither takes a name the source wrote; each rename is a warning.
+fn column_names(raw: &[String], warn: &mut dyn FnMut(usize, String)) -> Vec<String> {
+    let written: Vec<&str> = raw.iter().map(|n| n.trim()).collect();
+    let named: Vec<String> = written
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            if !name.is_empty() {
+                return name.to_string();
             }
-            name = format!("{base} {n}");
-            warnings.push(format!(
-                "two columns are named \"{base}\"; the one at {} is named \"{name}\"",
-                i + 1
-            ));
+            let mut name = format!("column {}", i + 1);
+            if written.contains(&name.as_str()) {
+                name = numbered(&name, &|n| written.contains(&n));
+            }
+            warn(
+                i,
+                format!("column {} has no name; it is named \"{name}\"", i + 1),
+            );
+            name
+        })
+        .collect();
+    unique_names(named, "columns", warn)
+}
+
+/// `names` with a number after each one that repeats an earlier one (`cost`, `cost 2`), never a
+/// name another has; each rename is a warning about `what` with its place.
+pub fn unique_names(
+    names: Vec<String>,
+    what: &str,
+    warn: &mut dyn FnMut(usize, String),
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for (i, base) in names.iter().enumerate() {
+        if !out.contains(base) {
+            out.push(base.clone());
+            continue;
         }
+        let name = numbered(base, &|n| out.iter().chain(&names).any(|taken| taken == n));
+        warn(
+            i,
+            format!(
+                "two {what} are named \"{base}\"; the one at {} is named \"{name}\"",
+                i + 1
+            ),
+        );
         out.push(name);
     }
     out
+}
+
+/// `base 2`, or the first number after it that is not `taken`.
+fn numbered(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|name| !taken(name))
+        .expect("the numbers do not end")
 }
 
 /// The type all the values of a column agree on, else `text`.
@@ -310,9 +381,7 @@ fn convert(cell: &RawCell, ty: ColumnType, zone: Zone) -> Result<Option<Datum>, 
     let parsed = match ty {
         ColumnType::Text => Some(Datum::Text(text.clone())),
         ColumnType::Number => parse_number(&text).map(Datum::Number),
-        ColumnType::Date => {
-            parse_date(&text, zone).map(|(ms, has_time)| Datum::Date { ms, has_time })
-        }
+        ColumnType::Date => parse_date(&text, zone),
         ColumnType::Boolean => parse_bool(&text).map(Datum::Bool),
     };
     parsed
@@ -376,8 +445,11 @@ pub fn parse_number(s: &str) -> Option<f64> {
 }
 
 /// `YYYY-MM-DD` with an optional time (the Bases engine's grammar), on the local clock.
-pub fn parse_date(s: &str, zone: Zone) -> Option<(i64, bool)> {
-    datetime::parse_date(s, zone)
+pub fn parse_date(s: &str, zone: Zone) -> Option<Datum> {
+    match Value::placed(datetime::place_date(s, zone)?) {
+        Value::Date(d) => Some(Datum::date(&d, zone)),
+        _ => None,
+    }
 }
 
 /// `true` or `false`, in any case.
@@ -394,6 +466,10 @@ mod tests {
     use super::*;
 
     const UTC: Zone = Zone::Fixed(0);
+
+    fn texts(t: &Table) -> Vec<&str> {
+        t.warnings.iter().map(|w| w.text.as_str()).collect()
+    }
 
     fn text_row(label: &str, cells: &[&str]) -> RawRow {
         RawRow {
@@ -506,7 +582,7 @@ mod tests {
             t.rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
             [Some(Datum::Number(10.0)), None, Some(Datum::Number(12.0))]
         );
-        assert_eq!(t.warnings, ["row 2, v: \"n/a\" is not a number; left out"]);
+        assert_eq!(texts(&t), ["row 2, v: \"n/a\" is not a number; left out"]);
         // without the override the column is text: one value is not a number
         let t = type_table(raw(&["v"], &[&["10"], &["n/a"]]), &[], UTC);
         assert_eq!(t.columns[0].ty, ColumnType::Text);
@@ -518,7 +594,7 @@ mod tests {
         let rows: Vec<&[&str]> = rows.iter().map(|r| r.as_slice()).collect();
         let t = type_table(raw(&["v"], &rows), &[("v".into(), ColumnType::Number)], UTC);
         assert_eq!(t.warnings.len(), WARNINGS_PER_COLUMN + 1);
-        assert_eq!(t.warnings.last().unwrap(), "v: 4 more values left out");
+        assert_eq!(t.warnings.last().unwrap().text, "v: 4 more values left out");
     }
 
     #[test]
@@ -542,8 +618,8 @@ mod tests {
         );
         assert_eq!(t.columns[0].ty, ColumnType::Number);
         assert_eq!(t.warnings.len(), WARNINGS_PER_COLUMN + 1);
-        assert_eq!(t.warnings[0], "N1.md, f: division by zero; left out");
-        assert_eq!(t.warnings[5], "f: 1 more value left out");
+        assert_eq!(t.warnings[0].text, "N1.md, f: division by zero; left out");
+        assert_eq!(t.warnings[5].text, "f: 1 more value left out");
     }
 
     #[test]
@@ -557,6 +633,52 @@ mod tests {
         assert_eq!(names, ["cost", "column 2", "cost 2", "cost 3"]);
         assert_eq!(t.warnings.len(), 3, "{:?}", t.warnings);
         assert_eq!(t.names(), "cost, column 2, cost 2, cost 3");
+    }
+
+    #[test]
+    fn a_warning_names_the_column_it_is_about() {
+        let t = type_table(
+            RawTable {
+                warnings: vec!["the source".into()],
+                ..raw(&["a", "", "v"], &[&["1", "2", "x"]])
+            },
+            &[("v".into(), ColumnType::Number)],
+            UTC,
+        );
+        let columns: Vec<Option<usize>> = t.warnings.iter().map(|w| w.column).collect();
+        assert_eq!(columns, [None, Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn numbers_and_text_follow_the_bases_engine() {
+        assert_eq!(Datum::Number(5e15).text(), "5000000000000000");
+        for (n, want) in [(12.0, "12"), (-0.5, "-0.5"), (1e15, "1000000000000000")] {
+            assert_eq!(number_json(n).to_string(), want);
+            assert_eq!(Datum::Number(n).text(), want);
+        }
+        let mut words: Vec<Datum> = ["b", "Zoe", "a", "B"]
+            .map(|s| Datum::Text(s.into()))
+            .to_vec();
+        words.sort_by(Datum::compare);
+        let words: Vec<String> = words.iter().map(Datum::text).collect();
+        assert_eq!(words, ["a", "B", "b", "Zoe"]);
+        assert!(Datum::Bool(false).compare(&Datum::Bool(true)).is_lt());
+    }
+
+    /// Paris repeats 02:00 to 03:00 on 2026-10-25: 00:30Z and 01:30Z both read 02:30 there.
+    #[test]
+    fn the_two_instants_of_a_repeated_hour_are_two_moments_and_two_spellings_are_one() {
+        let paris = crate::local_time::fixtures::PARIS;
+        let at = |s: &str| parse_date(s, paris).unwrap();
+        let (first, second) = (at("2026-10-25T00:30:00Z"), at("2026-10-25T01:30:00Z"));
+        assert_eq!(first.text(), second.text());
+        assert_ne!(first.key(), second.key());
+        assert!(first.compare(&second).is_lt());
+        assert_eq!(at("2026-10-25 02:30").key(), first.key());
+        assert_eq!(at("2026-10-25T03:30:00+02:00").key(), second.key());
+        assert_eq!(at("2026-01-01").key(), at("2026-01-01 00:00").key());
+        // a time the spring change skips is still its own moment
+        assert_ne!(at("2026-03-29 02:30").key(), at("2026-03-29 03:30").key());
     }
 
     #[test]

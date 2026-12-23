@@ -294,6 +294,39 @@ fn create_keeps_ids_binds_arrows_and_reads_back() {
     assert!(md::elements(&v.scene("Diagrams/Arch.excalidraw")).is_empty());
 }
 
+/// Another program saves the drawing right before a command commits: its bytes stay.
+#[test]
+fn a_drawing_saved_by_another_program_during_a_command_is_never_replaced() {
+    let v = Vaults::new();
+    let run = |rel: &str, line: &[&str]| {
+        let path = v.vault.path().canonicalize().unwrap().join(rel);
+        crate::commands::fs::before_rename_hook(Some(Box::new(move |target| {
+            if target == path {
+                std::fs::write(target, "theirs").unwrap();
+            }
+        })));
+        let err = v.fail(line);
+        crate::commands::fs::before_rename_hook(None);
+        assert_eq!(std::fs::read_to_string(v.path(rel)).unwrap(), "theirs");
+        err
+    };
+    let spec = spec_arg(&two_boxes());
+    let err = run("New.excalidraw", &["excalidraw:create", "path=New", &spec]);
+    assert!(err.contains("New.excalidraw already exists"), "{err}");
+    for command in ["excalidraw:add", "excalidraw:update"] {
+        v.ok(&["excalidraw:create", "path=Old", "overwrite", &spec]);
+        let change = match command {
+            "excalidraw:add" => spec_arg(&json!({"nodes": [{"id": "n9", "text": "Nine"}]})),
+            _ => spec_arg(&json!({"nodes": [{"id": "api", "text": "Renamed"}]})),
+        };
+        let err = run("Old.excalidraw", &[command, "path=Old.excalidraw", &change]);
+        assert!(
+            err.contains("Old.excalidraw changed on disk while the command ran; run it again"),
+            "{command}: {err}"
+        );
+    }
+}
+
 #[test]
 fn boxes_without_a_position_never_overlap_and_a_given_one_stays() {
     let v = Vaults::new();

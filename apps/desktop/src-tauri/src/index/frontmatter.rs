@@ -61,10 +61,15 @@ pub fn split(content: &str) -> Split<'_> {
     none
 }
 
+/// `text` without the byte order mark some editors write first.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// `content` opens a `---` block it never closes: [`split`] reads none, but the text is not a
 /// plain body either (a caller that rewrites front matter must leave it as it is).
 pub fn is_unterminated(content: &str) -> bool {
-    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let text = strip_bom(content);
     let first = text.split('\n').next().unwrap_or("");
     is_fence(first, false) && split(content).fm.is_none()
 }

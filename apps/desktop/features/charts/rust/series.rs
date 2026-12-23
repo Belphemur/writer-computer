@@ -4,9 +4,9 @@
 
 use super::chart_file::{Aggregate, Axis, ChartSpec, ChartType, Problem, SortBy};
 use super::source::{self, SourceEnv, SourceKind};
-use super::table::{Column, ColumnType, Datum, Table};
+use super::table::{unique_names, Column, ColumnType, Datum, Key, Table};
 use serde_json::{json, Value as Json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One series as drawn: a `y` entry, split by a `group` value when there is one.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +78,10 @@ pub fn chart_data(env: &SourceEnv<'_>, spec: &ChartSpec) -> Result<ChartData, Ve
     })
 }
 
+/// The most series a chart draws. ECharts' palette repeats after nine colours and a legend of more
+/// than a few dozen names is not read; it also bounds the drawn table (rows times series).
+pub const MAX_SERIES: usize = 50;
+
 /// Every key of the spec that names a column the source does not have, or one of the wrong type. A
 /// column with no value at all has no wrong type: a source with no rows (yet) is a chart with no
 /// data, not a broken one.
@@ -131,10 +135,35 @@ pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
             Some(_) => {}
         }
     }
-    if let Some(g) = &spec.group {
-        if column(g).is_none() {
-            out.push(Problem::new("group", missing(g)));
+    let series = spec.drawn().len();
+    match spec.group.as_deref().map(|g| (g, column(g))) {
+        Some((g, None)) => out.push(Problem::new("group", missing(g))),
+        Some((g, Some((gi, _)))) => {
+            // counted before anything is drawn: the drawn table is rows times series
+            let xi = table.column(&spec.x);
+            let drawn = table
+                .rows
+                .iter()
+                .filter(|r| xi.is_none_or(|x| r[x].is_some()));
+            let values = drawn
+                .map(|r| group_key(r, gi))
+                .collect::<HashSet<_>>()
+                .len();
+            if values * series > MAX_SERIES {
+                out.push(Problem::new(
+                    "group",
+                    format!(
+                        "\"{g}\" has {values} values, so {} series; a chart draws at most {MAX_SERIES}",
+                        values * series
+                    ),
+                ));
+            }
         }
+        None if series > MAX_SERIES => out.push(Problem::new(
+            "y",
+            format!("has {series} series; a chart draws at most {MAX_SERIES}"),
+        )),
+        None => {}
     }
     for (name, _) in &spec.columns {
         if column(name).is_none() {
@@ -147,23 +176,23 @@ pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
 /// What a row without a `group` value is grouped as.
 const NO_GROUP: &str = "(none)";
 
+/// The group of a row by the column `gi`.
+fn group_key(row: &[Option<Datum>], gi: usize) -> Option<Key> {
+    row[gi].as_ref().map(Datum::key)
+}
+
 /// Draws a spec that [`check_columns`] passed over `table`. Rows without an `x` value are left out
 /// (a warning counts them). With an aggregate every series combines the rows that share an `x`
-/// and a `group` value, in the order they first appear; without one each row is a point. A pie
-/// draws its first series only.
+/// and a `group` value, in the order they first appear. Without one each row is a point; with a
+/// `group` a row goes into the first drawn row of its `x` that holds no row of its group yet, so
+/// the groups of an `x` share a row and a value that repeats still has its own. A pie draws its
+/// first series only.
 pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
     let col = |name: &str| table.column(name).expect("checked by check_columns");
     let xi = col(&spec.x);
     let gi = spec.group.as_deref().map(col);
     let y = spec.drawn();
     let yi: Vec<usize> = y.iter().map(|s| col(&s.field)).collect();
-    let group_of = |row: &[Option<Datum>]| {
-        gi.map(|g| {
-            row[g]
-                .as_ref()
-                .map_or_else(|| NO_GROUP.to_string(), Datum::text)
-        })
-    };
     let rows: Vec<&Vec<Option<Datum>>> = table.rows.iter().filter(|r| r[xi].is_some()).collect();
     let mut warnings = Vec::new();
     let skipped = table.rows.len() - rows.len();
@@ -176,25 +205,29 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
     }
     // the groups, in the order they first appear
     let mut groups: Vec<Option<String>> = Vec::new();
-    let mut group_at: HashMap<Option<String>, usize> = HashMap::new();
-    for r in &rows {
-        let g = group_of(r);
-        if !group_at.contains_key(&g) {
-            group_at.insert(g.clone(), groups.len());
-            groups.push(g);
+    let mut group_at: HashMap<Option<Key>, usize> = HashMap::new();
+    if let Some(gi) = gi {
+        for r in &rows {
+            group_at.entry(group_key(r, gi)).or_insert_with(|| {
+                let name = r[gi].as_ref().map(Datum::text);
+                groups.push(Some(name.unwrap_or_else(|| NO_GROUP.to_string())));
+                groups.len() - 1
+            });
         }
     }
     if groups.is_empty() {
         groups.push(None);
     }
-    let series: Vec<DrawnSeries> = y
+    // the group of a row, as its place in `groups`
+    let group_of = |row: &[Option<Datum>]| gi.map_or(0, |gi| group_at[&group_key(row, gi)]);
+    let mut series: Vec<DrawnSeries> = y
         .iter()
         .flat_map(|s| {
             groups.iter().map(move |g| DrawnSeries {
                 name: match g {
-                    None => s.name().to_string(),
+                    None => s.name(y),
                     Some(g) if y.len() == 1 => g.clone(),
-                    Some(g) => format!("{}: {g}", s.name()),
+                    Some(g) => format!("{}: {g}", s.name(y)),
                 },
                 field: s.field.clone(),
                 group: g.clone(),
@@ -204,22 +237,26 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
             })
         })
         .collect();
+    let names = series.iter().map(|s| s.name.clone()).collect();
+    let names = unique_names(names, "series", &mut |_, w| warnings.push(w));
+    for (s, name) in series.iter_mut().zip(names) {
+        s.name = name;
+    }
     // the series a row's values go to: each y in its row's group
-    let slot =
-        |yk: usize, g: &Option<String>| yk * groups.len() + group_at.get(g).copied().unwrap_or(0);
+    let slot = |yk: usize, g: usize| yk * groups.len() + g;
     let mut out: Vec<DrawnRow> = Vec::new();
     if spec.aggregates() {
-        let mut bucket_at: HashMap<String, usize> = HashMap::new();
+        let mut bucket_at: HashMap<Key, usize> = HashMap::new();
         let mut acc: Vec<(Datum, Vec<Acc>)> = Vec::new();
         for r in &rows {
             let x = r[xi].clone().expect("rows have an x value");
-            let at = *bucket_at.entry(x.text()).or_insert_with(|| {
+            let at = *bucket_at.entry(x.key()).or_insert_with(|| {
                 acc.push((x, vec![Acc::default(); series.len()]));
                 acc.len() - 1
             });
             let g = group_of(r);
             for (yk, &c) in yi.iter().enumerate() {
-                acc[at].1[slot(yk, &g)].add(r[c].as_ref());
+                acc[at].1[slot(yk, g)].add(r[c].as_ref());
             }
         }
         out.extend(acc.into_iter().map(|(x, accs)| {
@@ -233,16 +270,32 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
             }
         }));
     } else {
+        // with a group: the drawn rows of an x, and how many of them hold a row of each group
+        let mut rows_of: HashMap<Key, Vec<usize>> = HashMap::new();
+        let mut held: HashMap<(Key, usize), usize> = HashMap::new();
         for r in &rows {
             let g = group_of(r);
-            let mut values = vec![None; series.len()];
-            for (yk, &c) in yi.iter().enumerate() {
-                values[slot(yk, &g)] = number(r[c].as_ref());
-            }
-            out.push(DrawnRow {
-                x: r[xi].clone().expect("rows have an x value"),
-                values,
+            let x = r[xi].clone().expect("rows have an x value");
+            let shared = gi.and_then(|_| {
+                let of_x = rows_of.entry(x.key()).or_default();
+                let nth = held.entry((x.key(), g)).or_default();
+                *nth += 1;
+                let at = of_x.get(*nth - 1).copied();
+                if at.is_none() {
+                    of_x.push(out.len());
+                }
+                at
             });
+            let at = shared.unwrap_or_else(|| {
+                out.push(DrawnRow {
+                    x,
+                    values: vec![None; series.len()],
+                });
+                out.len() - 1
+            });
+            for (yk, &c) in yi.iter().enumerate() {
+                out[at].values[slot(yk, g)] = number(r[c].as_ref());
+            }
         }
     }
     if let Some(sort) = &spec.sort {
@@ -474,8 +527,8 @@ mod tests {
         let s = spec("type: bar\nx: m\ngroup: g\ny:\n  - field: v\n");
         let d = draw(&s, &t);
         assert_eq!(d.header(), ["m", "(none)", "north"]);
-        assert_eq!(d.rows[0].values, [Some(1.0), None]);
-        assert_eq!(d.rows[1].values, [None, Some(2.0)]);
+        assert_eq!(d.rows.len(), 1, "the groups of an x share a row");
+        assert_eq!(d.rows[0].values, [Some(1.0), Some(2.0)]);
     }
 
     #[test]

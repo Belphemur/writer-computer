@@ -49,6 +49,8 @@ One spec model (`elements.rs`) for `create`, `add`, `update` and what `read` pri
 
 ## `update` and `preview`
 
+`create`, `add` and `update` never replace what another program saved while they ran: without `overwrite`, `create` refuses a file that appeared meanwhile (`vault_ops::create_bytes`), and `add` and `update` refuse a drawing that changed since they read it ("changed on disk while the command ran; run it again", `cli::write_back`).
+
 `excalidraw:update path=... spec=...` edits the file directly like `add` (works with Writer closed), with the same spec types, colours and sizes (`w`, `h`; an arrow may be `{"from","to","label","color"}`) plus `remove`:
 
 - `nodes[]` patch the box named by `id` (the id it was created with, or its element id): `text` (`""` clears), `shape` (rectangle, ellipse, diamond), `color`, `x`+`y` (move: the label goes along and every arrow ending on the box is redrawn straight between its ends, labels back on the middle), `w` and `h` (the text must fit, else an error naming the box). A relabelled or reshaped box grows to fit, never shrinks.

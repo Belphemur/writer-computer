@@ -12,8 +12,8 @@ use crate::cli::cmd_app;
 use crate::cli::registry::{
     cmd, p, pj, req, reqj, words, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH,
 };
-use crate::cli::{CliError, Ctx, Target};
-use crate::vault_ops;
+use crate::cli::{plural, CliError, Ctx, Target};
+use crate::vault_ops::{self, Seen};
 use serde_json::json;
 
 const FEATURE: Option<&str> = Some("excalidraw");
@@ -159,9 +159,12 @@ fn drawing(ctx: &Ctx, args: &Args) -> Result<(Target, Format), CliError> {
     Ok((t, format))
 }
 
-fn load(t: &Target, format: Format) -> Result<md::Parsed, CliError> {
+/// The drawing, and its file as it was read (what a change of it is committed over).
+fn load(t: &Target, format: Format) -> Result<(md::Parsed, Seen), CliError> {
+    let seen = Seen::of(&t.abs)?;
     let text = vault_ops::read_text(&t.abs)?;
-    md::parse(&text, format).map_err(|e| CliError::fail(format!("{}: {e}", t.rel)))
+    let parsed = md::parse(&text, format).map_err(|e| CliError::fail(format!("{}: {e}", t.rel)))?;
+    Ok((parsed, seen))
 }
 
 fn check_scene(scene: &serde_json::Value, rel: &str) -> Result<(), CliError> {
@@ -169,7 +172,12 @@ fn check_scene(scene: &serde_json::Value, rel: &str) -> Result<(), CliError> {
         .map_err(|e| CliError::fail(format!("{rel}: the result is not a valid drawing: {e}")))
 }
 
-fn write_back(t: &Target, parsed: &md::Parsed, scene: serde_json::Value) -> Result<(), CliError> {
+fn write_back(
+    t: &Target,
+    parsed: &md::Parsed,
+    seen: &Seen,
+    scene: serde_json::Value,
+) -> Result<(), CliError> {
     check_scene(&scene, &t.rel)?;
     let text = md::serialize(
         parsed,
@@ -179,8 +187,7 @@ fn write_back(t: &Target, parsed: &md::Parsed, scene: serde_json::Value) -> Resu
         },
     )
     .map_err(CliError::fail)?;
-    vault_ops::write_text(&t.abs, &text)?;
-    Ok(())
+    crate::cli::write_back(&t.rel, &t.abs, &text, seen)
 }
 
 /// The spec of `spec=`: text that is not JSON is a usage error (exit 2), items that are wrong are
@@ -199,10 +206,6 @@ fn spec_of(args: &Args, required: bool) -> Result<elements::Spec, CliError> {
 /// Every problem of a run in one failure, led by the file it was for.
 fn failed(rel: &str, problems: Vec<String>) -> CliError {
     CliError::fail(format!("{rel}: {}", elements::problems_message(&problems)))
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// What `check` prints once the spec is fine: the layout findings of the result, never an error.
@@ -250,9 +253,11 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
     let spec = spec_of(args, false)?;
     let c = ctx.confine(&input)?;
     let checking = args.flag("check");
+    let overwrite = args.flag("overwrite");
+    let exists = || format!("{} already exists (use the overwrite flag)", c.rel);
     let mut problems = Vec::new();
-    if c.abs.exists() && !args.flag("overwrite") {
-        problems.push(format!("{} already exists (use the overwrite flag)", c.rel));
+    if c.abs.exists() && !overwrite {
+        problems.push(exists());
     }
     if c.abs.is_dir() {
         problems.push(format!("{} is a folder", c.rel));
@@ -279,17 +284,19 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             &scene,
         ));
     }
-    if let Some(parent) = c.abs.parent() {
-        std::fs::create_dir_all(parent)?;
+    let text = md::new_drawing_text(format, &scene);
+    if overwrite {
+        vault_ops::write_bytes_creating(&c.abs, text.as_bytes())?;
+    } else if !vault_ops::create_bytes(&c.abs, text.as_bytes())? {
+        return Err(CliError::fail(exists()));
     }
-    vault_ops::write_text(&c.abs, &md::new_drawing_text(format, &scene))?;
     Ok(format!("Created {} ({})\n", c.rel, counts(&added)))
 }
 
 pub fn add(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
     let spec = spec_of(args, true)?;
-    let parsed = load(&t, format)?;
+    let (parsed, seen) = load(&t, format)?;
     let mut scene = parsed.scene.clone();
     let added = elements::add_to_scene(&mut scene, &spec, &mut Gen::new())
         .map_err(|p| failed(&t.rel, p))?;
@@ -301,13 +308,13 @@ pub fn add(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> 
             &scene,
         ));
     }
-    write_back(&t, &parsed, scene)?;
+    write_back(&t, &parsed, &seen, scene)?;
     Ok(format!("Added {} to {}\n", counts_sentence(&added), t.rel))
 }
 
 pub fn read(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
-    let parsed = load(&t, format)?;
+    let (parsed, _) = load(&t, format)?;
     let read = elements::read_spec(&parsed.scene);
     let out = if args.format(spec)? == "json" {
         json!({
@@ -327,7 +334,7 @@ pub fn read(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
 
 pub fn lint_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
-    let parsed = load(&t, format)?;
+    let (parsed, _) = load(&t, format)?;
     let findings = lint::lint(&parsed.scene);
     if args.format(spec)? == "text" {
         if findings.is_empty() {
@@ -349,7 +356,7 @@ pub fn lint_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cl
 pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
     let spec = spec_of(args, true)?;
-    let parsed = load(&t, format)?;
+    let (parsed, seen) = load(&t, format)?;
     let mut scene = parsed.scene.clone();
     let done = elements::update_scene(&mut scene, &spec, &mut Gen::new())
         .map_err(|p| failed(&t.rel, p))?;
@@ -379,7 +386,7 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         check_scene(&scene, &t.rel)?;
         return Ok(checked(&t.rel, &said.to_lowercase(), &scene));
     }
-    write_back(&t, &parsed, scene)?;
+    write_back(&t, &parsed, &seen, scene)?;
     Ok(format!("{said} in {}\n", t.rel))
 }
 
