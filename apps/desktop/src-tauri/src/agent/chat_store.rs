@@ -411,6 +411,13 @@ fn parse_handoff_comment(line: &str) -> Option<HandoffComment> {
     Some(c)
 }
 
+/// The one predicate for a handoff-comment line: the parser skips every line whose trimmed text
+/// starts with the marker (whether or not its JSON is valid), so the stripper removes the same
+/// set.
+fn is_handoff_comment_line(line: &str) -> bool {
+    line.trim().starts_with("<!-- writer:handoff")
+}
+
 fn is_structural(line: &str) -> bool {
     line.starts_with("## user ·")
         || line.starts_with("## assistant ·")
@@ -479,9 +486,8 @@ pub fn parse_body(body: &str) -> ParsedBody {
     let mut handoff = None;
     let mut lines: Vec<&str> = Vec::with_capacity(raw_lines.len());
     for line in raw_lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with("<!-- writer:handoff") {
-            if let Some(comment) = parse_handoff_comment(trimmed) {
+        if is_handoff_comment_line(line) {
+            if let Some(comment) = parse_handoff_comment(line.trim()) {
                 handoff = Some(comment);
             }
             continue;
@@ -1222,6 +1228,55 @@ fn write_store_note(root: &Path, abs: &Path, text: &str, on_write: OnWrite) -> R
     Ok(final_text.unwrap_or_else(|| text.to_string()))
 }
 
+/// Update the session keys of an existing note under the store's write lock: the one fenced
+/// read-modify-write `ChatPort::session_started` / `session_replaced` use, so a concurrent pane
+/// save's body is never lost and a stale expectation or non-owner device writes nothing. When
+/// `strip_handoff` is set, every handoff-comment line is removed (the parser's predicate). A
+/// patch that changes nothing writes nothing and calls no own-write mark.
+#[allow(clippy::too_many_arguments)]
+pub fn update_session_fields(
+    root: &Path,
+    chat_id: &str,
+    expected: &ExpectedWriter,
+    device: Option<&str>,
+    session_id: &str,
+    cli_version: Option<&str>,
+    strip_handoff: bool,
+    on_write: OnWrite,
+) -> Result<Option<ChatSummary>> {
+    check_id(chat_id)?;
+    let _guard = write_lock().lock();
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(None);
+    };
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    owner_allows(&meta, device)?;
+    check_writer(&meta, expected)?;
+    let mut next = if strip_handoff {
+        strip_handoff_comment(&text)
+    } else {
+        text.clone()
+    };
+    if meta.session_id.as_deref() != Some(session_id) {
+        next = set(&next, K_SESSION, &json!(session_id))?;
+    }
+    if meta.cli_version.as_deref() != cli_version {
+        next = match cli_version {
+            Some(v) => set(&next, K_CLI_VERSION, &json!(v))?,
+            None => remove_optional_key(&next, K_CLI_VERSION)?,
+        };
+    }
+    if next == text {
+        remember(root, chat_id, &abs);
+        return finish(root, &abs).map(Some);
+    }
+    write_store_note(root, &abs, &next, on_write)?;
+    remember(root, chat_id, &abs);
+    finish(root, &abs).map(Some)
+}
+
 /// Claim a legacy (unowned) note for `device_id`: set the owner keys with epoch 1. Idempotent
 /// when the note already names `device_id`; `OwnershipChanged` when another device owns it or the
 /// epoch is missing.
@@ -1346,6 +1401,18 @@ pub fn adopt_owned_handoff(
             {
                 return Err(ownership_changed(&disk_meta));
             }
+            if owned {
+                // a replayed adopt over an unchanged note is an idempotent no-op
+                if disk == markdown {
+                    remember(root, chat_id, &a);
+                    return finish(root, &a);
+                }
+                // the note moved on since the handoff snapshot (same owner/epoch but newer or
+                // equal-stamped different content): refuse instead of rewinding it
+                if disk_meta.updated_at >= meta.updated_at {
+                    return Err(ownership_changed(&disk_meta));
+                }
+            }
             a
         }
         None => {
@@ -1395,12 +1462,25 @@ fn trailing_handoff_start(text: &str) -> Option<usize> {
     parse_handoff_comment(line.trim()).map(|_| line_start)
 }
 
-/// `text` with its trailing handoff comment (if any) removed from its body, preserving the rest.
+/// `text` with every handoff-comment line removed from its body, preserving the rest (the same
+/// lines `parse_body` skips). A trailing comment keeps the store's single-final-newline form.
 pub fn strip_handoff_comment(text: &str) -> String {
-    let Some(start) = trailing_handoff_start(text) else {
+    if !text.lines().any(is_handoff_comment_line) {
         return text.to_string();
-    };
-    let mut out = text[..start].trim_end_matches('\n').to_string();
+    }
+    let trailing = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(is_handoff_comment_line);
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|line| !is_handoff_comment_line(line))
+        .collect();
+    if !trailing {
+        return kept;
+    }
+    let mut out = kept.trim_end_matches('\n').to_string();
     if !out.ends_with('\n') && !out.ends_with("---") {
         out.push('\n');
     }

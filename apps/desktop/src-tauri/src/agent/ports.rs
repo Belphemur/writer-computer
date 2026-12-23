@@ -21,11 +21,9 @@ use super::tool_route::Route;
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
 use crate::index::frontmatter;
-use crate::index::patch::{self, PatchError};
 use crate::state::WorkspaceState;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -240,62 +238,6 @@ fn warn_session_write() {
     log::warn!(target: "agent", "agent chats: session start write failed");
 }
 
-/// Write the session id/cli version to an existing note through `save_with`, keeping the disk's
-/// owner/epoch expectation (the strip of a handoff comment is the caller's text change).
-/// `device`: this device's id, if known; a note owned by another device is read-only here and is
-/// left untouched (spec 3.1).
-#[allow(clippy::too_many_arguments)]
-fn write_session_fields(
-    root: &Path,
-    chat_id: &str,
-    text: &str,
-    meta: &chat_store::ChatMeta,
-    session_id: &str,
-    cli_version: Option<&str>,
-    device: Option<&str>,
-    writes: &DesktopWrites,
-) -> bool {
-    if chat_store::owner_allows(meta, device).is_err() {
-        return false;
-    }
-    let mut next = text.to_string();
-    if meta.session_id.as_deref() != Some(session_id) {
-        next = match patch::set_property(&next, chat_store::K_SESSION, &json!(session_id), None) {
-            Ok(t) => t,
-            Err(_) => {
-                warn_session_write();
-                return false;
-            }
-        };
-    }
-    if meta.cli_version.as_deref() != cli_version {
-        next = match cli_version {
-            Some(v) => match patch::set_property(&next, chat_store::K_CLI_VERSION, &json!(v), None)
-            {
-                Ok(t) => t,
-                Err(_) => {
-                    warn_session_write();
-                    return false;
-                }
-            },
-            None => match patch::remove_property(&next, chat_store::K_CLI_VERSION) {
-                Ok(t) => t,
-                Err(PatchError::NotFound(_)) => next,
-                Err(_) => {
-                    warn_session_write();
-                    return false;
-                }
-            },
-        };
-    }
-    let expected = ExpectedWriter::from_meta(meta);
-    if chat_store::save_with(root, chat_id, &next, None, &expected, writes).is_err() {
-        warn_session_write();
-        return false;
-    }
-    true
-}
-
 impl ChatPort for DesktopChats {
     fn session_started(&self, root: &Path, label: &str, info: &ChatSessionInfo) {
         let Ok((_, text)) = chat_store::load(root, &info.chat_id) else {
@@ -304,32 +246,22 @@ impl ChatPort for DesktopChats {
         let Ok(Some(meta)) = chat_store::meta_from_text(&text) else {
             return;
         };
-        let body_start = frontmatter::split(&text).body_start;
-        let has_handoff = chat_store::parse_body(&text[body_start..])
-            .handoff
-            .is_some();
-        let session_changed = meta.session_id.as_deref() != Some(info.session_id.as_str());
-        let cli_changed = meta.cli_version.as_deref() != info.cli_version.as_deref();
-        if !has_handoff && !session_changed && !cli_changed {
-            return;
-        }
-        let next = if has_handoff {
-            chat_store::strip_handoff_comment(&text)
-        } else {
-            text
-        };
+        let expected = ExpectedWriter::from_meta(&meta);
         let writes = self.writes_for(label);
         let device = (self.device_id)();
-        let _ = write_session_fields(
+        match chat_store::update_session_fields(
             root,
             &info.chat_id,
-            &next,
-            &meta,
+            &expected,
+            device.as_deref(),
             &info.session_id,
             info.cli_version.as_deref(),
-            device.as_deref(),
+            true,
             &writes,
-        );
+        ) {
+            Ok(_) | Err(chat_store::ChatStoreError::OwnershipChanged { .. }) => {}
+            Err(_) => warn_session_write(),
+        }
     }
 
     fn session_replaced(
@@ -349,18 +281,22 @@ impl ChatPort for DesktopChats {
         if meta.session_id.as_deref() == Some(new_session_id) {
             return;
         }
+        let expected = ExpectedWriter::from_meta(&meta);
         let writes = self.writes_for(label);
         let device = (self.device_id)();
-        let _ = write_session_fields(
+        match chat_store::update_session_fields(
             root,
             chat_id,
-            &text,
-            &meta,
+            &expected,
+            device.as_deref(),
             new_session_id,
             meta.cli_version.as_deref(),
-            device.as_deref(),
+            false,
             &writes,
-        );
+        ) {
+            Ok(_) | Err(chat_store::ChatStoreError::OwnershipChanged { .. }) => {}
+            Err(_) => warn_session_write(),
+        }
     }
 
     fn replay_seed(&self, root: &Path, chat_id: &str, reason: FreshStart) -> Option<String> {

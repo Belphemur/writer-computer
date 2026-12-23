@@ -304,8 +304,14 @@ fn adopt_owned_handoff_validates_and_writes_exact_bytes() {
     assert!(adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch + 1, &Quiet).is_err());
     assert_eq!(load(&root, ID).unwrap().1, before);
 
-    // make the local note differ, then adopt the exact bytes
-    let local = before.replace("Plan the Q4 review", "Local title");
+    // make the local note differ (an older local copy), then adopt the exact bytes
+    let local = patch::set_property(
+        &before.replace("Plan the Q4 review", "Local title"),
+        K_UPDATED,
+        &json!(4000),
+        None,
+    )
+    .unwrap();
     save_with(
         &root,
         ID,
@@ -315,7 +321,13 @@ fn adopt_owned_handoff_validates_and_writes_exact_bytes() {
         &Quiet,
     )
     .unwrap();
-    assert_ne!(load(&root, ID).unwrap().1, final_md);
+    let local_disk = load(&root, ID).unwrap().1;
+    assert_eq!(
+        meta_from_text(&local_disk).unwrap().unwrap().updated_at,
+        4000,
+        "the local copy is older than the handoff snapshot"
+    );
+    assert_ne!(local_disk, final_md);
     let seen = std::sync::Mutex::new(Vec::new());
     let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &|p: &Path| {
         seen.lock().unwrap().push(p.to_path_buf())
@@ -760,4 +772,298 @@ fn a_legacy_disk_refuses_a_stale_owned_expectation_and_a_legacy_writer_still_sav
     assert_eq!(ok.title, "Stale save");
     let after = load(&root, ID).unwrap().1;
     assert_eq!(owner_of(&after), (None, None, None));
+}
+
+#[test]
+fn update_session_fields_keeps_a_concurrent_pane_save_and_checks_the_fence() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let before = load(&root, ID).unwrap().1;
+    // a pane save carrying a new message, with the session the running turn already knows
+    let incoming = format!(
+        "{}\n## user · 2026-11-17 09:14\n<!-- writer:msg {{\"id\":\"m-user-2\",\"at\":1794906790000}} -->\n\nA new message.\n",
+        before
+            .replace(&format!("writer-chat-session-id: {ID}"), "writer-chat-session-id: ses-new")
+            .replace("writer-chat-cli-version: \"2.1.325\"", "writer-chat-cli-version: \"2.1.346\"")
+    );
+    let slot: std::sync::Arc<
+        parking_lot::Mutex<Option<std::thread::JoinHandle<Result<ChatSummary>>>>,
+    > = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let root_for_save = root.clone();
+    let incoming_for_save = incoming.clone();
+    let expected_for_save = expected.clone();
+    let writes = {
+        let slot = std::sync::Arc::clone(&slot);
+        let spawned = std::sync::Arc::clone(&spawned);
+        move |_p: &Path| {
+            if spawned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let root = root_for_save.clone();
+            let incoming = incoming_for_save.clone();
+            let expected = expected_for_save.clone();
+            let handle = std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                save_with(&root, ID, &incoming, None, &expected, &Quiet)
+            });
+            *slot.lock() = Some(handle);
+            rx.recv().unwrap();
+        }
+    };
+    let updated = update_session_fields(
+        &root,
+        ID,
+        &expected,
+        Some("dev-a"),
+        "ses-new",
+        Some("2.1.346"),
+        true,
+        &writes,
+    )
+    .unwrap()
+    .expect("the note exists");
+    assert_eq!(updated.session_id.as_deref(), Some("ses-new"));
+    let handle = slot
+        .lock()
+        .take()
+        .expect("the pane save ran between read and write");
+    let saved = handle.join().unwrap().expect("the pane save succeeds");
+    assert_eq!(saved.owner.as_deref(), Some("dev-a"));
+    let (meta, body) = parse_note(&load(&root, ID).unwrap().1).unwrap();
+    assert_eq!(
+        meta.session_id.as_deref(),
+        Some("ses-new"),
+        "the session update survived"
+    );
+    assert_eq!(meta.cli_version.as_deref(), Some("2.1.346"));
+    assert!(
+        body.turns.iter().any(|t| t.text.contains("A new message.")),
+        "the concurrent pane save's new message survived"
+    );
+
+    // a stale expectation and a non-owner device write nothing
+    let after = load(&root, ID).unwrap().1;
+    let no_write = |_: &Path| panic!("a refused update must not write");
+    let stale = ExpectedWriter::at(Some("dev-a".into()), Some(99));
+    let err = update_session_fields(
+        &root,
+        ID,
+        &stale,
+        Some("dev-a"),
+        "ses-stale",
+        None,
+        true,
+        &no_write,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, after);
+    let err = update_session_fields(
+        &root,
+        ID,
+        &expected,
+        Some("dev-b"),
+        "ses-intruder",
+        None,
+        true,
+        &no_write,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, after);
+}
+
+#[test]
+fn session_start_strips_a_mid_body_handoff_comment_once_and_is_idempotent() {
+    let (_d, root) = vault();
+    let handoff_line = "<!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5000,\"source\":\"agent\",\"summary\":\"Goal\"} -->";
+    let mid = fixture("basic.md").replacen(
+        "## assistant ·",
+        &format!("{handoff_line}\n\n## assistant ·"),
+        1,
+    );
+    save(&root, ID, &mid, None).unwrap();
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    let first = update_session_fields(
+        &root,
+        ID,
+        &expected,
+        Some("dev-a"),
+        "ses-new",
+        Some("2.1.346"),
+        true,
+        &count,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.session_id.as_deref(), Some("ses-new"));
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let after = load(&root, ID).unwrap().1;
+    assert!(
+        !after.contains("writer:handoff"),
+        "mid-body comment stripped"
+    );
+    let (meta, body) = parse_note(&after).unwrap();
+    assert_eq!(meta.session_id.as_deref(), Some("ses-new"));
+    assert_eq!(meta.cli_version.as_deref(), Some("2.1.346"));
+    assert!(body.handoff.is_none());
+    assert!(body
+        .turns
+        .iter()
+        .all(|t| !t.text.contains("writer:handoff")));
+    // a second system/init with the same values writes nothing
+    update_session_fields(
+        &root,
+        ID,
+        &expected,
+        Some("dev-a"),
+        "ses-new",
+        Some("2.1.346"),
+        true,
+        &count,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(load(&root, ID).unwrap().1, after);
+}
+
+#[test]
+fn session_start_strips_a_trailing_handoff_comment_once() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: carry on."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch, 2);
+    assert_eq!(load(&root, ID).unwrap().1, final_md);
+    let expected = ExpectedWriter::at(Some("dev-b".into()), Some(2));
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    update_session_fields(
+        &root,
+        ID,
+        &expected,
+        Some("dev-b"),
+        "ses-new",
+        Some("2.1.346"),
+        true,
+        &count,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let after = load(&root, ID).unwrap().1;
+    assert!(!after.contains("writer:handoff"));
+    assert!(parse_note(&after).unwrap().1.handoff.is_none());
+    update_session_fields(
+        &root,
+        ID,
+        &expected,
+        Some("dev-b"),
+        "ses-new",
+        Some("2.1.346"),
+        true,
+        &count,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(load(&root, ID).unwrap().1, after);
+}
+
+#[test]
+fn adopt_owned_handoff_replay_is_idempotent_and_refuses_moved_content() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let (m2, epoch) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: carry on."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch, 2);
+    // replaying the exact bytes on an unchanged disk is an idempotent no-op
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &m2, epoch, &count).unwrap();
+    assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no rewrite"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, m2);
+
+    // different content at the same updated_at refuses too
+    let local = patch::set_property(
+        &m2.replace("Plan the Q4 review", "Local title"),
+        K_UPDATED,
+        &json!(5000),
+        None,
+    )
+    .unwrap();
+    let expected = ExpectedWriter::at(Some("dev-b".into()), Some(2));
+    save_with(&root, ID, &local, None, &expected, &Quiet).unwrap();
+    let same_stamp = load(&root, ID).unwrap().1;
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &m2, epoch, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, same_stamp);
+
+    // a pane save after the handoff moves the note on: the replayed adopt refuses
+    let newer = format!(
+        "{}\n## user · 2026-11-17 09:14\n<!-- writer:msg {{\"id\":\"m-new\",\"at\":6000}} -->\n\nNewer message.\n",
+        patch::set_property(&local, K_UPDATED, &json!(6000), None).unwrap()
+    );
+    save_with(&root, ID, &newer, None, &expected, &Quiet).unwrap();
+    let after_save = load(&root, ID).unwrap().1;
+    assert!(after_save.contains("Newer message."));
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &m2, epoch, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, after_save);
+    assert!(load(&root, ID).unwrap().1.contains("Newer message."));
 }

@@ -443,7 +443,13 @@ describe("chat saver", () => {
 const settle = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
 function fakeHistory(over: Partial<ChatHistoryClient> = {}) {
-  const saves: { chatId: string; markdown: string; titleHint?: string }[] = [];
+  const saves: {
+    chatId: string;
+    markdown: string;
+    titleHint?: string;
+    owner?: string | null;
+    epoch?: number | null;
+  }[] = [];
   const client: ChatHistoryClient = {
     list: vi.fn(async () => [SUMMARY]),
     load: vi.fn(async () => ({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) })),
@@ -563,6 +569,29 @@ describe("autosave from the store", () => {
     get().openPane();
     await get().sendMessage("hi");
     await vi.waitFor(() => expect(chat().saveError).toMatch(/disk full/));
+  });
+
+  it("adopts the claimed owner keys from a save summary into the note", async () => {
+    const { client, saves } = fakeHistory();
+    vi.mocked(client.save).mockImplementation(async (a) => {
+      saves.push(a);
+      return { ...SUMMARY, chatId: a.chatId, owner: "dev-a", ownerEpoch: 1 };
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g, delayMs: 3 });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await vi.waitFor(() => expect(saves.length).toBeGreaterThanOrEqual(1));
+    await vi.waitFor(() => expect(get().notes[id]!.meta.owner).toBe("dev-a"));
+    expect(get().notes[id]!.meta.ownerEpoch).toBe(1);
+    // the next pane save sends the claimed expectation
+    await mock.idle(id);
+    await vi.waitFor(() => expect(saves.length).toBeGreaterThanOrEqual(2));
+    expect(saves[saves.length - 1]!.owner).toBe("dev-a");
+    expect(saves[saves.length - 1]!.epoch).toBe(1);
   });
 
   it("an ownership-changed save failure stops the chat session and shows the error", async () => {

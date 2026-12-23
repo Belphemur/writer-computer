@@ -772,11 +772,33 @@ const persistence = {
           epoch: req.epoch ?? null,
         }),
       onSaved: (chatId, summary) => {
-        useAgentStore.setState((s) =>
-          s.chats[chatId]?.saveError
-            ? { chats: { ...s.chats, [chatId]: { ...s.chats[chatId]!, saveError: null } } }
-            : s,
-        );
+        useAgentStore.setState((s) => {
+          const chat = s.chats[chatId];
+          const note = s.notes[chatId];
+          const clearError = chat?.saveError ? { ...chat, saveError: null } : null;
+          // a first save claims a new/legacy note for this device: adopt the claimed owner keys
+          // into the note so the next save sends the matching expectation
+          const claimed =
+            note &&
+            summary.owner != null &&
+            summary.ownerEpoch != null &&
+            (note.meta.owner !== summary.owner || note.meta.ownerEpoch !== summary.ownerEpoch)
+              ? {
+                  ...note,
+                  meta: {
+                    ...note.meta,
+                    owner: summary.owner,
+                    ownerEpoch: summary.ownerEpoch,
+                  },
+                }
+              : null;
+          if (!clearError && !claimed) return s;
+          return {
+            ...s,
+            ...(clearError ? { chats: { ...s.chats, [chatId]: clearError } } : {}),
+            ...(claimed ? { notes: { ...s.notes, [chatId]: claimed } } : {}),
+          };
+        });
         // what the save answers is the chat's summary: known by its id, no listing of the vault
         // (the relatives are listed on open, restore and branch only)
         followRenamedSummary(summary);

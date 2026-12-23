@@ -95,8 +95,23 @@ pub(crate) fn save_chat_in(
     on_write: chat_store::OnWrite,
 ) -> Result<ChatSummary, AppError> {
     check_note_owner(root, chat_id, device)?;
-    chat_store::save_with(root, chat_id, markdown, title_hint, expected, on_write)
-        .map_err(store_err)
+    let summary = chat_store::save_with(root, chat_id, markdown, title_hint, expected, on_write)
+        .map_err(store_err)?;
+    // a new (or legacy) note is claimed for this device on its first save (spec 3.1): the
+    // ownership write stays in `claim_if_unowned` alone
+    if summary.owner.is_none() {
+        if let Some(device) = device {
+            return chat_store::claim_if_unowned(
+                root,
+                chat_id,
+                device,
+                chat_store::now_ms(),
+                on_write,
+            )
+            .map_err(store_err);
+        }
+    }
+    Ok(summary)
 }
 
 /// What the store tells the watcher about its own writes: each file it changes, renames or
@@ -1225,6 +1240,87 @@ mod tests {
         let (_dir2, legacy) = vault_with_chat();
         assert!(check_note_owner(&legacy, ID, Some("dev-b")).is_ok());
         assert!(check_note_owner(&legacy, ID, None).is_ok());
+    }
+
+    #[test]
+    fn save_chat_in_claims_a_new_or_legacy_note_for_this_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+        let id = "aaaaaaaa-0000-4000-8000-00000000000c";
+        let note =
+            include_str!("../../../../tests/fixtures/agent-chat-notes/basic.md").replace(ID, id);
+        let s = save_chat_in(
+            &root,
+            id,
+            &note,
+            None,
+            &chat_store::ExpectedWriter::none(),
+            Some("dev-a"),
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(s.owner.as_deref(), Some("dev-a"));
+        assert_eq!(s.owner_epoch, Some(1));
+        let disk = chat_store::load(&root, id).unwrap().1;
+        let meta = chat_store::meta_from_text(&disk).unwrap().unwrap();
+        assert_eq!(meta.owner.as_deref(), Some("dev-a"));
+        assert_eq!(meta.owner_epoch, Some(1));
+        // a following save with the claimed expectation succeeds
+        let next = disk.replace("Plan the Q4 review", "Claimed title");
+        let s2 = save_chat_in(
+            &root,
+            id,
+            &next,
+            None,
+            &chat_store::ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+            Some("dev-a"),
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(s2.title, "Claimed title");
+        assert_eq!(s2.owner.as_deref(), Some("dev-a"));
+        // dev-b on the owned note is still refused and writes nothing
+        let before = chat_store::load(&root, id).unwrap().1;
+        let err = save_chat_in(
+            &root,
+            id,
+            &before.replace("Claimed title", "Stolen"),
+            None,
+            &chat_store::ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+            Some("dev-b"),
+            &chat_store::Quiet,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Refused(_)), "{err:?}");
+        assert_eq!(chat_store::load(&root, id).unwrap().1, before);
+
+        // an existing legacy note is claimed the same way when saved by the device
+        let (_dir2, legacy_root) = vault_with_chat();
+        let legacy_before = chat_store::load(&legacy_root, ID).unwrap().1;
+        assert!(chat_store::meta_from_text(&legacy_before)
+            .unwrap()
+            .unwrap()
+            .owner
+            .is_none());
+        let legacy_next = legacy_before.replace("Plan the Q4 review", "Legacy claimed");
+        let ls = save_chat_in(
+            &legacy_root,
+            ID,
+            &legacy_next,
+            None,
+            &chat_store::ExpectedWriter::none(),
+            Some("dev-a"),
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(ls.owner.as_deref(), Some("dev-a"));
+        assert_eq!(ls.owner_epoch, Some(1));
+        let lmeta = chat_store::meta_from_text(&chat_store::load(&legacy_root, ID).unwrap().1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lmeta.owner.as_deref(), Some("dev-a"));
+        assert_eq!(lmeta.owner_epoch, Some(1));
     }
 
     #[test]
