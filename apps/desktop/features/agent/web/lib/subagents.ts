@@ -26,6 +26,7 @@ import {
 } from "./tool-kinds";
 import type { Block, Chat, SubagentMeta, SubagentResume, ToolBlock, Turn } from "./transcript";
 import { rowLabel, writerCallOf } from "./writer-call";
+import handoffSpec from "@shared/agent-chat-handoff.json";
 
 /** A launch call: the tool that starts a sub-agent (`Agent`, `Task`), or one that resumes an ended
  *  one (`SendMessage`, role `resume`), by the tools registry. */
@@ -166,7 +167,7 @@ export function subagentTask(run: SubagentSegmentData): string {
 /** The longest report a run keeps (the latest run's and each earlier run's), in the chat note and
  *  in the live chat alike, so a reopened chat reads like the live one. Counted in characters
  *  (code points, `Array.from`), so a cut never splits an emoji. */
-export const MAX_SUBAGENT_SUMMARY_CHARS = 16 * 1024;
+export const MAX_SUBAGENT_SUMMARY_CHARS = handoffSpec.subagentSummaryChars;
 
 /** A report as a run keeps it: whole up to [`MAX_SUBAGENT_SUMMARY_CHARS`] characters; a longer
  *  one cut there and ended with "…", so a cut report is one character longer than any whole one

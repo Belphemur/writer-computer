@@ -695,7 +695,8 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
     if (msg) {
       if (typeof msg.id === "string") id = msg.id;
       if (typeof msg.at === "number") at = msg.at;
-      if (typeof msg.reason === "string") reason = msg.reason as TurnFinishReason;
+      if (typeof msg.reason === "string" && TURN_FINISH_REASONS.has(msg.reason))
+        reason = msg.reason as TurnFinishReason;
       steer = msg.steer === true;
       unsent = msg.unsent === true;
       if (Array.isArray(msg.images)) {
@@ -755,20 +756,26 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   return message;
 }
 
-/** Only entries of the shape `selectionQuotes` writes are read back. */
+const isU32 = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
+
+/** Only entries of the shape `selectionQuotes` writes are read back (integer u32 offsets, like
+ *  the Rust store's `as_u64` + `u32::try_from`). */
 function isSelectionQuote(v: unknown): v is ChatNoteSelection {
+  const s = v as ChatNoteSelection;
   return (
     typeof v === "object" &&
     v !== null &&
-    typeof (v as ChatNoteSelection).path === "string" &&
-    (v as ChatNoteSelection).path !== "" &&
-    Number.isFinite((v as ChatNoteSelection).from) &&
-    Number.isFinite((v as ChatNoteSelection).to) &&
-    typeof (v as ChatNoteSelection).text === "string"
+    typeof s.path === "string" &&
+    s.path !== "" &&
+    isU32(s.from) &&
+    isU32(s.to) &&
+    typeof s.text === "string"
   );
 }
 
-/** Only entries of the shape `summaryQuotes` writes are read back. */
+/** Only entries of the shape `summaryQuotes` writes are read back (boolean `replay`, like the
+ *  Rust store's required boolean). */
 function isSummaryQuote(v: unknown): v is ChatNoteSummary {
   const s = v as ChatNoteSummary;
   return (
@@ -780,6 +787,16 @@ function isSummaryQuote(v: unknown): v is ChatNoteSummary {
     typeof s.replay === "boolean"
   );
 }
+
+/** The `TurnFinishReason` union (`bindings.ts`, generated from `events.rs`): an unknown reason in
+ *  a hand-edited note is dropped, matching the Rust parser. */
+const TURN_FINISH_REASONS: ReadonlySet<string> = new Set([
+  "completed",
+  "interrupted",
+  "error",
+  "max-turns",
+  "budget",
+]);
 
 export function parseBody(body: string): {
   trimmed: number;

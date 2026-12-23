@@ -718,3 +718,40 @@ describe("handoff comment parse", () => {
     expect(parsed.handoff!.reason!.endsWith("…")).toBe(true);
   });
 });
+
+describe("malformed note fields follow the shared strict rules", () => {
+  it("drops bad selections, summaries, reasons; last valid session-changes wins; matches the golden", () => {
+    const text = readFileSync(join(FIXTURES, "malformed-fields.md"), "utf8");
+    const parsed = parseChatNote(text);
+    expect(parsed.messages[0]!.selections).toEqual([
+      { path: "A.md", from: 1, to: 2, text: "ok" },
+      { path: "D.md", from: 0, to: 4294967295, text: "max" },
+    ]);
+    expect(parsed.messages[0]!.summaries).toEqual([
+      { chatId: "p1", title: "Parent", text: "sum", replay: true },
+      { chatId: "p4", title: "FalseReplay", text: "sum", replay: false },
+    ]);
+    expect(parsed.messages[0]!.reason).toBeUndefined();
+    expect(parsed.messages[1]!.reason).toBe("max-turns");
+    expect(parsed.sessionChanges).toEqual([
+      { path: "Second.md", status: "added", added: 2, removed: 0 },
+    ]);
+    const projection = {
+      meta: parsed.meta,
+      trimmed: parsed.trimmed,
+      turns: parsed.messages,
+      ...(parsed.sessionChanges ? { sessionChanges: parsed.sessionChanges } : {}),
+      serialized: serializeChatNote(parsed),
+    };
+    const jsonPath = join(FIXTURES, "malformed-fields.parsed.json");
+    if (process.env.WRITER_UPDATE_GOLDEN || !existsSync(jsonPath)) {
+      writeFileSync(jsonPath, `${JSON.stringify(projection, null, 2)}\n`);
+    }
+    expect(JSON.parse(JSON.stringify(projection))).toEqual(
+      JSON.parse(readFileSync(jsonPath, "utf8")),
+    );
+    // stable round trip
+    const round = serializeChatNote(parseChatNote(serializeChatNote(parsed)));
+    expect(round).toBe(serializeChatNote(parsed));
+  });
+});

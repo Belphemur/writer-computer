@@ -18,7 +18,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub const DEFAULT_REPLAY_TOKENS: usize = chat_store::DEFAULT_REPLAY_TOKENS;
-const MAX_SUBAGENT_SUMMARY_CHARS: usize = 16 * 1024;
+
+/// The sub-agent report cap from `shared/agent-chat-handoff.json` (twin `subagents.ts`).
+fn max_subagent_summary_chars() -> usize {
+    static CAP: LazyLock<usize> = LazyLock::new(|| {
+        #[derive(Deserialize)]
+        struct HandoffCaps {
+            #[serde(rename = "subagentSummaryChars")]
+            subagent_summary_chars: usize,
+        }
+        let caps: HandoffCaps =
+            serde_json::from_str(include_str!("../../../shared/agent-chat-handoff.json"))
+                .expect("shared/agent-chat-handoff.json is valid");
+        caps.subagent_summary_chars
+    });
+    *CAP
+}
 
 /// The link show kinds: a value the row links is never cut (a cut one would link elsewhere).
 const LINK_SHOWS: [&str; 2] = ["path", "note"];
@@ -999,8 +1014,9 @@ pub struct AssistantFold {
 }
 
 fn kept_report(report: &str) -> String {
-    if report.chars().count() > MAX_SUBAGENT_SUMMARY_CHARS {
-        let mut s: String = report.chars().take(MAX_SUBAGENT_SUMMARY_CHARS).collect();
+    let max = max_subagent_summary_chars();
+    if report.chars().count() > max {
+        let mut s: String = report.chars().take(max).collect();
         s.push('…');
         s
     } else {
@@ -1928,10 +1944,6 @@ pub fn serialize_note(doc: &ChatNoteDoc) -> String {
 // ---------------------------------------------------------------------------------------------
 // Parse (mirror of `parseChatNote`, for reloads from disk)
 
-fn parse_finish_reason(s: &str) -> Option<TurnFinishReason> {
-    serde_json::from_value(Value::String(s.to_string())).ok()
-}
-
 fn parse_extra_frontmatter(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
@@ -1970,6 +1982,8 @@ fn parse_extra_frontmatter(text: &str) -> String {
 
 fn parse_session_changes(text: &str) -> Option<Vec<FileChangeSummary>> {
     let body_start = crate::index::frontmatter::split(text).body_start;
+    // the last valid block before the first message wins, like the TS `parseBody`
+    let mut found = None;
     for line in text[body_start..].lines() {
         if line.starts_with("## user ·") || line.starts_with("## assistant ·") {
             break;
@@ -1977,12 +1991,12 @@ fn parse_session_changes(text: &str) -> Option<Vec<FileChangeSummary>> {
         if let Some(rest) = line.strip_prefix("<!-- writer:session-changes ") {
             if let Some(payload) = rest.trim_end().strip_suffix("-->") {
                 if let Ok(v) = serde_json::from_str::<SessionChangesSummary>(payload.trim()) {
-                    return Some(v.files);
+                    found = Some(v.files);
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// Parse a chat note into the fold's state (the Rust twin of `parseChatNote`).
@@ -2019,7 +2033,10 @@ pub fn parse_note(text: &str) -> Result<NoteState, String> {
                 role,
                 id: t.id,
                 at: t.at,
-                reason: t.reason.as_deref().and_then(parse_finish_reason),
+                reason: t
+                    .reason
+                    .as_deref()
+                    .and_then(chat_store::parse_finish_reason),
                 text: t.text,
                 context: t.context,
                 selections: (!t.selections.is_empty()).then_some(t.selections),

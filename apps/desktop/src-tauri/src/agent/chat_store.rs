@@ -51,7 +51,7 @@
 //! ([`MAX_NOTE_BYTES`]): the oldest messages are dropped first and counted in a
 //! `writer:trimmed` marker. Nothing here logs note content.
 
-use super::events::{ChatSummary, TitleSource};
+use super::events::{ChatSummary, TitleSource, TurnFinishReason};
 use crate::index::frontmatter::{self, fm_span};
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::vault_ops::{self, VaultOpError};
@@ -604,7 +604,11 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
                 if let Some(n) = v.get("at").and_then(Value::as_i64) {
                     at = n;
                 }
-                reason = v.get("reason").and_then(Value::as_str).map(String::from);
+                if let Some(r) = v.get("reason").and_then(Value::as_str) {
+                    if parse_finish_reason(r).is_some() {
+                        reason = Some(r.to_string());
+                    }
+                }
                 summaries = v
                     .get("summaries")
                     .and_then(Value::as_array)
@@ -684,12 +688,19 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     }
 }
 
+/// The `TurnFinishReason` union: one validator for both note parsers (a hand-edited unknown
+/// reason is dropped; the TS twin validates against the same union).
+pub(crate) fn parse_finish_reason(s: &str) -> Option<TurnFinishReason> {
+    serde_json::from_value(Value::String(s.to_string())).ok()
+}
+
 fn summary_quote(v: &Value) -> Option<SummaryQuote> {
     Some(SummaryQuote {
         chat_id: v.get("chatId")?.as_str()?.to_string(),
         title: v.get("title")?.as_str()?.to_string(),
         text: v.get("text")?.as_str()?.to_string(),
-        replay: v.get("replay").and_then(Value::as_bool) == Some(true),
+        // required boolean, matching the TS twin's `typeof replay === "boolean"`
+        replay: v.get("replay")?.as_bool()?,
     })
 }
 

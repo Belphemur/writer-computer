@@ -457,3 +457,73 @@ fn image_embed_lines_follow_the_ts_rule_for_every_breaker_and_spaces() {
         "![](notes/a%281%29.png%20%5Bx%5D)"
     );
 }
+
+#[test]
+fn subagent_report_cap_comes_from_the_shared_file() {
+    assert_eq!(max_subagent_summary_chars(), 16 * 1024);
+    let report = "R".repeat(max_subagent_summary_chars() + 100);
+    let kept = kept_report(&report);
+    assert_eq!(
+        kept,
+        format!("{}…", "R".repeat(max_subagent_summary_chars()))
+    );
+}
+
+#[test]
+fn malformed_fields_match_the_ts_projection() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes");
+    let md = std::fs::read_to_string(dir.join("malformed-fields.md")).unwrap();
+    let golden: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("malformed-fields.parsed.json")).unwrap(),
+    )
+    .unwrap();
+    // raw parse: meta, turns and trimmed equal the TS parseChatNote projection
+    let (meta, body) = chat_store::parse_note(&md).unwrap();
+    assert_eq!(serde_json::to_value(&meta).unwrap(), golden["meta"], "meta");
+    assert_eq!(
+        serde_json::to_value(&body.turns).unwrap(),
+        golden["turns"],
+        "turns"
+    );
+    assert_eq!(body.trimmed as u64, golden["trimmed"].as_u64().unwrap());
+
+    // fold state: same strict field rules as the TS twin
+    let state = parse_note(&md).unwrap();
+    assert_eq!(state.messages[0].reason, None);
+    assert_eq!(state.messages[1].reason, Some(TurnFinishReason::MaxTurns));
+    assert_eq!(
+        serde_json::to_value(state.messages[0].selections.as_ref().unwrap()).unwrap(),
+        serde_json::json!([
+            {"path": "A.md", "from": 1, "to": 2, "text": "ok"},
+            {"path": "D.md", "from": 0, "to": 4294967295u32, "text": "max"}
+        ])
+    );
+    assert_eq!(
+        serde_json::to_value(state.messages[0].summaries.as_ref().unwrap()).unwrap(),
+        serde_json::json!([
+            {"chatId": "p1", "title": "Parent", "text": "sum", "replay": true},
+            {"chatId": "p4", "title": "FalseReplay", "text": "sum", "replay": false}
+        ])
+    );
+    let files = state.session_changes.as_ref().map(session_changes_files);
+    assert_eq!(
+        serde_json::to_value(files).unwrap(),
+        golden["sessionChanges"],
+        "last valid session-changes wins"
+    );
+
+    // parse -> serialize agrees byte for byte with the golden TS serializeChatNote
+    let doc = ChatNoteDoc {
+        meta: state.meta.clone(),
+        messages: state.messages.clone(),
+        trimmed: state.trimmed,
+        session_changes: state.session_changes.as_ref().map(session_changes_files),
+        extra_frontmatter: state.extra_frontmatter.clone(),
+        handoff: state.handoff.clone(),
+    };
+    assert_eq!(
+        serialize_note(&doc),
+        golden["serialized"].as_str().unwrap(),
+        "serialized round trip"
+    );
+}
