@@ -165,6 +165,13 @@ pub fn start_feature(
     host: &dyn Host,
     f: &'static dyn Feature,
 ) -> Result<(), String> {
+    let manifest = f
+        .manifest()
+        .map_err(|e| format!("feature manifest is unreadable: {e}"))?;
+    let all = all_manifests(features);
+    if !features.host_kind.runs_feature(&manifest, &all) {
+        return Err(format!("feature {} cannot run on this host", manifest.id));
+    }
     let _toggle = features.running.toggle.lock();
     start_locked(features, host, f)
 }

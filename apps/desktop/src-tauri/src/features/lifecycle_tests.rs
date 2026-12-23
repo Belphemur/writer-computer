@@ -91,8 +91,14 @@ fn every_registered_feature_starts_and_stops_twice_and_leaves_nothing_alive() {
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let mut all = registry().to_vec();
     all.extend(fixture::registry());
+    all.push(&fixture::FixtureHostOnly);
+    let manifests: Vec<Manifest> = all.iter().filter_map(|f| f.manifest().ok()).collect();
     for f in all {
         let id = id_of(f);
+        // a registered feature this host does not run (hostOnly on desktop) never starts
+        if !HostKind::Desktop.runs_feature(&f.manifest().unwrap(), &manifests) {
+            continue;
+        }
         let app = app_with(vec![f]);
         if !is_started(app.handle(), &id) {
             // a default-off registered feature starts once its switch is flipped on
@@ -262,8 +268,13 @@ fn is_live_agrees_with_started_through_start_stop_and_failure_for_every_feature(
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let mut all = registry().to_vec();
     all.extend(fixture::registry());
+    all.push(&fixture::FixtureHostOnly);
+    let manifests: Vec<Manifest> = all.iter().filter_map(|f| f.manifest().ok()).collect();
     for f in all {
         let id = id_of(f);
+        if !HostKind::Desktop.runs_feature(&f.manifest().unwrap(), &manifests) {
+            continue;
+        }
         let (app, _dir) = app_keeping(with_parents(vec![f]));
         if !is_started(app.handle(), &id) {
             write_switch(app.handle(), &id, true);
@@ -791,6 +802,130 @@ fn a_runtime_switch_never_starts_a_feature_the_host_kind_excludes() {
     lifecycle::settings_written(&features, &host, "features.fixture-hello.enabled");
     assert!(!lifecycle::is_started(&features, "fixture-hello"));
     assert!(!features.containment.is_failed("fixture-hello"));
+}
+
+/// The host kind gates the explicit start path too, not only `plan` and `reconcile_locked`: a
+/// feature this host does not run cannot be started by a test or harness through `start_feature`.
+#[test]
+fn start_feature_respects_the_host_kind_gate() {
+    let desktop = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Desktop,
+    ));
+    lifecycle::set_settle(
+        &desktop,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&desktop));
+    let err = lifecycle::start_feature(&desktop, &host, &fixture::FixtureHostOnly).unwrap_err();
+    assert!(err.contains("cannot run on this host"), "{err}");
+    assert!(!lifecycle::is_started(&desktop, "fixture-host-only"));
+
+    let host_only = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHello],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &host_only,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&host_only));
+    let err = lifecycle::start_feature(&host_only, &host, &fixture::FixtureHello).unwrap_err();
+    assert!(err.contains("cannot run on this host"), "{err}");
+    assert!(!lifecycle::is_started(&host_only, "fixture-hello"));
+
+    let feasible = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &feasible,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&feasible));
+    lifecycle::start_feature(&feasible, &host, &fixture::FixtureHostOnly).unwrap();
+    assert!(lifecycle::is_started(&feasible, "fixture-host-only"));
+    lifecycle::stop_feature(&feasible, &host, "fixture-host-only", true);
+}
+
+/// A host-kind cycle on a Tauri-free `TestHost`: a `hostOnly` feature the Host runs starts, stops
+/// twice, and leaves nothing alive, like the desktop cycle test for the desktop's features.
+#[test]
+fn the_host_cycle_test_starts_and_stops_a_host_only_feature_twice() {
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &features,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&features));
+    host.set_window("serve", PathBuf::from("/vault"));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings);
+    assert!(is_live_host(&host, "fixture-host-only"));
+    for round in 1..=2 {
+        assert!(lifecycle::is_started(&features, "fixture-host-only"));
+        let scope = lifecycle::scope_of(&features, "fixture-host-only").unwrap();
+        let weaks = scope.state_weaks();
+        lifecycle::stop_feature(&features, &host, "fixture-host-only", true);
+        assert!(!lifecycle::is_started(&features, "fixture-host-only"));
+        wait_for(&format!("round {round}: nothing alive"), || {
+            scope.live_counts().is_empty()
+        });
+        let left = scope.live_counts();
+        assert!(left.is_empty(), "round {round}: {}", describe(&left));
+        assert!(
+            weaks.iter().all(|w| w.upgrade().is_none()),
+            "round {round}: a state handle is still alive"
+        );
+        assert!(scope.is_stopped());
+        assert!(
+            scope.spawn("late", |_| {}).is_err(),
+            "refuses after the stop"
+        );
+        if round == 1 {
+            lifecycle::start_feature(&features, &host, &fixture::FixtureHostOnly).unwrap();
+        }
+    }
+}
+
+/// The shipped `host: true` feature `python` starts on a Tauri-free host: its `start` needs only
+/// `Host::app_data_dir` and `FeatureScope::spawner()`, never a Tauri handle.
+#[test]
+fn a_host_marked_feature_starts_on_a_test_host_without_tauri() {
+    assert!(python::Python.manifest().unwrap().host);
+    let features = Arc::new(Features::new(Boot::none(), vec![], HostKind::Host));
+    let data = tempfile::tempdir().unwrap();
+    let stale = data.path().join("python").join("runs").join("earlier-boot");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("marker"), "stale").unwrap();
+    let host = TestHost::new(Arc::clone(&features)).with_data_dir(data.path().to_path_buf());
+    let scope = FeatureScope::new("python", None);
+    python::Python.start(&host, &scope).unwrap();
+    wait_for("the spawned sweep removes the stale run", || {
+        !stale.exists()
+    });
+    let left = scope.shutdown(super::scope::JOIN_WAIT);
+    assert!(left.is_empty(), "{}", describe(&left));
 }
 
 /// The host invariant (spec 2.2): after `install_roots(Host)`, every started feature is live,
