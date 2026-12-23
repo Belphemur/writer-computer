@@ -224,15 +224,70 @@ impl Role {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteUsage {
-    #[serde(default)]
     pub input_tokens: u64,
-    #[serde(default)]
     pub output_tokens: u64,
-    #[serde(default)]
     pub cost_usd: f64,
+}
+
+/// A usage record from a note: token counts are whole non-negative JSON numbers in the JS-safe
+/// range (the TS twin's numbers), `costUsd` a finite JSON number; missing fields default to 0,
+/// a wrong-typed present field rejects the whole record (`usage: null` on both sides).
+impl<'de> Deserialize<'de> for NoteUsage {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("usage must be an object"))?;
+        let tokens = |key: &str| -> Result<u64, D::Error> {
+            match obj.get(key) {
+                None => Ok(0),
+                Some(val) => chat_store::whole_u64(val)
+                    .filter(|n| *n <= 9_007_199_254_740_991)
+                    .ok_or_else(|| {
+                        serde::de::Error::custom(
+                            "usage token count must be a whole non-negative number",
+                        )
+                    }),
+            }
+        };
+        let input_tokens = tokens("inputTokens")?;
+        let output_tokens = tokens("outputTokens")?;
+        let cost_usd = match obj.get("costUsd") {
+            None => 0.0,
+            Some(val) => val
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| serde::de::Error::custom("usage cost must be a number"))?,
+        };
+        Ok(NoteUsage {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        })
+    }
+}
+
+/// Validate/normalize a note's `writer-chat-usage` record through [`NoteUsage`] (the shared
+/// numeric rules); `None` when a present field has the wrong type.
+pub(crate) fn normalize_note_usage(v: &Value) -> Option<Value> {
+    let usage = serde_json::from_value::<NoteUsage>(v.clone()).ok()?;
+    // integral costs serialize as JSON integers, like the TS number -> JSON (`0`, not `0.0`)
+    let cost = if usage.cost_usd.fract() == 0.0
+        && usage.cost_usd >= i64::MIN as f64
+        && usage.cost_usd < i64::MAX as f64
+    {
+        serde_json::json!(usage.cost_usd as i64)
+    } else {
+        serde_json::json!(usage.cost_usd)
+    };
+    Some(serde_json::json!({
+        "inputTokens": usage.input_tokens,
+        "outputTokens": usage.output_tokens,
+        "costUsd": cost,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -320,15 +375,69 @@ impl Default for NoteMeta {
 }
 
 /// One resume of a sub-agent run (a `running` status after it ended): the call count then and
-/// the report/interruption it had.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// the report/interruption it had. `order` remembers the keys the note carried, so an explicit
+/// `summary: null` or `interrupted: false` survives a round trip.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubResume {
-    pub at: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: u32,
     pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    pub order: Vec<&'static str>,
+}
+
+impl<'de> Deserialize<'de> for SubResume {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct SubResumeVisitor;
+        impl<'de> Visitor<'de> for SubResumeVisitor {
+            type Value = SubResume;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sub-agent resume")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SubResume, A::Error> {
+                let mut r = SubResume {
+                    at: 0,
+                    summary: None,
+                    interrupted: false,
+                    order: Vec::new(),
+                };
+                let mut has_at = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "at" => {
+                            let v: Value = map.next_value()?;
+                            r.at = chat_store::whole_u64(&v)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or_else(|| {
+                                    serde::de::Error::custom(
+                                        "expected a non-negative 32-bit integer",
+                                    )
+                                })?;
+                            has_at = true;
+                            r.order.push("at");
+                        }
+                        "summary" => {
+                            r.summary = map.next_value()?;
+                            r.order.push("summary");
+                        }
+                        "interrupted" => {
+                            r.interrupted = map.next_value()?;
+                            r.order.push("interrupted");
+                        }
+                        other => {
+                            return Err(serde::de::Error::custom(format!(
+                                "unknown key {other} in a sub-agent resume"
+                            )))
+                        }
+                    }
+                }
+                if !has_at {
+                    return Err(serde::de::Error::custom("a sub-agent resume needs at"));
+                }
+                Ok(r)
+            }
+        }
+        d.deserialize_map(SubResumeVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -388,8 +497,10 @@ impl<'de> Deserialize<'de> for Sub {
                             s.resumes = map.next_value()?;
                             s.order.push("resumes");
                         }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        other => {
+                            return Err(serde::de::Error::custom(format!(
+                                "unknown key {other} in a sub-agent note"
+                            )))
                         }
                     }
                 }
@@ -401,14 +512,14 @@ impl<'de> Deserialize<'de> for Sub {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ask {
     pub status: QuestionResolution,
     pub answers: Vec<QuestionAnswer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WriterCommandNote {
     pub command: String,
     pub input: Value,
@@ -490,8 +601,10 @@ impl<'de> Deserialize<'de> for Tool {
                             t.ask = map.next_value()?;
                             t.order.push("ask");
                         }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        other => {
+                            return Err(serde::de::Error::custom(format!(
+                                "unknown key {other} in a tool note"
+                            )))
                         }
                     }
                 }
@@ -1083,10 +1196,20 @@ pub fn apply_subagent_event(sub: &mut Sub, ev: &AgentEvent, calls: usize) -> boo
                 if sub.status.is_none() && !sub.interrupted {
                     return false;
                 }
+                let summary = sub.summary.clone().filter(|s| !s.is_empty());
+                let interrupted = sub.interrupted;
+                let mut order = vec!["at"];
+                if summary.is_some() {
+                    order.push("summary");
+                }
+                if interrupted {
+                    order.push("interrupted");
+                }
                 let resume = SubResume {
-                    at: calls,
-                    summary: sub.summary.clone().filter(|s| !s.is_empty()),
-                    interrupted: sub.interrupted,
+                    at: u32::try_from(calls).unwrap_or(u32::MAX),
+                    summary,
+                    interrupted,
+                    order,
                 };
                 push_key(&mut sub.order, "resumes");
                 sub.resumes.push(resume);
@@ -1255,7 +1378,7 @@ fn tools_of(events: &[AgentEvent], written: &[ChatNoteMessage]) -> AssistantFold
                         command: w.command.clone(),
                         input: cap_writer_args(&writer_input, writer_command_spec(&w.command)),
                         streamed: w.streamed.clone(),
-                        vault: w.vault.clone(),
+                        vault: w.vault.clone().filter(|v| !v.is_empty()),
                     });
                 }
             }
@@ -1693,37 +1816,26 @@ fn fm_lines(meta: &NoteMeta) -> Vec<String> {
 }
 
 fn serialize_sub_resume(r: &SubResume) -> String {
-    let mut parts = vec![format!("\"at\":{}", r.at)];
-    if let Some(s) = &r.summary {
-        parts.push(format!("\"summary\":{}", json_str(s)));
-    }
-    if r.interrupted {
-        parts.push("\"interrupted\":true".into());
+    let mut parts: Vec<String> = Vec::new();
+    for key in &r.order {
+        let value = match *key {
+            "at" => r.at.to_string(),
+            "summary" => match &r.summary {
+                Some(s) => json_str(s),
+                None => "null".into(),
+            },
+            "interrupted" => r.interrupted.to_string(),
+            _ => continue,
+        };
+        parts.push(format!("\"{key}\":{value}"));
     }
     format!("{{{}}}", parts.join(","))
 }
 
 fn serialize_sub(sub: &Sub) -> String {
-    let mut order = sub.order.clone();
-    if order.is_empty() {
-        order = vec!["role", "name", "model"];
-        for k in ["ranOn", "status", "summary", "interrupted", "resumes"] {
-            let present = match k {
-                "ranOn" => sub.ran_on.is_some(),
-                "status" => sub.status.is_some(),
-                "summary" => sub.summary.is_some(),
-                "interrupted" => sub.interrupted,
-                "resumes" => !sub.resumes.is_empty(),
-                _ => false,
-            };
-            if present {
-                order.push(k);
-            }
-        }
-    }
     let mut parts: Vec<String> = Vec::new();
-    for key in order {
-        let value = match key {
+    for key in &sub.order {
+        let value = match *key {
             "role" => match &sub.role {
                 Some(r) => json_str(r),
                 None => "null".into(),
@@ -1733,13 +1845,19 @@ fn serialize_sub(sub: &Sub) -> String {
                 Some(m) => json_str(m),
                 None => "null".into(),
             },
-            "ranOn" => json_str(sub.ran_on.as_deref().unwrap_or_default()),
+            "ranOn" => match &sub.ran_on {
+                Some(r) => json_str(r),
+                None => "null".into(),
+            },
             "status" => match sub.status {
                 Some(s) => serde_json::to_string(&s).unwrap_or_else(|_| "null".into()),
                 None => "null".into(),
             },
-            "summary" => json_str(sub.summary.as_deref().unwrap_or_default()),
-            "interrupted" => "true".into(),
+            "summary" => match &sub.summary {
+                Some(s) => json_str(s),
+                None => "null".into(),
+            },
+            "interrupted" => sub.interrupted.to_string(),
             "resumes" => format!(
                 "[{}]",
                 sub.resumes
@@ -1756,28 +1874,9 @@ fn serialize_sub(sub: &Sub) -> String {
 }
 
 fn serialize_tool(t: &Tool) -> String {
-    let mut order = t.order.clone();
-    if order.is_empty() {
-        order = vec!["id", "tool", "input", "outcome"];
-        if t.parent.is_some() {
-            order.push("parent");
-        }
-        if t.foreign {
-            order.push("foreign");
-        }
-        if t.sub.is_some() {
-            order.push("sub");
-        }
-        if t.writer_command.is_some() {
-            order.push("writerCommand");
-        }
-        if t.ask.is_some() {
-            order.push("ask");
-        }
-    }
     let mut parts: Vec<String> = Vec::new();
-    for key in order {
-        let value = match key {
+    for key in &t.order {
+        let value = match *key {
             "id" => json_str(&t.id),
             "tool" => json_str(&t.tool),
             "input" => serde_json::to_string(&t.input).unwrap_or_else(|_| "null".into()),
@@ -1786,20 +1885,20 @@ fn serialize_tool(t: &Tool) -> String {
             }
             "parent" => match &t.parent {
                 Some(p) => json_str(p),
-                None => continue,
+                None => "null".into(),
             },
-            "foreign" => "true".into(),
+            "foreign" => t.foreign.to_string(),
             "sub" => match &t.sub {
                 Some(s) => serialize_sub(s),
-                None => continue,
+                None => "null".into(),
             },
             "writerCommand" => match &t.writer_command {
                 Some(w) => serde_json::to_string(w).unwrap_or_else(|_| "null".into()),
-                None => continue,
+                None => "null".into(),
             },
             "ask" => match &t.ask {
                 Some(a) => serde_json::to_string(a).unwrap_or_else(|_| "null".into()),
-                None => continue,
+                None => "null".into(),
             },
             _ => continue,
         };
@@ -2031,8 +2130,15 @@ fn parse_session_changes(text: &str) -> Option<Vec<FileChangeSummary>> {
         }
         if let Some(rest) = line.strip_prefix("<!-- writer:session-changes ") {
             if let Some(payload) = rest.trim_end().strip_suffix("-->") {
-                if let Ok(v) = serde_json::from_str::<SessionChangesSummary>(payload.trim()) {
-                    found = Some(v.files);
+                if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
+                    if let Some(files) = v.get("files").and_then(Value::as_array) {
+                        found = Some(
+                            files
+                                .iter()
+                                .filter_map(chat_store::parse_file_change_summary)
+                                .collect(),
+                        );
+                    }
                 }
             }
         }

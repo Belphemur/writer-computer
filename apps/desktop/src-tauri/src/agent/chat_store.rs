@@ -51,12 +51,12 @@
 //! ([`MAX_NOTE_BYTES`]): the oldest messages are dropped first and counted in a
 //! `writer:trimmed` marker. Nothing here logs note content.
 
-use super::events::{ChatSummary, TitleSource, TurnFinishReason};
+use super::events::{ChatSummary, FileChangeSummary, TitleSource, TurnFinishReason};
 use crate::index::frontmatter::{self, fm_span};
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::vault_ops::{self, VaultOpError};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
@@ -417,7 +417,9 @@ pub struct HandoffComment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_name: Option<String>,
     pub to: String,
+    #[serde(deserialize_with = "deserialize_whole_u32")]
     pub epoch: u32,
+    #[serde(deserialize_with = "deserialize_whole_i64")]
     pub at: i64,
     pub source: HandoffSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +466,64 @@ impl HandoffComment {
 fn clean_handoff_id(s: &str) -> String {
     let one_line: String = s.chars().filter(|c| !c.is_control()).collect();
     clamp_chars(one_line.trim(), max_handoff_device_id_chars())
+}
+
+/// A JSON number read as a whole `u64`: an unsigned integer, or an integral float (the TS twin's
+/// `JSON.parse` cannot tell `2.0` from `2`, so both accept it). Strings and fractions fail.
+pub(crate) fn whole_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?;
+    (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 18_446_744_073_709_551_616.0)
+        .then_some(f as u64)
+}
+
+/// A JSON number read as a whole `i64` (see [`whole_u64`]): signed integers and integral floats.
+pub(crate) fn whole_i64(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?;
+    (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0)
+        .then_some(f as i64)
+}
+
+pub(crate) fn deserialize_whole_u32<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<u32, D::Error> {
+    let v = Value::deserialize(d)?;
+    whole_u64(&v)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| serde::de::Error::custom("expected a non-negative 32-bit integer"))
+}
+
+pub(crate) fn deserialize_whole_i64<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<i64, D::Error> {
+    let v = Value::deserialize(d)?;
+    whole_i64(&v).ok_or_else(|| serde::de::Error::custom("expected a whole 64-bit integer"))
+}
+
+/// One `FileChangeSummary` entry of a note's changes list: the shared fields and types (integral
+/// floats accepted for the u32 counts, like the TS twin), unknown keys ignored, canonical output.
+pub(crate) fn parse_file_change_summary(v: &Value) -> Option<FileChangeSummary> {
+    let obj = v.as_object()?;
+    let mut normalized = obj.clone();
+    for key in ["added", "removed"] {
+        let n = whole_u64(normalized.get(key)?).filter(|n| *n <= u64::from(u32::MAX))?;
+        normalized.insert(key.to_string(), json!(n as u32));
+    }
+    serde_json::from_value::<FileChangeSummary>(Value::Object(normalized)).ok()
+}
+
+/// A `writer:changes` payload: kept as written when it is an object with a `files` array (the
+/// TS `parseBody` rule; `{"files":"x"}` is dropped, a malformed entry inside stays raw). The
+/// typed `TurnChangesSummary` parse happens when the Rust fold reads the note.
+pub(crate) fn parse_turn_changes(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    obj.get("files")?.as_array()?;
+    Some(v.clone())
 }
 
 /// `s` cut to at most `max` characters (never inside a character), ending in `…` when cut.
@@ -591,7 +651,7 @@ pub fn parse_body(body: &str) -> ParsedBody {
                 // a hand-edited count is accepted only as a non-negative u32 integer, else 0
                 trimmed = v
                     .get("messages")
-                    .and_then(Value::as_u64)
+                    .and_then(whole_u64)
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(0);
             }
@@ -625,7 +685,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
                 if let Some(s) = v.get("id").and_then(Value::as_str) {
                     id = s.to_string();
                 }
-                if let Some(n) = v.get("at").and_then(Value::as_i64) {
+                if let Some(n) = v.get("at").and_then(whole_i64) {
                     at = n;
                 }
                 if let Some(r) = v.get("reason").and_then(Value::as_str) {
@@ -672,7 +732,9 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut changes = None;
     if let Some(last) = rest.last() {
         if let Some(p) = comment_payload(last, "changes") {
-            changes = serde_json::from_str::<Value>(p).ok();
+            changes = serde_json::from_str::<Value>(p)
+                .ok()
+                .and_then(|v| parse_turn_changes(&v));
             rest = trim_blank_edges(&rest[..rest.len() - 1]);
         }
     }
@@ -736,8 +798,8 @@ fn selection_quote(v: &Value) -> Option<SelectionQuote> {
     if path.is_empty() {
         return None;
     }
-    let from = u32::try_from(v.get("from")?.as_u64()?).ok()?;
-    let to = u32::try_from(v.get("to")?.as_u64()?).ok()?;
+    let from = u32::try_from(whole_u64(v.get("from")?)?).ok()?;
+    let to = u32::try_from(whole_u64(v.get("to")?)?).ok()?;
     let text = v.get("text")?.as_str()?.to_string();
     Some(SelectionQuote {
         path,
@@ -833,7 +895,6 @@ fn prop_str(props: &[NoteProperty], name: &str) -> Option<String> {
 fn prop_i64(props: &[NoteProperty], name: &str) -> Option<i64> {
     match prop(props, name)? {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
 }
@@ -853,7 +914,7 @@ pub fn meta_from_text(text: &str) -> Result<Option<ChatMeta>> {
         return Ok(None);
     };
     let usage = match prop(&props, K_USAGE) {
-        Some(v @ Value::Object(m)) if !m.is_empty() => Some(v.clone()),
+        Some(v @ Value::Object(m)) if !m.is_empty() => super::chat_fold::normalize_note_usage(v),
         _ => None,
     };
     Ok(Some(ChatMeta {

@@ -782,10 +782,14 @@ describe("handoff comment parse", () => {
 
 describe("malformed note fields follow the shared strict rules", () => {
   it("drops bad selections, summaries, reasons, tools; keeps indented/oversized quotes as text; matches the golden", () => {
-    for (const name of ["malformed-fields", "malformed-trimmed-float"]) {
+    for (const name of [
+      "malformed-fields",
+      "malformed-trimmed-float",
+      "malformed-numbers",
+      "tool-roundtrip",
+    ]) {
       const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
       const parsed = parseChatNote(text);
-      expect(parsed.trimmed, name).toBe(0);
       const projection = {
         meta: parsed.meta,
         trimmed: parsed.trimmed,

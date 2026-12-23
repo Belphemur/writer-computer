@@ -601,8 +601,12 @@ function str(v: unknown): string | null {
 
 function num(v: unknown): number | null {
   if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v);
-  if (typeof v === "string" && /^-?\d+$/.test(v.trim())) return Number(v);
   return null;
+}
+
+/** A whole non-negative JSON number in the JS-safe range (token counts in usage records). */
+function wholeTokens(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
 export class ChatNoteError extends Error {}
@@ -611,14 +615,23 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
   const chatId = str(fm["writer-chat-id"]);
   if (!chatId) throw new ChatNoteError("not a chat note (no writer-chat-id)");
   const u = fm["writer-chat-usage"];
-  const usage =
-    u && typeof u === "object" && !Array.isArray(u) && Object.keys(u).length > 0
-      ? {
-          inputTokens: num((u as Record<string, unknown>).inputTokens) ?? 0,
-          outputTokens: num((u as Record<string, unknown>).outputTokens) ?? 0,
-          costUsd: Number((u as Record<string, unknown>).costUsd) || 0,
-        }
-      : null;
+  // a usage record is accepted whole only: missing fields default to 0, a wrong-typed present
+  // field rejects it (usage null), matching the Rust `NoteUsage` deserializer
+  const usage = (() => {
+    if (!u || typeof u !== "object" || Array.isArray(u) || Object.keys(u).length === 0) return null;
+    const rec = u as Record<string, unknown>;
+    const tokens = (v: unknown) => (v === undefined ? 0 : wholeTokens(v));
+    const inputTokens = tokens(rec.inputTokens);
+    const outputTokens = tokens(rec.outputTokens);
+    const costUsd =
+      rec.costUsd === undefined
+        ? 0
+        : typeof rec.costUsd === "number" && Number.isFinite(rec.costUsd)
+          ? rec.costUsd
+          : null;
+    if (inputTokens === null || outputTokens === null || costUsd === null) return null;
+    return { inputTokens, outputTokens, costUsd };
+  })();
   const bool = (v: unknown) => v === true || (typeof v === "string" && v.toLowerCase() === "true");
   const rawModel = fm["writer-chat-model"];
   const modelDefault = rawModel === "";
@@ -702,11 +715,14 @@ const QUESTION_RESOLUTIONS: ReadonlySet<string> = new Set(["answered", "skipped"
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const isOptString = (v: unknown) => v === undefined || v === null || typeof v === "string";
+const hasOnlyKeys = (v: Record<string, unknown>, allowed: readonly string[]) =>
+  Object.keys(v).every((k) => allowed.includes(k));
 
 /** A hand-edited `writer:tools` entry is kept only when the Rust `Tool` deserializer accepts it
  *  (same field types, unknown keys ignored; each malformed entry is skipped on both sides). */
 function isSubResume(v: unknown): boolean {
   if (!isRecord(v)) return false;
+  if (!hasOnlyKeys(v, ["at", "summary", "interrupted"])) return false;
   if (!(typeof v.at === "number" && Number.isInteger(v.at) && v.at >= 0 && v.at <= 0xffffffff))
     return false;
   if (!isOptString(v.summary)) return false;
@@ -716,6 +732,19 @@ function isSubResume(v: unknown): boolean {
 
 function isSubagentNote(v: unknown): boolean {
   if (!isRecord(v)) return false;
+  if (
+    !hasOnlyKeys(v, [
+      "role",
+      "name",
+      "model",
+      "ranOn",
+      "status",
+      "summary",
+      "interrupted",
+      "resumes",
+    ])
+  )
+    return false;
   if ("role" in v && !isOptString(v.role)) return false;
   if ("name" in v && typeof v.name !== "string") return false;
   if ("model" in v && !isOptString(v.model)) return false;
@@ -734,12 +763,14 @@ function isSubagentNote(v: unknown): boolean {
 
 function isAsk(v: unknown): boolean {
   if (!isRecord(v)) return false;
+  if (!hasOnlyKeys(v, ["status", "answers"])) return false;
   if (typeof v.status !== "string" || !QUESTION_RESOLUTIONS.has(v.status)) return false;
   if (!(
     Array.isArray(v.answers) &&
     v.answers.every(
       (a) =>
         isRecord(a) &&
+        hasOnlyKeys(a, ["question", "answers"]) &&
         typeof a.question === "string" &&
         Array.isArray(a.answers) &&
         a.answers.every((x) => typeof x === "string"),
@@ -751,6 +782,7 @@ function isAsk(v: unknown): boolean {
 
 function isWriterCommandNote(v: unknown): boolean {
   if (!isRecord(v)) return false;
+  if (!hasOnlyKeys(v, ["command", "input", "streamed", "vault"])) return false;
   if (typeof v.command !== "string") return false;
   if (!("input" in v)) return false;
   if (!(Array.isArray(v.streamed) && v.streamed.every((s) => typeof s === "string"))) return false;
@@ -760,6 +792,20 @@ function isWriterCommandNote(v: unknown): boolean {
 
 function isToolEntry(v: unknown): v is ChatNoteTool {
   if (!isRecord(v)) return false;
+  if (
+    !hasOnlyKeys(v, [
+      "id",
+      "tool",
+      "input",
+      "outcome",
+      "parent",
+      "foreign",
+      "sub",
+      "writerCommand",
+      "ask",
+    ])
+  )
+    return false;
   if ("id" in v && typeof v.id !== "string") return false;
   if ("tool" in v && typeof v.tool !== "string") return false;
   if ("outcome" in v && (typeof v.outcome !== "string" || !TOOL_OUTCOMES.has(v.outcome)))
@@ -778,6 +824,47 @@ function isToolEntry(v: unknown): v is ChatNoteTool {
   return true;
 }
 
+const CHANGE_STATUSES: ReadonlySet<string> = new Set(["added", "modified", "deleted", "renamed"]);
+const CHANGE_ORIGINS: ReadonlySet<string> = new Set(["edit", "command", "before-unknown"]);
+
+/** One file of the changes list: the shared fields and types, canonical key order and omitted
+ *  defaults like the Rust `FileChangeSummary` serializer; a malformed entry is dropped. */
+function normalizeFileChangeSummary(v: unknown): FileChangeSummary | null {
+  if (!isRecord(v)) return null;
+  if (typeof v.path !== "string") return null;
+  if (typeof v.status !== "string" || !CHANGE_STATUSES.has(v.status)) return null;
+  if (!isU32(v.added) || !isU32(v.removed)) return null;
+  if ("oldPath" in v && !isOptString(v.oldPath)) return null;
+  if ("noDiff" in v && typeof v.noDiff !== "boolean") return null;
+  if ("beforeKnown" in v && typeof v.beforeKnown !== "boolean") return null;
+  if ("origin" in v && (typeof v.origin !== "string" || !CHANGE_ORIGINS.has(v.origin))) return null;
+  if ("by" in v && !isOptString(v.by)) return null;
+  if ("byCall" in v && !isOptString(v.byCall)) return null;
+  const out: FileChangeSummary = {
+    path: v.path,
+    status: v.status as FileChangeSummary["status"],
+    added: v.added,
+    removed: v.removed,
+  };
+  if (typeof v.oldPath === "string") out.oldPath = v.oldPath;
+  if (v.noDiff === true) out.noDiff = true;
+  if (v.beforeKnown === true) out.beforeKnown = true;
+  if (typeof v.origin === "string" && v.origin !== "edit")
+    out.origin = v.origin as NonNullable<FileChangeSummary["origin"]>;
+  if (typeof v.by === "string") out.by = v.by;
+  if (typeof v.byCall === "string") out.byCall = v.byCall;
+  return out;
+}
+
+/** A `writer:changes` payload: kept as written when it is an object with a `files` array (the
+ *  Rust `chat_store::parse_section` rule; `{"files":"x"}` is dropped, the typed summary parse
+ *  happens in the folds). */
+function parseTurnChangesSummary(v: unknown): TurnChangesSummary | undefined {
+  if (!isRecord(v)) return undefined;
+  if (!Array.isArray(v.files)) return undefined;
+  return v as unknown as TurnChangesSummary;
+}
+
 function parseSection(index: number, role: "user" | "assistant", when: string, raw: string[]) {
   let rest = trimEdges(raw);
   let id = `m${index + 1}`;
@@ -792,7 +879,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0 && payload(rest[0], "msg") !== null) {
     if (msg) {
       if (typeof msg.id === "string") id = msg.id;
-      if (typeof msg.at === "number") at = msg.at;
+      if (typeof msg.at === "number" && Number.isSafeInteger(msg.at)) at = msg.at;
       if (typeof msg.reason === "string" && TURN_FINISH_REASONS.has(msg.reason))
         reason = msg.reason as TurnFinishReason;
       steer = msg.steer === true;
@@ -824,7 +911,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0) {
     const p = payload(rest[rest.length - 1], "changes");
     if (p !== null) {
-      changes = jsonOr<TurnChangesSummary>(p) ?? undefined;
+      changes = parseTurnChangesSummary(jsonOr<unknown>(p));
       rest = trimEdges(rest.slice(0, -1));
     }
   }
@@ -851,7 +938,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (steer) message.steer = true;
   if (unsent) message.unsent = true;
   if (tools) message.tools = tools;
-  if (changes && Array.isArray(changes.files)) message.changes = changes;
+  if (changes) message.changes = changes;
   return message;
 }
 
@@ -944,8 +1031,12 @@ export function parseBody(body: string): {
           trimmed = isU32(n) ? n : 0;
         }
       }
-      const c = jsonOr<{ files?: unknown }>(payload(line, "session-changes"));
-      if (c && Array.isArray(c.files)) sessionChanges = c.files as FileChangeSummary[];
+      const c = jsonOr<unknown>(payload(line, "session-changes"));
+      if (isRecord(c) && Array.isArray(c.files)) {
+        sessionChanges = c.files
+          .map(normalizeFileChangeSummary)
+          .filter((f): f is FileChangeSummary => f !== null);
+      }
     }
   }
   return {

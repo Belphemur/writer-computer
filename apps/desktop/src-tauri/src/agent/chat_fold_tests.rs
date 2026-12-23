@@ -472,7 +472,12 @@ fn subagent_report_cap_comes_from_the_shared_file() {
 #[test]
 fn malformed_fields_match_the_ts_projection() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes");
-    for name in ["malformed-fields", "malformed-trimmed-float"] {
+    for name in [
+        "malformed-fields",
+        "malformed-trimmed-float",
+        "malformed-numbers",
+        "tool-roundtrip",
+    ] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join(format!("{name}.parsed.json"))).unwrap(),
@@ -497,8 +502,9 @@ fn malformed_fields_match_the_ts_projection() {
         );
         let state = parse_note(&md).unwrap();
         assert_eq!(
-            state.trimmed, 0,
-            "{name}: an out-of-range trimmed count is 0"
+            state.trimmed as u64,
+            golden["trimmed"].as_u64().unwrap(),
+            "{name}: the fold keeps the same trimmed count"
         );
         let doc = ChatNoteDoc {
             meta: state.meta.clone(),
@@ -554,6 +560,36 @@ fn malformed_fields_match_the_ts_projection() {
         serde_json::to_value(files).unwrap(),
         golden["sessionChanges"],
         "last valid session-changes wins"
+    );
+}
+
+#[test]
+fn an_empty_writer_command_vault_is_omitted_like_ts() {
+    let events = vec![
+        AgentEvent::ToolCallStarted {
+            tool_call_id: "t".into(),
+            message_id: "m".into(),
+            tool: "Bash".into(),
+            parent_tool_call_id: None,
+            foreign: false,
+        },
+        AgentEvent::ToolCallInput {
+            tool_call_id: "t".into(),
+            input: serde_json::json!({}),
+            writer_command: Some(crate::agent::shell_writer::WriterShellCall {
+                command: "create".into(),
+                input: Default::default(),
+                streamed: Vec::new(),
+                vault: Some(String::new()),
+            }),
+        },
+    ];
+    let fold = fold_assistant_events(&events, &[]);
+    let tool = serialize_tool(&fold.tools[0]);
+    assert!(tool.contains("\"writerCommand\""), "{tool}");
+    assert!(
+        !tool.contains("\"vault\""),
+        "an empty vault is omitted: {tool}"
     );
 }
 

@@ -145,7 +145,7 @@ pub struct Question {
 /// The user's answer to one question: the labels of the chosen options and, for "Other", the
 /// typed text, each as one entry (several in a multi-select).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuestionAnswer {
     pub question: String,
     pub answers: Vec<String>,
