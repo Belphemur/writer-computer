@@ -1,0 +1,169 @@
+//! `ServeHost` / `ServeIpcHost` port tests and the `src/serve/` source boundary.
+
+use super::*;
+use crate::config::{ConfigValue, Settings};
+use crate::features::host::Host as FeatureHost;
+use crate::features::runtime::{Boot, Features};
+use crate::features::scope::FeatureScope;
+use crate::features::HostKind;
+use crate::ipc::protocol::ErrorCode;
+use crate::ipc::Host as IpcHost;
+use std::sync::Arc;
+
+struct Probe;
+impl crate::features::Feature for Probe {
+    fn manifest_source(&self) -> &'static str {
+        r#"{"id":"probe","name":"Probe","host":true,"enabledByDefault":true}"#
+    }
+    fn start(
+        &self,
+        _host: &dyn crate::features::host::Host,
+        _scope: &FeatureScope,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+static PROBE: Probe = Probe;
+
+fn host_dirs() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    (data, vault, root)
+}
+
+#[test]
+fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
+    let (data, _vault, root) = host_dirs();
+    // A pre-existing id made on another host name is kept by the host (pinned identity).
+    let kept_id = "host-id-1";
+    std::fs::write(
+        data.path().join("device-id"),
+        format!(
+            "{kept_id}\nnot-{}\n",
+            crate::device::hostname().unwrap_or_default()
+        ),
+    )
+    .unwrap();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings);
+    assert_eq!(
+        crate::device::existing_id(data.path()).as_deref(),
+        Some(kept_id)
+    );
+
+    assert_eq!(host.data_dir_path(), data.path());
+    assert_eq!(host.vault_root(), root);
+    assert_eq!(
+        FeatureHost::app_data_dir(&host),
+        Some(data.path().to_path_buf())
+    );
+    assert_eq!(IpcHost::data_dir(&host), Some(data.path().to_path_buf()));
+
+    // The host's settings layer is readable through the port and through `with_settings`.
+    assert_eq!(
+        FeatureHost::global_setting(&host, "diagnostics.log-level"),
+        Some(ConfigValue::String("info".into()))
+    );
+    host.with_settings(|s| {
+        assert_eq!(
+            s.get_global_or_default("diagnostics.log-level"),
+            Some(&ConfigValue::String("info".into()))
+        );
+    })
+    .unwrap();
+
+    // No vault is open until the workspace seam opens it; the host owns the per-label state and
+    // index registry.
+    assert_eq!(FeatureHost::workspace_root(&host, SERVE_LABEL), None);
+    assert!(FeatureHost::open_windows(&host).is_empty());
+    assert!(IpcHost::open_vaults(&host).is_empty());
+    assert!(FeatureHost::ensure_workspace_state(&host, SERVE_LABEL).is_some());
+    assert!(FeatureHost::index_registry(&host).is_some());
+    assert_eq!(
+        FeatureHost::skills_bundle_home(&host),
+        Some(data.path().to_path_buf())
+    );
+    assert!(FeatureHost::secrets(&host).is_none());
+
+    // Opening the vault transitions the same host-owned state.
+    let state = FeatureHost::ensure_workspace_state(&host, SERVE_LABEL).unwrap();
+    let _ = state.transition_to_workspace(root.clone());
+    assert_eq!(
+        FeatureHost::workspace_root(&host, SERVE_LABEL),
+        Some(root.clone())
+    );
+    assert_eq!(
+        FeatureHost::open_windows(&host),
+        vec![(SERVE_LABEL.to_string(), root.clone())]
+    );
+    assert_eq!(IpcHost::open_vaults(&host), vec![root]);
+}
+
+#[test]
+fn serve_host_wires_the_runtime_liveness_panic_and_window_refusals() {
+    let (data, _vault, root) = host_dirs();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let host = ServeHost::new(data.path().to_path_buf(), root, settings);
+    assert!(!IpcHost::feature_live(&host, "probe"));
+    assert!(IpcHost::points(&host).is_none());
+
+    let features = Arc::new(Features::new(Boot::none(), vec![&PROBE], HostKind::Host));
+    host.set_features(Arc::clone(&features));
+    assert!(IpcHost::points(&host).is_some());
+    crate::features::lifecycle::start_feature(&features, &host, &PROBE).unwrap();
+    assert!(IpcHost::feature_live(&host, "probe"));
+
+    IpcHost::command_panicked(&host, Some("probe"));
+    assert!(features.is_failed("probe"));
+    assert!(!IpcHost::feature_live(&host, "probe"));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let root_path = std::env::temp_dir();
+    let err = rt
+        .block_on(IpcHost::open_vault_window(&host, &root_path, false))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    let err = rt
+        .block_on(IpcHost::ask_window(
+            &host,
+            &root_path,
+            "any",
+            serde_json::json!({}),
+        ))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable);
+}
+
+#[test]
+fn serve_host_with_a_secret_store_answers_it_on_both_ports() {
+    let (data, _vault, root) = host_dirs();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
+        crate::plugin_secrets::MemoryBackend::default(),
+    ));
+    let host = ServeHost::with_secrets(data.path().to_path_buf(), root, settings, store);
+    assert!(FeatureHost::secrets(&host).is_some());
+    assert!(IpcHost::secrets(&host).is_some());
+}
+
+#[test]
+fn serve_never_names_a_tauri_type() {
+    let forbidden = [
+        concat!("tau", "ri::"),
+        concat!("App", "Handle"),
+        concat!("W", "ry"),
+    ];
+    for (name, source) in [
+        ("mod.rs", include_str!("mod.rs")),
+        ("host.rs", include_str!("host.rs")),
+        ("tests.rs", include_str!("tests.rs")),
+    ] {
+        for word in forbidden {
+            assert!(!source.contains(word), "src/serve/{name} names {word}");
+        }
+    }
+}

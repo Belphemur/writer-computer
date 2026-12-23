@@ -149,9 +149,25 @@ pub fn identity(app_dir: &Path) -> std::io::Result<Identity> {
 
 /// [`identity`] for a given host name (the seam the tests use).
 pub fn identity_on(app_dir: &Path, host: &str) -> std::io::Result<Identity> {
+    identity_with(app_dir, host, false)
+}
+
+/// The headless host's identity: keeps the stored id when the host name differs (one process,
+/// one data dir, never copied between machines; a container recreate or image upgrade must not
+/// rotate it, SPECs/server-mode-spec.md 2.1).
+pub fn identity_pinned(app_dir: &Path) -> std::io::Result<Identity> {
+    identity_pinned_on(app_dir, &hostname().unwrap_or_default())
+}
+
+/// [`identity_pinned`] for a given host name (the seam the tests use).
+pub fn identity_pinned_on(app_dir: &Path, host: &str) -> std::io::Result<Identity> {
+    identity_with(app_dir, host, true)
+}
+
+fn identity_with(app_dir: &Path, host: &str, pinned: bool) -> std::io::Result<Identity> {
     let old = read_id_file(app_dir);
     if let Some((identity, made_on)) = &old {
-        if made_on == host {
+        if pinned || made_on == host {
             return Ok(identity.clone());
         }
     }
@@ -227,6 +243,19 @@ mod tests {
         // a first run replaced nothing
         let fresh = TempDir::new().unwrap();
         assert_eq!(identity_on(fresh.path(), "h").unwrap().previous, None);
+    }
+
+    #[test]
+    fn the_host_identity_mode_keeps_the_stored_id_across_a_different_host_name() {
+        let app = TempDir::new().unwrap();
+        std::fs::write(app.path().join(ID_FILE), "host-id-1\nwriter-server\n").unwrap();
+        let kept = identity_pinned_on(app.path(), "another-host").unwrap();
+        assert_eq!(kept.id, "host-id-1");
+        assert_eq!(kept.previous, None);
+        // a first run makes one, then keeps it across host names too
+        let fresh = TempDir::new().unwrap();
+        let first = identity_pinned_on(fresh.path(), "host-a").unwrap();
+        assert_eq!(identity_pinned_on(fresh.path(), "host-b").unwrap(), first);
     }
 
     #[test]

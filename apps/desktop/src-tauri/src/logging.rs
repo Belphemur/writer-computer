@@ -461,7 +461,15 @@ pub(crate) fn test_records() -> Vec<String> {
 static GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-fn install(prefix: &str, panic_hook: bool) -> Option<PathBuf> {
+/// Where a host's log files live: `<data-dir>/logs/` (registered as `writer.<date>.log`).
+pub fn host_log_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
+/// The one install path: `dir` is the log directory (`None` resolves the OS log dir for the
+/// desktop app and the CLI; a headless host passes its own through [`init_host`]). Keeping the
+/// one-shot [`INSTALLED`] guard means one process has one pipeline.
+fn install(dir: Option<&Path>, prefix: &str, panic_hook: bool) -> Option<PathBuf> {
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return None;
     }
@@ -472,7 +480,7 @@ fn install(prefix: &str, panic_hook: bool) -> Option<PathBuf> {
         Ordering::Relaxed,
     );
     let level = resolve_level(env.as_deref(), None);
-    let Some(dir) = log_dir() else {
+    let Some(dir) = dir.map(Path::to_path_buf).or_else(log_dir) else {
         eprintln!("logging: no log directory for this OS; file logs are off");
         return None;
     };
@@ -501,7 +509,7 @@ fn install(prefix: &str, panic_hook: bool) -> Option<PathBuf> {
 
 /// App startup: call first thing in `run()`.
 pub fn init_app() {
-    if let Some(dir) = install(APP_PREFIX, true) {
+    if let Some(dir) = install(None, APP_PREFIX, true) {
         tracing::info!(
             target: "app",
             version = env!("CARGO_PKG_VERSION"),
@@ -564,7 +572,14 @@ pub fn log_exit(stage: &str, code: Option<i32>) {
 
 /// `writer` CLI: same directory and retention, `cli.<date>.log`. Call [`shutdown`] before exit.
 pub fn init_cli() {
-    install(CLI_PREFIX, true);
+    install(None, CLI_PREFIX, true);
+}
+
+/// `writer serve`: the one pipeline writing `<data-dir>/logs/writer.<date>.log` (never the OS
+/// log dir / `$HOME`): the host owns its logging init, before the CLI's. Returns the log dir.
+pub fn init_host(data_dir: &Path, prefix: &str, panic_hook: bool) -> Option<PathBuf> {
+    let dir = host_log_dir(data_dir);
+    install(Some(&dir), prefix, panic_hook)
 }
 
 /// Flushes and stops the writer thread (process exit).

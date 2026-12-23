@@ -175,14 +175,14 @@ pub fn stop_vault_work(app: &tauri::AppHandle, root: &Path) {
 
 /// A window closed or left its vault: stop what its plugins and the features started for it
 /// (`features::Feature::on_workspace_close`).
-pub fn stop_window_work(app: &tauri::AppHandle, label: &str) {
+pub fn stop_window_work<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     stop_window_work_with(app, label, None);
 }
 
 /// [`stop_window_work`] with the feature hooks bounded: for a window's own teardown thread
 /// (`lib.rs`, `Destroyed`). A vault switch passes `None`: ordered, inline, nothing cut.
-pub fn stop_window_work_with(
-    app: &tauri::AppHandle,
+pub fn stop_window_work_with<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     label: &str,
     hooks: Option<crate::close::Limit>,
 ) {

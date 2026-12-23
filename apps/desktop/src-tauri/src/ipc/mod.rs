@@ -20,6 +20,7 @@
 pub mod bridge;
 pub mod call_digest;
 pub mod card_wait;
+pub(crate) mod chat;
 pub mod client;
 pub mod commands;
 pub mod endpoint;

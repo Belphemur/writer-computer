@@ -1247,6 +1247,13 @@ pub fn fail_ipc_command<R: Runtime>(app: &AppHandle<R>, id: &str) {
     fail_for_test_inner(app, id, "ipc", true);
 }
 
+/// [`fail_ipc_command`] on any host (the headless host's `ipc::Host`).
+pub fn fail_ipc_command_host(host: &dyn Host, id: &str) {
+    if let Some(features) = host.features() {
+        fail_with(&features, host, id, "ipc", true);
+    }
+}
+
 fn fail_for_test_inner<R: Runtime>(app: &AppHandle<R>, id: &str, boundary: &str, log: bool) {
     if let Some(host) = TauriHost::from_app(app) {
         if let Some(features) = host.features() {
@@ -1442,6 +1449,18 @@ pub fn busy<R: Runtime>(app: &AppHandle<R>) -> Vec<Busy> {
     app.try_state::<Arc<Features>>()
         .map(|f| lifecycle::busy(&f))
         .unwrap_or_default()
+}
+
+/// The started feature's scope (any host: the desktop's `TauriHost` or the headless host).
+pub fn scope_of_host(host: &dyn Host, id: &str) -> Option<FeatureScope> {
+    host.features().and_then(|f| lifecycle::scope_of(&f, id))
+}
+
+/// The state of type `T` that feature `id` keeps in its scope, on any host (`None` while the
+/// feature is not started).
+pub fn state_of_host<T: Send + Sync + 'static>(host: &dyn Host, id: &str) -> Option<Arc<T>> {
+    host.features()
+        .and_then(|f| lifecycle::state_of::<T>(&f, id))
 }
 
 /// The started feature's scope.

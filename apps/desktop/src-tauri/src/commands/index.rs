@@ -257,7 +257,7 @@ pub fn stamp_switch_changed_in(registry: &IndexRegistry, label: &str) {
 }
 
 /// A window closed: stop its index (off-thread; joining waits for the writer).
-pub fn stop_window(app: &tauri::AppHandle, label: &str) {
+pub fn stop_window<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     let Some(registry) = app.try_state::<IndexRegistry>() else {
         return;
     };

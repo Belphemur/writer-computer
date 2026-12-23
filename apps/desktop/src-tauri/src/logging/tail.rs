@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-/// The targets a view may ask for. A feature with logs worth seeing adds its target here.
-pub const WATCHABLE_TARGETS: &[&str] = &["git"];
+/// The targets a view may ask for. A feature with logs worth seeing adds its target here; the
+/// host logs (`serve`, `agent`, `gateway`, `control`) are read from `<data-dir>/logs` through the
+/// same pipeline.
+pub const WATCHABLE_TARGETS: &[&str] = &["git", "serve", "agent", "gateway", "control"];
 /// Most lines one `tail` returns.
 pub const TAIL_MAX_LINES: usize = 500;
 /// How much of the end of the file `tail` reads, however large the file is.
@@ -419,6 +421,27 @@ mod tests {
         let idle = Hub::new();
         idle.publish(&json("INFO", "git", "x"), now);
         assert_eq!(idle.parsed(), 0);
+    }
+
+    #[test]
+    fn every_host_log_target_is_watchable_and_tailed_from_a_host_log_dir() {
+        for target in ["git", "serve", "agent", "gateway", "control"] {
+            assert!(watchable(target), "{target}");
+        }
+        assert!(!watchable("bogus"));
+        let tmp = tempfile::tempdir().unwrap();
+        let host_dir = tmp.path().join("writer-data").join("logs");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let lines: Vec<String> = ["serve", "agent", "gateway", "control", "git"]
+            .iter()
+            .map(|t| json("INFO", t, &format!("{t} line")))
+            .collect();
+        write_log(&host_dir, "writer.2026-12-22.log", &lines);
+        for target in ["git", "serve", "agent", "gateway", "control"] {
+            let got = tail(&host_dir, target, 10);
+            assert_eq!(got.len(), 1, "{target}");
+            assert_eq!(got[0].message, format!("{target} line"));
+        }
     }
 
     #[test]

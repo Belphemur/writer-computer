@@ -103,8 +103,8 @@ pub(crate) fn get_merged_string_setting(
 /// (main window in `setup`, secondary windows in `open_workspace_in_new_window`
 /// and the single-instance handler) so every window has its own merged view
 /// of defaults + global + workspace settings.
-pub fn init_window_settings(
-    app: &tauri::AppHandle,
+pub fn init_window_settings<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &Arc<WorkspaceState>,
 ) -> Result<(), AppError> {
     let config_dir = app

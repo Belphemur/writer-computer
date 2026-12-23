@@ -56,6 +56,7 @@ pub mod relocate;
 mod secret_confirm;
 mod secret_consumers;
 mod secret_entry;
+pub mod serve;
 pub mod skills_edit;
 pub mod skills_run;
 pub mod skills_script;
@@ -107,7 +108,11 @@ pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 /// Push an open payload into the target window's pending-open queue and emit
 /// the notification so the frontend in that window drains it. Events are
 /// routed via `emit_to` so a drop onto window A never triggers window B.
-fn queue_open_event(app: &tauri::AppHandle, label: &str, payload: PendingOpenPayload) {
+fn queue_open_event<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    payload: PendingOpenPayload,
+) {
     if let Some(state) = app.state::<AppState>().get(label) {
         state.push_pending_open(payload.clone());
     }
@@ -117,7 +122,7 @@ fn queue_open_event(app: &tauri::AppHandle, label: &str, payload: PendingOpenPay
 /// Show a window and bring it forward. `set_focus` alone does nothing for a
 /// window the user hid with the last Cmd+W, so every "focus the existing
 /// window" path goes through here.
-fn reveal_window(window: &WebviewWindow) {
+fn reveal_window<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     let _ = window.show();
     let _ = window.set_focus();
 }
@@ -128,7 +133,7 @@ fn reveal_window(window: &WebviewWindow) {
 /// keeps its state so a Dock click brings it straight back), and the destroy
 /// event tears down the window's `WorkspaceState` (which drops the watcher,
 /// stopping FSEvents / inotify subscriptions).
-fn attach_window_handlers(app: &tauri::AppHandle, window: &WebviewWindow) {
+fn attach_window_handlers<R: tauri::Runtime>(app: &tauri::AppHandle<R>, window: &WebviewWindow<R>) {
     let label = window.label().to_string();
     let handle = app.clone();
     let this_window = window.clone();
@@ -203,8 +208,8 @@ fn attach_window_handlers(app: &tauri::AppHandle, window: &WebviewWindow) {
 /// If any existing window already hosts `workspace_path`, focus it rather
 /// than building a duplicate — the spec states each workspace gets at most
 /// one window at a time.
-pub(crate) fn open_new_workspace_window(
-    app: &tauri::AppHandle,
+pub(crate) fn open_new_workspace_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     workspace_path: String,
     file: Option<String>,
 ) -> Result<(), AppError> {
@@ -287,7 +292,10 @@ pub(crate) fn open_standalone_file_window(
 /// Build a secondary `WebviewWindow` whose `WorkspaceState` has already been
 /// seeded with a startup-open payload. Shared by workspace and standalone
 /// window creation.
-fn build_secondary_window(app: &tauri::AppHandle, label: String) -> Result<(), AppError> {
+fn build_secondary_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: String,
+) -> Result<(), AppError> {
     // Clone the main window's config (titlebar overlay, traffic-light
     // position, transparency, hudWindow vibrancy, `visible: false`) so
     // secondary windows look and animate identically. Rewrite the label,
@@ -310,7 +318,7 @@ fn build_secondary_window(app: &tauri::AppHandle, label: String) -> Result<(), A
     window_config.label = label.clone();
     window_config.center = false;
 
-    let window = (|| -> Result<WebviewWindow, AppError> {
+    let window = (|| -> Result<WebviewWindow<R>, AppError> {
         tauri::WebviewWindowBuilder::from_config(app, &window_config)
             .map_err(|e| AppError::Io(e.to_string()))?
             .build()
@@ -344,7 +352,7 @@ fn build_secondary_window(app: &tauri::AppHandle, label: String) -> Result<(), A
 /// Fail-soft: any missing monitor info or platform error leaves the window at
 /// its OS-default position — a positioning hiccup must never stop a window from
 /// opening.
-fn position_new_window(app: &tauri::AppHandle, window: &WebviewWindow) {
+fn position_new_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, window: &WebviewWindow<R>) {
     // Prefer the monitor under the cursor (where the user is working), then the
     // window's own monitor, then the primary monitor.
     let monitor = app

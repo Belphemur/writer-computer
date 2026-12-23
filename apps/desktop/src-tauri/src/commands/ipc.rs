@@ -7,6 +7,7 @@ use crate::commands::blocking;
 use crate::error::AppError;
 use crate::features;
 use crate::ipc::bridge::WindowBridge;
+use crate::ipc::chat::SessionChat;
 use crate::ipc::host::BoxFuture;
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::server::{self, Dispatcher, ServerHandle};
@@ -79,12 +80,12 @@ fn points_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<features::points::
         .map(|f| f.points.clone())
 }
 
-struct TauriIpcHost {
-    app: AppHandle,
+struct TauriIpcHost<R: tauri::Runtime> {
+    app: AppHandle<R>,
 }
 
-impl TauriIpcHost {
-    fn new(app: &AppHandle) -> Self {
+impl<R: tauri::Runtime> TauriIpcHost<R> {
+    fn new(app: &AppHandle<R>) -> Self {
         Self { app: app.clone() }
     }
 
@@ -98,7 +99,7 @@ impl TauriIpcHost {
     }
 }
 
-impl Host for TauriIpcHost {
+impl<R: tauri::Runtime> Host for TauriIpcHost<R> {
     fn app_version(&self) -> String {
         app_version_of(&self.app)
     }
@@ -124,25 +125,23 @@ impl Host for TauriIpcHost {
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
-        features::scope_of::<tauri::Wry>(&self.app, "python").map(|s| s.spawner())
+        features::scope_of::<R>(&self.app, "python").map(|s| s.spawner())
     }
 
     /// A chat with a live agent only: a session that ended is not a chat that can ask.
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        let session = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
-            &self.app, "agent",
-        )?
-        .by_chat(chat_id)
-        .filter(|s| s.is_live())?;
+        let session =
+            features::state_of::<R, crate::agent::session::AgentSessions>(&self.app, "agent")?
+                .by_chat(chat_id)
+                .filter(|s| s.is_live())?;
         Some(Arc::new(SessionChat(session)))
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        let session = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
-            &self.app, "agent",
-        )?
-        .by_backend_session(session)
-        .filter(|s| s.is_live())?;
+        let session =
+            features::state_of::<R, crate::agent::session::AgentSessions>(&self.app, "agent")?
+                .by_backend_session(session)
+                .filter(|s| s.is_live())?;
         Some(Arc::new(SessionChat(session)))
     }
 
@@ -164,7 +163,8 @@ impl Host for TauriIpcHost {
                     Some(label) => {
                         if focus {
                             if let Some(window) = app.get_webview_window(&label) {
-                                crate::reveal_window(&window);
+                                let _ = window.show();
+                                let _ = window.set_focus();
                             }
                         }
                         Ok(())
@@ -246,7 +246,7 @@ pub fn stop(app: &AppHandle) {
 }
 
 /// A window was destroyed: forget its readiness and fail what it still owed.
-pub fn window_gone(app: &AppHandle, label: &str) {
+pub fn window_gone<R: tauri::Runtime>(app: &AppHandle<R>, label: &str) {
     if let Some(bridge) = app.try_state::<WindowBridge>() {
         bridge.forget(label);
     }
@@ -278,132 +278,6 @@ pub async fn ipc_reply(
     };
     bridge.reply(window.label(), &id, answer);
     Ok(())
-}
-
-/// A chat's live session as the socket sees it ([`crate::ipc::ChatHandle`]).
-struct SessionChat(Arc<crate::agent::runner::Session>);
-
-impl crate::ipc::ChatHandle for SessionChat {
-    fn id(&self) -> String {
-        self.0.chat_id.clone()
-    }
-
-    fn project(&self) -> PathBuf {
-        self.0.project_dir().to_path_buf()
-    }
-
-    fn root(&self) -> PathBuf {
-        let root = self.0.root_dir();
-        root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
-    }
-
-    fn agent_results(&self, home: &std::path::Path) -> Option<PathBuf> {
-        self.0.saved_results(home)
-    }
-
-    fn temp_root(&self) -> Option<crate::pysandbox::chat_tmp::TempRoot> {
-        self.0.temp_root()
-    }
-
-    fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<crate::ipc::Approval, String> {
-        self.0.approve_run_as(
-            run.route,
-            run.names,
-            run.folders,
-            run.online,
-            run.digest,
-            run.input.clone(),
-            run.tool_call.clone(),
-            std::time::Instant::now(),
-            run.owner,
-            run.info,
-        )
-    }
-
-    fn ask_secrets(
-        &self,
-        rows: &[crate::ipc::SecretRow],
-    ) -> Result<crate::ipc::CardWaiter, String> {
-        self.0.ask_secrets(rows).map(|(_, waiter)| waiter)
-    }
-
-    fn wait_card(
-        &self,
-        card: &str,
-        command: &str,
-        tool_call: Option<String>,
-    ) -> crate::ipc::CardWaiter {
-        self.0.wait_card(card, command, tool_call)
-    }
-
-    fn note_run_lost(&self) {
-        // only a note: it rides with the user's next message or the end of a turn, never starts
-        // one (a Stop must stay stopped), and no send runs in a Drop on an async worker
-        self.0.note_lost_run();
-    }
-
-    fn expire_run_card(&self, request_id: &str) {
-        self.0.expire_run_card(request_id);
-    }
-
-    fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
-        self.0.note_vault_writes(rels)
-    }
-
-    fn note_late(&self, text: String) {
-        self.0.note_late(text);
-    }
-
-    fn begin_run(&self) -> Result<Option<crate::ipc::RunLease>, String> {
-        self.0.begin_run().map(Some)
-    }
-
-    fn count_secret_prompt(&self) -> Result<(), String> {
-        self.0.take_entry_prompt()
-    }
-
-    fn skill_chat_allowance(&self, key: &str) -> Option<crate::plugin_secrets::SkillRun> {
-        self.0.skill_chat_allowance(key)
-    }
-
-    fn route_of_key(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
-        self.0.tool_route(key)
-    }
-
-    fn shell_route_open(&self) -> bool {
-        self.0.shell_route_open()
-    }
-
-    fn backend_pid(&self) -> Option<u32> {
-        self.0.backend_pid()
-    }
-
-    fn agent_levels(&self) -> usize {
-        self.0.agent_levels()
-    }
-
-    fn serve_plugin_call(
-        &self,
-        session: &str,
-        call: &str,
-        tool: &str,
-        digest: &str,
-    ) -> Option<String> {
-        self.0.serve_plugin_call(session, call, tool, digest)
-    }
-
-    fn plugin_call_ready<'a>(
-        &'a self,
-        session: &'a str,
-        call: &'a str,
-        presented: Option<(&'a str, &'a str)>,
-    ) -> crate::ipc::BoxFuture<'a, ()> {
-        self.0.plugin_call_ready(session, call, presented)
-    }
-
-    fn tools_starting(&self) -> bool {
-        self.0.tools_starting()
-    }
 }
 
 #[cfg(test)]
@@ -518,5 +392,191 @@ mod tests {
             .unwrap();
         let v = crate::cli::cmd_app::wire_to_json(v);
         assert_eq!(v["version"], "1.2.3");
+    }
+}
+
+#[cfg(test)]
+mod control_registry_tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::features::HostKind;
+    use crate::ipc::protocol;
+    use crate::ipc::registry::{
+        Adapted, Call, CommandDescriptor, Ctx, Endpoint, InAppCaller, Origin, Rpc, Vault, VaultRule,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::time::Duration;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProbeArgs {
+        value: String,
+    }
+
+    struct ProbeRpc;
+
+    impl Rpc for ProbeRpc {
+        type Args = ProbeArgs;
+        type Reply = serde_json::Value;
+
+        fn name(&self) -> &'static str {
+            "test:probe"
+        }
+
+        fn call(
+            &self,
+            call: Call,
+            args: ProbeArgs,
+        ) -> crate::ipc::BoxFuture<'static, Result<Self::Reply, crate::ipc::IpcError>> {
+            crate::ipc::boxed(async move {
+                let args_nil = call.args == rmpv::Value::Nil;
+                let origin = match &call.origin {
+                    Origin::Control { device_id } => {
+                        serde_json::json!({ "control": device_id })
+                    }
+                    Origin::InApp(caller) => serde_json::json!({ "inApp": caller.chat }),
+                    Origin::Socket(_) => serde_json::json!({ "socket": true }),
+                };
+                Ok(serde_json::json!({
+                    "value": args.value,
+                    "argsNil": args_nil,
+                    "origin": origin,
+                    "routingDefault": call.routing == protocol::Routing::default(),
+                    "vault": call.vault.as_ref().map(|v| v.root.to_string_lossy().into_owned()),
+                    "command": call.command.name(),
+                    "feature": call.command.descriptor().feature,
+                }))
+            })
+        }
+    }
+
+    const fn probe_descriptor() -> CommandDescriptor {
+        CommandDescriptor {
+            vault: VaultRule::Optional,
+            timeout: Duration::from_secs(5),
+            feature: None,
+            tools: &[],
+        }
+    }
+
+    static PROBE: Adapted<ProbeRpc> = Adapted::new(ProbeRpc, probe_descriptor());
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn raw_probe() -> rmpv::Value {
+        protocol::to_wire(&serde_json::json!({ "value": "secret-token" })).unwrap()
+    }
+
+    #[test]
+    fn one_rpc_runs_over_control_and_desktop_hosts_through_adapted() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let settings =
+            Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+        let serve = crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings);
+        let serve_host: Arc<dyn crate::ipc::Host> = Arc::new(serve);
+
+        let ctx = Ctx::for_control(
+            serve_host,
+            Some(Vault {
+                root: root.clone(),
+                open: true,
+            }),
+            &PROBE,
+        );
+        let reply = rt()
+            .block_on(PROBE.call_dyn(
+                ctx,
+                raw_probe(),
+                Origin::Control {
+                    device_id: "desk-1".into(),
+                },
+            ))
+            .unwrap();
+        let reply = crate::cli::cmd_app::wire_to_json(reply);
+        assert_eq!(reply["value"], "secret-token");
+        assert_eq!(reply["argsNil"], true);
+        assert_eq!(reply["origin"]["control"], "desk-1");
+        assert_eq!(reply["routingDefault"], true);
+        assert_eq!(reply["vault"], root.to_string_lossy().as_ref());
+        assert_eq!(reply["command"], "test:probe");
+        assert_eq!(reply["feature"], serde_json::Value::Null);
+
+        let app = tauri::test::mock_app();
+        let desktop_host: Arc<dyn crate::ipc::Host> = Arc::new(TauriIpcHost::new(app.handle()));
+        let ctx = Ctx {
+            host: Arc::clone(&desktop_host),
+            vault: Some(Vault {
+                root: root.clone(),
+                open: true,
+            }),
+            command: &PROBE,
+            routing: protocol::Routing::default(),
+        };
+        let reply = rt()
+            .block_on(PROBE.call_dyn(
+                ctx,
+                raw_probe(),
+                Origin::InApp(InAppCaller {
+                    chat: "chat-1".into(),
+                    tool_call: None,
+                }),
+            ))
+            .unwrap();
+        let reply = crate::cli::cmd_app::wire_to_json(reply);
+        assert_eq!(reply["value"], "secret-token");
+        assert_eq!(reply["argsNil"], false);
+        assert_eq!(reply["origin"]["inApp"], "chat-1");
+        assert_eq!(reply["routingDefault"], true);
+    }
+
+    #[test]
+    fn call_args_is_nil_for_control_and_keeps_the_raw_value_for_socket_and_in_app() {
+        let app = tauri::test::mock_app();
+        let host: Arc<dyn crate::ipc::Host> = Arc::new(TauriIpcHost::new(app.handle()));
+        let raw = raw_probe();
+
+        let control = Call::from_ctx(
+            Ctx::for_control(Arc::clone(&host), None, &PROBE),
+            raw.clone(),
+            Origin::Control {
+                device_id: "desk-1".into(),
+            },
+        );
+        assert_eq!(control.args, rmpv::Value::Nil);
+        assert!(matches!(
+            control.origin,
+            Origin::Control { ref device_id } if device_id == "desk-1"
+        ));
+        // nothing on the call carries what the handler decoded
+        let shown = format!("{:?}", control.args);
+        assert!(!shown.contains("secret-token"), "{shown}");
+
+        let in_app = Call::from_ctx(
+            Ctx::for_control(Arc::clone(&host), None, &PROBE),
+            raw.clone(),
+            Origin::InApp(InAppCaller {
+                chat: "chat-1".into(),
+                tool_call: None,
+            }),
+        );
+        assert_eq!(in_app.args, raw);
+
+        let socket = Call::from_ctx(
+            Ctx::for_control(Arc::clone(&host), None, &PROBE),
+            raw.clone(),
+            Origin::Socket(crate::ipc::peer::Peer {
+                id: None,
+                procs: Arc::new(crate::ipc::peer::SystemProcesses),
+                launcher: None,
+            }),
+        );
+        assert_eq!(socket.args, raw);
     }
 }
