@@ -35,6 +35,11 @@ vi.mock("../web/ipc", () => ({
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
 }));
+// the embed's file resolution listens through core (`hooks/use-index-changed.ts`): the same event
+vi.mock("@/lib/content-search", async (importActual) => ({
+  ...(await importActual<typeof import("@/lib/content-search")>()),
+  onIndexChanged: (handler: never) => ipc.onIndexChanged(handler),
+}));
 
 import {
   BaseEmbedWidget,

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
-import { onIndexChanged } from "../ipc";
+import { useIndexChanged } from "@/hooks/use-index-changed";
 import { resolveVaultLink } from "@/lib/link-activation";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 
 export type EmbeddedFile =
   | { status: "loading" }
@@ -11,9 +11,10 @@ export type EmbeddedFile =
   | { status: "error"; message: string };
 
 /**
- * Resolves the target of `![[x.base]]` (relative to the embedding note) to an absolute path.
+ * Resolves the target of an embed, `![[x.base]]` or `![[x.chart]]` (relative to the embedding note),
+ * to an absolute path.
  * A missing file is a state, not an error: it re-resolves when the index reports a change, so
- * creating the base makes the embed appear. Resolution failures are surfaced, never swallowed.
+ * creating the file makes the embed appear. Resolution failures are surfaced, never swallowed.
  */
 export function useEmbeddedFile(target: string, notePath: string | undefined): EmbeddedFile {
   const [state, setState] = useState<{ key: string; value: EmbeddedFile } | null>(null);
@@ -48,21 +49,7 @@ export function useEmbeddedFile(target: string, notePath: string | undefined): E
   }, [key, target, notePath, attempt]);
 
   const missing = state?.key === key && state.value.status === "missing";
-  useEffect(() => {
-    if (!missing) return;
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    onIndexChanged(() => {
-      if (!disposed) setAttempt((n) => n + 1);
-    }).then(
-      (fn) => (disposed ? fn() : (unlisten = fn)),
-      () => undefined,
-    );
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [missing]);
+  useIndexChanged(() => setAttempt((n) => n + 1), missing);
 
   return state?.key === key ? state.value : { status: "loading" };
 }

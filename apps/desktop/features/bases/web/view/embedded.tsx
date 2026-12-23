@@ -8,9 +8,10 @@ import type { BaseViewProps, ViewConfig } from "../lib/view-registry";
 import { BaseToolbar } from "./base-toolbar";
 import { useBaseConfig } from "./use-base-config";
 import { useBaseEdits } from "./use-base-edits";
-import { errorMessage, useBaseQuery, type BaseSource } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
+import { useBaseQuery, type BaseSource } from "./use-base-query";
 import { useCellActions } from "./use-cell-actions";
-import { useEmbeddedFile } from "./use-embedded-file";
+import { useEmbeddedFile } from "@/hooks/use-embedded-file";
 import { BaseViewBody, ErrorBanner, extrasFor } from "./view-content";
 
 /**

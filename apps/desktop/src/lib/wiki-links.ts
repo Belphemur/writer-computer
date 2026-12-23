@@ -94,6 +94,13 @@ export function wikiLinkInner(value: string): string {
   return value.trim().replace(/^\[\[|\]\]$/g, "");
 }
 
+/** The inner text of a line that is exactly one `![[...]]` embed (surrounding blanks allowed), or
+ *  null: what a file embedded alone on its line is written as. */
+export function embedLineInner(text: string): string | null {
+  const line = text.trim();
+  return line.startsWith("!") && isWikiLink(line.slice(1)) ? wikiLinkInner(line.slice(1)) : null;
+}
+
 /** [`parseWikiLink`] of a bracketed value. */
 export function parseWikiLinkValue(value: string): ParsedWikiLink {
   return parseWikiLink(wikiLinkInner(value));

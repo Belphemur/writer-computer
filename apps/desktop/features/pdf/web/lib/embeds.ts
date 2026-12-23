@@ -5,7 +5,7 @@
 import { isDocumentName } from "@/lib/attachments";
 import { getFileName } from "@/lib/paths";
 import { parsePdfAnchor } from "@/lib/pdf-anchor";
-import { isWikiLink, parseWikiLink, wikiLinkInner } from "@/lib/wiki-links";
+import { embedLineInner, parseWikiLink } from "@/lib/wiki-links";
 
 /** The embed's default height in pixels. */
 export const PDF_EMBED_DEFAULT_HEIGHT = 480;
@@ -32,7 +32,6 @@ export function parsePdfEmbedTarget(inner: string): PdfEmbed | null {
 
 /** A whole line that is exactly one `![[...]]` embed of a PDF (surrounding blanks allowed). */
 export function parsePdfEmbedLine(text: string): PdfEmbed | null {
-  const line = text.trim();
-  if (!line.startsWith("!") || !isWikiLink(line.slice(1))) return null;
-  return parsePdfEmbedTarget(wikiLinkInner(line.slice(1)));
+  const inner = embedLineInner(text);
+  return inner === null ? null : parsePdfEmbedTarget(inner);
 }

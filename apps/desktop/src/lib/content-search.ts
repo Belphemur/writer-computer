@@ -95,8 +95,13 @@ export function searchKinds(): Promise<SearchKind[]> {
   return invoke("search_kinds");
 }
 
+/** `index://changed`: a batch of the workspace `root` at `epoch` (`isWorkspaceEventCurrent`). */
 export interface IndexChangedPayload {
+  root: string;
+  epoch: number;
+  /** "Everything may have changed"; `paths` is then empty. */
   full: boolean;
+  /** Vault-relative paths written or removed. */
   paths: string[];
 }
 

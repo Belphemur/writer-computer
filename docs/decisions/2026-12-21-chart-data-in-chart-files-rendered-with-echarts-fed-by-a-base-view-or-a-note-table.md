@@ -184,3 +184,23 @@ Four phases, one at a time, each validated and reviewed before the next.
   `bindings.rs` (the `tauri-specta` export of its types), besides `mod.rs` and, from phase 4, `ipc.rs`. It is the layout of
   the other features with commands, and it keeps `mod.rs` to the registration. Every other file stays Tauri-free; the test
   `only_the_glue_of_the_feature_names_tauri` holds the list.
+
+## Amended 2026-12-23 (phase 3b, the ECharts spike and what it settled; decided in auto mode, review)
+
+Measured in headless Chrome on the maintainer's machine, at a pixel ratio of 2; the app's webview was not measured.
+
+- **Canvas.** SVG is as fast for lines (10,000 rows of 50 series: 240 ms against 196 ms) but keeps every mark as a DOM node
+  (5,000 points are 5,062 nodes, 50,000 bars 50,052), and the bounds allow 500,000. The renderer is chosen per chart, and
+  registering SVG too adds about 20 kB, so phase 4 can register it for `chart:export format=svg` (its server mode needs no
+  DOM). Text in a chart cannot be selected with either as ECharts draws it. A canvas has one pixel ratio for life: a change
+  of display makes a new chart, and the zoom starts over.
+- **Import shape.** `echarts/core` with bar, line, pie, scatter, grid, legend, title, tooltip and the inside zoom is 581 kB
+  (194 kB gzip), against 1,122 kB (369 kB) for the full build. In the app's build it is one lazy chunk of 578 kB (195 kB).
+- **Recolouring** is the same call as a redraw: the whole option again, with the new colours, merged into the live chart.
+  The zoom and the hidden series stay, since the option never names them. ECharts' own `setTheme` is not needed.
+- **At the bounds** (10,000 rows of 50 series) ECharts' defaults are not usable: a scatter had not finished drawing when
+  the 60 s measurement gave up, and bars take 1.8 s. With its large mode from 2,000 rows, no progressive drawing and lines
+  reduced to the extremes of each pixel, two runs over the five forms gave a first draw of 140 to 285 ms, a zoom step of
+  40 to 205 ms and a redraw of 140 to 315 ms, in headless Chrome and not in the app's own webview. `MAX_ROWS` stays
+  10,000. The answer is 4.3 MB of JSON, parsed in 4 ms; its way through Tauri and the memory it takes were not measured.
+- **Tooltips** are elements built with text nodes and handed to ECharts, never a string it would read as HTML.

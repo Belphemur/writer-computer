@@ -24,7 +24,7 @@ import type { TasksRowsService } from "@features/tasks/web/api";
 
 /** The id of the tasks feature's service (its `provides`); a type-only import cannot carry it. */
 const TASKS_ROWS = "tasks.rows";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 import { hasUnsavedEditorChanges, reloadOpenNoteAfterWrite } from "@/lib/open-note-sync";
 
 /** One written property: enough to write the previous or the next value back. */

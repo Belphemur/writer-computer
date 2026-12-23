@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getWorkspaceEventIdentity, getWorkspaceRoot } from "@/hooks/workspace-api";
 import { indexChangeEffect, type IndexChangeEffect } from "../lib/events";
 import { extraColumnsToAdd, withExtraColumns } from "../lib/base-yaml";
+import { errorMessage } from "@/lib/error-message";
 import { baseParseText, baseQuery, baseQueryText, baseRead, onIndexChanged } from "../ipc";
 import { toRelativePath } from "../lib/paths";
 import type {
@@ -66,21 +67,6 @@ const INITIAL: BaseQueryState = {
   querying: false,
   liveError: null,
 };
-
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object") {
-    const m = (error as { message?: unknown }).message;
-    if (typeof m === "string") return m;
-    try {
-      return JSON.stringify(error);
-    } catch {
-      // fall through
-    }
-  }
-  return String(error);
-}
 
 const rowPathCache = new WeakMap<BaseQueryResult, Set<string>>();
 function rowPathsOf(result: BaseQueryResult | null): ReadonlySet<string> {
