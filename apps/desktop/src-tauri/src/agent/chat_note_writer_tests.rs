@@ -464,3 +464,125 @@ fn flush_and_shutdown_return_when_the_worker_failed_to_start() {
     writer.flush_all();
     writer.shutdown();
 }
+
+fn blocking_writes() -> Arc<BlockingWrites> {
+    Arc::new(BlockingWrites {
+        calls: AtomicUsize::new(0),
+        paths: Mutex::new(Vec::new()),
+        window: "main".into(),
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+    })
+}
+
+fn release_blocking_write(b: &BlockingWrites) {
+    let mut g = b.release.0.lock().unwrap();
+    *g = true;
+    b.release.1.notify_all();
+}
+
+/// Keep sending probe messages until a transition refuses one (returns its id); every accepted
+/// probe id is pushed to `accepted`.
+fn probe_until_refused(writer: &ChatNoteWriter, accepted: &mut Vec<String>) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut i = 0usize;
+    loop {
+        let id = format!("probe-{i}");
+        if writer.send(ID, &msg(&id, &format!("Message {id}."))) {
+            accepted.push(id);
+        } else {
+            return id;
+        }
+        i += 1;
+        assert!(
+            Instant::now() < deadline,
+            "the transition never refused a send"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn open_refuses_new_sends_while_replacing_and_flushes_every_accepted_one() {
+    let (_d, root) = vault();
+    let blocking = blocking_writes();
+    let b = Arc::clone(&blocking);
+    let writes: WritesFor = Arc::new(move |_label| {
+        let w: Arc<dyn Writes + Send + Sync> = b.clone();
+        w
+    });
+    let writer = Arc::new(ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(1),
+        writes,
+        Arc::new(|| T0),
+    ));
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    assert!(writer.send(ID, &msg("m-u1", "Accepted before replace.")));
+    wait_until(
+        &blocking.entered,
+        "the first save to enter the own-write mark",
+    );
+    let w2 = Arc::clone(&writer);
+    let opener = std::thread::spawn(move || {
+        w2.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    });
+    let mut accepted = Vec::new();
+    let refused = probe_until_refused(&writer, &mut accepted);
+    release_blocking_write(&blocking);
+    opener.join().unwrap();
+    writer.flush_all();
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Accepted before replace."), "{md}");
+    for id in &accepted {
+        assert!(
+            md.contains(&format!("Message {id}.")),
+            "accepted {id} was lost from {md}"
+        );
+    }
+    assert!(!md.contains(&format!("Message {refused}.")));
+    assert!(
+        writer.note(ID).unwrap().messages.is_empty(),
+        "the replacement slot holds no old messages"
+    );
+}
+
+#[test]
+fn close_refuses_new_sends_while_closing_and_flushes_every_accepted_one() {
+    let (_d, root) = vault();
+    let blocking = blocking_writes();
+    let b = Arc::clone(&blocking);
+    let writes: WritesFor = Arc::new(move |_label| {
+        let w: Arc<dyn Writes + Send + Sync> = b.clone();
+        w
+    });
+    let writer = Arc::new(ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(1),
+        writes,
+        Arc::new(|| T0),
+    ));
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    assert!(writer.send(ID, &msg("m-u1", "Accepted before close.")));
+    wait_until(
+        &blocking.entered,
+        "the first save to enter the own-write mark",
+    );
+    let w2 = Arc::clone(&writer);
+    let closer = std::thread::spawn(move || w2.close(ID));
+    let mut accepted = Vec::new();
+    let refused = probe_until_refused(&writer, &mut accepted);
+    release_blocking_write(&blocking);
+    closer.join().unwrap();
+    writer.flush_all();
+    assert!(writer.note(ID).is_none(), "the slot is removed");
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Accepted before close."), "{md}");
+    for id in &accepted {
+        assert!(
+            md.contains(&format!("Message {id}.")),
+            "accepted {id} was lost from {md}"
+        );
+    }
+    assert!(!md.contains(&format!("Message {refused}.")));
+}

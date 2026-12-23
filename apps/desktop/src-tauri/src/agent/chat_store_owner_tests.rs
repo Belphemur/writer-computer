@@ -1465,3 +1465,32 @@ fn an_untrusted_handoff_comment_is_bounded_on_parse() {
     assert_eq!(h.summary, "Goal");
     assert_eq!(h.reason, None);
 }
+
+#[test]
+fn handoff_refuses_to_bump_the_epoch_past_u32_max() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let path = find(&root, ID).unwrap().unwrap();
+    let max_epoch = patch::set_property(
+        &load(&root, ID).unwrap().1,
+        K_OWNER_EPOCH,
+        &json!(u32::MAX),
+        None,
+    )
+    .unwrap();
+    std::fs::write(&path, &max_epoch).unwrap();
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(u32::MAX));
+    let err = handoff(
+        &root,
+        ID,
+        &expected,
+        "dev-b",
+        comment("dev-b", "Goal"),
+        5000,
+        &Quiet,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ChatStoreError::Invalid(_)), "{err:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), max_epoch);
+}

@@ -19,6 +19,16 @@ pub type WritesFor = Arc<dyn Fn(&str) -> Arc<dyn Writes + Send + Sync> + Send + 
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// One slot's lifecycle under the writer mutex: `Replacing` and `Closing` refuse new updates
+/// while a flush runs, so no accepted change can land between a flush and the slot's
+/// replacement or removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Open,
+    Replacing,
+    Closing,
+}
+
 struct Slot {
     note: NoteState,
     chat: BuildChat,
@@ -26,6 +36,7 @@ struct Slot {
     owner: Option<String>,
     epoch: Option<u32>,
     label: String,
+    state: SlotState,
     dirty: bool,
     writing: bool,
     due: Option<Instant>,
@@ -110,9 +121,18 @@ impl ChatNoteWriter {
         owner: Option<String>,
         epoch: Option<u32>,
     ) {
-        let exists = self.shared.lock().slots.contains_key(chat_id);
+        let mut g = self.shared.lock();
+        let exists = if let Some(slot) = g.slots.get_mut(chat_id) {
+            // refuse new updates while the old slot flushes, so none can land after the flush
+            // returns and before this call replaces the slot
+            slot.state = SlotState::Replacing;
+            true
+        } else {
+            false
+        };
+        drop(g);
         if exists {
-            // a pending write of the slot being replaced lands first: queueing it would lose it
+            // a pending write of the slot being replaced lands first: dropping it would lose it
             self.flush(chat_id);
         }
         let mut g = self.shared.lock();
@@ -125,6 +145,7 @@ impl ChatNoteWriter {
                 owner,
                 epoch,
                 label: label.to_string(),
+                state: SlotState::Open,
                 dirty: false,
                 writing: false,
                 due: None,
@@ -137,9 +158,22 @@ impl ChatNoteWriter {
     /// Flush any pending write and drop the chat's in-memory state (the host closes a chat's
     /// session or deletes it): the slot no longer grows the map or takes part in worker wakes.
     pub fn close(&self, chat_id: &str) {
+        {
+            let mut g = self.shared.lock();
+            let Some(slot) = g.slots.get_mut(chat_id) else {
+                return;
+            };
+            // refuse new updates while the pending write flushes and the slot leaves
+            slot.state = SlotState::Closing;
+        }
         self.flush(chat_id);
         let mut g = self.shared.lock();
-        g.slots.remove(chat_id);
+        if g.slots
+            .get(chat_id)
+            .is_some_and(|s| s.state == SlotState::Closing)
+        {
+            g.slots.remove(chat_id);
+        }
         self.shared.cv.notify_all();
     }
 
@@ -156,46 +190,52 @@ impl ChatNoteWriter {
     pub fn set_chosen_model(&self, chat_id: &str, chosen_model: Option<Option<String>>) {
         let mut g = self.shared.lock();
         if let Some(slot) = g.slots.get_mut(chat_id) {
-            slot.chosen_model = chosen_model;
+            if slot.state == SlotState::Open {
+                slot.chosen_model = chosen_model;
+            }
         }
     }
 
     /// Record an accepted send: the note has the message at once (marked unsent) and a write is
-    /// scheduled after the debounce.
-    pub fn send(&self, chat_id: &str, msg: &SentMessage) {
-        self.update(chat_id, |note| chat_fold::record_send(note, msg), true);
+    /// scheduled after the debounce. `false`: the chat is closing or being replaced, so the
+    /// message was refused and nothing changed.
+    pub fn send(&self, chat_id: &str, msg: &SentMessage) -> bool {
+        self.update(chat_id, |note| chat_fold::record_send(note, msg), true)
     }
 
     /// Record an accepted steer: it joins the note after the running turn's assistant message.
-    pub fn steer(&self, chat_id: &str, msg: &SentMessage) {
-        self.update(chat_id, |note| chat_fold::record_steer(note, msg), true);
+    pub fn steer(&self, chat_id: &str, msg: &SentMessage) -> bool {
+        self.update(chat_id, |note| chat_fold::record_steer(note, msg), true)
     }
 
     /// The backend took the message: its `unsent` mark clears.
-    pub fn mark_delivered(&self, chat_id: &str, message_id: &str) {
+    pub fn mark_delivered(&self, chat_id: &str, message_id: &str) -> bool {
         let id = message_id.to_string();
-        self.update(chat_id, |note| chat_fold::mark_delivered(note, &id), true);
+        self.update(chat_id, |note| chat_fold::mark_delivered(note, &id), true)
     }
 
     /// The message never went out: it leaves the note.
-    pub fn unrecord_send(&self, chat_id: &str, message_id: &str) {
+    pub fn unrecord_send(&self, chat_id: &str, message_id: &str) -> bool {
         let id = message_id.to_string();
-        self.update(chat_id, |note| chat_fold::unrecord_send(note, &id), true);
+        self.update(chat_id, |note| chat_fold::unrecord_send(note, &id), true)
     }
 
     /// One backend event. Streaming deltas do not schedule a write; `turn-finished`, session
-    /// changes and `system/init` do.
+    /// changes and `system/init` do. `false`: the slot is missing, closing or being replaced.
     pub fn event(
         &self,
         chat_id: &str,
         event: &AgentEvent,
         now: i64,
         lines: Option<chat_fold::LineLookup<'_>>,
-    ) {
+    ) -> bool {
         let mut g = self.shared.lock();
         let Some(slot) = g.slots.get_mut(chat_id) else {
-            return;
+            return false;
         };
+        if slot.state != SlotState::Open {
+            return false;
+        }
         // only the session-start arm needs the pre-event facts; the streaming delta path copies
         // nothing out of the note
         let before_session = match event {
@@ -246,6 +286,7 @@ impl ChatNoteWriter {
             slot.due = Some(Instant::now() + self.shared.delay);
             self.shared.cv.notify_all();
         }
+        true
     }
 
     /// A snapshot of a chat's in-memory note state (tests and callers that inspect it).
@@ -257,11 +298,14 @@ impl ChatNoteWriter {
             .map(|s| s.note.clone())
     }
 
-    fn update(&self, chat_id: &str, f: impl FnOnce(NoteState) -> NoteState, dirty: bool) {
+    fn update(&self, chat_id: &str, f: impl FnOnce(NoteState) -> NoteState, dirty: bool) -> bool {
         let mut g = self.shared.lock();
         let Some(slot) = g.slots.get_mut(chat_id) else {
-            return;
+            return false;
         };
+        if slot.state != SlotState::Open {
+            return false;
+        }
         let note = std::mem::take(&mut slot.note);
         slot.note = f(note);
         if dirty {
@@ -269,6 +313,7 @@ impl ChatNoteWriter {
             slot.due = Some(Instant::now() + self.shared.delay);
             self.shared.cv.notify_all();
         }
+        true
     }
 
     /// Write now (ignoring the debounce) and wait until the chat has no pending write. Returns at
