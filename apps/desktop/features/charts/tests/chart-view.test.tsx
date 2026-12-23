@@ -62,6 +62,9 @@ vi.mock("@/hooks/editor-api", async (importActual) => ({
   getActiveFilePath: () => null,
   navigateToFile: vi.fn(async (path: string) => void env.opened.push({ path, intent: "current" })),
   openFileFromLink: vi.fn(async (path: string) => void env.opened.push({ path, intent: "new" })),
+  openFileAsTextInNewTab: vi.fn(
+    async (path: string) => void env.opened.push({ path, intent: "text" }),
+  ),
 }));
 // the loader of the library, whose first load can fail; the library itself is a fake
 vi.mock("../web/lib/echarts-loader", async () => {
@@ -204,6 +207,10 @@ describe("the tab", () => {
       "sourceNo table",
     ]);
     expect(env.charts).toHaveLength(0);
+    const open = id("chart-problems")!.querySelector("button")!;
+    expect(open.textContent).toBe("Open as text");
+    await click(open);
+    expect(env.opened).toEqual([{ path: "/v/Sales.chart", intent: "text" }]);
   });
 
   it("warnings are a count that opens the list", async () => {

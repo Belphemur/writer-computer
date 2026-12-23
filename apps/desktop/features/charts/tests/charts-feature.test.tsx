@@ -39,6 +39,9 @@ import { pageKindView } from "@/components/editor-area/page-kinds/views";
 import { FileIcon } from "@/components/sidebar/file-tree-icons";
 import { isFeatureActive } from "@/lib/features/active";
 import { editorExtensionContributions } from "@/lib/features/editor-extensions";
+import { ipcRequestHandlers } from "@/lib/features/ipc-requests";
+import { menuContributions } from "@/lib/features/menus";
+import { featurePaletteCommands } from "@/lib/features/palette";
 import { slotContributions } from "@/lib/features/slots";
 import { useFeatureHealth } from "@/stores/feature-health-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -50,7 +53,14 @@ import charts from "../web";
 
 const mine = (xs: readonly { owner: string }[]) =>
   xs.filter((x) => x.owner === "builtin:charts").length;
-const counts = () => [mine(slotContributions.list()), mine(editorExtensionContributions.list())];
+const counts = () =>
+  [
+    slotContributions,
+    editorExtensionContributions,
+    ipcRequestHandlers,
+    featurePaletteCommands,
+    menuContributions,
+  ].map((registry) => mine(registry.list()));
 const settle = () => new Promise((r) => setTimeout(r, 0));
 
 beforeEach(async () => {
@@ -61,12 +71,12 @@ beforeEach(async () => {
 afterEach(() => useSettingsStore.setState({ settings: {} }));
 
 describe("registration", () => {
-  it("the kill switch removes the tab and the embeds, and turning it on restores them", async () => {
-    await vi.waitFor(() => expect(counts()).toEqual([1, 1]));
+  it("the kill switch removes the tab, the embeds, the image and New chart, and turning it on restores them", async () => {
+    await vi.waitFor(() => expect(counts()).toEqual([1, 1, 1, 1, 1]));
     useSettingsStore.setState({ settings: { "features.charts.enabled": false } });
-    await vi.waitFor(() => expect(counts()).toEqual([0, 0]));
+    await vi.waitFor(() => expect(counts()).toEqual([0, 0, 0, 0, 0]));
     useSettingsStore.setState({ settings: {} });
-    await vi.waitFor(() => expect(counts()).toEqual([1, 1]));
+    await vi.waitFor(() => expect(counts()).toEqual([1, 1, 1, 1, 1]));
   });
 
   it("the manifest lists the ids the definition registers", () => {
@@ -74,6 +84,25 @@ describe("registration", () => {
     expect(charts.id).toBe(manifest.id);
     expect(manifest.contributes.slots).toEqual(c.slots!.map((x) => x.id));
     expect(manifest.contributes.editorExtensions).toEqual(c.editorExtensions!.map((x) => x.id));
+    expect(manifest.contributes.ipcRequests).toEqual(c.ipcRequests!.map((x) => x.id));
+    expect(c.ipcRequests![0]!.topic).toBe("charts:render");
+    const words = ({
+      id,
+      label,
+      description,
+    }: {
+      id: string;
+      label: string;
+      description?: string;
+    }) => ({
+      id,
+      label,
+      description,
+    });
+    expect(manifest.contributes.commands.map(words)).toEqual(c.commands!.map(words));
+    expect(manifest.contributes.menus).toEqual({
+      "sidebar-create": c.menus!["sidebar-create"]!.map((x) => x.id),
+    });
     expect(schema.settings.find((e) => e.key === "features.charts.enabled")).toMatchObject({
       type: "boolean",
       default: true,
@@ -135,7 +164,7 @@ describe("the library", () => {
         .map((i) => i.spec),
     );
 
-  it("the feature's index is light: the manifest and defineFeature", () => {
+  it("the feature's index is light: none of its own modules", () => {
     const own = [...staticGraph(resolve(DESKTOP, "features/charts/web/index.ts"))]
       .map(rel)
       .filter((f) => f.startsWith("features/charts/"));
@@ -149,6 +178,7 @@ describe("the library", () => {
     // loaded with every note, and with every chart tab before its data: still no ECharts
     "features/charts/web/embed-decorations.ts",
     "features/charts/web/components/chart-view.tsx",
+    "features/charts/web/render.ts",
   ]) {
     it(`${entry} reaches no ECharts`, () => {
       expect(staticSpecs(entry).filter((s) => LIB.test(s))).toEqual([]);

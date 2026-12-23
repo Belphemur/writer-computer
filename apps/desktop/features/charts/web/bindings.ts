@@ -15,6 +15,11 @@ export const commands = {
 	 * vault, a path outside it or that is no chart, no such file), never about the chart.
 	 */
 	chartTable: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<ChartTable>("plugin:charts|chart_table", { path }, options),
+	/**
+	 * "New chart": a chart named `Chart` (`Chart 2`, `Chart 3`… while one is there) in `folder`
+	 * (vault-relative, empty for the vault itself). The answer is its vault-relative path.
+	 */
+	chartNew: (folder: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:charts|chart_new", { folder }, options),
 };
 
 /** Built-in Tauri events */

@@ -1,13 +1,15 @@
 //! The feature as a whole: its manifest against what it contributes, the CLI help against the
-//! model's keys, the four `writer chart:*` commands through the real argument parser on a
-//! synthetic vault (a note's table and a base's view), the kill switch, and a rename of a chart's
+//! model's keys, the skill against the commands, the model and its own examples, the `writer
+//! chart:*` commands through the real argument parser on a synthetic vault (a note's table and a
+//! base's view), the image commands against a fake window, "New chart", the kill switch, and a rename of a chart's
 //! source through `relocate` with the feature on and off.
 
 use super::*;
-use crate::cli::{execute, Env, Outcome, EXIT_FAIL, EXIT_OK, EXIT_USAGE};
+use crate::cli::{execute, Env, Outcome, EXIT_FAIL, EXIT_NOT_RUNNING, EXIT_OK, EXIT_USAGE};
 use crate::code_files::{with_policy_for_test, Policy};
 use crate::features::Manifest;
 use crate::index::{Index, OpenParams};
+use crate::ipc::{render_testkit, ErrorCode, IpcError};
 use crate::relocate::{apply, plan};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -139,6 +141,13 @@ fn the_manifest_names_exactly_what_the_feature_contributes() {
     assert!(cli::COMMANDS
         .iter()
         .all(|c| c.feature == Some("charts") && c.group == "Charts"));
+    let ipc: BTreeSet<String> = super::ipc::COMMANDS
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+    assert_eq!(strings(&raw["rust"]["ipcCommands"]), ipc);
+    let skills: BTreeSet<String> = SKILLS.iter().map(|s| s.name.to_string()).collect();
+    assert_eq!(strings(&raw["rust"]["skills"]), skills);
     let m: Manifest = serde_json::from_value(raw).unwrap();
     assert_eq!(m.id, "charts");
     assert_eq!(
@@ -191,6 +200,116 @@ fn the_spec_document_names_every_key_of_the_model() {
             k.name
         );
     }
+}
+
+// ---------- the skill ----------
+
+const SKILL: &str = include_str!("../skills/writer-charts/SKILL.md");
+
+/// The fenced blocks of the skill in `lang`.
+fn blocks(lang: &str) -> Vec<&'static str> {
+    SKILL
+        .split(&format!("\n```{lang}\n"))
+        .skip(1)
+        .map(|b| b.split("\n```").next().unwrap())
+        .collect()
+}
+
+#[test]
+fn the_skill_folder_and_the_bundled_files_are_the_same_set() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../features/charts/skills");
+    let mut on_disk = BTreeSet::new();
+    for skill in std::fs::read_dir(dir).unwrap().flatten() {
+        for file in std::fs::read_dir(skill.path()).unwrap().flatten() {
+            on_disk.insert(format!(
+                "{}/{}",
+                skill.file_name().to_string_lossy(),
+                file.file_name().to_string_lossy()
+            ));
+        }
+    }
+    let bundled: BTreeSet<String> = SKILLS
+        .iter()
+        .flat_map(|s| s.files.iter().map(move |f| format!("{}/{}", s.name, f.rel)))
+        .collect();
+    assert_eq!(on_disk, bundled);
+}
+
+/// Every command, key, word and limit of the code is in the skill, and every `chart:` command,
+/// parameter and flag its examples use exists.
+#[test]
+fn the_skill_is_true_to_the_commands_the_model_and_the_limits() {
+    use crate::ipc::render::{MAX_SCALE, MIN_SCALE};
+    use chart_file::{Aggregate, ChartType, KEYS, SERIES_KEYS};
+    for c in cli::COMMANDS {
+        assert!(SKILL.contains(&format!("`{}`", c.name)), "{}", c.name);
+    }
+    for k in KEYS.iter().chain(SERIES_KEYS) {
+        assert!(SKILL.contains(&format!("`{}`", k.name)), "{}", k.name);
+    }
+    for words in [
+        ChartType::words(),
+        Aggregate::words(),
+        table::ColumnType::words(),
+    ] {
+        let quoted: Vec<String> = words.split(", ").map(|w| format!("`{w}`")).collect();
+        assert!(SKILL.contains(&quoted.join(", ")), "{words}");
+    }
+    assert_eq!((series::MAX_SERIES, series::MAX_ROWS), (50, 10_000));
+    assert!(SKILL.contains("at most 50 series and 10,000 rows"));
+    assert!(SKILL.contains(&format!("({MIN_SCALE} to {MAX_SCALE}, PNG only)")));
+
+    let lines: Vec<&str> = SKILL.lines().filter(|l| l.starts_with("writer ")).collect();
+    assert_eq!(lines.len(), cli::COMMANDS.len());
+    for line in lines {
+        let mut words = line.strip_prefix("writer ").unwrap().split(' ');
+        let name = words.next().unwrap();
+        let c = cli::COMMANDS.iter().find(|c| c.name == name).unwrap();
+        for word in words.map(|w| w.trim_matches(['[', ']'])) {
+            match word.split_once('=') {
+                Some((param, _)) => assert!(c.params.iter().any(|p| p.name == param), "{line}"),
+                None => assert!(c.flags.iter().any(|(f, _)| *f == word), "{line}"),
+            }
+        }
+    }
+}
+
+/// The table, the file and the spec the skill shows are one working example.
+#[test]
+fn the_examples_of_the_skill_draw() {
+    let v = Vault::new();
+    let [note] = blocks("markdown")[..] else {
+        panic!("one table")
+    };
+    v.write("Budget.md", &format!("# Budget\n\n{note}\n"));
+    let [file] = blocks("yaml")[..] else {
+        panic!("one file")
+    };
+    v.write("Sales.chart", file);
+    let data = v.json(&["chart:data", "path=Sales", "format=json"]);
+    assert_eq!(
+        data["rows"],
+        json!([["2026-01-31", 2100, 750], ["2026-02-28", 2600, 870]])
+    );
+    assert_eq!(data["warnings"], json!([]));
+    let specs = blocks("json");
+    assert_eq!(specs.len(), 1);
+    let out = v.ok(&["chart:create", "path=Regions", &spec(specs[0])]);
+    assert_eq!(
+        out,
+        "Created Regions.chart: bar chart, 2 series, 2 points from [[Budget#^sales-2026]]\n"
+    );
+
+    // the skill's word on a cell that is no number: refused, then left out with a warning
+    v.write(
+        "Budget.md",
+        &format!("{}\n", note.replace("1,500  ", "n/a    ")),
+    );
+    let err = v.fail(&["chart:data", "path=Sales"]);
+    assert!(err.contains("\"revenue\" is text"), "{err}");
+    let fix = spec(r#"{"columns":{"revenue":"number"}}"#);
+    let out = v.ok(&["chart:update", "path=Sales", &fix]);
+    assert!(out.contains("\"n/a\" is not a number; left out"), "{out}");
 }
 
 // ---------- the commands ----------
@@ -607,6 +726,8 @@ fn switched_off_every_command_says_so_and_writes_nothing() {
         &["chart:update", "path=R", &spec(r#"{"title":"T"}"#)],
         &["chart:read", "path=R"],
         &["chart:data", "path=R"],
+        &["chart:preview", "path=R"],
+        &["chart:export", "path=R"],
     ] {
         let err = v.fail(line);
         assert!(err.contains("the charts feature is turned off"), "{err}");
@@ -1280,6 +1401,203 @@ fn only_the_glue_of_the_feature_names_tauri() {
     }
 }
 
+// ---------- the images ----------
+
+const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+
+#[test]
+fn an_image_needs_a_chart_that_draws_then_the_running_app() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=Rev", &spec(OVER_TABLE)]);
+    for line in [
+        &["chart:preview", "path=Rev"][..],
+        &["chart:preview", "path=Rev", "format=svg"],
+        &["chart:preview", "path=Rev", "scale=2"],
+        &["chart:export", "path=Rev.chart", "format=png"],
+    ] {
+        let o = v.run(line);
+        assert_eq!(o.code, EXIT_NOT_RUNNING, "{line:?}: {}", o.stderr);
+        assert!(o.stderr.contains("Writer is not running"), "{}", o.stderr);
+    }
+    // what is wrong is told before the app is looked for
+    for bad in [
+        &["chart:preview", "path=Rev", "format=gif"][..],
+        &["chart:preview", "path=Rev", "scale=big"],
+        &["chart:export", "path=Rev", "scale=2"],
+    ] {
+        assert_eq!(v.run(bad).code, EXIT_USAGE, "{bad:?}");
+    }
+    v.write("Bad.chart", "type: bars\nsource: \"[[Budget#^nope]]\"\n");
+    for command in ["chart:preview", "chart:export"] {
+        let err = v.fail(&[command, "path=Bad"]);
+        for problem in ["type: ", "x: missing", "y: missing", "No table `^nope`"] {
+            assert!(err.contains(problem), "{command}: {err}");
+        }
+        assert!(v.fail(&[command, "path=None"]).contains("file not found"));
+    }
+}
+
+/// The socket command `name` against a window that answers `answer`.
+fn window(
+    v: &Vault,
+    name: &str,
+    answer: Value,
+    args: Value,
+) -> (Result<Value, IpcError>, Vec<Value>) {
+    let root = v.vault.path();
+    render_testkit::run(
+        super::ipc::COMMANDS,
+        name,
+        "charts:render",
+        root,
+        answer,
+        args,
+    )
+}
+
+#[test]
+fn export_writes_beside_the_chart_and_never_replaces_a_file() {
+    let v = Vault::new();
+    v.write("Charts/Rev.CHART", "type: bar\n");
+    let svg = json!({"format": "svg", "data": SVG});
+    let args = json!({"path": "Charts/Rev.CHART"});
+    let (out, asked) = window(&v, "charts:export", svg.clone(), args.clone());
+    assert_eq!(out.unwrap(), json!({"path": "Charts/Rev.svg"}));
+    assert_eq!(v.read("Charts/Rev.svg"), SVG);
+    assert_eq!(asked[0]["format"], "svg");
+    assert!(asked[0]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("Charts/Rev.CHART"));
+
+    // a drawing of the same name may own the image: it is kept, and the window is not asked
+    v.write("Charts/Rev.svg", "mine");
+    let (out, asked) = window(&v, "charts:export", svg, args);
+    let err = out.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidPath);
+    assert!(
+        err.message.contains("Charts/Rev.svg already exists"),
+        "{err}"
+    );
+    assert!(asked.is_empty());
+    assert_eq!(v.read("Charts/Rev.svg"), "mine");
+
+    let png = json!({"path": "Charts/Rev.CHART", "format": "png"});
+    let (out, _) = window(&v, "charts:export", render_testkit::png_answer(), png);
+    assert_eq!(out.unwrap(), json!({"path": "Charts/Rev.png"}));
+    assert!(std::fs::read(v.path("Charts/Rev.png"))
+        .unwrap()
+        .starts_with(b"\x89PNG"));
+}
+
+#[cfg(unix)]
+#[test]
+fn export_never_writes_through_a_link_out_of_the_vault() {
+    let v = Vault::new();
+    let outside = TempDir::new().unwrap();
+    v.write("Rev.chart", "type: bar\n");
+    std::os::unix::fs::symlink(outside.path().join("x.svg"), v.path("Rev.svg")).unwrap();
+    let svg = json!({"format": "svg", "data": SVG});
+    let (out, _) = window(&v, "charts:export", svg, json!({"path": "Rev.chart"}));
+    assert!(out.is_err(), "{out:?}");
+    assert!(!outside.path().join("x.svg").exists());
+}
+
+/// The window hands `chart_table` the path it was asked to draw, absolute and with its links
+/// resolved, also in a vault opened through a link.
+#[cfg(unix)]
+#[test]
+fn chart_table_takes_the_path_the_window_is_asked_for() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=Rev", &spec(OVER_TABLE)]);
+    let args = json!({"path": "Rev.chart"});
+    let (_, payloads) = window(&v, "charts:preview", render_testkit::png_answer(), args);
+    let path = payloads[0]["path"].as_str().unwrap();
+    assert!(path.starts_with('/'));
+    assert_eq!(asked(&v, path).unwrap()["state"], "ready");
+
+    let elsewhere = TempDir::new().unwrap();
+    let link = elsewhere.path().join("vault");
+    std::os::unix::fs::symlink(v.vault.path(), &link).unwrap();
+    let index = Index::open_for_cli(&link, Some(v.data.path())).unwrap();
+    let table = commands::table_of(&std::sync::Arc::new(index), &clock(), path).unwrap();
+    assert_eq!(serde_json::to_value(table).unwrap()["state"], "ready");
+}
+
+#[test]
+fn preview_writes_a_png_outside_the_vault() {
+    let v = Vault::new();
+    v.write("Rev.chart", "type: bar\n");
+    let args = json!({"path": "Rev.chart", "scale": 2});
+    let (out, asked) = window(&v, "charts:preview", render_testkit::png_answer(), args);
+    let path = PathBuf::from(out.unwrap()["path"].as_str().unwrap());
+    assert!(path.starts_with(std::env::temp_dir().join(crate::previews::FOLDER)));
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("Rev-") && name.ends_with(".png"), "{name}");
+    assert_eq!(
+        (&asked[0]["format"], &asked[0]["scale"]),
+        (&json!("png"), &json!(2.0))
+    );
+    assert!(!v.path("Rev.png").exists());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn an_image_is_only_of_a_chart_of_the_vault_and_only_what_it_claims() {
+    let v = Vault::new();
+    v.write("Rev.chart", "type: bar\n");
+    for name in ["charts:export", "charts:preview"] {
+        for bad in [
+            json!({"path": "../Rev.chart"}),
+            json!({"path": "None.chart"}),
+            json!({"path": "Budget.md"}),
+            json!({"path": "Rev.chart", "format": "gif"}),
+            json!({"path": "Rev.chart", "format": "png", "scale": 9}),
+            json!({"path": "Rev.chart", "format": "svg", "scale": 2}),
+            json!({"path": "Rev.chart", "extra": 1}),
+        ] {
+            let (out, asked) = window(&v, name, render_testkit::png_answer(), bad.clone());
+            assert!(out.is_err() && asked.is_empty(), "{name} {bad}");
+        }
+        let html = json!({"data": "<html>"});
+        let (out, _) = window(
+            &v,
+            name,
+            html,
+            json!({"path": "Rev.chart", "format": "svg"}),
+        );
+        assert_eq!(out.unwrap_err().code, ErrorCode::Internal);
+    }
+    assert!(!v.path("Rev.svg").exists());
+}
+
+// ---------- "New chart" ----------
+
+#[test]
+fn a_new_chart_takes_the_first_free_name_and_lists_what_to_give() {
+    let v = Vault::new();
+    let root = v.vault.path().canonicalize().unwrap();
+    let new = |folder: &str| commands::new_in(&root, folder);
+    assert_eq!(new("").unwrap(), "Chart.chart");
+    v.write("Chart 2.chart", "mine");
+    assert_eq!(new("").unwrap(), "Chart 3.chart");
+    assert_eq!(v.read("Chart 2.chart"), "mine");
+    assert_eq!(new("Projects").unwrap(), "Projects/Chart.chart");
+    assert_eq!(v.read("Chart.chart"), "type: bar\n");
+    let answer = asked(&v, "Chart.chart").unwrap();
+    let keys: Vec<&str> = answer["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["source", "x", "y"]);
+    for gone in ["Nowhere", "../out", ".obsidian"] {
+        assert!(new(gone).is_err(), "{gone}");
+    }
+    assert!(!v.path("Nowhere").exists());
+}
+
 mod ipc {
     use super::*;
     use crate::features::fail_for_test;
@@ -1294,13 +1612,21 @@ mod ipc {
 
     /// `chart_table` called from the window `label`.
     fn ask(app: &App<MockRuntime>, label: &str) -> Result<Value, String> {
+        call(app, label, "chart_table", json!({"path": "R.chart"}))
+    }
+
+    fn call(
+        app: &App<MockRuntime>,
+        label: &str,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, String> {
         let w = app.get_webview_window(label).unwrap_or_else(|| {
             WebviewWindowBuilder::new(app, label, Default::default())
                 .build()
                 .unwrap()
         });
-        let call = request("plugin:charts|chart_table", json!({"path": "R.chart"}));
-        get_ipc_response(&w, call)
+        get_ipc_response(&w, request(&format!("plugin:charts|{command}"), args))
             .map(|b| b.deserialize().unwrap())
             .map_err(|e| e.to_string())
     }
@@ -1311,6 +1637,8 @@ mod ipc {
         for label in ["main", "w-1"] {
             // it ran: with no vault open it says so instead of answering an empty chart
             let err = ask(&app, label).unwrap_err();
+            assert!(err.contains("No workspace is open"), "{label}: {err}");
+            let err = call(&app, label, "chart_new", json!({"folder": ""})).unwrap_err();
             assert!(err.contains("No workspace is open"), "{label}: {err}");
         }
         let err = ask(&app, "stranger").unwrap_err();

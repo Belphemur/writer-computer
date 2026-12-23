@@ -1,5 +1,5 @@
 // From what Rust answers (`ChartTable`, state `ready`) to an ECharts option: the one translation,
-// pure, for the tab, the embed, the full screen and (phase 4) the image. Every key that depends on
+// pure, for the tab, the embed, the full screen and the image. Every key that depends on
 // the chart is always written, so a new option merged over the last one leaves nothing behind.
 import type { ChartReady, ChartType, DatumWire, DrawnRow, DrawnSeries } from "../ipc";
 import type { ChartOption, SeriesOption } from "./echarts-lib";
@@ -149,6 +149,8 @@ export interface OptionContext {
   size: Size;
   /** Zoom, pan and tooltips; without them it is a picture. */
   interactive: boolean;
+  /** On the theme's background: an image has no page behind it. */
+  opaque?: boolean;
   formatDate: (iso: string) => string;
   /** The tooltip of a hovered point: an element, never markup (`lib/tooltip.ts`). */
   tooltip?: (params: unknown) => HTMLElement;
@@ -163,7 +165,7 @@ export function chartOption(table: ChartReady, context: OptionContext): ChartOpt
   return {
     animation: false,
     useUTC: true,
-    backgroundColor: "transparent",
+    backgroundColor: context.opaque ? theme.background : "transparent",
     color: theme.palette,
     textStyle: { fontFamily: theme.font, color: theme.text },
     title: {

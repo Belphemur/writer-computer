@@ -1,8 +1,8 @@
-//! Where `writer excalidraw:preview` puts its image: a `writer-previews/` folder in the OS temp
-//! directory, outside every vault, readable by the user alone (`0700`, files `0600`). A preview
-//! is a look at the drawing, not a file of the user's, so it never lands in the vault and old
-//! ones are swept on the next preview. Tauri-free; the base directory is a parameter so tests
-//! never touch the real temp folder.
+//! Where a feature's `preview` command puts its image (a drawing's, a chart's; `ipc::render`): a
+//! `writer-previews/` folder in the OS temp directory, outside every vault, readable by the user
+//! alone (`0700`, files `0600`). A preview is a look at the file, not a file of the user's, so it
+//! never lands in the vault and old ones are swept on the next preview. Tauri-free; the base
+//! directory is a parameter so tests never touch the real temp folder.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ fn sweep(dir: &Path, now: SystemTime) {
     }
 }
 
-/// A name that is safe in any folder: the drawing's stem reduced to a short, plain label.
+/// A name that is safe in any folder: the file's stem reduced to a short, plain label.
 fn label(stem: &str) -> String {
     let plain: String = stem
         .chars()
@@ -68,7 +68,7 @@ fn label(stem: &str) -> String {
         .take(32)
         .collect();
     if plain.is_empty() {
-        "drawing".into()
+        "preview".into()
     } else {
         plain
     }
@@ -92,4 +92,42 @@ pub fn save(
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     opts.open(&path)?.write_all(bytes)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn previews_are_private_and_old_ones_are_swept() {
+        let base = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let first = save(base.path(), "My note/odd name", "png", b"a", now).unwrap();
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("My-note-odd-name-") && name.ends_with(".png"),
+            "{name}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(first.parent().unwrap()), 0o700);
+            assert_eq!(mode(&first), 0o600);
+        }
+        // a later preview, past the keep time, sweeps the first
+        let later = now + KEEP + Duration::from_secs(60);
+        // the file's mtime is real "now", so age it by asking from the future
+        let second = save(base.path(), "x", "png", b"b", later).unwrap();
+        assert!(!first.exists() && second.exists());
+        // a symlink in the place of the folder is refused
+        #[cfg(unix)]
+        {
+            let other = TempDir::new().unwrap();
+            let b2 = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(other.path(), b2.path().join(FOLDER)).unwrap();
+            assert!(save(b2.path(), "x", "png", b"c", now).is_err());
+        }
+    }
 }

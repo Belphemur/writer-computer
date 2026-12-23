@@ -1,17 +1,21 @@
 //! The `writer chart:*` commands (`SPECs/charts-spec.md` "Commands"): `create`, `update`, `read`
 //! and `data` work on the files with the app closed, through `vault_ops` confinement and its
-//! atomic write (the one write path of the CLI). Tagged with the feature, so the CLI's one gate
+//! atomic write (the one write path of the CLI); `preview` and `export` ask the running app over the
+//! socket (`ipc.rs`). Tagged with the feature, so the CLI's one gate
 //! answers "turned off" while `features.charts.enabled` is false.
 
 use super::chart_file::{ChartFile, ChartSpec, Problem, SUFFIX};
+use super::ipc;
 use super::pipeline::{self, Valid};
 use super::series::{self, Drawn};
 use super::source::{self, SourceEnv};
 use super::wire::ChartSource;
 use crate::cli::args::Args;
+use crate::cli::cmd_render;
 use crate::cli::format::{json_pretty, render, Table};
 use crate::cli::registry::{
     cmd, p, path_param, req, reqj, suffixed, with_suffix, words, CommandSpec, ParamSpec, NO_FLAGS,
+    NO_FORMATS,
 };
 use crate::cli::{plural, problems_message, write_back, CliError, Ctx};
 use crate::index::yaml;
@@ -114,6 +118,36 @@ pub static COMMANDS: &[CommandSpec] = &[
             Some("text"),
             reads,
             data
+        )
+    },
+    CommandSpec {
+        feature: FEATURE,
+        row: words("Previewed chart", "Previewing chart"),
+        ..cmd!(
+            "chart:preview",
+            GROUP,
+            "Render the chart to an image outside the vault and print its path (needs Writer running)",
+            &[CHART, cmd_render::FORMAT, cmd_render::SCALE],
+            NO_FLAGS,
+            NO_FORMATS,
+            None,
+            writes,
+            preview
+        )
+    },
+    CommandSpec {
+        feature: FEATURE,
+        row: words("Exported chart", "Exporting chart"),
+        ..cmd!(
+            "chart:export",
+            GROUP,
+            "Write the chart as an SVG or PNG next to it (never overwrites; needs Writer running)",
+            &[CHART, cmd_render::FORMAT],
+            NO_FLAGS,
+            NO_FORMATS,
+            None,
+            writes,
+            export
         )
     },
 ];
@@ -415,4 +449,21 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
         out.push_str(&warning_lines(&warnings));
     }
     Ok(out)
+}
+
+/// Asks the running app for the chart's image. A chart that does not draw is refused here, with
+/// every problem as the other commands list them.
+fn image(ctx: &Ctx, args: &Args, command: &str) -> Result<String, CliError> {
+    let c = existing(ctx, args)?;
+    let (file, _) = load(&c)?;
+    validate(ctx, &c.rel, &file, Vec::new())?;
+    cmd_render::render(ctx, args, command, c.rel)
+}
+
+pub fn preview(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    image(ctx, args, ipc::PREVIEW_NAME)
+}
+
+pub fn export(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    image(ctx, args, ipc::EXPORT_NAME)
 }

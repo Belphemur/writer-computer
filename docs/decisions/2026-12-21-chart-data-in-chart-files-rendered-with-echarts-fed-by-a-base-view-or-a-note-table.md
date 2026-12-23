@@ -204,3 +204,13 @@ Measured in headless Chrome on the maintainer's machine, at a pixel ratio of 2; 
   40 to 205 ms and a redraw of 140 to 315 ms, in headless Chrome and not in the app's own webview. `MAX_ROWS` stays
   10,000. The answer is 4.3 MB of JSON, parsed in 4 ms; its way through Tauri and the memory it takes were not measured.
 - **Tooltips** are elements built with text nodes and handed to ECharts, never a string it would read as HTML.
+
+## Amended 2026-12-23 (phase 4 as built; decided in auto mode, review)
+
+- More than the previews helper moved to core: the whole image command did (`src-tauri/src/ipc/render.rs`, over
+  `src-tauri/src/previews.rs`), since the drawings' `export` and `preview` and the charts' differ only in the files, the
+  window's topic, the default format and where the image goes. Each feature's `rust/ipc.rs` declares those.
+- The socket commands are `charts:preview` and `charts:export`: a socket command carries its feature's id. The CLI's are
+  `chart:preview` and `chart:export`.
+- An SVG is written by ECharts' own SVG renderer, without a DOM; the view and the PNG use the canvas.
+- `chart:export` never replaces a file. An image is 960 x 540, in the app's current theme.

@@ -910,6 +910,14 @@ fn create_sidebar_candidate(
     }
 }
 
+/// The `n`th name a new entry of `base` tries: `Untitled`, `Untitled 2`, `Untitled 3`…
+pub fn numbered(base: &str, n: u64) -> String {
+    match n {
+        1 => base.to_string(),
+        n => format!("{base} {n}"),
+    }
+}
+
 fn create_sidebar_entry_with(
     parent_path: &Path,
     workspace_root: &Path,
@@ -930,16 +938,9 @@ fn create_sidebar_entry_with(
 
     let mut suffix = 1_u64;
     loop {
-        let numbered = |base: &str| {
-            if suffix == 1 {
-                base.to_string()
-            } else {
-                format!("{base} {suffix}")
-            }
-        };
         let candidate = match kind {
-            SidebarEntryKind::File => parent.join(format!("{}.md", numbered("Untitled"))),
-            SidebarEntryKind::Folder => parent.join(numbered("Untitled Folder")),
+            SidebarEntryKind::File => parent.join(format!("{}.md", numbered("Untitled", suffix))),
+            SidebarEntryKind::Folder => parent.join(numbered("Untitled Folder", suffix)),
         };
         let result = create_candidate(&candidate, kind);
         match result {

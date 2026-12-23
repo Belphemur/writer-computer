@@ -50,6 +50,7 @@ mod plugin_proc;
 mod plugin_secrets;
 mod plugin_store;
 mod plugins;
+pub mod previews;
 mod process_run;
 pub mod property_types;
 pub mod pysandbox;

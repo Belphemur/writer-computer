@@ -10,7 +10,10 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .plugin_name("charts")
         .dangerously_cast_bigints_to_number()
         .disable_serde_phases()
-        .commands(collect_commands![commands::chart_table::<Wry>])
+        .commands(collect_commands![
+            commands::chart_table::<Wry>,
+            commands::chart_new::<Wry>
+        ])
 }
 
 #[cfg(test)]

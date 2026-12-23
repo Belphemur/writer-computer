@@ -1,5 +1,5 @@
-// The charts IPC: the manifest, the generated bindings and the typed client name the same command,
-// called as `plugin:charts|chart_table` with the argument name the Rust command reads.
+// The charts IPC: the manifest, the generated bindings and the typed client name the same commands,
+// called as `plugin:charts|<command>` with the argument names the Rust commands read.
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -14,6 +14,7 @@ describeFeatureIpc({
   commands: manifest.rust.commands,
   calls: {
     chart_table: { call: () => ipc.chartTable("p1.chart"), args: { path: "p1.chart" } },
+    chart_new: { call: () => ipc.chartNew("Notes"), args: { folder: "Notes" } },
   },
 });
 

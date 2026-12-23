@@ -1808,6 +1808,66 @@
         "raw"
       ]
     },
+    "chart:preview": {
+      "tool": "chart_preview",
+      "kind": "edit",
+      "past": "Previewed chart",
+      "present": "Previewing chart",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "format",
+          "show": "text"
+        },
+        {
+          "name": "scale",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "chart:export": {
+      "tool": "chart_export",
+      "kind": "edit",
+      "past": "Exported chart",
+      "present": "Exporting chart",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
     "dql": {
       "tool": "dql",
       "kind": "search",

@@ -8,17 +8,22 @@
 //! - `pipeline.rs`: from the file to what it draws, the one road of the commands and the view;
 //! - `extract.rs`: the `chart` file kind and its link (its `source`); `link_rewrite.rs`: how a
 //!   rename rewrites that link;
-//! - `cli.rs`: the four `writer chart:*` commands;
-//! - `commands.rs`: `plugin:charts|chart_table` (typed through `bindings.rs`), answering `wire.rs`.
+//! - `cli.rs`: the six `writer chart:*` commands; `ipc.rs`: the two of them the window answers
+//!   (`chart:preview`, `chart:export`), over the socket;
+//! - `commands.rs`: `plugin:charts|chart_table` (typed through `bindings.rs`), answering `wire.rs`,
+//!   and `chart_new`;
+//! - the `writer-charts` agent skill (`../skills/`), contributed to the managed skills.
 //!
 //! Each contribution honours the kill switch itself: the command's plugin (`features::contain`),
-//! the CLI's gate (`cli::feature_off`) and the file kind's gate (`Gate::Feature`).
+//! the CLI's gate (`cli::feature_off`), the socket's `feature_off`, the file kind's gate
+//! (`Gate::Feature`) and `managed_skills::sync_except`.
 
 mod bindings;
 mod chart_file;
 mod cli;
 mod commands;
 mod extract;
+mod ipc;
 mod link_rewrite;
 mod pipeline;
 mod series;
@@ -29,16 +34,28 @@ mod wire;
 use crate::cli::registry::CommandSpec;
 use crate::features::{Feature, InvokeHandler};
 use crate::index::kinds::FileKind;
+use crate::ipc::IpcCommand;
+use crate::managed_skills::{BundledFile, BundledSkill};
 use tauri::Runtime;
 
 pub struct Charts;
+
+static SKILLS: &[BundledSkill] = &[BundledSkill {
+    name: "writer-charts",
+    query: false,
+    cli_route: false,
+    files: &[BundledFile {
+        rel: "SKILL.md",
+        content: include_str!("../skills/writer-charts/SKILL.md"),
+    }],
+}];
 
 impl<R: Runtime> Feature<R> for Charts {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
 
-    /// `plugin:charts|chart_table`; the list is `bindings::builder`.
+    /// `plugin:charts|*`; the list is `bindings::builder`.
     fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
         Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
@@ -49,6 +66,14 @@ impl<R: Runtime> Feature<R> for Charts {
 
     fn file_kinds(&self) -> &'static [FileKind] {
         &extract::KINDS
+    }
+
+    fn ipc_commands(&self) -> &'static [IpcCommand] {
+        ipc::COMMANDS
+    }
+
+    fn skills(&self) -> &'static [BundledSkill] {
+        SKILLS
     }
 }
 

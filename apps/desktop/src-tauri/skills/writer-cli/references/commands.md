@@ -115,6 +115,8 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 - `chart:update` — Change the keys of a chart. Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `spec=` (required; JSON, or @<vault file>, or - for stdin: the keys to change, as in chart:create's spec; null removes a key). Flags: `check` (validate the chart and read its source, list every problem, write nothing).
 - `chart:read` — Print a chart's spec (text), or with its path and source (json). Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (text | json).
 - `chart:data` — Print the table a chart draws: its source's columns and types, the rows after grouping and aggregation, and the warnings. Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (text | json), `limit=` (print at most this many rows). Flags: `raw` (the source's rows, before grouping and aggregation).
+- `chart:preview` — Render the chart to an image outside the vault and print its path (needs Writer running). Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (png or svg (default svg for export, png for preview)), `scale=` (PNG scale, 0.5 to 4 (default 1)).
+- `chart:export` — Write the chart as an SVG or PNG next to it (never overwrites; needs Writer running). Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (png or svg (default svg for export, png for preview)).
 
 ## Dataview
 

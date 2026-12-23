@@ -2,7 +2,7 @@
 
 Decision: [ADR 2026-12-21, chart data in `.chart` files, rendered with ECharts, fed by a base view or a note's table](../docs/decisions/2026-12-21-chart-data-in-chart-files-rendered-with-echarts-fed-by-a-base-view-or-a-note-table.md). Feature folder `apps/desktop/features/charts/`, kill switch `features.charts.enabled` (on by default). Model: [`excalidraw-spec.md`](excalidraw-spec.md). Frame and scroll rules: `docs/design.md`. Clicks: [`link-activation-spec.md`](link-activation-spec.md).
 
-Status: specified 2026-12-21; phase 1 built 2026-12-21; phase 2 built 2026-12-23 (Rust only: the file model, the sources, the table model, the commands, the file kind and its link rewrite; see "Phase 2 as built"); phase 3a, the view's data command, built 2026-12-23 (see "Phase 3a as built"); phase 3b, the tab, the embed and the full screen, built 2026-12-23 (see "Phase 3b as built"). Four phases, one at a time; each phase updates this file with what it built and its "Not verified" list.
+Status: specified 2026-12-21; phase 1 built 2026-12-21; phase 2 built 2026-12-23 (Rust only: the file model, the sources, the table model, the commands, the file kind and its link rewrite; see "Phase 2 as built"); phase 3a, the view's data command, built 2026-12-23 (see "Phase 3a as built"); phase 3b, the tab, the embed and the full screen, built 2026-12-23 (see "Phase 3b as built"); phase 4, images, the skill and "New chart", built 2026-12-23 (see "Phase 4 as built"). Four phases, one at a time; each phase updates this file with what it built and its "Not verified" list.
 
 ## What it does
 
@@ -37,7 +37,7 @@ title: Revenue and cost
 - A pie takes `x` as the slices' names and the first `y` as their values.
 - Unknown keys are kept when Writer rewrites the file and are reported by `check`. There is no way to pass raw ECharts options.
 
-The exact keys and their validation live in one place, the Rust model (`features/charts/rust/chart_file.rs`, `KEYS` and `SERIES_KEYS`); the CLI help and this section are checked against it (tests hold `chart:create`'s `spec=` help to every key and word of the model, and this section to every key), and so will the skill of phase 4.
+The exact keys and their validation live in one place, the Rust model (`features/charts/rust/chart_file.rs`, `KEYS` and `SERIES_KEYS`); the CLI help and this section and the skill are checked against it (tests hold `chart:create`'s `spec=` help and the skill to every key and word of the model, and this section to every key).
 
 ## Sources
 
@@ -147,6 +147,34 @@ Rules decided while building (all decided in auto mode, review):
 - **An embed** is 320 px high in every state, so nothing under it moves while it loads. It shows the count of warnings as text; the list is one click away, in the full screen. It lists at most four problems.
 - **An index being built** shows "Indexing the vault" and is asked again when the index reports a change; it, a failed read and a renderer that did not load or draw have Retry in the tab and the full screen. An embed has none: a click opens the full screen. After a Retry there, an embed whose own renderer had failed still says so until its note is opened again. An embed whose file is not found yet says "Indexing the vault" too, and appears when the scan reaches it.
 
+## Phase 4 as built
+
+Built 2026-12-23: `chart:preview`, `chart:export`, the skill `writer-charts` and "New chart".
+
+**The way of an image.** `chart:preview` (or `export`) checks the chart and its source in the CLI and refuses with every problem, as `chart:data` does, then asks the running app over the socket (`charts:preview`, `charts:export`: a feature's socket commands carry its id). The app asks the vault's window (topic `charts:render`), which reads the table (`chart_table`), builds the view's option (`chart-option.ts`, a picture like the embed) and has ECharts draw it off-screen. The image goes back to Rust, which writes it; the CLI gets one path. With the app closed: `Writer is not running`, exit 4, the drawing commands' rule.
+
+| Piece                                                    | What it is                                                                                                                                                                                                     |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src-tauri/src/ipc/render.rs` (core)                     | The one image command: arguments, bounds, confinement, asking the window, checking the answer, the write. Drawings and charts are each two entries over it (`rust/ipc.rs`). Moved from the Excalidraw feature. |
+| `src-tauri/src/previews.rs` (core)                       | The previews folder, moved from the Excalidraw feature.                                                                                                                                                        |
+| `src-tauri/src/cli/cmd_render.rs` (core)                 | The CLI half: `format=`, `scale=` and the call.                                                                                                                                                                |
+| `src/lib/image-request.ts`, `src/lib/new-file.ts` (core) | What the window is asked and answers; where a "New ..." command puts its file and how it shows it. Both features use them.                                                                                     |
+| `web/render.ts`, `chartImage` in `lib/echarts-lib.ts`    | The window's answer. A PNG is ECharts' canvas; an SVG is its SVG renderer writing text, registered for this alone.                                                                                             |
+| `rust/commands.rs` `chart_new`, `web/lib/new-chart.ts`   | "New chart".                                                                                                                                                                                                   |
+| `skills/writer-charts/SKILL.md`                          | The skill, compiled in, in the session bundle only while the feature is live. Tests hold its commands, parameters, keys, words and limits to the code, and draw its examples.                                  |
+
+Rules decided while building (all decided in auto mode, review):
+
+- **Size.** Every image is 960 x 540 CSS pixels. `scale` (0.5 to 4, PNG, default 1) is its pixels per CSS pixel, so a PNG is at most 3840 x 2160. `chart:export` takes no `scale`, as its row above says; its PNG is 960 x 540.
+- **Theme.** The colours and the font of the app as it is now, light or dark, on the theme's opaque background: a preview is what the view draws. (A drawing's image is always light.)
+- **Export never replaces a file.** The section "Commands" gives it no overwrite rule, so an image that is there is refused, before the window draws and again by the write (`vault_ops::create_bytes`): `Rev.svg already exists; move or delete it first`. A drawing of the same name exports to the same `Rev.svg`. `excalidraw:export` still replaces its last image, as before.
+- **Bounds.** An answer over 64 MB is refused. At the row bounds (10,000 rows of 50 series) an SVG has 1 MB (lines) to 27 MB (a scatter), drawn in 0.2 to 0.7 s in Node.
+- **Nothing to draw** is an error ("the chart has no data to draw"), never an empty image. So is an index still being built.
+- **SVG text.** Characters XML cannot hold are left out, and markup in the data is text.
+- **`check`** stays on `create` and `update`: neither image command changes the chart.
+- **"New chart"** (palette, and "New Chart" in the sidebar's New section) writes `Chart.chart`, or `Chart 2.chart`, `Chart 3.chart` while one is there, next to the open note or in the folder clicked, through `create_bytes`. The file holds `type: bar` only, so the tab opens on the list of what is to give (`source`, `x`, `y`), each with what it takes. It asks nothing and does not guess a source from the open note or base.
+- **Open as text** under the list of a chart's problems, in the tab and the full screen: the tab has no editor, and without it a new chart could be written only outside Writer or by an agent. A chart that draws has no such button.
+
 ## Block ids on tables (core, phase 1)
 
 Built 2026-12-21.
@@ -236,7 +264,7 @@ Each rule has a test that fails when it is broken.
 - **One reader of a note's table**: Rust reads it for the app and the CLI; the web never parses a note for a chart. The Rust and TypeScript table readers share vectors.
 - **One renderer**: the tab, the embed, the full screen and the image are the same component and the same translation from the spec to ECharts.
 - **One owner of the spec's keys**: the Rust model; the help, the skill and the web's types come from it.
-- **Boundaries**: `charts` imports no other feature; ECharts is imported only in `features/charts/web/`; no `tauri` types outside the feature's `mod.rs`, `commands.rs`, `bindings.rs` and (phase 4) `ipc.rs` (decided in auto mode, review: the layout of the other features); the startup graph never reaches ECharts.
+- **Boundaries**: `charts` imports no other feature; ECharts is imported only in `features/charts/web/`; no `tauri` types outside the feature's `mod.rs`, `commands.rs`, `bindings.rs` and (phase 4) `ipc.rs` (decided in auto mode, review: the layout of the other features; as built `ipc.rs` needs none); the startup graph never reaches ECharts.
 - **Off must degrade**: switched off, core still opens the file as text and embeds are links.
 
 ## Phases
@@ -246,7 +274,7 @@ Each rule has a test that fails when it is broken.
 3. The view and the embed: an ECharts spike first (renderer choice, chunk size, recolouring on a theme switch, zoom), then the tab, the embed and the full screen. Split in two (decided in auto mode, review):
    - 3a, built: the data command `chart_table`, its wire shape and the typed web client.
    - 3b, built: the spike, the tab, the embed and the full screen. See "Phase 3b as built".
-4. Images and the skill: `chart:preview`, `chart:export`, the previews helper moved to core, the `writer-charts` skill, "New chart".
+4. Images and the skill: `chart:preview`, `chart:export`, the previews helper moved to core, the `writer-charts` skill, "New chart". Built; see "Phase 4 as built".
 
 ## Not verified
 
@@ -281,3 +309,11 @@ Phase 3b (the real components were driven in headless Chrome with a fake backend
 - Retry after the ECharts chunk failed to load: a webview may remember the failed import and refuse it again until the window reloads (tested with a fake loader only).
 - An embed in a note behind another tab: nothing asked for while hidden, one redraw when shown. A note opened while the first scan of a large vault runs: its embeds appear by themselves.
 - The off page and the embeds as links after switching the feature off with a chart open.
+
+Phase 4 (the renderer was driven with the real ECharts in the test runner, SVG and PNG, and the socket commands against a fake window; never through a running app):
+
+- `chart:preview` and `chart:export` end to end: the window drawing off-screen in WKWebView and WebKitGTK, the app's own font in the PNG, both themes, `scale=4`, and an image of several MB on its way from the window to Rust.
+- `chart:preview` with the vault's window in the background or minimised, and right after the app starts.
+- How an exported SVG looks in other programs: it names the app's fonts and does not hold them.
+- "New chart" from the palette and from the sidebar's menu: the file listed, its tab opened, Open as text, and the chart drawn once the text is saved.
+- An agent following the skill, and the skill gone from a session's bundle after switching the feature off.

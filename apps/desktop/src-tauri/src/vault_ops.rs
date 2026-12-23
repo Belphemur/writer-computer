@@ -2532,6 +2532,10 @@ mod tests {
                 "cli/mod.rs",
                 (1, "`write_back`: a chart or a drawing, not eligible"),
             ),
+            (
+                "ipc/render.rs",
+                (2, "an exported image beside a drawing or a chart"),
+            ),
             ("agent/permission_rules.rs", (1, "a rules file, never a note")),
             ("git/mod.rs", (1, "device-local git files under .writer/git")),
             ("git/repo.rs", (1, "`.gitattributes`, never a note")),
@@ -2576,12 +2580,12 @@ mod tests {
                 (1, "a `.chart` file, not a note"),
             ),
             (
-                "features/excalidraw/rust/cli.rs",
-                (2, "a drawing, not eligible"),
+                "features/charts/rust/commands.rs",
+                (1, "a new `.chart` file, not a note"),
             ),
             (
-                "features/excalidraw/rust/ipc.rs",
-                (1, "an exported image beside a drawing"),
+                "features/excalidraw/rust/cli.rs",
+                (2, "a drawing, not eligible"),
             ),
         ]);
         for (file, n) in &found {

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
+import { openFileAsTextInNewTab } from "@/hooks/editor-api";
 import { INDEX_BUILDING_TEXT } from "@/lib/content-search";
 import { activateLink, linkHandlers, wikiLinkTarget, type LinkTarget } from "@/lib/link-activation";
 import { parseWikiLinkValue, wikiLinkInner } from "@/lib/wiki-links";
@@ -44,7 +45,13 @@ export function Chart({ path, isActive = true, picture = false, beforeOpen }: Ch
     );
   }
   const { table } = state;
-  if (table.state === "problems") return <Problems problems={table.problems} picture={picture} />;
+  if (table.state === "problems") {
+    const openText = () => {
+      beforeOpen?.();
+      void openFileAsTextInNewTab(path);
+    };
+    return <Problems problems={table.problems} onOpenText={picture ? null : openText} />;
+  }
   return <Drawn table={table} path={path} picture={picture} beforeOpen={beforeOpen} />;
 }
 
@@ -183,8 +190,16 @@ function Message({
   );
 }
 
-/** Every problem with the key of the file it is about. */
-function Problems({ problems, picture }: { problems: Problem[]; picture: boolean }) {
+/** Every problem with the key of the file it is about and, unless it is a picture, the way to the
+ *  file's text, where it is fixed. */
+function Problems({
+  problems,
+  onOpenText,
+}: {
+  problems: Problem[];
+  onOpenText: (() => void) | null;
+}) {
+  const picture = onOpenText === null;
   const shown = picture ? problems.slice(0, PICTURE_PROBLEMS) : problems;
   return (
     <div
@@ -203,6 +218,11 @@ function Problems({ problems, picture }: { problems: Problem[]; picture: boolean
       </ul>
       {problems.length > shown.length ? (
         <div className="mt-1.5 text-[var(--text-muted)]">{problems.length - shown.length} more</div>
+      ) : null}
+      {onOpenText ? (
+        <button type="button" className={`${quietButton} -ml-2 mt-3`} onClick={onOpenText}>
+          Open as text
+        </button>
       ) : null}
     </div>
   );

@@ -26,7 +26,6 @@ mod layout;
 mod link_rewrite;
 mod lint;
 mod lz;
-mod previews;
 
 use crate::cli::registry::CommandSpec;
 use crate::features::Feature;

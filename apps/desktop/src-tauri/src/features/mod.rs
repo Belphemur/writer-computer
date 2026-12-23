@@ -2085,6 +2085,8 @@ mod tests {
                 "chart:update",
                 "chart:read",
                 "chart:data",
+                "chart:preview",
+                "chart:export",
                 "dql",
                 "excalidraw:create",
                 "excalidraw:add",
@@ -2155,6 +2157,7 @@ mod tests {
             skills,
             [
                 "writer-bases",
+                "writer-charts",
                 "writer-excalidraw",
                 "writer-diagram",
                 "writer-git",
@@ -2170,11 +2173,11 @@ mod tests {
             .all(|c| c.is_ascii_digit()));
         assert_eq!(
             crate::cli::registry::commands().count(),
-            crate::cli::registry::COMMANDS.len() + 45
+            crate::cli::registry::COMMANDS.len() + 47
         );
         assert_eq!(
             crate::managed_skills::all_skills().count(),
-            crate::managed_skills::SKILLS.len() + 7
+            crate::managed_skills::SKILLS.len() + 8
         );
     }
 
@@ -2182,6 +2185,7 @@ mod tests {
     fn a_feature_that_is_off_holds_exactly_its_skills_and_the_cli_reads_the_switch_from_the_file() {
         let off = |m: &Manifest| m.id != "bases";
         assert_eq!(held_skills(off), ["writer-bases"]);
+        assert_eq!(held_skills(|m| m.id != "charts"), ["writer-charts"]);
         assert!(held_skills(|_| true).is_empty());
 
         let dir = tempfile::tempdir().unwrap();

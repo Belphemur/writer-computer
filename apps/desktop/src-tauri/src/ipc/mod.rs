@@ -14,6 +14,8 @@
 //! * `client.rs` — the blocking client of the `writer` CLI
 //! * `host.rs` — the port to the running app
 //! * `card_wait.rs` — a call that opens a Writer card waits for the user's answer (async, bounded)
+//! * `render.rs` — the image commands of the features whose files the window draws (`preview`,
+//!   `export`)
 //! * `peer.rs` — who is on the other end: the process tree a chat-bound call must come from
 //! * `bridge.rs` — asking a window's web half and waiting for its answer
 
@@ -27,11 +29,14 @@ pub mod host;
 pub mod peer;
 pub mod protocol;
 pub mod registry;
+pub mod render;
 pub mod secret_request;
 pub mod server;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(test)]
+pub(crate) mod render_testkit;
 #[cfg(test)]
 mod route_tests;
 #[cfg(test)]

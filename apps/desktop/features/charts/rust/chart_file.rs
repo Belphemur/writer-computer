@@ -240,6 +240,17 @@ impl ChartFile {
         Ok(file)
     }
 
+    /// What "New chart" writes: a form and nothing else, so the tab lists what is still to give,
+    /// each key with what it takes ([`KEYS`]).
+    pub fn starter() -> ChartFile {
+        let mut file = ChartFile { keys: Vec::new() };
+        file.update(&Map::from_iter([(
+            "type".to_string(),
+            Json::from(ChartType::Bar.name()),
+        )]));
+        file
+    }
+
     /// Sets the keys of `patch` (`chart:update`): a value replaces the key's, `null` removes the
     /// key. A new key goes in the place [`KEYS`] gives it, an unknown one at the end.
     pub fn update(&mut self, patch: &Map<String, Json>) {

@@ -1,0 +1,38 @@
+//! The CLI half of a feature's image commands (`ipc::render`): the two parameters they share and
+//! the one call to the running app, which answers with the path of the image.
+
+use super::args::Args;
+use super::cmd_app::call_app_typed;
+use super::registry::{p, ParamSpec};
+use super::{CliError, Ctx};
+use crate::ipc::render::{Format, RenderArgs, RenderReply};
+
+pub const FORMAT: ParamSpec = p(
+    "format",
+    "png or svg (default svg for export, png for preview)",
+);
+pub const SCALE: ParamSpec = p("scale", "PNG scale, 0.5 to 4 (default 1)");
+
+/// Asks the running app for the image of the file at `rel` through the socket command `command`
+/// and prints the path it answers with.
+pub fn render(ctx: &Ctx, args: &Args, command: &str, rel: String) -> Result<String, CliError> {
+    let format = match args.get("format") {
+        Some(f) if Format::parse(f).is_some() => Some(f.to_string()),
+        Some(_) => return Err(CliError::Usage("format= is png or svg".into())),
+        None => None,
+    };
+    let scale = match args.get("scale") {
+        Some(s) => Some(
+            s.parse::<f64>()
+                .map_err(|_| CliError::Usage("scale= is a number from 0.5 to 4".into()))?,
+        ),
+        None => None,
+    };
+    let call = RenderArgs {
+        path: rel,
+        format,
+        scale,
+    };
+    let reply: RenderReply = call_app_typed(ctx, command, Some(ctx.root()?), call)?;
+    Ok(format!("{}\n", reply.path))
+}

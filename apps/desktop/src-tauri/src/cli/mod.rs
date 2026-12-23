@@ -24,6 +24,7 @@ pub(crate) mod cmd_icons;
 mod cmd_notes;
 pub(crate) mod cmd_project;
 mod cmd_query;
+pub(crate) mod cmd_render;
 mod cmd_skills;
 mod cmd_stamps;
 pub(crate) mod cmd_tasks;
