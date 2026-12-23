@@ -605,8 +605,9 @@ struct Inner {
     /// starts the turn (`flush_queue`), and a start that fails with it queued ends it
     /// (`drop_queue`), so every announced turn is finished once.
     announced: bool,
-    /// The turn number the last announce took (`TurnStarted::turn`); the one a finish names while
-    /// that turn is still owed, not yet flushed.
+    /// The turn number the last announce took (`TurnStarted::turn`): the message that pays the
+    /// announce starts under it (`flush_queue`), and dropping the announce burns it
+    /// (`take_owed`), so a number an announce named is never given to another turn.
     owed_turn: u64,
     /// The chat's turn sequence: advanced every time a message starts a turn of the CLI
     /// (`flush_queue`), also one that no `agent.turn-started` announces (a message queued during a
@@ -764,6 +765,14 @@ fn next_turn_seq_base() -> u64 {
     SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << TURNS_PER_SESSION_BITS
 }
 
+/// What [`Session::drop_queue`] took from the queue.
+struct Emptied {
+    /// The pane's ids of the messages dropped.
+    ids: Vec<String>,
+    /// The announced turn that goes with them ([`Session::take_owed`]).
+    owed: Option<u64>,
+}
+
 /// A restart an exit asks for (`Session::settle_exit`), run by `Session::respawn`.
 pub(super) struct Respawn {
     pub(super) replay: Vec<Outgoing>,
@@ -773,9 +782,8 @@ pub(super) struct Respawn {
     pub(super) stops_at_exit: u64,
 }
 
-/// A turn's number within its session (1 for the first), the base taken off: for tests that read
-/// the numbers a session gives out.
-#[cfg(test)]
+/// A turn's number within its session (1 for the first), the base taken off: what the logs and the
+/// tests read (the whole number is very large).
 pub(super) fn turn_in_session(turn: u64) -> u64 {
     turn & ((1 << TURNS_PER_SESSION_BITS) - 1)
 }
@@ -1421,34 +1429,57 @@ impl Session {
         g.secret_notes = notes;
     }
 
-    /// A turn that is owed its `agent.turn-finished` (`announced`) while no process runs it and
-    /// nothing is queued: finished off the lock (the chat's lock is held by the caller).
-    fn finish_owed_later(&self, g: &mut Inner) {
-        if !std::mem::take(&mut g.announced) {
-            return;
-        }
-        let turn = g.turn_seq.max(g.owed_turn);
-        if let Some(me) = self.me.upgrade() {
+    /// The announced turn nobody will run, taken from the chat: the caller finishes it, by the
+    /// number returned. The number is burned (`turn_seq` moves past it), so a late finish never
+    /// names a newer turn.
+    fn take_owed(g: &mut Inner) -> Option<u64> {
+        std::mem::take(&mut g.announced).then(|| {
+            g.turn_seq = g.turn_seq.max(g.owed_turn);
+            g.turn_seq
+        })
+    }
+
+    /// `agent.turn-finished` for `turn` on a thread of its own: it reads the chat's note and runs
+    /// the contributors, which the caller (a Stop, a close, a holder of the chat's lock) must not
+    /// wait for.
+    fn finish_later(&self, turn: Option<u64>) {
+        if let (Some(turn), Some(me)) = (turn, self.me.upgrade()) {
             self.spawn_helper("agent-turn-finished", move |_| {
                 me.emit_turn_finished_for(turn, None, Vec::new())
             });
         }
     }
 
-    /// A start failed with messages queued: they are dropped, and `true` when one of them was a
-    /// turn `send` announced, which the caller then finishes (`emit_turn_finished`) once its lock
-    /// is released.
-    fn drop_queue(&self, g: &mut Inner) -> bool {
-        let dropped = g.queue.len();
+    /// A turn that is owed its `agent.turn-finished` while no process runs it and nothing is
+    /// queued.
+    fn finish_owed_later(&self, g: &mut Inner) {
+        let owed = Self::take_owed(g);
+        self.finish_later(owed);
+    }
+
+    /// The one way the queue is emptied: every message in it goes unwritten, its secret notes back
+    /// to the chat. The caller answers the ids (`HandOff`) or reports them (`report_dropped`), and
+    /// finishes the turn owed, if one was.
+    fn drop_queue(&self, g: &mut Inner) -> Emptied {
         let queued = std::mem::take(&mut g.queue);
+        let count = queued.len();
+        let ids = queued.iter().filter_map(|o| o.message_id.clone()).collect();
         Self::give_back_notes(g, queued);
-        let announced = std::mem::take(&mut g.announced);
-        if dropped > 0 || announced {
+        let owed = Self::take_owed(g);
+        if count > 0 || owed.is_some() {
             self.trace(format_args!(
-                "dropped {dropped} queued message(s), announced turn={announced}"
+                "dropped {count} queued message(s), announced turn={}",
+                owed.is_some()
             ));
         }
-        announced
+        Emptied { ids, owed }
+    }
+
+    /// Tells the pane of messages dropped with no command to answer.
+    fn report_dropped(&self, ids: Vec<String>) {
+        for message_id in ids {
+            self.log.push(AgentEvent::SteerUndelivered { message_id });
+        }
     }
 
     /// This chat's counted place is free (its process exited or its start failed): a start
@@ -1569,12 +1600,11 @@ impl Session {
             message,
             retryable,
         });
-        let announced = self.drop_queue(&mut g);
+        let emptied = self.drop_queue(&mut g);
+        self.report_dropped(emptied.ids);
+        self.finish_later(emptied.owed);
         drop(g);
         self.place_freed();
-        if announced {
-            self.emit_turn_finished(None, Vec::new());
-        }
     }
 
     fn on_mapped(self: &Arc<Self>, gen: u64, out: Mapped) {
@@ -2612,7 +2642,9 @@ impl Session {
                 }
                 Some(Closing::Killed) => {
                     g.turn_active = false;
-                    announced_dropped |= self.drop_queue(&mut g);
+                    let emptied = self.drop_queue(&mut g);
+                    self.report_dropped(emptied.ids);
+                    announced_dropped |= emptied.owed.is_some();
                     g.inflight.clear();
                     self.set_state(&mut g, AgentSessionState::Idle, "on_exit");
                     self.log.push(AgentEvent::SessionEnded {
@@ -2705,7 +2737,9 @@ impl Session {
                             respawn = Some((replay, None));
                         } else {
                             self.set_state(&mut g, AgentSessionState::Error, "on_exit");
-                            announced_dropped |= self.drop_queue(&mut g);
+                            let emptied = self.drop_queue(&mut g);
+                            self.report_dropped(emptied.ids);
+                            announced_dropped |= emptied.owed.is_some();
                             self.log.push(AgentEvent::Error {
                                 kind: AgentErrorKind::ProcessExited,
                                 message: self.transport.phrases().keeps_exiting.into(),
@@ -2765,6 +2799,7 @@ impl Session {
             if g.stops != stops_at_exit {
                 // Stop came between the exit and this start: what it stopped is not sent again,
                 // and its claimed secret notes go back to the chat
+                self.report_dropped(replay.iter().filter_map(|o| o.message_id.clone()).collect());
                 Self::give_back_notes(&mut g, replay);
             } else {
                 for out in replay.into_iter().rev() {
@@ -2821,11 +2856,9 @@ impl Session {
                         self.set_state(&mut g, AgentSessionState::Error, "respawn");
                     }
                     self.log.push(e.to_event(self.transport.phrases()));
-                    let announced = self.drop_queue(&mut g);
-                    drop(g);
-                    if announced {
-                        self.emit_turn_finished(None, Vec::new());
-                    }
+                    let emptied = self.drop_queue(&mut g);
+                    self.report_dropped(emptied.ids);
+                    self.finish_later(emptied.owed);
                 }
             }
             return;
@@ -3039,7 +3072,10 @@ impl Session {
     ) {
         g.terminal = true;
         g.turn_active = false;
-        g.queue.clear();
+        // (a close or a shutdown emptied the queue already: what is left has no one else to tell)
+        let emptied = self.drop_queue(g);
+        self.report_dropped(emptied.ids);
+        self.finish_later(emptied.owed);
         self.set_state(g, AgentSessionState::Ended, "finish_terminal");
         // however the chat ended: a run it asked for has nowhere to answer
         self.stop_runs();
@@ -3114,13 +3150,17 @@ impl Session {
             .collect::<Vec<_>>()
             .join("\n\n");
         g.turn_active = true;
-        g.announced = false;
         g.secret_asks_turn = 0;
-        g.turn_seq += 1;
+        // an announced turn keeps the number its start was told: the message that pays it, or
+        // the replay of one whose process died, runs under it
+        g.turn_seq = match std::mem::take(&mut g.announced) {
+            true => g.turn_seq.max(g.owed_turn),
+            false => g.turn_seq + 1,
+        };
         self.trace(format_args!(
             "flush: wrote 1 message to gen {:?}, turn {}, {} still queued",
             g.live_gen,
-            g.turn_seq,
+            turn_in_session(g.turn_seq),
             g.queue.len()
         ));
         self.changes.begin_turn(&self.chat_id);
@@ -3162,8 +3202,9 @@ impl Session {
 
     /// Queue the user's message; it is written now when idle, after the running turn
     /// otherwise, and the process is started first when there is none.
-    pub(crate) fn send(self: &Arc<Self>, out: Outgoing) -> Result<(), SpawnError> {
+    pub(crate) fn send(self: &Arc<Self>, out: Outgoing) -> Result<HandOff, SpawnError> {
         let began = Instant::now();
+        let own = out.message_id.clone();
         // an idle chat's message starts a turn: `agent.turn-started` (may block, no lock held).
         // The decision is made and recorded under the lock, so of two concurrent sends to an
         // idle chat exactly one announces the turn.
@@ -3173,7 +3214,7 @@ impl Session {
             g.turn_starting |= idle;
             self.trace(format_args!(
                 "send: announces={idle} turn={} queue={} live={} state={:?}",
-                g.turn_seq + 1,
+                turn_in_session(g.turn_seq + 1),
                 g.queue.len(),
                 g.live_gen.is_some(),
                 g.state
@@ -3188,14 +3229,15 @@ impl Session {
             let mut g = self.inner.lock();
             // from here the message is in the queue (or refused), so the chat reads as busy
             g.turn_starting &= !starts_turn;
+            // no message has been written under the announced number yet: one written while the
+            // hook ran started turn `turn`, and finishes it
+            let unclaimed = starts_turn && g.turn_seq < turn;
             if g.terminal {
                 self.trace(format_args!("send: refused, the chat has ended"));
-                if starts_turn {
+                if unclaimed {
+                    g.turn_seq = turn;
                     drop(g);
-                    // by number: `owed_turn` is only set below, so the chat's own would name an
-                    // older turn than the one announced
                     self.emit_turn_finished_for(turn, None, Vec::new());
-                    return Err(SpawnError::Ended);
                 }
                 return Err(SpawnError::Ended);
             }
@@ -3207,30 +3249,33 @@ impl Session {
                     began.elapsed().as_millis()
                 ));
                 Self::give_back_notes(&mut g, std::iter::once(out));
+                let answer = HandOff {
+                    stopped: false,
+                    dropped: own.into_iter().collect(),
+                };
                 // a later message took the chat meanwhile: the turn is that message's, which
                 // finishes it; this announce is handed to it
                 // (running: that turn's own announce finishes it; queued: it becomes the owed
                 // one, finished when the queue ends or is dropped; already owed: nothing)
-                // (flushed since: a message of this chat took turn `turn` or a later one, and that
-                // turn finishes by itself, even when it already did)
-                let flushed = g.turn_seq >= turn;
                 let hand_over =
-                    !flushed && !g.turn_active && g.queue.front().is_some() && !g.announced;
+                    unclaimed && !g.turn_active && g.queue.front().is_some() && !g.announced;
                 if hand_over {
                     g.announced = true;
                     g.owed_turn = turn;
                 }
-                let taken = flushed || g.turn_active || !g.queue.is_empty() || g.announced;
-                drop(g);
+                let taken = !unclaimed || g.turn_active || !g.queue.is_empty() || g.announced;
                 if !taken {
+                    // burned: a late finish of this turn never names the next one
+                    g.turn_seq = turn;
+                    drop(g);
                     self.emit_turn_finished_for(turn, None, Vec::new());
                 }
-                return Ok(());
+                return Ok(answer);
             }
             g.respawns = 0;
             // the turn just announced is the chat's to finish from here (`announced`)
-            g.announced |= starts_turn;
-            if starts_turn {
+            if unclaimed {
+                g.announced = true;
                 g.owed_turn = turn;
             }
             // stale (or a model, effort or mode change waiting for its restart) and idle: restart
@@ -3263,6 +3308,7 @@ impl Session {
             ));
             spawn
         };
+        let mut answer = HandOff::default();
         if need_process {
             if let Err(e) = self.ensure_process() {
                 let mut g = self.inner.lock();
@@ -3271,14 +3317,18 @@ impl Session {
                     self.set_state(&mut g, AgentSessionState::Error, "send");
                 }
                 self.log.push(e.to_event(self.transport.phrases()));
-                let announced = self.drop_queue(&mut g);
-                drop(g);
-                if announced {
-                    self.emit_turn_finished(None, Vec::new());
-                }
+                let emptied = self.drop_queue(&mut g);
+                self.finish_later(emptied.owed);
+                // this message's id is answered; any other has no command left to answer
+                let (mine, others): (Vec<_>, Vec<_>) = emptied
+                    .ids
+                    .into_iter()
+                    .partition(|id| Some(id) == own.as_ref());
+                self.report_dropped(others);
+                answer.dropped = mine;
             }
         }
-        Ok(())
+        Ok(answer)
     }
 
     /// `agent.turn-started`, bounded: a contributor that does not return within
@@ -3315,13 +3365,15 @@ impl Session {
         let ms = started.elapsed().as_millis();
         if in_time {
             self.trace(format_args!(
-                "turn-started hook returned in {ms}ms (turn {turn})"
+                "turn-started hook returned in {ms}ms (turn {})",
+                turn_in_session(turn)
             ));
         } else {
             log::warn!(
                 target: "agent",
-                "agent: chat {} turn-started hook did not return within {ms}ms (turn {turn}); sending anyway",
-                id8(&self.chat_id)
+                "agent: chat {} turn-started hook did not return within {ms}ms (turn {}); sending anyway",
+                id8(&self.chat_id),
+                turn_in_session(turn)
             );
         }
     }
@@ -3335,13 +3387,13 @@ impl Session {
         self: &Arc<Self>,
         out: Outgoing,
         message_id: &str,
-    ) -> Result<(), SpawnError> {
+    ) -> Result<HandOff, SpawnError> {
         let Some((gen, uuid)) = self.write_mid_turn(out.clone(), message_id, LineKind::Steer)?
         else {
             return self.send(out);
         };
         self.watch_receipt(gen, &uuid);
-        Ok(())
+        Ok(HandOff::default())
     }
 
     /// A message sent with Enter while a turn runs: write it to the CLI now as a plain line (no
@@ -3353,7 +3405,7 @@ impl Session {
         self: &Arc<Self>,
         mut out: Outgoing,
         message_id: &str,
-    ) -> Result<(), SpawnError> {
+    ) -> Result<HandOff, SpawnError> {
         // `unqueue` finds the line by the same id, so it must be one the CLI can echo
         if uuid::Uuid::parse_str(message_id).is_err() {
             return Err(SpawnError::Invalid("the message id must be a uuid".into()));
@@ -3363,7 +3415,7 @@ impl Session {
         if written.is_none() {
             return self.send(out);
         }
-        Ok(())
+        Ok(HandOff::default())
     }
 
     /// Writes `out` into the running turn and tracks it until echoed. `None`: nothing was written
@@ -3796,7 +3848,7 @@ impl Session {
 
     /// Stop. `true`: it found a turn to stop (running, announced, or starting: the pane hears the
     /// turn end); `false`: nothing to stop, so the caller (the pane) settles its own "Stopping".
-    pub(crate) fn cancel(self: &Arc<Self>) -> bool {
+    pub(crate) fn cancel(self: &Arc<Self>) -> HandOff {
         // Stop stops everything: the runs of this turn and any late run still going
         self.stop_turn_runs();
         let mut g = self.inner.lock();
@@ -3804,8 +3856,14 @@ impl Session {
         self.release_waits(&mut g, crate::ipc::STOPPED_TEXT);
         g.stops += 1;
         let queued = g.queue.len();
-        let announced = self.drop_queue(&mut g);
+        let Emptied { ids, owed } = self.drop_queue(&mut g);
+        let announced = owed.is_some();
+        self.finish_later(owed);
         self.forget_unechoed(&mut g);
+        let answer = |stopped| HandOff {
+            stopped,
+            dropped: ids,
+        };
         self.trace(format_args!(
             "stop: turn_active={} turn_starting={} pending={} queued={queued} announced={announced} live={} state={:?}",
             g.turn_active,
@@ -3830,12 +3888,8 @@ impl Session {
             g.turn_active = false;
             if g.background_open || !shown {
                 // a background sub-agent still runs, or no turn was shown: the pane keeps what it has
-                drop(g);
-                if announced {
-                    self.emit_turn_finished(None, Vec::new());
-                }
                 // no event for the pane and no interrupt: nothing was stopped
-                return false;
+                return answer(false);
             }
             if !g.terminal {
                 self.set_state(&mut g, AgentSessionState::Idle, "cancel");
@@ -3850,19 +3904,12 @@ impl Session {
                 session_id: Some(g.session_id.clone()),
                 errors: Vec::new(),
             });
-            drop(g);
-            if announced {
-                self.emit_turn_finished(None, Vec::new());
-            }
-            return true;
+            return answer(true);
         }
         self.set_state(&mut g, AgentSessionState::Cancelling, "cancel");
         self.transport.interrupt();
         let (token, gen) = (g.cancel_token, g.live_gen);
         drop(g);
-        if announced {
-            self.emit_turn_finished(None, Vec::new());
-        }
         let me = Arc::clone(self);
         let grace = self.timing.cancel_grace;
         self.spawn_helper("agent-cancel", move |sp| {
@@ -3876,7 +3923,7 @@ impl Session {
                 me.signal(&g, Close::Kill);
             }
         });
-        true
+        answer(true)
     }
 
     pub(crate) fn permission(
@@ -4859,9 +4906,9 @@ impl Session {
     }
 
     /// Graceful close: stdin ends, then the group is signalled after the grace period.
-    pub(crate) fn close(self: &Arc<Self>) {
+    pub(crate) fn close(self: &Arc<Self>) -> HandOff {
         let g = self.inner.lock();
-        self.close_locked(g);
+        self.close_locked(g)
     }
 
     /// [`Self::close`] unless a turn runs, a permission card is open, a process is starting or a
@@ -4928,20 +4975,22 @@ impl Session {
         self.live_runs.count()
     }
 
-    fn close_locked(self: &Arc<Self>, mut g: StateGuard<'_>) {
+    fn close_locked(self: &Arc<Self>, mut g: StateGuard<'_>) -> HandOff {
         if g.terminal {
-            return;
+            return HandOff::default();
         }
         g.terminal = true;
-        let announced = self.drop_queue(&mut g);
+        let emptied = self.drop_queue(&mut g);
+        self.finish_later(emptied.owed);
+        let answer = HandOff {
+            stopped: false,
+            dropped: emptied.ids,
+        };
         self.stop_runs();
         if let Some(gen) = g.live_gen {
             g.closing = Some(Closing::Closed);
             self.transport.close(Close::Graceful);
             drop(g);
-            if announced {
-                self.emit_turn_finished(None, Vec::new());
-            }
             let me = Arc::clone(self);
             let grace = self.timing.close_grace;
             self.spawn_helper("agent-close", move |sp| {
@@ -4955,11 +5004,8 @@ impl Session {
             });
         } else {
             self.finish_terminal(&mut g, SessionEndReason::Closed, None, None);
-            drop(g);
-            if announced {
-                self.emit_turn_finished(None, Vec::new());
-            }
         }
+        answer
     }
 
     /// Window closed, vault switched, trust revoked, feature off, app exit: kill the group at once.
@@ -4968,12 +5014,13 @@ impl Session {
     /// is a close step under the close budget (`close.rs`: the window's teardown, the exit hooks,
     /// the feature's stop).
     pub(crate) fn shutdown(&self) {
-        let mut announced = false;
+        let mut owed = None;
         {
             let mut g = self.inner.lock();
             if !g.terminal {
                 g.terminal = true;
-                announced = self.drop_queue(&mut g);
+                // (no one is left to answer: the window or the feature is going)
+                owed = self.drop_queue(&mut g).owed;
                 self.stop_runs();
                 if g.live_gen.is_some() {
                     g.closing = Some(Closing::Shutdown);
@@ -4983,8 +5030,9 @@ impl Session {
                 }
             }
         }
-        if announced {
-            self.emit_turn_finished(None, Vec::new());
+        // inline: the host's threads are stopping, and the close waits for this
+        if let Some(turn) = owed {
+            self.emit_turn_finished_for(turn, None, Vec::new());
         }
         self.delete_temp();
     }

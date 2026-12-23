@@ -379,7 +379,8 @@ fn a_configuration_that_cannot_be_read_makes_no_commit_never_an_unsigned_one() {
         .with_env(w.env())
         .with_deadline(Instant::now());
     TEST_EXEC.with(|e| *e.borrow_mut() = Some(expired));
-    assert!(matches!(commit_user(&d), Err(Error::Signing { .. })));
+    // no signer is asked, and it is not the signer that failed
+    assert!(matches!(commit_user(&d), Err(Error::OutOfTime)));
     assert_eq!(d.head(), before, "no commit");
     assert_eq!(repo.changes().unwrap().len(), 1, "still pending");
     TEST_EXEC.with(|e| *e.borrow_mut() = None);
@@ -387,6 +388,40 @@ fn a_configuration_that_cannot_be_read_makes_no_commit_never_an_unsigned_one() {
     // unset is "off": the unsigned path
     d.git(&["config", "--unset", "commit.gpgsign"]);
     assert!(commit_user(&d).unwrap().is_some());
+}
+
+/// The save before an agent turn: what it reads after its cutoff may be the turn's own edits, so
+/// nothing is committed once the cutoff has passed, signed or not.
+#[test]
+fn nothing_is_committed_after_the_cutoff() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    let before = d.head();
+    d.write("Plan.md", "2\n");
+    let exec = Exec::new(Spawner::detached())
+        .with_env(w.env())
+        .with_deadline(Instant::now());
+    let commit = |exec: &Exec| {
+        commit_user_with(
+            &d.root,
+            "{{notes}}",
+            &super::sync::tests::ctx(),
+            &d.name,
+            Lfs::OFF,
+            ChatNotes::Hold,
+            Some(exec),
+        )
+    };
+    assert!(matches!(
+        commit(&exec.clone().as_cutoff()),
+        Err(Error::OutOfTime)
+    ));
+    assert_eq!(d.head(), before, "no commit");
+    // a deadline that is not a cutoff only bounds the children: an unsigned commit is made
+    assert!(commit(&exec).unwrap().is_some());
 }
 
 #[test]

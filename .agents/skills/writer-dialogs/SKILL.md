@@ -22,7 +22,7 @@ Apply `.agents/skills/engineering-philosophy/SKILL.md` first: this skill decides
 5. **A click that starts something slow shows at once.** The tab opens, the row marks itself, a quiet line says "Loading…", before the work resolves. Repeated clicks while it runs are the same request: one load, one result.
 6. **Every pending state has an owner that ends it on every path.** "Loading…", "Starting…", "Stopping…" and a spinner are set by one action, and that action clears them on success, on failure, on a rejected call, and on an answer of "nothing to do". A pending state that only an event can clear is a bug: events get lost.
 7. **Never ask twice for what was approved.** A remembered approval means no dialog and no card, in every mode and on every route.
-8. **No new layer.** Use the shells of `docs/design.md` section 4 (`ModalShell`, `AnchoredPopover`, `Dropdown`, the notice). Escape and focus restore come from the shell, never from hand-written handlers.
+8. **No new layer.** Use the shells of `docs/design.md` section 4 (`ModalShell`, `AnchoredPopover`, `Dropdown`, the notice). Escape comes from the shell, never from a hand-written handler. `ModalShell` and `Dropdown` also restore focus; `AnchoredPopover` does not: its owner focuses the trigger when Escape closes it.
 9. **Terse text.** The title names the action ("Close chat"). The body says what is true and what a yes does, in one line. No prose, no second sentence of reassurance.
 
 ## Before adding or changing one

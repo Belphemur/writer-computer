@@ -55,6 +55,8 @@ pub struct Exec {
     /// No call runs past this instant (the sync on window close has one budget for all its
     /// rounds).
     deadline: Option<Instant>,
+    /// The deadline is a cutoff for the commit itself ([`Exec::as_cutoff`]).
+    cutoff: bool,
     /// Where `git-lfs` is installed, looked up once (the login shell is not free). Its folder is
     /// on every child's `PATH`, so git's own hooks (`pre-push`) find the tool too.
     lfs_dir: std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>,
@@ -77,6 +79,7 @@ impl Exec {
             only_prefix: false,
             env: Vec::new(),
             deadline: None,
+            cutoff: false,
             lfs_dir: Default::default(),
             vouch_ports: None,
             vouch_allowed: true,
@@ -109,6 +112,24 @@ impl Exec {
     pub fn with_deadline(mut self, deadline: Instant) -> Exec {
         self.deadline = Some(deadline);
         self
+    }
+
+    /// Nothing may be committed once the deadline has passed: what a commit reads after it may
+    /// already hold someone else's edits (the save before an agent turn, whose message goes out
+    /// then).
+    pub fn as_cutoff(mut self) -> Exec {
+        self.cutoff = true;
+        self
+    }
+
+    /// The deadline has passed: no child of this runner would start.
+    pub fn spent(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// [`Exec::spent`] on a runner whose deadline is a cutoff.
+    pub fn past_cutoff(&self) -> bool {
+        self.cutoff && self.spent()
     }
 
     /// Environment added to every child.

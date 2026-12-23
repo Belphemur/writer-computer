@@ -21,6 +21,7 @@ import {
   type CardWaitRow,
   type ChatAllowance,
   type ChatId,
+  type HandOff,
 } from "./events";
 
 export type Unsubscribe = () => void;
@@ -28,16 +29,17 @@ export type Unsubscribe = () => void;
 export interface AgentClient {
   detectBinary(args: Args<"agent_detect_binary">): Promise<AgentBinaryInfo>;
   start(args: Args<"agent_start">): Promise<Result<"agent_start">>;
-  send(args: Args<"agent_send">): Promise<void>;
+  /** Resolves once the backend took the message, naming what it will never write (`HandOff`). */
+  send(args: Args<"agent_send">): Promise<HandOff>;
   /** Like `send`, but into the running turn at once instead of queued after it. */
-  steer(args: Args<"agent_steer">): Promise<void>;
+  steer(args: Args<"agent_steer">): Promise<HandOff>;
   /** A plain line into the running turn at once (Enter while a turn runs). */
-  queue(args: Args<"agent_queue">): Promise<void>;
+  queue(args: Args<"agent_queue">): Promise<HandOff>;
   /** Takes a waiting queued line back: true when it is gone, false when the CLI already took it. */
   unqueue(args: Args<"agent_unqueue">): Promise<boolean>;
-  /** Stop. `true`: the backend found a turn to stop (it says so with events); `false`: nothing to
-   *  stop, so the pane settles its own "Stopping…" (`settleStopWithNothing`). */
-  cancel(args: Args<"agent_cancel">): Promise<boolean>;
+  /** Stop. `stopped`: the backend found a turn to stop (it says so with events); else there was
+   *  nothing to stop and the pane settles its own "Stopping…" (`settleStopWithNothing`). */
+  cancel(args: Args<"agent_cancel">): Promise<HandOff>;
   permission(args: Args<"agent_permission">): Promise<void>;
   answerQuestion(args: Args<"agent_answer_question">): Promise<void>;
   answerSecret(args: Args<"agent_answer_secret">): Promise<void>;
@@ -51,7 +53,7 @@ export interface AgentClient {
   setPermissionMode(args: Args<"agent_set_permission_mode">): Promise<void>;
   setModel(args: Args<"agent_set_model">): Promise<void>;
   reload(args: Args<"agent_reload">): Promise<Result<"agent_reload">>;
-  close(args: Args<"agent_close">): Promise<void>;
+  close(args: Args<"agent_close">): Promise<HandOff>;
   turnChanges(args: Args<"agent_turn_changes">): Promise<Result<"agent_turn_changes">>;
   sessionChanges(args: Args<"agent_session_changes">): Promise<Result<"agent_session_changes">>;
   revertChanges(args: Args<"agent_revert_changes">): Promise<Result<"agent_revert_changes">>;
@@ -82,9 +84,9 @@ export function createTauriAgentClient(): AgentClient {
   return {
     detectBinary: (a) => call("agent_detect_binary", a),
     start: (a) => call("agent_start", a),
-    send: (a) => done(call("agent_send", a)),
-    steer: (a) => done(call("agent_steer", a)),
-    queue: (a) => done(call("agent_queue", a)),
+    send: (a) => call("agent_send", a),
+    steer: (a) => call("agent_steer", a),
+    queue: (a) => call("agent_queue", a),
     unqueue: (a) => call("agent_unqueue", a),
     cancel: (a) => call("agent_cancel", a),
     permission: (a) => done(call("agent_permission", a)),
@@ -97,7 +99,7 @@ export function createTauriAgentClient(): AgentClient {
     setPermissionMode: (a) => done(call("agent_set_permission_mode", a)),
     setModel: (a) => done(call("agent_set_model", a)),
     reload: (a) => call("agent_reload", a),
-    close: (a) => done(call("agent_close", a)),
+    close: (a) => call("agent_close", a),
     turnChanges: (a) => call("agent_turn_changes", a),
     sessionChanges: (a) => call("agent_session_changes", a),
     revertChanges: (a) => call("agent_revert_changes", a),

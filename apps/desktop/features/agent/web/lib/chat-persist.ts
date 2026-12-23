@@ -104,14 +104,50 @@ export function recordSend(note: NoteState, msg: SentMessage): NoteState {
   };
 }
 
-/** The backend took the message: its `unsent` mark is cleared, wherever the note holds it. */
+/** The note with `f` applied to the message `id`, wherever it holds it; `note` itself when that
+ *  changes nothing. */
+function mapMessage(
+  note: NoteState,
+  id: string,
+  f: (m: ChatNoteMessage) => ChatNoteMessage,
+): NoteState {
+  let changed = false;
+  const apply = (m: ChatNoteMessage) => {
+    if (m.id !== id) return m;
+    const next = f(m);
+    changed ||= next !== m;
+    return next;
+  };
+  const messages = note.messages.map(apply);
+  const steers = note.steers?.map(apply);
+  return changed ? { ...note, messages, steers } : note;
+}
+
+/** The backend took the message: its `unsent` mark is cleared. */
 export function markDelivered(note: NoteState, messageId: string): NoteState {
-  const clear = (m: ChatNoteMessage): ChatNoteMessage => {
-    if (m.id !== messageId || !m.unsent) return m;
+  return mapMessage(note, messageId, (m) => {
+    if (!m.unsent) return m;
     const { unsent: _unsent, ...rest } = m;
     return rest;
-  };
-  return { ...note, messages: note.messages.map(clear), steers: note.steers?.map(clear) };
+  });
+}
+
+/** The backend will never write the message (`HandOff.dropped`, `steer-undelivered`): marked. */
+export function markUndelivered(note: NoteState, messageId: string): NoteState {
+  return mapMessage(note, messageId, (m) =>
+    m.role === "user" && !m.unsent ? { ...m, unsent: true } : m,
+  );
+}
+
+/** Does the note hold `messageId` as not taken by the backend? */
+export function isUnsent(note: NoteState | undefined, messageId: string): boolean {
+  return !!note && savedMessages(note).some((m) => m.id === messageId && m.unsent);
+}
+
+/** What the saved note holds: its messages and the steers still waiting for their turn's end,
+ *  which a Writer that quits mid-turn would otherwise lose. */
+export function savedMessages(note: NoteState): ChatNoteMessage[] {
+  return note.steers?.length ? [...note.messages, ...note.steers] : note.messages;
 }
 
 /** The message taken back out of the note: it never went out and the pane no longer shows it
@@ -214,6 +250,15 @@ export function recordEvents(
       if (line) next = recordReceived(next, { messageId: ev.messageId, ...line, ts: now }, now);
       continue;
     }
+    if (ev.type === "steer-undelivered") {
+      // a message the backend accepted and then refused, or dropped with no command to answer
+      const marked = markUndelivered(next, ev.messageId);
+      if (marked !== next) {
+        next = marked;
+        finished = true;
+      }
+      continue;
+    }
     if (ev.type === "subagent-status" || ev.type === "subagent-model") {
       // a background run that ends after its turn was written: its message is updated in place
       const late = lateSubagent(next.messages, ev.toolCallId);
@@ -276,7 +321,10 @@ export function buildNote(
    *  (never falls back to an old reported or session model). */
   chosenModel?: string | null,
 ): { markdown: string; titleHint: string } {
-  const firstUser = note.messages.find((m) => m.role === "user");
+  const messages = savedMessages(note);
+  const firstUser = messages.find((m) => m.role === "user");
+  // history counts and previews what was said: a message the backend never took was not
+  const sent = messages.filter((m) => m.role === "user" && !m.unsent);
   const titleHint = titleFromMessage(firstUser?.text ?? chat.title);
   const explicitDefault =
     chosenModel === null || (chosenModel === undefined && note.meta.modelDefault === true);
@@ -293,12 +341,12 @@ export function buildNote(
       : (chosenModel ?? chat.reportedModel ?? chat.session?.model ?? note.meta.model),
     ...(explicitDefault ? { modelDefault: true as const } : {}),
     updatedAt: now,
-    turns: note.messages.filter((m) => m.role === "user").length,
-    preview: firstUser ? previewOf(firstUser.text) : null,
+    turns: sent.length,
+    preview: sent[0] ? previewOf(sent[0].text) : null,
   };
   const doc: ChatNoteDoc = {
     meta,
-    messages: note.messages,
+    messages,
     trimmed: note.trimmed,
     extraFrontmatter: note.extraFrontmatter,
     sessionChanges: note.sessionChanges ? sessionChangesFiles(note.sessionChanges) : undefined,

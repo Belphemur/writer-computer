@@ -529,8 +529,9 @@ pub enum AgentEvent {
     Notice { text: String, lasting: bool },
     /// Runner-originated: the CLI never acknowledged a steer within `Timing::steer_ack` (its
     /// `message_id` is the one `agent_steer` was given), or a message written with `agent_queue`
-    /// is gone from the CLI's queue (never echoed, its turn failed, the user stopped). The
-    /// message was not delivered.
+    /// is gone from the CLI's queue (never echoed, its turn failed, the user stopped), or a
+    /// message Writer still held was dropped with no command to answer (the backend failed to
+    /// start or kept exiting, `HandOff`). The message was not delivered.
     SteerUndelivered { message_id: String },
     /// Runner-originated: the CLI took a message written with `agent_queue` (its echo, same
     /// `message_id`): injected after a tool result of the running turn, or run as the next turn.
@@ -1084,6 +1085,19 @@ pub enum TitleSource {
     None,
     Auto,
     User,
+}
+
+/// What the backend took and what it dropped: the answer of `send`, `steer`, `queue`, `cancel` and
+/// `close`. A message Writer handed to the backend, or still holds to hand over, is taken; `dropped`
+/// names the ones Writer held and will never write, so the pane marks exactly those "not sent". A
+/// drop that happens with no command to answer is told as `steer-undelivered`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HandOff {
+    /// `cancel` only: it found a turn to stop (the pane hears it with events).
+    pub stopped: bool,
+    /// The `message_id`s of the messages Writer will never write.
+    pub dropped: Vec<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]

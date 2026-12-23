@@ -221,6 +221,7 @@ pub fn error_line(e: &git::Error) -> String {
         git::Error::Operation(_) => e.to_string(),
         git::Error::NotARepo => "Not a Git repository".into(),
         git::Error::Git(_) => "Git failed".into(),
+        git::Error::OutOfTime => e.to_string(),
         git::Error::Io(_) => "Could not read or write the vault".into(),
     }
 }
@@ -654,10 +655,7 @@ fn commit_user_checked<R: Runtime>(
     // repository: another commit or a sync may hold it
     let busy = |why: &str| {
         log::warn!(target: "git", "git: no commit was tried: {why}");
-        git::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "the repository is busy",
-        ))
+        git::Error::OutOfTime
     };
     let _write = match budget {
         Some(b) => match lock.try_lock_for(b) {
@@ -672,9 +670,14 @@ fn commit_user_checked<R: Runtime>(
     if left.is_some_and(|l| l < MIN_SIGN_BUDGET) && git::signs_commits(&root) {
         return Err(busy("the budget was spent waiting for the repository"));
     }
-    let Some(exec) = commit_exec(app, left) else {
+    let Some(mut exec) = commit_exec(app, left) else {
         return Ok(false);
     };
+    // the save before a turn: the turn's message goes out once this budget is spent
+    // (`agent::api::TURN_STARTED_LIMIT`), so nothing read after it is committed as the user's
+    if budget.is_some() && chats == git::ChatNotes::Hold {
+        exec = exec.as_cutoff();
+    }
     let cfg = config_of(app, label);
     let dev = device::name();
     recover_now(app, label, &root, &dev);
@@ -689,6 +692,12 @@ fn commit_user_checked<R: Runtime>(
         chats,
         Some(&exec),
     );
+    // a save that ran out of time committed nothing and failed nothing: the changes stay
+    // pending, for the next pass
+    if matches!(result, Err(git::Error::OutOfTime)) {
+        log::warn!(target: "git", "git: no commit: the save ran out of time");
+        return Err(git::Error::OutOfTime);
+    }
     v.committed(label);
     match &result {
         Ok(Some(_)) => {
@@ -1102,7 +1111,9 @@ pub(super) fn turn_started_within<R: Runtime>(
         };
         match waited {
             Some(_write) => {
-                if let Some(start) = git::baseline::record(&root, lfs) {
+                // a state read after the budget may hold the turn's own first edits
+                let start = git::baseline::record(&root, lfs).filter(|_| Instant::now() < deadline);
+                if let Some(start) = start {
                     let mut starts = v.turn_starts.lock();
                     // a late hook never overwrites a newer turn's start
                     if !starts.get(&key).is_some_and(|(t, _)| *t > args.turn) {

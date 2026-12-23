@@ -1728,7 +1728,7 @@ fn stop_during_the_turn_started_hook_drops_the_message() {
     let sender = Arc::clone(&a);
     let sending = std::thread::spawn(move || sender.send(Outgoing::text("hello")));
     entered.recv().unwrap();
-    assert!(a.cancel(), "a turn whose hook runs is stopped");
+    assert!(a.cancel().stopped, "a turn whose hook runs is stopped");
     assert_eq!(interrupted_turns(&a), 1, "the pane leaves Stopping");
     release.send(()).unwrap();
     sending.join().unwrap().unwrap();
@@ -1749,11 +1749,11 @@ fn stop_during_the_turn_started_hook_drops_the_message() {
 fn stop_with_no_turn_shown_marks_no_interruption() {
     let w = Window::new(2.0);
     let (a, _fa) = w.idle_chat(1);
-    assert!(!a.cancel(), "nothing to stop");
+    assert!(!a.cancel().stopped, "nothing to stop");
     assert_eq!(interrupted_turns(&a), 0);
     assert_eq!(a.state(), AgentSessionState::Idle);
     let (b, _fb) = w.chat(2);
-    assert!(!b.cancel());
+    assert!(!b.cancel().stopped);
     assert_eq!(interrupted_turns(&b), 0);
 }
 
@@ -1764,7 +1764,7 @@ fn stop_answers_true_for_a_running_turn() {
     let (a, fa) = w.idle_chat(1);
     a.send(Outgoing::text("hello")).unwrap();
     wait_for("it was written", || sent(&fa) == ["hello".to_string()]);
-    assert!(a.cancel());
+    assert!(a.cancel().stopped);
     assert!(fa.calls().contains(&Call::Interrupt));
 }
 
@@ -1780,7 +1780,10 @@ fn stop_while_the_process_is_starting_answers() {
     let starter = Arc::clone(&a);
     let starting = std::thread::spawn(move || starter.ensure_process());
     entered.recv().unwrap();
-    assert!(a.cancel(), "a start in progress is a turn the pane shows");
+    assert!(
+        a.cancel().stopped,
+        "a start in progress is a turn the pane shows"
+    );
     assert_eq!(interrupted_turns(&a), 1);
     assert_eq!(a.state(), AgentSessionState::Idle);
     release.send(()).unwrap();
@@ -2001,7 +2004,7 @@ fn a_stopped_message_gives_its_secret_notes_back() {
     a.restore_secret_notes(vec!["The user granted TOKEN.".into()]);
     let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
     std::thread::scope(|scope| {
-        let sending = scope.spawn(|| w.sessions.send("w", &a.chat_id, "A".into(), &[]));
+        let sending = scope.spawn(|| w.sessions.send("w", &a.chat_id, "m", "A".into(), &[]));
         entered.recv().unwrap();
         a.cancel();
         release.send(()).unwrap();
@@ -2009,7 +2012,7 @@ fn a_stopped_message_gives_its_secret_notes_back() {
     });
     assert!(sent(&fa).is_empty());
     w.sessions
-        .send("w", &a.chat_id, "next".into(), &[])
+        .send("w", &a.chat_id, "m", "next".into(), &[])
         .unwrap();
     wait_for("the next message was written", || sent(&fa).len() == 1);
     assert!(
@@ -2024,7 +2027,7 @@ fn a_stopped_message_gives_its_secret_notes_back() {
 #[test]
 fn a_stop_for_a_chat_without_a_session_finds_nothing_to_stop() {
     let w = Window::new(2.0);
-    assert!(!w.sessions.cancel("w", "never-started").unwrap());
+    assert!(!w.sessions.cancel("w", "never-started").unwrap().stopped);
     let (a, _fa) = w.idle_chat(1);
     assert!(w.sessions.cancel("other", &a.chat_id).is_err());
 }
@@ -2284,4 +2287,154 @@ fn killed(session_unknown: bool) -> Ended {
 
 fn run_respawn(session: &Arc<Session>, r: super::runner::Respawn) {
     session.respawn(r.replay, r.replaced_from, r.user_reload, r.stops_at_exit);
+}
+
+// ---- what the backend took and what it dropped (`HandOff`), and the turn numbers -------------
+
+/// A message the pane knows as `id`, whose text is `id`.
+fn message(id: &str) -> Outgoing {
+    Outgoing {
+        message_id: Some(id.into()),
+        ..Outgoing::text(id)
+    }
+}
+
+fn undelivered(session: &Session) -> Vec<String> {
+    let (_, events) = session.snapshot(0);
+    events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            AgentEvent::SteerUndelivered { message_id } => Some(message_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A send stopped during its hook answers its own id as dropped, and burns the number it
+/// announced: the next turn never carries it.
+#[test]
+fn a_send_stopped_during_its_hook_says_so_and_burns_its_turn_number() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(message("one")));
+    entered.recv().unwrap();
+    let stop = a.cancel();
+    assert!(stop.stopped);
+    assert!(stop.dropped.is_empty(), "the send answers for its message");
+    release.send(()).unwrap();
+    assert_eq!(sending.join().unwrap().unwrap().dropped, ["one"]);
+    wait_for("the finish", || seen.lock().len() >= 2);
+    release.send(()).unwrap();
+    assert!(a.send(message("two")).unwrap().dropped.is_empty());
+    wait_for("written", || sent(&fa) == ["two".to_string()]);
+    assert_eq!(
+        *seen.lock(),
+        vec![("started", 1), ("finished", 1), ("started", 2)]
+    );
+}
+
+/// A Stop or a close while the process starts answers the queued message's id; the announced
+/// number goes with it.
+#[test]
+fn stop_and_close_answer_the_ids_they_dropped() {
+    for close in [false, true] {
+        let w = Window::new(2.0);
+        let (a, fa) = w.chat(1);
+        let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+        let (entered_tx, entered) = channel::<()>();
+        let (release, release_rx) = channel::<()>();
+        *fa.hold_start.lock() = Some((entered_tx, release_rx));
+        let sender = Arc::clone(&a);
+        let sending = std::thread::spawn(move || sender.send(message("held")));
+        entered.recv().unwrap();
+        let answer = if close { a.close() } else { a.cancel() };
+        assert_eq!(answer.dropped, ["held"], "close: {close}");
+        release.send(()).unwrap();
+        let _ = sending.join().unwrap();
+        wait_for("the finish", || seen.lock().len() >= 2);
+        assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
+        assert!(sent(&fa).is_empty());
+        if !close {
+            a.send(message("next")).unwrap();
+            wait_for("written", || sent(&fa) == ["next".to_string()]);
+            assert_eq!(seen.lock().last(), Some(&("started", 2)));
+        }
+    }
+}
+
+/// A start that fails drops the message in the answer of its own send.
+#[test]
+fn a_send_whose_start_fails_says_it_dropped_the_message() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    *fa.fail_start.lock() = Some(SpawnError::Failed {
+        kind: AgentErrorKind::SpawnFailed,
+        message: "no".into(),
+        retryable: true,
+    });
+    assert_eq!(a.send(message("lost")).unwrap().dropped, ["lost"]);
+    assert!(undelivered(&a).is_empty(), "told once, by the answer");
+}
+
+/// A message dropped after its send answered (the restart of the process fails) is told as an
+/// event: no command is left to answer it.
+#[test]
+fn a_message_dropped_with_no_command_to_answer_is_told_as_undelivered() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    a.send(message("first")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    fa.events(vec![started()]);
+    assert!(a.send(message("waiting")).unwrap().dropped.is_empty());
+    *fa.fail_start.lock() = Some(SpawnError::Failed {
+        kind: AgentErrorKind::SpawnFailed,
+        message: "no".into(),
+        retryable: true,
+    });
+    fa.ended(1);
+    wait_for("told", || undelivered(&a) == ["waiting".to_string()]);
+}
+
+/// A turn whose process died before it took the message is replayed under the number its start
+/// was told, and finished once, under that number.
+#[test]
+fn a_replayed_turn_keeps_its_announced_number() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+    a.send(message("again")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    fa.ended(1);
+    wait_for("replayed", || sent(&fa).len() == 2);
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("the finish", || seen.lock().len() >= 2);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
+}
+
+/// A message written while another's hook runs starts under the announced number and finishes
+/// it; the announcing message then takes a number of its own.
+#[test]
+fn a_message_written_during_a_hook_takes_the_announced_number() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(message("A")));
+    entered.recv().unwrap();
+    a.send(message("B")).unwrap();
+    wait_for("B was written", || sent(&fa) == ["B".to_string()]);
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("A was written", || sent(&fa).len() == 2);
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("both turns finished", || seen.lock().len() >= 3);
+    assert_eq!(
+        *seen.lock(),
+        vec![("started", 1), ("finished", 1), ("finished", 2)]
+    );
 }

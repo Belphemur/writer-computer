@@ -1190,10 +1190,11 @@ impl AgentSessions {
         &self,
         label: &str,
         chat_id: &str,
+        message_id: &str,
         text: String,
         context: &[ContextRef],
-    ) -> Result<(), Rejected> {
-        let (s, out, notes) = self.outgoing(label, chat_id, text, context)?;
+    ) -> Result<HandOff, Rejected> {
+        let (s, out, notes) = self.outgoing(label, chat_id, message_id, text, context)?;
         s.send(out).map_err(|e| {
             s.restore_secret_notes(notes);
             Rejected(format!("cannot send: {e:?}"))
@@ -1210,8 +1211,8 @@ impl AgentSessions {
         message_id: &str,
         text: String,
         context: &[ContextRef],
-    ) -> Result<(), Rejected> {
-        let (s, out, notes) = self.outgoing(label, chat_id, text, context)?;
+    ) -> Result<HandOff, Rejected> {
+        let (s, out, notes) = self.outgoing(label, chat_id, message_id, text, context)?;
         s.queue_line(out, message_id).map_err(|e| {
             s.restore_secret_notes(notes);
             Rejected(format!("cannot send: {e:?}"))
@@ -1235,8 +1236,8 @@ impl AgentSessions {
         message_id: &str,
         text: String,
         context: &[ContextRef],
-    ) -> Result<(), Rejected> {
-        let (s, out, notes) = self.outgoing(label, chat_id, text, context)?;
+    ) -> Result<HandOff, Rejected> {
+        let (s, out, notes) = self.outgoing(label, chat_id, message_id, text, context)?;
         s.steer(out, message_id).map_err(|e| {
             s.restore_secret_notes(notes);
             Rejected(format!("cannot send: {e:?}"))
@@ -1249,6 +1250,7 @@ impl AgentSessions {
         &self,
         label: &str,
         chat_id: &str,
+        message_id: &str,
         text: String,
         context: &[ContextRef],
     ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
@@ -1270,6 +1272,7 @@ impl AgentSessions {
             Outgoing {
                 text,
                 files,
+                message_id: Some(message_id.to_string()),
                 receipt: None,
                 start: None,
                 notes: notes.clone(),
@@ -1393,8 +1396,11 @@ impl AgentSessions {
     /// Stop: whether a turn was there to stop (`Session::cancel`).
     /// A chat with no session yet (its send is still before the start) has no turn to stop:
     /// `Ok(false)`, as `close` answers; another window's chat stays an error.
-    pub fn cancel(&self, label: &str, chat_id: &str) -> Result<bool, Rejected> {
-        Ok(self.find(label, chat_id)?.is_some_and(|s| s.cancel()))
+    pub fn cancel(&self, label: &str, chat_id: &str) -> Result<HandOff, Rejected> {
+        Ok(self
+            .find(label, chat_id)?
+            .map(|s| s.cancel())
+            .unwrap_or_default())
     }
 
     #[allow(clippy::too_many_arguments)] // the IPC command's flat arguments, one line each
@@ -1457,12 +1463,12 @@ impl AgentSessions {
             .map_err(|e| Rejected(format!("cannot reload: {e:?}")))
     }
 
-    pub fn close(&self, label: &str, chat_id: &str) -> Result<(), Rejected> {
+    pub fn close(&self, label: &str, chat_id: &str) -> Result<HandOff, Rejected> {
         // a chat that never started is already closed
-        if let Ok(s) = self.get(label, chat_id) {
-            s.close();
-        }
-        Ok(())
+        Ok(self
+            .get(label, chat_id)
+            .map(|s| s.close())
+            .unwrap_or_default())
     }
 
     pub fn resume(&self, label: &str, chat_id: &str, session_id: &str) -> Result<(), Rejected> {
