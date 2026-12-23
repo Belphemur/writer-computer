@@ -3,12 +3,13 @@ use crate::agent::api::{UserSkillsAsk, SKILL_SCRIPT, USER_SKILLS};
 use crate::agent::claude_adapter::ClaudeAdapter;
 use crate::agent::skills::user_skills_folder;
 use crate::agent::skills_wiring::{launch_text, SkillsAdapter};
-use crate::features::points::Points;
+use crate::features::Features;
 use crate::features::Manifest;
 use crate::skills_state::{self, Switches};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::test::{mock_builder, MockRuntime};
 
 fn manifest() -> Manifest {
@@ -44,7 +45,7 @@ fn the_manifest_names_exactly_what_the_feature_contributes_and_nests_under_agent
 /// The parent the manifest names: a feature is live only while its parent is, so the app of the
 /// test has one (the real Agent is far heavier and nothing here needs it).
 struct Mother;
-impl<R: tauri::Runtime> Feature<R> for Mother {
+impl Feature for Mother {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"agent","name":"Agent"}"#
     }
@@ -54,7 +55,7 @@ fn app_with(off: &[&str]) -> (tauri::App<MockRuntime>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let switches: Vec<(&str, bool)> = off.iter().map(|k| (*k, false)).collect();
     let settings = crate::features::tests::settings_with(dir.path(), &switches);
-    let features: Vec<&'static dyn Feature<MockRuntime>> = vec![&Mother, &Skills];
+    let features: Vec<&'static dyn Feature> = vec![&Mother, &Skills];
     let mut app = mock_builder()
         .setup(move |app| {
             app.manage(crate::state::AppState::new());
@@ -73,7 +74,8 @@ fn app_with(off: &[&str]) -> (tauri::App<MockRuntime>, tempfile::TempDir) {
 #[test]
 fn user_skills_are_asked_of_the_feature_and_nothing_answers_while_it_is_off() {
     let (app, _dir) = app_with(&[]);
-    let points = app.state::<Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     assert!(points.extended_by(USER_SKILLS.id, "skills"));
     let vault = tempfile::tempdir().unwrap();
     skills_state::set_vault(vault.path(), ".agents/skills/a", false).unwrap();
@@ -82,12 +84,21 @@ fn user_skills_are_asked_of_the_feature_and_nothing_answers_while_it_is_off() {
     };
     let answer = points.ask(&USER_SKILLS, &ask).expect("the feature answers");
     assert!(answer.vault.contains(".agents/skills/a"));
-    crate::features::lifecycle::stop_feature(app.handle(), "skills", true);
+    crate::features::stop_feature(app.handle(), "skills", true);
     assert_eq!(points.contributors(USER_SKILLS.id), 0);
     assert!(points.ask(&USER_SKILLS, &ask).is_none());
     let (off, _d) = app_with(&["features.skills.enabled"]);
-    assert_eq!(off.state::<Points>().contributors(USER_SKILLS.id), 0);
-    assert!(off.state::<Points>().ask(&USER_SKILLS, &ask).is_none());
+    assert_eq!(
+        off.state::<Arc<Features>>()
+            .points
+            .contributors(USER_SKILLS.id),
+        0
+    );
+    assert!(off
+        .state::<Arc<Features>>()
+        .points
+        .ask(&USER_SKILLS, &ask)
+        .is_none());
 }
 
 /// A `run_python` call that is a skill's script is asked of the feature through the agent's point;
@@ -100,7 +111,8 @@ fn a_skill_script_is_asked_of_the_feature_and_nothing_answers_while_it_is_off() 
     assert!(manifest().extends.iter().any(|p| p == SKILL_SCRIPT.id));
     assert_eq!(SKILL_SCRIPT.owner, "agent");
     let (app, _dir) = app_with(&[]);
-    let points = app.state::<Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     assert!(points.extended_by(SKILL_SCRIPT.id, "skills"));
     let h = super::ipc::tests::run_in_app::host(false, false);
     skill(&h.vault, "", "echo hello\n");
@@ -120,12 +132,21 @@ fn a_skill_script_is_asked_of_the_feature_and_nothing_answers_while_it_is_off() 
     // a call that is no skill's script has no answer, and neither has one while the feature is off
     let plain = ask(&h, ToolRoute::Agent, "print(1)", &[], &[]);
     assert!(points.ask(&SKILL_SCRIPT, &plain).is_none());
-    crate::features::lifecycle::stop_feature(app.handle(), "skills", true);
+    crate::features::stop_feature(app.handle(), "skills", true);
     assert_eq!(points.contributors(SKILL_SCRIPT.id), 0);
     assert!(points.ask(&SKILL_SCRIPT, &by_file).is_none());
     let (off, _d) = app_with(&["features.skills.enabled"]);
-    assert_eq!(off.state::<Points>().contributors(SKILL_SCRIPT.id), 0);
-    assert!(off.state::<Points>().ask(&SKILL_SCRIPT, &by_file).is_none());
+    assert_eq!(
+        off.state::<Arc<Features>>()
+            .points
+            .contributors(SKILL_SCRIPT.id),
+        0
+    );
+    assert!(off
+        .state::<Arc<Features>>()
+        .points
+        .ask(&SKILL_SCRIPT, &by_file)
+        .is_none());
 }
 
 /// Skills off holds the three tools, the paragraph and only its own bundled skill; Python's stays.
@@ -133,7 +154,7 @@ fn a_skill_script_is_asked_of_the_feature_and_nothing_answers_while_it_is_off() 
 fn the_switch_takes_the_tools_the_guidance_and_the_skill_and_leaves_the_other_features() {
     let dir = tempfile::tempdir().unwrap();
     let find = |_: &str| -> Option<PathBuf> { None };
-    let features: Vec<&'static dyn Feature<tauri::Wry>> = vec![&Skills];
+    let features: Vec<&'static dyn Feature> = vec![&Skills];
     let on = crate::features::guidance::collect(&features, dir.path(), &find);
     assert!(on.text().unwrap().contains("skill_list"));
     assert!(on.shell_denied.is_empty());

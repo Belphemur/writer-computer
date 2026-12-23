@@ -824,10 +824,14 @@ pub fn sync_ignore_lines<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str
     else {
         return;
     };
-    let answer = app.state::<crate::features::points::Points>().ask(
-        &git::api::IGNORE_LINES,
-        &git::api::IgnoreLines { root: root.clone() },
-    );
+    let answer = app
+        .try_state::<std::sync::Arc<crate::features::Features>>()
+        .map(|f| f.points.clone())
+        .unwrap_or_default()
+        .ask(
+            &git::api::IGNORE_LINES,
+            &git::api::IgnoreLines { root: root.clone() },
+        );
     let (lines, now) = match answer {
         Some(git::api::IgnoreAnswer::NotYet) => return,
         Some(git::api::IgnoreAnswer::Lines { lines, generation }) => (lines, Some(generation)),

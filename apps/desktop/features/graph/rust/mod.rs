@@ -18,12 +18,12 @@ mod bindings;
 mod commands;
 mod config_file;
 
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, InvokeHandler, TauriFeature};
 use tauri::Runtime;
 
 pub struct Graph;
 
-impl<R: Runtime> Feature<R> for Graph {
+impl Feature for Graph {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
@@ -31,7 +31,9 @@ impl<R: Runtime> Feature<R> for Graph {
     fn settings_source(&self) -> Option<&'static str> {
         Some(include_str!("../settings.schema.json"))
     }
+}
 
+impl<R: Runtime> TauriFeature<R> for Graph {
     /// The four `plugin:graph|*` commands; the list is `bindings::builder`.
     fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
         Some(Box::new(bindings::builder::<R>().invoke_handler()))
@@ -71,7 +73,7 @@ mod tests {
 
     #[test]
     fn every_command_is_allowed_from_main_and_workspace_windows_and_nowhere_else() {
-        let features: Vec<&'static dyn Feature<MockRuntime>> = vec![&Graph];
+        let features: Vec<&'static dyn Feature> = vec![&Graph];
         let app = app_with(features);
         app.manage(AppState::new());
         assert_eq!(manifest().id, "graph");
@@ -91,7 +93,7 @@ mod tests {
 
     #[test]
     fn a_command_without_a_vault_says_so_instead_of_answering_empty() {
-        let features: Vec<&'static dyn Feature<MockRuntime>> = vec![&Graph];
+        let features: Vec<&'static dyn Feature> = vec![&Graph];
         let app = app_with(features);
         app.manage(AppState::new());
         for cmd in ["graph_stats", "graph_config_read"] {

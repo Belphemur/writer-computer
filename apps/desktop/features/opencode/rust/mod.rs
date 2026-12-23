@@ -46,7 +46,7 @@ pub mod transport;
 
 use crate::agent::api::BACKENDS;
 use crate::features::scope::{FeatureScope, Kind};
-use crate::features::{self, points, Feature, InvokeHandler};
+use crate::features::{self, points, Feature, Host, InvokeHandler, TauriFeature};
 use servers::Servers;
 use std::sync::Arc;
 use tauri::{AppHandle, Runtime};
@@ -58,7 +58,7 @@ pub(crate) fn servers_if_started<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<S
     features::state_of::<R, Servers<R>>(app, driver::ID)
 }
 
-impl<R: Runtime> Feature<R> for Opencode {
+impl Feature for Opencode {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
@@ -67,57 +67,78 @@ impl<R: Runtime> Feature<R> for Opencode {
         Some(include_str!("../settings.schema.json"))
     }
 
-    /// The `plugin:opencode|opencode_*` commands; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
-    }
-
-    fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
-        let servers = scope.manage(Servers::new(app.clone(), scope.spawner()));
-        // the closures kept by the scope hold the state weakly, or it would outlive its stop
-        let weak = Arc::downgrade(&servers);
-        scope.adopt(Kind::Process, {
-            let w = weak.clone();
-            move || w.upgrade().map_or(0, |s| s.count())
-        });
-        scope.on_stop({
-            let w = weak.clone();
-            move || {
-                if let Some(s) = w.upgrade() {
-                    s.shutdown_all();
-                }
-            }
-        });
-        // turning it off while a turn runs would cut the turn short: the Features section asks first
-        scope.busy_probe({
-            let w = weak.clone();
-            move || {
-                let n = w.upgrade()?.running_turns();
-                (n > 0)
-                    .then(|| format!("{n} running OpenCode turn{}", if n == 1 { "" } else { "s" }))
-            }
-        });
-        // the agent asks "give me backend <id>" when a chat starts; only this id is ours
-        points::provide(app, &BACKENDS, driver::ID, move |id: &String| {
-            (id == driver::ID)
-                .then(|| weak.upgrade().map(driver::backend))
-                .flatten()
-        });
-        Ok(())
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        crate::features::with_tauri_app!(
+            host,
+            app => start_in(app, host, scope),
+            Err("opencode needs a Tauri host".to_string())
+        )
     }
 
     /// The window closed or left its vault: its server, and every chat on it, go.
-    fn on_workspace_close(&self, app: &AppHandle<R>, label: &str) {
-        if let Some(s) = servers_if_started(app) {
-            s.shutdown_window(label);
-        }
+    fn on_workspace_close(&self, host: &dyn Host, label: &str) {
+        crate::features::with_tauri_app!(host, app => on_close_in(app, label), ())
     }
 
     /// `RunEvent::Exit`: no OpenCode process outlives the app.
-    fn on_exit(&self, app: &AppHandle<R>) {
-        if let Some(s) = servers_if_started(app) {
-            s.shutdown_all();
+    fn on_exit(&self, host: &dyn Host) {
+        crate::features::with_tauri_app!(host, app => on_exit_in(app), ())
+    }
+}
+
+fn start_in<R: Runtime>(
+    app: &AppHandle<R>,
+    host: &dyn Host,
+    scope: &FeatureScope,
+) -> Result<(), String> {
+    let servers = scope.manage(Servers::new(app.clone(), scope.spawner()));
+    // the closures kept by the scope hold the state weakly, or it would outlive its stop
+    let weak = Arc::downgrade(&servers);
+    scope.adopt(Kind::Process, {
+        let w = weak.clone();
+        move || w.upgrade().map_or(0, |s| s.count())
+    });
+    scope.on_stop({
+        let w = weak.clone();
+        move || {
+            if let Some(s) = w.upgrade() {
+                s.shutdown_all();
+            }
         }
+    });
+    // turning it off while a turn runs would cut the turn short: the Features section asks first
+    scope.busy_probe({
+        let w = weak.clone();
+        move || {
+            let n = w.upgrade()?.running_turns();
+            (n > 0).then(|| format!("{n} running OpenCode turn{}", if n == 1 { "" } else { "s" }))
+        }
+    });
+    // the agent asks "give me backend <id>" when a chat starts; only this id is ours
+    points::provide(host, &BACKENDS, driver::ID, move |id: &String| {
+        (id == driver::ID)
+            .then(|| weak.upgrade().map(driver::backend))
+            .flatten()
+    });
+    Ok(())
+}
+
+fn on_close_in<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if let Some(s) = servers_if_started(app) {
+        s.shutdown_window(label);
+    }
+}
+
+fn on_exit_in<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(s) = servers_if_started(app) {
+        s.shutdown_all();
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Opencode {
+    /// The `plugin:opencode|opencode_*` commands; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 

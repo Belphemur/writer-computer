@@ -22,10 +22,9 @@ pub(crate) mod ipc;
 
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
-use crate::features::Feature;
+use crate::features::{Feature, Host};
 use crate::managed_skills::{BundledFile, BundledSkill};
 use std::path::Path;
-use tauri::Runtime;
 
 pub struct Python;
 
@@ -39,15 +38,14 @@ static SKILLS: &[BundledSkill] = &[BundledSkill {
     }],
 }];
 
-impl<R: Runtime> Feature<R> for Python {
+impl Feature for Python {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
 
     /// A crash leaves a run's folder behind: the ones of an earlier boot go at startup.
-    fn start(&self, app: &tauri::AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
-        use tauri::Manager;
-        if let Ok(data_dir) = app.path().app_data_dir() {
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        if let Some(data_dir) = host.app_data_dir() {
             let _ = scope.spawner().spawn("python-runs-sweep", move |_| {
                 crate::pysandbox::sweep_old_runs(&data_dir)
             });

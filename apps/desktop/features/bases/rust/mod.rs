@@ -27,7 +27,7 @@ mod cli;
 mod commands;
 
 use crate::cli::registry::CommandSpec;
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, InvokeHandler, TauriFeature};
 use crate::index::kinds::{FileKind, Gate, IndexAs, TextSource};
 use crate::managed_skills::{BundledFile, BundledSkill};
 use tauri::Runtime;
@@ -73,14 +73,9 @@ static KINDS: [FileKind; 1] = [FileKind {
     links: Some(crate::relocate::linkfix::BASE_LINKS),
 }];
 
-impl<R: Runtime> Feature<R> for Bases {
+impl Feature for Bases {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
-    }
-
-    /// The ten `plugin:bases|*` commands; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
     fn cli_commands(&self) -> &'static [CommandSpec] {
@@ -93,6 +88,13 @@ impl<R: Runtime> Feature<R> for Bases {
 
     fn file_kinds(&self) -> &'static [FileKind] {
         &KINDS
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Bases {
+    /// The ten `plugin:bases|*` commands; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 
@@ -112,7 +114,7 @@ mod tests {
         serde_json::from_str(include_str!("../feature.json")).unwrap()
     }
 
-    fn bases() -> Vec<&'static dyn Feature<MockRuntime>> {
+    fn bases() -> Vec<&'static dyn Feature> {
         vec![&Bases]
     }
 
@@ -251,7 +253,7 @@ mod tests {
         let err = call(&app, "main", "base_functions", json!({})).unwrap_err();
         assert!(!err.is_empty(), "the call is refused: {err}");
         // the contributions are still listed: each reader honours the switch itself
-        assert_eq!(Feature::<MockRuntime>::cli_commands(&Bases).len(), 4);
-        assert_eq!(Feature::<MockRuntime>::skills(&Bases).len(), 1);
+        assert_eq!(Feature::cli_commands(&Bases).len(), 4);
+        assert_eq!(Feature::skills(&Bases).len(), 1);
     }
 }

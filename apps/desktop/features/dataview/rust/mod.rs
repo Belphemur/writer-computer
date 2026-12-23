@@ -22,23 +22,25 @@ mod cli;
 mod commands;
 
 use crate::cli::registry::CommandSpec;
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, InvokeHandler, TauriFeature};
 use tauri::Runtime;
 
 pub struct Dataview;
 
-impl<R: Runtime> Feature<R> for Dataview {
+impl Feature for Dataview {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
 
+    fn cli_commands(&self) -> &'static [CommandSpec] {
+        cli::COMMANDS
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Dataview {
     /// The `plugin:dataview|*` commands; the list is `bindings::builder`.
     fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
         Some(Box::new(bindings::builder::<R>().invoke_handler()))
-    }
-
-    fn cli_commands(&self) -> &'static [CommandSpec] {
-        cli::COMMANDS
     }
 }
 
@@ -93,7 +95,7 @@ mod tests {
 
     #[test]
     fn every_command_is_allowed_from_main_and_workspace_windows_and_nowhere_else() {
-        let app = app_with(vec![&Dataview as &dyn Feature<MockRuntime>]);
+        let app = app_with(vec![&Dataview as &dyn Feature]);
         app.manage(AppState::new());
         for cmd in &manifest().rust.commands {
             for label in ["main", "w-1"] {
@@ -110,7 +112,7 @@ mod tests {
 
     #[test]
     fn the_pure_command_answers_without_a_vault() {
-        let app = app_with(vec![&Dataview as &dyn Feature<MockRuntime>]);
+        let app = app_with(vec![&Dataview as &dyn Feature]);
         app.manage(AppState::new());
         let r = call(
             &app,

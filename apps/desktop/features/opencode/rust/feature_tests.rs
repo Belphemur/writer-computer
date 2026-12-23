@@ -4,13 +4,15 @@
 //! feature stops). The servers run against the fake OpenCode of `fake_server_tests.rs`, in a
 //! temporary data folder: no test starts the real program or writes the user's folders.
 
+use std::sync::Arc;
+
 use super::fake_server_tests::{wait_for, FakeLauncher};
 use super::servers::{vault_id, Env, Servers, BINARY_SETTING};
 use super::*;
 use crate::agent::api::BACKENDS;
 use crate::config::{ConfigValue, Settings};
-use crate::features::points::Points;
 use crate::features::scope::Spawner;
+use crate::features::Features;
 use crate::features::{
     exit, install_features, is_started, stop_feature, workspace_close, Manifest,
 };
@@ -30,12 +32,14 @@ fn settings(on: Option<bool>) -> (tempfile::TempDir, Settings) {
     (dir, s)
 }
 
-fn opencode() -> Vec<&'static dyn Feature<MockRuntime>> {
+fn opencode() -> Vec<&'static dyn Feature> {
     vec![&Opencode]
 }
 
 fn ask(app: &tauri::App<MockRuntime>, id: &str) -> Option<Arc<crate::agent::backend::Backend>> {
-    app.state::<Points>().ask(&BACKENDS, &id.to_string())
+    app.state::<Arc<Features>>()
+        .points
+        .ask(&BACKENDS, &id.to_string())
 }
 
 #[test]
@@ -97,7 +101,12 @@ fn off_there_is_no_state_no_answer_and_the_hooks_do_nothing() {
     assert!(!is_started(app.handle(), "opencode"));
     assert!(servers_if_started(app.handle()).is_none());
     assert!(ask(&app, "opencode").is_none());
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 0);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        0
+    );
     workspace_close(app.handle(), "main");
     exit(app.handle());
 }
@@ -108,11 +117,21 @@ fn stopping_it_retracts_the_point_and_refuses_every_later_server() {
     let app = mock_app();
     install_features(app.handle(), opencode(), &s);
     let servers = servers_if_started(app.handle()).expect("state is in the scope");
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 1);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        1
+    );
     stop_feature(app.handle(), "opencode", true);
     assert!(servers_if_started(app.handle()).is_none());
     assert!(ask(&app, "opencode").is_none());
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 0);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        0
+    );
     // a chat that still holds the old state cannot start a server on it
     let err = servers.server("main", Path::new("/vault")).err().unwrap();
     assert!(err.contains("switched off"), "{err}");
@@ -125,7 +144,12 @@ fn starting_twice_gives_one_answer_and_a_fresh_state() {
     install_features(app.handle(), opencode(), &s);
     stop_feature(app.handle(), "opencode", true);
     crate::features::start_feature(app.handle(), &Opencode).unwrap();
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 1);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        1
+    );
     assert!(ask(&app, "opencode").is_some());
     assert_eq!(servers_if_started(app.handle()).unwrap().count(), 0);
 }

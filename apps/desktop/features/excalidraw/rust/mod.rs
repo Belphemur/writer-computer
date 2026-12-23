@@ -33,7 +33,6 @@ use crate::features::Feature;
 use crate::index::kinds::FileKind;
 use crate::ipc::IpcCommand;
 use crate::managed_skills::{BundledFile, BundledSkill};
-use tauri::Runtime;
 
 pub struct Excalidraw;
 
@@ -64,7 +63,7 @@ static SKILLS: &[BundledSkill] = &[
     },
 ];
 
-impl<R: Runtime> Feature<R> for Excalidraw {
+impl Feature for Excalidraw {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }

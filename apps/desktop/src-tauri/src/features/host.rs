@@ -1,0 +1,296 @@
+//! The host port a built-in feature's hooks receive (SPECs/server-mode-spec.md 2.2, ADR
+//! 2026-12-22 "run Writer headless as a self-hosted server...").
+//!
+//! One Tauri-free port keeps the feature registry, lifecycle and hook signatures independent of
+//! Tauri: `TauriHost<R>` (desktop) wraps an `AppHandle<R>`, and the headless host (`ServeHost`,
+//! later phase) implements the same methods from its data dir and settings. The named methods
+//! below are the facts feature hooks actually read; `platform` is the temporary bridge for the
+//! feature glue whose runtime assembly has not yet been extracted (see `TauriHost`).
+
+use super::points::Points;
+use super::runtime::Features;
+use crate::config::ConfigValue;
+use crate::plugin_secrets::PluginSecrets;
+use crate::state::AppState;
+use std::any::Any;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+/// Which host is composing the features (spec 2.2): the desktop app or the headless host.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKind {
+    Desktop,
+    Host,
+}
+
+#[allow(dead_code)]
+impl HostKind {
+    /// Does this host's settings schema include the `hostOnly` feature fragments?
+    pub fn include_host_only(self) -> bool {
+        matches!(self, HostKind::Host)
+    }
+}
+
+/// What feature hooks may ask of the host that runs them. All methods are Tauri-free; a
+/// Tauri-free core receives this as `&dyn Host`, never an `AppHandle`.
+#[allow(dead_code)]
+pub trait Host: Send + Sync {
+    /// The app data folder (where the bundle, settings and caches live).
+    fn app_data_dir(&self) -> Option<PathBuf>;
+    /// The host's reported app version.
+    fn app_version(&self) -> String;
+    /// One setting of the window `label`, read through the settings layer (None when the window
+    /// is not open or the key is unset).
+    fn setting(&self, label: &str, key: &str) -> Option<ConfigValue>;
+    /// The workspace root of `label`, when it has one.
+    fn workspace_root(&self, label: &str) -> Option<PathBuf>;
+    /// Every open window that has a workspace root, sorted by label.
+    fn open_windows(&self) -> Vec<(String, PathBuf)>;
+    /// Emits an event to the window `label` (desktop) or to the host's subscribers.
+    fn emit_to(&self, label: &str, event: &str, payload: serde_json::Value);
+    /// Emits an event to every window (desktop) or to the host's subscribers.
+    fn emit(&self, event: &str, payload: serde_json::Value);
+    /// The feature points registry (None before the features are composed).
+    fn points(&self) -> Option<Points> {
+        self.features().map(|f| f.points.clone())
+    }
+    /// The composition root's feature runtime (None before the features are composed).
+    fn features(&self) -> Option<Arc<Features>>;
+    /// The host's secret store (the desktop Keychain document); None on a test host without one.
+    fn secrets(&self) -> Option<&PluginSecrets> {
+        None
+    }
+    /// Where the host keeps Writer's skill bundle (`managed_skills::ensure_bundle`); None when
+    /// the host has no such folder (a bare test app).
+    fn skills_bundle_home(&self) -> Option<PathBuf> {
+        None
+    }
+    /// A shared clone of this host (for threads and point handlers).
+    fn clone_host(&self) -> Arc<dyn Host>;
+    /// The host's native platform handle, opaque to the port. `TauriHost` returns its
+    /// `AppHandle<R>`; the headless host returns `None`. Feature glue not yet extracted to the
+    /// named ports uses [`tauri_app`] to reach its existing Tauri implementation.
+    fn platform(&self) -> Option<&dyn Any> {
+        None
+    }
+}
+
+/// The `AppHandle<R>` behind a Tauri host, or `None` on a headless/test host. Only the feature
+/// impls' Tauri-side bridge uses this; the trait and lifecycle never name a Tauri type.
+pub fn tauri_app<R: Runtime>(host: &dyn Host) -> Option<&AppHandle<R>> {
+    host.platform()?.downcast_ref::<AppHandle<R>>()
+}
+
+/// The desktop host: wraps the app handle and the composition root's [`Features`].
+pub struct TauriHost<R: Runtime> {
+    app: AppHandle<R>,
+    features: Arc<Features>,
+}
+
+impl<R: Runtime> Clone for TauriHost<R> {
+    fn clone(&self) -> Self {
+        Self {
+            app: self.app.clone(),
+            features: Arc::clone(&self.features),
+        }
+    }
+}
+
+impl<R: Runtime> TauriHost<R> {
+    pub fn new(app: AppHandle<R>, features: Arc<Features>) -> Self {
+        Self { app, features }
+    }
+
+    /// The Tauri host of an app whose features are installed.
+    pub fn from_app(app: &AppHandle<R>) -> Option<Self> {
+        let features = app.try_state::<Arc<Features>>()?;
+        Some(Self::new(app.clone(), features.inner().clone()))
+    }
+}
+
+impl<R: Runtime> Host for TauriHost<R> {
+    fn app_data_dir(&self) -> Option<PathBuf> {
+        self.app.path().app_data_dir().ok()
+    }
+
+    fn app_version(&self) -> String {
+        self.app.package_info().version.to_string()
+    }
+
+    fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
+        let state = self.app.try_state::<AppState>()?;
+        let window = state.get(label)?;
+        let settings = window.settings.read();
+        settings.as_ref()?.get(key).cloned()
+    }
+
+    fn workspace_root(&self, label: &str) -> Option<PathBuf> {
+        let state = self.app.try_state::<AppState>()?;
+        let window = state.get(label)?;
+        let root = window.workspace_root.read().clone();
+        root
+    }
+
+    fn open_windows(&self) -> Vec<(String, PathBuf)> {
+        let Some(state) = self.app.try_state::<AppState>() else {
+            return Vec::new();
+        };
+        let mut labels = state.labels();
+        labels.sort();
+        labels
+            .into_iter()
+            .filter_map(|label| {
+                let window = state.get(&label)?;
+                let root = window.workspace_root.read().clone()?;
+                Some((label, root))
+            })
+            .collect()
+    }
+
+    fn emit_to(&self, label: &str, event: &str, payload: serde_json::Value) {
+        let _ = self.app.emit_to(label, event, payload);
+    }
+
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.app.emit(event, payload);
+    }
+
+    fn features(&self) -> Option<Arc<Features>> {
+        Some(Arc::clone(&self.features))
+    }
+
+    fn secrets(&self) -> Option<&PluginSecrets> {
+        self.app.try_state::<PluginSecrets>().map(|s| s.inner())
+    }
+
+    fn skills_bundle_home(&self) -> Option<PathBuf> {
+        self.app
+            .try_state::<super::SkillsBundleHome>()
+            .map(|h| h.0.clone())
+    }
+
+    fn clone_host(&self) -> Arc<dyn Host> {
+        Arc::new(self.clone())
+    }
+
+    fn platform(&self) -> Option<&dyn Any> {
+        Some(&self.app as &dyn Any)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake_host {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::collections::{BTreeMap, HashMap};
+
+    struct Inner {
+        features: Arc<Features>,
+        data_dir: Mutex<Option<PathBuf>>,
+        version: String,
+        settings: Mutex<HashMap<(String, String), ConfigValue>>,
+        windows: Mutex<BTreeMap<String, PathBuf>>,
+        events: Mutex<Vec<(Option<String>, String, serde_json::Value)>>,
+    }
+
+    /// A Tauri-free host for lifecycle and containment tests: no app handle, no processes.
+    #[derive(Clone)]
+    pub struct TestHost {
+        inner: Arc<Inner>,
+    }
+
+    #[allow(dead_code)]
+    impl TestHost {
+        pub fn new(features: Arc<Features>) -> Self {
+            Self {
+                inner: Arc::new(Inner {
+                    features,
+                    data_dir: Mutex::new(None),
+                    version: "0.0.0-test".into(),
+                    settings: Mutex::new(HashMap::new()),
+                    windows: Mutex::new(BTreeMap::new()),
+                    events: Mutex::new(Vec::new()),
+                }),
+            }
+        }
+
+        pub fn with_data_dir(self, dir: PathBuf) -> Self {
+            *self.inner.data_dir.lock() = Some(dir);
+            self
+        }
+
+        pub fn set_setting(&self, label: &str, key: &str, value: ConfigValue) {
+            self.inner
+                .settings
+                .lock()
+                .insert((label.to_string(), key.to_string()), value);
+        }
+
+        pub fn set_window(&self, label: &str, root: PathBuf) {
+            self.inner.windows.lock().insert(label.to_string(), root);
+        }
+
+        pub fn remove_window(&self, label: &str) {
+            self.inner.windows.lock().remove(label);
+        }
+
+        pub fn emitted(&self) -> Vec<(Option<String>, String, serde_json::Value)> {
+            self.inner.events.lock().clone()
+        }
+    }
+
+    impl Host for TestHost {
+        fn app_data_dir(&self) -> Option<PathBuf> {
+            self.inner.data_dir.lock().clone()
+        }
+
+        fn app_version(&self) -> String {
+            self.inner.version.clone()
+        }
+
+        fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
+            self.inner
+                .settings
+                .lock()
+                .get(&(label.to_string(), key.to_string()))
+                .cloned()
+        }
+
+        fn workspace_root(&self, label: &str) -> Option<PathBuf> {
+            self.inner.windows.lock().get(label).cloned()
+        }
+
+        fn open_windows(&self) -> Vec<(String, PathBuf)> {
+            self.inner
+                .windows
+                .lock()
+                .iter()
+                .map(|(l, r)| (l.clone(), r.clone()))
+                .collect()
+        }
+
+        fn emit_to(&self, label: &str, event: &str, payload: serde_json::Value) {
+            self.inner
+                .events
+                .lock()
+                .push((Some(label.to_string()), event.to_string(), payload));
+        }
+
+        fn emit(&self, event: &str, payload: serde_json::Value) {
+            self.inner
+                .events
+                .lock()
+                .push((None, event.to_string(), payload));
+        }
+
+        fn features(&self) -> Option<Arc<Features>> {
+            Some(Arc::clone(&self.inner.features))
+        }
+
+        fn clone_host(&self) -> Arc<dyn Host> {
+            Arc::new(self.clone())
+        }
+    }
+}

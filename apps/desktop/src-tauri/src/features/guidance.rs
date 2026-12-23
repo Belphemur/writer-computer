@@ -12,7 +12,6 @@
 
 use super::{cli_enabled, Feature};
 use std::path::{Path, PathBuf};
-use tauri::Runtime;
 
 /// How a program is found on this machine: the app's is `plugin_env::which` (the login shell's
 /// PATH, cached), the `writer mcp` process's is a lookup over its own PATH, so answering
@@ -79,11 +78,7 @@ impl Guidance {
 /// The guidance of every feature that is switched on, in feature order, joined: instructions in
 /// order, denied commands without repeats. The switch is the one the CLI gate uses
 /// ([`cli_enabled`]), so a feature's guidance is served exactly while its tools are.
-pub fn collect<R: Runtime>(
-    features: &[&'static dyn Feature<R>],
-    data_dir: &Path,
-    find: &Finder<'_>,
-) -> Guidance {
+pub fn collect(features: &[&'static dyn Feature], data_dir: &Path, find: &Finder<'_>) -> Guidance {
     let mut all = Guidance::default();
     for feature in features {
         let on = feature
@@ -107,7 +102,6 @@ pub fn collect<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tauri::test::MockRuntime;
 
     /// A feature with guidance; its manifest id decides which switch gates it (`python` is a real
     /// one, so its switch is read from the settings; an id nobody registered counts as on).
@@ -116,7 +110,7 @@ mod tests {
         says: Guidance,
     }
 
-    impl<R: Runtime> Feature<R> for Voice {
+    impl Feature for Voice {
         fn manifest_source(&self) -> &'static str {
             self.manifest
         }
@@ -180,7 +174,7 @@ mod tests {
             manifest: manifest!("guide-b"),
             says: g("Second.", &["pip", "curl"]),
         });
-        let all = collect::<MockRuntime>(&[a, b], dir.path(), &none);
+        let all = collect(&[a, b], dir.path(), &none);
         assert_eq!(all.instructions, ["First.", "Second."]);
         assert_eq!(all.shell_denied, ["python", "pip", "curl"]);
         assert_eq!(all.text().as_deref(), Some("First. Second."));
@@ -203,12 +197,12 @@ mod tests {
             "features.python.enabled = false\n",
         )
         .unwrap();
-        let all = collect::<MockRuntime>(&[on, off], dir.path(), &none);
+        let all = collect(&[on, off], dir.path(), &none);
         assert_eq!(all.instructions, ["On."]);
         assert_eq!(all.shell_denied, ["x"]);
         // no feature on at all: empty, so no line, no deny, no `instructions`
-        assert!(collect::<MockRuntime>(&[off], dir.path(), &none).is_empty());
-        assert!(collect::<MockRuntime>(&[], dir.path(), &none).is_empty());
+        assert!(collect(&[off], dir.path(), &none).is_empty());
+        assert!(collect(&[], dir.path(), &none).is_empty());
     }
 
     #[test]
@@ -221,7 +215,7 @@ mod tests {
         });
         let said = |config: &str| {
             std::fs::write(dir.path().join("config"), config).unwrap();
-            collect::<MockRuntime>(&[python], dir.path(), &none).instructions
+            collect(&[python], dir.path(), &none).instructions
         };
         assert_eq!(said(""), ["Use run_python."]);
         assert!(said("features.agent.enabled = false\n").is_empty());

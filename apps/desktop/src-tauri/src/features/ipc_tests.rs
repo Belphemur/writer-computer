@@ -5,13 +5,14 @@
 
 use super::scope::FeatureScope;
 use super::tests::settings_with;
-use super::{fixture, install_features, Feature, Running};
+use super::{fixture, install_features, Feature, Features, Host};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::sync::Mutex;
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
-use tauri::{AppHandle, Manager, Runtime, WebviewWindowBuilder};
+use tauri::{Manager, WebviewWindowBuilder};
 
 const LOCAL: &str = if cfg!(any(windows, target_os = "android")) {
     "http://tauri.localhost"
@@ -48,31 +49,29 @@ pub(super) fn with_main_window(app: &tauri::App<MockRuntime>) {
 
 /// A feature whose `start` always fails, next to a healthy one.
 struct Broken;
-impl<R: Runtime> Feature<R> for Broken {
+impl Feature for Broken {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"broken","name":"Broken"}"#
     }
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         Err("forced setup error".into())
     }
 }
 
 static HEALTHY_SETUPS: Mutex<usize> = Mutex::new(0);
 struct Healthy;
-impl<R: Runtime> Feature<R> for Healthy {
+impl Feature for Healthy {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"healthy","name":"Healthy"}"#
     }
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         *HEALTHY_SETUPS.lock().unwrap() += 1;
         Ok(())
     }
 }
 
 /// An app built like `run()`: the real context, features installed from `setup`.
-pub(super) fn app_with(
-    features: Vec<&'static dyn Feature<MockRuntime>>,
-) -> tauri::App<MockRuntime> {
+pub(super) fn app_with(features: Vec<&'static dyn Feature>) -> tauri::App<MockRuntime> {
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
     let mut app = mock_builder()
@@ -94,7 +93,7 @@ fn a_failing_feature_setup_does_not_stop_the_app_or_the_other_features() {
         app.get_webview_window("main").is_some(),
         "the app started and its window exists"
     );
-    assert!(app.try_state::<Running<MockRuntime>>().is_some());
+    assert!(app.try_state::<Arc<Features>>().is_some());
     assert_eq!(*HEALTHY_SETUPS.lock().unwrap(), 1);
 }
 
@@ -103,7 +102,7 @@ fn a_feature_plugin_without_build_time_permissions_is_rejected_by_the_acl() {
     // `fixture-hello` has no inlined plugin in `build.rs` (its data is under tests/), so the real
     // context has no permission for it: the call is refused before it reaches the handler. This is
     // the guard that a feature needs its manifest, `build.rs` ACL and capability file to be callable.
-    let app = app_with(fixture::registry::<MockRuntime>());
+    let app = app_with(fixture::registry());
     let w = app.get_webview_window("main").unwrap();
     let err = get_ipc_response(
         &w,
@@ -136,7 +135,7 @@ fn plain_app_commands_are_not_gated_by_the_feature_acl() {
 #[test]
 fn a_running_feature_contributes_its_socket_commands_and_one_that_failed_to_start_does_not() {
     use super::running_ipc_commands;
-    let app = app_with(fixture::registry::<MockRuntime>());
+    let app = app_with(fixture::registry());
     let names: Vec<_> = running_ipc_commands(app.handle())
         .iter()
         .map(|c| c.name())

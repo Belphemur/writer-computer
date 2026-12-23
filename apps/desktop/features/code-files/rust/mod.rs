@@ -27,17 +27,17 @@ mod extract;
 use crate::code_files as cf;
 use crate::config::{ConfigValue, Settings};
 use crate::features::scope::FeatureScope;
+use crate::features::Host;
 use crate::features::{self, Feature, Manifest};
 use crate::index::kinds::FileKind;
 use parking_lot::Mutex;
 use std::path::Path;
-use tauri::{AppHandle, Runtime};
 
 const MANIFEST: &str = include_str!("../feature.json");
 
 pub struct CodeFiles;
 
-impl<R: Runtime> Feature<R> for CodeFiles {
+impl Feature for CodeFiles {
     fn manifest_source(&self) -> &'static str {
         MANIFEST
     }
@@ -50,7 +50,7 @@ impl<R: Runtime> Feature<R> for CodeFiles {
         &extract::KINDS
     }
 
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         STATE.set_running(true);
         Ok(())
     }

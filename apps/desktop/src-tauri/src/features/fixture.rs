@@ -3,7 +3,7 @@
 //! `tests/fixtures/features/fixture-hello/` so `build.rs` (which scans `src/features/*/`) never
 //! turns it into a real plugin.
 
-use super::{Feature, InvokeHandler};
+use super::{Feature, InvokeHandler, TauriFeature};
 use crate::ipc::{
     boxed, Adapted, BoxFuture, Call, CommandDescriptor, IpcCommand, IpcError, Rpc, VaultRule,
 };
@@ -83,21 +83,24 @@ pub fn handler<R: Runtime>() -> InvokeHandler<R> {
 
 pub struct FixtureHello;
 
-impl<R: Runtime> Feature<R> for FixtureHello {
+impl Feature for FixtureHello {
     fn manifest_source(&self) -> &'static str {
         MANIFEST
     }
     fn settings_source(&self) -> Option<&'static str> {
         Some(SETTINGS)
     }
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(handler::<R>())
-    }
     fn ipc_commands(&self) -> &'static [IpcCommand] {
         IPC_COMMANDS
     }
 }
 
-pub fn registry<R: Runtime>() -> Vec<&'static dyn Feature<R>> {
+impl<R: Runtime> TauriFeature<R> for FixtureHello {
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(handler::<R>())
+    }
+}
+
+pub fn registry() -> Vec<&'static dyn Feature> {
     vec![&FixtureHello]
 }

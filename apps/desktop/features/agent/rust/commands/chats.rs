@@ -269,8 +269,9 @@ pub async fn agent_chat_action<R: Runtime>(
         let app_data = app.path().app_data_dir().ok();
         // the backends a feature brings: a feature that extends `agent.backends` is the backend
         // of its own id (the id a chat note names it by)
-        let known: Vec<String> = features::registry::<R>()
-            .into_iter()
+        let known: Vec<String> = features::registry()
+            .iter()
+            .copied()
             .filter_map(|f| f.manifest().ok())
             .filter(|m| m.extends.iter().any(|p| p == "agent.backends"))
             .map(|m| m.id)

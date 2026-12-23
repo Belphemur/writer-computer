@@ -52,9 +52,10 @@ fn skill_folder(dir: &str) -> Result<(), AppError> {
 }
 
 /// The name of the feature that owns a bundled skill, from the registry.
-fn owner_of<R: Runtime>(skill: &str) -> Option<String> {
-    crate::features::registry::<R>()
-        .into_iter()
+fn owner_of(skill: &str) -> Option<String> {
+    crate::features::registry()
+        .iter()
+        .copied()
         .find(|f| f.skills().iter().any(|s| s.name == skill))
         .and_then(|f| f.manifest().ok())
         .map(|m| m.name)
@@ -96,7 +97,7 @@ pub async fn skills_inventory<R: Runtime>(
             data.as_deref(),
             crate::plugin_env::home_dir().as_deref(),
             bundle.as_ref(),
-            &owner_of::<R>,
+            &owner_of,
             &|all, bundled| backend.skills().refusals(all, bundled),
             &|skill| trust::status(&runs, &root, skill, layered),
         )

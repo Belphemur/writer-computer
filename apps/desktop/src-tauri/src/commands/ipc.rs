@@ -97,8 +97,8 @@ impl Host for TauriHost {
 
     fn points(&self) -> Option<features::points::Points> {
         self.app
-            .try_state::<features::points::Points>()
-            .map(|p| p.inner().clone())
+            .try_state::<std::sync::Arc<features::Features>>()
+            .map(|f| f.points.clone())
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {

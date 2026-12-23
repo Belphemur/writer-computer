@@ -6,7 +6,7 @@
 //! the only guard, so it is mandatory for every registered feature. (The end-to-end IPC/ACL test
 //! under Tauri's mock runtime needs the `tauri` `test` feature and is pending approval.)
 
-use super::{fixture, registry, Feature, Manifest};
+use super::{fixture, registry, tauri_registry, Feature, Manifest};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -364,8 +364,8 @@ fn fixture_dir() -> PathBuf {
     crate_dir().join("tests/fixtures/features/fixture-hello")
 }
 
-fn fixture_def() -> &'static dyn Feature<Wry> {
-    fixture::registry::<Wry>().remove(0)
+fn fixture_def() -> &'static dyn Feature {
+    fixture::registry().remove(0)
 }
 
 fn fixture_checks(
@@ -411,7 +411,8 @@ fn check_namespaces(features: &[Namespaced]) -> Result<(), String> {
 
 #[test]
 fn every_registered_feature_matches_its_folder_capability_and_settings() {
-    let defs = registry::<Wry>();
+    let defs = registry();
+    let tauri = tauri_registry::<Wry>();
     let features_dir = crate_dir().join("../features");
     let shared = shared_schema();
     let merged_keys: Vec<String> = crate::config::settings_schema()
@@ -420,13 +421,18 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
         .collect();
     let mut ids = BTreeSet::new();
     let mut namespaces: Vec<Namespaced> = Vec::new();
-    for def in &defs {
+    for def in defs {
         let m = def.manifest().expect("feature.json parses");
         assert!(ids.insert(m.id.clone()), "duplicate feature id {}", m.id);
         let dir = features_dir.join(&m.id);
         assert_eq!(read_json(&dir.join("feature.json"))["id"], json!(m.id));
         // A feature with hooks or events but no commands has no plugin and no ACL.
-        let plugin = def.invoke_handler().map(|h| super::plugin_of(&m.id, h));
+        let plugin = tauri
+            .iter()
+            .copied()
+            .find(|f| f.manifest().is_ok_and(|fm| fm.id == m.id))
+            .and_then(|f| f.invoke_handler())
+            .map(|h| super::plugin_of(&m.id, h));
         assert_eq!(
             plugin.is_some(),
             !m.rust.commands.is_empty(),
@@ -515,7 +521,7 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
 #[test]
 fn every_feature_names_its_file_kinds_in_the_manifest_and_gates_only_its_own() {
     use crate::index::kinds::Gate;
-    for def in registry::<Wry>() {
+    for def in registry() {
         let m = def.manifest().expect("feature.json parses");
         let declared: Vec<&str> = def.file_kinds().iter().map(|k| k.id).collect();
         assert_eq!(
@@ -776,7 +782,7 @@ fn a_contribution_id_must_be_namespaced_and_unique() {
 
 /// What a feature's socket commands must look like (`Feature::ipc_commands`): named `<id>:<name>`
 /// so two features and the core never share a name, and tied to the feature's own switch.
-fn check_ipc_commands(def: &dyn Feature<Wry>) -> Result<(), String> {
+fn check_ipc_commands(def: &dyn Feature) -> Result<(), String> {
     let m = def.manifest().map_err(|e| e.to_string())?;
     let core: Vec<&str> = crate::ipc::commands::CORE
         .iter()
@@ -807,10 +813,7 @@ fn check_ipc_commands(def: &dyn Feature<Wry>) -> Result<(), String> {
 #[test]
 fn every_feature_socket_command_is_namespaced_unique_and_tied_to_its_feature() {
     let mut seen = BTreeSet::new();
-    for def in registry::<Wry>()
-        .into_iter()
-        .chain(fixture::registry::<Wry>())
-    {
+    for def in registry().iter().copied().chain(fixture::registry()) {
         check_ipc_commands(def).unwrap();
         for c in def.ipc_commands() {
             assert!(seen.insert(c.name()), "duplicate ipc command {}", c.name());
@@ -827,7 +830,7 @@ fn a_socket_command_that_is_not_namespaced_or_names_another_feature_fails_the_co
     use crate::ipc::{boxed, IpcCommand, VaultRule};
     use std::time::Duration;
     struct Bad(&'static [IpcCommand]);
-    impl<R: tauri::Runtime> Feature<R> for Bad {
+    impl Feature for Bad {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"bad","name":"Bad"}"#
         }
@@ -964,10 +967,7 @@ fn an_unknown_parent_a_two_level_chain_or_a_cycle_fails_the_contract() {
 
 #[test]
 fn every_parent_comes_before_its_children_in_the_registry() {
-    let manifests: Vec<Manifest> = registry::<Wry>()
-        .iter()
-        .map(|f| f.manifest().unwrap())
-        .collect();
+    let manifests: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
     for (i, m) in manifests.iter().enumerate() {
         if let Some(parent) = &m.parent {
             let at = manifests.iter().position(|p| &p.id == parent);

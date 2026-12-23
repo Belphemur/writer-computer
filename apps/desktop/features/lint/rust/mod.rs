@@ -22,7 +22,7 @@ mod cli;
 mod commands;
 
 use crate::cli::registry::CommandSpec;
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, InvokeHandler, TauriFeature};
 use crate::managed_skills::{BundledFile, BundledSkill};
 use tauri::Runtime;
 
@@ -38,7 +38,7 @@ static SKILLS: &[BundledSkill] = &[BundledSkill {
     }],
 }];
 
-impl<R: Runtime> Feature<R> for Lint {
+impl Feature for Lint {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
@@ -47,17 +47,19 @@ impl<R: Runtime> Feature<R> for Lint {
         Some(include_str!("../settings.schema.json"))
     }
 
-    /// The `plugin:lint|lint_*` commands; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
-    }
-
     fn cli_commands(&self) -> &'static [CommandSpec] {
         cli::COMMANDS
     }
 
     fn skills(&self) -> &'static [BundledSkill] {
         SKILLS
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Lint {
+    /// The `plugin:lint|*` commands; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 

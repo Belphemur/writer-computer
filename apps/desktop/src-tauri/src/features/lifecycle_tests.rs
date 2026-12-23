@@ -10,26 +10,26 @@ use super::tests::settings_with;
 use super::*;
 use crate::config::ConfigValue;
 use crate::state::AppState;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tauri::test::{mock_builder, MockRuntime};
 use tauri::Listener;
 
-fn app_with(features: Vec<&'static dyn Feature<MockRuntime>>) -> tauri::App<MockRuntime> {
+fn app_with(features: Vec<&'static dyn Feature>) -> tauri::App<MockRuntime> {
     app_keeping(features).0
 }
 
 /// `features` and the registered features they are nested under (ADR 2026-12-02): a child is live
 /// only with its parent, so a test of one feature installs both.
-pub(super) fn with_parents(
-    features: Vec<&'static dyn Feature<MockRuntime>>,
-) -> Vec<&'static dyn Feature<MockRuntime>> {
+pub(super) fn with_parents(features: Vec<&'static dyn Feature>) -> Vec<&'static dyn Feature> {
     let parents: Vec<String> = features
         .iter()
         .filter_map(|f| f.manifest().ok()?.parent)
         .collect();
-    let mut all: Vec<_> = registry::<MockRuntime>()
-        .into_iter()
+    let mut all: Vec<&'static dyn Feature> = registry()
+        .iter()
+        .copied()
         .filter(|f| parents.contains(&id_of(*f)))
         .collect();
     all.extend(features);
@@ -38,7 +38,7 @@ pub(super) fn with_parents(
 
 /// [`app_with`] and the settings directory, which a test that writes a switch must keep alive.
 pub(super) fn app_keeping(
-    features: Vec<&'static dyn Feature<MockRuntime>>,
+    features: Vec<&'static dyn Feature>,
 ) -> (tauri::App<MockRuntime>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
@@ -89,8 +89,8 @@ fn every_registered_feature_starts_and_stops_twice_and_leaves_nothing_alive() {
     let _icons = crate::icons::TEST_SWITCH.lock();
     // stopping code-files publishes the notes-only policy: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
-    let mut all = registry::<MockRuntime>();
-    all.extend(fixture::registry::<MockRuntime>());
+    let mut all = registry().to_vec();
+    all.extend(fixture::registry());
     for f in all {
         let id = id_of(f);
         let app = app_with(vec![f]);
@@ -130,7 +130,7 @@ fn every_registered_feature_starts_and_stops_twice_and_leaves_nothing_alive() {
 
 #[test]
 fn started_and_stopped_are_announced_and_the_status_lists_started_ids() {
-    let app = app_with(fixture::registry::<MockRuntime>());
+    let app = app_with(fixture::registry());
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     for event in [lifecycle::STARTED_EVENT, lifecycle::STOPPED_EVENT] {
         let s = Arc::clone(&seen);
@@ -141,7 +141,7 @@ fn started_and_stopped_are_announced_and_the_status_lists_started_ids() {
     assert_eq!(status(app.handle()).started, ["fixture-hello"]);
     stop_feature(app.handle(), "fixture-hello", true);
     assert!(status(app.handle()).started.is_empty());
-    start_feature(app.handle(), fixture::registry::<MockRuntime>()[0]).unwrap();
+    start_feature(app.handle(), fixture::registry()[0]).unwrap();
     assert_eq!(status(app.handle()).started, ["fixture-hello"]);
     let seen = seen.lock().clone();
     assert_eq!(seen.len(), 2, "{seen:?}");
@@ -153,17 +153,17 @@ fn started_and_stopped_are_announced_and_the_status_lists_started_ids() {
 fn a_feature_started_after_launch_gets_open_workspace_hooks_and_a_stopped_one_none() {
     static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
     struct Hooked;
-    impl<R: Runtime> Feature<R> for Hooked {
+    impl Feature for Hooked {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"hooked","name":"Hooked"}"#
         }
-        fn on_workspace_open(&self, _app: &AppHandle<R>, w: &WindowCtx<'_>) {
-            LOG.lock().push(format!("open({})", w.label));
+        fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
+            LOG.lock().push(format!("open({label})"));
         }
-        fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
+        fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
             LOG.lock().push(format!("close({label})"));
         }
-        fn stop(&self, _app: &AppHandle<R>) {
+        fn stop(&self, _host: &dyn Host) {
             LOG.lock().push("stop".into());
         }
     }
@@ -193,11 +193,11 @@ fn a_feature_started_after_launch_gets_open_workspace_hooks_and_a_stopped_one_no
 fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strike_it() {
     static ESCAPEE: AtomicUsize = AtomicUsize::new(0);
     struct Leaky;
-    impl<R: Runtime> Feature<R> for Leaky {
+    impl Feature for Leaky {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"leaky","name":"Leaky"}"#
         }
-        fn start(&self, _app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+        fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
             // a manager that reports something alive however often it is stopped
             scope.adopt(Kind::Process, || ESCAPEE.load(Ordering::SeqCst));
             Ok(())
@@ -205,8 +205,9 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
     }
     static LEAKY: Leaky = Leaky;
     let app = app_with(vec![&LEAKY]);
+    let fs = app.state::<Arc<Features>>();
     lifecycle::set_settle(
-        app.handle(),
+        &fs,
         Settle {
             delay: Duration::from_millis(20),
             enforce: true,
@@ -216,7 +217,8 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
     for strike in 1..=lifecycle::STRIKE_LIMIT {
         stop_feature(app.handle(), "leaky", true);
         wait_for("the stop check strikes", || {
-            app.state::<Containment>()
+            app.state::<Arc<Features>>()
+                .containment
                 .strikes
                 .lock()
                 .get("leaky")
@@ -224,20 +226,21 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
                 == Some(strike)
         });
         if strike < lifecycle::STRIKE_LIMIT {
-            assert!(!app.state::<Containment>().is_failed("leaky"));
+            assert!(!app.state::<Arc<Features>>().containment.is_failed("leaky"));
             start_feature(app.handle(), &LEAKY).unwrap();
         }
     }
     wait_for(
         "three strikes switch the feature off for the session",
-        || app.state::<Containment>().is_failed("leaky"),
+        || app.state::<Arc<Features>>().containment.is_failed("leaky"),
     );
     ESCAPEE.store(0, Ordering::SeqCst);
 }
 
 // ---------- one liveness, one reconcile (review fixes 1, 3, 4, 9) ----------
 
-use super::points::{self, Point, Points, Provider};
+use super::host::fake_host::TestHost;
+use super::points::{self, Point, Provider};
 
 fn wait_stopped(app: &tauri::App<MockRuntime>, id: &str) {
     wait_for(&format!("{id} released"), || !is_started(app.handle(), id));
@@ -250,8 +253,8 @@ fn is_live_agrees_with_started_through_start_stop_and_failure_for_every_feature(
     let _icons = crate::icons::TEST_SWITCH.lock();
     // stopping code-files publishes the notes-only policy: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
-    let mut all = registry::<MockRuntime>();
-    all.extend(fixture::registry::<MockRuntime>());
+    let mut all = registry().to_vec();
+    all.extend(fixture::registry());
     for f in all {
         let id = id_of(f);
         let (app, _dir) = app_keeping(with_parents(vec![f]));
@@ -283,18 +286,18 @@ static SAID: Point<&'static str> = Point::new("pt-owner.said", "pt-owner");
 static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Owner;
-impl<R: Runtime> Feature<R> for Owner {
+impl Feature for Owner {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"pt-owner","name":"Owner"}"#
     }
 }
 struct Listener1;
-impl<R: Runtime> Feature<R> for Listener1 {
+impl Feature for Listener1 {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"pt-listener","name":"Listener"}"#
     }
-    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
-        points::extend(app, &SAID, "pt-listener", |s| {
+    fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+        points::extend(host, &SAID, "pt-listener", |s| {
             HEARD.lock().push((*s).to_string())
         });
         Ok(())
@@ -306,7 +309,8 @@ impl<R: Runtime> Feature<R> for Listener1 {
 #[test]
 fn a_contributor_hears_its_owner_after_the_owner_is_switched_off_but_not_once_it_failed() {
     let (app, _dir) = app_keeping(vec![&Owner, &Listener1]);
-    let points = app.state::<Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     points.emit(&SAID, &"turn-started");
     write_switch(app.handle(), "pt-owner", false);
     assert!(!is_started(app.handle(), "pt-owner"));
@@ -324,23 +328,23 @@ fn a_contributor_hears_its_owner_after_the_owner_is_switched_off_but_not_once_it
 static ANSWER: Provider<(), &'static str> = Provider::new("pt-owner.answer", "pt-owner");
 
 struct Answerer1;
-impl<R: Runtime> Feature<R> for Answerer1 {
+impl Feature for Answerer1 {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"pt-answerer","name":"Answerer"}"#
     }
-    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
-        points::provide(app, &ANSWER, "pt-answerer", |_| Some("answered"));
+    fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+        points::provide(host, &ANSWER, "pt-answerer", |_| Some("answered"));
         Ok(())
     }
 }
 
 struct Panicker;
-impl<R: Runtime> Feature<R> for Panicker {
+impl Feature for Panicker {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"aa-panicker","name":"Panicker"}"#
     }
-    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
-        points::provide(app, &ANSWER, "aa-panicker", |_| panic!("no answer today"));
+    fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+        points::provide(host, &ANSWER, "aa-panicker", |_| panic!("no answer today"));
         Ok(())
     }
 }
@@ -350,7 +354,8 @@ impl<R: Runtime> Feature<R> for Panicker {
 #[test]
 fn a_provider_skips_a_panicking_or_failed_contributor_and_retracts_a_stopped_one() {
     let (app, _dir) = app_keeping(vec![&Owner, &Panicker, &Answerer1]);
-    let points = app.state::<Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     // `aa-panicker` is asked first (id order): it fails, the next contributor answers
     assert_eq!(points.ask(&ANSWER, &()), Some("answered"));
     assert!(!is_live(app.handle(), "aa-panicker"));
@@ -376,11 +381,11 @@ fn a_provider_skips_a_panicking_or_failed_contributor_and_retracts_a_stopped_one
 }
 
 struct Slow;
-impl<R: Runtime> Feature<R> for Slow {
+impl Feature for Slow {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"slow","name":"Slow"}"#
     }
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(15));
         Ok(())
     }
@@ -422,12 +427,12 @@ fn two_writers_of_a_switch_around_a_slow_start_end_in_the_state_it_says() {
 
 static FLAKY_STARTS: AtomicUsize = AtomicUsize::new(0);
 struct Flaky;
-impl<R: Runtime> Feature<R> for Flaky {
+impl Feature for Flaky {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"flaky","name":"Flaky"}"#
     }
     /// The first start has a thread that panics while `start` is still running.
-    fn start(&self, _app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
         if FLAKY_STARTS.fetch_add(1, Ordering::SeqCst) == 0 {
             scope
                 .spawn("boom", |_| panic!("a thread fails during start"))
@@ -443,7 +448,8 @@ impl<R: Runtime> Feature<R> for Flaky {
 #[test]
 fn a_failure_while_start_runs_leaves_the_feature_stopped_and_turn_back_on_starts_it() {
     let (app, _dir) = app_keeping(vec![&Flaky]);
-    let c = app.state::<Containment>();
+    let fs = app.state::<Arc<Features>>();
+    let c = &fs.containment;
     assert!(!is_started(app.handle(), "flaky"), "not started");
     assert!(c.is_failed("flaky"));
     assert!(!is_live(app.handle(), "flaky"));
@@ -515,12 +521,13 @@ fn every_registered_backend_hands_over_the_bundle() {
     let user =
         crate::managed_skills::UserSkills::at("/synthetic/agent-skills/user-0123456789ab", &[]);
     let mut backends = vec![crate::agent::backend::claude_shared()];
-    for f in registry::<MockRuntime>() {
+    for f in registry().iter().copied() {
         let m = f.manifest().unwrap();
         if m.extends.iter().any(|p| p == BACKENDS.id) {
             let app = app_with(vec![f]);
             let backend = app
-                .state::<points::Points>()
+                .state::<Arc<Features>>()
+                .points
                 .ask(&BACKENDS, &m.id)
                 .unwrap_or_else(|| {
                     panic!("{} extends {} and answers for its id", m.id, BACKENDS.id)
@@ -560,4 +567,46 @@ fn every_registered_backend_hands_over_the_bundle() {
             b.id
         );
     }
+}
+
+/// The host-neutral runtime: a feature with plain hooks starts and stops on a Tauri-free
+/// `TestHost` through the same `Features` state the desktop manages.
+#[test]
+fn a_host_neutral_feature_starts_stops_and_hooks_on_a_test_host() {
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    struct Ping;
+    impl Feature for Ping {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"ping","name":"Ping"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            host.emit("ping:started", serde_json::json!({ "id": "ping" }));
+            Ok(())
+        }
+        fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
+            OPENED.lock().push(label.to_string());
+        }
+        fn stop(&self, host: &dyn Host) {
+            host.emit("ping:stopped", serde_json::json!({}));
+        }
+    }
+    static PING: Ping = Ping;
+    let features = Arc::new(Features::new(Boot::none(), vec![&PING]));
+    let host = TestHost::new(Arc::clone(&features));
+    host.set_window("serve", PathBuf::from("/vault"));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings);
+    assert!(is_live_host(&host, "ping"));
+    assert_eq!(*OPENED.lock(), ["serve"]);
+    assert!(host
+        .emitted()
+        .iter()
+        .any(|(_, event, _)| event == "ping:started"));
+    lifecycle::stop_feature(&features, &host, "ping", true);
+    assert!(!is_live_host(&host, "ping"));
+    assert!(host
+        .emitted()
+        .iter()
+        .any(|(_, event, _)| event == "ping:stopped"));
 }
