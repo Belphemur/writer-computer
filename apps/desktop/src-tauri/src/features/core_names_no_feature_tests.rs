@@ -90,3 +90,51 @@ fn the_cli_imports_no_feature() {
         "cli/ must not import a feature: {found:#?}"
     );
 }
+
+/// The headless boundary (SPECs/server-mode-spec.md 2.2): the object-safe `Feature` trait, the
+/// host port and the Tauri-free lifecycle/points/runtime never name a Tauri type, and the CLI/MCP
+/// process and index kinds do not either.
+#[test]
+fn the_feature_trait_the_host_port_and_the_lifecycle_are_tauri_free() {
+    fn code(text: &str) -> String {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        "src/features/lifecycle.rs",
+        "src/features/points.rs",
+        "src/features/runtime.rs",
+        "src/cli/mcp.rs",
+        "src/index/kinds.rs",
+    ] {
+        let raw = std::fs::read_to_string(root.join(file)).unwrap();
+        let text = if file == "src/cli/mcp.rs" {
+            production(&raw).to_string()
+        } else {
+            code(&raw)
+        };
+        for bad in ["tauri::", "AppHandle", "Runtime", "Invoke<", "Wry"] {
+            assert!(!text.contains(bad), "{file} names {bad}");
+        }
+    }
+    let mod_rs = std::fs::read_to_string(root.join("src/features/mod.rs")).unwrap();
+    let start = mod_rs.find("pub trait Feature:").unwrap();
+    let end = mod_rs[start..]
+        .find("pub trait TauriFeature<R: Runtime>")
+        .unwrap()
+        + start;
+    let text = code(&mod_rs[start..end]);
+    for bad in ["tauri::", "AppHandle", "Runtime", "Invoke<", "Wry"] {
+        assert!(!text.contains(bad), "Feature trait names {bad}");
+    }
+    let host_rs = std::fs::read_to_string(root.join("src/features/host.rs")).unwrap();
+    let start = host_rs.find("pub trait Host:").unwrap();
+    let end = host_rs[start..].find("pub fn tauri_app").unwrap() + start;
+    let text = code(&host_rs[start..end]);
+    for bad in ["tauri::", "AppHandle", "Runtime", "Invoke<", "Wry"] {
+        assert!(!text.contains(bad), "Host trait names {bad}");
+    }
+}

@@ -1540,6 +1540,37 @@ mod tests {
     }
 
     #[test]
+    fn every_command_feature_is_in_the_tauri_registry_and_the_fixture_exercises_both_traits() {
+        let tauri_ids: Vec<String> = tauri_registry::<tauri::Wry>()
+            .iter()
+            .map(|f| id_of(*f))
+            .collect();
+        let with_commands: Vec<String> = registry()
+            .iter()
+            .filter(|f| f.manifest().is_ok_and(|m| !m.rust.commands.is_empty()))
+            .map(|f| id_of(*f))
+            .collect();
+        for id in &with_commands {
+            assert!(
+                tauri_ids.contains(id),
+                "{id}: feature.json lists commands but tauri_registry has no handler entry"
+            );
+        }
+        assert!(tauri_ids.contains(&"fixture-hello".to_string()));
+        assert!(
+            !registry().iter().any(|f| id_of(*f) == "fixture-hello"),
+            "the fixture is not a shipped registry entry"
+        );
+        let as_feature: &'static dyn Feature = &fixture::FixtureHello;
+        assert_eq!(as_feature.ipc_commands().len(), fixture::IPC_COMMANDS.len());
+        let handler: Option<InvokeHandler<tauri::Wry>> =
+            <fixture::FixtureHello as TauriFeature<tauri::Wry>>::invoke_handler(
+                &fixture::FixtureHello,
+            );
+        assert!(handler.is_some());
+    }
+
+    #[test]
     fn the_registry_lists_the_features_and_every_entry_has_a_valid_manifest() {
         let ids: Vec<String> = registry()
             .iter()
