@@ -225,6 +225,19 @@ fn serve_cli_parses_flags_subcommands_and_honest_help() {
         cwd
     )
     .is_err());
+    let empty_data = parse(&os(&["--vault", "v", "--data-dir="]), cwd).unwrap_err();
+    assert!(
+        empty_data.contains("--data-dir needs a value"),
+        "{empty_data}"
+    );
+    let empty_vault = parse(&os(&["--vault=", "--data-dir", "d"]), cwd).unwrap_err();
+    assert!(
+        empty_vault.contains("--vault needs a value"),
+        "{empty_vault}"
+    );
+    assert!(parse(&os(&["--vault", "", "--data-dir", "d"]), cwd).is_err());
+    assert!(parse(&os(&["--vault", "v", "--data-dir", ""]), cwd).is_err());
+    assert!(parse(&os(&["health", "--data-dir", ""]), cwd).is_err());
     assert!(crate::serve::cli::USAGE.contains("--vault"));
     assert!(crate::serve::cli::USAGE.contains("control channel"));
 }

@@ -308,6 +308,78 @@ fn writer_serve_resets_the_startup_counter_so_restarts_never_hit_safe_mode() {
 }
 
 #[test]
+fn writer_serve_redacts_vault_paths_in_debug_logs() {
+    let fx = fixture();
+    let data_str = fx.data.to_string_lossy().into_owned();
+    let vault_str = fx.vault.to_string_lossy().into_owned();
+    let canonical_vault_str = fx
+        .vault
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut child = fx
+        .command(&["serve", "--vault", &vault_str, "--data-dir", &data_str])
+        .env("WRITER_LOG", "debug")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_health_open(&fx, &mut child);
+    // A watcher debug line names the changed note's absolute path; written repeatedly until the
+    // watcher is installed so the test does not depend on the bootstrap timing.
+    let probe = fx.vault.join("redaction-probe.md");
+    let start = Instant::now();
+    while !log_text(&fx.data).contains("fs:file-changed") {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out waiting for the watcher debug log"
+        );
+        std::fs::write(&probe, format!("# Probe {}\n", start.elapsed().as_millis())).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let logs = log_text(&fx.data);
+    assert!(logs.contains("\"target\":\"watcher\""), "{logs}");
+    assert!(logs.contains("<vault>/redaction-probe.md"), "{logs}");
+    assert!(
+        !logs.contains(&canonical_vault_str),
+        "the debug log never carries the vault path: {logs}"
+    );
+    // SAFETY: `child.id()` is a live child process we spawned.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(wait_child(&mut child, Duration::from_secs(20)).success());
+    assert!(fx.home_entries().is_empty());
+}
+
+#[test]
+fn writer_serve_rejects_empty_flag_values() {
+    let fx = fixture();
+    let data_str = fx.data.to_string_lossy().into_owned();
+    let mut before: Vec<String> = std::fs::read_dir(fx.root.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    before.sort();
+
+    let out = fx.run(&["serve", "--vault", "", "--data-dir", &data_str]);
+    assert_eq!(out.status.code(), Some(2), "a usage error: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--vault needs a value"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!fx.data.exists(), "nothing was created for the data dir");
+    let mut after: Vec<String> = std::fs::read_dir(fx.root.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    after.sort();
+    assert_eq!(before, after, "nothing was created under the cwd");
+}
+
+#[test]
 fn writer_serve_stops_on_sigint() {
     let fx = fixture();
     let data_str = fx.data.to_string_lossy().into_owned();

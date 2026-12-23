@@ -522,7 +522,6 @@ fn prepare_locked(
     _state: &Arc<WorkspaceState>,
 ) -> Result<WorkspaceInfo, AppError> {
     let root = root.to_path_buf();
-    crate::logging::register_vault_root(&root);
     let canonical_path = root.to_string_lossy().to_string();
 
     let name = root

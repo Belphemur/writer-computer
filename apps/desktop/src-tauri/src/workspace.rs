@@ -65,6 +65,7 @@ pub fn open_host(host: &dyn Host, label: &str, root: &Path) -> Result<u64, AppEr
         .ok_or_else(|| AppError::Io(format!("the host has no workspace state for {label}")))?;
     let (epoch, cancel, old_runtime) = state.transition_to_workspace(root.to_path_buf());
     drop_workspace_runtime_off_thread(old_runtime);
+    crate::logging::register_vault_root(root);
     crate::features::lifecycle::workspace_open(host, label, root);
     let host = host.clone_host();
     let label = label.to_string();
@@ -192,6 +193,28 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// `open_host` registers the vault root for log redaction, one place for both hosts.
+    #[test]
+    fn open_host_registers_the_vault_root_for_log_redaction() {
+        let vault = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let features = Arc::new(Features::new(Boot::none(), Vec::new(), HostKind::Host));
+        let host = TestHost::new(features).with_data_dir(data_dir.path().to_path_buf());
+
+        open_host(&host, "serve", &root).unwrap();
+        let note = root.join("a.md");
+        assert_eq!(
+            crate::logging::redact(&note.to_string_lossy()),
+            "<vault>/a.md"
+        );
+        wait_for("the vault index finished its first scan", || {
+            host.emitted()
+                .iter()
+                .any(|(_, event, _)| event == "index:complete")
+        });
     }
 
     /// Starts the watcher and the vault index on a temp vault with no Tauri app, observes a file

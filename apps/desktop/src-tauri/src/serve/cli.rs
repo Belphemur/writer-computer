@@ -96,6 +96,9 @@ fn parse_args(args: &[OsString]) -> Result<Vec<(String, String)>, String> {
                 next.to_string()
             }
         };
+        if value.is_empty() {
+            return Err(format!("--{name} needs a value"));
+        }
         out.push((name, value));
         i += 1;
     }
