@@ -649,6 +649,45 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
     assert!(err.contains("leaked into the desktop schema"), "{err}");
 }
 
+/// The production schema builder (`config::schema_of` → `features::settings_fragments_of`) runs the
+/// one host-kind rule: the fixture list's `hostOnly` fragment is in the host view only, a desktop
+/// child of the `hostOnly` parent has no key in either view, and the desktop fixture's fragment
+/// stays out of the host view.
+#[test]
+fn the_schema_builder_keeps_host_only_fragments_and_their_children_out_of_desktop() {
+    let features: Vec<&'static dyn Feature> = vec![
+        &fixture::FixtureHostOnlyParent,
+        &fixture::FixtureDesktopChild,
+        &fixture::FixtureHostOnly,
+        &fixture::FixtureHello,
+    ];
+    let all = super::manifests_of(&features);
+    let shared = shared_schema();
+    let desktop_keys = schema_keys(&features, super::HostKind::Desktop);
+    let host_keys = schema_keys(&features, super::HostKind::Host);
+    assert!(desktop_keys.contains(&"fixture-hello.greeting".to_string()));
+    assert!(!desktop_keys.contains(&"fixture-host-only.mode".to_string()));
+    assert!(!desktop_keys.contains(&"fixture-desktop-child.mode".to_string()));
+    assert!(host_keys.contains(&"fixture-host-only.mode".to_string()));
+    assert!(!host_keys.contains(&"fixture-hello.greeting".to_string()));
+    assert!(!host_keys.contains(&"fixture-desktop-child.mode".to_string()));
+    for (def, settings) in [
+        (
+            &fixture::FixtureHostOnly as &'static dyn Feature,
+            fixture::HOST_ONLY_SETTINGS,
+        ),
+        (
+            &fixture::FixtureDesktopChild as &'static dyn Feature,
+            fixture::DESKTOP_CHILD_SETTINGS,
+        ),
+    ] {
+        let m = def.manifest().unwrap();
+        super::check_host_flags(&m).unwrap();
+        let own = fragment_entries(&m, settings).unwrap();
+        check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys, &all).unwrap();
+    }
+}
+
 #[test]
 fn every_feature_names_its_file_kinds_in_the_manifest_and_gates_only_its_own() {
     use crate::index::kinds::Gate;

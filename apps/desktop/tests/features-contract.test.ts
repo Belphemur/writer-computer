@@ -18,6 +18,7 @@ import {
   FEATURE_SETTINGS,
   SETTINGS_SCHEMA,
   desktopFeatureSettings,
+  desktopSettingsView,
 } from "../src/lib/settings-schema";
 import type { FeatureDefinition, FeatureManifest } from "../src/lib/features/types";
 import {
@@ -112,6 +113,65 @@ describe("host and hostOnly manifest flags (SPECs/server-mode-spec.md 2.2)", () 
   it("a hostOnly fragment generates no desktop settings key", () => {
     expect(SETTINGS_SCHEMA.some((d) => d.key.startsWith("fixture-host-only."))).toBe(false);
     expect(FEATURE_SETTINGS["fixture-host-only"]).toBeUndefined();
+  });
+
+  it("desktopSettingsView drops a hostOnly fragment and a hostOnly parent's child fragment", () => {
+    const def = (key: string) => ({
+      key,
+      label: "Fixture",
+      description: "Test only",
+      category: "Fixture",
+      type: "string" as const,
+      default: "off",
+    });
+    const plain: FeatureManifest = {
+      id: "fixture-plain",
+      name: "Fixture plain",
+      version: "0.0.0",
+      description: "Test-only desktop feature. Never shipped.",
+      enabledByDefault: true,
+    };
+    const parent: FeatureManifest = {
+      id: "fixture-host-only-parent",
+      name: "Fixture host only parent",
+      version: "0.0.0",
+      description: "Test-only host-only parent. Never shipped.",
+      enabledByDefault: true,
+      host: true,
+      hostOnly: true,
+    };
+    const child: FeatureManifest = {
+      id: "fixture-desktop-child",
+      name: "Fixture desktop child",
+      version: "0.0.0",
+      description: "Test-only desktop child of a host-only parent. Never shipped.",
+      enabledByDefault: true,
+      parent: "fixture-host-only-parent",
+    };
+    const all = {
+      [plain.id]: [def("fixture-plain.one")],
+      [hostOnly.id]: [def("fixture-host-only.mode")],
+      [child.id]: [def("fixture-desktop-child.mode")],
+    };
+    const view = desktopSettingsView([def("core.one")], all, [parent, child, plain, hostOnly]);
+    const keys = view.schema.map((d) => d.key);
+    expect(keys).toContain("core.one");
+    expect(keys).toContain("fixture-plain.one");
+    expect(keys).not.toContain("fixture-host-only.mode");
+    expect(keys).not.toContain("fixture-desktop-child.mode");
+    expect(view.featureSettings[plain.id]).toEqual(all[plain.id]);
+    expect(view.featureSettings[hostOnly.id]).toBeUndefined();
+    expect(view.featureSettings[child.id]).toBeUndefined();
+  });
+
+  it("SETTINGS_SCHEMA has no key from a fragment outside DESKTOP_MANIFESTS", () => {
+    const desktopIds = new Set(DESKTOP_MANIFESTS.map((m) => m.id));
+    const excludedKeys = Object.entries(ALL_FEATURE_SETTINGS)
+      .filter(([id]) => !desktopIds.has(id))
+      .flatMap(([, defs]) => defs.map((d) => d.key));
+    for (const key of excludedKeys) {
+      expect(SETTINGS_SCHEMA.some((d) => d.key === key)).toBe(false);
+    }
   });
 
   it("desktopFeatureSettings drops a hostOnly fragment and keeps a desktop manifest's", () => {

@@ -1102,3 +1102,58 @@ fn a_failing_feature_on_a_test_host_runs_its_cleanup() {
     });
     assert!(!features.points.extended_by(POINT.id, "failing"));
 }
+
+/// A host whose `Host::features()` reports `None` or a different runtime never has the failing
+/// runtime's feature reconciled (started a second time) on that foreign runtime.
+#[test]
+fn a_host_reporting_another_runtime_never_restarts_the_failing_feature() {
+    static STARTS: AtomicUsize = AtomicUsize::new(0);
+    struct FailingStart;
+    impl Feature for FailingStart {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"failing-start","name":"Failing start"}"#
+        }
+        fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            Err("forced start error".into())
+        }
+    }
+    static FAILING_START: FailingStart = FailingStart;
+    for reported in ["fresh", "none"] {
+        STARTS.store(0, Ordering::SeqCst);
+        let features = Arc::new(Features::new(
+            Boot::none(),
+            vec![&FAILING_START],
+            HostKind::Desktop,
+        ));
+        let fresh = (reported == "fresh").then(|| {
+            Arc::new(Features::new(
+                Boot::none(),
+                vec![&FAILING_START],
+                HostKind::Desktop,
+            ))
+        });
+        let host = TestHost::new(Arc::clone(&features));
+        host.reporting_features(fresh.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_with(dir.path(), &[]);
+        install_roots(&host, &features, &settings);
+        // give any spawned cleanup thread time to act on a foreign runtime
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1, "{reported}: start once");
+        assert!(
+            !lifecycle::is_started(&features, "failing-start"),
+            "{reported}"
+        );
+        assert!(
+            features.containment.is_failed("failing-start"),
+            "{reported}"
+        );
+        if let Some(fresh) = fresh {
+            assert!(
+                !lifecycle::is_started(&fresh, "failing-start"),
+                "{reported}"
+            );
+        }
+    }
+}

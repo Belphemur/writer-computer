@@ -79,15 +79,16 @@ impl HostKind {
 /// What feature hooks may ask of the host that runs them. All methods are Tauri-free; a
 /// Tauri-free core receives this as `&dyn Host`, never an `AppHandle`. `Any` lets [`tauri_app`]
 /// downcast to `TauriHost<R>`; it is not a way for a host to hand out a Tauri handle.
-#[allow(dead_code)]
 pub trait Host: Send + Sync + Any {
     /// The app data folder (where the bundle, settings and caches live).
     fn app_data_dir(&self) -> Option<PathBuf>;
     /// The host's reported app version.
+    #[allow(dead_code)] // read by feature hooks ported to Host in the headless host phase
     fn app_version(&self) -> String;
-    /// One setting of the window `label`, read through the settings layer (None when the window
-    /// is not open or the key is unset). Feature switches are global: read them with
-    /// [`Host::global_setting`].
+    /// One setting of the window `label`, read through the settings layer: `None` when the window
+    /// is not open, has no settings layer, or the key is unknown; a known key's default is
+    /// returned when unset. Feature switches are global: read them with [`Host::global_setting`].
+    #[allow(dead_code)] // read by feature hooks ported to Host in the headless host phase
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue>;
     /// One globally-scoped setting (`scope: global`, the feature kill switches), the schema
     /// default when unset; `None` when the settings are not loaded or the key has no default.
@@ -97,6 +98,7 @@ pub trait Host: Send + Sync + Any {
     /// host reads its own settings layer.
     fn global_setting(&self, key: &str) -> Option<ConfigValue>;
     /// The workspace root of `label`, when it has one.
+    #[allow(dead_code)] // read by feature hooks ported to Host in the headless host phase
     fn workspace_root(&self, label: &str) -> Option<PathBuf>;
     /// Every open window that has a workspace root, sorted by label.
     fn open_windows(&self) -> Vec<(String, PathBuf)>;
@@ -108,9 +110,12 @@ pub trait Host: Send + Sync + Any {
     fn points(&self) -> Option<Points> {
         self.features().map(|f| f.points.clone())
     }
-    /// The composition root's feature runtime (None before the features are composed).
+    /// The composition root's feature runtime (None before the features are composed). Must be
+    /// the same runtime the lifecycle was given: a failure's scope is released on the runtime
+    /// that recorded it.
     fn features(&self) -> Option<Arc<Features>>;
     /// The host's secret store (the desktop Keychain document); None on a test host without one.
+    #[allow(dead_code)] // read by feature hooks ported to Host in the headless host phase
     fn secrets(&self) -> Option<&PluginSecrets> {
         None
     }
@@ -244,6 +249,9 @@ pub(crate) mod fake_host {
 
     struct Inner {
         features: Arc<Features>,
+        /// What [`Host::features`] reports instead of `features` when set (a non-conforming
+        /// host: a missing runtime, or a different one).
+        reported_features: Mutex<Option<Option<Arc<Features>>>>,
         data_dir: Mutex<Option<PathBuf>>,
         version: String,
         /// The global layer (schema defaults + globals), like `TauriHost`'s settings layer.
@@ -269,6 +277,7 @@ pub(crate) mod fake_host {
             Self {
                 inner: Arc::new(Inner {
                     features,
+                    reported_features: Mutex::new(None),
                     data_dir: Mutex::new(None),
                     version: "0.0.0-test".into(),
                     settings: Mutex::new(settings),
@@ -283,6 +292,11 @@ pub(crate) mod fake_host {
         pub fn with_data_dir(self, dir: PathBuf) -> Self {
             *self.inner.data_dir.lock() = Some(dir);
             self
+        }
+
+        /// Makes [`Host::features`] report `reported` instead of this host's runtime.
+        pub fn reporting_features(&self, reported: Option<Arc<Features>>) {
+            *self.inner.reported_features.lock() = Some(reported);
         }
 
         pub fn set_setting(&self, label: &str, key: &str, value: ConfigValue) {
@@ -373,7 +387,10 @@ pub(crate) mod fake_host {
         }
 
         fn features(&self) -> Option<Arc<Features>> {
-            Some(Arc::clone(&self.inner.features))
+            match self.inner.reported_features.lock().clone() {
+                Some(reported) => reported,
+                None => Some(Arc::clone(&self.inner.features)),
+            }
         }
 
         fn clone_host(&self) -> Arc<dyn Host> {

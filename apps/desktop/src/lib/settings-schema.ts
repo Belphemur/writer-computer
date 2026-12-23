@@ -21,7 +21,7 @@
 
 import schemaFile from "@shared/settings.schema.json";
 import { detectPlatform, type Platform } from "./platform";
-import { DESKTOP_MANIFESTS } from "./features/manifests";
+import { desktopManifests, FEATURE_MANIFESTS } from "./features/manifests";
 import type { FeatureManifest } from "./features/types";
 
 // ---------- Typed schema (contract) ----------
@@ -91,17 +91,36 @@ export function desktopFeatureSettings(
   return Object.fromEntries(Object.entries(all).filter(([id]) => ids.has(id)));
 }
 
-/** The settings each desktop-visible built-in feature contributes, by feature id. A `hostOnly`
- *  manifest is excluded through `DESKTOP_MANIFESTS` (the one manifest flag), so its keys never
- *  enter the desktop schema. */
-export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> =
-  desktopFeatureSettings(ALL_FEATURE_SETTINGS, DESKTOP_MANIFESTS);
+/** The desktop settings view for `manifests`: the desktop-visible manifests' fragments (through
+ *  `desktopManifests` and `desktopFeatureSettings`) and the merged schema (core entries then those
+ *  fragments). One builder for `FEATURE_SETTINGS`/`SETTINGS_SCHEMA`, so the host-only filter is
+ *  exercised on any manifest list. */
+export function desktopSettingsView(
+  core: readonly SettingDef[],
+  all: Readonly<Record<string, readonly SettingDef[]>>,
+  manifests: readonly Pick<FeatureManifest, "id" | "hostOnly" | "parent">[],
+): {
+  featureSettings: Readonly<Record<string, readonly SettingDef[]>>;
+  schema: readonly SettingDef[];
+} {
+  const featureSettings = desktopFeatureSettings(all, desktopManifests(manifests));
+  return { featureSettings, schema: [...core, ...Object.values(featureSettings).flat()] };
+}
 
-/** Core entries followed by every feature's fragment. */
-export const SETTINGS_SCHEMA: readonly SettingDef[] = [
-  ...schemaFile.settings,
-  ...Object.values(FEATURE_SETTINGS).flat(),
-];
+const DESKTOP_SETTINGS_VIEW = desktopSettingsView(
+  schemaFile.settings,
+  ALL_FEATURE_SETTINGS,
+  FEATURE_MANIFESTS,
+);
+
+/** The settings each desktop-visible built-in feature contributes, by feature id. A `hostOnly`
+ *  manifest, and a child of one, is excluded through `desktopManifests`, so its keys never enter
+ *  the desktop schema. */
+export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> =
+  DESKTOP_SETTINGS_VIEW.featureSettings;
+
+/** Core entries followed by every desktop-visible feature's fragment. */
+export const SETTINGS_SCHEMA: readonly SettingDef[] = DESKTOP_SETTINGS_VIEW.schema;
 
 /** Which layer a row writes: a `workspace` entry belongs to the vault (its own `.writer/config`,
  *  so every device on the vault agrees), every other one to the user's global config. */

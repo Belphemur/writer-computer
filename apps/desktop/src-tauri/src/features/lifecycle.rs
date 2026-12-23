@@ -311,8 +311,9 @@ pub(super) fn stop_after_failure(features: &Features, host: &dyn Host, id: &str)
     };
     if !std::ptr::eq(features, &*owned) {
         log::error!(
-            "feature {id}: host features differ from the failing runtime; releasing the host's"
+            "feature {id}: host features differ from the failing runtime; its scope cannot be released"
         );
+        return;
     }
     let host = host.clone_host();
     let id = id.to_string();

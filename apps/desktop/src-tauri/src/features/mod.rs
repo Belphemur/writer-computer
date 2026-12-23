@@ -503,6 +503,21 @@ pub fn registry() -> &'static [&'static dyn Feature] {
     REGISTRY
 }
 
+/// The features of `features` that `host_kind` runs (`HostKind::runs_feature`), in order: the
+/// one host-kind filter for readers that walk a feature list (settings fragments, `apply_settings`,
+/// guidance).
+pub fn runnable(
+    features: &[&'static dyn Feature],
+    host_kind: HostKind,
+) -> Vec<&'static dyn Feature> {
+    let all = manifests_of(features);
+    features
+        .iter()
+        .copied()
+        .filter(|f| f.manifest().is_ok_and(|m| host_kind.runs_feature(&m, &all)))
+        .collect()
+}
+
 /// The features that register Tauri command plugins, in startup order. A headless host ignores
 /// this list (it registers no Tauri command handlers).
 #[allow(unused_mut)]
@@ -1136,18 +1151,32 @@ pub fn install_roots(host: &dyn Host, features: &Arc<Features>, settings: &Setti
     }
 }
 
-/// Feeds every feature's settings-dependent core state (`Feature::apply_settings`): at startup
-/// and after every global write, under the settings lock.
+/// Feeds every desktop feature's settings-dependent core state (`Feature::apply_settings`): at
+/// startup and after every global write, under the settings lock.
 pub fn apply_settings(settings: &Settings) {
-    for f in registry() {
+    apply_settings_of(registry(), settings, HostKind::Desktop);
+}
+
+fn apply_settings_of(features: &[&'static dyn Feature], settings: &Settings, host_kind: HostKind) {
+    for f in runnable(features, host_kind) {
         f.apply_settings(settings);
     }
 }
 
 /// The joined guidance of the features that are on, for the agent's system block, the MCP
-/// `initialize` answer and the shell deny (ADR 2026-12-01).
+/// `initialize` answer and the shell deny (ADR 2026-12-01). Read for the desktop host.
 pub fn agent_guidance(data_dir: &Path, find: &guidance::Finder<'_>) -> guidance::Guidance {
-    guidance::collect(registry(), data_dir, find)
+    agent_guidance_of(registry(), data_dir, find, HostKind::Desktop)
+}
+
+fn agent_guidance_of(
+    features: &[&'static dyn Feature],
+    data_dir: &Path,
+    find: &guidance::Finder<'_>,
+    host_kind: HostKind,
+) -> guidance::Guidance {
+    let live = runnable(features, host_kind);
+    guidance::collect(&live, data_dir, find)
 }
 
 /// Feature CLI commands, for `cli::registry`.
@@ -1339,10 +1368,8 @@ pub fn settings_fragments_of(
     features: &[&'static dyn Feature],
     host_kind: HostKind,
 ) -> Vec<&'static str> {
-    let all = manifests_of(features);
-    features
-        .iter()
-        .filter(|f| f.manifest().is_ok_and(|m| host_kind.runs_feature(&m, &all)))
+    runnable(features, host_kind)
+        .into_iter()
         .filter_map(|f| f.settings_source())
         .collect()
 }
@@ -2490,6 +2517,54 @@ mod tests {
         assert!(
             cli_enabled(dir.path(), "not-a-feature"),
             "only features are gated"
+        );
+    }
+
+    #[test]
+    fn desktop_readers_skip_a_host_only_feature_and_the_host_runs_them() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static APPLIED: AtomicBool = AtomicBool::new(false);
+        struct HostOnlyProbe;
+        impl Feature for HostOnlyProbe {
+            fn manifest_source(&self) -> &'static str {
+                fixture::HOST_ONLY_MANIFEST
+            }
+            fn apply_settings(&self, _settings: &Settings) {
+                APPLIED.store(true, Ordering::SeqCst);
+            }
+            fn agent_guidance(
+                &self,
+                _data_dir: &Path,
+                _find: &guidance::Finder<'_>,
+            ) -> Option<guidance::Guidance> {
+                Some(guidance::Guidance {
+                    instructions: vec!["Use the gateway.".into()],
+                    ..guidance::Guidance::default()
+                })
+            }
+        }
+        static PROBE: HostOnlyProbe = HostOnlyProbe;
+        let list: [&'static dyn Feature; 1] = [&PROBE];
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_with(dir.path(), &[]);
+        let find = |_: &str| None;
+
+        APPLIED.store(false, Ordering::SeqCst);
+        apply_settings_of(&list, &settings, HostKind::Desktop);
+        assert!(
+            !APPLIED.load(Ordering::SeqCst),
+            "the desktop skips a hostOnly feature"
+        );
+        assert!(agent_guidance_of(&list, dir.path(), &find, HostKind::Desktop).is_empty());
+
+        apply_settings_of(&list, &settings, HostKind::Host);
+        assert!(
+            APPLIED.load(Ordering::SeqCst),
+            "the host runs its apply_settings"
+        );
+        assert_eq!(
+            agent_guidance_of(&list, dir.path(), &find, HostKind::Host).instructions,
+            ["Use the gateway."]
         );
     }
 }
