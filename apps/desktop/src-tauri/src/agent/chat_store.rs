@@ -595,6 +595,18 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// `YYYY-MM-DD HH:mm` (UTC) of an epoch-millisecond timestamp (a message header time).
+pub(crate) fn header_time(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
 /// `YYYY-MM-DD-HHmm` (UTC) of an epoch-millisecond timestamp.
 fn file_stamp(ms: i64) -> String {
     let secs = ms.div_euclid(1000);

@@ -1,0 +1,368 @@
+use super::*;
+use crate::agent::chat_store::{self, HandoffComment, HandoffSource};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_CHAT_ID: &str = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatFacts {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    project_path: Option<String>,
+    #[serde(default)]
+    backend_id: String,
+    #[serde(default)]
+    session: Option<SessionFixture>,
+    #[serde(default)]
+    resume_session_id: Option<String>,
+    #[serde(default)]
+    reported_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionFixture {
+    session_id: String,
+    #[serde(default)]
+    cli_version: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentLineInput {
+    message_id: String,
+    text: String,
+    #[serde(default)]
+    context: Vec<ContextRef>,
+    ts: i64,
+    #[serde(default)]
+    record: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventItem {
+    ts: i64,
+    event: AgentEvent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum Step {
+    SessionStarted {
+        info: ChatSessionInfo,
+    },
+    MarkDelivered {
+        message_id: String,
+    },
+    UnrecordSend {
+        message_id: String,
+    },
+    Steer {
+        message_id: String,
+        text: String,
+        #[serde(default)]
+        context: Vec<ContextRef>,
+        ts: i64,
+    },
+    TurnFinished {
+        ts: i64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    DropLastExchange,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnerFact {
+    device: String,
+    epoch: u32,
+}
+
+fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Fixture {
+    #[serde(default)]
+    initial: Option<ChatNoteDoc>,
+    chat: ChatFacts,
+    #[serde(default, deserialize_with = "double_option")]
+    chosen_model: Option<Option<String>>,
+    #[serde(default)]
+    sent_lines: Vec<SentLineInput>,
+    #[serde(default)]
+    events: Vec<EventItem>,
+    #[serde(default)]
+    steps: Vec<Step>,
+    now: i64,
+    #[serde(default)]
+    owner: Option<OwnerFact>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    max_bytes: Option<usize>,
+}
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes/event-sequences")
+}
+
+fn run(input: &Fixture) -> BuiltNote {
+    let chat_id = input
+        .initial
+        .as_ref()
+        .map(|d| d.meta.chat_id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| DEFAULT_CHAT_ID.to_string());
+    let mut lines: HashMap<String, SentLine> = HashMap::new();
+    for l in &input.sent_lines {
+        lines.insert(
+            l.message_id.clone(),
+            SentLine {
+                text: l.text.clone(),
+                context: l.context.clone(),
+            },
+        );
+    }
+    let lookup = |id: &str| lines.get(id).cloned();
+    let mut note = match &input.initial {
+        Some(doc) => note_state_from_doc(doc.clone()),
+        None => new_note_state(
+            &chat_id,
+            input.chat.project_path.as_deref(),
+            input.now,
+            &input.chat.backend_id,
+        ),
+    };
+    for l in &input.sent_lines {
+        if l.record == Some(false) {
+            continue;
+        }
+        note = record_send(
+            note,
+            &SentMessage {
+                message_id: l.message_id.clone(),
+                text: l.text.clone(),
+                context: l.context.clone(),
+                ts: l.ts,
+            },
+        );
+    }
+    for item in &input.events {
+        note = record_events(
+            note,
+            std::slice::from_ref(&item.event),
+            item.ts,
+            Some(&lookup),
+        )
+        .note;
+    }
+    for step in &input.steps {
+        note = match step {
+            Step::SessionStarted { info } => apply_session_started(note, info),
+            Step::MarkDelivered { message_id } => mark_delivered(note, message_id),
+            Step::UnrecordSend { message_id } => unrecord_send(note, message_id),
+            Step::Steer {
+                message_id,
+                text,
+                context,
+                ts,
+            } => record_steer(
+                note,
+                &SentMessage {
+                    message_id: message_id.clone(),
+                    text: text.clone(),
+                    context: context.clone(),
+                    ts: *ts,
+                },
+            ),
+            Step::TurnFinished { ts, reason } => {
+                let ev = AgentEvent::TurnFinished {
+                    reason: reason
+                        .as_deref()
+                        .and_then(|r| serde_json::from_value(Value::String(r.to_string())).ok())
+                        .unwrap_or(TurnFinishReason::Completed),
+                    duration_ms: 0,
+                    api_duration_ms: None,
+                    num_turns: None,
+                    is_error: false,
+                    result: None,
+                    session_id: None,
+                    errors: vec![],
+                };
+                record_events(note, &[ev], *ts, Some(&lookup)).note
+            }
+            Step::DropLastExchange => drop_last_exchange(note),
+        };
+    }
+    if let Some(owner) = &input.owner {
+        note.meta.owner = Some(owner.device.clone());
+        note.meta.owner_epoch = Some(owner.epoch);
+        note.meta.owner_at = Some(input.now);
+    }
+    let chat = BuildChat {
+        title: input.chat.title.clone(),
+        project_path: input.chat.project_path.clone(),
+        backend_id: Some(input.chat.backend_id.clone()),
+        session: input.chat.session.as_ref().map(|s| SessionFacts {
+            session_id: s.session_id.clone(),
+            cli_version: s.cli_version.clone(),
+            model: s.model.clone(),
+        }),
+        resume_session_id: input.chat.resume_session_id.clone(),
+        reported_model: input.chat.reported_model.clone(),
+    };
+    build_note(&chat, &note, input.now, input.chosen_model.clone())
+}
+
+#[test]
+fn event_sequence_goldens_match_the_shared_fixtures() {
+    let dir = fixture_dir();
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.ends_with(".json") && !n.ends_with(".parsed.json")).then_some(n)
+        })
+        .collect();
+    names.sort();
+    assert!(
+        !names.is_empty(),
+        "no event-sequence fixtures in {}",
+        dir.display()
+    );
+    for name in names {
+        let stem = name.trim_end_matches(".json");
+        let input: Fixture = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let built = run(&input);
+        let md_path = dir.join(format!("{stem}.md"));
+        if !md_path.is_file() {
+            panic!(
+                "{stem}.md is missing: run the TS test with WRITER_UPDATE_GOLDEN=1 (TS is the one golden generator)"
+            );
+        }
+        let expected_md = std::fs::read_to_string(&md_path).unwrap();
+        assert_eq!(built.markdown, expected_md, "{stem}: note bytes");
+        let golden: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!("{stem}.parsed.json"))).unwrap(),
+        )
+        .unwrap();
+        let (meta, body) = chat_store::parse_note(&built.markdown).unwrap();
+        assert_eq!(
+            serde_json::to_value(&meta).unwrap(),
+            golden["meta"],
+            "{stem}: meta"
+        );
+        assert_eq!(
+            serde_json::to_value(&body.turns).unwrap(),
+            golden["turns"],
+            "{stem}: turns"
+        );
+        assert_eq!(
+            body.trimmed as u64,
+            golden["trimmed"].as_u64().unwrap(),
+            "{stem}: trimmed"
+        );
+    }
+}
+
+fn handoff() -> HandoffComment {
+    HandoffComment {
+        from: "dev-a".into(),
+        from_name: Some("Studio Mac".into()),
+        to: "dev-b".into(),
+        epoch: 2,
+        at: 10,
+        source: HandoffSource::Agent,
+        reason: None,
+        summary: "Goal: carry on.".into(),
+    }
+}
+
+#[test]
+fn apply_session_started_clears_handoff_once_and_keeps_a_missing_model() {
+    let mut note = new_note_state(DEFAULT_CHAT_ID, None, 0, "claude");
+    note.meta.model = Some("old-model".into());
+    note.handoff = Some(handoff());
+    let info = ChatSessionInfo {
+        chat_id: DEFAULT_CHAT_ID.into(),
+        session_id: "ses-new".into(),
+        cli_version: Some("2.1.346".into()),
+        model: Some("claude-sonnet-5-5".into()),
+        project_path: None,
+    };
+    let once = apply_session_started(note, &info);
+    assert!(once.handoff.is_none());
+    assert_eq!(once.meta.session_id.as_deref(), Some("ses-new"));
+    assert_eq!(once.meta.cli_version.as_deref(), Some("2.1.346"));
+    assert_eq!(once.meta.model.as_deref(), Some("claude-sonnet-5-5"));
+    let twice = apply_session_started(once.clone(), &info);
+    assert_eq!(twice.meta, once.meta);
+    assert!(twice.handoff.is_none());
+    // a missing model leaves the meta's model
+    let kept = apply_session_started(
+        once.clone(),
+        &ChatSessionInfo {
+            model: None,
+            ..info.clone()
+        },
+    );
+    assert_eq!(kept.meta.model.as_deref(), Some("claude-sonnet-5-5"));
+    // a note with no model yet keeps none
+    let fresh = new_note_state(DEFAULT_CHAT_ID, None, 0, "claude");
+    let no_model = apply_session_started(
+        fresh,
+        &ChatSessionInfo {
+            model: None,
+            ..info
+        },
+    );
+    assert_eq!(no_model.meta.model, None);
+}
+
+#[test]
+fn parse_note_round_trips_a_golden_handoff_note() {
+    let dir = fixture_dir();
+    let md = std::fs::read_to_string(dir.join("handoff-kept.md")).unwrap();
+    let state = parse_note(&md).unwrap();
+    let parsed = state.handoff.as_ref().expect("handoff comment");
+    assert_eq!(parsed.from, "dev-a");
+    assert_eq!(parsed.from_name.as_deref(), Some("Studio Mac"));
+    assert_eq!(parsed.to, "dev-b");
+    assert_eq!(parsed.epoch, 2);
+    assert_eq!(parsed.reason.as_deref(), Some("provider"));
+    assert_eq!(parsed.summary, "Goal: carry on. --> <tag>");
+    assert_eq!(state.meta.owner.as_deref(), Some("dev-b"));
+    assert_eq!(state.meta.owner_epoch, Some(2));
+    assert_eq!(state.messages.len(), 2);
+    let again = serialize_note(&ChatNoteDoc {
+        meta: state.meta.clone(),
+        messages: state.messages.clone(),
+        trimmed: state.trimmed,
+        session_changes: state.session_changes.as_ref().map(session_changes_files),
+        extra_frontmatter: state.extra_frontmatter.clone(),
+        handoff: state.handoff.clone(),
+    });
+    assert_eq!(again, md);
+}

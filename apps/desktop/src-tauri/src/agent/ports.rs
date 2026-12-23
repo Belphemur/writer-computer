@@ -20,6 +20,7 @@ use super::tool_route::Route;
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -85,12 +86,16 @@ pub struct SpawnContext<'a> {
 }
 
 /// Facts about a chat's CLI session, reported to the chat store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatSessionInfo {
     pub chat_id: String,
     pub session_id: String,
+    #[serde(default)]
     pub cli_version: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
     pub project_path: Option<String>,
 }
 
