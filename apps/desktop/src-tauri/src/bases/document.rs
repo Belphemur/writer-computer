@@ -16,6 +16,7 @@
 //! part of the model; callers that must keep them (the editor) patch text and
 //! only re-serialize on an explicit config change.
 
+use crate::index::frontmatter::strip_bom;
 use crate::index::yaml::{self, YNode};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::Value as Json;
@@ -688,6 +689,8 @@ impl Document {
     }
 
     pub fn parse(src: &str) -> Result<Document, DocumentError> {
+        // a byte order mark is no part of the first key
+        let src = strip_bom(src);
         let docs = YamlLoader::load_from_str(src).map_err(|e| DocumentError::Yaml {
             message: e.info().to_string(),
             line: e.marker().line(),

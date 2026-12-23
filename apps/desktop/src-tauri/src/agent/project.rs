@@ -737,11 +737,12 @@ fn list_within(
 // -------------------------------------------------------------------------------------------
 // Writing
 
-/// Write `content` to `abs` only if nothing is there (`vault_ops::create_bytes`), a new note of the
-/// vault stamped as a creation (`vault_ops::new_note_text`). Returns whether the file was created.
+/// Write `content` to `abs`, inside the vault, only if nothing is there (`vault_ops::create_note`).
+/// Returns whether the file was created.
 fn create_new_file(root: &Path, abs: &Path, content: &str) -> Res<bool> {
-    let content = vault_ops::new_note_text(root, abs, content);
-    Ok(vault_ops::create_bytes(abs, content.as_bytes())?)
+    let rel = crate::vault_events::rel_of(root, abs)
+        .ok_or_else(|| ProjectError::Invalid("the project is outside the vault".into()))?;
+    Ok(vault_ops::create_note(root, &rel, abs, content)?)
 }
 
 /// The `AGENTS.md` written when the user gave no instructions.

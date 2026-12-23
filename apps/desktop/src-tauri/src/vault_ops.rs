@@ -591,6 +591,16 @@ pub fn write_note(
     write_note_with(root, rel, text, origin, stamping.as_ref())
 }
 
+/// [`write_note`] with [`Origin::Edit`] for a note that must not exist: `rel` says which note it is
+/// (what is stamped), `dest` is where it goes (its folder is made when missing). Stamped as the same
+/// write would, under the same lock, and committed by [`create_bytes`]: `false` when something is
+/// there, also when it appeared since the caller looked, and that file stays.
+pub fn create_note(root: &Path, rel: &str, dest: &Path, text: &str) -> Result<bool, VaultOpError> {
+    let _held = hold_note_writes(root);
+    let stamped = stamping_for(root, rel).and_then(|s| stamped_text(root, rel, dest, text, &s));
+    create_bytes(dest, stamped.as_deref().unwrap_or(text).as_bytes())
+}
+
 /// [`write_note`] with the clock and zone given (`None`: the vault does not keep the keys), so a
 /// test or a caller that writes several notes reads the system once.
 pub fn write_note_with(
@@ -833,8 +843,8 @@ pub fn write_bytes_mechanical(
     written
 }
 
-/// What a new note at `abs` is created with by a caller that creates it exclusively (it never
-/// overwrites, so it cannot go through [`write_note`]): `text` stamped as a creation when the vault
+/// What a new note at `abs` is created with by a caller that creates the file itself (the app's
+/// `create_file`; any other goes through [`create_note`]): `text` stamped as a creation when the vault
 /// keeps the two keys and the note is eligible, else `text`.
 pub fn new_note_text(root: &Path, abs: &Path, text: &str) -> String {
     match stamping_at(root, abs) {
@@ -2043,6 +2053,21 @@ mod tests {
         assert_eq!(new_note_text(&r, &r.join("a/new.md"), "# T\n"), "# T\n");
     }
 
+    #[test]
+    fn create_note_stamps_as_an_edit_does_and_leaves_what_is_there() {
+        let (_d, r) = root();
+        put(&r, ".writer/config", "workspace.note-timestamps = true\n");
+        let create = |rel: &str| create_note(&r, rel, &r.join(rel), "# T\n").unwrap();
+        let read = |rel: &str| std::fs::read_to_string(r.join(rel)).unwrap();
+        assert!(create("made/new.md"));
+        let first = read("made/new.md");
+        assert!(first.starts_with("---\ncreated_at: 20") && first.ends_with("---\n# T\n"));
+        assert!(!create("made/new.md"), "a note is there");
+        assert_eq!(read("made/new.md"), first);
+        assert!(create("made/new.txt"));
+        assert_eq!(read("made/new.txt"), "# T\n", "not a note: as given");
+    }
+
     // ---- Writer's background stamps (phase 4) -------------------------------------------------
 
     fn keep(r: &Path) {
@@ -2456,10 +2481,6 @@ mod tests {
             ("commands/workspace.rs", (2, "app data: window and workspace state")),
             ("managed_skills/user_dir.rs", (1, "the session bundle's plugin manifest")),
             ("git/ignore.rs", (4, "`.gitignore`, never a note")),
-            (
-                "agent/project.rs",
-                (1, "an exclusive create, stamped through `new_note_text`"),
-            ),
             (
                 "cli/mod.rs",
                 (1, "`write_back`: a chart or a drawing, not eligible"),

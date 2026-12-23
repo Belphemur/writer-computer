@@ -38,6 +38,7 @@ pub struct Pointer {
 }
 
 /// One kind of source.
+#[derive(Debug)]
 pub struct SourceKind {
     /// What `chart:read` and `chart:data` call it.
     pub id: &'static str,

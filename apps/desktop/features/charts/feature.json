@@ -7,9 +7,10 @@
   "activation": ["onFileKind:chart"],
   "memory": {
     "level": "low",
-    "note": "Nothing runs in the background. The writer chart commands are read at launch; a chart's data is read when a command asks for it."
+    "note": "Nothing runs in the background. The writer chart commands are read at launch; a chart's data is read when a command or a view asks for it."
   },
   "rust": {
+    "commands": ["chart_table"],
     "cliCommands": ["chart:create", "chart:update", "chart:read", "chart:data"],
     "fileKinds": ["chart"]
   }

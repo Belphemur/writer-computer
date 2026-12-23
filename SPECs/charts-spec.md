@@ -2,7 +2,7 @@
 
 Decision: [ADR 2026-12-21, chart data in `.chart` files, rendered with ECharts, fed by a base view or a note's table](../docs/decisions/2026-12-21-chart-data-in-chart-files-rendered-with-echarts-fed-by-a-base-view-or-a-note-table.md). Feature folder `apps/desktop/features/charts/`, kill switch `features.charts.enabled` (on by default). Model: [`excalidraw-spec.md`](excalidraw-spec.md). Frame and scroll rules: `docs/design.md`. Clicks: [`link-activation-spec.md`](link-activation-spec.md).
 
-Status: specified 2026-12-21; phase 1 built 2026-12-21; phase 2 built 2026-12-23 (Rust only: the file model, the sources, the table model, the commands, the file kind and its link rewrite; see "Phase 2 as built"). Four phases, one at a time; each phase updates this file with what it built and its "Not verified" list.
+Status: specified 2026-12-21; phase 1 built 2026-12-21; phase 2 built 2026-12-23 (Rust only: the file model, the sources, the table model, the commands, the file kind and its link rewrite; see "Phase 2 as built"); phase 3a, the view's data command, built 2026-12-23 (see "Phase 3a as built"); 3b, the view itself, waits for the `echarts` package. Four phases, one at a time; each phase updates this file with what it built and its "Not verified" list.
 
 ## What it does
 
@@ -68,7 +68,7 @@ CSV files, JSON files, values written in the chart file, search results. The reg
 
 ## Phase 2 as built
 
-Built 2026-12-21 to 2026-12-23. The Rust half of the feature `charts` (`apps/desktop/features/charts/`, kill switch `features.charts.enabled`, on by default), all Tauri-free; no Tauri command, event or hook yet (no plugin, no capability file).
+Built 2026-12-21 to 2026-12-23. The Rust half of the feature `charts` (`apps/desktop/features/charts/`, kill switch `features.charts.enabled`, on by default), all Tauri-free. Its Tauri command came with phase 3a (below).
 
 | File                                      | What it is                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -103,9 +103,18 @@ Built 2026-12-21 to 2026-12-23. The Rust half of the feature `charts` (`apps/des
 - `chart:read` prints the file as JSON (unknown keys included, problems allowed); `format=json` is `{path, spec, source: {link, kind, path}}` (`kind` `base` or `table`, `path` null when it does not resolve).
 - `chart:data` prints the summary, the source, the typed columns, the drawn table (`raw`: the source's rows) and the warnings; `format=json` is `{path, type, source, columns, raw, header, rows, total, warnings}` plus `x` and `series` when not `raw`; `limit=` caps the rows printed (`total` stays).
 
-### Not built in phase 2 (phase 3)
+## Phase 3a as built
 
-- The `chart_table` Tauri command the web will call (the ADR's phase 2 list): it needs the plugin, the capability file, the bindings and `web/ipc.ts`, so it lands with the view. `series::chart_data` is the function it will wrap.
+Built 2026-12-23: what the view will ask for, without a renderer. `plugin:charts|chart_table`, called from the web through `chartTable(path)` (`web/ipc.ts`, over the generated `web/bindings.ts`). No page kind, component or embed yet, and no `web/index.ts`.
+
+- **One road.** `rust/pipeline.rs` (`load`, `validate`) goes from the file to what it draws, for `chart:create`, `update`, `data` and for `rust/commands.rs`, so the view draws the table `chart:data` prints. `chart_table` takes the chart's vault-relative path, confined (`vault_ops::confine`), and reads the saved file.
+- **The answer** (`rust/wire.rs`, `ChartTable`), told apart by `state`:
+  - `ready`: `look` (`type`, `stack`, `title`, `xLabel`, `yLabel`, `legend`: the web never reads the file), `source` (`link`, `kind` `base` or `table`, `path`), `columns` (the source's, `{name, type}`), `x` (`{name, type}`), `series` (`{name, field, group, aggregate, type, axis}`), `rows` (`{x, values}`, one value or `null` per series, in their order) and `warnings`. A date is its ISO text on the local clock (`2026-01-31`, `2026-01-31T10:00:00`); `x.type` tells it from text. `source`, `columns`, `x` and `series` are the ones of `chart:data format=json`, from the same types.
+  - `problems`: `[{key, message}]`, every one. A file that does not read (not YAML, empty, binary, over 20 MiB) is one problem with the key `file` (decided in auto mode, review).
+- The call itself fails only when it is about no chart: no vault, an index still being built, a path outside the vault or that is no `.chart`, no such file.
+- **Warnings** are those that bear on the chart, as `chart:create` prints them: about the columns it names and the source as a whole (decided in auto mode, review). `chart:data format=json` gives every one.
+- **Bounds.** At most 50 series (`series::MAX_SERIES`) and **10,000 rows** (`series::MAX_ROWS`, the points of the x axis, counted after grouping, aggregation and `limit`), so at most 500,000 values cross. More rows is a problem on `limit` that offers a `limit` or an aggregate, in the commands too, never a silent cut: a chart of the first rows only would read as the whole (decided in auto mode, review).
+- **Off or failed**, the command answers "Feature unavailable", as every feature command does.
 
 ## Block ids on tables (core, phase 1)
 
@@ -192,14 +201,16 @@ Each rule has a test that fails when it is broken.
 - **One reader of a note's table**: Rust reads it for the app and the CLI; the web never parses a note for a chart. The Rust and TypeScript table readers share vectors.
 - **One renderer**: the tab, the embed, the full screen and the image are the same component and the same translation from the spec to ECharts.
 - **One owner of the spec's keys**: the Rust model; the help, the skill and the web's types come from it.
-- **Boundaries**: `charts` imports no other feature; ECharts is imported only in `features/charts/web/`; no `tauri` types outside the feature's `mod.rs` and `ipc.rs`; the startup graph never reaches ECharts.
+- **Boundaries**: `charts` imports no other feature; ECharts is imported only in `features/charts/web/`; no `tauri` types outside the feature's `mod.rs`, `commands.rs`, `bindings.rs` and (phase 4) `ipc.rs` (decided in auto mode, review: the layout of the other features); the startup graph never reaches ECharts.
 - **Off must degrade**: switched off, core still opens the file as text and embeds are links.
 
 ## Phases
 
 1. Core groundwork: block ids on tables in the index and their resolution, the Rust table reader with shared vectors, revealing a `#^id` table, the table editor keeping the `^id` line.
 2. The format and the data: the file model and validation, the source registry and table model, `chart:create|update|read|data` and `check`, the file kind with its links and link rewrite.
-3. The view and the embed: an ECharts spike first (renderer choice, chunk size, recolouring on a theme switch, zoom), then the tab, the embed and the full screen.
+3. The view and the embed: an ECharts spike first (renderer choice, chunk size, recolouring on a theme switch, zoom), then the tab, the embed and the full screen. Split in two (decided in auto mode, review):
+   - 3a, built: the data command `chart_table`, its wire shape and the typed web client.
+   - 3b, waits for the `echarts` package to be installed: the spike, the tab, the embed and the full screen.
 4. Images and the skill: `chart:preview`, `chart:export`, the previews helper moved to core, the `writer-charts` skill, "New chart".
 
 ## Not verified
@@ -218,3 +229,8 @@ Phase 2:
 - Nothing in a real window: there is no view yet. The `.chart` files are listed in the sidebar and search while the feature is on, with no page to open them (phase 3).
 - A chart's link in the graph view (the index edge is tested through `backlinks`, the graph is not driven).
 - A base above 5,000 rows: `chart:data` over a synthetic one with 5,000 notes, each its own `x` value, took 0.7 s with a debug build and a warm index (2026-12-23), against 0.6 s for `writer files` on the same vault.
+
+Phase 3a:
+
+- `chart_table` in a running app: its answer is tested on a synthetic vault and the command through Tauri's mock runtime (permissions, no vault, off, failed), not over a real window's index.
+- How long 10,000 rows of 50 series take to cross to the web and to draw; the ECharts spike (3b) measures it and may lower `MAX_ROWS`.

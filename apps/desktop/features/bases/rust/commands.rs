@@ -8,17 +8,15 @@
 //! edits the open document, and the CLI calls `vault_ops` directly). The one write path,
 //! `vault_ops::set_property_file`, stays in core.
 
-use crate::bases::context::SystemClock;
 use crate::bases::document::Document;
 use crate::bases::functions::{function_infos, FunctionInfo};
 use crate::bases::query::BaseQueryResult;
 use crate::commands::blocking;
-use crate::commands::index::{app_err, ensure_ready, window_index};
+use crate::commands::index::{app_err, ensure_ready, system_clock, window_index};
 use crate::error::AppError;
 use crate::index::bases_source::{eval_expression, run_base_view};
 use crate::index::patch::{self, ValueType};
 use crate::index::{FileFilter, Index};
-use crate::local_time::Zone;
 use crate::vault_ops::{self, Confined, VaultOpError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -138,14 +136,6 @@ pub async fn base_functions() -> Result<Vec<FunctionInfo>, AppError> {
 fn parse_text(text: &str) -> BaseParsed {
     let (document, error) = parse_document(text);
     BaseParsed { document, error }
-}
-
-/// The wall clock in the operating system's time zone, read in Rust (never sent by the webview);
-/// an error when the system cannot tell it.
-fn system_clock() -> Result<SystemClock, AppError> {
-    Zone::system()
-        .map(|zone| SystemClock { zone })
-        .map_err(|e| AppError::Io(e.to_string()))
 }
 
 /// Shared by `base_query` and `base_query_text`.

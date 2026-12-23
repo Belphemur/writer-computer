@@ -10,12 +10,13 @@ use crate::bases::value::{cmp_str, format_number, DateValue, Value};
 use crate::local_time::Zone;
 use serde_json::{json, Value as Json};
 
-/// A word of the file and its enum: `parse` and `name` from one table, `WORDS` for the messages.
+/// A word of the file and its enum: `parse`, `name` and the word on the wire from one table, `words`
+/// for the messages.
 macro_rules! words {
     ($(#[$m:meta])* $name:ident { $($variant:ident $word:literal),+ $(,)? }) => {
         $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, specta::Type)]
+        pub enum $name { $(#[serde(rename = $word)] $variant),+ }
 
         impl $name {
             pub const ALL: &'static [($name, &'static str)] = &[$(($name::$variant, $word)),+];
@@ -24,6 +25,7 @@ macro_rules! words {
                 Self::ALL.iter().find(|(_, w)| *w == word).map(|(v, _)| *v)
             }
 
+            #[allow(dead_code)] // no message names an axis
             pub fn name(self) -> &'static str {
                 Self::ALL.iter().find(|(v, _)| *v == self).map(|(_, w)| *w).unwrap_or_default()
             }
@@ -171,9 +173,10 @@ pub struct Warning {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
 pub struct Column {
     pub name: String,
+    #[serde(rename = "type")]
     pub ty: ColumnType,
 }
 

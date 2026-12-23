@@ -115,6 +115,13 @@ fn spec(json: &str) -> String {
     format!("spec={json}")
 }
 
+fn clock() -> crate::bases::context::FixedClock {
+    crate::bases::context::FixedClock::at_in(
+        "2026-12-21T10:00:00",
+        crate::local_time::Zone::Fixed(0),
+    )
+}
+
 // ---------- the manifest and the model ----------
 
 #[test]
@@ -383,10 +390,7 @@ fn a_base_is_found_by_name_or_path_in_an_index_built_with_bases_off() {
                 .unwrap();
             assert_eq!(kind, "", "{base} is listed as no kind: bases was off");
         }
-        let clock = crate::bases::context::FixedClock::at_in(
-            "2026-12-21T10:00:00",
-            crate::local_time::Zone::Fixed(0),
-        );
+        let clock = clock();
         let root = v.vault.path().canonicalize().unwrap();
         let env = source::SourceEnv {
             root: &root,
@@ -417,10 +421,7 @@ fn a_base_view_is_read_with_the_bases_feature_off() {
     with_policy_for_test(policy.clone(), || {
         let index = std::sync::Arc::new(v.index_under(policy, false));
         let file = chart_file::ChartFile::parse(&v.read("Charts/Hours.chart")).unwrap();
-        let clock = crate::bases::context::FixedClock::at_in(
-            "2026-12-21T10:00:00",
-            crate::local_time::Zone::Fixed(0),
-        );
+        let clock = clock();
         let root = v.vault.path().canonicalize().unwrap();
         let env = source::SourceEnv {
             root: &root,
@@ -624,13 +625,7 @@ fn switched_off_every_command_says_so_and_writes_nothing() {
 /// before it commits its write.
 fn run_while_saving(v: &Vault, rel: &str, text: &'static str, line: &[&str]) -> Outcome {
     let path = v.vault.path().canonicalize().unwrap().join(rel);
-    crate::commands::fs::before_rename_hook(Some(Box::new(move |target| {
-        if target == path {
-            std::fs::write(target, text).unwrap();
-        }
-    })));
-    let out = v.run(line);
-    crate::commands::fs::before_rename_hook(None);
+    let out = crate::cli::testkit::while_another_program_saves(path, text, || v.run(line));
     let left = std::fs::read_dir(v.vault.path()).unwrap();
     assert!(
         !left
@@ -1097,4 +1092,233 @@ fn a_moved_chart_keeps_reading_its_source() {
     assert_eq!(v.read("Deep/Down/T.chart"), before);
     let out = v.ok(&["chart:data", "path=Deep/Down/T"]);
     assert!(out.contains("3 points"), "{out}");
+}
+
+// ---------- chart_table, what the view asks ----------
+
+/// `chart_table`'s answer for `path`, as it crosses to the web.
+fn asked(v: &Vault, path: &str) -> Result<Value, String> {
+    let index = std::sync::Arc::new(v.index());
+    commands::table_of(&index, &clock(), path)
+        .map(|t| serde_json::to_value(t).unwrap())
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn chart_table_answers_the_drawn_table_the_look_and_the_warnings() {
+    let v = Vault::new();
+    let chart = json!({
+        "type": "line", "source": "[[Budget#^sales-q3]]", "x": "month", "stack": true,
+        "title": "Costs", "columns": {"cost": "number"}, "yLabel": "USD", "legend": false,
+        "y": [{"field": "Revenue"}, {"field": "cost", "label": "Cost", "type": "bar", "axis": "right"}],
+    });
+    v.ok(&["chart:create", "path=R", &spec(&chart.to_string())]);
+    assert_eq!(
+        asked(&v, "R.chart").unwrap(),
+        json!({
+            "state": "ready",
+            "look": {
+                "type": "line", "stack": true, "title": "Costs",
+                "xLabel": null, "yLabel": "USD", "legend": false,
+            },
+            "source": {"link": "[[Budget#^sales-q3]]", "kind": "table", "path": "Budget.md"},
+            "columns": [
+                {"name": "month", "type": "date"}, {"name": "unit_price", "type": "number"},
+                {"name": "Revenue", "type": "number"}, {"name": "cost", "type": "number"},
+            ],
+            "x": {"name": "month", "type": "date"},
+            "series": [
+                {
+                    "name": "Revenue", "field": "Revenue", "group": null, "aggregate": null,
+                    "type": "line", "axis": "left",
+                },
+                {
+                    "name": "Cost", "field": "cost", "group": null, "aggregate": null,
+                    "type": "bar", "axis": "right",
+                },
+            ],
+            "rows": [
+                {"x": "2026-01-01", "values": [1200.0, 400.0]},
+                {"x": "2026-02-01", "values": [900.0, null]},
+                {"x": "2026-03-01", "values": [1500.0, 500.0]},
+            ],
+            "warnings": ["row 2, cost: \"n/a\" is not a number; left out"],
+        })
+    );
+}
+
+#[test]
+fn chart_table_and_chart_data_print_the_same_table() {
+    let v = Vault::new();
+    v.ok(&["chart:create", "path=T", &spec(OVER_TABLE)]);
+    v.ok(&["chart:create", "path=B", &spec(OVER_BASE)]);
+    for (chart, kind) in [("T.chart", "table"), ("B.chart", "base")] {
+        let told = asked(&v, chart).unwrap();
+        let printed = v.json(&["chart:data", &format!("path={chart}"), "format=json"]);
+        assert_eq!(told["source"]["kind"], kind);
+        for key in ["source", "columns", "x", "series"] {
+            assert_eq!(told[key], printed[key], "{chart}: {key}");
+        }
+        let rows: Vec<Value> = told["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let mut row = vec![r["x"].clone()];
+                // a wire value is a plain float (`2.0`), a printed one is written as its text (`2`)
+                row.extend(
+                    r["values"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|n| n.as_f64().map_or(Value::Null, table::number_json)),
+                );
+                Value::Array(row)
+            })
+            .collect();
+        assert!(!rows.is_empty(), "{chart}");
+        assert_eq!(Value::Array(rows), printed["rows"], "{chart}");
+    }
+}
+
+#[test]
+fn chart_table_lists_every_problem_and_a_file_that_does_not_read_is_one() {
+    let v = Vault::new();
+    v.write(
+        "Bad.chart",
+        "type: donut\nsource: \"[[Budget#^sales-q3]]\"\nx: when\ny:\n  - field: Revenue\n",
+    );
+    v.write("Broken.chart", "type: [bar\n");
+    v.write("Empty.chart", "");
+    v.write(
+        "Gone.chart",
+        "type: bar\nsource: \"[[Budget#^nope]]\"\nx: a\ny:\n  - field: b\n",
+    );
+    let keys = |path: &str| -> Vec<String> {
+        let told = asked(&v, path).unwrap();
+        assert_eq!(told["state"], "problems", "{path}: {told}");
+        let list = told["problems"].as_array().unwrap();
+        assert!(list
+            .iter()
+            .all(|p| !p["message"].as_str().unwrap().is_empty()));
+        list.iter()
+            .map(|p| p["key"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(keys("Bad.chart"), ["type", "x"]);
+    assert_eq!(keys("Broken.chart"), ["file"]);
+    assert_eq!(keys("Empty.chart"), ["file"]);
+    assert_eq!(keys("Gone.chart"), ["source"]);
+}
+
+#[test]
+fn chart_table_refuses_what_is_no_chart_of_the_vault() {
+    let v = Vault::new();
+    for (path, said) in [
+        ("Budget.md", "is not a .chart file"),
+        ("None.chart", "Not found: None.chart"),
+        ("../R.chart", "Invalid path"),
+        (".obsidian/R.chart", "Invalid path"),
+    ] {
+        let err = asked(&v, path).unwrap_err();
+        assert!(err.contains(said), "{path}: {err}");
+    }
+}
+
+#[test]
+fn a_chart_draws_at_most_max_rows_counted_after_its_limit() {
+    let v = Vault::new();
+    let table = |rows: usize| {
+        let body: String = (0..rows)
+            .map(|i| format!("| {} | {i} |\n", i % 7))
+            .collect();
+        format!("| a | n |\n| --- | --- |\n{body}\n^big\n")
+    };
+    let chart = "type: line\nsource: \"[[Big#^big]]\"\nx: a\ny:\n  - field: n\n";
+    v.write("R.chart", chart);
+    v.write("Limited.chart", &format!("{chart}limit: 10\n"));
+    v.write("Combined.chart", &format!("{chart}    aggregate: sum\n"));
+    v.write("Big.md", &table(series::MAX_ROWS));
+    let rows = |path: &str| asked(&v, path).unwrap()["rows"].as_array().unwrap().len();
+    assert_eq!(rows("R.chart"), series::MAX_ROWS);
+    v.write("Big.md", &table(series::MAX_ROWS + 1));
+    let told = asked(&v, "R.chart").unwrap();
+    assert_eq!(told["problems"][0]["key"], "limit", "{told}");
+    let said = "the chart has 10001 points; a chart draws at most 10000: set a limit, or an aggregate to combine the rows of one a";
+    assert_eq!(told["problems"][0]["message"], said);
+    // the command line says the same
+    assert!(v.fail(&["chart:data", "path=R"]).contains(said));
+    assert_eq!(rows("Limited.chart"), 10);
+    assert_eq!(rows("Combined.chart"), 7);
+}
+
+/// The boundary of the spec's "Design rules": only the glue knows Tauri.
+#[test]
+fn only_the_glue_of_the_feature_names_tauri() {
+    let glue = ["mod.rs", "commands.rs", "bindings.rs", "tests.rs"];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../features/charts/rust");
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if glue.contains(&name.as_str()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).unwrap();
+        let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+        let named: Vec<&str> = code.filter(|l| l.contains("tauri")).collect();
+        assert!(named.is_empty(), "{name}: {named:?}");
+    }
+}
+
+mod ipc {
+    use super::*;
+    use crate::features::fail_for_test;
+    use crate::features::ipc_tests::request;
+    use crate::features::lifecycle_tests::{app_keeping, write_switch};
+    use tauri::test::{get_ipc_response, MockRuntime};
+    use tauri::{App, Manager, WebviewWindowBuilder};
+
+    fn app() -> (App<MockRuntime>, TempDir) {
+        app_keeping(vec![&Charts])
+    }
+
+    /// `chart_table` called from the window `label`.
+    fn ask(app: &App<MockRuntime>, label: &str) -> Result<Value, String> {
+        let w = app.get_webview_window(label).unwrap_or_else(|| {
+            WebviewWindowBuilder::new(app, label, Default::default())
+                .build()
+                .unwrap()
+        });
+        let call = request("plugin:charts|chart_table", json!({"path": "R.chart"}));
+        get_ipc_response(&w, call)
+            .map(|b| b.deserialize().unwrap())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_command_is_allowed_from_main_and_workspace_windows_and_nowhere_else() {
+        let (app, _dir) = app();
+        for label in ["main", "w-1"] {
+            // it ran: with no vault open it says so instead of answering an empty chart
+            let err = ask(&app, label).unwrap_err();
+            assert!(err.contains("No workspace is open"), "{label}: {err}");
+        }
+        let err = ask(&app, "stranger").unwrap_err();
+        assert!(err.contains("not allowed"), "{err}");
+    }
+
+    #[test]
+    fn switched_off_or_failed_the_command_is_unavailable_and_back_on_it_runs() {
+        let (app, _dir) = app();
+        let unavailable = |why: &str| {
+            let err = ask(&app, "main").unwrap_err();
+            assert!(err.contains("Feature unavailable: charts"), "{why}: {err}");
+        };
+        write_switch(app.handle(), "charts", false);
+        unavailable("off");
+        write_switch(app.handle(), "charts", true);
+        let err = ask(&app, "main").unwrap_err();
+        assert!(err.contains("No workspace is open"), "{err}");
+        fail_for_test(app.handle(), "charts");
+        unavailable("failed");
+    }
 }

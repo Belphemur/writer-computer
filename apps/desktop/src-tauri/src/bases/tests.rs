@@ -1151,6 +1151,19 @@ fn a_whole_float_of_a_document_stays_a_float() {
 }
 
 #[test]
+fn document_reads_its_first_key_after_a_byte_order_mark() {
+    for src in [
+        "views:\n  - type: table\n    name: T\nfilters: status == \"open\"\n",
+        "filters: status == \"open\"\nviews:\n  - type: table\n    name: T\n",
+    ] {
+        let doc = Document::parse(&format!("\u{feff}{src}")).unwrap();
+        assert_eq!(doc, Document::parse(src).unwrap(), "{src}");
+        assert_eq!(doc.views.len(), 1);
+        assert!(doc.filters.is_some() && doc.extra.is_empty());
+    }
+}
+
+#[test]
 fn document_is_lenient_but_explicit() {
     // empty and comment-only files are valid, empty documents
     assert_eq!(Document::parse("").unwrap().views.len(), 0);

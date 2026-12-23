@@ -3,16 +3,17 @@
 //! atomic write (the one write path of the CLI). Tagged with the feature, so the CLI's one gate
 //! answers "turned off" while `features.charts.enabled` is false.
 
-use super::chart_file::{ChartFile, ChartSpec, Checked, Problem, SUFFIX};
-use super::series::{self, ChartData};
+use super::chart_file::{ChartFile, Problem, SUFFIX};
+use super::pipeline::{self, Valid};
+use super::series;
 use super::source::{self, SourceEnv};
+use super::wire::ChartSource;
 use crate::cli::args::Args;
 use crate::cli::format::{json_pretty, render, Table};
 use crate::cli::registry::{
     cmd, p, path_param, req, reqj, suffixed, with_suffix, words, CommandSpec, ParamSpec, NO_FLAGS,
 };
 use crate::cli::{plural, problems_message, write_back, CliError, Ctx};
-use crate::code_files::read_text_guarded;
 use crate::index::yaml;
 use crate::vault_ops::{self, Confined, Seen};
 use serde_json::{json, Map, Value as Json};
@@ -134,11 +135,9 @@ fn existing(ctx: &Ctx, args: &Args) -> Result<Confined, CliError> {
     Ok(c)
 }
 
-/// A chart's file, read with the size guard of every opened file.
+/// A chart's file and its text.
 fn load(c: &Confined) -> Result<(ChartFile, String), CliError> {
-    let fail = |e: String| CliError::fail(format!("{}: {e}", c.rel));
-    let text = read_text_guarded(&c.abs).map_err(|e| fail(e.to_string()))?;
-    Ok((ChartFile::parse(&text).map_err(fail)?, text))
+    pipeline::load(&c.abs).map_err(|e| CliError::fail(format!("{}: {e}", c.rel)))
 }
 
 /// The line a rewrite of `text` prints when something of it is not kept.
@@ -179,85 +178,19 @@ fn with_env<T>(ctx: &Ctx, rel: &str, f: impl FnOnce(&SourceEnv<'_>) -> T) -> Res
     Ok(f(&env))
 }
 
-/// A chart checked against its source: every problem (the file's, then the source's and the
-/// columns'), or the data with the warnings of both.
-struct Valid {
-    spec: ChartSpec,
-    data: ChartData,
-    /// The warnings of the file.
-    of_file: Vec<String>,
-}
-
-impl Valid {
-    /// The warnings, in the order of the pipeline: the file's, the source's (only those about a
-    /// column the spec names, unless `all`; one about the whole source always) and the drawing's.
-    fn warnings(&self, all: bool) -> Vec<String> {
-        let table = &self.data.table;
-        let named = |i: usize| self.spec.names_column(&table.columns[i].name);
-        let of_source = table
-            .warnings
-            .iter()
-            .filter(|w| all || w.column.is_none_or(named))
-            .map(|w| &w.text);
-        self.of_file
-            .iter()
-            .chain(of_source)
-            .chain(&self.data.drawn.warnings)
-            .cloned()
-            .collect()
-    }
-
-    /// `warning: …` lines for a command's text: what bears on the chart as it is drawn.
-    fn warning_lines(&self) -> String {
-        warning_lines(&self.warnings(false))
-    }
-}
-
+/// The chart checked against its source (`pipeline::validate`), its problems as one failure.
 fn validate(
     ctx: &Ctx,
     rel: &str,
     file: &ChartFile,
-    mut problems: Vec<Problem>,
+    problems: Vec<Problem>,
 ) -> Result<Valid, CliError> {
-    let Checked {
-        spec,
-        problems: own,
-        warnings: of_file,
-    } = file.check();
-    let clean = problems.is_empty() && own.is_empty();
-    let source_ok = !spec.source.is_empty() && !own.iter().any(|p| p.key == "source");
-    problems.extend(own);
-    let data = match (clean, source_ok) {
-        (true, _) => with_env(ctx, rel, |env| series::chart_data(env, &spec))?.map_or_else(
-            |p| {
-                problems.extend(p);
-                None
-            },
-            Some,
-        ),
-        // the file has problems: still list what the source says about its columns
-        (false, true) => {
-            match with_env(ctx, rel, |env| {
-                source::resolve(env, &spec.source, &spec.columns)
-            })? {
-                Ok(r) => problems.extend(series::check_columns(&spec, &r.table)),
-                Err(m) => problems.push(Problem::new("source", m)),
-            }
-            None
-        }
-        (false, false) => None,
-    };
-    match data {
-        Some(data) if problems.is_empty() => Ok(Valid {
-            spec,
-            data,
-            of_file,
-        }),
-        _ => Err(CliError::fail(format!(
+    with_env(ctx, rel, |env| pipeline::validate(env, file, problems))?.map_err(|problems| {
+        CliError::fail(format!(
             "{rel}: {}",
             problems_message(&problems.iter().map(Problem::to_string).collect::<Vec<_>>())
-        ))),
-    }
+        ))
+    })
 }
 
 /// `line chart, 2 series, 12 points from [[Budget#^sales-q3]]`.
@@ -271,6 +204,7 @@ fn summary(v: &Valid) -> String {
     )
 }
 
+/// `warning: …` lines.
 fn warning_lines(warnings: &[String]) -> String {
     warnings.iter().map(|w| format!("warning: {w}\n")).collect()
 }
@@ -296,7 +230,7 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             "OK: would create {}: {} (nothing written)\n{}",
             c.rel,
             summary(&v),
-            v.warning_lines()
+            warning_lines(&v.warnings(false))
         ));
     }
     // the check again, as part of the write: the validation took time
@@ -307,7 +241,7 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         "Created {}: {}\n{}",
         c.rel,
         summary(&v),
-        v.warning_lines()
+        warning_lines(&v.warnings(false))
     ))
 }
 
@@ -331,7 +265,7 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             keys,
             c.rel,
             summary(&v),
-            v.warning_lines()
+            warning_lines(&v.warnings(false))
         ));
     }
     write_back(&c.rel, &c.abs, &file.to_yaml(), &seen)?;
@@ -340,7 +274,7 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         keys,
         c.rel,
         summary(&v),
-        v.warning_lines()
+        warning_lines(&v.warnings(false))
     ))
 }
 
@@ -417,18 +351,12 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
                 .collect(),
         )
     };
-    let columns: Vec<Json> = table
-        .columns
-        .iter()
-        .map(|c| json!({"name": c.name, "type": c.ty.name()}))
-        .collect();
-    let source = json!({"link": v.spec.source, "kind": v.data.kind.id, "path": v.data.path});
     if format == "json" {
         let mut out = json!({
             "path": c.rel,
             "type": v.spec.kind.name(),
-            "source": source,
-            "columns": columns,
+            "source": ChartSource::from(&v),
+            "columns": table.columns,
             "raw": raw,
             "header": header,
             "rows": shown,
@@ -436,9 +364,8 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
             "warnings": v.warnings(true),
         });
         if !raw {
-            let d = series::drawn_json(drawn);
-            out["x"] = d["x"].clone();
-            out["series"] = d["series"].clone();
+            out["x"] = json!(drawn.x);
+            out["series"] = json!(drawn.series);
         }
         return Ok(format!("{}\n", json_pretty(&out)));
     }

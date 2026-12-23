@@ -363,6 +363,55 @@ fn create_variants() {
     assert_eq!(t.code(&["create", "name=a", "path=b"]).0, 2);
 }
 
+/// Runs `line` while another program saves "theirs" at `rel`, right before the command's write.
+fn run_while_saving(t: &T, rel: &str, line: &[&str]) -> Outcome {
+    let path = t.vault.path().canonicalize().unwrap().join(rel);
+    let o = crate::cli::testkit::while_another_program_saves(path, "theirs", || t.run(line));
+    assert_eq!(t.read(rel), "theirs", "{line:?}");
+    o
+}
+
+#[test]
+fn create_never_replaces_a_note_that_appears_while_it_runs() {
+    let t = T::new();
+    let o = run_while_saving(&t, "N.md", &["create", "name=N", "content=ours"]);
+    assert_eq!(o.code, EXIT_FAIL, "{}", o.stdout);
+    let said = "N.md already exists (use the overwrite flag)";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
+    // a name the command picks itself: the next free one
+    let o = run_while_saving(&t, "Untitled.md", &["create", "content=ours"]);
+    assert_eq!(o.stdout, "Created Untitled 1.md\n", "{}", o.stderr);
+    assert_eq!(t.read("Untitled 1.md"), "ours");
+}
+
+#[test]
+fn create_with_overwrite_still_replaces_a_note_that_appears_while_it_runs() {
+    let t = T::new();
+    let path = t.vault.path().canonicalize().unwrap().join("N.md");
+    let line = ["create", "name=N", "content=ours", "overwrite"];
+    let out = crate::cli::testkit::while_another_program_saves(path, "theirs", || t.ok(&line));
+    assert_eq!(out, "Created N.md\n");
+    assert_eq!(t.read("N.md"), "ours");
+}
+
+#[test]
+fn base_create_never_replaces_a_note_that_appears_while_it_runs() {
+    let t = T::new();
+    t.write(
+        "Inbox.base",
+        "filters: file.inFolder(\"Projects\")\nviews:\n  - type: table\n    name: T\n",
+    );
+    let line = ["base:create", "file=Inbox", "name=N", "content=ours"];
+    let o = run_while_saving(&t, "Projects/N.md", &line);
+    assert_eq!(o.code, EXIT_FAIL, "{}", o.stdout);
+    let said = "Projects/N.md already exists";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
+    let line = ["base:create", "file=Inbox", "content=ours"];
+    let o = run_while_saving(&t, "Projects/Untitled.md", &line);
+    assert_eq!(o.stdout, "Created Projects/Untitled 1.md\n", "{}", o.stderr);
+    assert_eq!(t.read("Projects/Untitled 1.md"), "ours");
+}
+
 #[test]
 fn append_and_prepend() {
     let t = T::new();

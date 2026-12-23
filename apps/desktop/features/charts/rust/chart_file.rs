@@ -174,7 +174,7 @@ impl ChartSpec {
 }
 
 /// One problem of a chart: the key it is about (`y[1].field`) and what to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
 pub struct Problem {
     pub key: String,
     pub message: String,

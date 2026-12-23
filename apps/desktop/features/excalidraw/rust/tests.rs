@@ -300,13 +300,7 @@ fn a_drawing_saved_by_another_program_during_a_command_is_never_replaced() {
     let v = Vaults::new();
     let run = |rel: &str, line: &[&str]| {
         let path = v.vault.path().canonicalize().unwrap().join(rel);
-        crate::commands::fs::before_rename_hook(Some(Box::new(move |target| {
-            if target == path {
-                std::fs::write(target, "theirs").unwrap();
-            }
-        })));
-        let err = v.fail(line);
-        crate::commands::fs::before_rename_hook(None);
+        let err = crate::cli::testkit::while_another_program_saves(path, "theirs", || v.fail(line));
         assert_eq!(std::fs::read_to_string(v.path(rel)).unwrap(), "theirs");
         err
     };

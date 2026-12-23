@@ -1398,13 +1398,11 @@ fn a_save_during_the_write_of_the_replacement_is_caught_by_the_check_before_the_
     let (_v, w) = W::plain();
     w.write("a.md", "# A\n");
     let path = w.root.join("a.md");
-    crate::commands::fs::before_rename_hook(Some(Box::new(move |target| {
-        if target == path {
-            std::fs::write(target, "# A\nsaved while the replacement was written\n").unwrap();
-        }
-    })));
-    let o = w.run(&["apply"]);
-    crate::commands::fs::before_rename_hook(None);
+    let o = crate::cli::testkit::while_another_program_saves(
+        path,
+        "# A\nsaved while the replacement was written\n",
+        || w.run(&["apply"]),
+    );
     assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
     assert_eq!(
         w.read("a.md"),

@@ -105,6 +105,14 @@ pub(crate) fn ensure_ready(index: &Index) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The wall clock in the operating system's time zone, read in Rust (never sent by the webview);
+/// an error when the system cannot tell it.
+pub(crate) fn system_clock() -> Result<crate::bases::context::SystemClock, AppError> {
+    crate::local_time::Zone::system()
+        .map(|zone| crate::bases::context::SystemClock { zone })
+        .map_err(|e| AppError::Io(e.to_string()))
+}
+
 /// Return this window's index, opening it (and queueing a warm scan) when the
 /// window has none for the current workspace and epoch.
 fn ensure_index<R: Runtime>(

@@ -40,6 +40,8 @@ pub mod writer_commands;
 #[cfg(test)]
 mod route_tests;
 #[cfg(test)]
+pub(crate) mod testkit;
+#[cfg(test)]
 mod tests;
 
 pub use clipboard::{Clipboard, SystemClipboard};
@@ -114,6 +116,26 @@ pub fn write_back(rel: &str, abs: &Path, text: &str, seen: &Seen) -> Result<(), 
     Err(CliError::fail(format!(
         "{rel} changed on disk while the command ran; run it again"
     )))
+}
+
+/// Creates a note at `first` (`vault_ops::create_note`), its path in the answer. `None` when
+/// something is there, also when it appeared while the command ran; with `numbered` (a command that
+/// picks the name itself) the first free one of `first`, `numbered(1)`, `numbered(2)`… instead.
+pub fn create_note(
+    ctx: &Ctx,
+    first: &Confined,
+    numbered: Option<&dyn Fn(usize) -> String>,
+    text: &str,
+) -> Result<Option<String>, CliError> {
+    let mut at = first.clone();
+    for n in 1.. {
+        if !at.abs.exists() && vault_ops::create_note(ctx.root()?, &at.rel, &at.abs, text)? {
+            return Ok(Some(at.rel));
+        }
+        let Some(name) = numbered else { break };
+        at = ctx.confine(&name(n))?;
+    }
+    Ok(None)
 }
 
 /// What `writer` says when a command needs the app and none is running.

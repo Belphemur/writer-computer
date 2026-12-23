@@ -5,24 +5,26 @@
 use super::chart_file::{Aggregate, Axis, ChartSpec, ChartType, Problem, SortBy};
 use super::source::{self, SourceEnv, SourceKind};
 use super::table::{unique_names, Column, ColumnType, Datum, Key, Table};
-use serde_json::{json, Value as Json};
+use serde_json::Value as Json;
 use std::collections::{HashMap, HashSet};
 
 /// One series as drawn: a `y` entry, split by a `group` value when there is one.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
 pub struct DrawnSeries {
     pub name: String,
     pub field: String,
     pub group: Option<String>,
     pub aggregate: Option<Aggregate>,
+    #[serde(rename = "type")]
     pub kind: ChartType,
     pub axis: Axis,
 }
 
 /// One point of the x axis and each series' value there (`None`: no value).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
 pub struct DrawnRow {
     pub x: Datum,
+    /// One per series, in their order.
     pub values: Vec<Option<f64>>,
 }
 
@@ -55,6 +57,7 @@ impl Drawn {
 }
 
 /// A chart's data: the source it read and the two tables, the source's and the drawn one.
+#[derive(Debug)]
 pub struct ChartData {
     pub kind: &'static SourceKind,
     pub path: String,
@@ -70,13 +73,29 @@ pub fn chart_data(env: &SourceEnv<'_>, spec: &ChartSpec) -> Result<ChartData, Ve
     if !problems.is_empty() {
         return Err(problems);
     }
+    let drawn = draw(spec, &r.table);
+    let points = drawn.rows.len();
+    if points > MAX_ROWS {
+        return Err(vec![Problem::new(
+            "limit",
+            format!(
+                "the chart has {points} points; a chart draws at most {MAX_ROWS}: set a limit, or an aggregate to combine the rows of one {}",
+                spec.x
+            ),
+        )]);
+    }
     Ok(ChartData {
         kind: r.kind,
         path: r.path,
-        drawn: draw(spec, &r.table),
+        drawn,
         table: r.table,
     })
 }
+
+/// The most rows (points of the x axis) a chart draws, counted after `limit`. More are not told
+/// apart on a screen, and it bounds, with [`MAX_SERIES`], what crosses to the web. More is a
+/// problem, never a cut: a chart of the first rows only would read as the whole.
+pub const MAX_ROWS: usize = 10_000;
 
 /// The most series a chart draws. ECharts' palette repeats after nine colours and a legend of more
 /// than a few dozen names is not read; it also bounds the drawn table (rows times series).
@@ -374,21 +393,6 @@ impl Acc {
             Aggregate::Max => self.max,
         }
     }
-}
-
-/// The JSON of the drawn table, as `chart:data` prints it.
-pub fn drawn_json(d: &Drawn) -> Json {
-    json!({
-        "x": {"name": d.x.name, "type": d.x.ty.name()},
-        "series": d.series.iter().map(|s| json!({
-            "name": s.name,
-            "field": s.field,
-            "group": s.group,
-            "aggregate": s.aggregate.map(Aggregate::name),
-            "type": s.kind.name(),
-            "axis": s.axis.name(),
-        })).collect::<Vec<_>>(),
-    })
 }
 
 #[cfg(test)]
