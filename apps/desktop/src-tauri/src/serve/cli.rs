@@ -1,0 +1,323 @@
+//! `writer serve` CLI mode (SPECs/server-mode-spec.md 2.1): parsed before the key=value vault
+//! commands and dispatched before `logging::init_cli()` (main.rs), so the host owns its log init
+//! (`logging::init_host`) and nothing is created under `$HOME`. One vault per process; the
+//! implicit session label is [`SERVE_LABEL`].
+
+use crate::config::Settings;
+use crate::features::{Features, HostKind};
+use crate::serve::health::{self, HealthReporter};
+use crate::serve::{ServeHost, SERVE_LABEL};
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const EXIT_SUCCESS: u8 = 0;
+const EXIT_FAIL: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+
+/// The bare-machine default listener; the container entrypoint passes
+/// `--listen 0.0.0.0:8443`.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8443";
+
+pub const USAGE: &str = "\
+Usage: writer serve --vault <path> --data-dir <dir> [--listen <addr:port>]
+       writer serve health --data-dir <dir>
+       writer serve pair --data-dir <dir>
+
+Run Writer as a headless host serving one vault.
+
+Subcommands:
+  health            Exit 0 when the vault is open and the host's health record is fresh.
+                    (The listener liveness probe lands with the control channel.)
+  pair              Print the host id, certificate fingerprint and a one-time pairing code.
+                    Not available yet: pairing lands with the control channel.
+
+Options:
+  --vault <path>      The vault folder to serve (canonical; must be an existing directory).
+  --data-dir <dir>    The host's Writer app data directory (settings, logs, index, identity).
+  --listen <addr:port>  The control listener address (default 127.0.0.1:8443; the container
+                      image passes 0.0.0.0:8443). The listener lands with the control channel.
+  -h, --help          Print this help and exit.
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeOptions {
+    pub vault: PathBuf,
+    pub data_dir: PathBuf,
+    pub listen: SocketAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Serve(ServeOptions),
+    Health { data_dir: PathBuf },
+    Pair { data_dir: PathBuf },
+    Help,
+}
+
+/// Is this `writer serve ...` (argv0 `writer`, first argument `serve`)?
+pub fn handles(argv: &[OsString]) -> bool {
+    argv.get(1).and_then(|a| a.to_str()) == Some("serve")
+}
+
+fn to_absolute(cwd: &Path, value: &str) -> PathBuf {
+    let p = PathBuf::from(value);
+    if p.is_absolute() {
+        p
+    } else {
+        cwd.join(p)
+    }
+}
+
+fn parse_args(args: &[OsString]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(text) = args[i].to_str() else {
+            return Err("arguments must be valid UTF-8".into());
+        };
+        let Some(rest) = text.strip_prefix("--") else {
+            return Err(format!("unexpected argument: {text}"));
+        };
+        let (name, inline) = match rest.split_once('=') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (rest.to_string(), None),
+        };
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                i += 1;
+                let Some(next) = args.get(i).and_then(|a| a.to_str()) else {
+                    return Err(format!("--{name} needs a value"));
+                };
+                next.to_string()
+            }
+        };
+        out.push((name, value));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn has_help(args: &[OsString]) -> bool {
+    args.iter()
+        .any(|a| a.to_str().is_some_and(|s| s == "-h" || s == "--help"))
+}
+
+/// Parse `writer serve`'s arguments after `serve` (`argv[2..]`).
+pub(crate) fn parse(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
+    if has_help(args) {
+        return Ok(Mode::Help);
+    }
+    let subcommand = args.first().and_then(|a| a.to_str());
+    match subcommand {
+        Some("health") => parse_data_only(&args[1..], cwd, "health", |data_dir| Mode::Health {
+            data_dir,
+        }),
+        Some("pair") => {
+            parse_data_only(&args[1..], cwd, "pair", |data_dir| Mode::Pair { data_dir })
+        }
+        _ => parse_serve(args, cwd),
+    }
+}
+
+fn parse_data_only(
+    args: &[OsString],
+    cwd: &Path,
+    name: &str,
+    make: impl FnOnce(PathBuf) -> Mode,
+) -> Result<Mode, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    for (flag, value) in parse_args(args)? {
+        match flag.as_str() {
+            "data-dir" => data_dir = Some(to_absolute(cwd, &value)),
+            _ => {
+                return Err(format!(
+                    "unknown option for `writer serve {name}`: --{flag}"
+                ))
+            }
+        }
+    }
+    let data_dir = data_dir.ok_or_else(|| format!("`writer serve {name}` needs --data-dir"))?;
+    Ok(make(data_dir))
+}
+
+fn parse_serve(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
+    let mut vault: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut listen: Option<String> = None;
+    for (flag, value) in parse_args(args)? {
+        match flag.as_str() {
+            "vault" => vault = Some(to_absolute(cwd, &value)),
+            "data-dir" => data_dir = Some(to_absolute(cwd, &value)),
+            "listen" => listen = Some(value),
+            _ => return Err(format!("unknown option: --{flag}")),
+        }
+    }
+    let vault = vault.ok_or("`writer serve` needs --vault")?;
+    let data_dir = data_dir.ok_or("`writer serve` needs --data-dir")?;
+    let listen_text = listen.unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+    let listen: SocketAddr = listen_text
+        .parse()
+        .map_err(|_| format!("invalid --listen address: {listen_text}"))?;
+    Ok(Mode::Serve(ServeOptions {
+        vault,
+        data_dir,
+        listen,
+    }))
+}
+
+/// Entry point for `writer serve ...` (`argv` includes the program name and `serve`).
+pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
+    let tail = argv.get(2..).unwrap_or(&[]);
+    let mode = match parse(tail, cwd) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("writer: {message}");
+            eprintln!();
+            eprint!("{USAGE}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    match mode {
+        Mode::Help => {
+            print!("{USAGE}");
+            ExitCode::from(EXIT_SUCCESS)
+        }
+        Mode::Health { data_dir } => match health::check_data_dir(&data_dir) {
+            Ok(()) => ExitCode::from(EXIT_SUCCESS),
+            Err(why) => {
+                eprintln!("writer serve health: {why}");
+                ExitCode::from(EXIT_FAIL)
+            }
+        },
+        Mode::Pair { .. } => {
+            eprintln!(
+                "writer serve pair: pairing lands with the control channel; not available in this build"
+            );
+            ExitCode::from(EXIT_FAIL)
+        }
+        Mode::Serve(options) => serve(options),
+    }
+}
+
+fn serve(options: ServeOptions) -> ExitCode {
+    let vault = match options.vault.canonicalize() {
+        Ok(root) if root.is_dir() => root,
+        _ => {
+            eprintln!("writer serve: --vault must be an existing directory");
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&options.data_dir) {
+        eprintln!(
+            "writer serve: cannot create the data directory ({})",
+            e.kind()
+        );
+        return ExitCode::from(EXIT_FAIL);
+    }
+    let _ = crate::logging::init_host(&options.data_dir, crate::logging::APP_PREFIX, true);
+    signals::install();
+    log::info!(
+        target: "serve",
+        "writer serve {} starting on {}",
+        env!("CARGO_PKG_VERSION"),
+        options.listen
+    );
+    let code = run_host(&options, vault);
+    log::info!(target: "serve", "writer serve exited");
+    crate::logging::shutdown();
+    code
+}
+
+fn run_host(options: &ServeOptions, vault: PathBuf) -> ExitCode {
+    let mut settings = match Settings::new_with_schema(options.data_dir.clone(), HostKind::Host) {
+        Ok(settings) => settings,
+        Err(e) => {
+            log::error!(target: "serve", "settings could not be loaded ({})", e.kind());
+            eprintln!("writer serve: settings could not be loaded ({})", e.kind());
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
+    crate::logging::apply_level_setting(crate::logging::level_setting(&settings).as_deref());
+    crate::device::apply_settings(&settings);
+    crate::features::apply_settings_host(&settings);
+    let boot = crate::features::boot(&options.data_dir, &mut settings);
+    let host = ServeHost::new(options.data_dir.clone(), vault.clone(), settings);
+    let features = Arc::new(Features::new(
+        boot,
+        crate::features::registry().to_vec(),
+        HostKind::Host,
+    ));
+    host.set_features(Arc::clone(&features));
+    host.with_settings(|settings| crate::features::install_roots(&host, &features, settings));
+
+    if crate::workspace::open_host(&host, SERVE_LABEL, &vault).is_err() {
+        log::error!(target: "serve", "the vault could not be opened");
+        eprintln!("writer serve: the vault could not be opened");
+        let until = Instant::now() + crate::close::CLOSE_TOTAL;
+        crate::features::lifecycle::exit_until(&host, until);
+        return ExitCode::from(EXIT_FAIL);
+    }
+
+    let mut reporter = HealthReporter::new(
+        options.data_dir.clone(),
+        vault.to_string_lossy().into_owned(),
+        options.listen.to_string(),
+    );
+    reporter.open();
+    while !signals::requested() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let until = Instant::now() + crate::close::CLOSE_TOTAL;
+    log::info!(target: "serve", "shutdown requested");
+    // Stop accepting and close the gateway: none until the control channel and gateway feature
+    // land. Then the ordered close within the existing close.rs budget.
+    crate::features::lifecycle::workspace_close_bounded(
+        &host,
+        SERVE_LABEL,
+        crate::close::Limit::until(until),
+    );
+    reporter.close();
+    crate::features::lifecycle::exit_until(&host, until);
+    ExitCode::from(EXIT_SUCCESS)
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RECEIVED: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn on_signal(signal: libc::c_int) {
+        if RECEIVED.fetch_add(1, Ordering::SeqCst) >= 1 {
+            // SAFETY: `_exit` is async-signal-safe. A second signal exits at once.
+            unsafe { libc::_exit(128 + signal) }
+        }
+    }
+
+    pub fn install() {
+        // SAFETY: installing a signal disposition with a handler that only touches an atomic
+        // and, on a repeat, calls `_exit`.
+        unsafe {
+            libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        }
+    }
+
+    pub fn requested() -> bool {
+        RECEIVED.load(Ordering::SeqCst) > 0
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    pub fn install() {}
+    pub fn requested() -> bool {
+        false
+    }
+}

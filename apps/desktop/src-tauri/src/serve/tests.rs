@@ -159,6 +159,8 @@ fn serve_never_names_a_tauri_type() {
     ];
     for (name, source) in [
         ("mod.rs", include_str!("mod.rs")),
+        ("cli.rs", include_str!("cli.rs")),
+        ("health.rs", include_str!("health.rs")),
         ("host.rs", include_str!("host.rs")),
         ("tests.rs", include_str!("tests.rs")),
     ] {
@@ -166,4 +168,63 @@ fn serve_never_names_a_tauri_type() {
             assert!(!source.contains(word), "src/serve/{name} names {word}");
         }
     }
+}
+
+#[test]
+fn serve_cli_parses_flags_subcommands_and_honest_help() {
+    use crate::serve::cli::{parse, Mode, DEFAULT_LISTEN};
+    let os = |v: &[&str]| -> Vec<std::ffi::OsString> {
+        v.iter().map(std::ffi::OsString::from).collect()
+    };
+    let cwd = std::path::Path::new("/work");
+    match parse(&os(&["--vault", "v", "--data-dir", "d"]), cwd).unwrap() {
+        Mode::Serve(o) => {
+            assert_eq!(o.vault, std::path::PathBuf::from("/work/v"));
+            assert_eq!(o.data_dir, std::path::PathBuf::from("/work/d"));
+            assert_eq!(o.listen.to_string(), DEFAULT_LISTEN);
+        }
+        other => panic!("{other:?}"),
+    }
+    match parse(
+        &os(&[
+            "--listen=0.0.0.0:9000",
+            "--data-dir=/data/writer",
+            "--vault",
+            "/data/vault",
+        ]),
+        cwd,
+    )
+    .unwrap()
+    {
+        Mode::Serve(o) => {
+            assert_eq!(o.vault, std::path::PathBuf::from("/data/vault"));
+            assert_eq!(o.data_dir, std::path::PathBuf::from("/data/writer"));
+            assert_eq!(o.listen.to_string(), "0.0.0.0:9000");
+        }
+        other => panic!("{other:?}"),
+    }
+    match parse(&os(&["health", "--data-dir", "/d"]), cwd).unwrap() {
+        Mode::Health { data_dir } => assert_eq!(data_dir, std::path::PathBuf::from("/d")),
+        other => panic!("{other:?}"),
+    }
+    match parse(&os(&["pair", "--data-dir=/d"]), cwd).unwrap() {
+        Mode::Pair { data_dir } => assert_eq!(data_dir, std::path::PathBuf::from("/d")),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(parse(&os(&["--help"]), cwd).unwrap(), Mode::Help);
+    assert_eq!(parse(&os(&["health", "--help"]), cwd).unwrap(), Mode::Help);
+    assert!(parse(&os(&["--vault", "v"]), cwd).is_err());
+    assert!(parse(
+        &os(&["--vault", "v", "--data-dir", "d", "--bogus", "x"]),
+        cwd
+    )
+    .is_err());
+    assert!(parse(&os(&["health", "--vault", "v", "--data-dir", "d"]), cwd).is_err());
+    assert!(parse(
+        &os(&["--vault", "v", "--data-dir", "d", "--listen", "nope"]),
+        cwd
+    )
+    .is_err());
+    assert!(crate::serve::cli::USAGE.contains("--vault"));
+    assert!(crate::serve::cli::USAGE.contains("control channel"));
 }

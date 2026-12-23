@@ -1157,6 +1157,11 @@ pub fn apply_settings(settings: &Settings) {
     apply_settings_of(registry(), settings, HostKind::Desktop);
 }
 
+/// [`apply_settings`] for the headless host's view (`HostKind::Host`, the one host-kind rule).
+pub fn apply_settings_host(settings: &Settings) {
+    apply_settings_of(registry(), settings, HostKind::Host);
+}
+
 fn apply_settings_of(features: &[&'static dyn Feature], settings: &Settings, host_kind: HostKind) {
     for f in runnable(features, host_kind) {
         f.apply_settings(settings);

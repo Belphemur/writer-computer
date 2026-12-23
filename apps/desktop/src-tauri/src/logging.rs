@@ -522,7 +522,7 @@ pub fn init_app() {
 
 const RUNNING_FILE: &str = "writer.running";
 
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks that the process exists.

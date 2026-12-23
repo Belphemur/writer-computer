@@ -1,0 +1,282 @@
+//! The headless host's health record (`SPECs/server-mode-spec.md` 2.1): the serving process
+//! writes `<data-dir>/control/health.json` (0600, atomic) every 5 s while the vault is open with
+//! `{ pid, vault, vaultOpen, lastTickMs, addr, startedAt }` (no note content), and
+//! `writer serve health` checks it.
+//!
+//! The listener probe is deferred to phase 4 together with the control channel: until then the
+//! health check passes when the record exists, the vault is open, `lastTickMs` is fresh (≤ 15 s)
+//! and `pid` is alive. When the control server is present, it also probes `addr` (a wildcard bind
+//! through loopback: `0.0.0.0` → `127.0.0.1`, `::` → `::1`) as a liveness check only, never TLS or
+//! a token.
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How often the serving process refreshes `lastTickMs`.
+pub const TICK: Duration = Duration::from_secs(5);
+/// How old `lastTickMs` may be for [`check_data_dir`] to accept the record.
+pub const FRESH_MS: u64 = 15_000;
+pub const FILE: &str = "health.json";
+
+/// `<data-dir>/control/health.json`.
+pub fn health_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("control").join(FILE)
+}
+
+/// The document under `<data-dir>/control/health.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthRecord {
+    pub pid: u32,
+    /// The vault root (documented field only; no note content).
+    pub vault: String,
+    pub vault_open: bool,
+    pub last_tick_ms: u64,
+    /// The configured control address (no listener is bound before phase 4).
+    pub addr: String,
+    pub started_at: u64,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn ensure_control_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = data_dir.join("control");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Best effort on filesystems that refuse chmod; the file itself is created 0600.
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn write_record(data_dir: &Path, record: &HealthRecord) -> Result<(), String> {
+    let dir = ensure_control_dir(data_dir).map_err(|e| e.kind().to_string())?;
+    let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    crate::plugins::write_atomic_private(&dir, FILE, &bytes, 0o600)
+}
+
+fn read_record(data_dir: &Path) -> Result<HealthRecord, String> {
+    let path = health_path(data_dir);
+    let raw =
+        std::fs::read(&path).map_err(|_| "no health record (is the host running?)".to_string())?;
+    serde_json::from_slice(&raw).map_err(|_| "the health record is unreadable".to_string())
+}
+
+/// Checks one record at `now_ms` against the live pid probe. Pure apart from `alive`; the
+/// listener probe lands with the control channel (module docs).
+pub fn check_record(
+    record: &HealthRecord,
+    now_ms: u64,
+    alive: impl FnOnce(u32) -> bool,
+) -> Result<(), String> {
+    if !record.vault_open {
+        return Err("the vault is not open".into());
+    }
+    if !alive(record.pid) {
+        return Err("the host process is not running".into());
+    }
+    if now_ms.saturating_sub(record.last_tick_ms) > FRESH_MS {
+        return Err("the health record is stale".into());
+    }
+    Ok(())
+}
+
+/// `writer serve health --data-dir <dir>`: exit 0 iff the record exists, is fresh, its pid is
+/// alive and the vault is open.
+pub fn check_data_dir(data_dir: &Path) -> Result<(), String> {
+    let record = read_record(data_dir)?;
+    check_record(&record, now_ms(), crate::logging::pid_alive)
+}
+
+/// The serving process's health writer: writes the record immediately when the vault opens,
+/// refreshes `lastTickMs` every [`TICK`] while it is open, and on [`HealthReporter::close`]
+/// writes `vaultOpen: false` and stops advancing `lastTickMs`.
+pub struct HealthReporter {
+    data_dir: PathBuf,
+    record: Arc<Mutex<HealthRecord>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    tick: Duration,
+}
+
+impl HealthReporter {
+    pub fn new(data_dir: PathBuf, vault: String, addr: String) -> Self {
+        Self::with_tick(data_dir, vault, addr, TICK)
+    }
+
+    pub fn with_tick(data_dir: PathBuf, vault: String, addr: String, tick: Duration) -> Self {
+        let now = now_ms();
+        Self {
+            data_dir,
+            record: Arc::new(Mutex::new(HealthRecord {
+                pid: std::process::id(),
+                vault,
+                vault_open: false,
+                last_tick_ms: now,
+                addr,
+                started_at: now,
+            })),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            tick,
+        }
+    }
+
+    /// The vault is open: write the record now and tick every `tick` while it stays open.
+    pub fn open(&mut self) {
+        let snapshot = {
+            let mut r = self.record.lock();
+            r.vault_open = true;
+            r.last_tick_ms = now_ms();
+            r.clone()
+        };
+        if let Err(e) = write_record(&self.data_dir, &snapshot) {
+            log::warn!(target: "serve", "health record could not be written: {e}");
+        }
+        let record = Arc::clone(&self.record);
+        let stop = Arc::clone(&self.stop);
+        let data_dir = self.data_dir.clone();
+        let tick = self.tick;
+        let step = (tick / 4).clamp(Duration::from_millis(1), Duration::from_millis(50));
+        let spawned = std::thread::Builder::new()
+            .name("serve-health".into())
+            .spawn(move || {
+                let mut next = std::time::Instant::now() + tick;
+                while !stop.load(Ordering::SeqCst) {
+                    if std::time::Instant::now() >= next {
+                        let snapshot = {
+                            let mut r = record.lock();
+                            if r.vault_open {
+                                r.last_tick_ms = now_ms();
+                            }
+                            r.clone()
+                        };
+                        if snapshot.vault_open {
+                            if let Err(e) = write_record(&data_dir, &snapshot) {
+                                log::warn!(
+                                    target: "serve",
+                                    "health record could not be written: {e}"
+                                );
+                            }
+                        }
+                        next = std::time::Instant::now() + tick;
+                    }
+                    std::thread::sleep(step);
+                }
+            });
+        match spawned {
+            Ok(handle) => self.thread = Some(handle),
+            Err(e) => log::warn!(target: "serve", "health ticker did not start: {e}"),
+        }
+    }
+
+    /// The vault closed: stop the ticker, write `vaultOpen: false` without advancing
+    /// `lastTickMs`.
+    pub fn close(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let snapshot = {
+            let mut r = self.record.lock();
+            r.vault_open = false;
+            r.clone()
+        };
+        if let Err(e) = write_record(&self.data_dir, &snapshot) {
+            log::warn!(target: "serve", "health record could not be written: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(now: u64) -> HealthRecord {
+        HealthRecord {
+            pid: 42,
+            vault: "/vault".into(),
+            vault_open: true,
+            last_tick_ms: now,
+            addr: "127.0.0.1:8443".into(),
+            started_at: now - 1000,
+        }
+    }
+
+    #[test]
+    fn check_record_requires_open_fresh_and_live() {
+        let now = 1_000_000;
+        assert!(check_record(&record(now), now, |p| p == 42).is_ok());
+        assert!(check_record(&record(now - FRESH_MS), now, |_| true).is_ok());
+        assert!(check_record(&record(now - FRESH_MS - 1), now, |_| true)
+            .unwrap_err()
+            .contains("stale"));
+        let mut closed = record(now);
+        closed.vault_open = false;
+        assert!(check_record(&closed, now, |_| true)
+            .unwrap_err()
+            .contains("not open"));
+        assert!(check_record(&record(now), now, |_| false)
+            .unwrap_err()
+            .contains("not running"));
+    }
+
+    #[test]
+    fn missing_or_unreadable_record_fails_health() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_data_dir(dir.path()).is_err());
+        let control = dir.path().join("control");
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(control.join(FILE), b"not json").unwrap();
+        assert!(check_data_dir(dir.path()).is_err());
+    }
+
+    #[test]
+    fn reporter_writes_private_record_ticks_and_stops_advancing_when_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reporter = HealthReporter::with_tick(
+            dir.path().to_path_buf(),
+            "/vault".into(),
+            "127.0.0.1:8443".into(),
+            Duration::from_millis(40),
+        );
+        reporter.open();
+        let path = health_path(dir.path());
+        let opened: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(opened.vault_open);
+        assert_eq!(opened.vault, "/vault");
+        assert_eq!(opened.pid, std::process::id());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let ticked: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            ticked.last_tick_ms >= opened.last_tick_ms,
+            "the ticker advances lastTickMs"
+        );
+        reporter.close();
+        let closed: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!closed.vault_open);
+        assert!(closed.last_tick_ms >= ticked.last_tick_ms);
+        std::thread::sleep(Duration::from_millis(120));
+        let later: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(later.last_tick_ms, closed.last_tick_ms);
+        assert!(!later.vault_open);
+        assert!(check_data_dir(dir.path()).is_err());
+    }
+}

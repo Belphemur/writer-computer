@@ -2,6 +2,8 @@
 //! over the feature composition root, the CLI mode and the health record. This module tree names
 //! no Tauri types; the desktop keeps its own `TauriHost`.
 
+pub mod cli;
+pub mod health;
 pub mod host;
 
 pub use host::{ServeHost, ServeIpcHost};
