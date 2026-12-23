@@ -5,8 +5,7 @@
 //! `SPECs/search-spec.md` for the design and its limits.
 
 use super::fts::{
-    is_cjk, run_maintenance, space_cjk_mapped, FtsMaintenance, BM25_WEIGHTS, FTS_MAX_BODY_BYTES,
-    FTS_TOKENIZE,
+    is_cjk, run_maintenance, space_cjk_mapped, FtsMaintenance, FTS_MAX_BODY_BYTES, FTS_TOKENIZE,
 };
 use super::kinds::{self, TextSource, PAGE_BREAK};
 use super::note::content_hash;
@@ -14,7 +13,8 @@ use super::rank::{
     combine, empty_query_key, match_name_or_title, match_path, prepare_title, recency_boost,
     OpenedMap, Prepared, PreparedQuery, Recency,
 };
-use super::search_query::{parse_query, Filter, ParsedQuery, Term};
+use super::search_plan::Plan;
+use super::search_query::{parse_query, Expr, Term};
 use super::{Index, IndexError, Job};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,13 @@ pub struct SearchOptions {
     /// When few notes match exactly, append similar ones: typo-tolerant and
     /// subsequence matches on file names, headings and tags.
     pub fuzzy: bool,
+    /// A Bases filter expression (`status == "open" && file.hasTag("x")`) the files must also pass,
+    /// in the language of `.base` files. Evaluated by `search_where::resolve_filter`, which turns
+    /// it into [`Self::only_paths`]; [`Index::search`] refuses an unresolved one.
+    pub bases_filter: Option<String>,
+    /// Only these vault-relative paths (the files a resolved `bases_filter` accepted).
+    #[serde(skip)]
+    pub only_paths: Option<std::sync::Arc<Vec<String>>>,
     /// Leave out the archive folder and everything under it (`crate::archive::folder`); filled by
     /// the app and the CLI, not IPC, and `None` searches every file.
     #[serde(skip)]
@@ -242,19 +249,28 @@ pub fn relevance(hits: &[SearchHit], has_text: bool) -> Vec<Relevance> {
         .map(|h| h.score)
         .fold(0.0_f64, f64::max);
     hits.iter()
-        .map(|h| Relevance {
-            score: (!h.fuzzy).then(|| {
-                if best > 0.0 {
+        .map(|h| {
+            if h.fuzzy {
+                return Relevance {
+                    score: None,
+                    kind: MatchKind::Fuzzy,
+                };
+            }
+            // beside a scored hit, a score of 0 is a file found only through a filter branch
+            if best > 0.0 && h.score <= 0.0 {
+                return Relevance {
+                    score: None,
+                    kind: MatchKind::Filter,
+                };
+            }
+            Relevance {
+                score: Some(if best > 0.0 {
                     ((h.score / best).clamp(0.0, 1.0) * 100.0).round() / 100.0
                 } else {
                     0.0
-                }
-            }),
-            kind: if h.fuzzy {
-                MatchKind::Fuzzy
-            } else {
-                MatchKind::Text
-            },
+                }),
+                kind: MatchKind::Text,
+            }
         })
         .collect()
 }
@@ -262,7 +278,21 @@ pub fn relevance(hits: &[SearchHit], has_text: bool) -> Vec<Relevance> {
 /// Whether `query` has a positive text term, so a search of it can have lines to show (a query of
 /// filters alone lists files and has none).
 pub fn has_text_terms(query: &str) -> Res<bool> {
-    Ok(parse_query(query, false)?.match_expr.is_some())
+    Ok(Plan::compile(&parse_query(query, false)?).is_some_and(|p| p.has_text()))
+}
+
+/// The filters a query uses as `key:value`, for a message that names why nothing matched.
+pub fn filter_labels(query: &str) -> Res<Vec<String>> {
+    let expr = parse_query(query, false)?;
+    let mut out = Vec::new();
+    expr.walk_filters(true, &mut |f, positive| {
+        out.push(if positive {
+            f.label()
+        } else {
+            format!("-{}", f.label())
+        })
+    });
+    Ok(out)
 }
 
 fn system_now_ms() -> i64 {
@@ -272,14 +302,10 @@ fn system_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
-/// WHERE fragments (all bound) for the options and the query's filters.
-fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)> {
+/// WHERE fragments (all bound, each starting with ` AND `) for the options: the folder scope, the
+/// archive, the tags, the kind chips and the rule that a scoped kind is found only when named
+/// (`named`: the kinds the query's own `kind:` filters name).
+pub(super) fn conditions(named: &[String], o: &SearchOptions) -> Res<(String, Vec<SqlValue>)> {
     let mut sql = String::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(folder) = o.folder.as_deref().map(|f| f.trim_matches('/')) {
@@ -298,33 +324,6 @@ fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)
         crate::archive::not_archived_sql("f.path", o.exclude_folder.as_deref());
     sql.push_str(&archive_sql);
     args.extend(archive_args);
-    let mut tags: Vec<String> = Vec::new();
-    for t in &o.tags {
-        tags.push(
-            super::markdown::normalize_tag(t)
-                .ok_or_else(|| IndexError::Invalid(format!("invalid tag: {t}")))?,
-        );
-    }
-    let like = |col: &str, v: &str, sql: &mut String, args: &mut Vec<SqlValue>| {
-        sql.push_str(&format!(" AND {col} LIKE ? ESCAPE '\\'"));
-        args.push(format!("%{}%", like_escape(v)).into());
-    };
-    // `kind:` and `ext:` filters repeat as alternatives (OR within one key); the chips' kinds are
-    // a second group that must hold as well; the negated ones are all excluded.
-    let (mut kinds, mut not_kinds, mut exts, mut not_exts) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for f in &q.filters {
-        match f {
-            Filter::Path(v) => like("f.path", v, &mut sql, &mut args),
-            Filter::File(v) => like("f.basename", v, &mut sql, &mut args),
-            Filter::Tag(t) => tags.push(t.clone()),
-            Filter::Kind(k) => kinds.push(k.clone()),
-            Filter::NotKind(k) => not_kinds.push(k.clone()),
-            Filter::Ext(e) => exts.push(e.clone()),
-            Filter::NotExt(e) => not_exts.push(e.clone()),
-            Filter::Never => sql.push_str(" AND 0"),
-        }
-    }
     let mut chip_kinds = Vec::new();
     for k in &o.kinds {
         let id = k.to_lowercase();
@@ -336,8 +335,15 @@ fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)
         }
         chip_kinds.push(id);
     }
-    // a scoped kind (the agent's chats) is found only when a filter or chip names it
-    let named: Vec<&str> = kinds
+    if let Some(paths) = &o.only_paths {
+        sql.push_str(" AND f.path IN (SELECT value FROM json_each(?))");
+        args.push(
+            serde_json::to_string(paths.as_ref())
+                .unwrap_or_default()
+                .into(),
+        );
+    }
+    let named: Vec<&str> = named
         .iter()
         .chain(chip_kinds.iter())
         .map(String::as_str)
@@ -346,20 +352,14 @@ fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)
         " AND {}",
         kinds::unscoped_sql_except("f.kind", &named)
     ));
-    for (col, op, values) in [
-        ("f.kind", "IN", kinds),
-        ("f.kind", "IN", chip_kinds),
-        ("f.kind", "NOT IN", not_kinds),
-        ("f.ext", "IN", exts),
-        ("f.ext", "NOT IN", not_exts),
-    ] {
-        if !values.is_empty() {
-            let marks = vec!["?"; values.len()].join(",");
-            sql.push_str(&format!(" AND {col} {op} ({marks})"));
-            args.extend(values.into_iter().map(SqlValue::from));
-        }
+    if !chip_kinds.is_empty() {
+        let marks = vec!["?"; chip_kinds.len()].join(",");
+        sql.push_str(&format!(" AND f.kind IN ({marks})"));
+        args.extend(chip_kinds.into_iter().map(SqlValue::from));
     }
-    for t in tags {
+    for t in &o.tags {
+        let t = super::markdown::normalize_tag(t)
+            .ok_or_else(|| IndexError::Invalid(format!("invalid tag: {t}")))?;
         sql.push_str(" AND EXISTS (SELECT 1 FROM tags t WHERE t.file_id = f.id AND t.tag = ?)");
         args.push(t.into());
     }
@@ -367,13 +367,31 @@ fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)
 }
 
 impl Index {
+    /// Whether the file at `path` satisfies `cond` (a condition over `files f`, bound by `args`).
+    fn accepted_by(&self, path: &str, cond: &str, args: &[SqlValue]) -> Res<bool> {
+        let sql = format!("SELECT 1 FROM files f WHERE f.path = ? AND ({cond})");
+        self.read(|c| {
+            let mut binds: Vec<SqlValue> = vec![path.to_string().into()];
+            binds.extend(args.iter().cloned());
+            let mut st = c.prepare_cached(&sql)?;
+            Ok(st.exists(params_from_iter(binds))?)
+        })
+    }
+
     /// Ranked full-text search. Never fails on odd input: the query is
     /// translated by [`parse_query`] (only size limits are `Invalid`).
     pub fn search(&self, query: &str, opts: &SearchOptions) -> Res<SearchPage> {
-        let parsed = parse_query(query, opts.as_you_type)?;
-        let Some(match_expr) = parsed.match_expr.clone() else {
-            if parsed.filters.iter().any(Filter::is_positive) {
-                return self.filter_only(&parsed, opts);
+        if opts.bases_filter.is_some() {
+            return Err(IndexError::Internal(
+                "a Bases filter is applied with search_where::search_filtered".into(),
+            ));
+        }
+        let expr = parse_query(query, opts.as_you_type)?;
+        let Some(plan) = Plan::compile(&expr) else {
+            // nothing typed but a filter of properties: list the files it accepted
+            if expr == Expr::Empty && opts.only_paths.is_some() {
+                let (cond_sql, cond_args) = conditions(&[], opts)?;
+                return self.filter_only(("1".into(), Vec::new()), (&cond_sql, &cond_args), opts);
             }
             return Ok(SearchPage {
                 total: 0,
@@ -381,19 +399,22 @@ impl Index {
                 truncated: false,
             });
         };
-        let (cond_sql, cond_args) = conditions(&parsed, opts)?;
+        let (cond_sql, cond_args) = conditions(&plan.named_kinds, opts)?;
+        if !plan.has_text() {
+            return self.filter_only(plan.plain(), (&cond_sql, &cond_args), opts);
+        }
         let limit = opts.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT) as usize;
         let offset = opts.offset as usize;
         let case = opts.case_sensitive;
 
+        let scored = plan.scored();
         let (raw, total, truncated) = self.read(|c| {
-            let from = "FROM notes_fts CROSS JOIN files f ON f.id = notes_fts.rowid \
-                        WHERE notes_fts MATCH ?";
-            let mut base: Vec<SqlValue> = vec![match_expr.clone().into()];
-            base.extend(cond_args.iter().cloned());
+            let (plain, plain_args) = plan.plain();
+            let mut count_args = plain_args;
+            count_args.extend(cond_args.iter().cloned());
             let total: i64 = c.query_row(
-                &format!("SELECT COUNT(*) {from}{cond_sql}"),
-                params_from_iter(base.iter()),
+                &format!("SELECT COUNT(*) FROM files f WHERE {plain}{cond_sql}"),
+                params_from_iter(count_args.iter()),
                 |r| r.get(0),
             )?;
             // Case verification needs the text of every candidate, so page
@@ -405,14 +426,23 @@ impl Index {
             } else {
                 (limit, offset)
             };
+            // files with no score (found through a filter branch) follow the scored ones, newest first
+            let tie = if scored.has_unscored {
+                "CASE WHEN score > 0 THEN 0 ELSE -f.updated_at END, "
+            } else {
+                ""
+            };
             let sql = format!(
-                "SELECT f.path, f.basename, f.folder, f.body_hash, \
-                        -bm25(notes_fts, {BM25_WEIGHTS}) AS score, f.mtime, {TITLE_OVERRIDE_SQL}, \
+                "{}SELECT f.path, f.basename, f.folder, f.body_hash, \
+                        {} AS score, f.mtime, {TITLE_OVERRIDE_SQL}, \
                         f.kind, f.size, f.updated_at \
-                 {from}{cond_sql} ORDER BY score DESC, f.path LIMIT {lim} OFFSET {off}"
+                 FROM {} WHERE {}{cond_sql} ORDER BY score DESC, {tie}f.path LIMIT {lim} OFFSET {off}",
+                scored.with, scored.score, scored.from, scored.where_
             );
+            let mut args = scored.binds.clone();
+            args.extend(cond_args.iter().cloned());
             let mut st = c.prepare(&sql)?;
-            let rows = st.query_map(params_from_iter(base.iter()), |r| {
+            let rows = st.query_map(params_from_iter(args.iter()), |r| {
                 Ok(RawHit {
                     path: r.get(0)?,
                     title: r.get(1)?,
@@ -447,9 +477,19 @@ impl Index {
                 );
                 r.score = combine(r.score, boost);
             }
+            // an unscored file (a filter branch) sorts as a listing does: opened first, then newest
+            let listing = |r: &RawHit| {
+                (r.score <= 0.0).then(|| {
+                    empty_query_key(Recency {
+                        opened_ms: opts.opened.get(&r.path).copied(),
+                        updated_ms: r.updated_ms,
+                    })
+                })
+            };
             raw.sort_by(|a, b| {
                 b.score
                     .total_cmp(&a.score)
+                    .then_with(|| listing(b).cmp(&listing(a)))
                     .then_with(|| a.path.cmp(&b.path))
             });
             raw.into_iter().skip(offset).take(limit).collect()
@@ -460,13 +500,17 @@ impl Index {
         let snippet_len = opts.snippet_len.unwrap_or(DEFAULT_SNIPPET_LEN) as usize;
         let max_snippets = opts.max_snippets.unwrap_or(DEFAULT_SNIPPETS) as usize;
         let mut hits = Vec::with_capacity(raw.len());
+        let via_filters = if case { plan.via_filters() } else { None };
         let matcher = if case || max_snippets > 0 {
             Some(LineMatcher::new()?)
         } else {
             None
         };
         for r in raw {
-            let (mut snippets, stale) = match (&matcher, &parsed.line_expr) {
+            // a file found only through a filter branch has no score and no lines to show
+            let unscored = r.score <= 0.0;
+            let (mut snippets, stale) = match (&matcher, &plan.line_expr) {
+                _ if unscored => (Vec::new(), false),
                 (Some(m), Some(expr)) => {
                     let max = if case { usize::MAX } else { max_snippets };
                     match kinds::by_id(&r.kind).map_or(TextSource::Disk, |k| k.text) {
@@ -485,10 +529,19 @@ impl Index {
                 }
                 _ => (Vec::new(), false),
             };
-            if case {
-                snippets.retain_mut(|s| keep_case_matches(s, &parsed.positives));
+            let mut score = r.score;
+            if case && !unscored {
+                snippets.retain_mut(|s| keep_case_matches(s, &plan.positives));
                 if snippets.is_empty() {
-                    continue;
+                    // no line has the exact spelling: the file stays only when a filter branch
+                    // accepts it without its text (`Foo OR tag:x`), then it is an unscored hit
+                    let Some((via, via_args)) = &via_filters else {
+                        continue;
+                    };
+                    if !self.accepted_by(&r.path, via, via_args)? {
+                        continue;
+                    }
+                    score = 0.0;
                 }
                 snippets.truncate(max_snippets);
             }
@@ -498,7 +551,7 @@ impl Index {
                 title_override: r.title_override,
                 folder: r.folder,
                 kind: r.kind,
-                score: r.score,
+                score,
                 fuzzy: false,
                 snippets,
                 stale,
@@ -515,7 +568,7 @@ impl Index {
             // A `.base` or an image has no full-text row, so its name is the only way to it:
             // always list it, ahead of the body matches, however many notes matched the text.
             let bases = self.fuzzy_hits(
-                &parsed,
+                &plan,
                 opts,
                 (&cond_sql, &cond_args),
                 FuzzyKind::NameOnly,
@@ -531,7 +584,7 @@ impl Index {
                     let seen: std::collections::HashSet<String> =
                         hits.iter().map(|h| h.path.clone()).collect();
                     let extra = self.fuzzy_hits(
-                        &parsed,
+                        &plan,
                         opts,
                         (&cond_sql, &cond_args),
                         FuzzyKind::Text,
@@ -554,8 +607,14 @@ impl Index {
     /// A query made only of filters, at least one positive (`tag:x`, `kind:pdf`, `path:x`): every
     /// matching file, the way an empty query lists files (`rank::empty_query_key`: opened first,
     /// then newest modified), in the shape of a normal page (no snippets, score 0).
-    fn filter_only(&self, parsed: &ParsedQuery, opts: &SearchOptions) -> Res<SearchPage> {
-        let (cond_sql, cond_args) = conditions(parsed, opts)?;
+    fn filter_only(
+        &self,
+        (pred, mut cond_args): (String, Vec<SqlValue>),
+        (opt_sql, opt_args): (&str, &[SqlValue]),
+        opts: &SearchOptions,
+    ) -> Res<SearchPage> {
+        let cond_sql = format!(" AND {pred}{opt_sql}");
+        cond_args.extend(opt_args.iter().cloned());
         let limit = opts.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT) as usize;
         let offset = opts.offset as usize;
         let (hits, total) = self.read(|c| {
@@ -638,7 +697,7 @@ impl Index {
     #[allow(clippy::too_many_arguments)]
     fn fuzzy_hits(
         &self,
-        parsed: &ParsedQuery,
+        plan: &Plan,
         opts: &SearchOptions,
         (cond_sql, cond_args): (&str, &[SqlValue]),
         kind: FuzzyKind,
@@ -646,16 +705,22 @@ impl Index {
         room: usize,
         now_ms: i64,
     ) -> Res<Vec<SearchHit>> {
-        let words: Vec<&str> = parsed
-            .positives
-            .iter()
-            .flat_map(|t| t.words.iter().map(String::as_str))
-            .collect();
+        let words: Vec<String> = plan.positives.iter().flat_map(Term::words).collect();
         let q = PreparedQuery::new(&words.join(" "));
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let min_score = FUZZY_MIN_PER_CHAR * q.char_count() as f64;
+        // the query's filters still hold, whatever the text says (`Plan::fuzzy_condition`)
+        let (cond_sql, cond_args): (String, Vec<SqlValue>) = {
+            let (mut sql, mut args) = (cond_sql.to_string(), cond_args.to_vec());
+            if let Some((c, b)) = plan.fuzzy_condition() {
+                sql.push_str(&format!(" AND {c}"));
+                args.extend(b);
+            }
+            (sql, args)
+        };
+        let (cond_sql, cond_args) = (cond_sql.as_str(), cond_args.as_slice());
         let (names, secondary) = self.read(|c| {
             let sql = format!(
                 "SELECT f.id, f.path, f.basename, f.folder, f.updated_at, {TITLE_OVERRIDE_SQL}, f.name, f.kind \
@@ -805,7 +870,7 @@ fn keep_case_matches(s: &mut Snippet, positives: &[Term]) -> bool {
     let ok = |range: &[u32; 2]| {
         let text = String::from_utf16_lossy(&utf16[range[0] as usize..range[1] as usize]);
         positives.iter().any(|t| {
-            t.words.iter().any(|w| {
+            t.words().iter().any(|w| {
                 if t.prefix {
                     text.starts_with(w.as_str())
                 } else {

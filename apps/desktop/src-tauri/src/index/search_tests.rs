@@ -409,8 +409,12 @@ fn arbitrary_input_never_errors() {
                 case_sensitive: case,
                 ..Default::default()
             };
+            // a structural mistake is an explicit `Invalid`; an SQL or FTS error never is
             if let Err(e) = index.search(&q, &o) {
-                panic!("query {q:?} failed: {e}");
+                assert!(
+                    matches!(e, IndexError::Invalid(_)),
+                    "query {q:?} failed: {e}"
+                );
             }
         }
     }
@@ -429,9 +433,9 @@ fn arbitrary_input_never_errors() {
         "{harbour}",
         "harbour NOT lovely",
     ] {
-        index
-            .search(q, &SearchOptions::default())
-            .unwrap_or_else(|e| panic!("{q:?}: {e}"));
+        if let Err(e) = index.search(q, &SearchOptions::default()) {
+            assert!(matches!(e, IndexError::Invalid(_)), "{q:?}: {e}");
+        }
     }
 }
 
@@ -545,6 +549,7 @@ fn perf_smoke_cold_build_and_query_latency() {
     };
     let (_v0, _i0, base_t, base_size, _) = measure(false);
     let (_v1, index, fts_t, fts_total, fts_bytes) = measure(true);
+    let index = Arc::new(index);
     let t = Instant::now();
     index.fts_maintenance(FtsMaintenance::Optimize).unwrap();
     let optimize_t = t.elapsed();
@@ -559,6 +564,11 @@ fn perf_smoke_cold_build_and_query_latency() {
         format!("{}*", &w1[..3]),
         format!("{w1} -{w2}"),
         format!("tag:t3 {w5}"),
+        // boolean shapes: a filter branch beside a word, a filter minus a word, a group
+        format!("tag:t3 OR {w5}"),
+        format!("tag:t3 -{w5}"),
+        format!("path:d1 -{w1} -{w2}"),
+        format!("({w1} OR {w2}) -{w5}"),
     ];
     for q in &queries {
         let t = Instant::now();
@@ -581,6 +591,15 @@ fn perf_smoke_cold_build_and_query_latency() {
     }
     assert!(fts_t.as_secs() < 60 && base_t.as_secs() < 60);
     assert!(lat.iter().all(|(_, d, _)| d.as_millis() < 1500), "{lat:?}");
+    // a text query with a Bases filter over 3000 notes
+    let t = Instant::now();
+    let o = SearchOptions {
+        bases_filter: Some("status == \"s1\"".into()),
+        ..Default::default()
+    };
+    let page = search_filtered(&index, &w1, &o).unwrap();
+    println!("perf: where: {:?} ({} hits)", t.elapsed(), page.total);
+    assert!(t.elapsed().as_millis() < 3000);
     assert_eq!(
         index
             .search("uniquemarker1234", &SearchOptions::default())
@@ -1057,4 +1076,625 @@ fn archived_files_are_left_out_of_search_and_listings_but_stay_in_the_index() {
     assert!(
         paths(&moved).contains(&shelved) && !paths(&moved).contains(&"Archive/Projects 2/Near.md")
     );
+}
+
+// ---------------------------------------------------------------------------
+// The boolean language (SPECs/search-spec.md "Query language")
+// ---------------------------------------------------------------------------
+
+/// A small budget vault: an agent query that mixes a tag and phrases is searched in `Projects/Budget`.
+fn budget_vault() -> V {
+    let v = V::new();
+    let dir = "Projects/Budget";
+    v.write(
+        &format!("{dir}/Bill.md"),
+        "---\ntags: [budget]\n---\nMonthly bill review.\n",
+    );
+    v.write(
+        &format!("{dir}/Egress.md"),
+        "There is a hidden cost in egress traffic.\n",
+    );
+    v.write(
+        &format!("{dir}/Idle.md"),
+        "Idle instances are pure waste, waste, waste.\n",
+    );
+    v.write(&format!("{dir}/Plain.md"), "Nothing relevant lives here.\n");
+    v.write("Other/Elsewhere.md", "waste elsewhere\n");
+    v.write(
+        "Archive2/Old.md",
+        "---\ntags: [budget]\n---\nwaste in an old note\n",
+    );
+    v
+}
+
+fn sorted(page: &SearchPage) -> Vec<&str> {
+    let mut p = paths(page);
+    p.sort_unstable();
+    p
+}
+
+#[test]
+fn a_filter_inside_an_or_is_an_alternative_not_a_condition_on_the_whole_query() {
+    let v = budget_vault();
+    let index = v.index();
+    let scope = SearchOptions {
+        folder: Some("Projects/Budget".into()),
+        ..Default::default()
+    };
+    let q = "tag:budget OR \"hidden cost\" OR \"waste\" OR \"stale\" OR \"idle\"";
+    let dir = "Projects/Budget";
+    let page = index.search(q, &scope).unwrap();
+    assert_eq!(
+        sorted(&page),
+        vec![
+            format!("{dir}/Bill.md"),
+            format!("{dir}/Egress.md"),
+            format!("{dir}/Idle.md")
+        ]
+    );
+    // text matches first (Idle has the most "waste"), then the file found only by its tag,
+    // with no snippet and score 0
+    let last = page.hits.last().unwrap();
+    assert!(last.path.ends_with("Bill.md") && last.score == 0.0 && last.snippets.is_empty());
+    assert!(page.hits[..2]
+        .iter()
+        .all(|h| h.score > 0.0 && !h.snippets.is_empty()));
+    // the old reading (the filter ANDed with the rest) found nothing here
+    assert_eq!(
+        search(&index, "tag:budget waste").total,
+        1 // Archive2/Old.md carries the tag and the word
+    );
+}
+
+#[test]
+fn operators_precedence_groups_and_not() {
+    let v = fixture();
+    let index = v.index();
+    let n = |q: &str| sorted(&search(&index, q)).len();
+    // NOT > AND > OR
+    assert_eq!(n("secret OR lovely"), 2);
+    assert_eq!(n("budget AND roadmap"), 2);
+    assert_eq!(n("budget roadmap"), 2);
+    assert_eq!(
+        paths(&search(&index, "secret OR lovely budget")),
+        vec!["Projects/Beta.md"]
+    );
+    assert_eq!(
+        sorted(&search(&index, "(secret OR lovely) harbour")),
+        vec!["Journal/Trip.md"]
+    );
+    assert_eq!(n("budget NOT review"), 1);
+    assert_eq!(n("budget -review"), 1);
+    assert_eq!(n("NOT review budget"), 1);
+    assert_eq!(n("budget AND NOT (review OR secret)"), 0);
+    assert_eq!(n("budget (review OR secret)"), 2);
+    assert_eq!(n("((budget))"), 2);
+    // `a OR b -c` is a OR (b AND NOT c)
+    assert_eq!(paths(&search(&index, "secret OR review -budget")).len(), 1);
+    // lowercase operators are words; quoted or dashed ones are data
+    assert_eq!(n("harbour and lovely"), 0);
+    assert_eq!(n("\"budget\" \"OR\" roadmap"), 0);
+    // exclusion alone matches nothing, with or without a group
+    assert_eq!(n("-secret"), 0);
+    assert_eq!(n("NOT (secret OR lovely)"), 0);
+    // a negated group beside a positive branch is the rest of the vault
+    assert!(n("secret OR NOT harbour") > 3);
+}
+
+#[test]
+fn filters_are_terms_inside_groups_and_not() {
+    let v = budget_vault();
+    let index = v.index();
+    let p = |q: &str| -> Vec<String> {
+        sorted(&search(&index, q))
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(
+        p("waste NOT path:Archive2"),
+        vec![
+            "Other/Elsewhere.md".to_string(),
+            "Projects/Budget/Idle.md".to_string()
+        ]
+    );
+    assert_eq!(p("waste -path:Archive2 -path:Other").len(), 1);
+    assert_eq!(p("(tag:budget OR file:Egress) -path:Archive2").len(), 2);
+    assert_eq!(p("(tag:budget OR path:Other) waste").len(), 2);
+    // the flat way: filters AND the text; repeated kind: are alternatives
+    assert_eq!(p("waste tag:budget").len(), 1);
+    assert_eq!(p("waste kind:note kind:pdf").len(), 3);
+    assert_eq!(p("waste kind:pdf").len(), 0);
+    // a filter-only query with groups lists files, no snippets
+    let page = search(&index, "(tag:budget OR path:Other) -path:Archive2");
+    assert_eq!(page.total, 2);
+    assert!(page
+        .hits
+        .iter()
+        .all(|h| h.snippets.is_empty() && h.score == 0.0));
+    // only exclusions of filters match nothing
+    assert_eq!(search(&index, "NOT path:Archive2").total, 0);
+}
+
+#[test]
+fn a_file_matched_by_several_branches_scores_their_sum_and_unscored_files_come_last_newest_first() {
+    let v = budget_vault();
+    let index = v.index();
+    let dir = "Projects/Budget";
+    // Idle matches both text branches; Egress one; Bill is found by tag only
+    set_mtime(&v, &format!("{dir}/Bill.md"), 1_000);
+    index
+        .index_paths_blocking(vec![v
+            .vault
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(format!("{dir}/Bill.md"))])
+        .unwrap();
+    let page = search(&index, "tag:budget OR waste OR idle");
+    let by = |s: &str| page.hits.iter().find(|h| h.path.ends_with(s)).unwrap();
+    assert!(
+        by("Idle.md").score > by("Elsewhere.md").score,
+        "two branches beat one"
+    );
+    let unscored: Vec<&str> = page
+        .hits
+        .iter()
+        .filter(|h| h.score == 0.0)
+        .map(|h| h.path.as_str())
+        .collect();
+    assert!(unscored
+        .iter()
+        .all(|p| p.ends_with("Bill.md") || p.ends_with("Old.md")));
+    let first_unscored = page.hits.iter().position(|h| h.score == 0.0).unwrap();
+    assert!(page.hits[first_unscored..].iter().all(|h| h.score == 0.0));
+}
+
+#[test]
+fn the_fuzzy_fallback_keeps_the_filters_of_the_query() {
+    let v = fixture();
+    v.write("People/François Lamarre.md", "Met at the conference.\n");
+    let index = v.index();
+    let o = SearchOptions {
+        fuzzy: true,
+        ..Default::default()
+    };
+    let hit = |q: &str| {
+        index
+            .search(q, &o)
+            .unwrap()
+            .hits
+            .iter()
+            .any(|h| h.path.ends_with("François Lamarre.md") && h.fuzzy)
+    };
+    assert!(hit("francios lamare"));
+    assert!(hit("francios lamare path:People"));
+    assert!(hit("francios lamare (path:People OR tag:zzz)"));
+    assert!(!hit("francios lamare path:Journal"));
+    assert!(!hit("francios lamare -path:People"));
+}
+
+#[test]
+fn the_palette_never_errors_on_a_query_in_the_middle_of_being_typed() {
+    let v = budget_vault();
+    let index = v.index();
+    let o = SearchOptions {
+        as_you_type: true,
+        ..Default::default()
+    };
+    let full = "(waste OR \"hidden cost\") AND NOT path:Archive2 -tag:x OR (idle";
+    for end in 0..=full.len() {
+        if full.is_char_boundary(end) {
+            index
+                .search(&full[..end], &o)
+                .unwrap_or_else(|e| panic!("{:?}: {e}", &full[..end]));
+        }
+    }
+    assert_eq!(
+        index.search("(waste OR ide", &o).unwrap().total,
+        4 // waste: Idle, Elsewhere, Old; ide* finds Idle again, already counted
+            - 1
+    );
+}
+
+#[test]
+fn structural_mistakes_are_explicit_errors_for_the_cli_and_the_agent() {
+    let v = budget_vault();
+    let index = v.index();
+    for q in [
+        "(waste OR idle",
+        "waste OR",
+        "NOT",
+        "waste ()",
+        "OR waste",
+        "kind:nope waste",
+    ] {
+        assert!(
+            matches!(search_err(&index, q), IndexError::Invalid(_)),
+            "{q}"
+        );
+    }
+}
+
+fn search_err(index: &Index, q: &str) -> IndexError {
+    index.search(q, &SearchOptions::default()).unwrap_err()
+}
+
+#[test]
+fn operator_heavy_random_input_never_makes_an_sql_or_fts_error() {
+    let v = budget_vault();
+    let index = v.index();
+    let atoms = [
+        "(",
+        ")",
+        "OR",
+        "AND",
+        "NOT",
+        "-",
+        "waste",
+        "\"hidden cost\"",
+        "idle*",
+        "tag:budget",
+        "-path:Archive2",
+        "kind:note",
+        "ext:md",
+        "file:Bill",
+        "((",
+        "))",
+        "\"",
+        "*",
+        "!!!",
+        "-(",
+        "NEAR(a",
+        "a)",
+    ];
+    let mut seed = 0xD1B54A32D192ED03u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..1500 {
+        let n = (next() % 9) as usize;
+        let q = (0..n)
+            .map(|_| atoms[(next() % atoms.len() as u64) as usize])
+            .collect::<Vec<_>>()
+            .join(if next() % 4 == 0 { "" } else { " " });
+        for (case, as_you_type) in [(false, false), (true, false), (false, true)] {
+            // the options a surface adds: recency, a folder scope, the kind chips
+            for extra in 0..3 {
+                let o = SearchOptions {
+                    case_sensitive: case,
+                    as_you_type,
+                    fuzzy: !case,
+                    recency: extra == 1,
+                    folder: (extra == 2).then(|| "Projects".to_string()),
+                    kinds: if extra == 2 {
+                        vec!["note".to_string()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                };
+                match index.search(&q, &o) {
+                    Ok(_) => {}
+                    Err(IndexError::Invalid(_)) if !as_you_type => {}
+                    Err(e) => panic!("query {q:?} (as_you_type {as_you_type}) failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flat_queries_keep_one_leaf_and_the_old_ranking() {
+    use super::search_plan::Plan;
+    use super::search_query::parse_query;
+    // `a b -c tag:x` is one MATCH and a condition: the old shape, driven by the FTS table
+    let plan = Plan::compile(&parse_query("a b -c tag:x", false).unwrap()).unwrap();
+    let s = plan.scored();
+    assert!(
+        s.from.starts_with("notes_fts CROSS JOIN files f"),
+        "{}",
+        s.from
+    );
+    assert!(!s.has_unscored);
+    assert_eq!(s.binds.len(), 2, "one MATCH and one tag");
+    // a filter branch of an OR has no driver
+    let plan = Plan::compile(&parse_query("a OR tag:x", false).unwrap()).unwrap();
+    assert!(plan.scored().has_unscored);
+}
+
+// ---------------------------------------------------------------------------
+// `where`: a Bases filter ANDed with the query (index/search_where.rs)
+// ---------------------------------------------------------------------------
+
+fn props_vault() -> V {
+    let v = V::new();
+    v.write("Tasks/One.md", "---\nstatus: open\nrating: 5\ndone: true\ndue: 2026-12-01\naliases: [Plan, Roadmap]\nrelated: \"[[Two]]\"\ncreated_at: 2020-01-01T00:00:00Z\n---\nBudget meeting notes.\n");
+    v.write(
+        "Tasks/Two.md",
+        "---\nstatus: Closed\nrating: 3\ndone: false\ndue: 2027-02-01\n---\nBudget follow up.\n",
+    );
+    v.write(
+        "Tasks/Three.md",
+        "---\nrating: 5.0\n---\nNo status here, budget too.\n",
+    );
+    v.write(
+        "Other/Four.md",
+        "---\nstatus: open\n---\nUnrelated words.\n",
+    );
+    v.write("Other/paper.pdf", "%PDF-1.4 not really a pdf\n");
+    v
+}
+
+fn filtered(index: &Arc<Index>, q: &str, w: &str) -> Result<Vec<String>, IndexError> {
+    let o = SearchOptions {
+        bases_filter: Some(w.to_string()),
+        ..Default::default()
+    };
+    let page = search_filtered(index, q, &o)?;
+    let mut p: Vec<String> = page.hits.iter().map(|h| h.path.clone()).collect();
+    p.sort();
+    Ok(p)
+}
+
+use std::sync::Arc;
+
+#[test]
+fn where_alone_lists_the_files_the_filter_accepts_with_no_snippets() {
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    let o = SearchOptions {
+        bases_filter: Some("status == \"open\"".into()),
+        ..Default::default()
+    };
+    let page = search_filtered(&index, "", &o).unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page
+        .hits
+        .iter()
+        .all(|h| h.snippets.is_empty() && h.score == 0.0));
+    assert_eq!(
+        filtered(&index, "", "status == \"open\"").unwrap(),
+        ["Other/Four.md", "Tasks/One.md"]
+    );
+}
+
+#[test]
+fn where_is_anded_with_the_text_the_scope_and_the_boolean_query() {
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    assert_eq!(
+        filtered(&index, "budget", "status == \"open\"").unwrap(),
+        ["Tasks/One.md"]
+    );
+    assert_eq!(
+        filtered(&index, "budget OR unrelated", "status == \"open\"").unwrap(),
+        ["Other/Four.md", "Tasks/One.md"]
+    );
+    assert_eq!(
+        filtered(
+            &index,
+            "(budget OR unrelated) -path:Other",
+            "status == \"open\""
+        )
+        .unwrap(),
+        ["Tasks/One.md"]
+    );
+    // the search's own scope narrows what the engine looks at
+    let o = SearchOptions {
+        folder: Some("Other".into()),
+        bases_filter: Some("status == \"open\"".into()),
+        ..Default::default()
+    };
+    assert_eq!(search_filtered(&index, "", &o).unwrap().total, 1);
+    // text and properties are only ANDed: a word the filtered files lack finds nothing
+    assert!(filtered(&index, "unrelated", "rating == 5")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn where_compares_each_property_type_the_way_bases_does() {
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    let w = |e: &str| filtered(&index, "", e).unwrap();
+    // string: exact (Bases equality is case-sensitive), a missing property is null
+    assert_eq!(w("status == \"Closed\""), ["Tasks/Two.md"]);
+    assert!(w("status == \"closed\"").is_empty());
+    assert_eq!(w("status.lower() == \"closed\""), ["Tasks/Two.md"]);
+    // number: 5 and 5.0 are the same number
+    assert_eq!(w("rating == 5"), ["Tasks/One.md", "Tasks/Three.md"]);
+    assert_eq!(
+        w("rating > 4 && rating < 6"),
+        ["Tasks/One.md", "Tasks/Three.md"]
+    );
+    // boolean
+    assert_eq!(w("done == true"), ["Tasks/One.md"]);
+    assert_eq!(w("done == false"), ["Tasks/Two.md"]);
+    // date
+    assert_eq!(w("due < date(\"2027-01-01\")"), ["Tasks/One.md"]);
+    // list contains
+    assert_eq!(w("aliases.contains(\"Plan\")"), ["Tasks/One.md"]);
+    assert_eq!(w("aliases.contains(\"Nope\")").len(), 0);
+    // link
+    assert_eq!(w("related.asFile().basename == \"Two\""), ["Tasks/One.md"]);
+    // file fields work for every kind, a PDF has no properties
+    assert_eq!(w("file.ext == \"pdf\""), ["Other/paper.pdf"]);
+    assert!(!w("status == \"open\"").contains(&"Other/paper.pdf".to_string()));
+    // Writer's created_at is a property like another
+    assert_eq!(w("created_at < date(\"2021-01-01\")"), ["Tasks/One.md"]);
+    // the engine's own tag pushdown and functions
+    assert_eq!(
+        w("file.inFolder(\"Other\") && status == \"open\""),
+        ["Other/Four.md"]
+    );
+}
+
+#[test]
+fn where_errors_are_explicit_and_carry_the_expression_and_the_cause() {
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    let IndexError::Invalid(msg) = filtered(&index, "", "status ==").unwrap_err() else {
+        panic!("a syntax error is Invalid");
+    };
+    assert!(
+        msg.contains("where `status ==`") && msg.contains("column"),
+        "{msg}"
+    );
+    let IndexError::Invalid(msg) = filtered(&index, "budget", "nosuchfunction(1)").unwrap_err()
+    else {
+        panic!("an evaluation error is Invalid");
+    };
+    assert!(msg.contains("nosuchfunction"), "{msg}");
+    // an unresolved filter never silently searches without it
+    let o = SearchOptions {
+        bases_filter: Some("rating == 5".into()),
+        ..Default::default()
+    };
+    assert!(v.index().search("budget", &o).is_err());
+}
+
+#[test]
+fn where_works_with_the_bases_feature_off() {
+    // the feature switch closes the `base` file kind's gate (`Policy.features_off`); `where` reaches
+    // only the core engine in `crate::bases`, so it still answers
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    let off = crate::code_files::Policy {
+        features_off: ["bases".to_string()].into(),
+        ..Default::default()
+    };
+    *index.shared.policy_override.lock() = Some(off);
+    index.refresh_blocking().unwrap();
+    assert_eq!(
+        filtered(&index, "", "status == \"open\"").unwrap(),
+        vec!["Other/Four.md".to_string(), "Tasks/One.md".to_string()]
+    );
+    // and the grep: this file names no feature and no Tauri type
+    let src = include_str!("search_where.rs");
+    assert!(!src.contains("features::") && !src.contains("tauri"));
+}
+
+#[test]
+fn a_filter_with_only_negated_words_is_a_filter_query_not_a_text_one() {
+    let v = budget_vault();
+    let index = v.index();
+    let page = search(&index, "tag:budget -draft");
+    assert_eq!(page.total, 2);
+    assert!(page
+        .hits
+        .iter()
+        .all(|h| h.snippets.is_empty() && h.score == 0.0));
+}
+
+#[test]
+fn a_file_found_only_through_a_filter_branch_is_kept_unscored_and_unflagged_under_case() {
+    let v = budget_vault();
+    let index = v.index();
+    let case = SearchOptions {
+        case_sensitive: true,
+        ..Default::default()
+    };
+    let page = index.search("tag:budget OR waste", &case).unwrap();
+    let bill = page
+        .hits
+        .iter()
+        .find(|h| h.path.ends_with("Bill.md"))
+        .unwrap();
+    assert_eq!(bill.score, 0.0);
+    assert!(bill.snippets.is_empty() && !bill.stale);
+    let r = relevance(&page.hits, true);
+    let i = page
+        .hits
+        .iter()
+        .position(|h| h.path.ends_with("Bill.md"))
+        .unwrap();
+    assert_eq!((r[i].kind, r[i].score), (MatchKind::Filter, None));
+}
+
+#[test]
+fn an_unknown_function_in_where_is_an_error_even_when_no_file_could_reach_it() {
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    let IndexError::Invalid(msg) =
+        filtered(&index, "zzzznomatch", "nosuchfunction(1)").unwrap_err()
+    else {
+        panic!("Invalid");
+    };
+    assert!(msg.contains("unknown function nosuchfunction()"), "{msg}");
+    let IndexError::Invalid(msg) =
+        filtered(&index, "zzzznomatch", "status.nosuchmethod()").unwrap_err()
+    else {
+        panic!("Invalid");
+    };
+    assert!(msg.contains("nosuchmethod"), "{msg}");
+}
+
+#[test]
+fn deeply_nested_not_is_bounded_like_parentheses() {
+    let v = budget_vault();
+    let index = v.index();
+    let q = format!("{}waste", "NOT ".repeat(200));
+    assert!(matches!(
+        index.search(&q, &SearchOptions::default()),
+        Err(IndexError::Invalid(_))
+    ));
+}
+
+#[test]
+fn an_explicit_and_ends_a_run_of_alternative_filters() {
+    use super::search_query::{parse_query, Expr};
+    // `kind:pdf` stays required: only filters of one run are alternatives
+    let Expr::And(v) = parse_query("kind:pdf AND tag:budget kind:code", false).unwrap() else {
+        panic!("an AND of three");
+    };
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(v.iter().all(|e| matches!(e, Expr::Filter(_))));
+    // the implicit run is still alternatives
+    assert!(matches!(
+        parse_query("kind:pdf kind:code", false).unwrap(),
+        Expr::Or(_)
+    ));
+}
+
+#[test]
+fn a_bad_where_is_an_error_even_when_the_query_selects_nothing() {
+    let v = props_vault();
+    let index = Arc::new(v.index());
+    for (q, w, what) in [
+        ("zzzznomatch", "file.hasTag()", "does not take 0"),
+        ("-draft", "nosuchfunction(1)", "unknown function"),
+        ("-draft", "status ==", "column"),
+    ] {
+        let IndexError::Invalid(msg) = filtered(&index, q, w).unwrap_err() else {
+            panic!("{w}: Invalid");
+        };
+        assert!(msg.contains(what), "{w}: {msg}");
+    }
+}
+
+#[test]
+fn case_keeps_a_file_a_filter_branch_accepts_even_when_its_text_has_another_spelling() {
+    let v = V::new();
+    v.write(
+        "A.md",
+        "---\ntags: [budget]\n---\nonly lowercase waste here\n",
+    );
+    v.write("B.md", "no tag, lowercase waste too\n");
+    v.write("C.md", "Waste with the capital\n");
+    let index = v.index();
+    let case = SearchOptions {
+        case_sensitive: true,
+        ..Default::default()
+    };
+    let page = index.search("Waste OR tag:budget", &case).unwrap();
+    let paths: Vec<&str> = page.hits.iter().map(|h| h.path.as_str()).collect();
+    assert!(paths.contains(&"A.md"), "{paths:?}");
+    assert!(paths.contains(&"C.md"), "{paths:?}");
+    assert!(!paths.contains(&"B.md"), "{paths:?}");
+    let a = page.hits.iter().find(|h| h.path == "A.md").unwrap();
+    assert!(a.snippets.is_empty() && a.score == 0.0);
 }

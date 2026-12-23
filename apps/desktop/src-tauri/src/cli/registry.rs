@@ -15,6 +15,9 @@ pub struct ParamSpec {
     pub name: &'static str,
     pub required: bool,
     pub desc: &'static str,
+    /// The description when it is built at run time (the search query's language, from the filter
+    /// registry): read through [`ParamSpec::text`], never `desc`.
+    pub live: Option<fn() -> &'static str>,
     /// Taken as written (no `\n` unescaping, no quote stripping), and `@<vault file>` or `-`
     /// (stdin) stand for its text (`cli/mod.rs`, `resolve_verbatim_inputs`). Exclusive with
     /// `literal`. A JSON document is
@@ -106,6 +109,11 @@ impl Show {
 }
 
 impl ParamSpec {
+    /// What the parameter's description says: `live` when it has one, else `desc`.
+    pub fn text(&self) -> &'static str {
+        self.live.map_or(self.desc, |f| f())
+    }
+
     /// How the value reads ([`Show`]): what the parameter sets, else by rule from what it already
     /// declares: a standard-input parameter is code, a literal one JSON (shown as text when it does
     /// not parse), any other text.
@@ -474,6 +482,7 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         name,
         required: false,
         desc,
+        live: None,
         verbatim: false,
         literal: false,
         stdin: false,
@@ -549,6 +558,7 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         name,
         required: true,
         desc,
+        live: None,
         verbatim: false,
         literal: false,
         stdin: false,
@@ -572,14 +582,29 @@ pub(crate) const fn hidden(p: ParamSpec) -> ParamSpec {
     ParamSpec { hidden: true, ..p }
 }
 
-/// The query of the two search commands.
+/// The query of the two search commands: the one text of the language (`index::query_help`).
 const QUERY: ParamSpec = ParamSpec {
     show: Some(Show::Query),
-    ..req(
-        "query",
-        "words, \"phrase\", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/",
-    )
+    live: Some(crate::index::query_help),
+    ..p("query", "")
 };
+
+/// The properties argument of the two search commands (`index::search_where`): one Bases filter.
+const WHERE: ParamSpec = p(
+    "where",
+    "a filter on properties in the Bases language (the expressions of a .base file's filters), ANDed with query; it works without a query, then lists every file it accepts. Examples: status == \"open\"; file.hasTag(\"budget\") && created_at > date(\"2026-01-01\"); note[\"due date\"] < today(); aliases.contains(\"Plan\"). A PDF or code file has no properties. Property names: `writer properties types`; functions: `writer functions`. A syntax or evaluation error is reported, never an empty result",
+);
+
+/// The scope argument of the two search commands, and how it differs from `path:` in the query.
+const SEARCH_PATH: ParamSpec = p(
+    "path",
+    "only files in this vault folder and below, ANDed with the whole query (the path: filter inside the query is different: it matches anywhere in a path and can sit in OR, NOT and groups)",
+);
+const SEARCH_FORMAT: ParamSpec = p("format", "text (default) | json");
+const SEARCH_CASE: (&str, &str) = (
+    "case",
+    "match the exact case and accents of the words (examines only the best matches; a file found only through a filter branch of an OR has no matching line and is kept, unscored)",
+);
 
 /// A Python program run in Writer's sandbox: `run_python`'s `code`, and `skill_update`'s (ADR
 /// 2026-12-16), which is this declaration made optional. One parameter, given the same ways
@@ -696,7 +721,7 @@ macro_rules! cmd {
 pub(crate) use cmd;
 
 /// The `score` flag of the two search commands.
-const SCORE_HELP: &str = "add score 0-1 (1 = best of this query) and match kind";
+const SCORE_HELP: &str = "prefix each result with its score (0 to 1, the best hit of this query is 1.00; 0 for a file found only through a filter) and how it matched: text, fuzzy, filter or regex (on by default in the agent tools)";
 
 pub static COMMANDS: &[CommandSpec] = &[
     // Vault
@@ -953,6 +978,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     // Search
     CommandSpec {
         mcp_default_flags: &["score"],
+        // query is optional (where= alone lists files): name the two ways to call it
+        shell_forms: &[&["query"], &["where"]],
         row: row(Kind::Search, "Searched", "Searching").titled(&["query", "path"]).counted("search", "searches"),
         ..cmd!(
         "search",
@@ -960,13 +987,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         "List files whose text or name matches a query, best match first",
         &[
             QUERY,
-            p("path", "limit to this folder"),
-            p("limit", "maximum number of files"),
-            p("format", "text | json")
+            WHERE,
+            SEARCH_PATH,
+            p("limit", "maximum number of files to return (default: every match)"),
+            SEARCH_FORMAT
         ],
         &[
-            ("total", "print only the count"),
-            ("case", "case sensitive"),
+            ("total", "print only the number of matching files"),
+            SEARCH_CASE,
             ("score", SCORE_HELP),
             ARCHIVED
         ],
@@ -978,6 +1006,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         mcp_default_flags: &["score"],
+        // query is optional (where= alone lists files): name the two ways to call it
+        shell_forms: &[&["query"], &["where"]],
         row: row(Kind::Search, "Searched", "Searching").titled(&["query", "path"]).counted("search", "searches"),
         ..cmd!(
         "search:context",
@@ -985,12 +1015,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Matching lines as path:line: text, best file first",
         &[
             QUERY,
-            p("path", "limit to this folder"),
-            p("limit", "maximum number of lines"),
-            p("format", "text | json")
+            WHERE,
+            SEARCH_PATH,
+            p("limit", "maximum number of lines to return (default: every matching line)"),
+            SEARCH_FORMAT
         ],
         &[
-            ("case", "case sensitive"),
+            SEARCH_CASE,
             ("score", SCORE_HELP),
             ARCHIVED
         ],
@@ -998,6 +1029,23 @@ pub static COMMANDS: &[CommandSpec] = &[
         Some("text"),
         reads,
         cmd_query::search_context
+    )
+    },
+    CommandSpec {
+        row: row(Kind::Search, "Listed functions", "Listing functions"),
+        ..cmd!(
+        "functions",
+        "Search",
+        "List the functions of the filter language (where= of search, and .base files), with signature and description",
+        &[
+            p("name", "only the functions with this name"),
+            p("format", "text (default) | json")
+        ],
+        NO_FLAGS,
+        &["text", "json"],
+        Some("text"),
+        reads,
+        cmd_query::functions
     )
     },
     // Properties
@@ -1728,7 +1776,7 @@ fn help_text(spec: &CommandSpec, env: &super::Env) -> String {
             out.push_str(&format!(
                 "  {:<10} {}{}\n",
                 format!("{}=", p.name),
-                p.desc,
+                p.text(),
                 if p.required { " (required)" } else { "" }
             ));
         }

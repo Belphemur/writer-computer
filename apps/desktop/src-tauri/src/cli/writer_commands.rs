@@ -264,6 +264,7 @@ mod tests {
                 "files",
                 "folder",
                 "folders",
+                "functions",
                 "graph_backlinks",
                 "graph_components",
                 "graph_deadends",

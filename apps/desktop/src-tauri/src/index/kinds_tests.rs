@@ -464,6 +464,31 @@ fn drawing_note(scene: &serde_json::Value, section: &str) -> String {
     )
 }
 
+/// Two or more element links the note's own text does not show used to index past the end of the
+/// "already shown" flags and end the walker thread. Each unshown link is one row, as each shown one is.
+#[test]
+fn a_drawing_note_with_several_unshown_element_links_indexes() {
+    let v = V::new();
+    v.write("Notes/Plan.md", "# Plan\n");
+    v.write("Notes/Other.md", "# Other\n");
+    v.write(
+        "D/Many.excalidraw.md",
+        drawing_note(
+            &drawing_with_links(&["[[Plan]]", "[[Other]]", "[[Plan]]"]),
+            "",
+        ),
+    );
+    let index = v.index();
+    index.refresh_blocking().unwrap();
+    let out: Vec<String> = index
+        .links("D/Many.excalidraw.md")
+        .unwrap()
+        .into_iter()
+        .map(|l| l.raw)
+        .collect();
+    assert_eq!(out, ["Plan", "Other", "Plan"]);
+}
+
 #[test]
 fn the_links_on_a_drawings_elements_are_links_of_the_drawing() {
     let v = V::new();

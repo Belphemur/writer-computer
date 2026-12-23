@@ -107,7 +107,7 @@ fn trim_folder(f: &str) -> &str {
     f.trim_matches('/')
 }
 
-fn like_escape(s: &str) -> String {
+pub(super) fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
