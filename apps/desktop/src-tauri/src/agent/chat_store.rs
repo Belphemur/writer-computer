@@ -1220,15 +1220,22 @@ pub fn handoff(
 
 /// Adopt the exact markdown a handoff delivered for `device_id` at `expected_epoch`: validate the
 /// frontmatter names this device and epoch, then write the bytes atomically without stamping or
-/// rewriting.
+/// rewriting. The disk note is re-read and re-checked under the write lock so a replayed or
+/// delayed adopt never rewinds a note that has moved on (spec 3.3 step 4).
 pub fn adopt_owned_handoff(
     root: &Path,
     chat_id: &str,
     device_id: &str,
     markdown: &str,
     expected_epoch: u32,
+    on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
+    if markdown.len() > MAX_NOTE_BYTES {
+        return Err(ChatStoreError::Invalid(format!(
+            "the adopted chat note is larger than {MAX_NOTE_BYTES} bytes"
+        )));
+    }
     let meta = meta_from_text(markdown)?
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
     if !meta.chat_id.eq_ignore_ascii_case(chat_id) {
@@ -1243,7 +1250,19 @@ pub fn adopt_owned_handoff(
     }
     let _guard = write_lock().lock();
     let abs = match find(root, chat_id)? {
-        Some(a) => a,
+        Some(a) => {
+            let disk = read_whole(&a)?;
+            let disk_meta = meta_from_text(&disk)?
+                .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+            let owned = disk_meta.owner.is_some() || disk_meta.owner_epoch.is_some();
+            if owned
+                && (disk_meta.owner.as_deref() != Some(device_id)
+                    || disk_meta.owner_epoch != Some(expected_epoch))
+            {
+                return Err(ownership_changed(&disk_meta));
+            }
+            a
+        }
         None => {
             let props = patch::read_properties(markdown)?;
             let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
@@ -1254,7 +1273,10 @@ pub fn adopt_owned_handoff(
         }
     };
     // the one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite)
-    let mut exact = |t: String| Ok::<_, VaultOpError>(t);
+    let mut exact = |t: String| {
+        on_write.wrote(&abs);
+        Ok::<_, VaultOpError>(t)
+    };
     vault_ops::write_note_at_shaped(
         root,
         &abs,

@@ -300,8 +300,8 @@ fn adopt_owned_handoff_validates_and_writes_exact_bytes() {
 
     // wrong device or epoch refuses and writes nothing
     let before = load(&root, ID).unwrap().1;
-    assert!(adopt_owned_handoff(&root, ID, "dev-a", &final_md, epoch).is_err());
-    assert!(adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch + 1).is_err());
+    assert!(adopt_owned_handoff(&root, ID, "dev-a", &final_md, epoch, &Quiet).is_err());
+    assert!(adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch + 1, &Quiet).is_err());
     assert_eq!(load(&root, ID).unwrap().1, before);
 
     // make the local note differ, then adopt the exact bytes
@@ -316,9 +316,116 @@ fn adopt_owned_handoff_validates_and_writes_exact_bytes() {
     )
     .unwrap();
     assert_ne!(load(&root, ID).unwrap().1, final_md);
-    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch).unwrap();
+    let seen = std::sync::Mutex::new(Vec::new());
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &|p: &Path| {
+        seen.lock().unwrap().push(p.to_path_buf())
+    })
+    .unwrap();
     assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
     assert_eq!(load(&root, ID).unwrap().1, final_md, "byte exact");
+    let path = find(&root, ID).unwrap().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![path],
+        "own-write mark saw the path"
+    );
+}
+
+#[test]
+fn adopt_owned_handoff_refuses_a_disk_note_that_moved_on() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: carry on."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch, 2);
+    // move the disk note to dev-c at epoch 3
+    let meta_b = meta_from_text(&final_md).unwrap().unwrap();
+    let (_, epoch3) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta_b),
+        "dev-c",
+        comment("dev-c", "next"),
+        6000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch3, 3);
+    let at_dev_c = load(&root, ID).unwrap().1;
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap_err();
+    match err {
+        ChatStoreError::OwnershipChanged { owner, epoch } => {
+            assert_eq!(owner.as_deref(), Some("dev-c"));
+            assert_eq!(epoch, Some(3));
+        }
+        other => panic!("expected OwnershipChanged, got {other:?}"),
+    }
+    assert_eq!(load(&root, ID).unwrap().1, at_dev_c);
+
+    // move it to dev-b at epoch 4: a newer epoch of the same device also refuses the stale adopt
+    let meta_c = meta_from_text(&at_dev_c).unwrap().unwrap();
+    let (_, epoch4) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta_c),
+        "dev-b",
+        comment("dev-b", "back"),
+        7000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch4, 4);
+    let at_dev_b4 = load(&root, ID).unwrap().1;
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap_err();
+    match err {
+        ChatStoreError::OwnershipChanged { owner, epoch } => {
+            assert_eq!(owner.as_deref(), Some("dev-b"));
+            assert_eq!(epoch, Some(4));
+        }
+        other => panic!("expected OwnershipChanged, got {other:?}"),
+    }
+    assert_eq!(load(&root, ID).unwrap().1, at_dev_b4);
+}
+
+#[test]
+fn adopt_owned_handoff_refuses_markdown_over_max_note_bytes() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: carry on."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let mut huge = final_md.clone();
+    huge.push_str(&"x".repeat(MAX_NOTE_BYTES));
+    assert!(huge.len() > MAX_NOTE_BYTES);
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &huge, epoch, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::Invalid(ref m) if m.contains("MAX_NOTE_BYTES") || m.contains("larger than")),
+        "{err:?}"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, final_md, "nothing was written");
 }
 
 #[test]

@@ -242,6 +242,8 @@ fn warn_session_write() {
 
 /// Write the session id/cli version to an existing note through `save_with`, keeping the disk's
 /// owner/epoch expectation (the strip of a handoff comment is the caller's text change).
+/// `device`: this device's id, if known; a note owned by another device is read-only here and is
+/// left untouched (spec 3.1).
 #[allow(clippy::too_many_arguments)]
 fn write_session_fields(
     root: &Path,
@@ -250,8 +252,14 @@ fn write_session_fields(
     meta: &chat_store::ChatMeta,
     session_id: &str,
     cli_version: Option<&str>,
+    device: Option<&str>,
     writes: &DesktopWrites,
 ) -> bool {
+    if let Some(owner) = meta.owner.as_deref() {
+        if Some(owner) != device {
+            return false;
+        }
+    }
     let mut next = text.to_string();
     if meta.session_id.as_deref() != Some(session_id) {
         next = match patch::set_property(&next, chat_store::K_SESSION, &json!(session_id), None) {
@@ -313,6 +321,7 @@ impl ChatPort for DesktopChats {
             text
         };
         let writes = self.writes_for(label);
+        let device = (self.device_id)();
         let _ = write_session_fields(
             root,
             &info.chat_id,
@@ -320,6 +329,7 @@ impl ChatPort for DesktopChats {
             &meta,
             &info.session_id,
             info.cli_version.as_deref(),
+            device.as_deref(),
             &writes,
         );
     }
@@ -342,6 +352,7 @@ impl ChatPort for DesktopChats {
             return;
         }
         let writes = self.writes_for(label);
+        let device = (self.device_id)();
         let _ = write_session_fields(
             root,
             chat_id,
@@ -349,6 +360,7 @@ impl ChatPort for DesktopChats {
             &meta,
             new_session_id,
             meta.cli_version.as_deref(),
+            device.as_deref(),
             &writes,
         );
     }
@@ -918,5 +930,67 @@ mod tests {
             );
             drop(d);
         }
+    }
+
+    fn session_info(session: &str) -> ChatSessionInfo {
+        ChatSessionInfo {
+            chat_id: OWNER_ID.into(),
+            session_id: session.into(),
+            cli_version: Some("2.1.346".into()),
+            model: None,
+            project_path: Some("Projects/Demo".into()),
+        }
+    }
+
+    #[test]
+    fn desktop_chats_does_not_write_another_devices_note_on_session_started_or_replaced() {
+        let (_d, root) = owner_vault();
+        let disk = owned_handoff_note(&root, Some("Studio Mac".into()), "Goal: carry on.");
+        assert!(disk.contains("writer:handoff"));
+        let info = session_info("ses-intruder");
+        desktop_for("dev-c").session_started(&root, "main", &info);
+        assert_eq!(
+            chat_store::load(&root, OWNER_ID).unwrap().1,
+            disk,
+            "a non-owner device leaves the note untouched"
+        );
+        assert!(chat_store::load(&root, OWNER_ID)
+            .unwrap()
+            .1
+            .contains("writer:handoff"));
+        desktop_for("dev-c").session_replaced(&root, "main", OWNER_ID, "ses-old", "ses-new");
+        assert_eq!(
+            chat_store::load(&root, OWNER_ID).unwrap().1,
+            disk,
+            "a non-owner device leaves the note untouched on replace"
+        );
+        assert!(chat_store::load(&root, OWNER_ID)
+            .unwrap()
+            .1
+            .contains("writer:handoff"));
+    }
+
+    #[test]
+    fn desktop_chats_still_writes_a_legacy_unowned_note() {
+        let (_d, root) = owner_vault();
+        let note = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/agent-chat-notes/basic.md"),
+        )
+        .unwrap();
+        chat_store::save(&root, OWNER_ID, &note, None).unwrap();
+        let before = chat_store::load(&root, OWNER_ID).unwrap().1;
+        let meta = chat_store::meta_from_text(&before).unwrap().unwrap();
+        assert!(meta.owner.is_none());
+        let info = session_info("ses-legacy");
+        desktop_for("dev-c").session_started(&root, "main", &info);
+        let after = chat_store::load(&root, OWNER_ID).unwrap().1;
+        let (meta, body) = chat_store::parse_note(&after).unwrap();
+        assert_eq!(meta.session_id.as_deref(), Some("ses-legacy"));
+        assert!(meta.owner.is_none(), "session start never claims the note");
+        assert_eq!(
+            body.turns.len(),
+            chat_store::parse_note(&before).unwrap().1.turns.len()
+        );
     }
 }
