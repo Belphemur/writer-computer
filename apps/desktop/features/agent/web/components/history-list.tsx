@@ -393,7 +393,13 @@ export function HistoryList({
 
   async function run(chat: ChatSummary, action: ChatAction, title?: string) {
     try {
-      const done = await client.action(chat.chatId, action, title);
+      const done = await client.action(
+        chat.chatId,
+        action,
+        title,
+        chat.owner ?? null,
+        chat.ownerEpoch ?? null,
+      );
       // a rename moves the note's file (its name follows its title): the open tab follows
       if (done) followChatNoteRename(chat.path, done.path);
       setRenaming(null);
@@ -456,7 +462,8 @@ export function HistoryList({
 
   async function cleanUp() {
     try {
-      for (const c of stale) await client.action(c.chatId, "delete");
+      for (const c of stale)
+        await client.action(c.chatId, "delete", undefined, c.owner ?? null, c.ownerEpoch ?? null);
       setNotice(`Moved ${stale.length} old chat${stale.length === 1 ? "" : "s"} to the Trash.`);
       setCleaning(false);
       await reload();

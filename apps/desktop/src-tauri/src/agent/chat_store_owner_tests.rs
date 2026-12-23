@@ -1,0 +1,396 @@
+use super::*;
+use tempfile::TempDir;
+
+const ID: &str = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+
+fn fixture(name: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/agent-chat-notes")
+        .join(name);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn vault() -> (TempDir, PathBuf) {
+    let d = TempDir::new().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    (d, root)
+}
+
+fn legacy(root: &Path) -> String {
+    save(root, ID, &fixture("basic.md"), None).unwrap();
+    load(root, ID).unwrap().1
+}
+
+fn owner_of(text: &str) -> (Option<String>, Option<u32>, Option<i64>) {
+    let m = meta_from_text(text).unwrap().unwrap();
+    (m.owner, m.owner_epoch, m.owner_at)
+}
+
+fn comment(to: &str, summary: &str) -> HandoffComment {
+    HandoffComment {
+        from: "dev-a".into(),
+        from_name: Some("Studio Mac".into()),
+        to: to.into(),
+        epoch: 0,
+        at: 0,
+        source: HandoffSource::Agent,
+        reason: None,
+        summary: summary.into(),
+    }
+}
+
+#[test]
+fn claim_sets_epoch_one_and_is_idempotent() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let s = claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    assert_eq!(s.owner.as_deref(), Some("dev-a"));
+    assert_eq!(s.owner_epoch, Some(1));
+    let text = load(&root, ID).unwrap().1;
+    assert_eq!(owner_of(&text), (Some("dev-a".into()), Some(1), Some(1000)));
+    // a second claim by the same device is a no-op (no epoch bump, no rewrite)
+    let again = claim_if_unowned(&root, ID, "dev-a", 2000, &Quiet).unwrap();
+    assert_eq!(again.owner_epoch, Some(1));
+    let after = load(&root, ID).unwrap().1;
+    assert_eq!(after, text);
+    assert_eq!(
+        owner_of(&after),
+        (Some("dev-a".into()), Some(1), Some(1000))
+    );
+}
+
+#[test]
+fn claim_by_another_device_reports_ownership_changed() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let before = load(&root, ID).unwrap().1;
+    let err = claim_if_unowned(&root, ID, "dev-b", 2000, &Quiet).unwrap_err();
+    match err {
+        ChatStoreError::OwnershipChanged { owner, epoch } => {
+            assert_eq!(owner.as_deref(), Some("dev-a"));
+            assert_eq!(epoch, Some(1));
+        }
+        other => panic!("expected OwnershipChanged, got {other:?}"),
+    }
+    assert_eq!(load(&root, ID).unwrap().1, before);
+}
+
+#[test]
+fn stale_save_and_action_return_ownership_changed_and_write_nothing() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let disk = load(&root, ID).unwrap().1;
+    let stale = ExpectedWriter::at(None, None);
+    let incoming = disk.replace("Plan the Q4 review", "Stale title");
+    let err = save_with(&root, ID, &incoming, None, &stale, &Quiet).unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(load(&root, ID).unwrap().1, disk, "stale save wrote nothing");
+
+    let err = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("Stale rename"),
+        true,
+        &ExpectedWriter::at(Some("dev-b".into()), Some(1)),
+        &Quiet,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(
+        load(&root, ID).unwrap().1,
+        disk,
+        "stale action wrote nothing"
+    );
+
+    // the matching expectation writes and keeps the owner keys through the merge
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let ok = save_with(&root, ID, &incoming, None, &expected, &Quiet).unwrap();
+    assert_eq!(ok.title, "Stale title");
+    let after = load(&root, ID).unwrap().1;
+    assert_eq!(
+        owner_of(&after),
+        (Some("dev-a".into()), Some(1), Some(1000)),
+        "generic saves never change owner keys"
+    );
+}
+
+#[test]
+fn handoff_bumps_once_clears_session_and_stores_the_comment() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let md = load(&root, ID).unwrap().1;
+    let meta = meta_from_text(&md).unwrap().unwrap();
+    assert!(meta.session_id.is_some() && meta.cli_version.is_some());
+    let expected = ExpectedWriter::from_meta(&meta);
+    let summary = "Goal: finish the review.\n--> not a comment end.\n<tag> & text";
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &expected,
+        "dev-b",
+        comment("dev-b", summary),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch, 2);
+    assert_eq!(
+        load(&root, ID).unwrap().1,
+        final_md,
+        "returns the final note"
+    );
+    let props = patch::read_properties(&final_md).unwrap();
+    assert_eq!(prop_str(&props, K_OWNER).as_deref(), Some("dev-b"));
+    assert_eq!(prop_i64(&props, K_OWNER_EPOCH), Some(2));
+    assert_eq!(prop_i64(&props, K_OWNER_AT), Some(5000));
+    assert_eq!(prop_i64(&props, K_UPDATED), Some(5000));
+    assert_eq!(prop_str(&props, K_SESSION), None);
+    assert_eq!(prop_str(&props, K_CLI_VERSION), None);
+    // the comment parsed back and is never in a message's text
+    let (parsed_meta, body) = parse_note(&final_md).unwrap();
+    assert_eq!(parsed_meta.owner.as_deref(), Some("dev-b"));
+    let c = body.handoff.clone().expect("handoff comment");
+    assert_eq!(c.from, "dev-a");
+    assert_eq!(c.from_name.as_deref(), Some("Studio Mac"));
+    assert_eq!(c.to, "dev-b");
+    assert_eq!(c.epoch, 2);
+    assert_eq!(c.at, 5000);
+    assert_eq!(c.source, HandoffSource::Agent);
+    assert_eq!(c.summary, summary);
+    assert!(body
+        .turns
+        .iter()
+        .all(|t| !t.text.contains("writer:handoff") && !t.text.contains("not a comment end")));
+    assert!(
+        final_md.contains("--> not a comment end")
+            || final_md.contains("--\\u003e not a comment end")
+    );
+    // the comment line itself cannot close early: the arrow is escaped
+    let line = final_md
+        .lines()
+        .find(|l| l.contains("writer:handoff"))
+        .unwrap();
+    assert!(line.contains("--\\u003e"), "{line}");
+    assert!(line.contains("\\u003c"), "{line}");
+    assert_eq!(
+        line.matches("-->").count(),
+        1,
+        "only the real close: {line}"
+    );
+
+    // a second handoff with the same expectation refuses and changes nothing
+    let before = load(&root, ID).unwrap().1;
+    let err = handoff(
+        &root,
+        ID,
+        &expected,
+        "dev-c",
+        comment("dev-c", "again"),
+        9000,
+        &Quiet,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(load(&root, ID).unwrap().1, before);
+    assert_eq!(owner_of(&before).1, Some(2), "bumped only once");
+}
+
+#[test]
+fn two_concurrent_handoffs_bump_the_epoch_once() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let results: Vec<_> = (0..2)
+        .map(|i| {
+            let root = root.clone();
+            let expected = expected.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                handoff(
+                    &root,
+                    ID,
+                    &expected,
+                    "dev-b",
+                    comment("dev-b", &format!("summary {i}")),
+                    5000,
+                    &Quiet,
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = results.into_iter().map(|t| t.join().unwrap()).collect();
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    let changed = results
+        .iter()
+        .filter(|r| matches!(r, Err(ChatStoreError::OwnershipChanged { .. })))
+        .count();
+    assert_eq!((ok, changed), (1, 1), "{results:?}");
+    let after = load(&root, ID).unwrap().1;
+    assert_eq!(owner_of(&after).1, Some(2));
+}
+
+#[test]
+fn a_failing_handoff_write_leaves_the_note_intact() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let path = find(&root, ID).unwrap().unwrap();
+    let dir = path.parent().unwrap().to_path_buf();
+    let before = load(&root, ID).unwrap().1;
+    let meta = meta_from_text(&before).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let old = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = handoff(
+            &root,
+            ID,
+            &expected,
+            "dev-b",
+            comment("dev-b", "summary"),
+            5000,
+            &Quiet,
+        );
+        std::fs::set_permissions(&dir, old).unwrap();
+        assert!(res.is_err(), "write into a read-only folder fails");
+    }
+    assert_eq!(
+        load(&root, ID).unwrap().1,
+        before,
+        "note intact on failed write"
+    );
+    assert_eq!(
+        owner_of(&before),
+        (Some("dev-a".into()), Some(1), Some(1000))
+    );
+}
+
+#[test]
+fn adopt_owned_handoff_validates_and_writes_exact_bytes() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &expected,
+        "dev-b",
+        comment("dev-b", "Goal: carry on."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+
+    // wrong device or epoch refuses and writes nothing
+    let before = load(&root, ID).unwrap().1;
+    assert!(adopt_owned_handoff(&root, ID, "dev-a", &final_md, epoch).is_err());
+    assert!(adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch + 1).is_err());
+    assert_eq!(load(&root, ID).unwrap().1, before);
+
+    // make the local note differ, then adopt the exact bytes
+    let local = before.replace("Plan the Q4 review", "Local title");
+    save_with(
+        &root,
+        ID,
+        &local,
+        None,
+        &ExpectedWriter::at(Some("dev-b".into()), Some(2)),
+        &Quiet,
+    )
+    .unwrap();
+    assert_ne!(load(&root, ID).unwrap().1, final_md);
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch).unwrap();
+    assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
+    assert_eq!(load(&root, ID).unwrap().1, final_md, "byte exact");
+}
+
+#[test]
+fn bound_note_keeps_the_handoff_comment_byte_for_byte() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let (final_md, _) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: summary."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let line = final_md
+        .lines()
+        .find(|l| l.contains("writer:handoff"))
+        .unwrap();
+    // grow the note to ~1 MiB with old messages before the tail
+    let body_start = crate::index::frontmatter::split(&final_md).body_start;
+    let mut big = String::from(&final_md[..body_start]);
+    for i in 0..1600 {
+        big.push_str(&format!(
+            "\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {{\"id\":\"a{i}\",\"at\":1}} -->\n\n{}\n",
+            "x".repeat(700)
+        ));
+    }
+    big.push('\n');
+    big.push_str(line);
+    big.push('\n');
+    assert!(big.len() > MAX_NOTE_BYTES, "{}", big.len());
+    let bounded = bound_note(&big, MAX_NOTE_BYTES).unwrap();
+    assert!(bounded.len() <= MAX_NOTE_BYTES);
+    assert!(bounded.contains(line), "the comment survived byte-for-byte");
+    assert!(bounded.contains("writer:trimmed") || bounded.contains("writer:truncated"));
+    assert!(parse_note(&bounded).unwrap().1.handoff.is_some());
+
+    // a comment that cannot fit the bound is refused, never truncated
+    assert!(bound_note(&big, 200).is_err());
+    let huge = comment("dev-b", &"y".repeat(5000));
+    let with_huge = with_handoff_comment(&fixture("basic.md"), &huge);
+    assert!(bound_note(&with_huge, 1000).is_err());
+}
+
+#[test]
+fn handoff_comment_json_escapes_and_omits_an_oversized_from_name() {
+    let mut c = comment("dev-b", "a --> b < c > d");
+    c.from_name = Some("n".repeat(81));
+    let line = c.comment_line();
+    assert!(line.starts_with("<!-- writer:handoff {"), "{line}");
+    assert!(line.ends_with(" -->"), "{line}");
+    assert!(!line.contains("fromName"), "{line}");
+    assert!(line.contains("a --\\u003e b \\u003c c \\u003e d"), "{line}");
+    assert_eq!(line.matches("-->").count(), 1, "{line}");
+    // round trip through parse_body
+    let note = format!("---\nwriter-chat-id: {ID}\n---\n\n{line}\n");
+    let body = parse_body(&note[crate::index::frontmatter::split(&note).body_start..]);
+    let parsed = body.handoff.expect("parsed");
+    assert_eq!(parsed.from_name, None);
+    assert_eq!(parsed.summary, "a --> b < c > d");
+    // a name of exactly the cap is kept
+    let mut ok = comment("dev-b", "x");
+    ok.from_name = Some("n".repeat(80));
+    let line = ok.comment_line();
+    assert!(
+        line.contains(&format!("\"fromName\":\"{}\"", "n".repeat(80))),
+        "{line}"
+    );
+}

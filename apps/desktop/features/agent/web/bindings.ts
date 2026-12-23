@@ -159,9 +159,9 @@ export const commands = {
 	 * the baseline a later save carries outside link changes against.
 	 */
 	agentAdoptChat: (chatId: string, markdown: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_adopt_chat", { chatId, markdown }, options),
-	agentSaveChat: (chatId: string, markdown: string, titleHint: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary>("plugin:agent|agent_save_chat", { chatId, markdown, titleHint }, options),
+	agentSaveChat: (chatId: string, markdown: string, titleHint: string | null, owner: string | null, epoch: number | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary>("plugin:agent|agent_save_chat", { chatId, markdown, titleHint, owner, epoch }, options),
 	/** Rename, pin, archive and delete (to the system Trash). `None` after a delete. */
-	agentChatAction: (chatId: string, action: ChatActionName, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary | null>("plugin:agent|agent_chat_action", { chatId, action, title }, options),
+	agentChatAction: (chatId: string, action: ChatActionName, title: string | null, owner: string | null, epoch: number | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary | null>("plugin:agent|agent_chat_action", { chatId, action, title, owner, epoch }, options),
 	/**
 	 * Automatic chat title (spec "Automatic chat titles"): one small `claude -p` call for a title,
 	 * applied through the chat store only while the user has not renamed the chat. Never an error
@@ -704,6 +704,12 @@ export type ChatSummary = {
 	parentId?: string | null,
 	branchMessage?: string | null,
 	branchedAt?: number | null,
+	/**
+	 *  Ownership keys of the chat note (spec `SPECs/server-mode-spec.md` 3.1); absent on legacy
+	 *  notes and on notes the pane has not claimed.
+	 */
+	owner?: string | null,
+	ownerEpoch?: number | null,
 };
 
 export type ClaudeTwin = {

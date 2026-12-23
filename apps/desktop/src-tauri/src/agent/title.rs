@@ -256,10 +256,12 @@ pub fn title_chat(
     if !messages.iter().any(|m| m.role == TitleRole::Assistant) {
         return Err(TitleError::NoReply);
     }
-    let note_model = chat_store::meta_from_text(&markdown)
-        .ok()
-        .flatten()
-        .and_then(|m| m.model);
+    let note_meta = chat_store::meta_from_text(&markdown).ok().flatten();
+    let expected = note_meta.as_ref().map_or_else(
+        chat_store::ExpectedWriter::none,
+        chat_store::ExpectedWriter::from_meta,
+    );
+    let note_model = note_meta.and_then(|m| m.model);
     // only a title the user asked for looks at where the chat ended up and takes guidance
     let (action, chat_model, opts) = match request {
         TitleRequest::Auto { chat_model } => {
@@ -274,7 +276,15 @@ pub fn title_chat(
     let chat_model = chat_model.map(str::to_string).or(note_model);
     let text = suggest_checked(asker, setting, chat_model.as_deref(), &messages, &opts)
         .map_err(TitleError::Failed)?;
-    match chat_store::action_with(root, chat_id, action, Some(&text), false, on_write) {
+    match chat_store::action_with(
+        root,
+        chat_id,
+        action,
+        Some(&text),
+        false,
+        &expected,
+        on_write,
+    ) {
         Ok(Some(summary)) => Ok(summary),
         Ok(None) => Err(TitleError::Failed(TitleFailure::Other)),
         Err(e) => Err(TitleError::Store(e)),

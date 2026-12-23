@@ -1116,6 +1116,12 @@ pub struct ChatSummary {
     pub branch_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branched_at: Option<i64>,
+    /// Ownership keys of the chat note (spec `SPECs/server-mode-spec.md` 3.1); absent on legacy
+    /// notes and on notes the pane has not claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_epoch: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
@@ -1708,6 +1714,8 @@ mod tests {
             parent_id: Some("p".into()),
             branch_message: Some("m1".into()),
             branched_at: Some(5),
+            owner: Some("dev-a".into()),
+            owner_epoch: Some(2),
         });
         round_trip(&ProjectInfo {
             path: "Projects/Demo".into(),

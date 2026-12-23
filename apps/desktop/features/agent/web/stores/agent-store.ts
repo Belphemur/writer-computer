@@ -758,7 +758,13 @@ const persistence = {
     this.instance ??= createChatSaver({
       delayMs: this.delayMs,
       save: (chatId, req) =>
-        this.history.save({ chatId, markdown: req.markdown, titleHint: req.titleHint }),
+        this.history.save({
+          chatId,
+          markdown: req.markdown,
+          titleHint: req.titleHint,
+          owner: req.owner ?? null,
+          epoch: req.epoch ?? null,
+        }),
       onSaved: (chatId, summary) => {
         useAgentStore.setState((s) =>
           s.chats[chatId]?.saveError
@@ -923,7 +929,11 @@ function scheduleSave(chatId: ChatId) {
     const note = notes[chatId];
     if (!chat || !note) return null;
     if (note.messages.length === 0) return null;
-    return buildNote(chat, note, Date.now(), chatModels[chatId]?.model);
+    return {
+      ...buildNote(chat, note, Date.now(), chatModels[chatId]?.model),
+      owner: (note.meta as { owner?: string | null }).owner ?? null,
+      epoch: (note.meta as { ownerEpoch?: number | null }).ownerEpoch ?? null,
+    };
   });
 }
 

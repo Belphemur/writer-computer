@@ -30,6 +30,9 @@ fn store_err(e: ChatStoreError) -> AppError {
         ChatStoreError::Invalid(m) => AppError::InvalidPath(m),
         ChatStoreError::NotFound(m) => AppError::NotFound(m),
         ChatStoreError::Io(m) => AppError::Io(m),
+        ChatStoreError::OwnershipChanged { .. } => {
+            AppError::Refused("the chat was handed off to another owner".into())
+        }
     }
 }
 
@@ -214,14 +217,24 @@ pub async fn agent_save_chat<R: Runtime>(
     chat_id: String,
     markdown: String,
     title_hint: Option<String>,
+    owner: Option<String>,
+    epoch: Option<u32>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<ChatSummary, AppError> {
     let root = root_of(&app, &webview)?;
     let own = WindowWrites::new(&app, &webview);
+    let expected = chat_store::ExpectedWriter::at(owner, epoch);
     blocking(move || {
-        chat_store::save_with(&root, &chat_id, &markdown, title_hint.as_deref(), &own)
-            .map_err(store_err)
+        chat_store::save_with(
+            &root,
+            &chat_id,
+            &markdown,
+            title_hint.as_deref(),
+            &expected,
+            &own,
+        )
+        .map_err(store_err)
     })
     .await
 }
@@ -258,12 +271,15 @@ pub async fn agent_chat_action<R: Runtime>(
     chat_id: String,
     action: ChatActionName,
     title: Option<String>,
+    owner: Option<String>,
+    epoch: Option<u32>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<Option<ChatSummary>, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
     let own = WindowWrites::new(&app, &webview);
+    let expected = chat_store::ExpectedWriter::at(owner, epoch);
     blocking(move || {
         let sessions = super::super::sessions(&app).ok();
         let app_data = app.path().app_data_dir().ok();
@@ -284,6 +300,7 @@ pub async fn agent_chat_action<R: Runtime>(
             &chat_id,
             action,
             title.as_deref(),
+            &expected,
             &own,
         )
     })
@@ -303,14 +320,23 @@ pub(crate) fn chat_action_in(
     chat_id: &str,
     action: ChatActionName,
     title: Option<&str>,
+    expected: &chat_store::ExpectedWriter,
     on_write: chat_store::OnWrite,
 ) -> Result<Option<ChatSummary>, AppError> {
     // read before the note goes
     let doomed = matches!(action, ChatActionName::Delete)
         .then(|| session_of(root, chat_id))
         .flatten();
-    let done = chat_store::action_with(root, chat_id, action.into(), title, false, on_write)
-        .map_err(store_err)?;
+    let done = chat_store::action_with(
+        root,
+        chat_id,
+        action.into(),
+        title,
+        false,
+        expected,
+        on_write,
+    )
+    .map_err(store_err)?;
     if let Some((backend_id, session_id)) = doomed {
         match sessions.map(|s| s.backend_for(Some(&backend_id))) {
             Some(Ok(backend)) => backend.ops().forget(&ForgetCtx {
@@ -941,6 +967,7 @@ mod tests {
                 ID,
                 action,
                 None,
+                &chat_store::ExpectedWriter::none(),
                 &chat_store::Quiet,
             )
             .unwrap();
@@ -953,6 +980,7 @@ mod tests {
             ID,
             ChatActionName::Rename,
             Some("Renamed"),
+            &chat_store::ExpectedWriter::none(),
             &chat_store::Quiet,
         )
         .unwrap();
@@ -966,6 +994,7 @@ mod tests {
             ID,
             ChatActionName::Delete,
             None,
+            &chat_store::ExpectedWriter::none(),
             &chat_store::Quiet,
         )
         .unwrap();
@@ -988,6 +1017,7 @@ mod tests {
             ID,
             ChatActionName::Delete,
             None,
+            &chat_store::ExpectedWriter::none(),
             &chat_store::Quiet,
         )
         .unwrap();
@@ -1018,6 +1048,7 @@ mod tests {
                 ID,
                 ChatActionName::Delete,
                 None,
+                &chat_store::ExpectedWriter::none(),
                 &chat_store::Quiet,
             )
             .unwrap();
@@ -1052,11 +1083,26 @@ mod tests {
         let note = chat_store::load(&root, ID).unwrap().1;
         // a first save of another chat, and a save of the existing one
         let other = note.replace(ID, CHILD);
-        let s =
-            chat_store::save_with(&root, CHILD, &other, None, &own_writes(state.clone())).unwrap();
+        let s = chat_store::save_with(
+            &root,
+            CHILD,
+            &other,
+            None,
+            &chat_store::ExpectedWriter::none(),
+            &own_writes(state.clone()),
+        )
+        .unwrap();
         assert!(mine(&state, &root, &s.path));
         let again = fresh_state();
-        let s = chat_store::save_with(&root, ID, &note, None, &own_writes(again.clone())).unwrap();
+        let s = chat_store::save_with(
+            &root,
+            ID,
+            &note,
+            None,
+            &chat_store::ExpectedWriter::none(),
+            &own_writes(again.clone()),
+        )
+        .unwrap();
         assert!(mine(&again, &root, &s.path));
         // nothing was marked that was not written
         assert!(!mine(&again, &root, "Projects/Demo/other.md"));
@@ -1083,6 +1129,7 @@ mod tests {
             ID,
             ChatActionName::Rename,
             Some("A brand new name"),
+            &chat_store::ExpectedWriter::none(),
             &own_writes(state.clone()),
         )
         .unwrap()
@@ -1103,6 +1150,7 @@ mod tests {
             ID,
             ChatActionName::Pin,
             None,
+            &chat_store::ExpectedWriter::none(),
             &own_writes(pinned.clone()),
         )
         .unwrap();
@@ -1185,6 +1233,7 @@ mod tests {
                 ChatAction::Rename,
                 Some("A brand new name"),
                 true,
+                &chat_store::ExpectedWriter::none(),
                 &writes,
             )
             .unwrap()
@@ -1261,6 +1310,7 @@ mod tests {
             ChatAction::AutoTitle,
             Some("Quarterly review"),
             true,
+            &chat_store::ExpectedWriter::none(),
             &writes,
         )
         .unwrap()
@@ -1270,7 +1320,15 @@ mod tests {
         assert!(home.contains(&format!("[[{stem}]]")), "{home}");
         // the pane's debounced save still carries the placeholder title and the old file name's
         // era: it neither renames the file back nor makes a second copy of the chat
-        chat_store::save_with(&root, ID, &stale_note, None, &writes).unwrap();
+        chat_store::save_with(
+            &root,
+            ID,
+            &stale_note,
+            None,
+            &chat_store::ExpectedWriter::none(),
+            &writes,
+        )
+        .unwrap();
         chat_store::forget_location(&root, ID);
         let files: Vec<_> = std::fs::read_dir(root.join("Projects/Demo/.chats"))
             .unwrap()
@@ -1298,10 +1356,17 @@ mod tests {
             index: Some(&index),
             mark: &mark,
         };
-        let done =
-            chat_store::action_with(&root, ID, ChatAction::Rename, Some("Plain"), true, &writes)
-                .unwrap()
-                .unwrap();
+        let done = chat_store::action_with(
+            &root,
+            ID,
+            ChatAction::Rename,
+            Some("Plain"),
+            true,
+            &chat_store::ExpectedWriter::none(),
+            &writes,
+        )
+        .unwrap()
+        .unwrap();
         assert_ne!(done.path, old);
         assert!(root.join(&done.path).is_file() && !root.join(&old).exists());
         // the links stay (the link graph is partial while the index builds)

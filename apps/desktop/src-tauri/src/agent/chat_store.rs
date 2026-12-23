@@ -56,7 +56,7 @@ use crate::index::frontmatter::{self, fm_span};
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::vault_ops::{self, VaultOpError};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
@@ -100,6 +100,14 @@ pub const K_PINNED: &str = "writer-chat-pinned";
 pub const K_ARCHIVED_AT: &str = "writer-chat-archived-at";
 pub const K_USAGE: &str = "writer-chat-usage";
 pub const K_PREVIEW: &str = "writer-chat-preview";
+/// Ownership (spec `SPECs/server-mode-spec.md` 3.1): the device id of the one writer, the fencing
+/// epoch (>= 1) and when it acquired the chat (UTC ms). Only `claim_if_unowned` and `handoff`
+/// write them.
+pub const K_OWNER: &str = "writer-chat-owner";
+pub const K_OWNER_EPOCH: &str = "writer-chat-owner-epoch";
+pub const K_OWNER_AT: &str = "writer-chat-owner-at";
+/// The display-only name a handoff comment may carry (an oversized name is omitted).
+pub const MAX_HANDOFF_FROM_NAME_CHARS: usize = 80;
 /// The parent's chat id of a branched chat (its identity; the link below is its mirror).
 pub const K_PARENT: &str = "writer-chat-parent";
 /// The message a chat branched after; absent: the end of the parent.
@@ -123,6 +131,11 @@ pub enum ChatStoreError {
     NotFound(String),
     #[error("{0}")]
     Io(String),
+    #[error("ownership changed (owner {}, epoch {})", owner.as_deref().unwrap_or("none"), epoch.map_or("none".to_string(), |e| e.to_string()))]
+    OwnershipChanged {
+        owner: Option<String>,
+        epoch: Option<u32>,
+    },
 }
 
 impl From<std::io::Error> for ChatStoreError {
@@ -189,6 +202,13 @@ pub struct ChatMeta {
     pub branch_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branched_at: Option<i64>,
+    /// Ownership (`writer-chat-owner`/`-owner-epoch`/`-owner-at`); absent on a legacy note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_epoch: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_at: Option<i64>,
 }
 
 impl ChatMeta {
@@ -277,6 +297,64 @@ pub struct ParsedBody {
     /// Messages dropped by the size bound (`<!-- writer:trimmed {"messages":N} -->`).
     pub trimmed: u32,
     pub turns: Vec<Turn>,
+    /// The trailing handoff comment (`<!-- writer:handoff {...} -->`), when the note carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffComment>,
+}
+
+/// Where a handoff comment came from: the owner's agent summary or the capped replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum HandoffSource {
+    Agent,
+    Replay,
+}
+
+/// The one-shot handoff comment stored at the end of a chat note's body (spec 3.3 step 4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffComment {
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    pub to: String,
+    pub epoch: u32,
+    pub at: i64,
+    pub source: HandoffSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub summary: String,
+}
+
+impl HandoffComment {
+    /// The comment line as stored: one line of JSON inside the HTML comment, escaped like the
+    /// formatter's other comments (`<`/`>` as unicode escapes, so `-->` cannot close it early).
+    pub fn comment_line(&self) -> String {
+        let mut c = self.clone();
+        c = c.sanitized();
+        let json = serde_json::to_string(&c).unwrap_or_default();
+        let escaped = json.replace('<', "\\u003c").replace('>', "\\u003e");
+        format!("<!-- writer:handoff {escaped} -->")
+    }
+
+    /// Cap the display name: an oversized name is omitted (the seed falls back to the device id).
+    pub fn sanitized(mut self) -> Self {
+        if self
+            .from_name
+            .as_deref()
+            .is_some_and(|n| n.chars().count() > MAX_HANDOFF_FROM_NAME_CHARS || n.trim().is_empty())
+        {
+            self.from_name = None;
+        }
+        self
+    }
+}
+
+fn parse_handoff_comment(line: &str) -> Option<HandoffComment> {
+    let payload = comment_payload(line, "handoff")?;
+    let mut c: HandoffComment = serde_json::from_str(payload).ok()?;
+    c = c.sanitized();
+    Some(c)
 }
 
 fn is_structural(line: &str) -> bool {
@@ -342,7 +420,15 @@ fn trim_blank_edges<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
 /// `writer:msg` comment still yields its messages (synthetic id and the header time).
 pub fn parse_body(body: &str) -> ParsedBody {
     let body = body.replace("\r\n", "\n");
-    let lines: Vec<&str> = body.split('\n').collect();
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    // The handoff comment is the trailing non-empty line of the body; it is never message text.
+    let mut handoff = None;
+    if let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) {
+        if let Some(comment) = parse_handoff_comment(lines[last].trim()) {
+            handoff = Some(comment);
+            lines.remove(last);
+        }
+    }
     let mut trimmed = 0u32;
     let mut sections: Vec<(Role, &str, Vec<&str>)> = Vec::new();
     for line in &lines {
@@ -365,7 +451,11 @@ pub fn parse_body(body: &str) -> ParsedBody {
         .enumerate()
         .map(|(i, (role, when, lines))| parse_section(i, role, when, &lines))
         .collect();
-    ParsedBody { trimmed, turns }
+    ParsedBody {
+        trimmed,
+        turns,
+        handoff,
+    }
 }
 
 fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
@@ -585,6 +675,11 @@ pub fn meta_from_text(text: &str) -> Result<Option<ChatMeta>> {
         parent_id: prop_str(&props, K_PARENT).filter(|p| is_valid_chat_id(p)),
         branch_message: prop_str(&props, K_BRANCH_MESSAGE),
         branched_at: prop_i64(&props, K_BRANCHED_AT),
+        owner: prop_str(&props, K_OWNER),
+        owner_epoch: prop_i64(&props, K_OWNER_EPOCH)
+            .filter(|n| *n >= 1)
+            .and_then(|n| u32::try_from(n).ok()),
+        owner_at: prop_i64(&props, K_OWNER_AT),
         chat_id,
     }))
 }
@@ -836,6 +931,8 @@ fn summary_of(root: &Path, abs: &Path, meta: &ChatMeta) -> ChatSummary {
         parent_id: meta.parent_id.clone(),
         branch_message: meta.branch_message.clone(),
         branched_at: meta.branched_at,
+        owner: meta.owner.clone(),
+        owner_epoch: meta.owner_epoch,
     }
 }
 
@@ -1007,6 +1104,156 @@ fn set(text: &str, name: &str, value: &Value) -> Result<String> {
     Ok(patch::set_property(text, name, value, None)?)
 }
 
+fn remove_optional_key(text: &str, name: &str) -> Result<String> {
+    match patch::remove_property(text, name) {
+        Err(PatchError::NotFound(_)) => Ok(text.to_string()),
+        other => Ok(other?),
+    }
+}
+
+/// Write the note at `abs` through the one note write path with the store's size bound and own-write
+/// mark; returns the exact text committed (after the bound and any stamping).
+fn write_store_note(root: &Path, abs: &Path, text: &str, on_write: OnWrite) -> Result<String> {
+    let mut final_text: Option<String> = None;
+    let mut shape = |stamped: String| -> std::result::Result<String, VaultOpError> {
+        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
+            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+        let bounded = keep_unchanged_stamp(abs, bounded);
+        on_write.wrote(abs);
+        final_text = Some(bounded.clone());
+        Ok(bounded)
+    };
+    vault_ops::write_note_at_shaped(root, abs, text, vault_ops::Origin::Edit, &mut shape)?;
+    Ok(final_text.unwrap_or_else(|| text.to_string()))
+}
+
+/// Claim a legacy (unowned) note for `device_id`: set the owner keys with epoch 1. Idempotent
+/// when the note already names `device_id`; `OwnershipChanged` when another device owns it or the
+/// epoch is missing.
+pub fn claim_if_unowned(
+    root: &Path,
+    chat_id: &str,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<ChatSummary> {
+    check_id(chat_id)?;
+    let _guard = write_lock().lock();
+    let abs = require(root, chat_id)?;
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    match &meta.owner {
+        None => {
+            let mut t = set(&text, K_OWNER, &json!(device_id))?;
+            t = set(&t, K_OWNER_EPOCH, &json!(1))?;
+            t = set(&t, K_OWNER_AT, &json!(now))?;
+            let t = finish_newline(&t);
+            write_store_note(root, &abs, &t, on_write)?;
+            remember(root, chat_id, &abs);
+            finish(root, &abs)
+        }
+        Some(owner) if owner == device_id && meta.owner_epoch.is_some() => finish(root, &abs),
+        Some(_) => Err(ownership_changed(&meta)),
+    }
+}
+
+/// The one ownership-change write (`handoff`): under the write lock re-read the disk note,
+/// re-check the exact `(owner, epoch)` expectation, bump the epoch, move ownership to
+/// `to_device_id`, drop the machine-local session id / CLI version, append the handoff comment and
+/// bump the updated time. Returns the exact final note text and the new epoch.
+pub fn handoff(
+    root: &Path,
+    chat_id: &str,
+    expected: &ExpectedWriter,
+    to_device_id: &str,
+    comment: HandoffComment,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<(String, u32)> {
+    check_id(chat_id)?;
+    let _guard = write_lock().lock();
+    let abs = require(root, chat_id)?;
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    check_exact(&meta, expected)?;
+    let new_epoch = meta
+        .owner_epoch
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| ChatStoreError::Invalid("the chat owner epoch is at its maximum".into()))?;
+    let mut c = comment.sanitized();
+    c.epoch = new_epoch;
+    c.at = now;
+    if c.summary.chars().count() > super::branch::MAX_SUMMARY_CHARS {
+        c.summary = c
+            .summary
+            .chars()
+            .take(super::branch::MAX_SUMMARY_CHARS)
+            .collect();
+    }
+    let mut t = set(&text, K_OWNER, &json!(to_device_id))?;
+    t = set(&t, K_OWNER_EPOCH, &json!(new_epoch))?;
+    t = set(&t, K_OWNER_AT, &json!(now))?;
+    t = remove_optional_key(&t, K_SESSION)?;
+    t = remove_optional_key(&t, K_CLI_VERSION)?;
+    t = set(&t, K_UPDATED, &json!(now))?;
+    t = with_handoff_comment(&t, &c);
+    let t = finish_newline(&t);
+    let final_text = write_store_note(root, &abs, &t, on_write)?;
+    remember(root, chat_id, &abs);
+    Ok((final_text, new_epoch))
+}
+
+/// Adopt the exact markdown a handoff delivered for `device_id` at `expected_epoch`: validate the
+/// frontmatter names this device and epoch, then write the bytes atomically without stamping or
+/// rewriting.
+pub fn adopt_owned_handoff(
+    root: &Path,
+    chat_id: &str,
+    device_id: &str,
+    markdown: &str,
+    expected_epoch: u32,
+) -> Result<ChatSummary> {
+    check_id(chat_id)?;
+    let meta = meta_from_text(markdown)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    if !meta.chat_id.eq_ignore_ascii_case(chat_id) {
+        return Err(ChatStoreError::Invalid(
+            "writer-chat-id does not match the chat id".into(),
+        ));
+    }
+    if meta.owner.as_deref() != Some(device_id) || meta.owner_epoch != Some(expected_epoch) {
+        return Err(ChatStoreError::Invalid(
+            "the handoff note is not owned by this device at the expected epoch".into(),
+        ));
+    }
+    let _guard = write_lock().lock();
+    let abs = match find(root, chat_id)? {
+        Some(a) => a,
+        None => {
+            let props = patch::read_properties(markdown)?;
+            let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
+            if let Some(dir) = abs.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            abs
+        }
+    };
+    // the one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite)
+    let mut exact = |t: String| Ok::<_, VaultOpError>(t);
+    vault_ops::write_note_at_shaped(
+        root,
+        &abs,
+        markdown,
+        vault_ops::Origin::Mechanical,
+        &mut exact,
+    )?;
+    remember(root, chat_id, &abs);
+    finish(root, &abs)
+}
+
 fn section_starts(text: &str, from: usize) -> Vec<usize> {
     let mut v = Vec::new();
     let mut pos = from;
@@ -1021,6 +1268,50 @@ fn section_starts(text: &str, from: usize) -> Vec<usize> {
 
 const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
 
+/// The byte offset where a trailing handoff comment line starts, if the note ends with one.
+fn trailing_handoff_start(text: &str) -> Option<usize> {
+    let end = text.trim_end().len();
+    let line_start = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    let line = &text[line_start..end];
+    parse_handoff_comment(line.trim()).map(|_| line_start)
+}
+
+/// `text` with its trailing handoff comment (if any) removed from its body, preserving the rest.
+pub fn strip_handoff_comment(text: &str) -> String {
+    let Some(start) = trailing_handoff_start(text) else {
+        return text.to_string();
+    };
+    let mut out = text[..start].trim_end_matches('\n').to_string();
+    if !out.ends_with('\n') && !out.ends_with("---") {
+        out.push('\n');
+    }
+    // keep the frontmatter separator intact when a body was there
+    if out.ends_with("---") {
+        out.push('\n');
+    }
+    out
+}
+
+/// Replace (or append) the trailing handoff comment of `text` with `comment`.
+pub fn with_handoff_comment(text: &str, comment: &HandoffComment) -> String {
+    let base = strip_handoff_comment(text);
+    let line = comment.comment_line();
+    let body_start = frontmatter::split(&base).body_start;
+    let head = &base[..body_start];
+    let body = base[body_start..].trim_end_matches('\n');
+    let mut out = String::new();
+    out.push_str(head);
+    if body.trim().is_empty() {
+        out.push('\n');
+    } else {
+        out.push_str(body);
+        out.push_str("\n\n");
+    }
+    out.push_str(&line);
+    out.push('\n');
+    out
+}
+
 /// Drop the oldest messages until the note fits `max` bytes, recording how many in a
 /// `writer:trimmed` marker; a single message that is still too large is cut. The front matter
 /// is never cut: a note whose front matter leaves no room for the marker, or for any message
@@ -1028,6 +1319,40 @@ const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
 pub fn bound_note(text: &str, max: usize) -> Result<String> {
     if text.len() <= max {
         return Ok(text.to_string());
+    }
+    if let Some(start) = trailing_handoff_start(text) {
+        let tail = &text[start..];
+        if tail.trim_end().len() > max {
+            return Err(ChatStoreError::Invalid(
+                "the chat note's handoff comment is too large for its size limit".into(),
+            ));
+        }
+        let core = &text[..start];
+        let sep = if core.is_empty() || core.ends_with('\n') {
+            0
+        } else {
+            1
+        };
+        let budget = max
+            .checked_sub(tail.len() + sep)
+            .ok_or_else(front_matter_too_large)?;
+        let bounded = bound_note(core, budget)?;
+        let sep2 = if bounded.is_empty() || bounded.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let mut out = String::with_capacity(bounded.len() + sep2.len() + tail.len());
+        out.push_str(&bounded);
+        out.push_str(sep2);
+        if sep == 1 && !bounded.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(tail);
+        if out.len() > max {
+            return Err(front_matter_too_large());
+        }
+        return Ok(out);
     }
     let body_start = frontmatter::split(text).body_start;
     let head = &text[..body_start];
@@ -1173,7 +1498,8 @@ pub fn save(
     markdown: &str,
     title_hint: Option<&str>,
 ) -> Result<ChatSummary> {
-    save_with(root, chat_id, markdown, title_hint, &Quiet)
+    let expected = current_writer(root, chat_id)?;
+    save_with(root, chat_id, markdown, title_hint, &expected, &Quiet)
 }
 
 /// What a store function tells its caller about each file it is about to change or has changed
@@ -1222,12 +1548,83 @@ impl Writes for Quiet {
     fn wrote(&self, _: &Path) {}
 }
 
-/// [`save`] telling `on_write` of the file it wrote.
+/// The writer a `save_with`/`action_with` acts as: the ownership pair it loaded (spec 3.1).
+/// A legacy note with no owner keys is writable by any expectation; an owned note only by the
+/// matching `(owner, epoch)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedWriter {
+    pub owner: Option<String>,
+    pub epoch: Option<u32>,
+}
+
+impl ExpectedWriter {
+    pub fn none() -> Self {
+        Self {
+            owner: None,
+            epoch: None,
+        }
+    }
+    pub fn from_meta(meta: &ChatMeta) -> Self {
+        Self {
+            owner: meta.owner.clone(),
+            epoch: meta.owner_epoch,
+        }
+    }
+    pub fn at(owner: Option<String>, epoch: Option<u32>) -> Self {
+        Self { owner, epoch }
+    }
+}
+
+fn ownership_changed(meta: &ChatMeta) -> ChatStoreError {
+    ChatStoreError::OwnershipChanged {
+        owner: meta.owner.clone(),
+        epoch: meta.owner_epoch,
+    }
+}
+
+/// The fence of a regular write: refuse when the disk's owner differs from the expectation or the
+/// disk's epoch differs. A legacy disk (no owner keys) is writable by any expectation.
+fn check_writer(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
+    if let Some(owner) = &disk.owner {
+        if expected.owner.as_deref() != Some(owner.as_str()) {
+            return Err(ownership_changed(disk));
+        }
+    }
+    if let Some(epoch) = disk.owner_epoch {
+        if expected.epoch != Some(epoch) {
+            return Err(ownership_changed(disk));
+        }
+    }
+    Ok(())
+}
+
+/// The strict fence of ownership changes (`handoff`, owned adoption): both values must match.
+fn check_exact(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
+    if disk.owner != expected.owner || disk.owner_epoch != expected.epoch {
+        return Err(ownership_changed(disk));
+    }
+    Ok(())
+}
+
+/// The expectation of a writer that just loaded the chat on disk (`save`/`action` test helpers).
+#[cfg(test)]
+fn current_writer(root: &Path, chat_id: &str) -> Result<ExpectedWriter> {
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(ExpectedWriter::none());
+    };
+    let text = read_whole(&abs)?;
+    Ok(meta_from_text(&text)?
+        .as_ref()
+        .map_or_else(ExpectedWriter::none, ExpectedWriter::from_meta))
+}
+
+/// [`save`] telling `on_write` of the file it wrote, as the writer `expected`.
 pub fn save_with(
     root: &Path,
     chat_id: &str,
     markdown: &str,
     title_hint: Option<&str>,
+    expected: &ExpectedWriter,
     on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
@@ -1257,6 +1654,9 @@ pub fn save_with(
     let text = match &existing {
         Some(abs) => {
             let disk = read_whole(abs)?;
+            let disk_meta = meta_from_text(&disk)?
+                .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+            check_writer(&disk_meta, expected)?;
             // links someone else rewrote in the note since the pane last sent it (a `writer
             // move`, a rename in the sidebar or in Obsidian, git) are kept: the pane's text is
             // older. The pane's preview and automatic title quote its old text: the disk's stay.
@@ -1279,6 +1679,9 @@ pub fn save_with(
             }
             if prop_i64(&incoming, K_UPDATED).is_none() {
                 t = set(&t, K_UPDATED, &json!(now))?;
+            }
+            for key in [K_OWNER, K_OWNER_EPOCH, K_OWNER_AT] {
+                t = remove_optional_key(&t, key)?;
             }
             t
         }
@@ -1492,6 +1895,10 @@ fn merge_into_existing(
         if !p.name.starts_with("writer-chat-") {
             continue;
         }
+        // ownership writes belong to `claim_if_unowned` and `handoff` alone
+        if matches!(p.name.as_str(), K_OWNER | K_OWNER_EPOCH | K_OWNER_AT) {
+            continue;
+        }
         let owned = ACTION_OWNED.contains(&p.name.as_str());
         if owned && (p.name != K_TITLE || title_locked) {
             continue;
@@ -1542,7 +1949,8 @@ pub fn action(
     title: Option<&str>,
     permanent: bool,
 ) -> Result<Option<ChatSummary>> {
-    action_with(root, chat_id, action, title, permanent, &Quiet)
+    let expected = current_writer(root, chat_id)?;
+    action_with(root, chat_id, action, title, permanent, &expected, &Quiet)
 }
 
 /// [`action`] telling `on_write` of every file it touches: the chat's note (and, for a rename, its
@@ -1553,11 +1961,12 @@ pub fn action_with(
     action: ChatAction,
     title: Option<&str>,
     permanent: bool,
+    expected: &ExpectedWriter,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     check_id(chat_id)?;
     let _guard = write_lock().lock();
-    apply_action(root, chat_id, action, title, permanent, on_write)
+    apply_action(root, chat_id, action, title, permanent, expected, on_write)
 }
 
 /// `action` under the write lock.
@@ -1567,9 +1976,13 @@ fn apply_action(
     action: ChatAction,
     title: Option<&str>,
     permanent: bool,
+    expected: &ExpectedWriter,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     let abs = require(root, chat_id)?;
+    let disk_meta = read_meta(&abs)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    check_writer(&disk_meta, expected)?;
     let done = |s: ChatSummary| Some(s);
     match action {
         ChatAction::Delete => {
@@ -1913,3 +2326,7 @@ pub fn transcript_markdown(markdown: &str) -> String {
 #[cfg(test)]
 #[path = "chat_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_store_owner_tests.rs"]
+mod owner_tests;

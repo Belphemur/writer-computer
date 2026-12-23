@@ -5,7 +5,12 @@
  */
 import type { ChatId, ChatSummary } from "./events";
 
-export type SaveRequest = { markdown: string; titleHint: string };
+export type SaveRequest = {
+  markdown: string;
+  titleHint: string;
+  owner?: string | null;
+  epoch?: number | null;
+};
 
 export type SaverOptions = {
   save: (chatId: ChatId, req: SaveRequest) => Promise<ChatSummary>;

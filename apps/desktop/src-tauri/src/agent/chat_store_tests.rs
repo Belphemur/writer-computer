@@ -863,7 +863,7 @@ fn a_refused_chat_save_does_not_record_a_write() {
     let md = format!("{prefix}big: \"{}\"\n{suffix}", "x".repeat(pad));
     let wrote = std::cell::RefCell::new(Vec::<std::path::PathBuf>::new());
     let on_write = |p: &std::path::Path| wrote.borrow_mut().push(p.to_path_buf());
-    let e = save_with(&root, ID2, &md, None, &on_write).unwrap_err();
+    let e = save_with(&root, ID2, &md, None, &ExpectedWriter::none(), &on_write).unwrap_err();
     assert!(e.to_string().contains("front matter"), "{e}");
     assert!(wrote.borrow().is_empty(), "a refused save wrote nothing");
 }
@@ -1021,6 +1021,7 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         ChatAction::Rename,
         Some("A better name"),
         true,
+        &ExpectedWriter::none(),
         &writes,
     )
     .unwrap()
@@ -1051,6 +1052,7 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         ChatAction::Rename,
         Some("Renamed child"),
         true,
+        &ExpectedWriter::none(),
         &writes,
     )
     .unwrap();
@@ -1205,6 +1207,7 @@ fn a_move_that_went_through_before_it_failed_is_remembered_at_its_new_name() {
         ChatAction::Rename,
         Some("New name"),
         true,
+        &ExpectedWriter::none(),
         &MovedThenFailed,
     )
     .unwrap()
@@ -1455,6 +1458,7 @@ fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
         ChatAction::Rename,
         Some("Fresh name"),
         true,
+        &ExpectedWriter::none(),
         &writes,
     )
     .unwrap()
