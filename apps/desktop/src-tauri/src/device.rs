@@ -232,6 +232,7 @@ mod tests {
 
     #[test]
     fn the_id_is_stable_and_repaired() {
+        let _g = lock_globals();
         let app = TempDir::new().unwrap();
         assert_eq!(existing_id(app.path()), None, "reading makes nothing");
         assert_eq!(std::fs::read_dir(app.path()).unwrap().count(), 0);
@@ -245,6 +246,7 @@ mod tests {
 
     #[test]
     fn an_id_made_on_another_host_is_replaced_and_the_old_one_kept_as_previous() {
+        let _g = lock_globals();
         let app = TempDir::new().unwrap();
         std::fs::write(app.path().join(ID_FILE), "cloned-id\nsome-other-host\n").unwrap();
         let made = identity_on(app.path(), "this-host").unwrap();
@@ -260,6 +262,7 @@ mod tests {
 
     #[test]
     fn the_host_identity_mode_keeps_the_stored_id_across_a_different_host_name() {
+        let _g = lock_globals();
         let app = TempDir::new().unwrap();
         std::fs::write(app.path().join(ID_FILE), "host-id-1\nwriter-server\n").unwrap();
         let kept = identity_pinned_on(app.path(), "another-host").unwrap();

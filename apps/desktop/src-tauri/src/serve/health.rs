@@ -9,12 +9,13 @@
 //! through loopback: `0.0.0.0` → `127.0.0.1`, `::` → `::1`) as a liveness check only, never TLS or
 //! a token.
 
+use crate::features::recovery::now_ms;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How often the serving process refreshes `lastTickMs`.
 pub const TICK: Duration = Duration::from_secs(5);
@@ -39,13 +40,6 @@ pub struct HealthRecord {
     /// The configured control address (no listener is bound before phase 4).
     pub addr: String,
     pub started_at: u64,
-}
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn ensure_control_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
@@ -252,6 +246,7 @@ mod tests {
 
     #[test]
     fn reporter_writes_private_record_ticks_and_stops_advancing_when_closed() {
+        assert_eq!(TICK, Duration::from_secs(5));
         let dir = tempfile::tempdir().unwrap();
         let mut reporter = HealthReporter::with_tick(
             dir.path().to_path_buf(),
@@ -271,12 +266,20 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{mode:o}");
         }
-        std::thread::sleep(Duration::from_millis(120));
-        let ticked: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(
-            ticked.last_tick_ms >= opened.last_tick_ms,
-            "the ticker advances lastTickMs"
-        );
+        // Poll for a strict increase: a ticker that never updates cannot pass this.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let ticked: HealthRecord = loop {
+            let record: HealthRecord =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if record.last_tick_ms > opened.last_tick_ms {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the ticker advances lastTickMs"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         reporter.close();
         let closed: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(!closed.vault_open);
@@ -286,5 +289,24 @@ mod tests {
         assert_eq!(later.last_tick_ms, closed.last_tick_ms);
         assert!(!later.vault_open);
         assert!(check_data_dir(dir.path()).is_err());
+    }
+
+    #[test]
+    fn check_data_dir_rejects_a_stale_record_and_accepts_a_fresh_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let mut record = HealthRecord {
+            pid: std::process::id(),
+            vault: "/vault".into(),
+            vault_open: true,
+            last_tick_ms: now.saturating_sub(FRESH_MS + 1_000),
+            addr: "127.0.0.1:8443".into(),
+            started_at: now.saturating_sub(10_000),
+        };
+        write_record(dir.path(), &record).unwrap();
+        assert!(check_data_dir(dir.path()).unwrap_err().contains("stale"));
+        record.last_tick_ms = now;
+        write_record(dir.path(), &record).unwrap();
+        assert!(check_data_dir(dir.path()).is_ok());
     }
 }
