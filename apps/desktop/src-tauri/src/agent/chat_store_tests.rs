@@ -982,7 +982,8 @@ fn the_parent_property_round_trips_through_the_note_and_the_summary() {
     );
 }
 
-/// The app's rename of a chat file: `relocate::move_path` over the vault's index.
+/// The app's rename of a chat file: `relocate::move_path_filtered` over the vault's index,
+/// skipping chat-note referrers (their links are the ownership-aware `relink_children`'s).
 struct Relocating<'a> {
     root: &'a Path,
     index: &'a crate::index::Index,
@@ -991,12 +992,13 @@ struct Relocating<'a> {
 impl Writes for Relocating<'_> {
     fn wrote(&self, _: &Path) {}
     fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
-        crate::relocate::move_path(
+        crate::relocate::move_path_filtered(
             self.root,
             Some(self.index),
             crate::relocate::MoveScope::Authorized,
             &from.to_string_lossy(),
             &to.to_string_lossy(),
+            crate::relocate::LinkEdits::ExceptChatNotes,
         )
         .map(|m| m.links_updated)
         .map_err(std::io::Error::other)
@@ -1057,6 +1059,7 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         Some("A better name"),
         true,
         &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap()
@@ -1088,6 +1091,7 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         Some("Renamed child"),
         true,
         &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap();
@@ -1243,6 +1247,7 @@ fn a_move_that_went_through_before_it_failed_is_remembered_at_its_new_name() {
         Some("New name"),
         true,
         &ExpectedWriter::none(),
+        None,
         &MovedThenFailed,
     )
     .unwrap()
@@ -1494,6 +1499,7 @@ fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
         Some("Fresh name"),
         true,
         &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap()

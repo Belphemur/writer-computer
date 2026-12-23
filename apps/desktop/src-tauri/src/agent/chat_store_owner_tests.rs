@@ -96,6 +96,7 @@ fn stale_save_and_action_return_ownership_changed_and_write_nothing() {
         Some("Stale rename"),
         true,
         &ExpectedWriter::at(Some("dev-b".into()), Some(1)),
+        Some("dev-b"),
         &Quiet,
     )
     .unwrap_err();
@@ -786,7 +787,17 @@ fn a_legacy_disk_refuses_a_stale_owned_expectation_and_a_legacy_writer_still_sav
     );
 
     // delete through a stale owned expectation refuses too and leaves the note
-    let err = action_with(&root, ID, ChatAction::Delete, None, true, &stale, &Quiet).unwrap_err();
+    let err = action_with(
+        &root,
+        ID,
+        ChatAction::Delete,
+        None,
+        true,
+        &stale,
+        None,
+        &Quiet,
+    )
+    .unwrap_err();
     assert!(
         matches!(err, ChatStoreError::OwnershipChanged { .. }),
         "{err:?}"
@@ -1726,6 +1737,7 @@ fn a_rename_skips_a_branched_child_owned_by_another_device() {
         Some("A better parent name"),
         true,
         &ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+        Some("dev-a"),
         &Quiet,
     )
     .unwrap()
@@ -1789,6 +1801,7 @@ fn a_rename_relinks_unowned_and_own_children_but_skips_a_half_owned_child() {
         Some("Renamed with children"),
         true,
         &ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+        Some("dev-a"),
         &Quiet,
     )
     .unwrap()
@@ -1876,4 +1889,236 @@ fn an_indented_handoff_marker_is_message_text_not_a_comment() {
         .map(|l| unescape_line(l).to_string())
         .collect();
     assert_eq!(back.join("\n"), text);
+}
+
+/// The app's indexed chat rename: `commands::fs::relocate_in_filtered` skipping chat-note
+/// referrers (the store's ownership-aware child relink owns their links).
+struct FilteredRelocating<'a> {
+    root: &'a Path,
+    index: &'a crate::index::Index,
+}
+
+impl Writes for FilteredRelocating<'_> {
+    fn wrote(&self, _: &Path) {}
+    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+        crate::commands::fs::relocate_in_filtered(
+            self.root,
+            Some(self.index),
+            from.to_str().unwrap(),
+            to.to_str().unwrap(),
+            crate::relocate::LinkEdits::ExceptChatNotes,
+        )
+        .map(|r| r.links_updated)
+        .map_err(std::io::Error::other)
+    }
+}
+
+#[test]
+fn an_indexed_chat_rename_leaves_another_devices_child_untouched_and_relinks_own() {
+    let (_d, root) = vault();
+    save(&root, ID, &fixture("basic.md"), None).unwrap();
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let old_stem = file_stem_of(&root, ID);
+    const FOREIGN_ID: &str = "a1a1a1a1-0000-4000-8000-0000000000f1";
+    const OWN_ID: &str = "b2b2b2b2-0000-4000-8000-0000000000f2";
+    save(
+        &root,
+        FOREIGN_ID,
+        &branched_child_note(FOREIGN_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    claim_if_unowned(&root, FOREIGN_ID, "dev-b", 2000, &Quiet).unwrap();
+    save(
+        &root,
+        OWN_ID,
+        &branched_child_note(OWN_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    claim_if_unowned(&root, OWN_ID, "dev-a", 2000, &Quiet).unwrap();
+    let foreign_before = load(&root, FOREIGN_ID).unwrap().1;
+    let ref_path = root.join("Projects/Demo/Ref.md");
+    std::fs::write(&ref_path, format!("See [[{old_stem}]].\n")).unwrap();
+    let data = tempfile::TempDir::new().unwrap();
+    let index = crate::index::Index::open_for_cli(&root, Some(data.path())).unwrap();
+    let writes = FilteredRelocating {
+        root: &root,
+        index: &index,
+    };
+    let renamed = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("Renamed with a foreign child"),
+        true,
+        &ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+        Some("dev-a"),
+        &writes,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    assert_ne!(new_stem, old_stem);
+    assert_eq!(
+        load(&root, FOREIGN_ID).unwrap().1,
+        foreign_before,
+        "another device's chat child is never rewritten by the chat rename"
+    );
+    let new_link = format!("[[{new_stem}]]");
+    assert_eq!(
+        branched_from_of(&load(&root, OWN_ID).unwrap().1).as_deref(),
+        Some(new_link.as_str()),
+        "this device's own child is relinked by the store"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ref_path).unwrap(),
+        format!("See [[{new_stem}]].\n"),
+        "a non-chat note linking the chat is still rewritten"
+    );
+}
+
+#[test]
+fn renaming_a_legacy_parent_relinks_a_child_owned_by_the_acting_device() {
+    let (_d, root) = vault();
+    save(&root, ID, &fixture("basic.md"), None).unwrap();
+    let old_stem = file_stem_of(&root, ID);
+    const CHILD_ID: &str = "c3c3c3c3-0000-4000-8000-0000000000f3";
+    save(
+        &root,
+        CHILD_ID,
+        &branched_child_note(CHILD_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    claim_if_unowned(&root, CHILD_ID, "dev-a", 2000, &Quiet).unwrap();
+    let renamed = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("Legacy parent renamed"),
+        true,
+        &ExpectedWriter::none(),
+        Some("dev-a"),
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    let new_link = format!("[[{new_stem}]]");
+    assert_eq!(
+        branched_from_of(&load(&root, CHILD_ID).unwrap().1).as_deref(),
+        Some(new_link.as_str()),
+        "the acting device's own child is relinked even though the parent is legacy"
+    );
+}
+
+#[test]
+fn renaming_a_legacy_parent_without_a_device_identity_skips_an_owned_child() {
+    let (_d, root) = vault();
+    save(&root, ID, &fixture("basic.md"), None).unwrap();
+    let old_stem = file_stem_of(&root, ID);
+    const CHILD_ID: &str = "d4d4d4d4-0000-4000-8000-0000000000f4";
+    save(
+        &root,
+        CHILD_ID,
+        &branched_child_note(CHILD_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    claim_if_unowned(&root, CHILD_ID, "dev-a", 2000, &Quiet).unwrap();
+    let child_before = load(&root, CHILD_ID).unwrap().1;
+    let renamed = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("Legacy parent renamed by nobody"),
+        true,
+        &ExpectedWriter::none(),
+        None,
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    assert_ne!(new_stem, old_stem);
+    assert_eq!(
+        load(&root, CHILD_ID).unwrap().1,
+        child_before,
+        "no device identity: an owned child is skipped"
+    );
+}
+
+#[test]
+fn handoff_refuses_an_unclean_target_device_id_without_writing() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    let before = load(&root, ID).unwrap().1;
+    let huge_newline = format!("{}\nX", "d".repeat(500));
+    for bad in [
+        huge_newline,
+        "dev b".to_string() + &"c".repeat(120),
+        "   ".to_string(),
+        String::new(),
+        " dev-b".to_string(),
+    ] {
+        let err = handoff(
+            &root,
+            ID,
+            &expected,
+            &bad,
+            comment("dev-b", "summary"),
+            5000,
+            &Quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "{bad:?}: {err:?}"
+        );
+        assert_eq!(
+            load(&root, ID).unwrap().1,
+            before,
+            "nothing written for {bad:?}"
+        );
+    }
+    // a normal id: the owner key, the comment's `to` and the note agree
+    let (final_md, _) = handoff(
+        &root,
+        ID,
+        &expected,
+        "dev-b",
+        comment("dev-b", "summary"),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let (m, body) = parse_note(&final_md).unwrap();
+    assert_eq!(m.owner.as_deref(), Some("dev-b"));
+    assert_eq!(body.handoff.unwrap().to, "dev-b");
+    let props = patch::read_properties(&final_md).unwrap();
+    assert_eq!(prop_str(&props, K_OWNER).as_deref(), Some("dev-b"));
 }

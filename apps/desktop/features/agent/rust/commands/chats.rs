@@ -124,10 +124,12 @@ fn own_writes(state: Arc<WorkspaceState>) -> impl Fn(&Path) {
 }
 
 /// A [`chat_store::Writes`] whose rename of a chat's file goes through `relocate`
-/// (`commands::fs::relocate_in`), the one rename of a vault file: every note that links to the
-/// chat is rewritten, like a rename in the sidebar. `mark` is told of each file written. The
-/// chat's identity is its id, not its name: a move that fails (the index is not ready, a name
-/// taken) leaves the links as they are (logged, no text) and the store keeps the file where it is.
+/// (`commands::fs::relocate_in_filtered`), the one rename of a vault file: every non-chat note
+/// that links to the chat is rewritten, like a rename in the sidebar. Chat-note referrers are
+/// left to the store's ownership-aware child relink (a chat rename must not rewrite another
+/// device's chat note). `mark` is told of each file written. The chat's identity is its id, not
+/// its name: a move that fails (the index is not ready, a name taken) leaves the links as they
+/// are (logged, no text) and the store keeps the file where it is.
 struct ThroughIndex<'a> {
     index: Option<&'a crate::index::Index>,
     mark: &'a dyn Fn(&Path),
@@ -142,8 +144,14 @@ impl chat_store::Writes for ThroughIndex<'_> {
         let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
             return Err(std::io::Error::other("path is not valid UTF-8"));
         };
-        let result = crate::commands::fs::relocate_in(root, self.index, from, to)
-            .map_err(std::io::Error::other)?;
+        let result = crate::commands::fs::relocate_in_filtered(
+            root,
+            self.index,
+            from,
+            to,
+            crate::relocate::LinkEdits::ExceptChatNotes,
+        )
+        .map_err(std::io::Error::other)?;
         if !result.links_updated {
             log::debug!(target: "agent", "agent: a chat was renamed before the index was ready, its links stay");
         } else if result.skipped > 0 {
@@ -391,6 +399,7 @@ pub async fn agent_chat_action<R: Runtime>(
             action,
             title.as_deref(),
             &expected,
+            device.as_deref(),
             &own,
         )
     })
@@ -411,6 +420,7 @@ pub(crate) fn chat_action_in(
     action: ChatActionName,
     title: Option<&str>,
     expected: &chat_store::ExpectedWriter,
+    device: Option<&str>,
     on_write: chat_store::OnWrite,
 ) -> Result<Option<ChatSummary>, AppError> {
     // read before the note goes
@@ -424,6 +434,7 @@ pub(crate) fn chat_action_in(
         title,
         false,
         expected,
+        device,
         on_write,
     )
     .map_err(store_err)?;
@@ -1064,6 +1075,7 @@ mod tests {
                 action,
                 None,
                 &chat_store::ExpectedWriter::none(),
+                None,
                 &chat_store::Quiet,
             )
             .unwrap();
@@ -1077,6 +1089,7 @@ mod tests {
             ChatActionName::Rename,
             Some("Renamed"),
             &chat_store::ExpectedWriter::none(),
+            None,
             &chat_store::Quiet,
         )
         .unwrap();
@@ -1091,6 +1104,7 @@ mod tests {
             ChatActionName::Delete,
             None,
             &chat_store::ExpectedWriter::none(),
+            None,
             &chat_store::Quiet,
         )
         .unwrap();
@@ -1114,6 +1128,7 @@ mod tests {
             ChatActionName::Delete,
             None,
             &chat_store::ExpectedWriter::none(),
+            None,
             &chat_store::Quiet,
         )
         .unwrap();
@@ -1145,6 +1160,7 @@ mod tests {
                 ChatActionName::Delete,
                 None,
                 &chat_store::ExpectedWriter::none(),
+                None,
                 &chat_store::Quiet,
             )
             .unwrap();
@@ -1400,6 +1416,7 @@ mod tests {
             ChatActionName::Rename,
             Some("A brand new name"),
             &chat_store::ExpectedWriter::none(),
+            None,
             &own_writes(state.clone()),
         )
         .unwrap()
@@ -1421,6 +1438,7 @@ mod tests {
             ChatActionName::Pin,
             None,
             &chat_store::ExpectedWriter::none(),
+            None,
             &own_writes(pinned.clone()),
         )
         .unwrap();
@@ -1504,6 +1522,7 @@ mod tests {
                 Some("A brand new name"),
                 true,
                 &chat_store::ExpectedWriter::none(),
+                None,
                 &writes,
             )
             .unwrap()
@@ -1581,6 +1600,7 @@ mod tests {
             Some("Quarterly review"),
             true,
             &chat_store::ExpectedWriter::none(),
+            None,
             &writes,
         )
         .unwrap()
@@ -1633,6 +1653,7 @@ mod tests {
             Some("Plain"),
             true,
             &chat_store::ExpectedWriter::none(),
+            None,
             &writes,
         )
         .unwrap()

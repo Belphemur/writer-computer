@@ -1457,9 +1457,19 @@ pub fn handoff(
     on_write: OnWrite,
 ) -> Result<(String, u32)> {
     check_id(chat_id)?;
-    if to_device_id.trim().is_empty() {
+    // One rule at the write boundary: the target id must already be the cleaned handoff id
+    // (one line, trimmed, within the shared device-id cap). A whitespace/control-carrying or
+    // oversized id is refused, never silently cleaned, so `writer-chat-owner` and the comment's
+    // `to` always name the same real device id.
+    let target = clean_handoff_id(to_device_id);
+    if target.is_empty() {
         return Err(ChatStoreError::Invalid(
             "the handoff target device id is empty".into(),
+        ));
+    }
+    if target != to_device_id {
+        return Err(ChatStoreError::Invalid(
+            "the handoff target device id is not a valid one-line device id".into(),
         ));
     }
     let _guard = write_lock().lock();
@@ -1475,10 +1485,10 @@ pub fn handoff(
         .ok_or_else(|| ChatStoreError::Invalid("the chat owner epoch is at its maximum".into()))?;
     let mut c = comment.sanitized();
     c.from = expected.owner.clone().unwrap_or_default();
-    c.to = to_device_id.to_string();
+    c.to = target.clone();
     c.epoch = new_epoch;
     c.at = now;
-    let mut t = set(&text, K_OWNER, &json!(to_device_id))?;
+    let mut t = set(&text, K_OWNER, &json!(target))?;
     t = set(&t, K_OWNER_EPOCH, &json!(new_epoch))?;
     t = set(&t, K_OWNER_AT, &json!(now))?;
     t = remove_optional_key(&t, K_SESSION)?;
@@ -2320,11 +2330,17 @@ pub fn action(
     permanent: bool,
 ) -> Result<Option<ChatSummary>> {
     let expected = current_writer(root, chat_id)?;
-    action_with(root, chat_id, action, title, permanent, &expected, &Quiet)
+    action_with(
+        root, chat_id, action, title, permanent, &expected, None, &Quiet,
+    )
 }
 
 /// [`action`] telling `on_write` of every file it touches: the chat's note (and, for a rename, its
-/// new name) and each child note whose link it rewrites.
+/// new name) and each child note whose link it rewrites. `device` is the acting device id
+/// (the writer's identity): it guards child relinking after a rename, never `expected.owner`
+/// (a legacy parent has no owner while its children may be owned by this device); `expected`
+/// stays the parent note's own ownership fence.
+#[allow(clippy::too_many_arguments)]
 pub fn action_with(
     root: &Path,
     chat_id: &str,
@@ -2332,14 +2348,18 @@ pub fn action_with(
     title: Option<&str>,
     permanent: bool,
     expected: &ExpectedWriter,
+    device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     check_id(chat_id)?;
     let _guard = write_lock().lock();
-    apply_action(root, chat_id, action, title, permanent, expected, on_write)
+    apply_action(
+        root, chat_id, action, title, permanent, expected, device, on_write,
+    )
 }
 
 /// `action` under the write lock.
+#[allow(clippy::too_many_arguments)]
 fn apply_action(
     root: &Path,
     chat_id: &str,
@@ -2347,6 +2367,7 @@ fn apply_action(
     title: Option<&str>,
     permanent: bool,
     expected: &ExpectedWriter,
+    device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     let abs = require(root, chat_id)?;
@@ -2373,7 +2394,7 @@ fn apply_action(
             chat_id,
             title,
             TitleSource::User,
-            expected.owner.as_deref(),
+            device,
             on_write,
         ),
         ChatAction::AutoTitle => {
@@ -2389,7 +2410,7 @@ fn apply_action(
                 chat_id,
                 title,
                 TitleSource::Auto,
-                expected.owner.as_deref(),
+                device,
                 on_write,
             )
         }
@@ -2399,7 +2420,7 @@ fn apply_action(
             chat_id,
             title,
             TitleSource::Auto,
-            expected.owner.as_deref(),
+            device,
             on_write,
         ),
         ChatAction::Pin | ChatAction::Unpin => {

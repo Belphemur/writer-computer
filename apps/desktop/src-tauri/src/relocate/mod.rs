@@ -134,6 +134,16 @@ pub enum MoveScope {
     Authorized,
 }
 
+/// Which referrers the link pass may edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEdits {
+    /// Every referrer with a link to what moves.
+    All,
+    /// Skip chat notes: the chat store's ownership-aware child relink owns their links (a chat
+    /// rename must not rewrite another device's note). Non-chat referrers are still edited.
+    ExceptChatNotes,
+}
+
 /// Is `rel` somewhere a link can point: not in a hidden or protected folder (a chat note is the
 /// one hidden file that is a link target)?
 fn linkable_place(rel: &str) -> bool {
@@ -149,7 +159,15 @@ pub fn plan(
     to: &str,
     update_links: bool,
 ) -> Result<Plan, VaultOpError> {
-    plan_with(root, Some(index), from, to, update_links, MoveScope::Strict)
+    plan_with(
+        root,
+        Some(index),
+        from,
+        to,
+        update_links,
+        MoveScope::Strict,
+        LinkEdits::All,
+    )
 }
 
 fn plan_with(
@@ -159,6 +177,7 @@ fn plan_with(
     to: &str,
     update_links: bool,
     scope: MoveScope,
+    edits: LinkEdits,
 ) -> Result<Plan, VaultOpError> {
     let confine_any = |p: &str| match scope {
         MoveScope::Strict => vault_ops::confine(root, p),
@@ -285,6 +304,9 @@ fn plan_with(
     sources.extend(named_referrers(root, &cached, &unlisted, &plan.moved));
     let moves = plan.moved.clone();
     for s in sources {
+        if edits == LinkEdits::ExceptChatNotes && crate::agent::chat_store::is_chat_note_path(&s) {
+            continue;
+        }
         let Some((_, links)) = kinds::link_kind_of(&s) else {
             continue;
         };
@@ -675,9 +697,22 @@ pub fn move_path(
     from: &str,
     to: &str,
 ) -> Result<Moved, VaultOpError> {
+    move_path_filtered(root, index, scope, from, to, LinkEdits::All)
+}
+
+/// [`move_path`] with the link pass admitting `edits` (the chat rename skips chat-note
+/// referrers: their links are the ownership-aware `relink_children`'s).
+pub fn move_path_filtered(
+    root: &Path,
+    index: Option<&Index>,
+    scope: MoveScope,
+    from: &str,
+    to: &str,
+    edits: LinkEdits,
+) -> Result<Moved, VaultOpError> {
     let root = prepare(root, from)?;
     let ready = index.filter(|i| i.is_ready());
-    let plan = plan_with(&root, ready, from, to, true, scope)?;
+    let plan = plan_with(&root, ready, from, to, true, scope, edits)?;
     apply(&plan).map_err(|e| VaultOpError::Io(e.to_string()))?;
     if !plan.unreadable.is_empty() {
         log::warn!(

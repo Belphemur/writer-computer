@@ -1069,9 +1069,28 @@ pub(crate) fn relocate_in(
     old_path: &str,
     new_path: &str,
 ) -> Result<RelocateResult, AppError> {
+    relocate_in_filtered(
+        root,
+        index,
+        old_path,
+        new_path,
+        crate::relocate::LinkEdits::All,
+    )
+}
+
+/// [`relocate_in`] with the link pass admitting `edits`: a chat rename skips chat-note referrers
+/// (the chat store's ownership-aware child relink owns their links), while every non-chat
+/// referrer is still rewritten.
+pub(crate) fn relocate_in_filtered(
+    root: &Path,
+    index: Option<&crate::index::Index>,
+    old_path: &str,
+    new_path: &str,
+    edits: crate::relocate::LinkEdits,
+) -> Result<RelocateResult, AppError> {
     let scope = crate::relocate::MoveScope::Authorized;
-    let moved =
-        crate::relocate::move_path(root, index, scope, old_path, new_path).map_err(vault_err)?;
+    let moved = crate::relocate::move_path_filtered(root, index, scope, old_path, new_path, edits)
+        .map_err(vault_err)?;
     Ok(RelocateResult {
         links: moved.links,
         files: moved.files,

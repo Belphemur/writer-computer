@@ -287,6 +287,7 @@ pub fn title_chat(
         Some(&text),
         false,
         &expected,
+        device,
         on_write,
     ) {
         Ok(Some(summary)) => Ok(summary),

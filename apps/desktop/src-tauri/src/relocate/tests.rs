@@ -69,6 +69,41 @@ fn plan_lists_referrers_without_writing_and_apply_matches() {
 }
 
 #[test]
+fn move_path_filtered_except_chat_notes_skips_chat_referrers_and_edits_notes() {
+    let (_v, _d, root, index) = vault(&[
+        ("Old.md", "# Old\n"),
+        ("Home.md", "[[Old]]\n"),
+        (
+            ".writer/chats/2026-01-01-parent.md",
+            "---\ntitle: Parent\n---\n\n[[Old]]\n",
+        ),
+    ]);
+    // non-chat callers still rewrite chat-note referrers
+    let full = plan(&root, &index, "Old.md", "New.md", true).unwrap();
+    assert_eq!(full.edits.len(), 2);
+    let moved = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Authorized,
+        "Old.md",
+        "New.md",
+        LinkEdits::ExceptChatNotes,
+    )
+    .unwrap();
+    assert!(moved.links_updated);
+    assert_eq!(moved.files, 1, "only the markdown referrer is edited");
+    assert_eq!(
+        fs::read_to_string(root.join("Home.md")).unwrap(),
+        "[[New]]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".writer/chats/2026-01-01-parent.md")).unwrap(),
+        "---\ntitle: Parent\n---\n\n[[Old]]\n",
+        "the chat-note referrer is skipped"
+    );
+}
+
+#[test]
 fn plan_rejects_collisions_escapes_and_obsidian() {
     let (_v, _d, root, index) = vault(&[("A.md", "a"), ("B.md", "b"), (".obsidian/x.json", "{}")]);
     assert!(plan(&root, &index, "A.md", "B.md", true).is_err());
