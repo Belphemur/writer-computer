@@ -27,7 +27,7 @@ mod cli;
 mod commands;
 mod temp;
 
-use crate::agent::ports::{ApprovalsPort, GuidancePort, SettingsPort};
+use crate::agent::ports::{ApprovalsPort, DesktopChats, GuidancePort, SettingsPort};
 use crate::agent::project_context::ProjectLibrary;
 use crate::agent::session::{AgentSessions, Timing};
 use crate::cli::registry::CommandSpec;
@@ -219,6 +219,22 @@ impl Feature for Agent {
     }
 }
 
+/// The desktop chat port for this app: the window's own-write `WorkspaceState` and the device id
+/// from the app data folder (read, never created). Tauri glue; `DesktopChats` itself is free of
+/// Tauri types.
+pub(crate) fn desktop_chats<R: Runtime>(app: &AppHandle<R>) -> DesktopChats {
+    let app_state = app.clone();
+    let app_data = app.path().app_data_dir().ok();
+    DesktopChats::for_app_data(
+        Arc::new(move |label| {
+            app_state
+                .try_state::<crate::state::AppState>()
+                .map(|s| s.get_or_create(label))
+        }),
+        app_data,
+    )
+}
+
 fn start_in<R: Runtime>(
     app: &AppHandle<R>,
     host: &dyn Host,
@@ -230,6 +246,8 @@ fn start_in<R: Runtime>(
         .ok_or_else(|| "points are not installed".to_string())?;
     let state = AgentSessions::with_spawner(Timing::default(), scope.spawner(), points)?;
     state.ports().set_project(Arc::new(ProjectLibrary));
+    // the desktop chat store port: session start marks/maintains the window's own-write view
+    state.ports().set_chats(Arc::new(desktop_chats(app)));
     // the MCP servers switched off are read from the window's settings at each spawn
     state
         .ports()

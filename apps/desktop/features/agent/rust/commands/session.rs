@@ -17,7 +17,8 @@ use crate::agent::events::*;
 use crate::agent::model_cache;
 use crate::agent::ports::InjectAgentsMd;
 use crate::agent::project_context::SourceIndex;
-use crate::agent::session::{Sink, StartParams, StartedIds};
+use crate::agent::session::{Sink, StartedIds};
+use crate::agent::start_assembly::{assemble_start, StartInput};
 use crate::commands::blocking;
 use crate::error::AppError;
 use serde::Serialize;
@@ -225,25 +226,16 @@ pub async fn agent_start<R: Runtime>(
     let label = webview.label().to_string();
     let project = project_path.clone();
     let backend_id = backend.clone();
-    let params = StartParams {
-        label: label.clone(),
-        root: root.clone(),
-        request: StartSessionRequest {
-            chat_id,
-            project_path,
-            resume_session_id,
-            settings,
-            append_system_prompt,
-            backend,
-        },
-        inject_agents_md: inject_setting(&app, &label),
-        cli_dir: None,
-        skills_bundle: None,
-        user_skills: None,
-        denied_skills: Vec::new(),
-        sources: None,
-        sink: sink_for(&app, &label),
+    let request = StartSessionRequest {
+        chat_id,
+        project_path,
+        resume_session_id,
+        settings,
+        append_system_prompt,
+        backend,
     };
+    let inject_agents_md = inject_setting(&app, &label);
+    let sink = sink_for(&app, &label);
     blocking(move || {
         let (user_skills, denied_skills) =
             user_skills(&app, &root, project.as_deref(), backend_id.as_deref());
@@ -259,15 +251,24 @@ pub async fn agent_start<R: Runtime>(
                 }
             }
         });
-        let params = StartParams {
-            cli_dir: launcher_dir(&app),
-            skills_bundle: skills_bundle(&app),
-            user_skills,
-            denied_skills,
-            sources,
-            ..params
-        };
-        let started = sessions(&app)?.start(params).map_err(AppError::from);
+        let sessions = sessions(&app)?;
+        let params = assemble_start(
+            sessions.ports(),
+            super::super::desktop_chats(&app),
+            StartInput {
+                label,
+                root,
+                request,
+                inject_agents_md,
+                cli_dir: launcher_dir(&app),
+                skills_bundle: skills_bundle(&app),
+                user_skills,
+                denied_skills,
+                sources,
+                sink,
+            },
+        );
+        let started = sessions.start(params).map_err(AppError::from);
         log::info!(
             target: "agent",
             "agent: start for chat {short} returned in {}ms (ok {})",

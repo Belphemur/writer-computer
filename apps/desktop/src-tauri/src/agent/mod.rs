@@ -58,6 +58,7 @@ pub mod shell_vars;
 pub mod shell_writer;
 pub mod skills;
 pub mod skills_wiring;
+pub mod start_assembly;
 pub mod stdio_transport;
 pub mod sub_tracker;
 pub mod subagents;

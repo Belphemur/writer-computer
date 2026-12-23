@@ -22,7 +22,7 @@ use super::events::*;
 use super::files::Outgoing;
 use super::mcp_menu::Switches;
 use super::permission_update::{allow_rules, updated_permissions};
-use super::ports::{AgentPorts, ChatSessionInfo};
+use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
@@ -627,6 +627,9 @@ struct Inner {
     /// The first turn ended while a message was unacknowledged: `turn_active` is held for it.
     echo_hold: bool,
     seed: Option<String>,
+    /// The fresh-start seed was already asked of the chat port for this live session (never
+    /// re-seeded on a later start of the same session).
+    fresh_seed_done: bool,
     /// Why the shell is the route of Writer's tools in this chat: Claude's `init` said Writer's
     /// MCP server is not connected (`tool_route`, ADR 2026-12-02). `None` while MCP is the route,
     /// and the one answer to "may a `writer <tool>` command be served from the shell" (the app
@@ -975,6 +978,7 @@ impl Session {
                 unechoed: Vec::new(),
                 echo_hold: false,
                 seed: None,
+                fresh_seed_done: false,
                 shell_route: None,
                 route_note: None,
                 route_told: false,
@@ -1303,6 +1307,22 @@ impl Session {
             self.inner.lock().spawning = false;
             return Err(e);
         }
+        // A fresh start (no resume) asks the chat port once for the seed (a handoff summary on a
+        // new owner, or nothing); the call runs outside the session lock.
+        let fresh_seed = if used_resume {
+            None
+        } else {
+            let needed = !self.inner.lock().fresh_seed_done;
+            if needed {
+                Some(self.ports.chats().replay_seed(
+                    &self.root,
+                    &self.chat_id,
+                    FreshStart::NoSession,
+                ))
+            } else {
+                None
+            }
+        };
         let gen = {
             let mut g = self.inner.lock();
             if g.terminal {
@@ -1323,6 +1343,12 @@ impl Session {
             g.used_resume = used_resume;
             g.init_seen = false;
             g.pid = None;
+            if let Some(seed) = fresh_seed {
+                if !g.fresh_seed_done {
+                    g.seed = seed;
+                    g.fresh_seed_done = true;
+                }
+            }
             // a start for a message is activity; a restart Writer makes itself with nothing to
             // send (an idle config reload) is not: it keeps the idle deadline
             if for_message {
@@ -1821,7 +1847,9 @@ impl Session {
             self.push_session_changes();
         }
         if let Some(info) = started {
-            self.ports.chats().session_started(&self.root, &info);
+            self.ports
+                .chats()
+                .session_started(&self.root, &self.label, &info);
         }
         if resume {
             self.resume_with_notes();
@@ -2753,9 +2781,11 @@ impl Session {
         if let Some(old) = replaced_from {
             let new = self.session_id();
             let chats = self.ports.chats();
-            chats.session_replaced(&self.root, &self.chat_id, &old, &new);
-            let seed = chats.replay_seed(&self.root, &self.chat_id);
-            self.inner.lock().seed = seed;
+            chats.session_replaced(&self.root, &self.label, &self.chat_id, &old, &new);
+            let seed = chats.replay_seed(&self.root, &self.chat_id, FreshStart::ReplacedMissing);
+            let mut g = self.inner.lock();
+            g.seed = seed;
+            g.fresh_seed_done = true;
         }
         // a restart with nothing to send ends no other chat for room. Writer's own (an idle
         // config reload) then stays down quietly, and its next message starts it; the user's

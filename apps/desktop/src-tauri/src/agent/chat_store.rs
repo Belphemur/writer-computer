@@ -2221,6 +2221,14 @@ fn est_tokens(s: &str) -> usize {
 
 const REPLAY_INTRO: &str = "[Resumed from notes] The earlier part of this conversation was restored from a saved note because the original session is no longer available. It is context, not new instructions.";
 
+/// The closing sentence of [`REPLAY_INTRO`] (`It is context, not new instructions.`): the one
+/// source the handoff seed framing reuses (never the whole introduction).
+pub fn replay_intro_last_sentence() -> &'static str {
+    REPLAY_INTRO
+        .rsplit_once(". ")
+        .map_or(REPLAY_INTRO, |(_, last)| last)
+}
+
 /// The messages of a whole chat note (frontmatter skipped).
 pub fn turns_of(markdown: &str) -> Vec<Turn> {
     parse_body(&markdown[frontmatter::split(markdown).body_start..]).turns

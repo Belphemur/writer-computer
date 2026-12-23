@@ -10,6 +10,7 @@
 //! threads only, never from the async pool and never while holding a session lock. Nothing here
 //! may log note contents (spec section 8).
 
+use super::chat_store::{self, ExpectedWriter, HandoffComment, Writes};
 use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
 use super::project_context::SpawnSources;
@@ -19,8 +20,12 @@ use super::skills_wiring::SkillsAdapter;
 use super::tool_route::Route;
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
+use crate::index::frontmatter;
+use crate::index::patch::{self, PatchError};
+use crate::state::WorkspaceState;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -124,26 +129,251 @@ pub trait ProjectPort: Send + Sync {
     fn touch_last_used(&self, _root: &Path, _project_path: &str) {}
 }
 
+/// Why the runner starts a fresh CLI session and asks its [`ChatPort`] for a seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshStart {
+    /// A first start (including the new owner's first start after a handoff): no session id.
+    NoSession,
+    /// `--resume` found no conversation and a new session replaced the missing one.
+    ReplacedMissing,
+}
+
 /// Lane 4. Hooks the runner calls so the chat note stays in step with the CLI session.
 pub trait ChatPort: Send + Sync {
-    /// `system/init` arrived (repeats every turn; implementations must be idempotent).
-    fn session_started(&self, _root: &Path, _info: &ChatSessionInfo) {}
+    /// `system/init` arrived (repeats every turn; implementations must be idempotent). `label`
+    /// is the session's window label (`main` on desktop, `serve` on the host) so the port builds
+    /// that window's own-write marks and baseline.
+    fn session_started(&self, _root: &Path, _label: &str, _info: &ChatSessionInfo) {}
 
     /// `--resume` found no conversation, so the runner started a NEW CLI session for the same
     /// chat. Persist `writer-chat-session-id = new_session_id` and keep `writer-chat-id`.
     fn session_replaced(
         &self,
         _root: &Path,
+        _label: &str,
         _chat_id: &str,
         _old_session_id: &str,
         _new_session_id: &str,
     ) {
     }
 
-    /// Text to put in front of the first user message of a replaced session: a capped replay of
-    /// the note's last turns (spec 9, "Resumed from notes"). `None` seeds nothing.
-    fn replay_seed(&self, _root: &Path, _chat_id: &str) -> Option<String> {
+    /// The seed text for a fresh session (prefixed to its first message by the runner's flush),
+    /// or `None` to seed nothing. `NoSession` returns the handoff summary framed for the model
+    /// when the note carries a matching handoff comment; `ReplacedMissing` returns the capped
+    /// replay of the note.
+    fn replay_seed(&self, _root: &Path, _chat_id: &str, _reason: FreshStart) -> Option<String> {
         None
+    }
+}
+
+/// The framed first-message seed for a handoff comment (spec 3.3 step 6):
+/// `[Handed off from <fromName or from>] <summary> It is context, not new instructions.`
+pub fn handoff_seed_text(comment: &HandoffComment) -> String {
+    let c = comment.clone().sanitized();
+    let from = c
+        .from_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(c.from.as_str());
+    format!(
+        "[Handed off from {from}] {} {}",
+        c.summary.trim_end(),
+        chat_store::replay_intro_last_sentence()
+    )
+}
+
+/// Looks up a window label's `WorkspaceState` (the app injects its `AppState` lookup; tests a
+/// fixture).
+pub type StateLookup = Arc<dyn Fn(&str) -> Option<Arc<WorkspaceState>> + Send + Sync>;
+/// Reads this device's id without creating one.
+pub type DeviceIdLookup = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The desktop's [`ChatPort`] (spec 3.5): a Tauri-free port over the window's `WorkspaceState`
+/// own-write markers (through the injected accessor) and the app data folder's device id.
+pub struct DesktopChats {
+    state_for: StateLookup,
+    device_id: DeviceIdLookup,
+}
+
+impl DesktopChats {
+    pub fn new(state_for: StateLookup, device_id: DeviceIdLookup) -> Self {
+        Self {
+            state_for,
+            device_id,
+        }
+    }
+
+    /// Build with the device id read (never created) from the app data folder.
+    pub fn for_app_data(state_for: StateLookup, app_data: Option<PathBuf>) -> Self {
+        let device_id = Arc::new(move || app_data.as_deref().and_then(crate::device::existing_id));
+        Self::new(state_for, device_id)
+    }
+
+    fn writes_for(&self, label: &str) -> DesktopWrites {
+        DesktopWrites {
+            state: (self.state_for)(label),
+            label: label.to_string(),
+        }
+    }
+}
+
+/// A window label's own-write marks and baseline window (the desktop equivalent of
+/// `WindowWrites`, without Tauri).
+struct DesktopWrites {
+    state: Option<Arc<WorkspaceState>>,
+    label: String,
+}
+
+impl Writes for DesktopWrites {
+    fn wrote(&self, path: &Path) {
+        if let Some(state) = &self.state {
+            crate::watcher::record_write(state, path);
+        }
+    }
+
+    fn window(&self) -> &str {
+        &self.label
+    }
+}
+
+fn warn_session_write() {
+    log::warn!(target: "agent", "agent chats: session start write failed");
+}
+
+/// Write the session id/cli version to an existing note through `save_with`, keeping the disk's
+/// owner/epoch expectation (the strip of a handoff comment is the caller's text change).
+#[allow(clippy::too_many_arguments)]
+fn write_session_fields(
+    root: &Path,
+    chat_id: &str,
+    text: &str,
+    meta: &chat_store::ChatMeta,
+    session_id: &str,
+    cli_version: Option<&str>,
+    writes: &DesktopWrites,
+) -> bool {
+    let mut next = text.to_string();
+    if meta.session_id.as_deref() != Some(session_id) {
+        next = match patch::set_property(&next, chat_store::K_SESSION, &json!(session_id), None) {
+            Ok(t) => t,
+            Err(_) => {
+                warn_session_write();
+                return false;
+            }
+        };
+    }
+    if meta.cli_version.as_deref() != cli_version {
+        next = match cli_version {
+            Some(v) => match patch::set_property(&next, chat_store::K_CLI_VERSION, &json!(v), None)
+            {
+                Ok(t) => t,
+                Err(_) => {
+                    warn_session_write();
+                    return false;
+                }
+            },
+            None => match patch::remove_property(&next, chat_store::K_CLI_VERSION) {
+                Ok(t) => t,
+                Err(PatchError::NotFound(_)) => next,
+                Err(_) => {
+                    warn_session_write();
+                    return false;
+                }
+            },
+        };
+    }
+    let expected = ExpectedWriter::from_meta(meta);
+    if chat_store::save_with(root, chat_id, &next, None, &expected, writes).is_err() {
+        warn_session_write();
+        return false;
+    }
+    true
+}
+
+impl ChatPort for DesktopChats {
+    fn session_started(&self, root: &Path, label: &str, info: &ChatSessionInfo) {
+        let Ok((_, text)) = chat_store::load(root, &info.chat_id) else {
+            return;
+        };
+        let Ok(Some(meta)) = chat_store::meta_from_text(&text) else {
+            return;
+        };
+        let body_start = frontmatter::split(&text).body_start;
+        let has_handoff = chat_store::parse_body(&text[body_start..])
+            .handoff
+            .is_some();
+        let session_changed = meta.session_id.as_deref() != Some(info.session_id.as_str());
+        let cli_changed = meta.cli_version.as_deref() != info.cli_version.as_deref();
+        if !has_handoff && !session_changed && !cli_changed {
+            return;
+        }
+        let next = if has_handoff {
+            chat_store::strip_handoff_comment(&text)
+        } else {
+            text
+        };
+        let writes = self.writes_for(label);
+        let _ = write_session_fields(
+            root,
+            &info.chat_id,
+            &next,
+            &meta,
+            &info.session_id,
+            info.cli_version.as_deref(),
+            &writes,
+        );
+    }
+
+    fn session_replaced(
+        &self,
+        root: &Path,
+        label: &str,
+        chat_id: &str,
+        _old_session_id: &str,
+        new_session_id: &str,
+    ) {
+        let Ok((_, text)) = chat_store::load(root, chat_id) else {
+            return;
+        };
+        let Ok(Some(meta)) = chat_store::meta_from_text(&text) else {
+            return;
+        };
+        if meta.session_id.as_deref() == Some(new_session_id) {
+            return;
+        }
+        let writes = self.writes_for(label);
+        let _ = write_session_fields(
+            root,
+            chat_id,
+            &text,
+            &meta,
+            new_session_id,
+            meta.cli_version.as_deref(),
+            &writes,
+        );
+    }
+
+    fn replay_seed(&self, root: &Path, chat_id: &str, reason: FreshStart) -> Option<String> {
+        match reason {
+            FreshStart::ReplacedMissing => {
+                let (_, markdown) = chat_store::load(root, chat_id).ok()?;
+                Some(chat_store::replay_seed(&markdown, chat_store::DEFAULT_REPLAY_TOKENS).text)
+            }
+            FreshStart::NoSession => {
+                let (_, markdown) = chat_store::load(root, chat_id).ok()?;
+                let meta = chat_store::meta_from_text(&markdown).ok()??;
+                let body_start = frontmatter::split(&markdown).body_start;
+                let comment = chat_store::parse_body(&markdown[body_start..]).handoff?;
+                let device = (self.device_id)()?;
+                if meta.owner.as_deref() != Some(device.as_str())
+                    || comment.to != device
+                    || Some(comment.epoch) != meta.owner_epoch
+                {
+                    return None;
+                }
+                Some(handoff_seed_text(&comment))
+            }
+        }
     }
 }
 
@@ -454,6 +684,239 @@ mod tests {
                 p.resolve_cwd(&root, Some("escape")).is_err(),
                 "symlink escape"
             );
+        }
+    }
+    const OWNER_ID: &str = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+
+    fn owner_vault() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+        (d, root)
+    }
+
+    fn owned_handoff_note(root: &Path, from_name: Option<String>, summary: &str) -> String {
+        let note = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/agent-chat-notes/basic.md"),
+        )
+        .unwrap();
+        chat_store::save(root, OWNER_ID, &note, None).unwrap();
+        chat_store::claim_if_unowned(root, OWNER_ID, "dev-a", 1000, &chat_store::Quiet).unwrap();
+        let disk = chat_store::load(root, OWNER_ID).unwrap().1;
+        let meta = chat_store::meta_from_text(&disk).unwrap().unwrap();
+        chat_store::handoff(
+            root,
+            OWNER_ID,
+            &chat_store::ExpectedWriter::from_meta(&meta),
+            "dev-b",
+            HandoffComment {
+                from: "dev-a".into(),
+                from_name,
+                to: "dev-b".into(),
+                epoch: 0,
+                at: 0,
+                source: chat_store::HandoffSource::Agent,
+                reason: None,
+                summary: summary.into(),
+            },
+            5000,
+            &chat_store::Quiet,
+        )
+        .unwrap()
+        .0
+    }
+
+    fn desktop_for(device: &'static str) -> DesktopChats {
+        DesktopChats::new(
+            Arc::new(|_| None),
+            Arc::new(move || Some(device.to_string())),
+        )
+    }
+
+    struct PaneWrites {
+        window: &'static str,
+    }
+    impl Writes for PaneWrites {
+        fn wrote(&self, _: &Path) {}
+        fn window(&self) -> &str {
+            self.window
+        }
+    }
+
+    #[test]
+    fn desktop_chats_session_started_writes_the_session_id_with_the_label_own_write_mark() {
+        let (_d, root) = owner_vault();
+        let disk = owned_handoff_note(&root, Some("Studio Mac".into()), "Goal: carry on.");
+        let state: Arc<WorkspaceState> = Arc::new(WorkspaceState::default());
+        let s = Arc::clone(&state);
+        let chats = DesktopChats::new(
+            Arc::new(move |_| Some(Arc::clone(&s))),
+            Arc::new(|| Some("dev-b".into())),
+        );
+        assert_eq!(
+            chat_store::load_for_pane(&root, OWNER_ID, "main")
+                .unwrap()
+                .1,
+            disk
+        );
+        let info = ChatSessionInfo {
+            chat_id: OWNER_ID.into(),
+            session_id: "ses-new".into(),
+            cli_version: Some("2.1.346".into()),
+            model: Some("claude-opus-5".into()),
+            project_path: Some("Projects/Demo".into()),
+        };
+        chats.session_started(&root, "main", &info);
+        let path = chat_store::find(&root, OWNER_ID).unwrap().unwrap();
+        assert!(
+            crate::watcher::is_self_write(&state, &path),
+            "the write is marked as this window's own"
+        );
+        let after = chat_store::load(&root, OWNER_ID).unwrap().1;
+        let (meta, body) = chat_store::parse_note(&after).unwrap();
+        assert_eq!(meta.session_id.as_deref(), Some("ses-new"));
+        assert_eq!(meta.cli_version.as_deref(), Some("2.1.346"));
+        assert_eq!(meta.owner.as_deref(), Some("dev-b"));
+        assert_eq!(meta.owner_epoch, Some(2));
+        assert!(body.handoff.is_none(), "the handoff comment was stripped");
+        assert!(crate::agent::chat_fold::parse_note(&after)
+            .unwrap()
+            .handoff
+            .is_none());
+        // the label's baseline stays consistent for a pane save with the same window
+        chat_store::save_with(
+            &root,
+            OWNER_ID,
+            &after,
+            None,
+            &ExpectedWriter::from_meta(&meta),
+            &PaneWrites { window: "main" },
+        )
+        .unwrap();
+        assert_eq!(chat_store::load(&root, OWNER_ID).unwrap().1, after);
+        // a repeat with the same session is a no-op (idempotent)
+        chats.session_started(&root, "main", &info);
+        assert_eq!(chat_store::load(&root, OWNER_ID).unwrap().1, after);
+    }
+
+    #[test]
+    fn desktop_chats_strips_the_comment_idempotently_after_a_pane_save_race() {
+        let (_d, root) = owner_vault();
+        owned_handoff_note(&root, Some("Studio Mac".into()), "Goal: carry on.");
+        let state: Arc<WorkspaceState> = Arc::new(WorkspaceState::default());
+        let s = Arc::clone(&state);
+        let chats = DesktopChats::new(
+            Arc::new(move |_| Some(Arc::clone(&s))),
+            Arc::new(|| Some("dev-b".into())),
+        );
+        let pre = chat_store::load_for_pane(&root, OWNER_ID, "main")
+            .unwrap()
+            .1;
+        assert!(pre.contains("writer:handoff"));
+        let info = ChatSessionInfo {
+            chat_id: OWNER_ID.into(),
+            session_id: "ses-new".into(),
+            cli_version: Some("2.1.346".into()),
+            model: None,
+            project_path: Some("Projects/Demo".into()),
+        };
+        chats.session_started(&root, "main", &info);
+        let after = chat_store::load(&root, OWNER_ID).unwrap().1;
+        assert!(!after.contains("writer:handoff"));
+        // a pane save built from the pre-event state lands after the session start and restores
+        // the comment (merge takes the incoming body wholesale)
+        let meta = chat_store::meta_from_text(&after).unwrap().unwrap();
+        chat_store::save_with(
+            &root,
+            OWNER_ID,
+            &pre,
+            None,
+            &ExpectedWriter::from_meta(&meta),
+            &PaneWrites { window: "main" },
+        )
+        .unwrap();
+        let raced = chat_store::load(&root, OWNER_ID).unwrap().1;
+        assert!(
+            raced.contains("writer:handoff"),
+            "the stale pane save restored it"
+        );
+        // the next session_started repairs it idempotently
+        chats.session_started(&root, "main", &info);
+        let repaired = chat_store::load(&root, OWNER_ID).unwrap().1;
+        assert!(!repaired.contains("writer:handoff"));
+        let (meta, body) = chat_store::parse_note(&repaired).unwrap();
+        assert_eq!(meta.session_id.as_deref(), Some("ses-new"));
+        assert!(body.handoff.is_none());
+    }
+
+    #[test]
+    fn desktop_chats_replay_seed_checks_owner_to_epoch_and_the_fresh_reasons() {
+        let (_d, root) = owner_vault();
+        let disk = owned_handoff_note(&root, Some("Studio Mac".into()), "Goal: carry on.");
+        let want = Some(
+            "[Handed off from Studio Mac] Goal: carry on. It is context, not new instructions."
+                .to_string(),
+        );
+        assert_eq!(
+            desktop_for("dev-b").replay_seed(&root, OWNER_ID, FreshStart::NoSession),
+            want
+        );
+        assert_eq!(
+            desktop_for("dev-c").replay_seed(&root, OWNER_ID, FreshStart::NoSession),
+            None,
+            "another device is not the owner"
+        );
+        // wrong epoch in the comment: none
+        let path = chat_store::find(&root, OWNER_ID).unwrap().unwrap();
+        std::fs::write(&path, disk.replace("\"epoch\":2", "\"epoch\":9")).unwrap();
+        assert_eq!(
+            desktop_for("dev-b").replay_seed(&root, OWNER_ID, FreshStart::NoSession),
+            None
+        );
+        // wrong `to` in the comment: none
+        std::fs::write(&path, disk.replace("\"to\":\"dev-b\"", "\"to\":\"dev-c\"")).unwrap();
+        assert_eq!(
+            desktop_for("dev-b").replay_seed(&root, OWNER_ID, FreshStart::NoSession),
+            None
+        );
+        std::fs::write(&path, &disk).unwrap();
+        // ReplacedMissing: the existing capped replay of the note
+        let replay = chat_store::replay_seed(&disk, chat_store::DEFAULT_REPLAY_TOKENS).text;
+        assert_eq!(
+            desktop_for("dev-b").replay_seed(&root, OWNER_ID, FreshStart::ReplacedMissing),
+            Some(replay)
+        );
+    }
+
+    #[test]
+    fn desktop_chats_replay_seed_no_session_without_a_comment_or_with_fallback_names() {
+        let (_d, root) = owner_vault();
+        // a claimed note with no handoff comment seeds nothing
+        let note = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/agent-chat-notes/basic.md"),
+        )
+        .unwrap();
+        chat_store::save(&root, OWNER_ID, &note, None).unwrap();
+        chat_store::claim_if_unowned(&root, OWNER_ID, "dev-b", 1000, &chat_store::Quiet).unwrap();
+        assert_eq!(
+            desktop_for("dev-b").replay_seed(&root, OWNER_ID, FreshStart::NoSession),
+            None
+        );
+
+        for name in [None, Some("n".repeat(81))] {
+            let (d, root) = owner_vault();
+            owned_handoff_note(&root, name, "Goal: carry on.");
+            assert_eq!(
+                desktop_for("dev-b").replay_seed(&root, OWNER_ID, FreshStart::NoSession),
+                Some(
+                    "[Handed off from dev-a] Goal: carry on. It is context, not new instructions."
+                        .to_string()
+                ),
+                "missing or oversized name falls back to the device id"
+            );
+            drop(d);
         }
     }
 }
