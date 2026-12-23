@@ -483,7 +483,10 @@ pub async fn agent_auto_title<R: Runtime>(
     let own = WindowWrites::new(&app, &webview);
     blocking(move || {
         let device = device_id(&app);
-        check_note_owner(&root, &chat_id, device.as_deref())?;
+        // never an error for the user: a note owned by another device is quiet too (Ok(None))
+        if !auto_title_owner_ok(&root, &chat_id, device.as_deref())? {
+            return Ok(None);
+        }
         let sessions = super::super::sessions(&app)?;
         let Some(session) = sessions.get(&label, &chat_id).ok() else {
             log::debug!(target: "agent", "agent: no title call (no live session)");
@@ -519,6 +522,17 @@ pub async fn agent_auto_title<R: Runtime>(
         .ok())
     })
     .await
+}
+
+/// The quiet ownership gate of `agent_auto_title`: a note owned by another device (or half-owned)
+/// answers `false` so the automatic title call is skipped with `Ok(None)`; any other read error
+/// stays an error.
+fn auto_title_owner_ok(root: &Path, chat_id: &str, device: Option<&str>) -> Result<bool, AppError> {
+    match check_note_owner(root, chat_id, device) {
+        Ok(()) => Ok(true),
+        Err(AppError::Refused(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Why "Regenerate title" did nothing; the history list words each one.
@@ -1053,6 +1067,17 @@ mod tests {
             );
         chat_store::save(&root, ID, &note, None).unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn auto_title_on_a_foreign_owned_note_is_quiet() {
+        let (_dir, root) = vault_with_chat();
+        chat_store::claim_if_unowned(&root, ID, "dev-a", 1000, &chat_store::Quiet).unwrap();
+        assert!(
+            !auto_title_owner_ok(&root, ID, Some("dev-b")).unwrap(),
+            "a foreign-owned note answers Ok(None), never an error"
+        );
+        assert!(auto_title_owner_ok(&root, ID, Some("dev-a")).unwrap());
     }
 
     #[test]

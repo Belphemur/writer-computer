@@ -438,9 +438,11 @@ export function HistoryList({
         });
       }
     } catch (e) {
+      const message = describe(e);
+      if (isOwnershipRefusal(message)) applyOwnershipRefusal(id);
       setRegenFor(id, {
         phase: "error",
-        message: `Could not regenerate the title: ${describe(e)}`,
+        message: `Could not regenerate the title: ${message}`,
       });
     } finally {
       regenerating.current.delete(id);
@@ -465,16 +467,27 @@ export function HistoryList({
   }
 
   async function cleanUp() {
-    try {
-      for (const c of stale)
+    let failure: string | null = null;
+    for (const c of stale) {
+      try {
         await client.action(c.chatId, "delete", undefined, c.owner ?? null, c.ownerEpoch ?? null);
+      } catch (e) {
+        const message = describe(e);
+        // an ownership refusal takes that open chat's pane read-only too (spec 3.1)
+        if (isOwnershipRefusal(message)) {
+          applyOwnershipRefusal(c.chatId);
+          continue;
+        }
+        failure = message;
+        setError(message);
+        break;
+      }
+    }
+    if (failure === null) {
       setNotice(`Moved ${stale.length} old chat${stale.length === 1 ? "" : "s"} to the Trash.`);
       setCleaning(false);
-      await reload();
-    } catch (e) {
-      setError(describe(e));
-      await reload();
     }
+    await reload();
   }
 
   return (

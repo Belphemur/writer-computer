@@ -33,6 +33,8 @@ export type ChatSaver = {
   /** Writes now (closing a tab, tests) and resolves when nothing is pending. */
   flush(chatId: ChatId): Promise<void>;
   cancel(chatId: ChatId): void;
+  /** Clears a cancel's sticky refusal for `chatId`: the chat is open again on this device. */
+  reopen(chatId: ChatId): void;
   /** Is a write scheduled, running or queued? Then the pane's text is newer than the note's. */
   pending(chatId: ChatId): boolean;
 };
@@ -40,6 +42,8 @@ export type ChatSaver = {
 export function createChatSaver(opts: SaverOptions): ChatSaver {
   const delay = opts.delayMs ?? 500;
   const slots = new Map<ChatId, Slot>();
+  // cancel is sticky at the saver level: a cancelled chat takes no schedule/flush until reopened
+  const cancelled = new Set<ChatId>();
 
   async function run(chatId: ChatId, slot: Slot): Promise<void> {
     // a timer scheduled while a write was in flight is superseded by this run: clear it so it
@@ -72,6 +76,7 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
 
   return {
     schedule(chatId, build) {
+      if (cancelled.has(chatId)) return;
       const slot = slots.get(chatId) ?? {
         timer: null,
         inFlight: null,
@@ -85,6 +90,7 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
       slot.timer = setTimeout(() => void run(chatId, slot), delay);
     },
     async flush(chatId) {
+      if (cancelled.has(chatId)) return;
       const slot = slots.get(chatId);
       if (!slot) return;
       if (slot.timer) {
@@ -94,12 +100,16 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
       await slot.inFlight;
     },
     cancel(chatId) {
+      cancelled.add(chatId);
       const slot = slots.get(chatId);
       if (slot) {
         slot.cancelled = true;
         if (slot.timer) clearTimeout(slot.timer);
       }
       slots.delete(chatId);
+    },
+    reopen(chatId) {
+      cancelled.delete(chatId);
     },
     pending(chatId) {
       const slot = slots.get(chatId);

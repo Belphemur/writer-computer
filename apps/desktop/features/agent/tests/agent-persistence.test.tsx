@@ -44,7 +44,12 @@ import {
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
-import { canStop, createChat, reduceEvent } from "@features/agent/web/lib/reduce";
+import {
+  canStop,
+  createChat,
+  isComposerDisabled,
+  reduceEvent,
+} from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   CHAT_OWNERSHIP_REFUSED,
@@ -490,6 +495,21 @@ describe("chat saver", () => {
     expect(onError).toHaveBeenCalledTimes(1);
     expect(save).toHaveBeenCalledTimes(1);
   });
+
+  it("cancel is sticky until reopen", async () => {
+    const save = vi.fn(async () => summary);
+    const saver = createChatSaver({ save, delayMs: 10 });
+    saver.schedule("c", () => ({ markdown: "a", titleHint: "t" }));
+    saver.cancel("c");
+    saver.schedule("c", () => ({ markdown: "b", titleHint: "t" }));
+    await vi.advanceTimersByTimeAsync(20);
+    await saver.flush("c");
+    expect(save).not.toHaveBeenCalled();
+    saver.reopen("c");
+    saver.schedule("c", () => ({ markdown: "c", titleHint: "t" }));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -740,6 +760,15 @@ describe("autosave from the store", () => {
     expect(get().chats[id]!.ownershipRefused).toBe(true);
     expect(get().chats[id]!.state).toBe("ended");
     expect(get().chats[id]!.localNotice).toContain("another device");
+    expect(isComposerDisabled(get().chats[id]!)).toBe(true);
+    const plainEnded = reduceEvent(createChat("plain"), {
+      type: "session-ended",
+      reason: "closed",
+      exitCode: null,
+      signal: null,
+    });
+    expect(plainEnded.state).toBe("ended");
+    expect(isComposerDisabled(plainEnded)).toBe(false);
     await flushAgentChats();
     await settle(20);
     expect(save).not.toHaveBeenCalled();
@@ -802,6 +831,148 @@ describe("autosave from the store", () => {
       expect(get().chats[id]!.localNotice).toContain("another device");
       await vi.waitFor(() => expect(close).toHaveBeenCalledWith({ chatId: id }));
       expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("an ownership refusal from history Regenerate title takes the open chat read-only", async () => {
+    const { client } = fakeHistory({
+      regenerateTitle: vi.fn(async () => {
+        throw new Error(CHAT_OWNERSHIP_REFUSED);
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    const id = SUMMARY.chatId;
+    useAgentStore.setState({
+      chats: { [id]: createChat(id, { projectPath: "Projects/Demo" }) },
+      order: [id],
+      activeChatId: id,
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<HistoryList onOpen={() => {}} client={client} now={() => 2000} />);
+      });
+      await act(async () => {});
+      const row = container.querySelector<HTMLElement>(`[data-agent-history-row="${id}"]`)!;
+      expect(row).not.toBeNull();
+      await act(async () => {
+        row.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click();
+      });
+      const regen = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+        (b) => b.textContent === "Regenerate title",
+      )!;
+      await act(async () => regen.click());
+      await act(async () => {});
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        CHAT_OWNERSHIP_REFUSED,
+      );
+      expect(get().chats[id]!.ownershipRefused).toBe(true);
+      expect(get().chats[id]!.state).toBe("ended");
+      expect(get().chats[id]!.localNotice).toContain("another device");
+      await vi.waitFor(() => expect(close).toHaveBeenCalledWith({ chatId: id }));
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("an ownership refusal from history clean-up takes the open chat read-only", async () => {
+    const { client } = fakeHistory({
+      list: vi.fn(async () => [SUMMARY]),
+      action: vi.fn(async () => {
+        throw new Error(CHAT_OWNERSHIP_REFUSED);
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    const id = SUMMARY.chatId;
+    useAgentStore.setState({
+      chats: { [id]: createChat(id, { projectPath: "Projects/Demo" }) },
+      order: [id],
+      activeChatId: id,
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const button = (scope: ParentNode, text: string) =>
+      [...scope.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(text),
+      )!;
+    try {
+      await act(async () => {
+        root.render(
+          <HistoryList
+            onOpen={() => {}}
+            client={client}
+            keepDays={30}
+            now={() => Date.UTC(2026, 11, 17)}
+          />,
+        );
+      });
+      await act(async () => {});
+      const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+      expect(bar.textContent).toContain("1 chat not touched for 30 days");
+      await act(async () => button(bar, "Clean up").click());
+      await act(async () => button(bar, "Move 1 to Trash").click());
+      await act(async () => {});
+      expect(get().chats[id]!.ownershipRefused).toBe(true);
+      expect(get().chats[id]!.state).toBe("ended");
+      expect(get().chats[id]!.localNotice).toContain("another device");
+      await vi.waitFor(() => expect(close).toHaveBeenCalledWith({ chatId: id }));
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("a non-refusal history title error still only shows the row message", async () => {
+    const { client } = fakeHistory({
+      regenerateTitle: vi.fn(async () => {
+        throw new Error("disk full");
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    const id = SUMMARY.chatId;
+    useAgentStore.setState({
+      chats: { [id]: createChat(id, { projectPath: "Projects/Demo" }) },
+      order: [id],
+      activeChatId: id,
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<HistoryList onOpen={() => {}} client={client} now={() => 2000} />);
+      });
+      await act(async () => {});
+      const row = container.querySelector<HTMLElement>(`[data-agent-history-row="${id}"]`)!;
+      await act(async () => {
+        row.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click();
+      });
+      const regen = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+        (b) => b.textContent === "Regenerate title",
+      )!;
+      await act(async () => regen.click());
+      await act(async () => {});
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("disk full");
+      expect(get().chats[id]!.ownershipRefused).toBeUndefined();
     } finally {
       act(() => root.unmount());
       container.remove();

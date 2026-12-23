@@ -1123,6 +1123,7 @@ export const isWorking = (state: Chat["state"]): boolean =>
 export const BLOCKING_ERROR_KINDS = ["binary-not-found", "spawn-denied", "auth"] as const;
 
 export const isComposerDisabled = (chat: Chat): boolean =>
+  chat.ownershipRefused === true ||
   chat.opening === true ||
   chat.state === "cancelling" ||
   chat.state === "reconnecting" ||

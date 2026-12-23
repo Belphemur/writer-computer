@@ -778,6 +778,7 @@ const persistence = {
           epoch: req.epoch ?? null,
         }),
       onSaved: (chatId, summary) => {
+        const wasRefused = useAgentStore.getState().chats[chatId]?.ownershipRefused === true;
         useAgentStore.setState((s) => {
           const chat = s.chats[chatId];
           const note = s.notes[chatId];
@@ -812,6 +813,8 @@ const persistence = {
             ...(claimed ? { notes: { ...s.notes, [chatId]: claimed } } : {}),
           };
         });
+        // the refusal marker cleared by a successful save reopens the saver for this chat
+        if (wasRefused) persistence.saver().reopen(chatId);
         // what the save answers is the chat's summary: known by its id, no listing of the vault
         // (the relatives are listed on open, restore and branch only)
         followRenamedSummary(summary);
@@ -2609,6 +2612,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       title: summary?.title || "Chat",
       opening: true,
     };
+    // a chat opened fresh again on this device is no longer under an old refusal's cancel
+    persistence.saver().reopen(chatId);
     set((s) => {
       // An untouched empty tab makes room instead of piling up.
       const active = s.activeChatId ? s.chats[s.activeChatId] : null;
