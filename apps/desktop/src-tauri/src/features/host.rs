@@ -94,8 +94,11 @@ pub trait Host: Send + Sync + Any {
     /// is not open or the key is unset). Feature switches are global: read them with
     /// [`Host::global_setting`].
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue>;
-    /// One globally-scoped setting (`scope: global`, the feature kill switches), independent of
-    /// any window; None when unset.
+    /// One globally-scoped setting (`scope: global`, the feature kill switches), the schema
+    /// default when unset; `None` when the settings are not loaded or the key has no default.
+    /// On the desktop it reads the `main` window's settings layer (it needs that window's state;
+    /// a write from another window lands in the shared config file but is live there only on
+    /// the next load); a headless host reads its own settings layer.
     fn global_setting(&self, key: &str) -> Option<ConfigValue>;
     /// The workspace root of `label`, when it has one.
     fn workspace_root(&self, label: &str) -> Option<PathBuf>;
@@ -206,11 +209,15 @@ impl<R: Runtime> Host for TauriHost<R> {
     }
 
     fn emit_to(&self, label: &str, event: &str, payload: serde_json::Value) {
-        let _ = self.app.emit_to(label, event, payload);
+        if let Err(e) = self.app.emit_to(label, event, payload) {
+            log::warn!("could not emit {event}: {e}");
+        }
     }
 
     fn emit(&self, event: &str, payload: serde_json::Value) {
-        let _ = self.app.emit(event, payload);
+        if let Err(e) = self.app.emit(event, payload) {
+            log::warn!("could not emit {event}: {e}");
+        }
     }
 
     fn features(&self) -> Option<Arc<Features>> {
@@ -235,6 +242,7 @@ impl<R: Runtime> Host for TauriHost<R> {
 #[cfg(test)]
 pub(crate) mod fake_host {
     use super::*;
+    use crate::config::Settings;
     use parking_lot::Mutex;
     use std::collections::{BTreeMap, HashMap};
 
@@ -242,8 +250,11 @@ pub(crate) mod fake_host {
         features: Arc<Features>,
         data_dir: Mutex<Option<PathBuf>>,
         version: String,
-        settings: Mutex<HashMap<(String, String), ConfigValue>>,
-        globals: Mutex<HashMap<String, ConfigValue>>,
+        /// The global layer (schema defaults + globals), like `TauriHost`'s settings layer.
+        settings: Mutex<Settings>,
+        _settings_dir: tempfile::TempDir,
+        /// Per-window values (`setting`), like a window's workspace overrides.
+        window_settings: Mutex<HashMap<(String, String), ConfigValue>>,
         windows: Mutex<BTreeMap<String, PathBuf>>,
         events: Mutex<Vec<(Option<String>, String, serde_json::Value)>>,
     }
@@ -257,13 +268,16 @@ pub(crate) mod fake_host {
     #[allow(dead_code)]
     impl TestHost {
         pub fn new(features: Arc<Features>) -> Self {
+            let dir = tempfile::tempdir().expect("test settings dir");
+            let settings = Settings::new(dir.path().to_path_buf()).expect("test settings");
             Self {
                 inner: Arc::new(Inner {
                     features,
                     data_dir: Mutex::new(None),
                     version: "0.0.0-test".into(),
-                    settings: Mutex::new(HashMap::new()),
-                    globals: Mutex::new(HashMap::new()),
+                    settings: Mutex::new(settings),
+                    _settings_dir: dir,
+                    window_settings: Mutex::new(HashMap::new()),
                     windows: Mutex::new(BTreeMap::new()),
                     events: Mutex::new(Vec::new()),
                 }),
@@ -277,13 +291,17 @@ pub(crate) mod fake_host {
 
         pub fn set_setting(&self, label: &str, key: &str, value: ConfigValue) {
             self.inner
-                .settings
+                .window_settings
                 .lock()
                 .insert((label.to_string(), key.to_string()), value);
         }
 
         pub fn set_global(&self, key: &str, value: ConfigValue) {
-            self.inner.globals.lock().insert(key.to_string(), value);
+            self.inner
+                .settings
+                .lock()
+                .set_global(key, value)
+                .expect("test global setting");
         }
 
         pub fn set_window(&self, label: &str, root: PathBuf) {
@@ -309,15 +327,23 @@ pub(crate) mod fake_host {
         }
 
         fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
-            self.inner
-                .settings
+            if let Some(value) = self
+                .inner
+                .window_settings
                 .lock()
                 .get(&(label.to_string(), key.to_string()))
-                .cloned()
+            {
+                return Some(value.clone());
+            }
+            self.inner.settings.lock().get(key).cloned()
         }
 
         fn global_setting(&self, key: &str) -> Option<ConfigValue> {
-            self.inner.globals.lock().get(key).cloned()
+            self.inner
+                .settings
+                .lock()
+                .get_global_or_default(key)
+                .cloned()
         }
 
         fn workspace_root(&self, label: &str) -> Option<PathBuf> {

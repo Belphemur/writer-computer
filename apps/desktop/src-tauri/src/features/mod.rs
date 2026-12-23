@@ -10,13 +10,16 @@
 //! `src-tauri/capabilities/features/<id>.json` (picked up by tauri-build's default glob, no code)
 //! grants `<id>:default` to the windows `main` and `w-*`, and nothing else.
 //!
-//! Adding a feature touches this file in two adjacent places: the `#[path]` `mod` line and the
-//! entry in [`registry`] (`impl Feature for WordCount`, see [`Feature`]):
+//! Adding a feature touches this file in up to three adjacent places: the `#[path]` `mod` line, the
+//! entry in [`registry`] (`impl Feature for WordCount`, see [`Feature`]), and — when the feature
+//! registers Tauri commands — the entry in [`tauri_registry`] (the contract test fails when either
+//! list misses a command feature):
 //!
 //! ```ignore
 //! #[path = "../../../features/word-count/rust/mod.rs"]
 //! mod word_count;
 //! // in REGISTRY:  &word_count::WordCount,
+//! // in tauri_registry::<R>():  &word_count::WordCount,   (when it has commands)
 //! ```
 //!
 //! Nothing else in Rust: not `lib.rs`, not `commands/mod.rs`, not `build.rs`. The contract test
@@ -69,7 +72,7 @@
 //!   settings (a start after launch holds no lock).
 
 use crate::cli::registry::CommandSpec;
-use crate::config::Settings;
+use crate::config::{ConfigValue, Settings};
 use crate::error::AppError;
 use crate::index::kinds::FileKind;
 use crate::ipc::IpcCommand;
@@ -522,13 +525,21 @@ pub fn tauri_registry<R: Runtime>() -> Vec<&'static dyn TauriFeature<R>> {
     list
 }
 
+/// The switch rule: `features.<id>.enabled` when it is a boolean, else the manifest default.
+/// One rule for the settings layer (`is_enabled`) and the live host (`own_switch`).
+fn switch_value(value: Option<&ConfigValue>, manifest: &Manifest) -> bool {
+    value
+        .and_then(|v| v.as_bool())
+        .unwrap_or(manifest.enabled_by_default)
+}
+
 /// Is the feature switched on? `features.<id>.enabled` at the global scope (a vault's config can
 /// not switch a feature of the app), the manifest default when the setting is absent.
 pub fn is_enabled(settings: &Settings, manifest: &Manifest) -> bool {
-    settings
-        .get_global_or_default(&manifest.enabled_key())
-        .and_then(|v| v.as_bool())
-        .unwrap_or(manifest.enabled_by_default)
+    switch_value(
+        settings.get_global_or_default(&manifest.enabled_key()),
+        manifest,
+    )
 }
 
 /// Why a feature is switched off ([`off_reason`]).
@@ -893,9 +904,10 @@ pub fn contain<R: Runtime>(
 /// One manifest's own switch: `features.<id>.enabled` read live from the global settings (every
 /// window shares them), the manifest default while the settings are not loaded.
 fn own_switch(host: &dyn Host, manifest: &Manifest) -> bool {
-    host.global_setting(&manifest.enabled_key())
-        .and_then(|v| v.as_bool())
-        .unwrap_or(manifest.enabled_by_default)
+    switch_value(
+        host.global_setting(&manifest.enabled_key()).as_ref(),
+        manifest,
+    )
 }
 
 /// Is the feature switched on, with its parent's switch ([`off_reason`])? The one read of the

@@ -57,11 +57,19 @@ fn report_panic(feature: Option<&'static str>, fail: impl FnOnce(&'static str)) 
     }
 }
 
-struct TauriHost {
+struct TauriIpcHost {
     app: AppHandle,
+    features: Option<crate::features::TauriHost<tauri::Wry>>,
 }
 
-impl TauriHost {
+impl TauriIpcHost {
+    fn new(app: &AppHandle) -> Self {
+        Self {
+            features: crate::features::TauriHost::<tauri::Wry>::from_app(app),
+            app: app.clone(),
+        }
+    }
+
     fn label_of(&self, root: &Path) -> Result<String, IpcError> {
         self.app
             .state::<AppState>()
@@ -72,9 +80,12 @@ impl TauriHost {
     }
 }
 
-impl Host for TauriHost {
+impl Host for TauriIpcHost {
     fn app_version(&self) -> String {
-        self.app.package_info().version.to_string()
+        self.features
+            .as_ref()
+            .map(crate::features::Host::app_version)
+            .unwrap_or_else(|| self.app.package_info().version.to_string())
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {
@@ -86,19 +97,32 @@ impl Host for TauriHost {
     }
 
     fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
-        self.app
-            .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .map(|s| s.inner())
+        self.features
+            .as_ref()
+            .and_then(|h| crate::features::Host::secrets(h))
+            .or_else(|| {
+                self.app
+                    .try_state::<crate::plugin_secrets::PluginSecrets>()
+                    .map(|s| s.inner())
+            })
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
-        self.app.path().app_data_dir().ok()
+        self.features
+            .as_ref()
+            .and_then(crate::features::Host::app_data_dir)
+            .or_else(|| self.app.path().app_data_dir().ok())
     }
 
     fn points(&self) -> Option<features::points::Points> {
-        self.app
-            .try_state::<std::sync::Arc<features::Features>>()
-            .map(|f| f.points.clone())
+        self.features
+            .as_ref()
+            .and_then(crate::features::Host::points)
+            .or_else(|| {
+                self.app
+                    .try_state::<std::sync::Arc<features::Features>>()
+                    .map(|f| f.points.clone())
+            })
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
@@ -194,7 +218,7 @@ impl Host for TauriHost {
 /// socket and says why in the log (never a path).
 pub fn start(app: &AppHandle) {
     let registry = Registry::new(features::running_ipc_commands(app));
-    let host: Arc<dyn Host> = Arc::new(TauriHost { app: app.clone() });
+    let host: Arc<dyn Host> = Arc::new(TauriIpcHost::new(app));
     let dispatcher = Arc::new(Dispatcher::new(registry, host));
     app.manage(InAppIpc(Arc::clone(&dispatcher)));
     let Ok(dir) = app.path().app_data_dir() else {

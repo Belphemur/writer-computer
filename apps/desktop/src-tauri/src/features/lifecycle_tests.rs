@@ -678,6 +678,84 @@ fn a_global_switch_is_read_without_a_window_on_a_test_host() {
     assert!(!super::switch_of(&features, &host, &m));
 }
 
+/// The switch-default rule is one helper: an absent switch uses `enabledByDefault` identically
+/// through `is_enabled` (settings layer) and `own_switch` (live host).
+#[test]
+fn an_absent_switch_uses_the_manifest_default_through_both_paths() {
+    struct On;
+    impl Feature for On {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"switch-on","name":"On"}"#
+        }
+    }
+    struct Off;
+    impl Feature for Off {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"switch-off","name":"Off","enabledByDefault":false}"#
+        }
+    }
+    static ON: On = On;
+    static OFF: Off = Off;
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&ON, &OFF],
+        HostKind::Desktop,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    for (f, expected) in [(&ON as &'static dyn Feature, true), (&OFF, false)] {
+        let m = f.manifest().unwrap();
+        assert_eq!(super::is_enabled(&settings, &m), expected, "{}", m.id);
+        assert_eq!(super::own_switch(&host, &m), expected, "{}", m.id);
+    }
+}
+
+/// `TestHost` follows the same settings layer contract as `TauriHost`: schema defaults through
+/// `setting` and `global_setting`, a global write visible through both, a window value through
+/// `setting` only.
+#[test]
+fn a_test_host_reads_defaults_and_globals_like_the_settings_layer() {
+    let features = Arc::new(Features::new(Boot::none(), vec![], HostKind::Desktop));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::new(dir.path().to_path_buf()).unwrap();
+    for key in [
+        "agent.pane-width",
+        "editor.font-size",
+        "features.agent.enabled",
+    ] {
+        assert_eq!(
+            host.setting("main", key),
+            settings.get(key).cloned(),
+            "{key} setting"
+        );
+        assert_eq!(
+            host.global_setting(key),
+            settings.get_global_or_default(key).cloned(),
+            "{key} global"
+        );
+    }
+    host.set_global("agent.pane-width", ConfigValue::Number(420.0));
+    assert_eq!(
+        host.global_setting("agent.pane-width"),
+        Some(ConfigValue::Number(420.0))
+    );
+    assert_eq!(
+        host.setting("main", "agent.pane-width"),
+        Some(ConfigValue::Number(420.0))
+    );
+    host.set_setting("main", "editor.font-size", ConfigValue::Number(22.0));
+    assert_eq!(
+        host.setting("main", "editor.font-size"),
+        Some(ConfigValue::Number(22.0))
+    );
+    assert_eq!(
+        host.global_setting("editor.font-size"),
+        settings.get_global_or_default("editor.font-size").cloned()
+    );
+}
+
 /// The host kind gates the live start path too, not only the launch plan: a global switch
 /// written at runtime never starts a feature this host does not run, and never fails it.
 #[test]
