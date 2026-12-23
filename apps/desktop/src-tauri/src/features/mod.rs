@@ -86,7 +86,7 @@ use tauri::{AppHandle, Manager, Runtime};
 
 pub mod guidance;
 pub mod host;
-mod lifecycle;
+pub(crate) mod lifecycle;
 #[cfg(test)]
 mod nesting;
 pub mod points;
@@ -1511,7 +1511,9 @@ pub fn settings_written<R: Runtime>(app: &AppHandle<R>, key: &str) {
     lifecycle::settings_written(&features, &host, key);
 }
 
-/// A window now has a workspace root.
+/// A window now has a workspace root (the desktop hook runner; the headless host and desktop
+/// both open vaults through [`crate::workspace::open_host`]).
+#[cfg(test)]
 pub fn workspace_open<R: Runtime>(app: &AppHandle<R>, label: &str, root: &Path) {
     if let Some(host) = TauriHost::from_app(app) {
         lifecycle::workspace_open(&host, label, root);

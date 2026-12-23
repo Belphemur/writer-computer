@@ -1,5 +1,6 @@
+use crate::features::host::Host;
 use crate::ignore::{is_gitignore_path, WorkspaceIgnore};
-use crate::state::{AppState, WorkspaceState};
+use crate::state::WorkspaceState;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -7,7 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+
+/// Emits one event through the host (the desktop window `label`, or the host's subscribers).
+fn emit_event(host: &dyn Host, label: &str, event: &str, payload: impl Serialize) {
+    host.emit_to(
+        label,
+        event,
+        serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
+    );
+}
 
 const SELF_WRITE_TTL: Duration = Duration::from_secs(2);
 pub(crate) const DEBOUNCE_MS: u64 = 300;
@@ -310,15 +319,10 @@ struct WatchFailedEvent {
 }
 
 /// Tell the window its watcher failed (the one emitter, for the start and the run).
-pub fn emit_watch_failed(
-    handle: &AppHandle,
-    label: &str,
-    root: &Path,
-    epoch: u64,
-    message: String,
-) {
-    let _ = handle.emit_to(
-        label.to_string(),
+pub fn emit_watch_failed(host: &dyn Host, label: &str, root: &Path, epoch: u64, message: String) {
+    emit_event(
+        host,
+        label,
         "fs:watch-failed",
         WatchFailedEvent {
             message,
@@ -396,7 +400,7 @@ fn rearm_directory_watches(
     watcher: &std::sync::Weak<parking_lot::Mutex<RecommendedWatcher>>,
     events: &[Event],
     root: &Path,
-    handle: &AppHandle,
+    host: &dyn Host,
     label: &str,
     epoch: u64,
     limit_reported: &mut bool,
@@ -420,7 +424,7 @@ fn rearm_directory_watches(
             Err(err) => {
                 if let Some(message) = runtime_watch_failure(&err, limit_reported) {
                     log::error!("File watcher ran out of watches while re-arming: {err}");
-                    emit_watch_failed(handle, label, root, epoch, message);
+                    emit_watch_failed(host, label, root, epoch, message);
                 } else {
                     wlog!("re-arm of {} failed: {err}", target.display());
                 }
@@ -436,7 +440,7 @@ fn rearm_directory_watches(
 /// moves on (workspace switch inside the same window) the debounced event
 /// loop drops the batch.
 pub fn start_watcher(
-    app_handle: AppHandle,
+    host: &dyn Host,
     window_label: String,
     root: &Path,
     epoch: u64,
@@ -474,7 +478,7 @@ pub fn start_watcher(
     let watched_root = root_path.clone();
 
     // Spawn thread to process events
-    let handle = app_handle.clone();
+    let host = host.clone_host();
     let label = window_label.clone();
     std::thread::spawn(move || {
         // Simple debounce: collect events for DEBOUNCE_MS, then process
@@ -503,7 +507,7 @@ pub fn start_watcher(
                     // notify reports a full watch table here when it adds watches for new folders.
                     if let Some(message) = runtime_watch_failure(&err, &mut limit_reported) {
                         log::error!("File watcher ran out of watches: {err}");
-                        emit_watch_failed(&handle, &label, &watched_root, captured_epoch, message);
+                        emit_watch_failed(&*host, &label, &watched_root, captured_epoch, message);
                     }
                     continue;
                 }
@@ -519,7 +523,7 @@ pub fn start_watcher(
             // closed (its WorkspaceState removed from the registry) the
             // watcher has nothing to drive; stop the event loop so the
             // thread exits cleanly.
-            let Some(state) = handle.state::<AppState>().get(&label) else {
+            let Some(state) = host.workspace_state(&label) else {
                 break;
             };
 
@@ -541,7 +545,7 @@ pub fn start_watcher(
                 &thread_watcher,
                 &pending,
                 &watched_root,
-                &handle,
+                &*host,
                 &label,
                 captured_epoch,
                 &mut rearm_limit_reported,
@@ -575,10 +579,11 @@ pub fn start_watcher(
                                 "emit fs:file-changed (hidden) kind={kind_str} {}",
                                 path.display()
                             );
-                            let _ = handle.emit_to(
-                                label.clone(),
+                            emit_event(
+                                &*host,
+                                &label,
                                 "fs:file-changed",
-                                &file_change_payload(path, kind_str, &watched_root, captured_epoch),
+                                file_change_payload(path, kind_str, &watched_root, captured_epoch),
                             );
                         }
                         continue;
@@ -640,7 +645,7 @@ pub fn start_watcher(
                             "emit fs:directory-changed kind={kind_str} {}",
                             path.display()
                         );
-                        let _ = handle.emit_to(label.clone(), "fs:directory-changed", &payload);
+                        emit_event(&*host, &label, "fs:directory-changed", &payload);
                     } else {
                         // `.writer/config` changes reload settings instead.
                         if is_config_file(path) {
@@ -662,8 +667,9 @@ pub fn start_watcher(
                                     }
                                 },
                             );
-                            let _ = handle.emit_to(
-                                label.clone(),
+                            emit_event(
+                                &*host,
+                                &label,
                                 "settings:changed",
                                 WorkspaceIdentity {
                                     root: watched_root.to_string_lossy().into_owned(),
@@ -674,7 +680,7 @@ pub fn start_watcher(
                         }
 
                         wlog!("emit fs:file-changed kind={kind_str} {}", path.display());
-                        let _ = handle.emit_to(label.clone(), "fs:file-changed", &payload);
+                        emit_event(&*host, &label, "fs:file-changed", &payload);
                     }
 
                     // Treat Create, Remove, and Rename (Modify(Name)) as
@@ -706,11 +712,7 @@ pub fn start_watcher(
                                     epoch: captured_epoch,
                                 }),
                             };
-                            let _ = handle.emit_to(
-                                label.clone(),
-                                "fs:directory-changed",
-                                &parent_payload,
-                            );
+                            emit_event(&*host, &label, "fs:directory-changed", &parent_payload);
                         }
                     }
                 }
@@ -733,7 +735,7 @@ pub fn start_watcher(
                     .join(", ")
             );
             crate::commands::index::feed(
-                &handle,
+                &*host,
                 &label,
                 &watched_root,
                 captured_epoch,
@@ -743,7 +745,7 @@ pub fn start_watcher(
 
             if rebuild_ignore {
                 spawn_ignore_rebuild(
-                    handle.clone(),
+                    host.clone(),
                     label.clone(),
                     watched_root.clone(),
                     captured_epoch,
@@ -781,7 +783,7 @@ fn index_feed_wanted(kind: &EventKind, is_dir: bool) -> bool {
 /// watched file are forwarded; there is no index maintenance, no ignore
 /// matching, and no directory-change fan-out.
 pub fn start_file_watcher(
-    app_handle: AppHandle,
+    host: &dyn Host,
     window_label: String,
     file: &Path,
     epoch: u64,
@@ -807,7 +809,7 @@ pub fn start_file_watcher(
         parent.display()
     );
 
-    let handle = app_handle;
+    let host = host.clone_host();
     let label = window_label;
     std::thread::spawn(move || {
         let mut last_emit = Instant::now();
@@ -828,7 +830,7 @@ pub fn start_file_watcher(
                 continue;
             }
 
-            let Some(state) = handle.state::<AppState>().get(&label) else {
+            let Some(state) = host.workspace_state(&label) else {
                 break;
             };
 
@@ -855,10 +857,11 @@ pub fn start_file_watcher(
                         "emit fs:file-changed (standalone) kind={kind_str} {}",
                         path.display()
                     );
-                    let _ = handle.emit_to(
-                        label.clone(),
+                    emit_event(
+                        &*host,
+                        &label,
                         "fs:file-changed",
-                        &FileChangeEvent {
+                        FileChangeEvent {
                             path: path.to_string_lossy().to_string(),
                             kind: kind_str.to_string(),
                             workspace: None,
@@ -878,14 +881,14 @@ pub fn start_file_watcher(
 /// then swap it in and nudge the sidebar to re-read. Keeps the watcher's
 /// event loop free while the tree walk runs.
 fn spawn_ignore_rebuild(
-    handle: AppHandle,
+    host: Arc<dyn Host>,
     window_label: String,
     root: std::path::PathBuf,
     captured_epoch: u64,
 ) {
     std::thread::spawn(move || {
         let new_matcher = Arc::new(WorkspaceIgnore::load(&root));
-        let Some(state) = handle.state::<AppState>().get(&window_label) else {
+        let Some(state) = host.workspace_state(&window_label) else {
             return;
         };
 
@@ -897,8 +900,9 @@ fn spawn_ignore_rebuild(
         {
             return;
         }
-        let _ = handle.emit_to(
-            window_label,
+        emit_event(
+            &*host,
+            &window_label,
             "fs:directory-changed",
             FileChangeEvent {
                 path: root.to_string_lossy().to_string(),

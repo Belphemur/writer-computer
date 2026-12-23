@@ -14,7 +14,7 @@ use super::runtime::Features;
 use super::Manifest;
 use crate::config::ConfigValue;
 use crate::plugin_secrets::PluginSecrets;
-use crate::state::AppState;
+use crate::state::{AppState, IndexRegistry, WorkspaceState};
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -126,6 +126,21 @@ pub trait Host: Send + Sync + Any {
     }
     /// A shared clone of this host (for threads and point handlers).
     fn clone_host(&self) -> Arc<dyn Host>;
+    /// The per-label workspace state (`WorkspaceState`) this host owns. The desktop reads the
+    /// existing `AppState` managed state; a headless host owns its own map.
+    fn workspace_state(&self, label: &str) -> Option<Arc<WorkspaceState>> {
+        let _ = label;
+        None
+    }
+    /// [`Host::workspace_state`], creating an empty state for `label` when the host has one.
+    fn ensure_workspace_state(&self, label: &str) -> Option<Arc<WorkspaceState>> {
+        self.workspace_state(label)
+    }
+    /// The host's per-label vault index registry. The desktop reads the managed `IndexRegistry`;
+    /// a headless host owns its own.
+    fn index_registry(&self) -> Option<IndexRegistry> {
+        None
+    }
 }
 
 /// The `AppHandle<R>` behind a Tauri host, or `None` on a headless/test host. Only the feature
@@ -139,27 +154,39 @@ pub fn tauri_app<R: Runtime>(host: &dyn Host) -> Option<&AppHandle<R>> {
 /// The desktop host: wraps the app handle and the composition root's [`Features`].
 pub struct TauriHost<R: Runtime> {
     app: AppHandle<R>,
-    features: Arc<Features>,
+    features: Option<Arc<Features>>,
 }
 
 impl<R: Runtime> Clone for TauriHost<R> {
     fn clone(&self) -> Self {
         Self {
             app: self.app.clone(),
-            features: Arc::clone(&self.features),
+            features: self.features.clone(),
         }
     }
 }
 
 impl<R: Runtime> TauriHost<R> {
     pub fn new(app: AppHandle<R>, features: Arc<Features>) -> Self {
-        Self { app, features }
+        Self {
+            app,
+            features: Some(features),
+        }
     }
 
     /// The Tauri host of an app whose features are installed.
     pub fn from_app(app: &AppHandle<R>) -> Option<Self> {
-        let features = app.try_state::<Arc<Features>>()?;
-        Some(Self::new(app.clone(), features.inner().clone()))
+        let features = app.try_state::<Arc<Features>>();
+        Some(Self::new(app.clone(), features?.inner().clone()))
+    }
+
+    /// The host seam for the workspace services, available before (or without) the feature
+    /// composition root: `features()` answers `None` until one is installed.
+    pub fn for_workspace(app: &AppHandle<R>) -> Self {
+        Self {
+            app: app.clone(),
+            features: app.try_state::<Arc<Features>>().map(|f| f.inner().clone()),
+        }
     }
 }
 
@@ -222,7 +249,7 @@ impl<R: Runtime> Host for TauriHost<R> {
     }
 
     fn features(&self) -> Option<Arc<Features>> {
-        Some(Arc::clone(&self.features))
+        self.features.clone()
     }
 
     fn secrets(&self) -> Option<&PluginSecrets> {
@@ -237,6 +264,18 @@ impl<R: Runtime> Host for TauriHost<R> {
 
     fn clone_host(&self) -> Arc<dyn Host> {
         Arc::new(self.clone())
+    }
+
+    fn workspace_state(&self, label: &str) -> Option<Arc<WorkspaceState>> {
+        self.app.try_state::<AppState>()?.get(label)
+    }
+
+    fn ensure_workspace_state(&self, label: &str) -> Option<Arc<WorkspaceState>> {
+        Some(self.app.try_state::<AppState>()?.get_or_create(label))
+    }
+
+    fn index_registry(&self) -> Option<IndexRegistry> {
+        self.app.try_state::<IndexRegistry>().map(|r| (*r).clone())
     }
 }
 
@@ -261,6 +300,10 @@ pub(crate) mod fake_host {
         window_settings: Mutex<HashMap<(String, String), ConfigValue>>,
         windows: Mutex<BTreeMap<String, PathBuf>>,
         events: Mutex<Vec<(Option<String>, String, serde_json::Value)>>,
+        /// The per-label workspace state and index registry (the host-owned equivalent of the
+        /// desktop's managed `AppState`/`IndexRegistry`).
+        state: AppState,
+        indices: IndexRegistry,
     }
 
     /// A Tauri-free host for lifecycle and containment tests: no app handle, no processes.
@@ -285,6 +328,8 @@ pub(crate) mod fake_host {
                     window_settings: Mutex::new(HashMap::new()),
                     windows: Mutex::new(BTreeMap::new()),
                     events: Mutex::new(Vec::new()),
+                    state: AppState::new(),
+                    indices: IndexRegistry::default(),
                 }),
             }
         }
@@ -395,6 +440,18 @@ pub(crate) mod fake_host {
 
         fn clone_host(&self) -> Arc<dyn Host> {
             Arc::new(self.clone())
+        }
+
+        fn workspace_state(&self, label: &str) -> Option<Arc<WorkspaceState>> {
+            self.inner.state.get(label)
+        }
+
+        fn ensure_workspace_state(&self, label: &str) -> Option<Arc<WorkspaceState>> {
+            Some(self.inner.state.get_or_create(label))
+        }
+
+        fn index_registry(&self) -> Option<IndexRegistry> {
+            Some(self.inner.indices.clone())
         }
     }
 }

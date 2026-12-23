@@ -77,6 +77,7 @@ pub mod url_value;
 pub mod vault_events;
 pub mod vault_ops;
 mod watcher;
+pub mod workspace;
 pub mod writer_cli;
 
 use commands::settings::init_window_settings;
@@ -644,7 +645,7 @@ pub fn run() {
         .manage(plugin_http::StreamRegistry::default())
         .manage(plugin_proc::ProcManager::default())
         .manage(plugin_env::PluginEnv::default())
-        .manage(commands::index::IndexRegistry::default())
+        .manage(state::IndexRegistry::default())
         .manage(ipc::bridge::WindowBridge::default())
         // The first finished page load means this launch got far enough to reset the
         // startup-failure counter (`features::recovery`).

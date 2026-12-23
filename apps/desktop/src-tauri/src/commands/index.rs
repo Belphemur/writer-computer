@@ -1,34 +1,20 @@
 //! Tauri wrappers around [`crate::index`]. The index itself is Tauri-free so
-//! the `writer` CLI can share it; this file only owns the per-window
-//! registry, path authorisation, and the `index://changed` event.
+//! the `writer` CLI can share it; this file also holds the Tauri glue for the
+//! per-window index registry, path authorisation, and the `index://changed`
+//! event, while the host-neutral opener and feed take a
+//! [`crate::features::host::Host`] so `serve` can share them.
 
 use crate::error::AppError;
+use crate::features::host::{Host, TauriHost};
 use crate::index::{
     ChangeBatch, FileFilter, FilePage, Index, IndexError, IndexState, IndexStatus, MetaSelector,
     MetadataResult, OpenParams, SearchOptions, SearchPage,
 };
-use crate::state::{AppState, WorkspaceState};
-use parking_lot::Mutex;
+use crate::state::{AppState, IndexEntry, IndexRegistry, WorkspaceState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tauri::{Emitter, Manager, Runtime};
-
-struct Entry {
-    root: PathBuf,
-    epoch: u64,
-    index: Arc<Index>,
-}
-
-/// One index per window, bound to the workspace root and epoch it was opened
-/// for. A workspace switch (new epoch) replaces the entry.
-#[derive(Default)]
-pub struct IndexRegistry {
-    entries: Mutex<HashMap<String, Entry>>,
-    /// Windows with an enum auto-add already scheduled (the debounce, see [`schedule_enum_sync`]).
-    enum_sync: Mutex<std::collections::HashSet<String>>,
-}
+use tauri::{Manager, Runtime};
 
 /// How long index changes settle before enum lists are brought up to date (a burst of saves is
 /// one pass).
@@ -40,20 +26,23 @@ const ENUM_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis
 /// text values to the type's list through [`crate::property_types::sync_enum_values`] (the one
 /// write of `.writer/property-types.json`) and tells the window to reload the types. A pass
 /// with nothing to add writes nothing, so its own write never starts another.
-fn schedule_enum_sync<R: Runtime>(handle: &tauri::AppHandle<R>, label: &str) {
-    let Some(registry) = handle.try_state::<IndexRegistry>() else {
+fn schedule_enum_sync(host: &dyn Host, label: &str) {
+    let Some(registry) = host.index_registry() else {
         return;
     };
-    if !registry.enum_sync.lock().insert(label.to_string()) {
+    if !registry.enum_sync_lock().lock().insert(label.to_string()) {
         return; // a pass is already waiting
     }
-    let (handle, label) = (handle.clone(), label.to_string());
+    let host = host.clone_host();
+    let label = label.to_string();
     std::thread::spawn(move || {
         std::thread::sleep(ENUM_SYNC_DEBOUNCE);
-        let registry = handle.state::<IndexRegistry>();
-        registry.enum_sync.lock().remove(&label);
+        let Some(registry) = host.index_registry() else {
+            return;
+        };
+        registry.enum_sync_lock().lock().remove(&label);
         let index = registry
-            .entries
+            .entries_lock()
             .lock()
             .get(&label)
             .map(|e| Arc::clone(&e.index));
@@ -68,7 +57,7 @@ fn schedule_enum_sync<R: Runtime>(handle: &tauri::AppHandle<R>, label: &str) {
         match crate::property_types::sync_enum_values(index.root(), |name| index.text_values(name))
         {
             Ok(grown) if !grown.is_empty() => {
-                let _ = handle.emit_to(label, "property-types://changed", ());
+                host.emit_to(&label, "property-types://changed", serde_json::Value::Null);
             }
             Ok(_) => {}
             Err(e) => log::warn!("enum values could not be updated: {e}"),
@@ -112,48 +101,58 @@ fn ensure_index<R: Runtime>(
     label: &str,
     state: &Arc<WorkspaceState>,
 ) -> Result<Arc<Index>, AppError> {
-    ensure_index_with(app, label, state, true)
+    let host = TauriHost::for_workspace(app);
+    ensure_index_with(&host, label, state, true)
 }
 
 /// [`ensure_index`], optionally without queueing the warm scan (the workspace
-/// bootstrap runs its own scan and waits for it).
-pub(crate) fn ensure_index_with<R: Runtime>(
-    app: &tauri::AppHandle<R>,
+/// bootstrap runs its own scan and waits for it). Host-neutral: opens the
+/// index and wires its change feed through `host` (state, data dir, events),
+/// never an `AppHandle`.
+pub(crate) fn ensure_index_with(
+    host: &dyn Host,
     label: &str,
     state: &Arc<WorkspaceState>,
     scan: bool,
 ) -> Result<Arc<Index>, AppError> {
     let (root, epoch) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
-    let registry = app.state::<IndexRegistry>();
-    let mut entries = registry.entries.lock();
-    if let Some(e) = entries.get(label) {
-        if e.root == root && e.epoch == epoch {
-            return Ok(Arc::clone(&e.index));
+    let registry = host
+        .index_registry()
+        .ok_or_else(|| AppError::Io("the host has no index registry".into()))?;
+    {
+        let entries = registry.entries_lock().lock();
+        if let Some(e) = entries.get(label) {
+            if e.root == root && e.epoch == epoch {
+                return Ok(Arc::clone(&e.index));
+            }
         }
     }
     // Close the outgoing index first so two writers never share a database.
-    if let Some(old) = entries.remove(label) {
+    let old = {
+        let mut entries = registry.entries_lock().lock();
+        entries.remove(label)
+    };
+    if let Some(old) = old {
         old.index.close();
     }
-    let app_data_dir = app
-        .path()
+    let app_data_dir = host
         .app_data_dir()
-        .map_err(|e| AppError::Io(e.to_string()))?;
-    let handle = app.clone();
+        .ok_or_else(|| AppError::Io("the host has no app data directory".into()))?;
     let event_label = label.to_string();
     let event_root = root.clone();
     // The name mirror (quick open, recents) follows the same feed as the UI.
     let names_generation = state.names.reset();
+    let host_for_change = host.clone_host();
     let on_change = Arc::new(move |batch: ChangeBatch| {
         // Drop batches from a workspace the window has since left.
-        let window = handle.state::<AppState>().get(&event_label);
+        let window = host_for_change.workspace_state(&event_label);
         let current = window.as_ref().and_then(|s| s.workspace_snapshot());
         if current.as_ref() != Some(&(event_root.clone(), epoch)) {
             return;
         }
         if let Some(window) = &window {
             if let Err(e) = window.names.apply(names_generation, &batch) {
-                log::error!("file-name mirror update failed for window {event_label}: {e}");
+                log::error!("file-name mirror update failed for {event_label}: {e}");
                 window.names.mark_stale(names_generation);
             }
         }
@@ -163,8 +162,12 @@ pub(crate) fn ensure_index_with<R: Runtime>(
             paths: batch.paths,
             full: batch.full,
         };
-        let _ = handle.emit_to(event_label.clone(), "index://changed", &payload);
-        schedule_enum_sync(&handle, &event_label);
+        host_for_change.emit_to(
+            &event_label,
+            "index://changed",
+            serde_json::to_value(&payload).unwrap_or_default(),
+        );
+        schedule_enum_sync(&*host_for_change, &event_label);
     });
     let index = Arc::new(
         Index::open(OpenParams {
@@ -183,9 +186,9 @@ pub(crate) fn ensure_index_with<R: Runtime>(
     if scan {
         index.start_scan().map_err(app_err)?;
     }
-    entries.insert(
+    registry.entries_lock().lock().insert(
         label.to_string(),
-        Entry {
+        IndexEntry {
             root,
             epoch,
             index: Arc::clone(&index),
@@ -198,7 +201,7 @@ pub(crate) fn ensure_index_with<R: Runtime>(
 /// rescan) to this window's index. Does nothing when the window has not opened
 /// an index for this workspace epoch; the next open diffs against disk.
 pub fn feed(
-    app: &tauri::AppHandle,
+    host: &dyn Host,
     label: &str,
     root: &Path,
     epoch: u64,
@@ -208,11 +211,11 @@ pub fn feed(
     if paths.is_empty() && !rescan {
         return;
     }
-    let Some(registry) = app.try_state::<IndexRegistry>() else {
+    let Some(registry) = host.index_registry() else {
         return;
     };
     let index = {
-        let entries = registry.entries.lock();
+        let entries = registry.entries_lock().lock();
         match entries.get(label) {
             Some(e) if e.root == root && e.epoch == epoch => Arc::clone(&e.index),
             _ => return,
@@ -235,8 +238,13 @@ pub fn stamp_switch_changed<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) 
     let Some(registry) = app.try_state::<IndexRegistry>() else {
         return;
     };
+    stamp_switch_changed_in(&registry, label);
+}
+
+/// [`stamp_switch_changed`] against a registry directly (the host-neutral seam).
+pub fn stamp_switch_changed_in(registry: &IndexRegistry, label: &str) {
     let entry = registry
-        .entries
+        .entries_lock()
         .lock()
         .get(label)
         .map(|e| (e.root.clone(), Arc::clone(&e.index)));
@@ -253,7 +261,12 @@ pub fn stop_window(app: &tauri::AppHandle, label: &str) {
     let Some(registry) = app.try_state::<IndexRegistry>() else {
         return;
     };
-    let removed = registry.entries.lock().remove(label);
+    stop_window_in(&registry, label);
+}
+
+/// [`stop_window`] against a registry directly (the host-neutral seam).
+pub fn stop_window_in(registry: &IndexRegistry, label: &str) {
+    let removed = registry.entries_lock().lock().remove(label);
     if let Some(entry) = removed {
         std::thread::spawn(move || entry.index.close());
     }
