@@ -21,6 +21,7 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 }));
 
 import { AgentPane } from "@features/agent/web/components/agent-pane";
+import { HistoryList } from "@features/agent/web/components/history-list";
 import { ProjectRecentChats } from "@features/agent/web/components/project-recent-chats";
 import { agentSettingDefault, agentSettingsFrom } from "@features/agent/web/lib/agent-settings";
 import type { AgentClient } from "@features/agent/web/lib/client";
@@ -417,6 +418,34 @@ describe("chat saver", () => {
     expect(calls).toEqual(["v1", "v2"]);
   });
 
+  it("clears a pending debounce timer when a follow-up write starts (no duplicate save)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const saved: string[] = [];
+    const save = vi.fn(async (_id: string, req: { markdown: string }) => {
+      saved.push(req.markdown);
+      if (saved.length === 1) await gate;
+      return summary;
+    });
+    const saver = createChatSaver({ save, delayMs: 10 });
+    let v = 0;
+    const build = () => ({ markdown: `v${++v}`, titleHint: "t" });
+    saver.schedule("c", build);
+    await vi.advanceTimersByTimeAsync(11); // write A starts and stays in flight
+    expect(saved).toEqual(["v1"]);
+    // a change fires its timer mid-write (dirty), then another change schedules a new timer
+    saver.schedule("c", build);
+    await vi.advanceTimersByTimeAsync(11);
+    saver.schedule("c", build);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(saved).toEqual(["v1", "v2"]);
+    // the superseded timer must not fire a third write later
+    await vi.advanceTimersByTimeAsync(50);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(saved).toEqual(["v1", "v2"]);
+  });
+
   it("reports failures and keeps going; null from build skips the write", async () => {
     const onError = vi.fn();
     const save = vi.fn().mockRejectedValueOnce(new Error("disk full")).mockResolvedValue(summary);
@@ -691,6 +720,92 @@ describe("autosave from the store", () => {
     expect(get().notes[id]!).toEqual(noteBefore);
     await settle(20);
     expect(save.mock.calls.length).toBe(savesAfterRefusal);
+  });
+
+  it("an ownership refusal from agent_start takes the read-only path at once and schedules no save", async () => {
+    const save = vi.fn(async () => SUMMARY);
+    const { client } = fakeHistory({ save });
+    configureChatPersistenceForTests({ history: client, delayMs: 5, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    const start = vi.spyOn(mock, "start").mockRejectedValue(new Error(CHAT_OWNERSHIP_REFUSED));
+    const send = vi.spyOn(mock, "send");
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("hi");
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(close).toHaveBeenCalledWith({ chatId: id });
+    expect(get().chats[id]!.ownershipRefused).toBe(true);
+    expect(get().chats[id]!.state).toBe("ended");
+    expect(get().chats[id]!.localNotice).toContain("another device");
+    await flushAgentChats();
+    await settle(20);
+    expect(save).not.toHaveBeenCalled();
+    // the next send is refused with the notice and reaches neither start nor send
+    const starts = start.mock.calls.length;
+    await get().sendMessage("again");
+    expect(start).toHaveBeenCalledTimes(starts);
+    expect(send).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    // two refusals in a row close the session once
+    notifyChatSaveErrorForTests(id, new Error(CHAT_OWNERSHIP_REFUSED));
+    await settle(10);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("an ownership refusal from a history action applies the read-only transition to the open chat", async () => {
+    const { client } = fakeHistory({
+      action: vi.fn(async () => {
+        throw new Error(CHAT_OWNERSHIP_REFUSED);
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    const id = SUMMARY.chatId;
+    useAgentStore.setState({
+      chats: { [id]: createChat(id, { projectPath: "Projects/Demo" }) },
+      order: [id],
+      activeChatId: id,
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<HistoryList onOpen={() => {}} client={client} now={() => 2000} />);
+      });
+      await act(async () => {});
+      const row = container.querySelector<HTMLElement>(`[data-agent-history-row="${id}"]`)!;
+      expect(row).not.toBeNull();
+      await act(async () => {
+        row.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click();
+      });
+      const remove = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+        (b) => b.textContent === "Delete",
+      )!;
+      await act(async () => remove.click());
+      const trash = [...row.querySelectorAll<HTMLButtonElement>("button")].find(
+        (b) => b.textContent === "Move to Trash",
+      )!;
+      await act(async () => trash.click());
+      await act(async () => {});
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        CHAT_OWNERSHIP_REFUSED,
+      );
+      expect(get().chats[id]!.ownershipRefused).toBe(true);
+      expect(get().chats[id]!.state).toBe("ended");
+      expect(get().chats[id]!.localNotice).toContain("another device");
+      await vi.waitFor(() => expect(close).toHaveBeenCalledWith({ chatId: id }));
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
   });
 
   it("a repeated refusal error keeps one close and schedules no save", async () => {

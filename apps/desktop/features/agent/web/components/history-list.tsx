@@ -7,6 +7,7 @@ import { useSetting } from "@/hooks/use-settings";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import { branchAgentChat, regenerateAgentChatTitle } from "@features/agent/web/hooks/agent-api";
 import { useBranching } from "@features/agent/web/hooks/use-agent";
+import { applyOwnershipRefusal, isOwnershipRefusal } from "@features/agent/web/stores/agent-store";
 import { nestChats } from "@features/agent/web/lib/chat-family";
 import {
   canRegenerateTitle,
@@ -406,7 +407,10 @@ export function HistoryList({
       setDeleting(null);
       await reload();
     } catch (e) {
-      setError(describe(e));
+      const message = describe(e);
+      // an ownership refusal also takes the open pane read-only (spec 3.1)
+      if (isOwnershipRefusal(message)) applyOwnershipRefusal(chat.chatId);
+      setError(message);
     }
   }
 

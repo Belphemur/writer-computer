@@ -396,7 +396,9 @@ async function onActiveChat(
     await f(client, chatId);
     return null;
   } catch (e) {
-    return classifyStartError(e).message;
+    const message = classifyStartError(e).message;
+    if (isOwnershipRefusal(message)) applyOwnershipRefusal(chatId);
+    return message;
   }
 }
 
@@ -824,16 +826,19 @@ const persistence = {
   },
 };
 
-/** A save failure: ownership refusal also stops this device's session for the chat and keeps
- *  the pane from running or saving it again (spec 3.1/3.2). Idempotent: one close per refusal. */
-function onChatSaveError(chatId: ChatId, e: unknown) {
-  logger.warn("agent", `chat save failed: ${String(e)}`);
-  const message = classifyStartError(e).message;
-  // ownership moved on: this pane must not keep saving or running the chat
-  const ownership = message.includes(CHAT_OWNERSHIP_REFUSED);
+/** The one ownership-refusal test (spec 3.1): every path that answers a chat write/start with
+ *  the shared refusal string routes through this and the read-only transition below. */
+export function isOwnershipRefusal(message: string): boolean {
+  return message.includes(CHAT_OWNERSHIP_REFUSED);
+}
+
+/** One ownership refusal's read-only transition (spec 3.1/3.2): the pane stops saving or running
+ *  the chat, this device's session is closed once and the notice is shown. Idempotent: repeated
+ *  refusals (a save error after a start refusal, or two start refusals) close nothing twice. */
+export function applyOwnershipRefusal(chatId: ChatId): void {
   const current = useAgentStore.getState().chats[chatId];
   if (!current) return;
-  if (ownership && !current.ownershipRefused) {
+  if (!current.ownershipRefused) {
     persistence.saver().cancel(chatId);
     // an in-flight deliver stops at its next await, before start/send/steer
     stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
@@ -846,8 +851,10 @@ function onChatSaveError(chatId: ChatId, e: unknown) {
     const chat = s.chats[chatId];
     if (!chat) return s;
     if (
-      chat.saveError === message &&
-      (!ownership || (chat.state === "ended" && chat.ownershipRefused === true))
+      chat.state === "ended" &&
+      chat.ownershipRefused === true &&
+      chat.saveError === CHAT_OWNERSHIP_REFUSED &&
+      chat.localNotice === CHAT_OWNERSHIP_REFUSED_NOTICE
     )
       return s;
     return {
@@ -855,10 +862,31 @@ function onChatSaveError(chatId: ChatId, e: unknown) {
         ...s.chats,
         [chatId]: {
           ...chat,
-          saveError: message,
-          ...(ownership ? { state: "ended" as const, ownershipRefused: true } : {}),
+          state: "ended" as const,
+          ownershipRefused: true,
+          saveError: CHAT_OWNERSHIP_REFUSED,
+          localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
         },
       },
+    };
+  });
+}
+
+/** A save failure: ownership refusal also stops this device's session for the chat and keeps
+ *  the pane from running or saving it again (spec 3.1/3.2). Idempotent: one close per refusal. */
+function onChatSaveError(chatId: ChatId, e: unknown) {
+  logger.warn("agent", `chat save failed: ${String(e)}`);
+  const message = classifyStartError(e).message;
+  // ownership moved on: this pane must not keep saving or running the chat
+  if (isOwnershipRefusal(message)) {
+    applyOwnershipRefusal(chatId);
+    return;
+  }
+  useAgentStore.setState((s) => {
+    const chat = s.chats[chatId];
+    if (!chat || chat.saveError === message) return s;
+    return {
+      chats: { ...s.chats, [chatId]: { ...chat, saveError: message } },
     };
   });
 }
@@ -1252,6 +1280,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       await call(client, chatId);
     } catch (e) {
       const { message: m } = classifyStartError(e);
+      if (isOwnershipRefusal(m)) applyOwnershipRefusal(chatId);
       // a card that closed meanwhile (resolved elsewhere) has nothing left to explain
       set((s) =>
         s.chats[chatId] && isRequestOpen(s.chats[chatId]!, requestId)
@@ -1440,6 +1469,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const { kind, message } = classifyStartError(e);
       lap(`failed (${kind})`);
       if (stopped()) return bail();
+      if (isOwnershipRefusal(message)) {
+        if (opts.queue) revertLine(chatId, messageId);
+        applyOwnershipRefusal(chatId);
+        return;
+      }
       if (opts.queue) {
         // the running turn is fine: the message goes back to waiting in Writer
         revertLine(chatId, messageId);

@@ -42,6 +42,9 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
   const slots = new Map<ChatId, Slot>();
 
   async function run(chatId: ChatId, slot: Slot): Promise<void> {
+    // a timer scheduled while a write was in flight is superseded by this run: clear it so it
+    // cannot fire later and start a duplicate save
+    if (slot.timer) clearTimeout(slot.timer);
     slot.timer = null;
     if (slot.cancelled) return;
     if (slot.inFlight) {
