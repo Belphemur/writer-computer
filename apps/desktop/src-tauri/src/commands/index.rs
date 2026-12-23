@@ -119,20 +119,18 @@ pub(crate) fn ensure_index_with(
     let registry = host
         .index_registry()
         .ok_or_else(|| AppError::Io("the host has no index registry".into()))?;
-    {
-        let entries = registry.entries_lock().lock();
-        if let Some(e) = entries.get(label) {
-            if e.root == root && e.epoch == epoch {
-                return Ok(Arc::clone(&e.index));
-            }
+    // One lock scope from lookup through insert: concurrent opens for one label cannot each
+    // open the same SQLite cache, and a close cannot remove the entry between the lookup and
+    // the insert. The guard borrows the local registry, so it spans the open.
+    let mut entries = registry.entries_lock().lock();
+    if let Some(e) = entries.get(label) {
+        if e.root == root && e.epoch == epoch {
+            return Ok(Arc::clone(&e.index));
         }
     }
+    pause_after_lookup_for_test(label);
     // Close the outgoing index first so two writers never share a database.
-    let old = {
-        let mut entries = registry.entries_lock().lock();
-        entries.remove(label)
-    };
-    if let Some(old) = old {
+    if let Some(old) = entries.remove(label) {
         old.index.close();
     }
     let app_data_dir = host
@@ -186,7 +184,7 @@ pub(crate) fn ensure_index_with(
     if scan {
         index.start_scan().map_err(app_err)?;
     }
-    registry.entries_lock().lock().insert(
+    entries.insert(
         label.to_string(),
         IndexEntry {
             root,
@@ -195,6 +193,49 @@ pub(crate) fn ensure_index_with(
         },
     );
     Ok(index)
+}
+
+/// Test-only pause after the lookup miss while the entries lock is held (the deterministic
+/// seam for the one-writer-per-label tests).
+#[cfg(test)]
+fn pause_after_lookup_for_test(label: &str) {
+    open_pause::pause(label);
+}
+
+#[cfg(not(test))]
+fn pause_after_lookup_for_test(_label: &str) {}
+
+#[cfg(test)]
+mod open_pause {
+    use parking_lot::Mutex;
+
+    type Hook = Box<dyn FnOnce() + Send + 'static>;
+
+    static HOOKS: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+
+    /// Run `hook` once inside the next lookup miss for `label` (tests only).
+    pub(crate) fn set(label: &str, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = HOOKS.lock();
+        hooks.retain(|(l, _)| l != label);
+        hooks.push((label.to_string(), Box::new(hook)));
+    }
+
+    pub(crate) fn clear(label: &str) {
+        HOOKS.lock().retain(|(l, _)| l != label);
+    }
+
+    pub(crate) fn pause(label: &str) {
+        let hook = {
+            let mut hooks = HOOKS.lock();
+            hooks
+                .iter()
+                .position(|(l, _)| l == label)
+                .map(|i| hooks.remove(i).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// Watcher feed: forward changed absolute paths (and `.gitignore` changes as a
@@ -512,5 +553,133 @@ mod exclusion_tests {
         let mut o = SearchOptions::default();
         apply_exclusion(&mut o, None);
         assert_eq!(o.exclude_folder, None);
+    }
+}
+
+/// The one-writer-per-label contract of [`ensure_index_with`]: concurrent opens share one
+/// `Index` and one registry entry, and a close during an in-flight open leaves none behind.
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use crate::features::host::fake_host::TestHost;
+    use crate::features::runtime::{Boot, Features};
+    use crate::features::HostKind;
+    use std::sync::{Arc, Condvar, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    fn host_and_state(
+        label: &str,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        TestHost,
+        Arc<WorkspaceState>,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let features = Arc::new(Features::new(Boot::none(), Vec::new(), HostKind::Host));
+        let host = TestHost::new(features).with_data_dir(data.path().to_path_buf());
+        let state = host.ensure_workspace_state(label).unwrap();
+        let (_, _, old) = state.transition_to_workspace(root);
+        drop(old);
+        (data, vault, host, state)
+    }
+
+    fn wait_for_flag(flag: &Arc<(StdMutex<bool>, Condvar)>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut entered = flag.0.lock().unwrap();
+        while !*entered {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for the paused opener");
+            let (next, _) = flag.1.wait_timeout(entered, left).unwrap();
+            entered = next;
+        }
+    }
+
+    #[test]
+    fn concurrent_opens_for_one_label_share_one_index() {
+        let label = "serve-open-race";
+        let (_data, _vault, host, state) = host_and_state(label);
+        let entered = Arc::new((StdMutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&entered);
+        open_pause::set(label, move || {
+            *signal.0.lock().unwrap() = true;
+            signal.1.notify_all();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        let first_host = host.clone();
+        let first_state = Arc::clone(&state);
+        let first =
+            std::thread::spawn(move || ensure_index_with(&first_host, label, &first_state, false));
+        wait_for_flag(&entered);
+        let others: Vec<_> = (0..4)
+            .map(|_| {
+                let host = host.clone();
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || ensure_index_with(&host, label, &state, false))
+            })
+            .collect();
+        let one = first.join().unwrap().unwrap();
+        for other in others {
+            let other = other.join().unwrap().unwrap();
+            assert!(
+                Arc::ptr_eq(&one, &other),
+                "concurrent opens for one label returned different indexes"
+            );
+        }
+        let registry = host.index_registry().unwrap();
+        {
+            let entries = registry.entries_lock().lock();
+            assert_eq!(entries.len(), 1, "one registry entry for one label");
+            let entry = entries.get(label).expect("the opened entry is registered");
+            assert!(
+                Arc::ptr_eq(&entry.index, &one),
+                "the registry holds the one index"
+            );
+        }
+        open_pause::clear(label);
+        if let Some(handle) = stop_window_in(&registry, label) {
+            handle.join().unwrap();
+        }
+        assert!(one.is_closed());
+    }
+
+    #[test]
+    fn stop_window_during_an_in_flight_open_leaves_no_entry() {
+        let label = "serve-open-stop-race";
+        let (_data, _vault, host, state) = host_and_state(label);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        open_pause::set(label, move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let open_host = host.clone();
+        let open_state = Arc::clone(&state);
+        let opener =
+            std::thread::spawn(move || ensure_index_with(&open_host, label, &open_state, false));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the opener paused inside the lock");
+        let registry = host.index_registry().unwrap();
+        let stop_registry = registry.clone();
+        let closer = std::thread::spawn(move || stop_window_in(&stop_registry, label));
+        // Let the close reach the entries lock while the open still holds it.
+        std::thread::sleep(Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        let index = opener.join().unwrap().unwrap();
+        let stop = closer.join().unwrap();
+        open_pause::clear(label);
+        assert!(
+            stop.is_some(),
+            "the close waited for the in-flight open and removed its entry"
+        );
+        stop.unwrap().join().unwrap();
+        assert!(
+            registry.entries_lock().lock().get(label).is_none(),
+            "no entry is left (or resurrected) for a closed label"
+        );
+        assert!(index.is_closed(), "the opened index was closed by the stop");
     }
 }
