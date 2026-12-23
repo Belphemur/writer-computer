@@ -6,7 +6,7 @@ Status: **parked** (2026-12-22). Not planned, no ADR.
 
 Writer hosts a user's vault and agent host for them, runs the Matrix bot and the Docker containers, and keeps them updated. The user's desktop connects to a Writer-managed instance instead of a Docker host they run themselves. Accounts, billing and a control plane run by the project sit between the user and the instances.
 
-What is decided and built now is self-hosted only: the Docker image, `writer serve`, desktop-driven setup and the Matrix gateway in [SPECs/server-mode-spec.md](../../SPECs/server-mode-spec.md), decided in [ADR 2026-12-22](../../docs/decisions/2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md). None of that assumes, or is blocked on, this idea.
+What is decided now (in design, not yet built) is self-hosted only: the Docker image, `writer serve`, desktop-driven setup and the Matrix gateway in [SPECs/server-mode-spec.md](../../SPECs/server-mode-spec.md), decided in [ADR 2026-12-22](../../docs/decisions/2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md). None of that assumes, or is blocked on, this idea.
 
 Why the maintainer parked it (2026-12-22): the self-host path has to exist and be used first, and cloud hosting multiplies the open questions below rather than removing any of them. A hosted mode is only worth reconsidering when self-hosted server mode has been in use and one of these is true: users cannot or will not run a Docker host, or the setup/operations cost is the main reason server mode is unused.
 
