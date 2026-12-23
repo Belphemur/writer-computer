@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Code and text files in the vault: listed in the sidebar and quick open, opened in a code editor with syntax highlighting, and the agent skill folders (.agents/skills, .claude/skills).",
   "enabledByDefault": true,
+  "host": true,
   "activation": ["onFileKind:code"],
   "memory": {
     "level": "low",

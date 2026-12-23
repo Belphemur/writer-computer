@@ -587,19 +587,20 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
             );
         }
     }
-    // The shipped `host: true` set today is `python`, nested under `agent` whose manifest has no
-    // `host` flag. The parent-chain rule keeps a `host: true` child of a non-host parent out of
-    // the host plan, so the host plans nothing until `agent` is marked `host` (hook extraction).
+    // The shipped `host: true` set today is `code-files` (top-level, planned alone) and `python`,
+    // nested under `agent` whose manifest has no `host` flag. The parent-chain rule keeps the
+    // `host: true` child of a non-host parent out of the host plan, so the host plans only
+    // `code-files` until `agent` is marked `host` (hook extraction).
     let host = ids(super::HostKind::Host);
-    assert!(
-        host.is_empty(),
-        "the host plans nothing until `agent` is marked host: {host:?}"
-    );
+    assert_eq!(host, ["code-files"]);
     let all: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
     let python = all.iter().find(|m| m.id == "python").unwrap();
     let agent = all.iter().find(|m| m.id == "agent").unwrap();
+    let code_files = all.iter().find(|m| m.id == "code-files").unwrap();
     assert!(python.host && !agent.host && python.parent.as_deref() == Some("agent"));
+    assert!(code_files.host && code_files.parent.is_none());
     assert!(!super::HostKind::Host.runs_feature(python, &all));
+    assert!(super::HostKind::Host.runs_feature(code_files, &all));
     for m in &all {
         let expected =
             super::HostKind::Host.runs_feature(m, &all) && super::is_enabled(&settings, m);

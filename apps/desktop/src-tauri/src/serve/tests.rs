@@ -404,3 +404,104 @@ fn serve_cli_parses_flags_subcommands_and_honest_help() {
     assert!(crate::serve::cli::USAGE.contains("--vault"));
     assert!(crate::serve::cli::USAGE.contains("control channel"));
 }
+
+/// The headless host applies the core file-visibility policy through the one lifecycle: the
+/// `code-files` feature is host-runnable, its fragment is in the host settings schema, and
+/// `apply_settings_host` + `install_roots` publish the settings (or notes-only when off).
+#[test]
+fn host_settings_drive_the_code_files_policy() {
+    let _icons = crate::icons::TEST_SWITCH.lock();
+
+    let (data, _vault, root) = host_dirs();
+    let mut settings =
+        Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    settings
+        .set_global("files.show-images", ConfigValue::Bool(false))
+        .unwrap();
+    settings
+        .set_global("files.show-pdfs", ConfigValue::Bool(false))
+        .unwrap();
+    settings
+        .set_global(
+            "code-files.extensions",
+            ConfigValue::List(vec!["rs".into(), "toml".into()]),
+        )
+        .unwrap();
+    settings
+        .set_global(
+            "code-files.ignored-folders",
+            ConfigValue::List(vec!["gen".into()]),
+        )
+        .unwrap();
+
+    crate::code_files::with_policy_for_test(crate::code_files::Policy::default(), || {
+        let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+        let features = Arc::new(Features::new(
+            Boot::none(),
+            crate::features::registry().to_vec(),
+            HostKind::Host,
+        ));
+        host.set_features(Arc::clone(&features));
+        host.with_settings(|s| {
+            crate::features::apply_settings_host(s);
+            crate::features::install_roots(&host, &features, s);
+        })
+        .unwrap();
+
+        let policy = crate::code_files::with_policy(|p| p.clone());
+        assert!(policy.code, "the code-files feature runs on the host");
+        assert!(
+            !policy.show_images,
+            "files.show-images=false is applied on the host"
+        );
+        assert!(
+            !policy.show_pdfs,
+            "files.show-pdfs=false is applied on the host"
+        );
+        assert_eq!(policy.extensions.len(), 2, "{:?}", policy.extensions);
+        assert!(policy.extensions.contains("rs") && policy.extensions.contains("toml"));
+        assert!(policy.ignored_folders.contains("gen"));
+        assert!(!policy.ignored_folders.contains("dist"));
+    });
+
+    // With `features.code-files.enabled = false` the host runs the notes-only policy, keeping the
+    // two core listing settings from the same settings layer.
+    let (data, _vault, root) = host_dirs();
+    let mut settings =
+        Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    settings
+        .set_global("features.code-files.enabled", ConfigValue::Bool(false))
+        .unwrap();
+    settings
+        .set_global("files.show-images", ConfigValue::Bool(false))
+        .unwrap();
+
+    crate::code_files::with_policy_for_test(crate::code_files::Policy::default(), || {
+        let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+        let features = Arc::new(Features::new(
+            Boot::none(),
+            crate::features::registry().to_vec(),
+            HostKind::Host,
+        ));
+        host.set_features(Arc::clone(&features));
+        host.with_settings(|s| {
+            crate::features::apply_settings_host(s);
+            crate::features::install_roots(&host, &features, s);
+        })
+        .unwrap();
+
+        let policy = crate::code_files::with_policy(|p| p.clone());
+        assert!(
+            !policy.code,
+            "features.code-files.enabled=false leaves the notes-only policy"
+        );
+        assert!(!policy.show_agent_folders);
+        assert!(policy.extensions.is_empty());
+        assert!(policy.ignored_folders.is_empty());
+        assert!(
+            !policy.show_images,
+            "the core listing switch still follows the setting"
+        );
+        assert!(policy.show_pdfs);
+    });
+}
