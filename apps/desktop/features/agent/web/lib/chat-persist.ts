@@ -16,6 +16,7 @@ import {
   type ChatNoteDoc,
   type ChatNoteMessage,
   type ChatNoteMeta,
+  type HandoffComment,
   applySubagentEvent,
   callsOfRun,
   contextLine,
@@ -43,6 +44,19 @@ export type NoteState = {
   /** Steers sent into the turn in flight: they join the note after that turn's assistant message
    *  (the order they read in), when it closes. */
   steers?: ChatNoteMessage[];
+  /** The trailing handoff comment while the state still carries it; cleared by the first
+   *  `applySessionStarted`. */
+  handoff?: HandoffComment;
+};
+
+/** Facts about a chat's CLI session, as `applySessionStarted` records them (Rust twin
+ *  `chat_fold::apply_session_started` / `ports::ChatSessionInfo`). */
+export type ChatSessionInfo = {
+  chatId?: string;
+  sessionId: string;
+  cliVersion: string | null;
+  model: string | null;
+  projectPath?: string | null;
 };
 
 export function newNoteState(
@@ -70,7 +84,23 @@ export function noteStateFromDoc(doc: ChatNoteDoc): NoteState {
     trimmed: doc.trimmed,
     extraFrontmatter: doc.extraFrontmatter,
     ...(doc.sessionChanges ? { sessionChanges: restoreSessionChanges(doc.sessionChanges) } : {}),
+    ...(doc.handoff ? { handoff: doc.handoff } : {}),
     pending: [],
+  };
+}
+
+/** A CLI session started (`system/init`): record its session id, CLI version and model, and clear
+ *  the handoff comment once (idempotent; repeated every turn). Missing `model` keeps the meta's. */
+export function applySessionStarted(note: NoteState, info: ChatSessionInfo): NoteState {
+  const { handoff: _cleared, ...rest } = note;
+  return {
+    ...rest,
+    meta: {
+      ...note.meta,
+      sessionId: info.sessionId,
+      cliVersion: info.cliVersion,
+      ...(info.model !== null && info.model !== undefined ? { model: info.model } : {}),
+    },
   };
 }
 
@@ -302,6 +332,7 @@ export function buildNote(
     trimmed: note.trimmed,
     extraFrontmatter: note.extraFrontmatter,
     sessionChanges: note.sessionChanges ? sessionChangesFiles(note.sessionChanges) : undefined,
+    ...(note.handoff ? { handoff: note.handoff } : {}),
   };
   return { markdown: serializeChatNote(doc), titleHint };
 }

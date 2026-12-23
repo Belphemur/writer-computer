@@ -36,13 +36,14 @@ import {
   eventErrorTexts,
   isSessionMissing,
   newNoteState,
+  noteStateFromDoc,
   recordEvents,
   recordSend,
   recordSteer,
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
-import { canStop, reduceEvent } from "@features/agent/web/lib/reduce";
+import { canStop, createChat, reduceEvent } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   configureAgentRuntimeForTests,
@@ -561,6 +562,70 @@ describe("autosave from the store", () => {
     get().openPane();
     await get().sendMessage("hi");
     await vi.waitFor(() => expect(chat().saveError).toMatch(/disk full/));
+  });
+});
+
+describe("handoff comment clearing on session-started", () => {
+  it("drops the handoff comment and writes the started session id on the next pane save", async () => {
+    const doc: ChatNoteDoc = {
+      ...NOTE_DOC(),
+      handoff: {
+        from: "dev-a",
+        fromName: "Studio Mac",
+        to: "dev-b",
+        epoch: 2,
+        at: 2_000,
+        source: "agent",
+        summary: "Goal: carry on. --> <tag>",
+      },
+    };
+    const loaded = serializeChatNote(doc);
+    const { client, saves } = fakeHistory({
+      load: vi.fn(async () => ({ summary: SUMMARY, markdown: loaded })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    const ID = "saved-1";
+    useAgentStore.setState({
+      chats: { [ID]: createChat(ID, { projectPath: "Projects/Demo" }) },
+      order: [ID],
+      activeChatId: ID,
+      notes: { [ID]: noteStateFromDoc(parseChatNote(loaded)) },
+    });
+    expect(get().notes[ID]!.handoff).toBeDefined();
+    const events = [
+      {
+        type: "session-started",
+        sessionId: "ses-new",
+        model: "claude-sonnet-5-5",
+        cwd: "/v",
+        permissionMode: null,
+        tools: [],
+        slashCommands: [],
+        skills: [],
+        mcpServers: [],
+        cliVersion: "2.1.346",
+      },
+      {
+        type: "turn-finished",
+        reason: "completed",
+        durationMs: 0,
+        isError: false,
+        errors: [],
+      },
+    ] as unknown as AgentEvent[];
+    get().ingest(ID, events, 1);
+    expect(get().notes[ID]!.handoff).toBeUndefined();
+    expect(get().notes[ID]!.meta.sessionId).toBe("ses-new");
+    await vi.waitFor(() => expect(saves.length).toBeGreaterThanOrEqual(1));
+    await flushAgentChats();
+    const saved = saves[saves.length - 1]!.markdown;
+    expect(saved).not.toContain("writer:handoff");
+    expect(saved).toContain("writer-chat-session-id: ses-new");
+    const parsed = parseChatNote(saved);
+    expect(parsed.handoff).toBeUndefined();
+    expect(parsed.messages.every((m) => !m.text.includes("writer:handoff"))).toBe(true);
   });
 });
 

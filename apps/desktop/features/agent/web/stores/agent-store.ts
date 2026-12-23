@@ -53,6 +53,7 @@ import {
 } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
 import {
+  applySessionStarted,
   buildNote,
   dropLastExchange,
   eventErrorTexts,
@@ -931,8 +932,8 @@ function scheduleSave(chatId: ChatId) {
     if (note.messages.length === 0) return null;
     return {
       ...buildNote(chat, note, Date.now(), chatModels[chatId]?.model),
-      owner: (note.meta as { owner?: string | null }).owner ?? null,
-      epoch: (note.meta as { ownerEpoch?: number | null }).ownerEpoch ?? null,
+      owner: note.meta.owner ?? null,
+      epoch: note.meta.ownerEpoch ?? null,
     };
   });
 }
@@ -2112,6 +2113,19 @@ export const useAgentStore = create<AgentState>((set, get) => {
         const line = (id: string) => (s.written[id]?.chatId === chatId ? s.written[id] : undefined);
         const folded = note ? recordEvents(note, events, now, line) : null;
         finished = folded?.finished ?? false;
+        // `session-started` applies to the note state too: record the session fields and clear
+        // any handoff comment once (idempotent; the event repeats every turn)
+        let noteNext = folded?.note;
+        if (noteNext)
+          for (const e of events)
+            if (e.type === "session-started")
+              noteNext = applySessionStarted(noteNext, {
+                chatId,
+                sessionId: e.sessionId,
+                cliVersion: e.cliVersion ?? null,
+                model: e.model ?? null,
+                projectPath: chat.projectPath,
+              });
         let written = s.written;
         let queued = s.queued;
         for (const e of events) {
@@ -2137,7 +2151,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           ...withChat(s, chatId, { ...reduceEvents(chat, events, now, line), lastSeq }),
           written,
           queued,
-          notes: folded ? { ...s.notes, [chatId]: folded.note } : s.notes,
+          notes: noteNext ? { ...s.notes, [chatId]: noteNext } : s.notes,
           cliCatalog: catalogFrom(events) ?? s.cliCatalog,
           modelPending:
             // a process that ended can no longer confirm the pick: the next one starts with it

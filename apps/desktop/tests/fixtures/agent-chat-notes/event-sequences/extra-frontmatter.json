@@ -1,0 +1,83 @@
+{
+  "initial": {
+    "meta": {
+      "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "title": "Plan the Q4 review",
+      "titleRenamed": false,
+      "titleAuto": false,
+      "backend": "claude",
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "project": "Demo",
+      "projectPath": "Projects/Demo",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5",
+      "createdAt": 1794906725123,
+      "updatedAt": 1794906725123,
+      "turns": 1,
+      "pinned": false,
+      "archivedAt": null,
+      "usage": null,
+      "preview": "Plan the review.",
+      "owner": null,
+      "ownerEpoch": null,
+      "ownerAt": null
+    },
+    "messages": [],
+    "trimmed": 0,
+    "extraFrontmatter": "tags:\n  - keep\n  - me\n# a comment the user wrote\nowner: Ada"
+  },
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "With props.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [
+    {
+      "ts": 1794906726123,
+      "event": {
+        "type": "text",
+        "messageId": "a1",
+        "blockIndex": 0,
+        "text": "Ok."
+      }
+    },
+    {
+      "ts": 1794906727123,
+      "event": {
+        "type": "turn-finished",
+        "reason": "completed",
+        "durationMs": 1200,
+        "apiDurationMs": 900,
+        "numTurns": 1,
+        "isError": false,
+        "result": null,
+        "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "errors": []
+      }
+    }
+  ],
+  "steps": [
+    {
+      "kind": "markDelivered",
+      "messageId": "m-u1"
+    }
+  ],
+  "now": 1794906728123,
+  "owner": null
+}

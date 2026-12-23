@@ -1,0 +1,70 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Edit the plan.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906727123,
+    "updatedAt": 1794906727123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "costUsd": 0
+    },
+    "preview": "Edit the plan."
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u1",
+      "at": 1794906725123,
+      "text": "Edit the plan.",
+      "unsent": true
+    },
+    {
+      "role": "assistant",
+      "id": "m-u1-a",
+      "at": 1794906726423,
+      "text": "Edited.",
+      "reason": "completed",
+      "tools": [
+        {
+          "id": "t1",
+          "tool": "Edit",
+          "input": {
+            "file_path": "Plan.md"
+          },
+          "outcome": "ok"
+        }
+      ],
+      "changes": {
+        "turnId": "turn-1",
+        "files": [
+          {
+            "path": "Plan.md",
+            "status": "modified",
+            "added": 3,
+            "removed": 1
+          },
+          {
+            "path": "New.md",
+            "status": "added",
+            "added": 12,
+            "removed": 0
+          }
+        ],
+        "bash": true
+      }
+    }
+  ]
+}

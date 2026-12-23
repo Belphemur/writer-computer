@@ -122,7 +122,26 @@ export type ChatNoteMeta = {
   parentId?: string;
   branchMessage?: string;
   branchedAt?: number;
+  /** Ownership keys (spec `SPECS/server-mode-spec.md` 3.1); absent/null on a legacy unowned note. */
+  owner?: string | null;
+  ownerEpoch?: number | null;
+  ownerAt?: number | null;
 };
+
+/** The trailing `<!-- writer:handoff {...} -->` comment a handoff leaves at the end of the body
+ *  (spec 3.3 step 4). Carried as its own doc field, never part of a message's text. */
+export type HandoffComment = {
+  from: string;
+  fromName?: string;
+  to: string;
+  epoch: number;
+  at: number;
+  source: "agent" | "replay";
+  reason?: string;
+  summary: string;
+};
+
+export const MAX_HANDOFF_FROM_NAME_CHARS = 80;
 
 export type ChatNoteTool = {
   id: string;
@@ -276,6 +295,8 @@ export type ChatNoteDoc = {
   sessionChanges?: FileChangeSummary[];
   /** Raw frontmatter blocks the user added; written back verbatim. */
   extraFrontmatter: string;
+  /** The one-shot handoff comment still at the end of the body, while the state holds it. */
+  handoff?: HandoffComment;
 };
 
 /** `backend`: the chat's backend id and whether the chat id doubles as its session id. */
@@ -301,6 +322,9 @@ export const emptyMeta = (
   archivedAt: null,
   usage: null,
   preview: null,
+  owner: null,
+  ownerEpoch: null,
+  ownerAt: null,
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -369,6 +393,11 @@ function fmLines(meta: ChatNoteMeta): string[] {
     out.push(`  costUsd: ${meta.usage.costUsd}`);
   }
   str("writer-chat-preview", meta.preview);
+  str("writer-chat-owner", meta.owner ?? null);
+  if (meta.ownerEpoch !== null && meta.ownerEpoch !== undefined)
+    out.push(`writer-chat-owner-epoch: ${meta.ownerEpoch}`);
+  if (meta.ownerAt !== null && meta.ownerAt !== undefined)
+    out.push(`writer-chat-owner-at: ${meta.ownerAt}`);
   str("writer-chat-parent", meta.parentId ?? null);
   str("writer-chat-branch-message", meta.branchMessage ?? null);
   if (meta.branchedAt !== undefined) out.push(`writer-chat-branched-at: ${meta.branchedAt}`);
@@ -410,6 +439,51 @@ function parseHeaderTime(s: string): number {
 /** JSON that is safe inside an HTML comment: `<` and `>` become unicode escapes. */
 function commentJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+/** Cap the display name (an empty or oversized name is omitted; the seed falls back to the id). */
+function sanitizeHandoff(c: HandoffComment): HandoffComment {
+  const out: HandoffComment = { ...c };
+  if (out.fromName !== undefined) {
+    if (
+      Array.from(out.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
+      out.fromName.trim() === ""
+    ) {
+      delete out.fromName;
+    }
+  }
+  if (out.reason === undefined) delete out.reason;
+  return out;
+}
+
+/** The trailing comment line in its one canonical key order, escaped like `writer:msg`. */
+export function handoffCommentLine(comment: HandoffComment): string {
+  const c = sanitizeHandoff(comment);
+  const msg: Record<string, unknown> = { from: c.from };
+  if (c.fromName !== undefined) msg.fromName = c.fromName;
+  msg.to = c.to;
+  msg.epoch = c.epoch;
+  msg.at = c.at;
+  msg.source = c.source;
+  if (c.reason !== undefined) msg.reason = c.reason;
+  msg.summary = c.summary;
+  return `<!-- writer:handoff ${commentJson(msg)} -->`;
+}
+
+function isHandoffComment(v: unknown): v is HandoffComment {
+  const c = v as HandoffComment;
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    typeof c.from === "string" &&
+    typeof c.to === "string" &&
+    Number.isFinite(c.epoch) &&
+    Number.isFinite(c.at) &&
+    (c.source === "agent" || c.source === "replay") &&
+    typeof c.summary === "string" &&
+    (c.fromName === undefined || typeof c.fromName === "string") &&
+    (c.reason === undefined || typeof c.reason === "string")
+  );
 }
 
 /** The longest a text argument of a Writer call is kept in the note, by budget: a cut value ends
@@ -479,6 +553,7 @@ export function serializeChatNote(doc: ChatNoteDoc): string {
   if (doc.sessionChanges && doc.sessionChanges.length > 0)
     parts.push(`<!-- writer:session-changes ${commentJson({ files: doc.sessionChanges })} -->`);
   for (const m of doc.messages) parts.push(serializeMessage(m));
+  if (doc.handoff) parts.push(handoffCommentLine(doc.handoff));
   const head = `---\n${lines.join("\n")}\n---\n`;
   return parts.length > 0 ? `${head}\n${parts.join("\n\n")}\n` : head;
 }
@@ -541,7 +616,13 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
       branchMessage: str(fm["writer-chat-branch-message"]),
       branchedAt: num(fm["writer-chat-branched-at"]),
     }),
-  };
+    // the owner keys are omitted from the parsed JSON when absent, like the wire `Option`s
+    ...optional({
+      owner: str(fm["writer-chat-owner"]),
+      ownerEpoch: num(fm["writer-chat-owner-epoch"]),
+      ownerAt: num(fm["writer-chat-owner-at"]),
+    }),
+  } as ChatNoteMeta;
 }
 
 /** The entries that have a value: a chat that was not branched has no such keys (the golden
@@ -681,8 +762,20 @@ export function parseBody(body: string): {
   trimmed: number;
   sessionChanges?: FileChangeSummary[];
   messages: ChatNoteMessage[];
+  handoff?: HandoffComment;
 } {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
+  // the trailing handoff comment is never message text
+  let handoff: HandoffComment | undefined;
+  let last = lines.length - 1;
+  while (last >= 0 && lines[last]!.trim() === "") last--;
+  if (last >= 0) {
+    const parsed = jsonOr<HandoffComment>(payload(lines[last]!, "handoff"));
+    if (parsed && isHandoffComment(parsed)) {
+      handoff = sanitizeHandoff(parsed);
+      lines.splice(last, 1);
+    }
+  }
   let trimmed = 0;
   let sessionChanges: FileChangeSummary[] | undefined;
   const sections: { role: "user" | "assistant"; when: string; lines: string[] }[] = [];
@@ -702,6 +795,7 @@ export function parseBody(body: string): {
   return {
     trimmed,
     ...(sessionChanges ? { sessionChanges } : {}),
+    ...(handoff ? { handoff } : {}),
     messages: sections.map((s, i) => parseSection(i, s.role, s.when, s.lines)),
   };
 }
@@ -724,12 +818,13 @@ export function parseChatNote(text: string): ChatNoteDoc {
     .filter((b) => !isOurs(b.key))
     .map((b) => b.raw)
     .join("\n");
-  const { trimmed, sessionChanges, messages } = parseBody(normalized.slice(m[0].length));
+  const { trimmed, sessionChanges, handoff, messages } = parseBody(normalized.slice(m[0].length));
   return {
     meta,
     messages,
     trimmed,
     ...(sessionChanges ? { sessionChanges } : {}),
+    ...(handoff ? { handoff } : {}),
     extraFrontmatter: extra,
   };
 }
