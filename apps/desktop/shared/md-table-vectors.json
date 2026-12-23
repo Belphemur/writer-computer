@@ -463,6 +463,30 @@
     {
       "source": "€_5_",
       "text": "€5"
+    },
+    {
+      "source": "**ไม่**ดี",
+      "text": "ไม่ดี"
+    },
+    {
+      "source": "**cafe\u0301**s",
+      "text": "cafe\u0301s"
+    },
+    {
+      "source": "**می\u200c**خواهم",
+      "text": "می\u200cخواهم"
+    },
+    {
+      "source": "Ⓐ**(b)**",
+      "text": "Ⓐ(b)"
+    },
+    {
+      "source": "[[\\|alias]]",
+      "text": "alias"
+    },
+    {
+      "source": "[[\\|]]",
+      "text": ""
     }
   ]
 }

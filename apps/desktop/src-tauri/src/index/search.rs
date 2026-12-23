@@ -922,7 +922,7 @@ impl LineMatcher {
             return Ok((Vec::new(), stale));
         }
         let text = String::from_utf8_lossy(&bytes);
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let text = super::frontmatter::strip_bom(&text);
         Ok((
             self.snippets_in(text, line_expr, max, snippet_len, FileLines)?,
             stale,

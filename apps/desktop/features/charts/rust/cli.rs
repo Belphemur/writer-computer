@@ -3,9 +3,9 @@
 //! atomic write (the one write path of the CLI). Tagged with the feature, so the CLI's one gate
 //! answers "turned off" while `features.charts.enabled` is false.
 
-use super::chart_file::{ChartFile, Problem, SUFFIX};
+use super::chart_file::{ChartFile, ChartSpec, Problem, SUFFIX};
 use super::pipeline::{self, Valid};
-use super::series;
+use super::series::{self, Drawn};
 use super::source::{self, SourceEnv};
 use super::wire::ChartSource;
 use crate::cli::args::Args;
@@ -185,23 +185,25 @@ fn validate(
     file: &ChartFile,
     problems: Vec<Problem>,
 ) -> Result<Valid, CliError> {
-    with_env(ctx, rel, |env| pipeline::validate(env, file, problems))?.map_err(|problems| {
-        CliError::fail(format!(
-            "{rel}: {}",
-            problems_message(&problems.iter().map(Problem::to_string).collect::<Vec<_>>())
-        ))
-    })
+    with_env(ctx, rel, |env| pipeline::validate(env, file, problems))?
+        .map_err(|problems| refused(rel, &problems))
 }
 
-/// `line chart, 2 series, 12 points from [[Budget#^sales-q3]]`.
-fn summary(v: &Valid) -> String {
-    format!(
-        "{} chart, {}, {} from {}",
-        v.spec.kind.name(),
-        plural(v.data.drawn.series.len(), "series", "series"),
-        plural(v.data.drawn.rows.len(), "point", "points"),
-        v.spec.source
-    )
+fn refused(rel: &str, problems: &[Problem]) -> CliError {
+    let problems: Vec<String> = problems.iter().map(Problem::to_string).collect();
+    CliError::fail(format!("{rel}: {}", problems_message(&problems)))
+}
+
+/// `line chart, 2 series, 12 points from [[Budget#^sales-q3]]`; no counts when it is not drawn.
+fn summary(spec: &ChartSpec, drawn: Option<&Drawn>) -> String {
+    let counts = drawn.map_or_else(String::new, |d| {
+        format!(
+            ", {}, {}",
+            plural(d.series.len(), "series", "series"),
+            plural(d.rows.len(), "point", "points")
+        )
+    });
+    format!("{} chart{counts} from {}", spec.kind.name(), spec.source)
 }
 
 /// `warning: …` lines.
@@ -229,8 +231,8 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         return Ok(format!(
             "OK: would create {}: {} (nothing written)\n{}",
             c.rel,
-            summary(&v),
-            warning_lines(&v.warnings(false))
+            summary(&v.chart.spec, Some(&v.drawn)),
+            warning_lines(&v.warnings())
         ));
     }
     // the check again, as part of the write: the validation took time
@@ -240,8 +242,8 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
     Ok(format!(
         "Created {}: {}\n{}",
         c.rel,
-        summary(&v),
-        warning_lines(&v.warnings(false))
+        summary(&v.chart.spec, Some(&v.drawn)),
+        warning_lines(&v.warnings())
     ))
 }
 
@@ -257,15 +259,15 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
     let (mut file, text) = load(&c)?;
     file.update(&patch);
     let mut v = validate(ctx, &c.rel, &file, Vec::new())?;
-    v.of_file.extend(unkept_warning(&text));
+    v.chart.of_file.extend(unkept_warning(&text));
     let keys = patch.keys().cloned().collect::<Vec<_>>().join(", ");
     if args.flag("check") {
         return Ok(format!(
             "OK: would update {} in {}: {} (nothing written)\n{}",
             keys,
             c.rel,
-            summary(&v),
-            warning_lines(&v.warnings(false))
+            summary(&v.chart.spec, Some(&v.drawn)),
+            warning_lines(&v.warnings())
         ));
     }
     write_back(&c.rel, &c.abs, &file.to_yaml(), &seen)?;
@@ -273,8 +275,8 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         "Updated {} in {}: {}\n{}",
         keys,
         c.rel,
-        summary(&v),
-        warning_lines(&v.warnings(false))
+        summary(&v.chart.spec, Some(&v.drawn)),
+        warning_lines(&v.warnings())
     ))
 }
 
@@ -321,11 +323,27 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
     };
     let raw = args.flag("raw");
     let c = existing(ctx, args)?;
-    let v = validate(ctx, &c.rel, &load(&c)?.0, Vec::new())?;
-    let (table, drawn) = (&v.data.table, &v.data.drawn);
+    let file = load(&c)?.0;
+    let chart = with_env(ctx, &c.rel, |env| pipeline::read(env, &file, Vec::new()))?
+        .map_err(|problems| refused(&c.rel, &problems))?;
+    let table = &chart.source.table;
+    // `raw` is how an agent chooses an aggregate or a limit, so a chart with too many points is
+    // a warning there
+    let (drawn, undrawn) = match series::draw(&chart.spec, table) {
+        Ok(drawn) => (Some(drawn), None),
+        Err(p) if raw => (None, Some(p.to_string())),
+        Err(p) => return Err(refused(&c.rel, &[p])),
+    };
+    let warnings = |all: bool| {
+        let mut out = chart.warnings(all, drawn.as_ref());
+        out.extend(undrawn.clone());
+        out
+    };
     let most = limit.unwrap_or(usize::MAX);
-    let (header, total, shown): (Vec<String>, usize, Vec<Vec<Json>>) = if raw {
-        (
+    // the drawn table, unless the source's is asked for
+    let as_drawn = drawn.as_ref().filter(|_| !raw);
+    let (header, total, shown): (Vec<String>, usize, Vec<Vec<Json>>) = match as_drawn {
+        None => (
             table.columns.iter().map(|c| c.name.clone()).collect(),
             table.rows.len(),
             table
@@ -338,32 +356,26 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
                         .collect()
                 })
                 .collect(),
-        )
-    } else {
-        (
+        ),
+        Some(drawn) => (
             drawn.header(),
             drawn.rows.len(),
-            drawn
-                .rows
-                .iter()
-                .take(most)
-                .map(series::Drawn::row_json)
-                .collect(),
-        )
+            drawn.rows.iter().take(most).map(Drawn::row_json).collect(),
+        ),
     };
     if format == "json" {
         let mut out = json!({
             "path": c.rel,
-            "type": v.spec.kind.name(),
-            "source": ChartSource::from(&v),
+            "type": chart.spec.kind.name(),
+            "source": ChartSource::from(&chart),
             "columns": table.columns,
             "raw": raw,
             "header": header,
             "rows": shown,
             "total": total,
-            "warnings": v.warnings(true),
+            "warnings": warnings(true),
         });
-        if !raw {
+        if let Some(drawn) = as_drawn {
             out["x"] = json!(drawn.x);
             out["series"] = json!(drawn.series);
         }
@@ -372,9 +384,9 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
     let mut out = format!(
         "{}: {}\nsource: {} in {}\ncolumns: {}\n\n",
         c.rel,
-        summary(&v),
-        v.data.kind.label,
-        v.data.path,
+        summary(&chart.spec, drawn.as_ref()),
+        chart.source.kind.label,
+        chart.source.path,
         table
             .columns
             .iter()
@@ -397,7 +409,7 @@ pub fn data(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
     if printed < total {
         out.push_str(&format!("({printed} of {total} rows)\n"));
     }
-    let warnings = v.warnings(raw);
+    let warnings = warnings(raw);
     if !warnings.is_empty() {
         out.push('\n');
         out.push_str(&warning_lines(&warnings));

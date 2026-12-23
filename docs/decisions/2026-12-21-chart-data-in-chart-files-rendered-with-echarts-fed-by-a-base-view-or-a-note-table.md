@@ -177,3 +177,10 @@ Four phases, one at a time, each validated and reviewed before the next.
   table inside a quote, callout or list item is not, and an id after it belongs to that quote or list.
 - The index holds the ids in a `blocks` table (schema 11); the web reveal reads the editor's own syntax tree and the Rust
   reader the one Markdown scanner (`markdown_mask`), pinned together by shared vectors.
+
+## Amended 2026-12-23 (phase 3a as built; decided in auto mode, review)
+
+- The Tauri types of the feature are also in `commands.rs` (the `chart_table` command: window, index, confinement) and
+  `bindings.rs` (the `tauri-specta` export of its types), besides `mod.rs` and, from phase 4, `ipc.rs`. It is the layout of
+  the other features with commands, and it keeps `mod.rs` to the registration. Every other file stays Tauri-free; the test
+  `only_the_glue_of_the_feature_names_tauri` holds the list.

@@ -4,7 +4,7 @@
 //! Tauri-free.
 
 use super::chart_file::{ChartSpec, ChartType, Problem};
-use super::pipeline::Valid;
+use super::pipeline::{Sourced, Valid};
 use super::series::{DrawnRow, DrawnSeries};
 use super::table::{Column, Datum};
 use serde::{Deserialize, Serialize, Serializer};
@@ -73,12 +73,12 @@ pub struct ChartSource {
     pub path: String,
 }
 
-impl From<&Valid> for ChartSource {
-    fn from(v: &Valid) -> ChartSource {
+impl From<&Sourced> for ChartSource {
+    fn from(c: &Sourced) -> ChartSource {
         ChartSource {
-            link: v.spec.source.clone(),
-            kind: v.data.kind.id.to_string(),
-            path: v.data.path.clone(),
+            link: c.spec.source.clone(),
+            kind: c.source.kind.id.to_string(),
+            path: c.source.path.clone(),
         }
     }
 }
@@ -88,13 +88,13 @@ impl From<Result<Valid, Vec<Problem>>> for ChartTable {
         match checked {
             Err(problems) => ChartTable::Problems { problems },
             Ok(v) => ChartTable::Ready(Box::new(ChartReady {
-                look: (&v.spec).into(),
-                source: (&v).into(),
-                warnings: v.warnings(false),
-                columns: v.data.table.columns,
-                x: v.data.drawn.x,
-                series: v.data.drawn.series,
-                rows: v.data.drawn.rows,
+                look: (&v.chart.spec).into(),
+                source: (&v.chart).into(),
+                warnings: v.warnings(),
+                columns: v.chart.source.table.columns,
+                x: v.drawn.x,
+                series: v.drawn.series,
+                rows: v.drawn.rows,
             })),
         }
     }

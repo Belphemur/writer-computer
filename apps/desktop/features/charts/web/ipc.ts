@@ -7,11 +7,15 @@ import type { ChartTable } from "./bindings";
 
 // The generated wire types, named once for the rest of the web half.
 export type {
+  Aggregate,
+  Axis,
   ChartLook,
   ChartReady,
+  ChartSource,
   ChartTable,
   ChartType,
   Column,
+  ColumnType,
   DatumWire,
   DrawnRow,
   DrawnSeries,

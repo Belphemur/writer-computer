@@ -487,16 +487,16 @@ interface MarkRun {
 }
 
 const BLANK = /^\p{White_Space}$/u;
-const WORD = /^[\p{Alphabetic}\p{N}]$/u;
+// what the editor's parser (`@lezer/markdown`) asks: a combining mark or a joiner is part of its word
+const PUNCTUATION = /^[\p{P}\p{S}]$/u;
 
 /**
  * CommonMark's flanking rules: a mark opens before text and closes after it, and an underscore
  * never does either inside a word. Strikethrough is two tildes; one, or three, is text.
  */
 function markRun(mark: string, len: number, at: number, before: string, after: string): MarkRun {
-  const punctuation = (c: string) => !WORD.test(c) && !BLANK.test(c);
   const [blankB, blankA] = [BLANK.test(before), BLANK.test(after)];
-  const [punctB, punctA] = [punctuation(before), punctuation(after)];
+  const [punctB, punctA] = [PUNCTUATION.test(before), PUNCTUATION.test(after)];
   const left = !blankA && (!punctA || blankB || punctB);
   const right = !blankB && (!punctB || blankA || punctA);
   const word = mark === "_";

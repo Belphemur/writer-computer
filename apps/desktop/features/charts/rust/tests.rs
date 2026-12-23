@@ -429,14 +429,9 @@ fn a_base_view_is_read_with_the_bases_feature_off() {
             clock: &clock,
             from: "Charts/Hours.chart",
         };
-        let data = series::chart_data(&env, &file.check().spec).unwrap();
-        assert_eq!(data.path, "Projects.base");
-        let rows: Vec<Vec<Value>> = data
-            .drawn
-            .rows
-            .iter()
-            .map(series::Drawn::row_json)
-            .collect();
+        let v = pipeline::validate(&env, &file, Vec::new()).unwrap();
+        assert_eq!(v.chart.source.path, "Projects.base");
+        let rows: Vec<Vec<Value>> = v.drawn.rows.iter().map(series::Drawn::row_json).collect();
         assert_eq!(
             rows,
             [vec![json!("open"), json!(8)], vec![json!("done"), json!(2)]]
@@ -1250,6 +1245,22 @@ fn a_chart_draws_at_most_max_rows_counted_after_its_limit() {
     assert!(v.fail(&["chart:data", "path=R"]).contains(said));
     assert_eq!(rows("Limited.chart"), 10);
     assert_eq!(rows("Combined.chart"), 7);
+    // the source's own rows are still read, which is how an aggregate or a limit is chosen
+    let raw = v.ok(&["chart:data", "path=R", "raw", "limit=3"]);
+    assert!(raw.contains("(3 of 10001 rows)\n"), "{raw}");
+    assert!(
+        raw.starts_with("R.chart: line chart from [[Big#^big]]\n"),
+        "{raw}"
+    );
+    assert!(raw.contains(&format!("warning: limit: {said}\n")), "{raw}");
+    let raw = v.json(&["chart:data", "path=R", "raw", "limit=3", "format=json"]);
+    assert_eq!(raw["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(raw["total"], json!(10001));
+    // a wrong column is still refused
+    v.write("Bad.chart", &chart.replace("field: n", "field: m"));
+    assert!(v
+        .fail(&["chart:data", "path=Bad", "raw"])
+        .contains("y[0].field: no column \"m\""));
 }
 
 /// The boundary of the spec's "Design rules": only the glue knows Tauri.

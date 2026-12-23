@@ -3,7 +3,6 @@
 //! one place for both sources, so `chart:data` prints exactly what the view will draw. Tauri-free.
 
 use super::chart_file::{Aggregate, Axis, ChartSpec, ChartType, Problem, SortBy};
-use super::source::{self, SourceEnv, SourceKind};
 use super::table::{unique_names, Column, ColumnType, Datum, Key, Table};
 use serde_json::Value as Json;
 use std::collections::{HashMap, HashSet};
@@ -56,46 +55,21 @@ impl Drawn {
     }
 }
 
-/// A chart's data: the source it read and the two tables, the source's and the drawn one.
-#[derive(Debug)]
-pub struct ChartData {
-    pub kind: &'static SourceKind,
-    pub path: String,
-    pub table: Table,
-    pub drawn: Drawn,
-}
-
-/// Reads a chart's source and draws it; every problem of the spec against the source, listed.
-pub fn chart_data(env: &SourceEnv<'_>, spec: &ChartSpec) -> Result<ChartData, Vec<Problem>> {
-    let r = source::resolve(env, &spec.source, &spec.columns)
-        .map_err(|m| vec![Problem::new("source", m)])?;
-    let problems = check_columns(spec, &r.table);
-    if !problems.is_empty() {
-        return Err(problems);
-    }
-    let drawn = draw(spec, &r.table);
-    let points = drawn.rows.len();
-    if points > MAX_ROWS {
-        return Err(vec![Problem::new(
-            "limit",
-            format!(
-                "the chart has {points} points; a chart draws at most {MAX_ROWS}: set a limit, or an aggregate to combine the rows of one {}",
-                spec.x
-            ),
-        )]);
-    }
-    Ok(ChartData {
-        kind: r.kind,
-        path: r.path,
-        drawn,
-        table: r.table,
-    })
-}
-
 /// The most rows (points of the x axis) a chart draws, counted after `limit`. More are not told
 /// apart on a screen, and it bounds, with [`MAX_SERIES`], what crosses to the web. More is a
 /// problem, never a cut: a chart of the first rows only would read as the whole.
 pub const MAX_ROWS: usize = 10_000;
+
+/// The problem of a chart with more than [`MAX_ROWS`] points (`points`: how many, as far as known).
+fn too_many(spec: &ChartSpec, points: &str) -> Problem {
+    Problem::new(
+        "limit",
+        format!(
+            "the chart has {points} points; a chart draws at most {MAX_ROWS}: set a limit, or an aggregate to combine the rows of one {}",
+            spec.x
+        ),
+    )
+}
 
 /// The most series a chart draws. ECharts' palette repeats after nine colours and a legend of more
 /// than a few dozen names is not read; it also bounds the drawn table (rows times series).
@@ -206,13 +180,22 @@ fn group_key(row: &[Option<Datum>], gi: usize) -> Option<Key> {
 /// `group` a row goes into the first drawn row of its `x` that holds no row of its group yet, so
 /// the groups of an `x` share a row and a value that repeats still has its own. A pie draws its
 /// first series only.
-pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
+///
+/// More than [`MAX_ROWS`] points is a problem, told before they are drawn: counted first when each
+/// row is a point, else at the first point past the bound.
+pub fn draw(spec: &ChartSpec, table: &Table) -> Result<Drawn, Problem> {
     let col = |name: &str| table.column(name).expect("checked by check_columns");
     let xi = col(&spec.x);
     let gi = spec.group.as_deref().map(col);
     let y = spec.drawn();
     let yi: Vec<usize> = y.iter().map(|s| col(&s.field)).collect();
     let rows: Vec<&Vec<Option<Datum>>> = table.rows.iter().filter(|r| r[xi].is_some()).collect();
+    let kept = |points: usize| spec.limit.map_or(points, |most| points.min(most));
+    let past_bound = |points: usize| kept(points) > MAX_ROWS;
+    let more = || too_many(spec, &format!("more than {MAX_ROWS}"));
+    if gi.is_none() && !spec.aggregates() && past_bound(rows.len()) {
+        return Err(too_many(spec, &kept(rows.len()).to_string()));
+    }
     let mut warnings = Vec::new();
     let skipped = table.rows.len() - rows.len();
     if skipped > 0 {
@@ -273,6 +256,9 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
                 acc.push((x, vec![Acc::default(); series.len()]));
                 acc.len() - 1
             });
+            if past_bound(acc.len()) {
+                return Err(more());
+            }
             let g = group_of(r);
             for (yk, &c) in yi.iter().enumerate() {
                 acc[at].1[slot(yk, g)].add(r[c].as_ref());
@@ -312,6 +298,9 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
                 });
                 out.len() - 1
             });
+            if past_bound(out.len()) {
+                return Err(more());
+            }
             for (yk, &c) in yi.iter().enumerate() {
                 out[at].values[slot(yk, g)] = number(r[c].as_ref());
             }
@@ -343,12 +332,12 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
     if let Some(limit) = spec.limit {
         out.truncate(limit);
     }
-    Drawn {
+    Ok(Drawn {
         x: table.columns[xi].clone(),
         series,
         rows: out,
         warnings,
-    }
+    })
 }
 
 fn number(d: Option<&Datum>) -> Option<f64> {
@@ -433,6 +422,54 @@ mod tests {
             .check();
         assert!(c.problems.is_empty(), "{:?}", c.problems);
         c.spec
+    }
+
+    fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
+        super::draw(spec, table).unwrap()
+    }
+
+    /// `n` rows of their own `x` and one group, then one that has no cell for `v`: drawing it panics.
+    fn undrawable_after(n: usize) -> Table {
+        let mut t = table(&["m", "g", "v"], &[&["0", "a", "1"]]);
+        let row = |i: usize| vec![Some(Datum::Number(i as f64)), t.rows[0][1].clone()];
+        let last = row(n);
+        let rows = (0..n).map(|i| [row(i), vec![Some(Datum::Number(1.0))]].concat());
+        t.rows = rows.chain([last]).collect();
+        t
+    }
+
+    #[test]
+    fn more_points_than_the_bound_are_refused_before_they_are_drawn() {
+        const ROWS: &str = "type: bar\nx: m\ny:\n  - field: v\n";
+        let refused = |yaml: &str, rows: usize| {
+            super::draw(&spec(yaml), &undrawable_after(rows))
+                .unwrap_err()
+                .to_string()
+        };
+        // each row a point: counted, not one is drawn
+        let said = refused(ROWS, MAX_ROWS);
+        assert!(
+            said.starts_with("limit: the chart has 10001 points; "),
+            "{said}"
+        );
+        // combined or grouped: the first point past the bound ends it
+        let more = "limit: the chart has more than 10000 points; ";
+        let grouped = format!("{ROWS}group: g\n");
+        let combined = format!("{ROWS}    aggregate: sum\n");
+        for yaml in [&grouped, &combined] {
+            for limit in ["", "limit: 10001\n"] {
+                let said = refused(&format!("{yaml}{limit}"), MAX_ROWS + 1);
+                assert!(said.starts_with(more), "{said}");
+            }
+        }
+        // a limit within the bound cuts what is drawn
+        let mut t = undrawable_after(MAX_ROWS + 1);
+        t.rows.pop();
+        for yaml in [ROWS, &grouped, &combined] {
+            let limited = spec(&format!("{yaml}sort: -x\nlimit: 2\n"));
+            let xs: Vec<String> = draw(&limited, &t).rows.iter().map(|r| r.x.text()).collect();
+            assert_eq!(xs, ["10000", "9999"], "{yaml}");
+        }
     }
 
     fn sales() -> Table {

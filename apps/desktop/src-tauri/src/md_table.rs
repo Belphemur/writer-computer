@@ -231,7 +231,15 @@ fn line_break() -> &'static Regex {
 /// index's one wiki-link reader.
 fn wiki_display(inner: &str) -> String {
     let Some(link) = crate::index::markdown::parse_wikilink(inner, false, (0, 0)) else {
-        return inner.trim().to_string();
+        // it names nothing: what is around its first pipe (`[[\|alias]]`) is all it shows
+        let inner = inner.replace("\\|", "|");
+        let (target, alias) = inner.split_once('|').unwrap_or((&inner, ""));
+        let shown = [alias.trim(), target.trim()];
+        return shown
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .into();
     };
     if let Some(alias) = link.display {
         return alias;
@@ -268,9 +276,37 @@ struct Run {
     left: usize,
 }
 
-/// Is `c` neither a letter, a digit nor a blank (what CommonMark's flanking rule calls punctuation)?
+/// Is `c` punctuation or a symbol (`[\p{P}\p{S}]`, what the editor's parser and the TypeScript twin
+/// ask for the flanking rule)? The standard library has no general category, so it is what is left
+/// without letters, digits, blanks, combining marks, controls, format characters and private use;
+/// an unassigned code point is taken for a symbol.
 fn is_mark_punctuation(c: char) -> bool {
-    !c.is_alphanumeric() && !c.is_whitespace()
+    is_letter_symbol(c)
+        || !(c.is_alphanumeric()
+            || c.is_whitespace()
+            || c.is_control()
+            || unicode_normalization::char::is_combining_mark(c)
+            || is_format_or_private(c))
+}
+
+/// The symbols that are alphabetic too (circled, squared letters).
+fn is_letter_symbol(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x24B6..=0x24E9 | 0x1F130..=0x1F149 | 0x1F150..=0x1F169 | 0x1F170..=0x1F189
+    )
+}
+
+/// `\p{Cf}` (joiners, direction marks, the soft hyphen) and `\p{Co}`.
+fn is_format_or_private(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
+            | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+            | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F
+            | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
 }
 
 impl Run {

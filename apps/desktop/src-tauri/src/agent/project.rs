@@ -742,7 +742,7 @@ fn list_within(
 fn create_new_file(root: &Path, abs: &Path, content: &str) -> Res<bool> {
     let rel = crate::vault_events::rel_of(root, abs)
         .ok_or_else(|| ProjectError::Invalid("the project is outside the vault".into()))?;
-    Ok(vault_ops::create_note(root, &rel, abs, content)?)
+    Ok(vault_ops::create_note(root, &rel, abs, content)?.is_some())
 }
 
 /// The `AGENTS.md` written when the user gave no instructions.

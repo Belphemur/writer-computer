@@ -4,8 +4,7 @@ use crate::ignore::WorkspaceIgnore;
 use crate::state::{AppState, WorkspaceState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -797,42 +796,31 @@ pub async fn read_file_entries(
     blocking(move || Ok(read_file_entries_impl(paths, &root))).await
 }
 
-/// [`create_file_impl`] in the vault at `root`: a new note is created stamped
-/// (`vault_ops::new_note_text`) in a vault that keeps the two keys.
+/// A new file at `path`, which must not exist, in the vault at `root`: a note is created stamped in
+/// a vault that keeps the two keys (`vault_ops::create_note`).
 pub fn create_file_in(root: Option<&Path>, path: &str) -> Result<FileContent, AppError> {
+    use crate::vault_ops;
     let file_path = PathBuf::from(path);
-    if let Some(parent) = file_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let default_content = "# ";
-    let default_content = &match root {
-        Some(root) => {
-            // the path as the vault knows it (a folder reached through a link inside it)
-            let resolved =
-                crate::vault_ops::resolve_lenient(&file_path).unwrap_or(file_path.clone());
-            crate::vault_ops::new_note_text(root, &resolved, default_content)
-        }
-        None => default_content.to_string(),
+    let text = "# ";
+    // the path as the vault knows it (a folder reached through a link inside it)
+    let resolved = vault_ops::resolve_lenient(&file_path).unwrap_or(file_path.clone());
+    let in_vault = root.and_then(|r| Some((r, crate::vault_events::rel_of(r, &resolved)?)));
+    let written = match in_vault {
+        Some((root, rel)) => vault_ops::create_note(root, &rel, &file_path, text),
+        None => vault_ops::create_bytes(&file_path, text.as_bytes())
+            .map(|made| made.then(|| text.to_string())),
     };
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file_path)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                AppError::AlreadyExists(path.to_string())
-            } else {
-                AppError::Io(error.to_string())
-            }
-        })?;
-    if let Err(error) = file.write_all(default_content.as_bytes()) {
-        let _ = fs::remove_file(&file_path);
-        return Err(AppError::Io(error.to_string()));
-    }
+    let content = written
+        .map_err(|e| match e {
+            // a folder that went away is a failed write, as any other
+            vault_ops::VaultOpError::NotFound(m) => AppError::Io(m),
+            e => crate::commands::vault_edit::op_err(e),
+        })?
+        .ok_or_else(|| AppError::AlreadyExists(path.to_string()))?;
     crate::telemetry::track("file_created");
     Ok(FileContent {
         path: path.to_string(),
-        content: default_content.to_string(),
+        content,
         modified_at: modified_time(&file_path),
     })
 }
@@ -2166,6 +2154,49 @@ mod tests {
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), AppError::AlreadyExists(_)));
         assert_eq!(fs::read_to_string(path).unwrap(), "do not overwrite");
+    }
+
+    /// The new file is never seen empty at its name, and one another program makes there first stays.
+    #[test]
+    fn a_created_file_appears_whole_and_never_replaces_one_made_meanwhile() {
+        use crate::cli::testkit::while_another_program_saves;
+        let (_d, root, _path) = stamping_vault("x");
+        for vault in [Some(root.as_path()), None] {
+            let path = root.join("raced.md");
+            let p = path.to_string_lossy().into_owned();
+            let locked = std::rc::Rc::new(std::cell::Cell::new(None));
+            let (seen, at) = (locked.clone(), path.clone());
+            before_rename_hook(Some(Box::new(move |target| {
+                if target == at {
+                    seen.set(Some((at.exists(), crate::vault_ops::note_writes_free())));
+                }
+            })));
+            let made = create_file_in(vault, &p);
+            before_rename_hook(None);
+            assert!(fs::read_to_string(&path).unwrap() == made.unwrap().content);
+            let (existed, free) = locked.get().expect("committed from a temporary file");
+            assert!(!existed, "seen before it was whole");
+            assert!(
+                vault.is_none() || !free,
+                "stamped under the note-write lock"
+            );
+            fs::remove_file(&path).unwrap();
+
+            let raced =
+                while_another_program_saves(path.clone(), "theirs", || create_file_in(vault, &p));
+            assert!(matches!(raced, Err(AppError::AlreadyExists(said)) if said == p));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
+            fs::remove_file(&path).unwrap();
+        }
+        // the sidebar takes the next name
+        let entry = while_another_program_saves(root.join("Untitled.md"), "theirs", || {
+            create_sidebar_entry_impl(&root, &root, SidebarEntryKind::File).unwrap()
+        });
+        assert_eq!(entry.name, "Untitled 2.md");
+        let left = fs::read_dir(&root).unwrap().flatten();
+        assert!(!left
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .any(|n| n.starts_with(".~")));
     }
 
     #[test]

@@ -125,6 +125,7 @@ pub fn locate(env: &SourceEnv<'_>, link: &str) -> Result<(&'static SourceKind, S
 }
 
 /// What a link resolves to: its kind, the file, and its rows in the table model.
+#[derive(Debug)]
 pub struct Resolved {
     pub kind: &'static SourceKind,
     pub path: String,

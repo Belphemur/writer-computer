@@ -129,7 +129,9 @@ pub fn create_note(
 ) -> Result<Option<String>, CliError> {
     let mut at = first.clone();
     for n in 1.. {
-        if !at.abs.exists() && vault_ops::create_note(ctx.root()?, &at.rel, &at.abs, text)? {
+        if !at.abs.exists()
+            && vault_ops::create_note(ctx.root()?, &at.rel, &at.abs, text)?.is_some()
+        {
             return Ok(Some(at.rel));
         }
         let Some(name) = numbered else { break };
