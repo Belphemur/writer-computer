@@ -16,12 +16,18 @@ export const FEATURE_MANIFESTS: readonly FeatureManifest[] = Object.values(files
   a.name.localeCompare(b.name),
 );
 
+/** Is this manifest desktop-visible? A `hostOnly` feature never loads, lists or contributes
+ *  settings on the desktop even when its switch is on (SPECs/server-mode-spec.md 2.2). */
+export function isDesktopManifest(manifest: Pick<FeatureManifest, "hostOnly">): boolean {
+  return !manifest.hostOnly;
+}
+
 /** The manifests a desktop build sees: `hostOnly` features never load, list or contribute settings
  *  there even when their switch is on (SPECs/server-mode-spec.md 2.2). */
 export function desktopManifests(
   manifests: readonly FeatureManifest[],
 ): readonly FeatureManifest[] {
-  return manifests.filter((m) => !m.hostOnly);
+  return manifests.filter(isDesktopManifest);
 }
 
 /** The one desktop-visible manifest list: what the settings schema, the generated Settings pages

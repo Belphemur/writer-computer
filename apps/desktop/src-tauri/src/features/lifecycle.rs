@@ -296,15 +296,23 @@ pub(super) fn stop_after_failure(features: &Features, host: &dyn Host, id: &str)
     let Some(f) = feature_of(features, id) else {
         return;
     };
-    let Some(features) = host.features() else {
+    let Some(owned) = host.features() else {
+        log::error!(
+            "feature {id}: host has no feature runtime; its scope cannot be released after the failure"
+        );
         return;
     };
+    if !std::ptr::eq(features, &*owned) {
+        log::error!(
+            "feature {id}: host features differ from the failing runtime; releasing the host's"
+        );
+    }
     let host = host.clone_host();
     let id = id.to_string();
     let spawned = std::thread::Builder::new()
         .name("feature-failed-stop".into())
         .spawn(crate::code_files::carry_test_policy(move || {
-            let _ = reconcile(&features, &*host, f, Trigger::Failure);
+            let _ = reconcile(&owned, &*host, f, Trigger::Failure);
         }));
     if let Err(e) = spawned {
         log::warn!("feature {id}: could not release its scope after the failure: {e}");

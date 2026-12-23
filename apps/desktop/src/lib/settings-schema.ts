@@ -5,7 +5,7 @@
  *     `features/<id>/settings.schema.json` fragment
  *       The settings *contract*: keys, types, defaults, labels, descriptions,
  *       and CSS-var bindings. Read by Rust (`include_str!` in config.rs, fragments
- *       through `features::settings_fragments`) and imported here statically so
+ *       through `features::settings_fragments_of`) and imported here statically so
  *       TypeScript can derive literal types for the core keys.
  *
  *   - `apps/desktop/shared/themes/<slug>/{light,dark}.json`
@@ -22,7 +22,6 @@
 import schemaFile from "@shared/settings.schema.json";
 import { detectPlatform, type Platform } from "./platform";
 import { DESKTOP_MANIFESTS } from "./features/manifests";
-import type { FeatureManifest } from "./features/types";
 
 // ---------- Typed schema (contract) ----------
 
@@ -68,7 +67,7 @@ export type SettingDef = {
 
 /** The settings each built-in feature contributes, by feature id: `features/<id>/settings.schema.json`
  *  (same entry shape as the shared file). Rust appends the same fragments in `config.rs`
- *  (`features::settings_fragments`), so both sides read one merged schema. The Features section
+ *  (`features::settings_fragments_of`), so both sides read one merged schema. The Features section
  *  renders a feature's entries under it. */
 const ALL_FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> = Object.fromEntries(
   Object.entries(
@@ -79,22 +78,12 @@ const ALL_FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> = Ob
   ).map(([path, fragment]) => [path.split("/").slice(-2)[0], fragment.settings]),
 );
 
-/** The fragments of the manifests a host sees: the desktop passes [`DESKTOP_MANIFESTS`] (which
- *  excludes `hostOnly` features), the host view passes the full list. */
-export function featureSettingsFor(
-  fragments: Readonly<Record<string, readonly SettingDef[]>>,
-  manifests: readonly Pick<FeatureManifest, "id">[] = DESKTOP_MANIFESTS,
-): Readonly<Record<string, readonly SettingDef[]>> {
-  const visible = new Set(manifests.map((m) => m.id));
-  return Object.fromEntries(Object.entries(fragments).filter(([id]) => visible.has(id)));
-}
-
 /** The settings each desktop-visible built-in feature contributes, by feature id. A `hostOnly`
  *  manifest is excluded through `DESKTOP_MANIFESTS` (the one manifest flag), so its keys never
  *  enter the desktop schema. */
-export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> = featureSettingsFor(
-  ALL_FEATURE_SETTINGS,
-  DESKTOP_MANIFESTS,
+const desktopIds = new Set(DESKTOP_MANIFESTS.map((m) => m.id));
+export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> = Object.fromEntries(
+  Object.entries(ALL_FEATURE_SETTINGS).filter(([id]) => desktopIds.has(id)),
 );
 
 /** Core entries followed by every feature's fragment. */

@@ -888,7 +888,7 @@ pub fn contain<R: Runtime>(
 /// One manifest's own switch: `features.<id>.enabled` read live from the global settings (every
 /// window shares them), the manifest default while the settings are not loaded.
 fn own_switch(host: &dyn Host, manifest: &Manifest) -> bool {
-    host.setting(crate::MAIN_WINDOW_LABEL, &manifest.enabled_key())
+    host.global_setting(&manifest.enabled_key())
         .and_then(|v| v.as_bool())
         .unwrap_or(manifest.enabled_by_default)
 }

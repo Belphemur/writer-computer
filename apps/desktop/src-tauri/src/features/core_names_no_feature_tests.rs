@@ -111,11 +111,7 @@ fn the_feature_trait_the_host_port_and_the_lifecycle_are_tauri_free() {
         "src/index/kinds.rs",
     ] {
         let raw = std::fs::read_to_string(root.join(file)).unwrap();
-        let text = if file == "src/cli/mcp.rs" {
-            production(&raw).to_string()
-        } else {
-            code(&raw)
-        };
+        let text = code(&raw);
         for bad in ["tauri::", "AppHandle", "Runtime", "Invoke<", "Wry"] {
             assert!(!text.contains(bad), "{file} names {bad}");
         }

@@ -12,8 +12,9 @@
 //!   other contributors. The owner is not checked: an owner that emits is running, and one that
 //!   is being switched off or has failed still announces the end of what it was doing (the
 //!   agent's `turn-finished` after its stop), which a contributor must hear.
-//! - The registry is [`Points`], managed app state (one per `AppHandle`, so a test app never
-//!   sees another's contributors). The owner's core is Tauri-free and is handed a `Points` clone
+//! - The registry is [`Points`], owned by [`Features`] (the composition root's runtime, managed as
+//!   `Arc<Features>` on desktop and owned directly by the headless host, so a test app never sees
+//!   another's contributors). The owner's core is Tauri-free and is handed a `Points` clone
 //!   at construction (`AgentSessions::with_spawner`); it calls [`Points::emit`].
 //! - Contributors run in id order, never in registration order. A handler must be quick or hand
 //!   its work to a thread of its own; an owner that wants a handler to finish before it goes on
@@ -80,7 +81,8 @@ struct Entry {
     handler: Box<dyn Any + Send + Sync>,
 }
 
-/// The contributions of one app. Cloning shares them. Managed by `features::install`.
+/// The contributions of one app. Cloning shares them. Owned by `Features` (the composition root's
+/// runtime).
 #[derive(Clone, Default)]
 pub struct Points(Arc<RwLock<Vec<Entry>>>);
 

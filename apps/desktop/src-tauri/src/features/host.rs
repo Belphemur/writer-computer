@@ -52,8 +52,12 @@ pub trait Host: Send + Sync + Any {
     /// The host's reported app version.
     fn app_version(&self) -> String;
     /// One setting of the window `label`, read through the settings layer (None when the window
-    /// is not open or the key is unset).
+    /// is not open or the key is unset). Feature switches are global: read them with
+    /// [`Host::global_setting`].
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue>;
+    /// One globally-scoped setting (`scope: global`, the feature kill switches), independent of
+    /// any window; None when unset.
+    fn global_setting(&self, key: &str) -> Option<ConfigValue>;
     /// The workspace root of `label`, when it has one.
     fn workspace_root(&self, label: &str) -> Option<PathBuf>;
     /// Every open window that has a workspace root, sorted by label.
@@ -132,6 +136,13 @@ impl<R: Runtime> Host for TauriHost<R> {
         settings.as_ref()?.get(key).cloned()
     }
 
+    fn global_setting(&self, key: &str) -> Option<ConfigValue> {
+        let state = self.app.try_state::<AppState>()?;
+        let window = state.get(crate::MAIN_WINDOW_LABEL)?;
+        let settings = window.settings.read();
+        settings.as_ref()?.get_global_or_default(key).cloned()
+    }
+
     fn workspace_root(&self, label: &str) -> Option<PathBuf> {
         let state = self.app.try_state::<AppState>()?;
         let window = state.get(label)?;
@@ -193,6 +204,7 @@ pub(crate) mod fake_host {
         data_dir: Mutex<Option<PathBuf>>,
         version: String,
         settings: Mutex<HashMap<(String, String), ConfigValue>>,
+        globals: Mutex<HashMap<String, ConfigValue>>,
         windows: Mutex<BTreeMap<String, PathBuf>>,
         events: Mutex<Vec<(Option<String>, String, serde_json::Value)>>,
     }
@@ -212,6 +224,7 @@ pub(crate) mod fake_host {
                     data_dir: Mutex::new(None),
                     version: "0.0.0-test".into(),
                     settings: Mutex::new(HashMap::new()),
+                    globals: Mutex::new(HashMap::new()),
                     windows: Mutex::new(BTreeMap::new()),
                     events: Mutex::new(Vec::new()),
                 }),
@@ -228,6 +241,10 @@ pub(crate) mod fake_host {
                 .settings
                 .lock()
                 .insert((label.to_string(), key.to_string()), value);
+        }
+
+        pub fn set_global(&self, key: &str, value: ConfigValue) {
+            self.inner.globals.lock().insert(key.to_string(), value);
         }
 
         pub fn set_window(&self, label: &str, root: PathBuf) {
@@ -258,6 +275,10 @@ pub(crate) mod fake_host {
                 .lock()
                 .get(&(label.to_string(), key.to_string()))
                 .cloned()
+        }
+
+        fn global_setting(&self, key: &str) -> Option<ConfigValue> {
+            self.inner.globals.lock().get(key).cloned()
         }
 
         fn workspace_root(&self, label: &str) -> Option<PathBuf> {

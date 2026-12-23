@@ -654,3 +654,100 @@ fn a_bridged_feature_start_fails_closed_on_a_test_host() {
     assert!(err.contains("needs a Tauri host"), "{err}");
     BRIDGED.on_exit(&host);
 }
+
+/// The feature switches are global settings, read without any window: a headless host has no
+/// `main` window, and a `TestHost` with no window still honours a global switch.
+#[test]
+fn a_global_switch_is_read_without_a_window_on_a_test_host() {
+    struct Switched;
+    impl Feature for Switched {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"switched","name":"Switched"}"#
+        }
+    }
+    static SWITCHED: Switched = Switched;
+    let features = Arc::new(Features::new(Boot::none(), vec![&SWITCHED]));
+    let host = TestHost::new(Arc::clone(&features));
+    let m = SWITCHED.manifest().unwrap();
+    assert!(super::switch_of(&features, &host, &m));
+    host.set_global("features.switched.enabled", ConfigValue::Bool(false));
+    assert!(!super::switch_of(&features, &host, &m));
+}
+
+/// Points driven on a Tauri-free `TestHost`: a feature extends a point and another provides an
+/// answer; `emit`/`ask` reach them while they are live and stop once the feature stops.
+#[test]
+fn points_extend_provide_and_retract_run_on_a_test_host() {
+    static POINT: Point<&'static str> = Point::new("host-owner.said", "host-owner");
+    static PROVIDER: Provider<(), &'static str> = Provider::new("host-owner.answer", "host-owner");
+    static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    struct Extender;
+    impl Feature for Extender {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"host-extender","name":"Extender"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            points::extend(host, &POINT, "host-extender", |s| {
+                HEARD.lock().push((*s).to_string())
+            });
+            Ok(())
+        }
+    }
+    struct Answerer;
+    impl Feature for Answerer {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"host-answerer","name":"Answerer"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            points::provide(host, &PROVIDER, "host-answerer", |_| Some("answered"));
+            Ok(())
+        }
+    }
+    static EXTENDER: Extender = Extender;
+    static ANSWERER: Answerer = Answerer;
+    let features = Arc::new(Features::new(Boot::none(), vec![&EXTENDER, &ANSWERER]));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings, HostKind::Desktop);
+    let points = host.points().unwrap();
+    points.emit(&POINT, &"hi");
+    assert_eq!(*HEARD.lock(), ["hi"]);
+    assert_eq!(points.ask(&PROVIDER, &()), Some("answered"));
+    lifecycle::stop_feature(&features, &host, "host-extender", true);
+    assert!(!points.extended_by(POINT.id, "host-extender"));
+    points.emit(&POINT, &"late");
+    assert_eq!(*HEARD.lock(), ["hi"]);
+    lifecycle::stop_feature(&features, &host, "host-answerer", true);
+    assert_eq!(points.ask(&PROVIDER, &()), None);
+}
+
+/// A feature that fails on a `TestHost` always runs the failure cleanup (its scope released and
+/// its point contributions retracted), through the passed runtime.
+#[test]
+fn a_failing_feature_on_a_test_host_runs_its_cleanup() {
+    static POINT: Point<()> = Point::new("fail-owner.said", "fail-owner");
+    struct Failing;
+    impl Feature for Failing {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"failing","name":"Failing"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            points::extend(host, &POINT, "failing", |_| {});
+            Ok(())
+        }
+    }
+    static FAILING: Failing = Failing;
+    let features = Arc::new(Features::new(Boot::none(), vec![&FAILING]));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings, HostKind::Desktop);
+    assert!(is_live_host(&host, "failing"));
+    assert!(features.points.extended_by(POINT.id, "failing"));
+    super::fail_with(&features, &host, "failing", "test", false);
+    wait_for("the failed feature is released", || {
+        !lifecycle::is_started(&features, "failing")
+    });
+    assert!(!features.points.extended_by(POINT.id, "failing"));
+}
