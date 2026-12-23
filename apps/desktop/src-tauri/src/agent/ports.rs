@@ -255,10 +255,8 @@ fn write_session_fields(
     device: Option<&str>,
     writes: &DesktopWrites,
 ) -> bool {
-    if let Some(owner) = meta.owner.as_deref() {
-        if Some(owner) != device {
-            return false;
-        }
+    if chat_store::owner_allows(meta, device).is_err() {
+        return false;
     }
     let mut next = text.to_string();
     if meta.session_id.as_deref() != Some(session_id) {

@@ -30,13 +30,18 @@ fn store_err(e: ChatStoreError) -> AppError {
         ChatStoreError::Invalid(m) => AppError::InvalidPath(m),
         ChatStoreError::NotFound(m) => AppError::NotFound(m),
         ChatStoreError::Io(m) => AppError::Io(m),
-        ChatStoreError::OwnershipChanged { .. } => AppError::Refused(CHAT_OWNERSHIP_REFUSED.into()),
+        ChatStoreError::OwnershipChanged { .. } => {
+            AppError::Refused(chat_ownership_refused().to_string())
+        }
     }
 }
 
 /// The stable refusal the pane recognizes when the note on disk is owned by another device
-/// (spec 3.1: a note whose owner is another device is read-only on this device).
-pub const CHAT_OWNERSHIP_REFUSED: &str = "the chat was handed off to another owner";
+/// (spec 3.1: a note whose owner is another device is read-only on this device). One shared
+/// source: `shared/agent-chat-errors.json`.
+pub fn chat_ownership_refused() -> &'static str {
+    chat_store::ownership_refused_message()
+}
 
 /// This device's id read from the app data folder (never created here).
 fn device_id<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
@@ -62,16 +67,18 @@ fn claim_on_open(root: &Path, chat_id: &str, device: Option<&str>, on_write: cha
 /// Refuse a write/action when the note on disk is owned by another device, even if the caller
 /// passed that device's owner keys back from its load (spec 3.1). A missing note is left to the
 /// store (a save creates it).
-fn check_note_owner(root: &Path, chat_id: &str, device: Option<&str>) -> Result<(), AppError> {
+pub(crate) fn check_note_owner(
+    root: &Path,
+    chat_id: &str,
+    device: Option<&str>,
+) -> Result<(), AppError> {
     let meta = match chat_store::load(root, chat_id) {
         Ok((_, markdown)) => chat_store::meta_from_text(&markdown).map_err(store_err)?,
         Err(ChatStoreError::NotFound(_)) => return Ok(()),
         Err(e) => return Err(store_err(e)),
     };
-    if let Some(owner) = meta.and_then(|m| m.owner) {
-        if Some(owner.as_str()) != device {
-            return Err(AppError::Refused(CHAT_OWNERSHIP_REFUSED.into()));
-        }
+    if let Some(meta) = meta {
+        chat_store::owner_allows(&meta, device).map_err(store_err)?;
     }
     Ok(())
 }
@@ -447,6 +454,8 @@ pub async fn agent_auto_title<R: Runtime>(
     let label = webview.label().to_string();
     let own = WindowWrites::new(&app, &webview);
     blocking(move || {
+        let device = device_id(&app);
+        check_note_owner(&root, &chat_id, device.as_deref())?;
         let sessions = super::super::sessions(&app)?;
         let Some(session) = sessions.get(&label, &chat_id).ok() else {
             log::debug!(target: "agent", "agent: no title call (no live session)");
@@ -471,6 +480,7 @@ pub async fn agent_auto_title<R: Runtime>(
             &*asker,
             &root,
             &chat_id,
+            device.as_deref(),
             title_model.as_deref(),
             title::TitleRequest::Auto {
                 chat_model: chat_model.as_deref(),
@@ -526,6 +536,8 @@ pub async fn agent_regenerate_title<R: Runtime>(
     let label = webview.label().to_string();
     let own = WindowWrites::new(&app, &webview);
     blocking(move || {
+        let device = device_id(&app);
+        check_note_owner(&root, &chat_id, device.as_deref())?;
         let sessions = super::super::sessions(&app)?;
         let (summary, markdown) = chat_store::load(&root, &chat_id).map_err(store_err)?;
         let cwd = sessions
@@ -561,6 +573,7 @@ pub async fn agent_regenerate_title<R: Runtime>(
             &*asker,
             &root,
             &chat_id,
+            device.as_deref(),
             title_model.as_deref(),
             title::TitleRequest::Regenerate {
                 hint: hint.as_deref(),
@@ -1186,6 +1199,53 @@ mod tests {
         let (meta, _) = chat_store::parse_note(&chat_store::load(&root, ID).unwrap().1).unwrap();
         assert_eq!(meta.title, "Stolen title");
         assert_eq!(meta.owner.as_deref(), Some("dev-a"));
+    }
+
+    #[test]
+    fn a_non_owner_device_cannot_start_a_session_or_rewrite_a_note() {
+        let (_dir, root) = vault_with_chat();
+        chat_store::claim_if_unowned(&root, ID, "dev-a", 1000, &chat_store::Quiet).unwrap();
+        let before = chat_store::load(&root, ID).unwrap().1;
+        let before_path = chat_store::find(&root, ID).unwrap().unwrap();
+
+        let err = check_note_owner(&root, ID, Some("dev-b")).unwrap_err();
+        assert!(
+            matches!(&err, AppError::Refused(m) if m == chat_ownership_refused()),
+            "{err:?}"
+        );
+        assert_eq!(chat_store::load(&root, ID).unwrap().1, before);
+        assert_eq!(chat_store::find(&root, ID).unwrap().unwrap(), before_path);
+
+        // the starter refuses the same way, the owner and a legacy note pass
+        assert!(matches!(
+            check_note_owner(&root, ID, Some("dev-b")),
+            Err(AppError::Refused(_))
+        ));
+        assert!(check_note_owner(&root, ID, Some("dev-a")).is_ok());
+        let (_dir2, legacy) = vault_with_chat();
+        assert!(check_note_owner(&legacy, ID, Some("dev-b")).is_ok());
+        assert!(check_note_owner(&legacy, ID, None).is_ok());
+    }
+
+    #[test]
+    fn the_ownership_refusal_reads_the_one_shared_string() {
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../shared/agent-chat-errors.json"))
+                .unwrap();
+        let expected = &shared["ownershipRefused"];
+        assert_eq!(
+            chat_ownership_refused().to_string(),
+            expected.as_str().unwrap()
+        );
+        let refused =
+            serde_json::to_value(AppError::Refused(chat_ownership_refused().to_string())).unwrap();
+        assert_eq!(&refused, expected);
+        let mapped = serde_json::to_value(store_err(ChatStoreError::OwnershipChanged {
+            owner: Some("dev-a".into()),
+            epoch: Some(1),
+        }))
+        .unwrap();
+        assert_eq!(&mapped, expected);
     }
 
     #[test]

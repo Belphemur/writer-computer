@@ -237,6 +237,13 @@ pub async fn agent_start<R: Runtime>(
     let inject_agents_md = inject_setting(&app, &label);
     let sink = sink_for(&app, &label);
     blocking(move || {
+        // spec 3.1: a note owned by another device is read-only here, so no session starts
+        let device = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| crate::device::existing_id(&dir));
+        super::chats::check_note_owner(&root, &request.chat_id, device.as_deref())?;
         let (user_skills, denied_skills) =
             user_skills(&app, &root, project.as_deref(), backend_id.as_deref());
         // a project's sources resolve through the window's index, as the preview does

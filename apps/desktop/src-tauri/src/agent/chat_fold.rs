@@ -799,11 +799,12 @@ fn title_source_is_none(meta: &NoteMeta) -> bool {
 }
 
 fn link_of_path(path: &str) -> String {
-    let trimmed = if path.len() >= 3 && path[path.len() - 3..].eq_ignore_ascii_case(".md") {
-        &path[..path.len() - 3]
-    } else {
-        path
-    };
+    let trimmed =
+        if path.len() >= 3 && path.as_bytes()[path.len() - 3..].eq_ignore_ascii_case(b".md") {
+            &path[..path.len() - 3]
+        } else {
+            path
+        };
     format!("[[{trimmed}]]")
 }
 

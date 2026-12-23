@@ -1,3 +1,4 @@
+import chatErrors from "@shared/agent-chat-errors.json";
 import { reportedMatches } from "@features/agent/web/lib/model-label";
 import { RELOAD_NOT_STARTED_TEXT, reloadNoticeFor } from "@features/agent/web/lib/session-reload";
 import { parseWriterCommand } from "@features/agent/web/lib/writer-commands";
@@ -719,8 +720,9 @@ function settleUnsent(chatId: ChatId, messageId: string) {
 const OPEN_SOURCE = "agent-open";
 const shortId = (id: string) => id.slice(0, 8);
 
-/** The refusal Rust answers when the note on disk is owned by another device (spec 3.1). */
-export const CHAT_OWNERSHIP_REFUSED = "the chat was handed off to another owner";
+/** The refusal Rust answers when the note on disk is owned by another device (spec 3.1). One
+ *  shared source: `shared/agent-chat-errors.json`. */
+export const CHAT_OWNERSHIP_REFUSED = chatErrors.ownershipRefused;
 
 /** Stop found nothing to stop at the backend: "Stopping…" ends at once. A turn that got no event
  *  from the backend was never taken (the optimistic one of a send that was lost): it shows as not

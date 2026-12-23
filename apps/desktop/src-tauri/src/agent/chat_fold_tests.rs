@@ -378,3 +378,35 @@ fn parse_note_round_trips_a_golden_handoff_note() {
     });
     assert_eq!(again, md);
 }
+
+#[test]
+fn context_line_handles_paths_ending_in_a_multibyte_character() {
+    assert_eq!(link_of_path("Notes/🎉"), "[[Notes/🎉]]");
+    assert_eq!(link_of_path("Notes/plan.md"), "[[Notes/plan]]");
+    assert_eq!(link_of_path("Notes/PLAN.MD"), "[[Notes/PLAN]]");
+    let refs = vec![
+        ContextRef::Note {
+            path: "Notes/🎉".into(),
+        },
+        ContextRef::ActiveNote {
+            path: "Notes/🎉".into(),
+            inline: false,
+        },
+        ContextRef::Selection {
+            path: "Notes/🎉".into(),
+            text: "selected".into(),
+            from_line: 1,
+            to_line: 2,
+        },
+        ContextRef::Note {
+            path: "Notes/plan.md".into(),
+        },
+    ];
+    assert_eq!(
+        context_line(&refs),
+        "[[Notes/🎉]], [[Notes/🎉]], selection of [[Notes/🎉]] (lines 1-2), [[Notes/plan]]"
+    );
+    // a 4-byte character ending a 1-byte-shorter-than-3 path is still safe
+    assert_eq!(link_of_path("🎉"), "[[🎉]]");
+    assert_eq!(link_of_path("a"), "[[a]]");
+}

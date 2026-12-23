@@ -658,3 +658,106 @@ fn a_handoff_comment_is_never_message_text_even_mid_body() {
     );
     assert_eq!(body.turns[0].text, "After the comment.");
 }
+
+fn meta_with_owner(owner: Option<&str>, epoch: Option<u32>) -> ChatMeta {
+    let mut text = format!("---\nwriter-chat-id: {ID}\n---\n");
+    if let Some(owner) = owner {
+        text = set(&text, K_OWNER, &json!(owner)).unwrap();
+    }
+    if let Some(epoch) = epoch {
+        text = set(&text, K_OWNER_EPOCH, &json!(epoch)).unwrap();
+    }
+    meta_from_text(&text).unwrap().unwrap()
+}
+
+#[test]
+fn owner_allows_legacy_matches_matching_owner_and_refuses_other_or_half_owned() {
+    let legacy = meta_with_owner(None, None);
+    assert!(owner_allows(&legacy, None).is_ok());
+    assert!(owner_allows(&legacy, Some("dev-a")).is_ok());
+
+    let owned = meta_with_owner(Some("dev-a"), Some(1));
+    assert!(owner_allows(&owned, Some("dev-a")).is_ok());
+    let err = owner_allows(&owned, Some("dev-b")).unwrap_err();
+    assert!(matches!(
+        err,
+        ChatStoreError::OwnershipChanged {
+            owner: Some(_),
+            epoch: Some(1)
+        }
+    ));
+    assert!(matches!(
+        owner_allows(&owned, None),
+        Err(ChatStoreError::OwnershipChanged { .. })
+    ));
+
+    for half in [
+        meta_with_owner(Some("dev-a"), None),
+        meta_with_owner(None, Some(1)),
+    ] {
+        assert!(matches!(
+            owner_allows(&half, Some("dev-a")),
+            Err(ChatStoreError::OwnershipChanged { .. })
+        ));
+        assert!(matches!(
+            owner_allows(&half, None),
+            Err(ChatStoreError::OwnershipChanged { .. })
+        ));
+    }
+}
+
+fn strip_owner_keys(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in [K_OWNER, K_OWNER_EPOCH, K_OWNER_AT] {
+        match patch::remove_property(&out, key) {
+            Ok(t) => out = t,
+            Err(PatchError::NotFound(_)) => {}
+            Err(e) => panic!("strip {key}: {e:?}"),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_legacy_disk_refuses_a_stale_owned_expectation_and_a_legacy_writer_still_saves() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let claimed = load(&root, ID).unwrap().1;
+    let path = find(&root, ID).unwrap().unwrap();
+    // the owner keys vanish from the disk (a sync revert to a pre-claim copy)
+    let reverted = strip_owner_keys(&claimed);
+    assert!(meta_from_text(&reverted).unwrap().unwrap().owner.is_none());
+    std::fs::write(&path, &reverted).unwrap();
+
+    let incoming = reverted.replace("Plan the Q4 review", "Stale save");
+    let stale = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let err = save_with(&root, ID, &incoming, None, &stale, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        load(&root, ID).unwrap().1,
+        reverted,
+        "stale save wrote nothing"
+    );
+
+    // delete through a stale owned expectation refuses too and leaves the note
+    let err = action_with(&root, ID, ChatAction::Delete, None, true, &stale, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        load(&root, ID).unwrap().1,
+        reverted,
+        "stale delete wrote nothing"
+    );
+
+    // a writer that loaded the legacy state (no expectation) saves and leaves it legacy
+    let ok = save_with(&root, ID, &incoming, None, &ExpectedWriter::none(), &Quiet).unwrap();
+    assert_eq!(ok.title, "Stale save");
+    let after = load(&root, ID).unwrap().1;
+    assert_eq!(owner_of(&after), (None, None, None));
+}

@@ -164,6 +164,24 @@ impl From<PatchError> for ChatStoreError {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatErrorsFile {
+    ownership_refused: String,
+}
+
+/// The stable refusal text the pane matches when a note on disk is owned by another device
+/// (spec 3.1). One shared source: `shared/agent-chat-errors.json`.
+pub fn ownership_refused_message() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let file: ChatErrorsFile =
+            serde_json::from_str(include_str!("../../../shared/agent-chat-errors.json"))
+                .expect("shared/agent-chat-errors.json is valid");
+        file.ownership_refused
+    })
+}
+
 type Result<T> = std::result::Result<T, ChatStoreError>;
 
 // ---------------------------------------------------------------------------------------------
@@ -209,6 +227,20 @@ pub struct ChatMeta {
     pub owner_epoch: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_at: Option<i64>,
+}
+
+/// Whether `device` may write a note with `meta` (spec 3.1): a legacy note (no owner) is writable
+/// by any device; an owned note only by its owner. The one device-owner rule every write entry
+/// point calls.
+pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
+    if meta.owner.is_some() != meta.owner_epoch.is_some() {
+        return Err(ownership_changed(meta));
+    }
+    match meta.owner.as_deref() {
+        None => Ok(()),
+        Some(owner) if device == Some(owner) => Ok(()),
+        Some(_) => Err(ownership_changed(meta)),
+    }
 }
 
 impl ChatMeta {
@@ -1660,28 +1692,30 @@ fn ownership_changed(meta: &ChatMeta) -> ChatStoreError {
     }
 }
 
-/// The fence of a regular write: refuse when the disk's owner differs from the expectation or the
-/// disk's epoch differs. A legacy disk (no owner keys) is writable by any expectation; a disk
-/// carrying only one of the two ownership keys is malformed and refused.
+/// The fence of a regular write: the expectation is what the writer loaded. An owned disk must
+/// match its owner and epoch exactly; a legacy disk (no owner keys) is only writable by a writer
+/// that loaded the legacy state (no expectation), never by a stale owned one. A disk carrying
+/// only one of the two ownership keys is malformed and refused.
 fn check_writer(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
     if disk.owner.is_some() != disk.owner_epoch.is_some() {
         return Err(ownership_changed(disk));
     }
-    if let Some(owner) = &disk.owner {
-        if expected.owner.as_deref() != Some(owner.as_str()) {
-            return Err(ownership_changed(disk));
-        }
+    if disk.owner.is_none() {
+        return if expected.owner.is_none() && expected.epoch.is_none() {
+            Ok(())
+        } else {
+            Err(ownership_changed(disk))
+        };
     }
-    if let Some(epoch) = disk.owner_epoch {
-        if expected.epoch != Some(epoch) {
-            return Err(ownership_changed(disk));
-        }
+    if disk.owner != expected.owner || disk.owner_epoch != expected.epoch {
+        return Err(ownership_changed(disk));
     }
     Ok(())
 }
 
 /// The strict fence of ownership changes (`handoff`): the expected pair must be complete (a
-/// legacy note has no owner to hand off from) and both values must match exactly.
+/// legacy note has no owner to hand off from) and both values must match exactly (so a legacy
+/// disk, whose owner pair is absent, never matches).
 fn check_exact(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
     if expected.owner.is_none() || expected.epoch.is_none() {
         return Err(ChatStoreError::Invalid(

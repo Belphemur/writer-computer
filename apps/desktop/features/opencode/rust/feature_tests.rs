@@ -802,6 +802,7 @@ fn title_a_saved_chat(
         &root,
         TITLE_CHAT,
         None,
+        None,
         match action {
             ChatAction::RegenerateTitle => TitleRequest::Regenerate { hint: None },
             _ => TitleRequest::Auto {

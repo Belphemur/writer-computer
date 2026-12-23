@@ -247,16 +247,20 @@ pub fn title_chat(
     asker: &dyn TitleAsker,
     root: &Path,
     chat_id: &str,
+    device: Option<&str>,
     setting: Option<&str>,
     request: TitleRequest,
     on_write: chat_store::OnWrite,
 ) -> Result<ChatSummary, TitleError> {
     let (_, markdown) = chat_store::load(root, chat_id).map_err(TitleError::Store)?;
+    let note_meta = chat_store::meta_from_text(&markdown).ok().flatten();
+    if let Some(meta) = &note_meta {
+        chat_store::owner_allows(meta, device).map_err(TitleError::Store)?;
+    }
     let messages = messages_from_note(&markdown);
     if !messages.iter().any(|m| m.role == TitleRole::Assistant) {
         return Err(TitleError::NoReply);
     }
-    let note_meta = chat_store::meta_from_text(&markdown).ok().flatten();
     let expected = note_meta.as_ref().map_or_else(
         chat_store::ExpectedWriter::none,
         chat_store::ExpectedWriter::from_meta,
@@ -1133,6 +1137,7 @@ esac
             root,
             CHAT,
             None,
+            None,
             TitleRequest::Regenerate { hint },
             &crate::agent::chat_store::Quiet,
         )
@@ -1188,6 +1193,7 @@ esac
             &root,
             CHAT,
             None,
+            None,
             TitleRequest::Auto { chat_model: None },
             &crate::agent::chat_store::Quiet,
         )
@@ -1210,10 +1216,79 @@ esac
             &root,
             "aaaaaaaa-0000-4000-8000-000000000009",
             None,
+            None,
             TitleRequest::Regenerate { hint: None },
             &crate::agent::chat_store::Quiet,
         );
         assert!(matches!(r, Err(TitleError::Store(_))));
         assert_eq!(log(&f, "argv.log"), "");
+    }
+
+    #[test]
+    fn only_the_owner_device_may_title_an_owned_note() {
+        let f = fake("ok");
+        let (_d, root) = vault_with(&basic_note());
+        chat_store::claim_if_unowned(&root, CHAT, "dev-a", 1000, &chat_store::Quiet).unwrap();
+        let before_path = chat_store::find(&root, CHAT).unwrap().unwrap();
+        let before = chat_store::load(&root, CHAT).unwrap().1;
+
+        for device in [Some("dev-b"), None] {
+            let err = title_chat(
+                &target(&f, &root),
+                &root,
+                CHAT,
+                device,
+                None,
+                TitleRequest::Regenerate { hint: None },
+                &chat_store::Quiet,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TitleError::Store(chat_store::ChatStoreError::OwnershipChanged { .. })
+                ),
+                "{device:?}: {err:?}"
+            );
+            assert_eq!(
+                chat_store::load(&root, CHAT).unwrap().1,
+                before,
+                "{device:?}: bytes unchanged"
+            );
+            assert_eq!(
+                chat_store::find(&root, CHAT).unwrap().unwrap(),
+                before_path,
+                "{device:?}: file name unchanged"
+            );
+            assert_eq!(log(&f, "argv.log"), "", "{device:?}: no title call ran");
+        }
+
+        // the owner device succeeds
+        let s = title_chat(
+            &target(&f, &root),
+            &root,
+            CHAT,
+            Some("dev-a"),
+            None,
+            TitleRequest::Regenerate { hint: None },
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(s.title, "Planning the Q4 review");
+
+        // an unowned (legacy) note still succeeds for any device
+        let f = fake("ok");
+        let (_d2, unowned) = vault_with(&basic_note());
+        let s = title_chat(
+            &target(&f, &unowned),
+            &unowned,
+            CHAT,
+            Some("dev-b"),
+            None,
+            TitleRequest::Regenerate { hint: None },
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(s.title, "Planning the Q4 review");
     }
 }

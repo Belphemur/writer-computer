@@ -1,0 +1,40 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Check the emoji path.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906726123,
+    "updatedAt": 1794906726123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": "Check the emoji path."
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u1",
+      "at": 1794906725123,
+      "text": "Check the emoji path.",
+      "context": "[[Notes/🎉]], [[Notes/🎉]], selection of [[Notes/🎉]] (lines 1-2), [[Notes/plan]]",
+      "selections": [
+        {
+          "path": "Notes/🎉",
+          "from": 1,
+          "to": 2,
+          "text": "selected"
+        }
+      ],
+      "unsent": true
+    }
+  ]
+}
