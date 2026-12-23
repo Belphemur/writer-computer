@@ -153,7 +153,61 @@ fn serve_host_refuses_a_data_dir_where_it_cannot_store_its_identity() {
     let (data, _vault, root) = host_dirs();
     std::fs::create_dir_all(data.path().join(crate::device::ID_FILE)).unwrap();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    assert!(ServeHost::new(data.path().to_path_buf(), root, settings).is_err());
+    let err = ServeHost::new(data.path().to_path_buf(), root, settings)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("host identity could not be stored"), "{err}");
+    assert!(err.contains("device-id:"), "the cause is kept: {err}");
+    assert!(!err.contains("(other)"), "{err}");
+    assert!(
+        err.to_ascii_lowercase().contains("directory"),
+        "the OS cause is kept: {err}"
+    );
+    assert!(
+        !err.contains(data.path().to_string_lossy().as_ref()),
+        "no path in the error: {err}"
+    );
+}
+
+#[test]
+fn prepare_data_dir_refuses_non_plain_control_and_logs_children() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = root.path().join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let vault = vault.canonicalize().unwrap();
+    for child in ["control", "logs"] {
+        let data = root.path().join(format!("data-{child}"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(child), b"x").unwrap();
+        let err = crate::serve::cli::prepare_data_dir(&vault, &data).unwrap_err();
+        assert!(err.contains("not a plain directory"), "{child}: {err}");
+        assert!(
+            !err.contains(data.to_string_lossy().as_ref()),
+            "{child}: no path in the error: {err}"
+        );
+        assert_eq!(std::fs::read(data.join(child)).unwrap(), b"x");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        for child in ["control", "logs"] {
+            let data = root.path().join(format!("link-{child}"));
+            let outside = root.path().join(format!("outside-{child}"));
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(&outside, data.join(child)).unwrap();
+            let err = crate::serve::cli::prepare_data_dir(&vault, &data).unwrap_err();
+            assert!(err.contains("not a plain directory"), "{child}: {err}");
+            assert!(
+                !err.contains(data.to_string_lossy().as_ref()),
+                "{child}: no path in the error: {err}"
+            );
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+            let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "{child}: the target was not chmodded");
+        }
+    }
 }
 
 #[test]

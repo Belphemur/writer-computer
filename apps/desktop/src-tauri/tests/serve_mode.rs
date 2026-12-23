@@ -477,7 +477,42 @@ fn writer_serve_refuses_to_start_when_the_host_identity_cannot_be_stored() {
         !stderr.contains(&data_str),
         "no path in the error line: {stderr}"
     );
+    assert!(stderr.contains("device-id:"), "the cause is kept: {stderr}");
+    assert!(!stderr.contains("(other)"), "{stderr}");
+    assert!(
+        stderr.to_ascii_lowercase().contains("directory"),
+        "the OS cause is kept (not just the kind): {stderr}"
+    );
     assert!(fx.home_entries().is_empty());
+}
+
+#[test]
+fn writer_serve_refuses_a_data_dir_with_a_symlinked_child() {
+    for child in ["control", "logs"] {
+        let fx = fixture();
+        let data_str = fx.data.to_string_lossy().into_owned();
+        let vault_str = fx.vault.to_string_lossy().into_owned();
+        let outside = fx.root.path().join(format!("outside-{child}"));
+        std::fs::create_dir_all(&fx.data).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside, fx.data.join(child)).unwrap();
+        let out = fx.run(&["serve", "--vault", &vault_str, "--data-dir", &data_str]);
+        assert_eq!(out.status.code(), Some(1), "{child}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not a plain directory"),
+            "{child}: {stderr}"
+        );
+        assert!(
+            !stderr.contains(&data_str),
+            "{child}: no path in the error: {stderr}"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "{child}: the symlink target was not chmodded");
+        assert!(fx.home_entries().is_empty());
+    }
 }
 
 #[test]

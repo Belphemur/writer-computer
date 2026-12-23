@@ -486,20 +486,19 @@ fn install(dir: Option<&Path>, prefix: &str, panic_hook: bool) -> Option<PathBuf
         return None;
     };
     let mut warnings: Vec<String> = Vec::new();
-    let prepared = std::fs::create_dir_all(&dir).map(|_| {
-        if explicit {
-            if let Err(e) = crate::plugins::make_private_dir(&dir) {
-                warnings.push(format!(
-                    "the host log directory could not be restricted to its owner ({})",
-                    e.kind()
-                ));
-            }
-        }
-    });
+    let prepared = if explicit {
+        prepare_host_log_dir(&dir, &mut warnings)
+    } else {
+        std::fs::create_dir_all(&dir)
+    };
     let built = match prepared.and_then(|_| build(&dir, prefix, level)) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("logging: cannot write logs to {}: {e}", dir.display());
+            if explicit {
+                eprintln!("logging: cannot write host logs: {e}");
+            } else {
+                eprintln!("logging: cannot write logs to {}: {e}", dir.display());
+            }
             return None;
         }
     };
@@ -597,18 +596,35 @@ pub fn init_cli() {
     install(None, CLI_PREFIX, true);
 }
 
-/// The host's own log folder and files are private (SPECs/server-mode-spec.md 2.1): the folder
-/// is 0700 and its `prefix.*.log` files 0600. The directory mode is the permission boundary for
-/// a day file the rolling appender creates after the first rotation (it takes the process
-/// umask); a filesystem that refuses a chmod is returned as a warning, never ignored.
-fn harden_host_log_dir(dir: &Path, prefix: &str) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if let Err(e) = crate::plugins::make_private_dir(dir) {
+/// The host's own log folder is private (SPECs/server-mode-spec.md 2.1): a plain directory
+/// inside the data dir (never a symlink) and 0700 where the filesystem allows it; the one owner
+/// of the directory mode (the files are handled by [`harden_host_log_dir`]).
+fn prepare_host_log_dir(dir: &Path, warnings: &mut Vec<String>) -> std::io::Result<()> {
+    restrict_host_log_dir_with(dir, warnings, crate::plugins::make_private_dir)
+}
+
+fn restrict_host_log_dir_with(
+    dir: &Path,
+    warnings: &mut Vec<String>,
+    chmod: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    crate::plugins::ensure_plain_dir(dir)?;
+    if let Err(e) = chmod(dir) {
         warnings.push(format!(
             "the host log directory could not be restricted to its owner ({})",
             e.kind()
         ));
     }
+    Ok(())
+}
+
+/// The host's own `prefix.*.log` files are 0600 (`harden_host_log_dir`); the directory mode is
+/// the permission boundary for a day file the rolling appender creates after the first rotation
+/// (it takes the process umask), and a filesystem that refuses a chmod is returned as a warning,
+/// never ignored. Only matching regular files are touched: a symlink or a non-file entry is
+/// skipped, never followed.
+fn harden_host_log_dir(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
     let prefix = format!("{prefix}.");
     let Ok(entries) = std::fs::read_dir(dir) else {
         return warnings;
@@ -616,13 +632,20 @@ fn harden_host_log_dir(dir: &Path, prefix: &str) -> Vec<String> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(&prefix) && name.ends_with(".log") {
-            if let Err(e) = crate::plugins::make_private_file(&entry.path()) {
-                warnings.push(format!(
-                    "a host log file could not be restricted to its owner ({})",
-                    e.kind()
-                ));
+        if !(name.starts_with(&prefix) && name.ends_with(".log")) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {
+                if let Err(e) = crate::plugins::make_private_file(&path) {
+                    warnings.push(format!(
+                        "a host log file could not be restricted to its owner ({})",
+                        e.kind()
+                    ));
+                }
             }
+            Ok(_) | Err(_) => {} // a link or a non-regular entry is not one of the host's log files
         }
     }
     warnings
@@ -833,14 +856,17 @@ mod tests {
     }
 
     #[test]
-    fn harden_host_log_dir_sets_0600_and_reports_a_refused_chmod() {
+    fn harden_host_log_dir_restricts_regular_files_and_skips_links_and_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("writer.2026-12-23.log");
         std::fs::write(&file, b"line\n").unwrap();
+        let nested = dir.path().join("writer.2026-12-22.log");
+        std::fs::create_dir_all(&nested).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let warnings = harden_host_log_dir(dir.path(), "writer");
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -849,18 +875,78 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{mode:o}");
-            // An entry whose chmod cannot run is reported, never silently skipped.
-            std::os::unix::fs::symlink(
-                dir.path().join("missing-target"),
-                dir.path().join("writer.2000-01-01.log"),
-            )
-            .unwrap();
+            // The directory mode belongs to `prepare_host_log_dir` (the one owner): harden
+            // never chmods the directory and reports no directory warning.
+            let dir_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755, "{dir_mode:o}");
+            // A symlinked day file is skipped and its target stays untouched (never followed).
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("writer.1999-01-01.log");
+            std::fs::write(&target, b"keep\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join("writer.1999-01-01.log")).unwrap();
             let warnings = harden_host_log_dir(dir.path(), "writer");
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
-            assert!(
-                warnings[0].contains("could not be restricted"),
-                "{warnings:?}"
-            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(target_mode, 0o644, "{target_mode:o}");
+        }
+    }
+
+    #[test]
+    fn prepare_host_log_dir_refuses_a_link_or_file_and_owns_the_dir_warning() {
+        let data = tempfile::tempdir().unwrap();
+        let logs = data.path().join("logs");
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.path(), &logs).unwrap();
+            let mut warnings = Vec::new();
+            assert!(prepare_host_log_dir(&logs, &mut warnings).is_err());
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+            let mode = std::fs::metadata(outside.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "the link target was not chmodded");
+            std::fs::remove_file(&logs).unwrap();
+        }
+        // A plain file where the log folder belongs is refused (never replaced/followed).
+        std::fs::write(&logs, b"x").unwrap();
+        let mut warnings = Vec::new();
+        assert!(prepare_host_log_dir(&logs, &mut warnings).is_err());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(std::fs::read(&logs).unwrap(), b"x");
+        std::fs::remove_file(&logs).unwrap();
+
+        // A real directory is made plain and restricted; a refused chmod warns exactly once and
+        // `harden_host_log_dir` adds no second directory warning for the same folder.
+        std::fs::create_dir(&logs).unwrap();
+        let mut warnings = Vec::new();
+        assert!(
+            restrict_host_log_dir_with(&logs, &mut warnings, |_| Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )))
+            .is_ok()
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("host log directory could not be restricted"),
+            "{warnings:?}"
+        );
+        assert!(harden_host_log_dir(&logs, "writer").is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut warnings = Vec::new();
+            prepare_host_log_dir(&logs, &mut warnings).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mode = std::fs::metadata(&logs).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{mode:o}");
         }
     }
 

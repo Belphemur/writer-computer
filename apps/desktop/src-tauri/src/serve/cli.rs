@@ -253,6 +253,12 @@ pub(crate) fn prepare_data_dir(vault: &Path, data_dir: &Path) -> Result<PathBuf,
     if canonical.starts_with(vault) || vault.starts_with(&canonical) {
         return Err("the data directory must be outside the vault".into());
     }
+    // The host's private child folders must be plain directories when a prepared data dir
+    // already carries them: never followed through a symlink or chmodded/written outside it.
+    for child in ["control", "logs"] {
+        crate::plugins::require_plain_dir(&canonical.join(child))
+            .map_err(|e| format!("the data directory's {child}: {e}"))?;
+    }
     Ok(canonical)
 }
 
@@ -279,7 +285,10 @@ fn serve(mut options: ServeOptions) -> ExitCode {
     // The data dir is the host's private state (SPECs/server-mode-spec.md 2.1); best effort,
     // warned once the logger is installed.
     let private = crate::plugins::make_private_dir(&options.data_dir);
-    let _ = crate::logging::init_host(&options.data_dir, crate::logging::APP_PREFIX, true);
+    if crate::logging::init_host(&options.data_dir, crate::logging::APP_PREFIX, true).is_none() {
+        eprintln!("writer serve: the host log directory could not be prepared");
+        return ExitCode::from(EXIT_FAIL);
+    }
     if let Err(e) = private {
         log::warn!(
             target: "serve",

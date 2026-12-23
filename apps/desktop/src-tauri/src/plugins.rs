@@ -266,6 +266,50 @@ pub(crate) fn make_private_file(file: &Path) -> std::io::Result<()> {
     set_private_mode(file, 0o600)
 }
 
+fn not_plain(kind: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("not a plain {kind}"),
+    )
+}
+
+/// Requires `path` to be a plain directory when it exists (never a symlink or a file); a missing
+/// entry passes. The confinement rule for the host data dir's child folders (`control`, `logs`):
+/// `symlink_metadata` does not follow a link.
+pub(crate) fn require_plain_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(not_plain("directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`require_plain_dir`] then create `path` as a plain directory when it is missing.
+pub(crate) fn ensure_plain_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(not_plain("directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => require_plain_dir(path),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `path` is an existing plain regular file (never a symlink): `Ok(false)` when absent,
+/// `Err` when it exists as anything else.
+pub(crate) fn plain_file_present(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err(not_plain("file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn write_atomic_with(
     dir: &Path,
     name: &str,

@@ -78,12 +78,8 @@ impl ServeHost {
         // machines; a container recreate or image upgrade must not rotate `<data-dir>/device-id`
         // (SPECs/server-mode-spec.md 2.1). A host that cannot persist it refuses to start rather
         // than rotate its id across restarts.
-        crate::device::identity_pinned(&data_dir).map_err(|e| {
-            AppError::Io(format!(
-                "the host identity could not be stored ({})",
-                e.kind()
-            ))
-        })?;
+        crate::device::identity_pinned(&data_dir)
+            .map_err(|e| AppError::Io(format!("the host identity could not be stored ({e})")))?;
         let state = AppState::new();
         let window = state.get_or_create(crate::serve::SERVE_LABEL);
         *window.settings.write() = Some(settings);

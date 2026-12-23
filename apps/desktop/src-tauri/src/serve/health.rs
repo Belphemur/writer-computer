@@ -44,7 +44,16 @@ pub struct HealthRecord {
 
 fn ensure_control_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = data_dir.join("control");
-    std::fs::create_dir_all(&dir)?;
+    crate::plugins::ensure_plain_dir(&dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the control directory is not a plain directory",
+            )
+        } else {
+            e
+        }
+    })?;
     // Best effort on filesystems that refuse chmod; the file itself is created 0600.
     if let Err(e) = crate::plugins::make_private_dir(&dir) {
         log::warn!(
@@ -57,13 +66,24 @@ fn ensure_control_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 fn write_record(data_dir: &Path, record: &HealthRecord) -> Result<(), String> {
-    let dir = ensure_control_dir(data_dir).map_err(|e| e.kind().to_string())?;
+    let dir = ensure_control_dir(data_dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    crate::plugins::plain_file_present(&dir.join(FILE))
+        .map_err(|_| "the health record is not a plain file".to_string())?;
     crate::plugins::write_atomic_private(&dir, FILE, &bytes, 0o600)
 }
 
 fn read_record(data_dir: &Path) -> Result<HealthRecord, String> {
+    let control = data_dir.join("control");
+    if crate::plugins::require_plain_dir(&control).is_err() {
+        return Err("the control directory is not a plain directory".into());
+    }
     let path = health_path(data_dir);
+    match crate::plugins::plain_file_present(&path) {
+        Ok(true) => {}
+        Ok(false) => return Err("no health record (is the host running?)".into()),
+        Err(_) => return Err("the health record is not a plain file".into()),
+    }
     let raw =
         std::fs::read(&path).map_err(|_| "no health record (is the host running?)".to_string())?;
     serde_json::from_slice(&raw).map_err(|_| "the health record is unreadable".to_string())
@@ -295,6 +315,59 @@ mod tests {
         assert_eq!(later.last_tick_ms, closed.last_tick_ms);
         assert!(!later.vault_open);
         assert!(check_data_dir(dir.path()).is_err());
+    }
+
+    #[test]
+    fn non_plain_control_or_health_leaf_is_refused_without_touching_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control");
+        let data_str = dir.path().to_string_lossy().into_owned();
+        // A plain file where the control folder belongs is refused.
+        std::fs::write(&control, b"keep").unwrap();
+        let err = write_record(dir.path(), &record(now_ms())).unwrap_err();
+        assert!(err.contains("not a plain directory"), "{err}");
+        assert!(!err.contains(&data_str), "no path in the error: {err}");
+        assert!(read_record(dir.path()).is_err());
+        assert_eq!(std::fs::read(&control).unwrap(), b"keep");
+        std::fs::remove_file(&control).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            // `control -> outside`: refused, the target is never chmodded or written to.
+            symlink(outside.path(), &control).unwrap();
+            let err = write_record(dir.path(), &record(now_ms())).unwrap_err();
+            assert!(err.contains("not a plain directory"), "{err}");
+            assert!(!err.contains(&data_str), "no path in the error: {err}");
+            assert!(read_record(dir.path()).is_err());
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+            let mode = std::fs::metadata(outside.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "the control target was not chmodded");
+            std::fs::remove_file(&control).unwrap();
+
+            // Plain control dir, `health.json` leaf is a symlink: refused both ways.
+            std::fs::create_dir(&control).unwrap();
+            let target = outside.path().join("target.json");
+            std::fs::write(&target, b"{}").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, control.join(FILE)).unwrap();
+            assert!(read_record(dir.path())
+                .unwrap_err()
+                .contains("not a plain file"));
+            let err = write_record(dir.path(), &record(now_ms())).unwrap_err();
+            assert!(err.contains("not a plain file"), "{err}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"{}");
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "the target was not rewritten or chmodded");
+            assert!(check_data_dir(dir.path()).is_err());
+        }
     }
 
     #[test]
