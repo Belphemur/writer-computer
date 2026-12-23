@@ -101,6 +101,49 @@ impl<R: Runtime> TauriFeature<R> for FixtureHello {
     }
 }
 
+/// A default-off host feature (not hostOnly): the lifecycle cycle test flips its switch on.
+pub const OFF_MANIFEST: &str = r#"{
+  "id": "fixture-off",
+  "name": "Fixture off",
+  "version": "0.0.0",
+  "description": "Test-only default-off feature. Never shipped.",
+  "enabledByDefault": false,
+  "host": true
+}"#;
+
+pub struct FixtureOff;
+
+impl Feature for FixtureOff {
+    fn manifest_source(&self) -> &'static str {
+        OFF_MANIFEST
+    }
+}
+
+/// A host-only feature with a settings fragment: the desktop plan and schema exclude it, the
+/// host view includes both.
+pub const HOST_ONLY_MANIFEST: &str = r#"{
+  "id": "fixture-host-only",
+  "name": "Fixture host only",
+  "version": "0.0.0",
+  "description": "Test-only host-only feature. Never shipped.",
+  "enabledByDefault": true,
+  "host": true,
+  "hostOnly": true
+}"#;
+
+pub const HOST_ONLY_SETTINGS: &str = r#"{"settings":[{"key":"fixture-host-only.mode","label":"Fixture host-only mode","description":"Test-only host-only setting.","category":"Fixture","type":"string","scope":"global","default":"off"}]}"#;
+
+pub struct FixtureHostOnly;
+
+impl Feature for FixtureHostOnly {
+    fn manifest_source(&self) -> &'static str {
+        HOST_ONLY_MANIFEST
+    }
+    fn settings_source(&self) -> Option<&'static str> {
+        Some(HOST_ONLY_SETTINGS)
+    }
+}
+
 pub fn registry() -> Vec<&'static dyn Feature> {
-    vec![&FixtureHello]
+    vec![&FixtureHello, &FixtureOff]
 }

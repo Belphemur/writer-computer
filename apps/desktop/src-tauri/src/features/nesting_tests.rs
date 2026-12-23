@@ -46,10 +46,14 @@ fn live(app: &AppHandle<MockRuntime>) -> (bool, bool) {
 fn the_plan_holds_a_child_whose_parent_or_own_switch_is_off() {
     let ids = |settings: &[(&str, bool)]| -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
-        plan(&pair(), &settings_with(dir.path(), settings))
-            .into_iter()
-            .map(id_of)
-            .collect()
+        plan(
+            &pair(),
+            &settings_with(dir.path(), settings),
+            HostKind::Desktop,
+        )
+        .into_iter()
+        .map(id_of)
+        .collect()
     };
     assert_eq!(ids(&[]), ["nest-mother", "nest-daughter"]);
     assert_eq!(

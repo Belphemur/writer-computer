@@ -92,7 +92,7 @@ pub mod runtime;
 pub mod scope;
 pub mod secrets;
 
-pub use host::{Host, TauriHost};
+pub use host::{Host, HostKind, TauriHost};
 #[allow(unused_imports)]
 pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
 #[allow(unused_imports)]
@@ -231,6 +231,23 @@ pub struct Manifest {
     /// contract test and `build.rs` hold both.
     #[serde(default)]
     pub parent: Option<String>,
+    /// The feature runs on the headless host (`writer serve`) as well as the desktop
+    /// (SPECs/server-mode-spec.md 2.2).
+    #[serde(default)]
+    pub host: bool,
+    /// Host-only (implies `host`): the desktop must not load it, list it or merge its settings
+    /// fragment even when its switch is on.
+    #[serde(default)]
+    pub host_only: bool,
+}
+
+/// `hostOnly` implies `host` (SPECs/server-mode-spec.md 2.2); a manifest that breaks the rule is
+/// refused by the registry test (and skipped by the plan at runtime).
+pub fn check_host_flags(manifest: &Manifest) -> Result<(), String> {
+    if manifest.host_only && !manifest.host {
+        return Err(format!("{}: hostOnly requires host: true", manifest.id));
+    }
+    Ok(())
 }
 
 /// A point the feature owns: `id` is `<feature id>.<point>`, `kind` is `hook` (the only kind built).
@@ -538,13 +555,24 @@ pub fn switched_on(manifest: &Manifest, all: &[Manifest], own: impl Fn(&Manifest
 /// The features `install` sets up: enabled ones (and whose parent is) with a readable manifest.
 /// A setting for an id that is not in `features` is never looked at, so a stale
 /// `features.gone.enabled` is ignored.
-pub fn plan(features: &[&'static dyn Feature], settings: &Settings) -> Vec<&'static dyn Feature> {
+pub fn plan(
+    features: &[&'static dyn Feature],
+    settings: &Settings,
+    host: HostKind,
+) -> Vec<&'static dyn Feature> {
     let all = manifests_of(features);
     features
         .iter()
         .copied()
         .filter(|f| match f.manifest() {
-            Ok(m) => switched_on(&m, &all, |m| is_enabled(settings, m)),
+            Ok(m) => {
+                if let Err(e) = check_host_flags(&m) {
+                    log::error!("feature manifest host flags are invalid, feature skipped: {e}");
+                    false
+                } else {
+                    host.runs_feature(&m) && switched_on(&m, &all, |m| is_enabled(settings, m))
+                }
+            }
             Err(e) => {
                 log::error!("feature manifest is unreadable, feature skipped: {e}");
                 false
@@ -967,7 +995,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, settings: &Settings, boot: Boot) 
         .filter(|(_, id)| wanted.contains(id))
         .collect();
     add_plugins(app, &features, &host, handlers);
-    install_roots(&host, &features, settings);
+    install_roots(&host, &features, settings, HostKind::Desktop);
 }
 
 #[cfg(test)]
@@ -996,7 +1024,7 @@ fn install_booted<R: Runtime>(
         .filter(|(_, id)| wanted.contains(id))
         .collect();
     add_plugins(app, &features, &host, handlers);
-    install_roots(&host, &features, settings);
+    install_roots(&host, &features, settings, HostKind::Desktop);
 }
 
 fn add_plugins<R: Runtime>(
@@ -1030,10 +1058,15 @@ fn add_plugins<R: Runtime>(
 /// The host-neutral install core: starts the planned features, leaves the off flags of the others
 /// in their off state, and refreshes the skill bundle. Shared by the desktop [`install`] and a
 /// headless host (no Tauri plugin registration).
-pub fn install_roots(host: &dyn Host, features: &Arc<Features>, settings: &Settings) {
+pub fn install_roots(
+    host: &dyn Host,
+    features: &Arc<Features>,
+    settings: &Settings,
+    host_kind: HostKind,
+) {
     let safe_mode = features.containment.is_safe_mode();
     if !safe_mode {
-        let planned = plan(features.all(), settings);
+        let planned = plan(features.all(), settings, host_kind);
         for (id, error) in lifecycle::start_planned(features, host, planned) {
             log::error!("feature {id} failed to start and is disabled for this session: {error}");
         }
@@ -1264,13 +1297,15 @@ fn skills_of(features: &[&'static dyn Feature]) -> Vec<&'static BundledSkill> {
 /// Settings fragments (`settings.schema.json` of each feature), for `config::settings_schema`,
 /// which appends their entries to the core file. Every registered feature counts whatever its
 /// toggle: a setting must keep its default and its place in the UI while the feature is off.
-pub fn settings_fragments() -> Vec<&'static str> {
-    settings_fragments_of(registry())
-}
-
-fn settings_fragments_of(features: &[&'static dyn Feature]) -> Vec<&'static str> {
+/// The settings fragments of `features`; the desktop view (`include_host_only` false) excludes
+/// every `hostOnly` feature's fragment from the one manifest flag (spec 2.2).
+pub fn settings_fragments_of(
+    features: &[&'static dyn Feature],
+    include_host_only: bool,
+) -> Vec<&'static str> {
     features
         .iter()
+        .filter(|f| include_host_only || !f.manifest().is_ok_and(|m| m.host_only))
         .filter_map(|f| f.settings_source())
         .collect()
 }
@@ -1571,6 +1606,84 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_skips_host_only_on_desktop_and_runs_host_features_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let list: Vec<&'static dyn Feature> = vec![
+            &fixture::FixtureHello,
+            &fixture::FixtureOff,
+            &fixture::FixtureHostOnly,
+        ];
+        let ids = |kind: HostKind, settings: &Settings| -> Vec<String> {
+            plan(&list, settings, kind).into_iter().map(id_of).collect()
+        };
+        assert_eq!(
+            ids(HostKind::Desktop, &s),
+            ["fixture-hello"],
+            "hostOnly never loads on the desktop"
+        );
+        assert_eq!(
+            ids(HostKind::Host, &s),
+            ["fixture-host-only"],
+            "the host runs only host: true features; the default-off fixture stays off"
+        );
+        let on = settings_with(
+            dir.path(),
+            &[
+                ("features.fixture-off.enabled", true),
+                ("features.fixture-host-only.enabled", true),
+            ],
+        );
+        assert_eq!(
+            ids(HostKind::Desktop, &on),
+            ["fixture-hello", "fixture-off"],
+            "hostOnly stays out of the desktop plan even with its switch on"
+        );
+        assert_eq!(
+            ids(HostKind::Host, &on),
+            ["fixture-off", "fixture-host-only"],
+            "fixture-hello has no host: true flag"
+        );
+        let shipped: Vec<String> = plan(registry(), &on, HostKind::Desktop)
+            .into_iter()
+            .map(id_of)
+            .collect();
+        for id in ["agent", "git", "skills", "python", "opencode"] {
+            assert!(shipped.contains(&id.to_string()), "{id} missing");
+        }
+        assert!(!shipped.iter().any(|id| id.starts_with("gateway")));
+    }
+
+    #[test]
+    fn host_only_implies_host_and_every_registered_manifest_follows_the_rule() {
+        let bad: Manifest =
+            serde_json::from_str(r#"{"id":"bad","name":"Bad","hostOnly":true}"#).unwrap();
+        assert!(check_host_flags(&bad)
+            .unwrap_err()
+            .contains("hostOnly requires host: true"));
+        for f in registry().iter().copied().chain(fixture::registry()) {
+            let m = f.manifest().unwrap();
+            assert_eq!(check_host_flags(&m), Ok(()), "{}: bad host flags", m.id);
+        }
+        let host_only = fixture::FixtureHostOnly.manifest().unwrap();
+        assert!(host_only.host && host_only.host_only);
+    }
+
+    #[test]
+    fn host_only_fragments_are_in_the_host_schema_and_out_of_the_desktop_view() {
+        let list: Vec<&'static dyn Feature> = vec![&fixture::FixtureHostOnly];
+        assert!(settings_fragments_of(&list, false).is_empty());
+        assert_eq!(
+            settings_fragments_of(&list, true),
+            [fixture::HOST_ONLY_SETTINGS]
+        );
+        let desktop = crate::config::schema_of(&list, false);
+        assert!(!desktop.iter().any(|d| d.key == "fixture-host-only.mode"));
+        let host = crate::config::schema_of(&list, true);
+        assert!(host.iter().any(|d| d.key == "fixture-host-only.mode"));
+    }
+
+    #[test]
     fn the_registry_lists_the_features_and_every_entry_has_a_valid_manifest() {
         let ids: Vec<String> = registry()
             .iter()
@@ -1602,22 +1715,26 @@ mod tests {
 
     #[test]
     fn fragments_are_read_from_every_registered_feature_whatever_its_toggle() {
-        let all = settings_fragments();
+        let all = settings_fragments_of(registry(), false);
         assert!(all.iter().any(|f| f.contains("\"agent.binary-path\"")));
         // the core defaults include the agent's, so a disabled feature keeps its settings
         assert!(crate::config::default_settings().contains_key("agent.pane-width"));
-        assert_eq!(settings_fragments_of(&fixture::registry()).len(), 1);
+        assert_eq!(settings_fragments_of(&fixture::registry(), false).len(), 1);
     }
 
     #[test]
     fn install_registers_enabled_features_only() {
         let dir = tempfile::tempdir().unwrap();
         let on = settings_with(dir.path(), &[]);
-        assert_eq!(plan(&fixture::registry(), &on).len(), 1, "default is on");
+        assert_eq!(
+            plan(&fixture::registry(), &on, HostKind::Desktop).len(),
+            1,
+            "default is on"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let off = settings_with(dir.path(), &[("features.fixture-hello.enabled", false)]);
-        assert!(plan(&fixture::registry(), &off).is_empty());
+        assert!(plan(&fixture::registry(), &off, HostKind::Desktop).is_empty());
     }
 
     #[test]
@@ -1630,7 +1747,7 @@ mod tests {
                 ("features.fixture-hello.enabled", true),
             ],
         );
-        assert_eq!(plan(&fixture::registry(), &s).len(), 1);
+        assert_eq!(plan(&fixture::registry(), &s, HostKind::Desktop).len(), 1);
     }
 
     #[test]
@@ -1642,7 +1759,7 @@ mod tests {
         assert!(!crate::config::default_settings().contains_key("features.mouse-buttons.enabled"));
         let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
-            plan(registry(), &reloaded).len(),
+            plan(registry(), &reloaded, HostKind::Desktop).len(),
             17,
             "the agent, bases, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, skills, spellcheck and tasks still start"
         );
@@ -1668,7 +1785,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = settings_with(dir.path(), &[]);
         let features: Vec<&'static dyn Feature> = vec![&BROKEN];
-        assert!(plan(&features, &s).is_empty());
+        assert!(plan(&features, &s, HostKind::Desktop).is_empty());
     }
 
     #[test]

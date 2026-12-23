@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn switched_off_there_is_no_state_and_no_hook() {
         let (_dir, s) = settings(Some(false));
-        assert!(plan(&agent(), &s).is_empty());
+        assert!(plan(&agent(), &s, crate::features::HostKind::Desktop).is_empty());
         let app = mock_app();
         install_features(app.handle(), agent(), &s);
         assert!(sessions_if_started(app.handle()).is_none());

@@ -16,6 +16,18 @@ export const FEATURE_MANIFESTS: readonly FeatureManifest[] = Object.values(files
   a.name.localeCompare(b.name),
 );
 
+/** The manifests a desktop build sees: `hostOnly` features never load, list or contribute settings
+ *  there even when their switch is on (SPECs/server-mode-spec.md 2.2). */
+export function desktopManifests(
+  manifests: readonly FeatureManifest[],
+): readonly FeatureManifest[] {
+  return manifests.filter((m) => !m.hostOnly);
+}
+
+/** The one desktop-visible manifest list: what the settings schema, the generated Settings pages
+ *  and Settings > Features read. */
+export const DESKTOP_MANIFESTS: readonly FeatureManifest[] = desktopManifests(FEATURE_MANIFESTS);
+
 export const enabledKey = (id: string) => `features.${id}.enabled`;
 
 /** Does the feature have a Rust half (commands, events, hooks, or commands the app registers and

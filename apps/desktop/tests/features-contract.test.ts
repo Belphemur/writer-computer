@@ -8,6 +8,12 @@ import { describe, expect, it, vi } from "vite-plus/test";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 
 import { BUILTIN_FEATURES } from "../src/lib/features/builtin";
+import {
+  DESKTOP_MANIFESTS,
+  FEATURE_MANIFESTS,
+  desktopManifests,
+} from "../src/lib/features/manifests";
+import { FEATURE_SETTINGS, SETTINGS_SCHEMA, featureSettingsFor } from "../src/lib/settings-schema";
 import type { FeatureDefinition, FeatureManifest } from "../src/lib/features/types";
 import {
   fixtureSidebarFeature,
@@ -78,5 +84,51 @@ describe("feature.json lists the ids the feature registers", () => {
       "sidebarPanels",
       "statusItems",
     ]);
+  });
+});
+
+describe("host and hostOnly manifest flags (SPECs/server-mode-spec.md 2.2)", () => {
+  const hostOnly: FeatureManifest = {
+    id: "fixture-host-only",
+    name: "Fixture host only",
+    version: "0.0.0",
+    description: "Test-only host-only feature. Never shipped.",
+    enabledByDefault: true,
+    host: true,
+    hostOnly: true,
+  };
+  const desktop: FeatureManifest = FEATURE_MANIFESTS.find((m) => m.id === "agent")!;
+
+  it("DESKTOP_MANIFESTS excludes a hostOnly manifest even when its switch is on", () => {
+    expect(desktopManifests([desktop, hostOnly]).map((m) => m.id)).toEqual(["agent"]);
+    expect(DESKTOP_MANIFESTS.some((m) => m.hostOnly)).toBe(false);
+  });
+
+  it("a hostOnly fragment generates no desktop settings key while the host view keeps it", () => {
+    const def = {
+      key: "fixture-host-only.mode",
+      label: "Mode",
+      description: "Test row.",
+      category: "Fixture",
+      type: "string",
+      scope: "global",
+      default: "off",
+    };
+    const fragments = { "fixture-host-only": [def], agent: FEATURE_SETTINGS.agent };
+    const desktopFragments = featureSettingsFor(
+      fragments as never,
+      desktopManifests([desktop, hostOnly]),
+    );
+    expect(Object.keys(desktopFragments)).toEqual(["agent"]);
+    const hostFragments = featureSettingsFor(fragments as never, [desktop, hostOnly]);
+    expect(Object.keys(hostFragments).sort()).toEqual(["agent", "fixture-host-only"]);
+    expect(SETTINGS_SCHEMA.some((d) => d.key.startsWith("fixture-host-only."))).toBe(false);
+    expect(FEATURE_SETTINGS["fixture-host-only"]).toBeUndefined();
+  });
+
+  it("leaves the real desktop settings schema unchanged (no shipped feature is hostOnly)", () => {
+    expect(FEATURE_MANIFESTS.some((m) => m.hostOnly)).toBe(false);
+    expect(DESKTOP_MANIFESTS.map((m) => m.id)).toEqual(FEATURE_MANIFESTS.map((m) => m.id));
+    expect(FEATURE_SETTINGS.agent.length).toBeGreaterThan(0);
   });
 });

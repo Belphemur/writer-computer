@@ -94,6 +94,13 @@ fn every_registered_feature_starts_and_stops_twice_and_leaves_nothing_alive() {
     for f in all {
         let id = id_of(f);
         let app = app_with(vec![f]);
+        if !is_started(app.handle(), &id) {
+            // a default-off registered feature starts once its switch is flipped on
+            write_switch(app.handle(), &id, true);
+            wait_for(&format!("{id} starts after its switch is flipped"), || {
+                is_started(app.handle(), &id)
+            });
+        }
         for round in 1..=2 {
             assert!(is_started(app.handle(), &id), "{id} round {round}: started");
             let scope = scope_of(app.handle(), &id).unwrap();
@@ -258,6 +265,12 @@ fn is_live_agrees_with_started_through_start_stop_and_failure_for_every_feature(
     for f in all {
         let id = id_of(f);
         let (app, _dir) = app_keeping(with_parents(vec![f]));
+        if !is_started(app.handle(), &id) {
+            write_switch(app.handle(), &id, true);
+            wait_for(&format!("{id} starts after its switch is flipped"), || {
+                is_started(app.handle(), &id)
+            });
+        }
         let live = |app: &tauri::App<MockRuntime>| is_live(app.handle(), &id);
         assert!(is_started(app.handle(), &id) && live(&app), "{id}: started");
         stop_feature(app.handle(), &id, true);
@@ -596,7 +609,7 @@ fn a_host_neutral_feature_starts_stops_and_hooks_on_a_test_host() {
     host.set_window("serve", PathBuf::from("/vault"));
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    install_roots(&host, &features, &settings);
+    install_roots(&host, &features, &settings, HostKind::Desktop);
     assert!(is_live_host(&host, "ping"));
     assert_eq!(*OPENED.lock(), ["serve"]);
     assert!(host

@@ -18,18 +18,25 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// Which host is composing the features (spec 2.2): the desktop app or the headless host.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKind {
     Desktop,
     Host,
 }
 
-#[allow(dead_code)]
 impl HostKind {
     /// Does this host's settings schema include the `hostOnly` feature fragments?
     pub fn include_host_only(self) -> bool {
         matches!(self, HostKind::Host)
+    }
+
+    /// May `manifest` be planned on this host (SPECs/server-mode-spec.md 2.2)? The desktop skips
+    /// a `hostOnly` feature even when its switch is on; the host runs only `host: true` features.
+    pub fn runs_feature(self, manifest: &super::Manifest) -> bool {
+        match self {
+            HostKind::Desktop => !manifest.host_only,
+            HostKind::Host => manifest.host,
+        }
     }
 }
 

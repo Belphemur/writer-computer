@@ -60,6 +60,24 @@ describe("Settings > Features", () => {
     expect(row("agent").querySelector("[role='switch']")).toBeTruthy();
   });
 
+  it("renders no row for a hostOnly manifest even with its switch on", async () => {
+    const hostOnly = {
+      id: "fixture-host-only",
+      name: "Host only fixture",
+      version: "0.0.0",
+      description: "Test-only host-only feature. Never shipped.",
+      enabledByDefault: true,
+      host: true,
+      hostOnly: true,
+    };
+    useSettingsStore.setState({
+      settings: { "features.fixture-host-only.enabled": true },
+      setSetting,
+    } as never);
+    await act(async () => root.render(<FeaturesSection manifests={[hostOnly]} />));
+    expect(container.querySelector('[data-feature="fixture-host-only"]')).toBeNull();
+  });
+
   it("writes the kill switch", async () => {
     const toggle = row("agent").querySelector<HTMLButtonElement>("[role='switch']")!;
     expect(toggle.getAttribute("aria-checked")).toBe("true");

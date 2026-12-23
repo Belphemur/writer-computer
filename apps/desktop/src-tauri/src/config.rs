@@ -220,9 +220,14 @@ pub fn remove_key_from_config(key: &str, original: &str) -> String {
     result
 }
 
-/// All settings with their defaults, derived from `settings.schema.json`.
+/// All desktop settings with their defaults, derived from `settings.schema.json`.
 pub fn default_settings() -> HashMap<String, ConfigValue> {
-    settings_schema()
+    default_settings_with(false)
+}
+
+/// [`default_settings`] for one host kind's schema: the host view includes `hostOnly` fragments.
+pub fn default_settings_with(include_host_only: bool) -> HashMap<String, ConfigValue> {
+    settings_schema_with(include_host_only)
         .into_iter()
         .map(|d| (d.key, d.default))
         .collect()
@@ -319,11 +324,23 @@ const CHAR_EM: f64 = 0.57;
 
 const SETTINGS_SCHEMA_JSON: &str = include_str!("../../shared/settings.schema.json");
 
-/// The core file followed by every feature's fragment (`features::settings_fragments`): the one
+/// The core file followed by every feature's fragment (`features::settings_fragments_of`): the one
 /// merged schema, read identically by `lib/settings-schema.ts`.
-fn load_schema() -> Vec<SettingDef> {
+fn load_schema(include_host_only: bool) -> Vec<SettingDef> {
+    schema_of(crate::features::registry(), include_host_only)
+}
+
+/// The merged schema for `features`: the core file then their fragments; the desktop view
+/// (`include_host_only` false) excludes a `hostOnly` feature's fragment (spec 2.2).
+pub(crate) fn schema_of(
+    features: &[&'static dyn crate::features::Feature],
+    include_host_only: bool,
+) -> Vec<SettingDef> {
     std::iter::once(SETTINGS_SCHEMA_JSON)
-        .chain(crate::features::settings_fragments())
+        .chain(crate::features::settings_fragments_of(
+            features,
+            include_host_only,
+        ))
         .flat_map(|raw| {
             let parsed: SettingsSchemaFile =
                 serde_json::from_str(raw).expect("settings schema is malformed");
@@ -332,8 +349,15 @@ fn load_schema() -> Vec<SettingDef> {
         .collect()
 }
 
+/// The desktop settings schema (the view `lib/settings-schema.ts` builds).
 pub fn settings_schema() -> Vec<SettingDef> {
-    load_schema()
+    load_schema(false)
+}
+
+/// The settings schema of a host kind: desktop excludes `hostOnly` fragments, the host includes
+/// them (gateway.* defaults, normalizers, enum options and bounds).
+pub fn settings_schema_with(include_host_only: bool) -> Vec<SettingDef> {
+    load_schema(include_host_only)
 }
 
 /// One boolean of the global `config` file in `global_config_dir`, read without a [`Settings`]
@@ -437,6 +461,8 @@ pub fn global_number<R: tauri::Runtime>(
 
 /// Manages the three-layer settings: defaults → global → workspace.
 pub struct Settings {
+    /// Whether this settings value's schema includes the `hostOnly` feature fragments.
+    include_host_only: bool,
     defaults: HashMap<String, ConfigValue>,
     normalizers: HashMap<String, SettingNormalization>,
     global_only: HashSet<String>,
@@ -474,8 +500,18 @@ impl WorkspaceSettingsLoader {
 
 impl Settings {
     pub fn new(global_config_dir: PathBuf) -> std::io::Result<Self> {
-        let defaults = default_settings();
-        let schema = settings_schema();
+        Self::new_with_schema(global_config_dir, crate::features::HostKind::Desktop)
+    }
+
+    /// Builds the settings for `host`'s schema view: `HostKind::Desktop` excludes `hostOnly`
+    /// fragments, `HostKind::Host` includes their defaults, normalizers, enums and bounds.
+    pub fn new_with_schema(
+        global_config_dir: PathBuf,
+        host: crate::features::HostKind,
+    ) -> std::io::Result<Self> {
+        let include_host_only = host.include_host_only();
+        let defaults = default_settings_with(include_host_only);
+        let schema = settings_schema_with(include_host_only);
         let normalizers = schema
             .iter()
             .filter_map(|definition| {
@@ -494,6 +530,7 @@ impl Settings {
         let (global_raw, global) = Self::read_global(&global_path, &defaults)?;
 
         let mut settings = Self {
+            include_host_only,
             defaults,
             normalizers,
             global_only,
@@ -640,7 +677,9 @@ impl Settings {
 
     /// The schema's `min`/`max` of a number setting.
     fn number_bounds(&self, key: &str) -> (f64, f64) {
-        let def = settings_schema().into_iter().find(|d| d.key == key);
+        let def = settings_schema_with(self.include_host_only)
+            .into_iter()
+            .find(|d| d.key == key);
         let def = def.expect("setting is in the schema");
         (def.min.unwrap_or(f64::MIN), def.max.unwrap_or(f64::MAX))
     }
@@ -943,6 +982,31 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_and_desktop_schema_views_share_the_one_builder_and_build_settings() {
+        let desktop = settings_schema_with(false);
+        let host = settings_schema_with(true);
+        assert_eq!(
+            desktop.iter().map(|d| &d.key).collect::<Vec<_>>(),
+            settings_schema().iter().map(|d| &d.key).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            host.len(),
+            desktop.len(),
+            "no shipped fragment is hostOnly yet"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let settings =
+            Settings::new_with_schema(dir.path().to_path_buf(), crate::features::HostKind::Host)
+                .unwrap();
+        assert_eq!(
+            settings.get_global_or_default("features.agent.enabled"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(default_settings_with(false), default_settings());
+        assert_eq!(default_settings_with(true).len(), default_settings().len());
+    }
 
     #[test]
     fn test_parse_simple() {

@@ -44,6 +44,11 @@ export interface FeatureManifest {
   /** The feature this one is nested under (ADR 2026-12-02): live only while the parent is, listed
    *  under it in Settings. One level deep; the Rust contract test holds the rule. */
   parent?: string;
+  /** Runs on the headless host (`writer serve`) as well as the desktop (`feature.json` `host`). */
+  host?: boolean;
+  /** Host-only (`hostOnly` implies `host`): the desktop never loads or lists it, and its settings
+   *  fragment stays out of the desktop schema and UI (SPECs/server-mode-spec.md 2.2). */
+  hostOnly?: boolean;
   /** Activation events: `onStartup`, `onWorkspaceOpen`, `onFileKind:<kind>`, ... */
   activation?: string[];
   /** Shown in Settings > Features so users see what the feature costs. */
