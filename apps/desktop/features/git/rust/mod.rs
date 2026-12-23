@@ -103,19 +103,29 @@ impl Feature for Git {
     }
 
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        crate::features::with_tauri_app!(host, app => start_in(app, host, scope), Ok(()))
+        crate::features::with_tauri_app!(start, host, "git", app => start_in(app, host, scope))
     }
 
     fn on_workspace_open(&self, host: &dyn Host, label: &str, root: &Path) {
-        crate::features::with_tauri_app!(host, app => on_open_in(app, label, root), ())
+        crate::features::with_tauri_app!(
+            "on_workspace_open",
+            host,
+            "git",
+            app => on_open_in(app, label, root)
+        )
     }
 
     fn on_workspace_close(&self, host: &dyn Host, label: &str) {
-        crate::features::with_tauri_app!(host, app => on_close_in(app, label), ())
+        crate::features::with_tauri_app!(
+            "on_workspace_close",
+            host,
+            "git",
+            app => on_close_in(app, label)
+        )
     }
 
     fn on_exit(&self, host: &dyn Host) {
-        crate::features::with_tauri_app!(host, app => on_exit_in(app), ())
+        crate::features::with_tauri_app!("on_exit", host, "git", app => on_exit_in(app))
     }
 }
 

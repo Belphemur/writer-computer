@@ -991,10 +991,9 @@ mod tests {
             desktop.iter().map(|d| &d.key).collect::<Vec<_>>(),
             settings_schema().iter().map(|d| &d.key).collect::<Vec<_>>()
         );
-        assert_eq!(
-            host.len(),
-            desktop.len(),
-            "no shipped fragment is hostOnly yet"
+        assert!(
+            desktop.iter().all(|d| host.iter().any(|h| h.key == d.key)),
+            "the desktop schema view is a subset of the host view"
         );
         let dir = tempfile::tempdir().unwrap();
         let settings =
@@ -1005,7 +1004,13 @@ mod tests {
             Some(&ConfigValue::Bool(true))
         );
         assert_eq!(default_settings_with(false), default_settings());
-        assert_eq!(default_settings_with(true).len(), default_settings().len());
+        let host_defaults = default_settings_with(true);
+        assert!(
+            default_settings()
+                .keys()
+                .all(|k| host_defaults.contains_key(k)),
+            "the host defaults are a superset of the desktop defaults"
+        );
     }
 
     #[test]

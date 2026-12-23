@@ -99,30 +99,46 @@ pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
 pub use runtime::{Boot, Containment, Features, Running};
 use scope::FeatureScope;
 
-/// Runs `body` with the host's Tauri `AppHandle<R>` (Wry in builds, MockRuntime in tests), else
-/// `fallback`. Only feature glue whose existing Tauri runtime is not yet extracted to host ports
-/// uses this bridge.
-macro_rules! with_tauri_app {
-    ($host:expr, $app:ident => $body:expr, $fallback:expr) => {{
+/// Runs `body` with the host's Tauri `AppHandle<R>` (Wry in builds, MockRuntime in tests).
+/// The temporary bridge for feature glue whose Tauri runtime is not yet extracted to the named
+/// host ports; it fails closed: a `start` without a Tauri host returns an error the lifecycle
+/// contains, and a hook logs one warning and does nothing.
+macro_rules! tauri_app_body {
+    ($host:expr, $app:ident => $body:expr) => {{
         if let Some($app) = crate::features::host::tauri_app::<tauri::Wry>($host) {
-            $body
+            Some($body)
         } else {
             #[cfg(test)]
             {
-                if let Some($app) =
-                    crate::features::host::tauri_app::<tauri::test::MockRuntime>($host)
-                {
-                    $body
-                } else {
-                    $fallback
-                }
+                crate::features::host::tauri_app::<tauri::test::MockRuntime>($host)
+                    .map(|$app| $body)
             }
             #[cfg(not(test))]
             {
-                $fallback
+                None
             }
         }
     }};
+}
+pub(crate) use tauri_app_body;
+
+macro_rules! with_tauri_app {
+    (start, $host:expr, $id:expr, $app:ident => $body:expr) => {
+        match crate::features::tauri_app_body!($host, $app => $body) {
+            Some(result) => result,
+            None => Err(format!("feature {} needs a Tauri host", $id)),
+        }
+    };
+    ($hook:literal, $host:expr, $id:expr, $app:ident => $body:expr) => {
+        match crate::features::tauri_app_body!($host, $app => $body) {
+            Some(()) => {}
+            None => log::warn!(
+                "feature {}: {} skipped, a Tauri host is required",
+                $id,
+                $hook
+            ),
+        }
+    };
 }
 pub(crate) use with_tauri_app;
 

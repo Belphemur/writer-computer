@@ -4,8 +4,10 @@
 //! One Tauri-free port keeps the feature registry, lifecycle and hook signatures independent of
 //! Tauri: `TauriHost<R>` (desktop) wraps an `AppHandle<R>`, and the headless host (`ServeHost`,
 //! later phase) implements the same methods from its data dir and settings. The named methods
-//! below are the facts feature hooks actually read; `platform` is the temporary bridge for the
-//! feature glue whose runtime assembly has not yet been extracted (see `TauriHost`).
+//! below are the facts feature hooks actually read; the temporary bridge for feature glue whose
+//! runtime assembly has not yet been extracted is [`tauri_app`], which downcasts only to
+//! `TauriHost<R>` (a non-Tauri host cannot expose a Tauri handle) and fails closed in
+//! `with_tauri_app!`.
 
 use super::points::Points;
 use super::runtime::Features;
@@ -41,9 +43,10 @@ impl HostKind {
 }
 
 /// What feature hooks may ask of the host that runs them. All methods are Tauri-free; a
-/// Tauri-free core receives this as `&dyn Host`, never an `AppHandle`.
+/// Tauri-free core receives this as `&dyn Host`, never an `AppHandle`. `Any` lets [`tauri_app`]
+/// downcast to `TauriHost<R>`; it is not a way for a host to hand out a Tauri handle.
 #[allow(dead_code)]
-pub trait Host: Send + Sync {
+pub trait Host: Send + Sync + Any {
     /// The app data folder (where the bundle, settings and caches live).
     fn app_data_dir(&self) -> Option<PathBuf>;
     /// The host's reported app version.
@@ -76,18 +79,14 @@ pub trait Host: Send + Sync {
     }
     /// A shared clone of this host (for threads and point handlers).
     fn clone_host(&self) -> Arc<dyn Host>;
-    /// The host's native platform handle, opaque to the port. `TauriHost` returns its
-    /// `AppHandle<R>`; the headless host returns `None`. Feature glue not yet extracted to the
-    /// named ports uses [`tauri_app`] to reach its existing Tauri implementation.
-    fn platform(&self) -> Option<&dyn Any> {
-        None
-    }
 }
 
 /// The `AppHandle<R>` behind a Tauri host, or `None` on a headless/test host. Only the feature
-/// impls' Tauri-side bridge uses this; the trait and lifecycle never name a Tauri type.
+/// impls' Tauri-side bridge uses this; the trait and lifecycle never name a Tauri type. The
+/// downcast reaches only `TauriHost<R>`, so no non-Tauri host can expose a Tauri handle.
 pub fn tauri_app<R: Runtime>(host: &dyn Host) -> Option<&AppHandle<R>> {
-    host.platform()?.downcast_ref::<AppHandle<R>>()
+    let host: &dyn Any = host;
+    host.downcast_ref::<TauriHost<R>>().map(|h| &h.app)
 }
 
 /// The desktop host: wraps the app handle and the composition root's [`Features`].
@@ -180,10 +179,6 @@ impl<R: Runtime> Host for TauriHost<R> {
 
     fn clone_host(&self) -> Arc<dyn Host> {
         Arc::new(self.clone())
-    }
-
-    fn platform(&self) -> Option<&dyn Any> {
-        Some(&self.app as &dyn Any)
     }
 }
 

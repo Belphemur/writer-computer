@@ -68,21 +68,22 @@ impl Feature for Opencode {
     }
 
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        crate::features::with_tauri_app!(
-            host,
-            app => start_in(app, host, scope),
-            Err("opencode needs a Tauri host".to_string())
-        )
+        crate::features::with_tauri_app!(start, host, "opencode", app => start_in(app, host, scope))
     }
 
     /// The window closed or left its vault: its server, and every chat on it, go.
     fn on_workspace_close(&self, host: &dyn Host, label: &str) {
-        crate::features::with_tauri_app!(host, app => on_close_in(app, label), ())
+        crate::features::with_tauri_app!(
+            "on_workspace_close",
+            host,
+            "opencode",
+            app => on_close_in(app, label)
+        )
     }
 
     /// `RunEvent::Exit`: no OpenCode process outlives the app.
     fn on_exit(&self, host: &dyn Host) {
-        crate::features::with_tauri_app!(host, app => on_exit_in(app), ())
+        crate::features::with_tauri_app!("on_exit", host, "opencode", app => on_exit_in(app))
     }
 }
 

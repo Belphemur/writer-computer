@@ -409,20 +409,56 @@ fn check_namespaces(features: &[Namespaced]) -> Result<(), String> {
     Ok(())
 }
 
+/// The keys of the merged schema view for `features` (`config::schema_of`): the desktop view
+/// (`include_host_only` false) and the host view (true).
+fn schema_keys(features: &[&'static dyn Feature], include_host_only: bool) -> Vec<String> {
+    crate::config::schema_of(features, include_host_only)
+        .into_iter()
+        .map(|d| d.key)
+        .collect()
+}
+
+/// A feature's fragment must be merged once in its host's schema view: a `hostOnly` feature's
+/// keys live in the host view only (never the desktop view); any other feature's fragment is in
+/// the desktop view (and so in the host view, which is a superset). Returns the fragment's keys.
+fn check_fragment_views(
+    shared: &Value,
+    m: &Manifest,
+    own: &[Value],
+    desktop_keys: &[String],
+    host_keys: &[String],
+) -> Result<Vec<String>, String> {
+    let keys: Vec<String> = own
+        .iter()
+        .filter_map(|e| e["key"].as_str().map(String::from))
+        .collect();
+    if m.host_only {
+        check_fragment_merged(shared, own, host_keys)?;
+        if let Some(leaked) = keys.iter().find(|k| desktop_keys.contains(k)) {
+            return Err(format!(
+                "{}: hostOnly fragment key {leaked} leaked into the desktop schema",
+                m.id
+            ));
+        }
+    } else {
+        check_fragment_merged(shared, own, desktop_keys)?;
+    }
+    Ok(keys)
+}
+
 #[test]
 fn every_registered_feature_matches_its_folder_capability_and_settings() {
     let defs = registry();
     let tauri = tauri_registry::<Wry>();
     let features_dir = crate_dir().join("../features");
     let shared = shared_schema();
-    let merged_keys: Vec<String> = crate::config::settings_schema()
-        .into_iter()
-        .map(|d| d.key)
-        .collect();
+    let desktop_keys = schema_keys(defs, false);
+    let host_keys = schema_keys(defs, true);
     let mut ids = BTreeSet::new();
     let mut namespaces: Vec<Namespaced> = Vec::new();
     for def in defs {
         let m = def.manifest().expect("feature.json parses");
+        super::check_host_flags(&m).unwrap();
         assert!(ids.insert(m.id.clone()), "duplicate feature id {}", m.id);
         let dir = features_dir.join(&m.id);
         assert_eq!(read_json(&dir.join("feature.json"))["id"], json!(m.id));
@@ -460,11 +496,7 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
         let mut keys = Vec::new();
         if let Some(raw) = def.settings_source() {
             let own = fragment_entries(&m, raw).unwrap();
-            check_fragment_merged(&shared, &own, &merged_keys).unwrap();
-            keys = own
-                .iter()
-                .filter_map(|e| e["key"].as_str().map(String::from))
-                .collect();
+            keys = check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys).unwrap();
         }
         namespaces.push((
             m.id.clone(),
@@ -488,6 +520,7 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
                 .unwrap()
                 .to_string();
             let m = read_manifest(&entry.path().join("feature.json"));
+            super::check_host_flags(&m).unwrap();
             if !m.has_rust() && !ids.contains(&id) {
                 assert!(
                     !entry.path().join("settings.schema.json").exists(),
@@ -516,6 +549,73 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
             );
         }
     }
+}
+
+/// The host-flag contract (SPECs/server-mode-spec.md 2.2): the desktop and host plans follow
+/// `host`/`hostOnly`, and a `hostOnly` fixture that ships a settings fragment passes the same
+/// schema-view checks as a registered feature.
+#[test]
+fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = super::tests::settings_with(dir.path(), &[]);
+    let ids = |kind: super::HostKind| -> Vec<String> {
+        super::plan(registry(), &settings, kind)
+            .into_iter()
+            .map(|f| f.manifest().unwrap().id)
+            .collect()
+    };
+    let desktop = ids(super::HostKind::Desktop);
+    for id in ["agent", "git", "skills", "python", "opencode"] {
+        assert!(
+            desktop.contains(&id.to_string()),
+            "{id} missing from desktop plan"
+        );
+    }
+    for f in registry() {
+        let m = f.manifest().unwrap();
+        if m.host_only {
+            assert!(
+                !desktop.contains(&m.id),
+                "{}: a hostOnly feature is planned on the desktop",
+                m.id
+            );
+        }
+    }
+    // The shipped `host: true` set today is `python` (nested under `agent`, whose switch is on by
+    // default; `plan`'s parent gate reads the parent switch, not whether the parent is host).
+    let host = ids(super::HostKind::Host);
+    assert_eq!(host, ["python"], "the host runs only host: true features");
+    for f in registry() {
+        let m = f.manifest().unwrap();
+        if m.host {
+            assert!(
+                host.contains(&m.id) == super::is_enabled(&settings, &m),
+                "{}: host plan disagrees with the switch",
+                m.id
+            );
+        } else {
+            assert!(
+                !host.contains(&m.id),
+                "{}: a feature without host: true is planned on the host",
+                m.id
+            );
+        }
+    }
+
+    let shared = shared_schema();
+    let defs: [&'static dyn Feature; 1] = [&fixture::FixtureHostOnly];
+    let desktop_keys = schema_keys(&defs, false);
+    let host_keys = schema_keys(&defs, true);
+    let m = defs[0].manifest().unwrap();
+    super::check_host_flags(&m).unwrap();
+    let own = fragment_entries(&m, fixture::HOST_ONLY_SETTINGS).unwrap();
+    let keys = check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys).unwrap();
+    assert_eq!(keys, ["fixture-host-only.mode"]);
+    assert!(host_keys.contains(&keys[0]));
+    assert!(!desktop_keys.contains(&keys[0]));
+    // The same check refuses a hostOnly fragment that leaks into the desktop schema.
+    let err = check_fragment_views(&shared, &m, &own, &host_keys, &host_keys).unwrap_err();
+    assert!(err.contains("leaked into the desktop schema"), "{err}");
 }
 
 #[test]

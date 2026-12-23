@@ -46,7 +46,7 @@ impl Feature for ObsidianHost {
     }
 
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        crate::features::with_tauri_app!(host, app => start_in(app, scope), Ok(()))
+        crate::features::with_tauri_app!(start, host, "obsidian-host", app => start_in(app, scope))
     }
 }
 

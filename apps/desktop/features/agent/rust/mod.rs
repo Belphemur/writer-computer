@@ -200,21 +200,22 @@ impl Feature for Agent {
     }
 
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        crate::features::with_tauri_app!(
-            host,
-            app => start_in(app, host, scope),
-            Err("the agent needs a Tauri host".to_string())
-        )
+        crate::features::with_tauri_app!(start, host, "agent", app => start_in(app, host, scope))
     }
 
     /// The window closed or left its vault: its chats' CLI processes go with it.
     fn on_workspace_close(&self, host: &dyn Host, label: &str) {
-        crate::features::with_tauri_app!(host, app => on_close_in(app, label), ())
+        crate::features::with_tauri_app!(
+            "on_workspace_close",
+            host,
+            "agent",
+            app => on_close_in(app, label)
+        )
     }
 
     /// `RunEvent::Exit`: no CLI process outlives the app.
     fn on_exit(&self, host: &dyn Host) {
-        crate::features::with_tauri_app!(host, app => on_exit_in(app), ())
+        crate::features::with_tauri_app!("on_exit", host, "agent", app => on_exit_in(app))
     }
 }
 

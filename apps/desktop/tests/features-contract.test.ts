@@ -126,9 +126,10 @@ describe("host and hostOnly manifest flags (SPECs/server-mode-spec.md 2.2)", () 
     expect(FEATURE_SETTINGS["fixture-host-only"]).toBeUndefined();
   });
 
-  it("leaves the real desktop settings schema unchanged (no shipped feature is hostOnly)", () => {
-    expect(FEATURE_MANIFESTS.some((m) => m.hostOnly)).toBe(false);
-    expect(DESKTOP_MANIFESTS.map((m) => m.id)).toEqual(FEATURE_MANIFESTS.map((m) => m.id));
+  it("DESKTOP_MANIFESTS is FEATURE_MANIFESTS minus hostOnly manifests", () => {
+    expect(DESKTOP_MANIFESTS.map((m) => m.id)).toEqual(
+      FEATURE_MANIFESTS.filter((m) => !m.hostOnly).map((m) => m.id),
+    );
     expect(FEATURE_SETTINGS.agent.length).toBeGreaterThan(0);
   });
 });

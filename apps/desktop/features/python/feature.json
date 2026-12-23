@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Gives every agent a run_python tool: scripts run in a sandbox with no network unless a call asks and you allow it, no access to your files beyond the ones listed, and dependencies from uv.",
   "enabledByDefault": true,
+  "host": true,
   "activation": ["onStartup"],
   "parent": "agent",
   "settingsNamespace": "agent.python",

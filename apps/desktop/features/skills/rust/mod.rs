@@ -112,24 +112,25 @@ impl Feature for Skills {
     /// The agent asks "which of the user's skills may this chat be handed" when a chat starts and
     /// when the `/` menu lists skills; the answer is the two switch files, read each time.
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        crate::features::with_tauri_app!(
-            host,
-            app => start_in(app, host, scope),
-            Err("skills needs a Tauri host".to_string())
-        )
+        crate::features::with_tauri_app!(start, host, "skills", app => start_in(app, host, scope))
     }
 
     /// A vault was opened (or the feature started with it open): its `.claude/skills` follows the
     /// setting.
     fn on_workspace_open(&self, host: &dyn Host, label: &str, root: &Path) {
-        crate::features::with_tauri_app!(host, app => on_open_in(app, label, root), ())
+        crate::features::with_tauri_app!(
+            "on_workspace_open",
+            host,
+            "skills",
+            app => on_open_in(app, label, root)
+        )
     }
 
     /// The feature switches off: what Writer made in `.claude/skills` goes, whatever the setting
     /// says (nothing hands skills over while Skills is off), and no queued refresh runs after.
     /// Not called at app exit.
     fn stop(&self, host: &dyn Host) {
-        crate::features::with_tauri_app!(host, app => stop_in(app), ())
+        crate::features::with_tauri_app!("stop", host, "skills", app => stop_in(app))
     }
 }
 

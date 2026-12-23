@@ -623,3 +623,34 @@ fn a_host_neutral_feature_starts_stops_and_hooks_on_a_test_host() {
         .iter()
         .any(|(_, event, _)| event == "ping:stopped"));
 }
+
+/// The staged Tauri bridge fails closed on a host without a Tauri app: a `host: true` feature
+/// whose `start` needs Tauri returns an explicit error and is contained (not started, not live),
+/// and its bridged hooks log one warning and do nothing.
+#[test]
+fn a_bridged_feature_start_fails_closed_on_a_test_host() {
+    struct Bridged;
+    impl Feature for Bridged {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"bridged","name":"Bridged","host":true}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            crate::features::with_tauri_app!(start, host, "bridged", _app => Ok(()))
+        }
+        fn on_exit(&self, host: &dyn Host) {
+            crate::features::with_tauri_app!("on_exit", host, "bridged", _app => ())
+        }
+    }
+    static BRIDGED: Bridged = Bridged;
+    let features = Arc::new(Features::new(Boot::none(), vec![&BRIDGED]));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings, HostKind::Host);
+    assert!(!lifecycle::is_started(&features, "bridged"));
+    assert!(!is_live_host(&host, "bridged"));
+    assert!(features.containment.is_failed("bridged"));
+    let err = lifecycle::start_feature(&features, &host, &BRIDGED).unwrap_err();
+    assert!(err.contains("needs a Tauri host"), "{err}");
+    BRIDGED.on_exit(&host);
+}
