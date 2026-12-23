@@ -42,8 +42,48 @@ describe("plugin DateValue", () => {
     expect(object(early).equals(new ObjectValue({}))).toBe(false);
   });
 
+  it("follows a date a plugin mutates", () => {
+    // far from any clock change, in the runner's zone too
+    const value = date("2026-01-15T10:30:00+01:00");
+    value.date.setHours(0, 0, 0, 0);
+    expect(value.equals(date("2026-01-15T00:00:00+01:00"))).toBe(true);
+    expect(value.equals(date("2026-01-15T10:30:00+01:00"))).toBe(false);
+  });
+
   it("a date a plugin builds itself compares by its wall clock", () => {
     const own = new DateValue(new Date(2026, 9, 25, 2, 30), true);
     expect(own.equals(date(late))).toBe(true);
+  });
+});
+
+describe("plugin lists and objects built from raw values", () => {
+  const raw = () => ({ a: "x", n: 1, b: true, none: null, list: ["y", { c: "z" }] });
+  const engine = toValue({
+    type: "object",
+    value: {
+      a: { type: "string", value: "x" },
+      n: { type: "number", value: 1 },
+      b: { type: "boolean", value: true },
+      none: { type: "null" },
+      list: {
+        type: "list",
+        value: [
+          { type: "string", value: "y" },
+          { type: "object", value: { c: { type: "string", value: "z" } } },
+        ],
+      },
+    },
+  });
+
+  it("compares them as values", () => {
+    const object = new ObjectValue(raw());
+    expect(object.equals(new ObjectValue(raw()))).toBe(true);
+    expect(object.equals(engine)).toBe(true);
+    expect(engine.equals(object)).toBe(true);
+    expect(object.equals(new ObjectValue({ ...raw(), a: "other" }))).toBe(false);
+    const list = new ListValue(["x", 1]);
+    expect(list.equals(new ListValue(["x", 1]))).toBe(true);
+    expect(list.equals(new ListValue(["x", "1"]))).toBe(false);
+    expect(String(list)).toBe("x, 1");
   });
 });

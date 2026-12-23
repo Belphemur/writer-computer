@@ -103,6 +103,9 @@ export class LinkValue extends StringValue {
 }
 
 export class DateValue extends Value {
+  /** Instant minus `date.getTime()`, so a plugin that mutates `date` moves the instant with it. */
+  private skew: number | null;
+
   constructor(
     public date: Date,
     /** The value carries a time of day. */
@@ -110,9 +113,10 @@ export class DateValue extends Value {
     private display?: string,
     /** UTC milliseconds of a value the engine wrote with an offset. `date` holds the wall clock
      *  only, which names two instants in the hour a daylight-saving change repeats. */
-    private instant: number | null = null,
+    instant: number | null = null,
   ) {
     super();
+    this.skew = instant === null ? null : instant - date.getTime();
   }
   toString(): string {
     return (
@@ -120,10 +124,12 @@ export class DateValue extends Value {
     );
   }
   /** The engine's rule (`DateValue::same_as`): by instant when both are known, else by the wall
-   *  clock. */
+   *  clock. Except a zone-less time, which the wire sends with an offset: it compares by instant
+   *  here, by the wall clock in the engine (see `TODOS.md`). */
   equals(other: Value): boolean {
     if (!(other instanceof DateValue)) return false;
-    if (this.instant !== null && other.instant !== null) return this.instant === other.instant;
+    if (this.skew !== null && other.skew !== null)
+      return this.date.getTime() + this.skew === other.date.getTime() + other.skew;
     return other.date.getTime() === this.date.getTime();
   }
 }
@@ -153,12 +159,30 @@ export class RegExpValue extends Value {
   }
 }
 
+/** A `Value` for a raw JS member a plugin put in a list or object; a `Value` is returned as is. */
+function asValue(raw: unknown): Value {
+  if (raw instanceof Value) return raw;
+  if (raw === null || raw === undefined) return NullValue.value;
+  if (typeof raw === "boolean") return new BooleanValue(raw);
+  if (typeof raw === "number") return new NumberValue(raw);
+  if (Array.isArray(raw)) return new ListValue(raw);
+  if (typeof raw === "object") {
+    const proto: unknown = Object.getPrototypeOf(raw);
+    if (proto === Object.prototype || proto === null)
+      return new ObjectValue(raw as Record<string, unknown>);
+  }
+  return new StringValue((raw as { toString(): string }).toString());
+}
+
 export class ListValue extends Value {
+  value: Value[];
+
   constructor(
-    public value: Value[],
+    value: unknown[],
     private display?: string,
   ) {
     super();
+    this.value = value.map(asValue);
   }
   length(): number {
     return this.value.length;
@@ -182,11 +206,14 @@ export class ListValue extends Value {
 }
 
 export class ObjectValue extends Value {
+  value: Record<string, Value>;
+
   constructor(
-    public value: Record<string, Value>,
+    value: Record<string, unknown>,
     private display?: string,
   ) {
     super();
+    this.value = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, asValue(v)]));
   }
   get(key: string): Value {
     return this.value[key] ?? NullValue.value;

@@ -935,18 +935,29 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(include_str!("../../../shared/date-equality-vectors.json"))
                 .unwrap();
-        let read = |v: &serde_json::Value| {
-            let p = place_date(v.as_str().unwrap(), Zone::Fixed(60)).unwrap();
+        let read = |v: &serde_json::Value, zone: Zone| {
+            let p = place_date(v.as_str().unwrap(), zone).unwrap();
             crate::bases::value::DateValue {
                 ms: p.ms,
                 has_time: p.has_time,
                 utc_ms: p.utc_ms,
             }
         };
+        let mut wrong = Vec::new();
         for v in doc["vectors"].as_array().unwrap() {
-            let (a, b) = (read(&v["a"]), read(&v["b"]));
-            assert_eq!(a.same_as(&b), v["equal"].as_bool().unwrap(), "{v}");
+            // a fixed-offset zone would map wall clock and instant one to one
+            let zone = match v["zone"].as_str() {
+                Some("PARIS") => crate::local_time::fixtures::PARIS,
+                Some("NEW_YORK") => crate::local_time::fixtures::NEW_YORK,
+                other => panic!("unknown zone {other:?} in {v}"),
+            };
+            let (a, b) = (read(&v["a"], zone), read(&v["b"], zone));
+            let equal = v["equal"].as_bool().unwrap();
+            if a.same_as(&b) != equal || b.same_as(&a) != equal {
+                wrong.push(v.to_string());
+            }
         }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     /// The one grammar, as `shared/date-vectors.json` pins it (the TypeScript side reads the same).
