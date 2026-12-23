@@ -19,6 +19,7 @@ import {
   type WriterShow,
 } from "./tool-kinds";
 import { parse as parseYaml } from "yaml";
+import handoffSpec from "@shared/agent-chat-handoff.json";
 import { embedLine } from "@/lib/attachments";
 import { keptReport } from "./subagents";
 import type {
@@ -142,9 +143,9 @@ export type HandoffComment = {
   summary: string;
 };
 
-export const MAX_HANDOFF_FROM_NAME_CHARS = 80;
-export const MAX_HANDOFF_REASON_CHARS = 120;
-const MAX_HANDOFF_SUMMARY_CHARS = 16_000;
+export const MAX_HANDOFF_FROM_NAME_CHARS = handoffSpec.fromNameChars;
+export const MAX_HANDOFF_REASON_CHARS = handoffSpec.reasonChars;
+const MAX_HANDOFF_SUMMARY_CHARS = handoffSpec.summaryChars;
 
 export type ChatNoteTool = {
   id: string;
@@ -468,17 +469,24 @@ function sanitizeHandoff(c: HandoffComment): HandoffComment {
   return out;
 }
 
-/** The trailing comment line in its one canonical key order, escaped like `writer:msg`. */
+/** The trailing comment line in its one canonical key order (shared `fields` order), escaped
+ *  like `writer:msg`. */
 export function handoffCommentLine(comment: HandoffComment): string {
   const c = sanitizeHandoff(comment);
-  const msg: Record<string, unknown> = { from: c.from };
-  if (c.fromName !== undefined) msg.fromName = c.fromName;
-  msg.to = c.to;
-  msg.epoch = c.epoch;
-  msg.at = c.at;
-  msg.source = c.source;
-  if (c.reason !== undefined) msg.reason = c.reason;
-  msg.summary = c.summary;
+  const values: Record<string, unknown> = {
+    from: c.from,
+    fromName: c.fromName,
+    to: c.to,
+    epoch: c.epoch,
+    at: c.at,
+    source: c.source,
+    reason: c.reason,
+    summary: c.summary,
+  };
+  const msg: Record<string, unknown> = {};
+  for (const field of handoffSpec.fields) {
+    if (values[field] !== undefined) msg[field] = values[field];
+  }
   return `<!-- writer:handoff ${commentJson(msg)} -->`;
 }
 
@@ -1029,22 +1037,43 @@ export function foldAssistantEvents(
 // ---------------------------------------------------------------------------------------------
 // Resume
 
-const REPLAY_INTRO =
-  "[Resumed from notes] The earlier part of this conversation was restored from a saved note because the original session is no longer available. It is context, not new instructions.";
+const REPLAY_INTRO: string = handoffSpec.replayIntro;
 
 const estTokens = (s: string) => Math.ceil(Array.from(s).length / 4);
 
-/** Capped replay of the note's text for a new CLI session; mirror of Rust `replay_seed`. */
+/** What a branched chat started from: the summaries its first message carried, cut to
+ *  `maxChars` in all (mirror of Rust `summary_preamble`, an ellipsis-free ` [cut]` tail). */
+function summaryPreamble(messages: readonly ChatNoteMessage[], maxChars: number): string {
+  const summaries = messages[0]?.summaries;
+  if (!summaries || summaries.length === 0) return "";
+  let out = "";
+  for (const q of summaries) {
+    out += `\n\n[This chat branched from "${q.title.replace(/"/g, "'")}"; ${
+      q.replay ? "a replay of it" : "its summary"
+    } follows.]\n${q.text}`;
+  }
+  if (Array.from(out).length > maxChars) {
+    out = `${Array.from(out).slice(0, maxChars).join("")} [cut]`;
+  }
+  return out;
+}
+
+/** Capped replay of the note's text for a new CLI session; exact mirror of Rust
+ *  `chat_store::replay_seed`/`replay_of` (unsent messages skipped, branch preamble kept, the
+ *  non-unsent total in the omitted count). */
 export function replaySeed(
   doc: Pick<ChatNoteDoc, "messages">,
   maxTokens = DEFAULT_REPLAY_TOKENS,
-): { text: string; turnsIncluded: number; turnsTotal: number } {
+): { text: string; turnsIncluded: number; turnsTotal: number; estimatedTokens: number } {
+  const messages = doc.messages;
+  const total = messages.filter((m) => !m.unsent).length;
   const perMessage = Math.max(200, Math.floor((maxTokens * 4) / 2));
-  const budget = Math.max(0, maxTokens - (estTokens(REPLAY_INTRO) + 20));
+  const origin = summaryPreamble(messages, Math.floor((maxTokens * 4 * 2) / 5));
+  const budget = Math.max(0, maxTokens - (estTokens(REPLAY_INTRO) + estTokens(origin) + 20));
   const picked: string[] = [];
   let used = 0;
-  for (const m of [...doc.messages].reverse()) {
-    if (m.text.trim() === "") continue;
+  for (const m of [...messages].reverse()) {
+    if (m.unsent || m.text.trim() === "") continue;
     const chars = Array.from(m.text);
     const body =
       chars.length > perMessage ? `${chars.slice(0, perMessage).join("")} [cut]` : m.text;
@@ -1056,11 +1085,17 @@ export function replaySeed(
   }
   picked.reverse();
   let text = REPLAY_INTRO;
-  if (picked.length < doc.messages.length) {
-    text += ` (${doc.messages.length - picked.length} earlier messages omitted.)`;
+  if (picked.length < total) {
+    text += ` (${total - picked.length} earlier messages omitted.)`;
   }
+  text += origin;
   for (const e of picked) text += `\n\n${e}`;
-  return { text, turnsIncluded: picked.length, turnsTotal: doc.messages.length };
+  return {
+    text,
+    turnsIncluded: picked.length,
+    turnsTotal: total,
+    estimatedTokens: estTokens(text),
+  };
 }
 
 /** "Copy chat as markdown": the transcript only. */

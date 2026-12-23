@@ -1,6 +1,6 @@
 # Server mode: a headless Writer host, a Matrix chat gateway and a desktop control channel
 
-Status: **in progress — phase 2 done** (design 2026-12-22; as built 2026-12-23). Decision record: [ADR 2026-12-22](../docs/decisions/2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md). Parked predecessor: [docs/ideas/server-mode.md](../docs/ideas/server-mode.md). Hosted cloud mode is out of scope and parked in [docs/ideas/cloud-mode.md](../docs/ideas/cloud-mode.md).
+Status: **in progress — phase 3 done** (design 2026-12-22; as built 2026-12-23). Decision record: [ADR 2026-12-22](../docs/decisions/2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md). Parked predecessor: [docs/ideas/server-mode.md](../docs/ideas/server-mode.md). Hosted cloud mode is out of scope and parked in [docs/ideas/cloud-mode.md](../docs/ideas/cloud-mode.md).
 
 ## 1. What this is
 

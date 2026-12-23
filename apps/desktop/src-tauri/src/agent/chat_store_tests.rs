@@ -589,6 +589,21 @@ fn the_replay_seed_leaves_out_a_message_the_backend_never_took() {
 }
 
 #[test]
+fn replay_seed_matches_the_shared_goldens_generated_by_the_ts_twin() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/agent-chat-notes/replay-seed");
+    for name in ["unsent", "branched"] {
+        let md = std::fs::read_to_string(dir.join(format!("{name}.md")))
+            .unwrap_or_else(|e| panic!("{name}.md: {e}"));
+        let expected =
+            std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap_or_else(|e| {
+                panic!("{name}.txt: {e} (run the TS test with WRITER_UPDATE_GOLDEN=1)")
+            });
+        assert_eq!(replay_seed(&md, 1_000).text, expected, "{name}");
+    }
+}
+
+#[test]
 fn replay_seed_is_capped_and_keeps_the_newest() {
     let mut t = note(ID, None, "R", 1);
     for i in 0..60 {
@@ -1106,7 +1121,7 @@ fn a_replay_of_turns_up_to_a_message_is_capped_like_the_resume_replay() {
     // the one cap: the resume replay is the same function over every turn
     assert_eq!(
         replay_seed(&md, 8_000),
-        replay_of(&all, 8_000, REPLAY_INTRO)
+        replay_of(&all, 8_000, replay_intro())
     );
 }
 

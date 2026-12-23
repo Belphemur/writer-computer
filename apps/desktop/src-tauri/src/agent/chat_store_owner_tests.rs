@@ -506,12 +506,41 @@ fn handoff_comment_json_escapes_and_omits_an_oversized_from_name() {
     assert_eq!(parsed.summary, "a --> b < c > d");
     // a name of exactly the cap is kept
     let mut ok = comment("dev-b", "x");
-    ok.from_name = Some("n".repeat(80));
+    ok.from_name = Some("n".repeat(max_handoff_from_name_chars()));
     let line = ok.comment_line();
     assert!(
-        line.contains(&format!("\"fromName\":\"{}\"", "n".repeat(80))),
+        line.contains(&format!(
+            "\"fromName\":\"{}\"",
+            "n".repeat(max_handoff_from_name_chars())
+        )),
         "{line}"
     );
+}
+
+#[test]
+fn handoff_rules_come_from_the_shared_file_and_keep_the_field_order() {
+    assert_eq!(max_handoff_from_name_chars(), 80);
+    assert_eq!(max_handoff_reason_chars(), 120);
+    assert_eq!(
+        max_handoff_summary_chars(),
+        crate::agent::branch::MAX_SUMMARY_CHARS
+    );
+    assert_eq!(
+        handoff_field_order(),
+        ["from", "fromName", "to", "epoch", "at", "source", "reason", "summary"]
+    );
+    let mut c = comment("dev-b", "Goal");
+    c.from_name = Some("Studio Mac".into());
+    c.reason = Some("provider".into());
+    let line = c.comment_line();
+    let mut at = 0usize;
+    for field in handoff_field_order() {
+        let needle = format!("\"{field}\":");
+        let found = line[at..]
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{field} missing or out of order in {line}"));
+        at += found + needle.len();
+    }
 }
 
 #[test]
@@ -1410,7 +1439,7 @@ fn an_untrusted_handoff_comment_is_bounded_on_parse() {
     assert!(h.summary.ends_with('…'));
     assert_eq!(
         h.reason.as_deref().map(|r| r.chars().count()),
-        Some(MAX_HANDOFF_REASON_CHARS)
+        Some(max_handoff_reason_chars())
     );
     assert!(h.reason.as_deref().unwrap().ends_with('…'));
 

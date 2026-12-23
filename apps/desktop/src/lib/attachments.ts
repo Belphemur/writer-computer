@@ -89,8 +89,13 @@ export function embedText(targets: readonly string[]): string {
 }
 
 /** Characters that end or split a wikilink (`]]`, `|` alias, `#` heading, `^` block): a target
- *  holding one cannot be written as `![[...]]`. */
-const WIKILINK_BREAKERS = /[[\]|#^]/;
+ *  holding one cannot be written as `![[...]]`. The list is `wikilinkBreakers` in
+ *  `shared/attachments.json` (also read by `chat_fold.rs`). */
+const WIKILINK_BREAKERS: readonly string[] = shared.wikilinkBreakers;
+
+function hasWikilinkBreaker(target: string): boolean {
+  return WIKILINK_BREAKERS.some((c) => target.includes(c));
+}
 
 /** `toFile` as a path relative to the folder `fromDir` (both vault-relative, `""` is the root). */
 export function relativeVaultPath(fromDir: string, toFile: string): string {
@@ -118,7 +123,7 @@ export function markdownImage(destination: string): string {
  */
 export function embedLine(fileRel: string, noteDirRel: string | null): string {
   const target = attachmentLinkTarget(fileRel, noteDirRel);
-  if (!WIKILINK_BREAKERS.test(target)) return embedText([target]);
+  if (!hasWikilinkBreaker(target)) return embedText([target]);
   const relative = noteDirRel === null ? fileRel : relativeVaultPath(noteDirRel, fileRel);
   return markdownImage(relative.split("/").map(encodeURIComponent).join("/"));
 }
@@ -133,7 +138,7 @@ export function linkLine(fileRel: string, noteDirRel: string | null): string {
   if (isRenderableImageName(fileRel) || isDocumentName(fileRel))
     return embedLine(fileRel, noteDirRel);
   const target = attachmentLinkTarget(fileRel, noteDirRel).replace(/\.md$/i, "");
-  if (!WIKILINK_BREAKERS.test(target)) return `[[${target}]]`;
+  if (!hasWikilinkBreaker(target)) return `[[${target}]]`;
   const relative = noteDirRel === null ? fileRel : relativeVaultPath(noteDirRel, fileRel);
   const encoded = relative.split("/").map(encodeURIComponent).join("/");
   return `[${getFileName(fileRel).replace(/[[\]]/g, "")}](${encoded})`;

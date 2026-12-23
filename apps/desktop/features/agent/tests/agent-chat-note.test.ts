@@ -1,15 +1,18 @@
 import process from "node:process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 import {
   ESCAPE,
+  MAX_HANDOFF_FROM_NAME_CHARS,
+  MAX_HANDOFF_REASON_CHARS,
   capToolInput,
   contextLine,
   emptyMeta,
   escapeText,
   foldAssistantEvents,
+  handoffCommentLine,
   normalizeText,
   parseChatNote,
   previewOf,
@@ -22,8 +25,10 @@ import {
 } from "@features/agent/web/lib/chat-note";
 import type { AgentEvent } from "@features/agent/web/lib/events";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
+import { embedLine } from "@/lib/attachments";
 import { writerCommandOf } from "@features/agent/web/lib/tool-kinds";
 import { quoteRefs, splitQuotes } from "@features/agent/web/lib/inline-quote";
+import handoffSpec from "@shared/agent-chat-handoff.json";
 
 // The golden notes are shared with the Rust store (`cargo test chat_store`). Regenerate with
 // `WRITER_UPDATE_GOLDEN=1 vp test features/agent/tests/agent-chat-note.test.ts` and review the diff.
@@ -469,6 +474,52 @@ describe("helpers", () => {
     expect(seed.text).toContain("[Resumed from notes]");
     expect(Math.ceil(Array.from(seed.text).length / 4)).toBeLessThanOrEqual(1100);
   });
+
+  for (const name of ["unsent", "branched"]) {
+    it(`replays ${name}.md exactly like the Rust fold (shared golden text)`, () => {
+      const dir = join(FIXTURES, "replay-seed");
+      const md = readFileSync(join(dir, `${name}.md`), "utf8");
+      const seed = replaySeed(parseChatNote(md), 1000);
+      const txtPath = join(dir, `${name}.txt`);
+      if (process.env.WRITER_UPDATE_GOLDEN || !existsSync(txtPath)) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(txtPath, seed.text);
+      }
+      expect(seed.text).toBe(readFileSync(txtPath, "utf8"));
+      if (name === "branched") {
+        expect(seed.text).toContain(
+          "[This chat branched from \"Plan the 'review'\"; its summary follows.]",
+        );
+        expect(seed.turnsIncluded).toBeLessThan(seed.turnsTotal);
+      }
+      if (name === "unsent") {
+        expect(seed.text).not.toContain("Only the client ones.");
+        expect(seed.turnsTotal).toBe(2);
+      }
+    });
+  }
+});
+
+describe("image embed lines", () => {
+  it("matches the fold rule for plain paths and wikilink breakers", () => {
+    expect(embedLine("assets/plain.png", "")).toBe("![[assets/plain.png]]");
+    expect(embedLine("assets/a [1].png", "")).toBe("![](assets/a%20%5B1%5D.png)");
+    expect(embedLine("notes/a|b.png", "")).toBe("![](notes/a%7Cb.png)");
+    expect(embedLine("assets/with space.png", "")).toBe("![[assets/with space.png]]");
+    const doc = base();
+    doc.messages = [
+      {
+        role: "user",
+        id: "m-u1",
+        at: T0,
+        text: "See these images.",
+        images: ["assets/plain.png", "assets/a [1].png", "notes/a|b.png"],
+      },
+    ];
+    expect(serializeChatNote(doc)).toContain(
+      "![[assets/plain.png]]\n![](assets/a%20%5B1%5D.png)\n![](notes/a%7Cb.png)",
+    );
+  });
 });
 
 describe("selection quotes in the note", () => {
@@ -630,6 +681,23 @@ describe("handoff comment parse", () => {
     expect(parsed.handoff?.epoch).toBe(4294967295);
     expect(parsed.handoff?.at).toBe(-5);
     expect(serializeChatNote(parsed)).toContain("writer:handoff");
+  });
+
+  it("pins the shared handoff limits and field order", () => {
+    expect(MAX_HANDOFF_FROM_NAME_CHARS).toBe(handoffSpec.fromNameChars);
+    expect(MAX_HANDOFF_REASON_CHARS).toBe(handoffSpec.reasonChars);
+    const line = handoffCommentLine({
+      from: "dev-a",
+      fromName: "Studio Mac",
+      to: "dev-b",
+      epoch: 2,
+      at: 5,
+      source: "agent",
+      reason: "provider",
+      summary: "Goal",
+    });
+    const keys = [...line.matchAll(/"([a-zA-Z]+)":/g)].map((m) => m[1]);
+    expect(keys).toEqual(handoffSpec.fields);
   });
 
   it("clamps an oversized untrusted handoff summary and reason", () => {

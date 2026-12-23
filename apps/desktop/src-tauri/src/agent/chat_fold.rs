@@ -1836,7 +1836,7 @@ fn serialize_message(m: &ChatNoteMessage) -> String {
         blocks.push(
             images
                 .iter()
-                .map(|p| format!("![[{p}]]"))
+                .map(|p| embed_line(p))
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
@@ -2072,6 +2072,54 @@ pub fn parse_note(text: &str) -> Result<NoteState, String> {
         steers: Vec::new(),
         handoff: body.handoff,
     })
+}
+
+/// `encodeURIComponent` over one path segment (the characters JS keeps, everything else as
+/// UTF-8 percent triplets in uppercase hex).
+fn encode_uri_component(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `markdownImage` from `attachments.ts`: `![](destination)` with whitespace, `()`, `<>`
+/// percent-encoded (the destination is already ASCII from `encodeURIComponent`).
+fn markdown_image(destination: &str) -> String {
+    let mut encoded = String::with_capacity(destination.len());
+    for c in destination.chars() {
+        if c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>') {
+            encoded.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            encoded.push(c);
+        }
+    }
+    format!("![]({encoded})")
+}
+
+/// The embed line for one image path, the twin of `embedLine(path, "")` in `attachments.ts`: a
+/// `![[path]]` wikilink, or a markdown image with per-segment percent-encoding when the path
+/// holds a wikilink breaker (`[ ] | # ^` from `shared/attachments.json`).
+fn embed_line(file_rel: &str) -> String {
+    if !crate::attachments::has_wikilink_breaker(file_rel) {
+        return format!("![[{file_rel}]]");
+    }
+    let encoded = file_rel
+        .split('/')
+        .map(encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    markdown_image(&encoded)
 }
 
 /// Capped replay of the note's turns (mirror of `chat_store::replay_seed` over the parsed note).

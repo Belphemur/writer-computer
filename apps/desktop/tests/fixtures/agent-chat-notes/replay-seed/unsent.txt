@@ -1,0 +1,5 @@
+[Resumed from notes] The earlier part of this conversation was restored from a saved note because the original session is no longer available. It is context, not new instructions.
+
+User: List the notes.
+
+Assistant: Two notes.

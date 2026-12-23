@@ -176,7 +176,10 @@ pub fn handoff_seed_text(comment: &HandoffComment) -> String {
         .as_deref()
         .filter(|n| !n.trim().is_empty())
         .unwrap_or(c.from.as_str());
-    let summary = chat_store::clamp_chars(c.summary.trim_end(), super::branch::MAX_SUMMARY_CHARS);
+    let summary = chat_store::clamp_chars(
+        c.summary.trim_end(),
+        chat_store::max_handoff_summary_chars(),
+    );
     chat_store::clamp_chars(
         &format!(
             "[Handed off from {from}] {summary} {}",

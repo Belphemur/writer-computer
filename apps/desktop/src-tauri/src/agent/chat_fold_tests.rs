@@ -419,3 +419,41 @@ fn context_line_handles_paths_ending_in_a_multibyte_character() {
     assert_eq!(link_of_path("🎉"), "[[🎉]]");
     assert_eq!(link_of_path("a"), "[[a]]");
 }
+
+#[test]
+fn image_embed_lines_follow_the_ts_rule_for_every_breaker_and_spaces() {
+    assert_eq!(embed_line("assets/plain.png"), "![[assets/plain.png]]");
+    // a space without a breaker is still a wikilink embed
+    assert_eq!(
+        embed_line("assets/with space.png"),
+        "![[assets/with space.png]]"
+    );
+    assert_eq!(embed_line("a.png"), "![[a.png]]");
+    for path in [
+        "assets/a [1].png",
+        "notes/a]b.png",
+        "notes/a|b.png",
+        "notes/a#b.png",
+        "notes/a^b.png",
+    ] {
+        let line = embed_line(path);
+        let dest = line
+            .strip_prefix("![](")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{path}: {line}"));
+        assert!(!dest.contains(['[', ']', '|', '#', '^']), "{path}: {line}");
+    }
+    assert_eq!(
+        embed_line("assets/a [1].png"),
+        "![](assets/a%20%5B1%5D.png)"
+    );
+    assert_eq!(embed_line("notes/a|b.png"), "![](notes/a%7Cb.png)");
+    assert_eq!(embed_line("notes/a]b.png"), "![](notes/a%5Db.png)");
+    assert_eq!(embed_line("notes/a#b.png"), "![](notes/a%23b.png)");
+    assert_eq!(embed_line("notes/a^b.png"), "![](notes/a%5Eb.png)");
+    // markdownImage percent-encodes parentheses and whitespace in an already-encoded path
+    assert_eq!(
+        embed_line("notes/a(1).png [x]"),
+        "![](notes/a%281%29.png%20%5Bx%5D)"
+    );
+}
