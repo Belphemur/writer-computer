@@ -110,7 +110,8 @@ impl ChatNoteWriter {
     }
 
     /// Register (or replace) a chat's in-memory state. The first write comes after a send, a
-    /// turn end, a session change or `system/init`.
+    /// turn end, a session change or `system/init`. `false`: shutdown has begun, so the slot was
+    /// not opened (an update is never accepted and then silently dropped).
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         &self,
@@ -120,8 +121,11 @@ impl ChatNoteWriter {
         note: NoteState,
         owner: Option<String>,
         epoch: Option<u32>,
-    ) {
+    ) -> bool {
         let mut g = self.shared.lock();
+        if g.stop || g.worker_done {
+            return false;
+        }
         let exists = if let Some(slot) = g.slots.get_mut(chat_id) {
             // refuse new updates while the old slot flushes, so none can land after the flush
             // returns and before this call replaces the slot
@@ -136,6 +140,9 @@ impl ChatNoteWriter {
             self.flush(chat_id);
         }
         let mut g = self.shared.lock();
+        if g.stop || g.worker_done {
+            return false;
+        }
         g.slots.insert(
             chat_id.to_string(),
             Slot {
@@ -153,6 +160,7 @@ impl ChatNoteWriter {
             },
         );
         self.shared.cv.notify_all();
+        true
     }
 
     /// Flush any pending write and drop the chat's in-memory state (the host closes a chat's
@@ -160,6 +168,9 @@ impl ChatNoteWriter {
     pub fn close(&self, chat_id: &str) {
         {
             let mut g = self.shared.lock();
+            if g.stop || g.worker_done {
+                return;
+            }
             let Some(slot) = g.slots.get_mut(chat_id) else {
                 return;
             };
@@ -189,6 +200,9 @@ impl ChatNoteWriter {
     /// Set the chosen model (the composer's choice) for a chat's next writes.
     pub fn set_chosen_model(&self, chat_id: &str, chosen_model: Option<Option<String>>) {
         let mut g = self.shared.lock();
+        if g.stop || g.worker_done {
+            return;
+        }
         if let Some(slot) = g.slots.get_mut(chat_id) {
             if slot.state == SlotState::Open {
                 slot.chosen_model = chosen_model;
@@ -230,6 +244,9 @@ impl ChatNoteWriter {
         lines: Option<chat_fold::LineLookup<'_>>,
     ) -> bool {
         let mut g = self.shared.lock();
+        if g.stop || g.worker_done {
+            return false;
+        }
         let Some(slot) = g.slots.get_mut(chat_id) else {
             return false;
         };
@@ -300,6 +317,10 @@ impl ChatNoteWriter {
 
     fn update(&self, chat_id: &str, f: impl FnOnce(NoteState) -> NoteState, dirty: bool) -> bool {
         let mut g = self.shared.lock();
+        // shutdown began: never accept an update whose write can no longer run
+        if g.stop || g.worker_done {
+            return false;
+        }
         let Some(slot) = g.slots.get_mut(chat_id) else {
             return false;
         };
@@ -321,7 +342,7 @@ impl ChatNoteWriter {
     pub fn flush(&self, chat_id: &str) {
         let mut g = self.shared.lock();
         loop {
-            if g.worker_done {
+            if g.stop || g.worker_done {
                 return;
             }
             let Some(slot) = g.slots.get_mut(chat_id) else {

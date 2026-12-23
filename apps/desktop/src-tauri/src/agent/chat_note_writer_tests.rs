@@ -586,3 +586,44 @@ fn close_refuses_new_sends_while_closing_and_flushes_every_accepted_one() {
     }
     assert!(!md.contains(&format!("Message {refused}.")));
 }
+
+#[test]
+fn after_shutdown_updates_are_refused_and_close_flush_are_harmless_no_ops() {
+    let (_d, root) = vault();
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+    );
+    assert!(writer.open(ID, "main", chat_facts(true), fresh_state(), None, None));
+    assert!(writer.send(ID, &msg("m-u1", "Saved.")));
+    writer.flush(ID);
+    let writes_before = rec.paths.lock().unwrap().len();
+    assert_eq!(writes_before, 1);
+    let before = writer.note(ID).unwrap();
+    writer.shutdown();
+    // never accepted and silently dropped after shutdown: every update is refused
+    assert!(!writer.send(ID, &msg("m-u2", "Dropped.")));
+    assert!(!writer.steer(ID, &msg("m-u3", "Dropped.")));
+    assert!(!writer.mark_delivered(ID, "m-u1"));
+    assert!(!writer.unrecord_send(ID, "m-u1"));
+    assert!(!writer.event(ID, &text_ev("a1", "Late."), T0 + 100, None));
+    assert!(!writer.event(ID, &turn_finished(), T0 + 200, None));
+    assert!(!writer.open(ID, "main", chat_facts(true), fresh_state(), None, None));
+    // close/flush after shutdown are harmless no-ops
+    writer.close(ID);
+    writer.flush(ID);
+    writer.flush_all();
+    assert_eq!(
+        rec.paths.lock().unwrap().len(),
+        writes_before,
+        "nothing was written after shutdown"
+    );
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Saved."));
+    assert!(!md.contains("Dropped.") && !md.contains("Late."));
+    // the refused open did not replace the slot's state
+    assert_eq!(writer.note(ID).unwrap(), before);
+}
