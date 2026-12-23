@@ -10,13 +10,13 @@
 import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
 import {
+  LINK_SHOWS,
   MAX_TOOL_INPUT_CHARS,
   WRITER_FIELD_CAPS,
   truncate,
   writerCommandOf,
   writerCommandSpec,
   type WriterCommandSpec,
-  type WriterShow,
 } from "./tool-kinds";
 import { parse as parseYaml } from "yaml";
 import handoffSpec from "@shared/agent-chat-handoff.json";
@@ -523,9 +523,6 @@ function isHandoffComment(v: unknown): v is HandoffComment {
   );
 }
 
-/** The show kinds a Writer row turns into a link: a cut value would link to another file. */
-const LINK_SHOWS: ReadonlySet<WriterShow> = new Set(["path", "note"]);
-
 /** A Writer call's arguments for the note: whole when they fit; else each text value capped in
  *  place, so the record keeps its fields and a reopened row shows them (ADR 2026-12-16). A value
  *  the row links (a path, a note: `spec`'s show kinds) is never cut, since a cut one would link
@@ -693,6 +690,94 @@ function trimEdges(lines: string[]): string[] {
   return lines.slice(a, b);
 }
 
+const TOOL_OUTCOMES: ReadonlySet<string> = new Set(["ok", "error", "rejected"]);
+const SUBAGENT_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "completed",
+  "failed",
+  "stopped",
+  "interrupted",
+]);
+const QUESTION_RESOLUTIONS: ReadonlySet<string> = new Set(["answered", "skipped", "cancelled"]);
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isOptString = (v: unknown) => v === undefined || v === null || typeof v === "string";
+
+/** A hand-edited `writer:tools` entry is kept only when the Rust `Tool` deserializer accepts it
+ *  (same field types, unknown keys ignored; each malformed entry is skipped on both sides). */
+function isSubResume(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if (!(typeof v.at === "number" && Number.isInteger(v.at) && v.at >= 0 && v.at <= 0xffffffff))
+    return false;
+  if (!isOptString(v.summary)) return false;
+  if ("interrupted" in v && typeof v.interrupted !== "boolean") return false;
+  return true;
+}
+
+function isSubagentNote(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if ("role" in v && !isOptString(v.role)) return false;
+  if ("name" in v && typeof v.name !== "string") return false;
+  if ("model" in v && !isOptString(v.model)) return false;
+  if ("ranOn" in v && !isOptString(v.ranOn)) return false;
+  if (
+    "status" in v &&
+    v.status !== null &&
+    (typeof v.status !== "string" || !SUBAGENT_STATUSES.has(v.status))
+  )
+    return false;
+  if ("summary" in v && !isOptString(v.summary)) return false;
+  if ("interrupted" in v && typeof v.interrupted !== "boolean") return false;
+  if ("resumes" in v && !(Array.isArray(v.resumes) && v.resumes.every(isSubResume))) return false;
+  return true;
+}
+
+function isAsk(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if (typeof v.status !== "string" || !QUESTION_RESOLUTIONS.has(v.status)) return false;
+  if (!(
+    Array.isArray(v.answers) &&
+    v.answers.every(
+      (a) =>
+        isRecord(a) &&
+        typeof a.question === "string" &&
+        Array.isArray(a.answers) &&
+        a.answers.every((x) => typeof x === "string"),
+    )
+  ))
+    return false;
+  return true;
+}
+
+function isWriterCommandNote(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if (typeof v.command !== "string") return false;
+  if (!("input" in v)) return false;
+  if (!(Array.isArray(v.streamed) && v.streamed.every((s) => typeof s === "string"))) return false;
+  if ("vault" in v && !isOptString(v.vault)) return false;
+  return true;
+}
+
+function isToolEntry(v: unknown): v is ChatNoteTool {
+  if (!isRecord(v)) return false;
+  if ("id" in v && typeof v.id !== "string") return false;
+  if ("tool" in v && typeof v.tool !== "string") return false;
+  if ("outcome" in v && (typeof v.outcome !== "string" || !TOOL_OUTCOMES.has(v.outcome)))
+    return false;
+  if ("parent" in v && !isOptString(v.parent)) return false;
+  if ("foreign" in v && typeof v.foreign !== "boolean") return false;
+  if ("sub" in v && v.sub !== null && v.sub !== undefined && !isSubagentNote(v.sub)) return false;
+  if (
+    "writerCommand" in v &&
+    v.writerCommand !== null &&
+    v.writerCommand !== undefined &&
+    !isWriterCommandNote(v.writerCommand)
+  )
+    return false;
+  if ("ask" in v && v.ask !== null && v.ask !== undefined && !isAsk(v.ask)) return false;
+  return true;
+}
+
 function parseSection(index: number, role: "user" | "assistant", when: string, raw: string[]) {
   let rest = trimEdges(raw);
   let id = `m${index + 1}`;
@@ -747,7 +832,8 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0) {
     const p = payload(rest[rest.length - 1], "tools");
     if (p !== null) {
-      tools = jsonOr<ChatNoteTool[]>(p) ?? undefined;
+      const raw = jsonOr<unknown>(p);
+      if (Array.isArray(raw)) tools = raw.filter(isToolEntry);
       rest = trimEdges(rest.slice(0, -1));
     }
   }
@@ -839,8 +925,25 @@ export function parseBody(body: string): {
     } else if (sections.length > 0) {
       sections[sections.length - 1].lines.push(line);
     } else {
-      const t = jsonOr<{ messages?: number }>(payload(line, "trimmed"));
-      if (t && typeof t.messages === "number") trimmed = t.messages;
+      const tp = payload(line, "trimmed");
+      if (tp !== null) {
+        let parsed: unknown;
+        let ok = true;
+        try {
+          parsed = JSON.parse(tp);
+        } catch {
+          ok = false;
+        }
+        if (ok) {
+          const rec =
+            typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+              ? (parsed as { messages?: unknown })
+              : null;
+          const n = rec?.messages;
+          // a hand-edited count is accepted only as a non-negative u32 integer, else 0
+          trimmed = isU32(n) ? n : 0;
+        }
+      }
       const c = jsonOr<{ files?: unknown }>(payload(line, "session-changes"));
       if (c && Array.isArray(c.files)) sessionChanges = c.files as FileChangeSummary[];
     }

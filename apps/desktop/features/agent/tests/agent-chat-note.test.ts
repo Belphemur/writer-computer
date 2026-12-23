@@ -781,9 +781,31 @@ describe("handoff comment parse", () => {
 });
 
 describe("malformed note fields follow the shared strict rules", () => {
-  it("drops bad selections, summaries, reasons; last valid session-changes wins; matches the golden", () => {
-    const text = readFileSync(join(FIXTURES, "malformed-fields.md"), "utf8");
-    const parsed = parseChatNote(text);
+  it("drops bad selections, summaries, reasons, tools; keeps indented/oversized quotes as text; matches the golden", () => {
+    for (const name of ["malformed-fields", "malformed-trimmed-float"]) {
+      const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
+      const parsed = parseChatNote(text);
+      expect(parsed.trimmed, name).toBe(0);
+      const projection = {
+        meta: parsed.meta,
+        trimmed: parsed.trimmed,
+        turns: parsed.messages,
+        ...(parsed.sessionChanges ? { sessionChanges: parsed.sessionChanges } : {}),
+        serialized: serializeChatNote(parsed),
+      };
+      const jsonPath = join(FIXTURES, `${name}.parsed.json`);
+      if (process.env.WRITER_UPDATE_GOLDEN || !existsSync(jsonPath)) {
+        writeFileSync(jsonPath, `${JSON.stringify(projection, null, 2)}\n`);
+      }
+      expect(JSON.parse(JSON.stringify(projection)), name).toEqual(
+        JSON.parse(readFileSync(jsonPath, "utf8")),
+      );
+      // stable round trip
+      const round = serializeChatNote(parseChatNote(serializeChatNote(parsed)));
+      expect(round, name).toBe(serializeChatNote(parsed));
+    }
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "malformed-fields.md"), "utf8"));
+    expect(parsed.meta.backend).toBeNull();
     expect(parsed.messages[0]!.selections).toEqual([
       { path: "A.md", from: 1, to: 2, text: "ok" },
       { path: "D.md", from: 0, to: 4294967295, text: "max" },
@@ -793,26 +815,14 @@ describe("malformed note fields follow the shared strict rules", () => {
       { chatId: "p4", title: "FalseReplay", text: "sum", replay: false },
     ]);
     expect(parsed.messages[0]!.reason).toBeUndefined();
+    expect(parsed.messages[0]!.text).toContain("> [from @a.md, lines 4294967296-4294967297]");
+    expect(parsed.messages[0]!.text).toContain('> [from @"a"x, lines 1-2]');
     expect(parsed.messages[1]!.reason).toBe("max-turns");
+    // one malformed tool entry is skipped, the valid entries stay (including an empty sub summary)
+    expect(parsed.messages[1]!.tools).toHaveLength(2);
+    expect(parsed.messages[1]!.tools![1]!.sub?.summary).toBe("");
     expect(parsed.sessionChanges).toEqual([
       { path: "Second.md", status: "added", added: 2, removed: 0 },
     ]);
-    const projection = {
-      meta: parsed.meta,
-      trimmed: parsed.trimmed,
-      turns: parsed.messages,
-      ...(parsed.sessionChanges ? { sessionChanges: parsed.sessionChanges } : {}),
-      serialized: serializeChatNote(parsed),
-    };
-    const jsonPath = join(FIXTURES, "malformed-fields.parsed.json");
-    if (process.env.WRITER_UPDATE_GOLDEN || !existsSync(jsonPath)) {
-      writeFileSync(jsonPath, `${JSON.stringify(projection, null, 2)}\n`);
-    }
-    expect(JSON.parse(JSON.stringify(projection))).toEqual(
-      JSON.parse(readFileSync(jsonPath, "utf8")),
-    );
-    // stable round trip
-    const round = serializeChatNote(parseChatNote(serializeChatNote(parsed)));
-    expect(round).toBe(serializeChatNote(parsed));
   });
 });

@@ -10,6 +10,7 @@ import kinds from "@shared/agent-tools/kinds.json";
 import writerCommands from "@shared/agent-tools/writer-commands.json";
 import {
   editPreview,
+  LINK_SHOWS,
   mcpPrefix,
   permissionSummary,
   readsFile,
@@ -127,6 +128,12 @@ describe("the Claude tool table", () => {
     expect(writerCommandOf({ tool: "writer_vault" })).toBe("vault");
     expect(writerCommandOf({ tool: "mcp__note_writer__vault" })).toBeUndefined();
     expect(writerCommandOf({ tool: "foo_writer_vault" })).toBeUndefined();
+  });
+
+  it("reads the link show kinds from the shared table", () => {
+    expect([...LINK_SHOWS]).toEqual(writerCommands.linkShows);
+    expect(LINK_SHOWS.has("path")).toBe(true);
+    expect(LINK_SHOWS.has("note")).toBe(true);
   });
 
   it("derives what the card says from roles and argument names, not from tool names", () => {

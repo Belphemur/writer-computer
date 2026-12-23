@@ -588,7 +588,12 @@ pub fn parse_body(body: &str) -> ParsedBody {
             cur.2.push(line);
         } else if let Some(p) = comment_payload(line, "trimmed") {
             if let Ok(v) = serde_json::from_str::<Value>(p) {
-                trimmed = v.get("messages").and_then(Value::as_u64).unwrap_or(0) as u32;
+                // a hand-edited count is accepted only as a non-negative u32 integer, else 0
+                trimmed = v
+                    .get("messages")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
             }
         }
     }
@@ -674,7 +679,10 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut tools = None;
     if let Some(last) = rest.last() {
         if let Some(p) = comment_payload(last, "tools") {
-            tools = serde_json::from_str::<Value>(p).ok();
+            // a hand-edited list keeps its well-formed entries and skips a malformed one
+            tools = serde_json::from_str::<Value>(p)
+                .ok()
+                .and_then(|v| super::chat_fold::filter_tool_entries(&v));
             rest = trim_blank_edges(&rest[..rest.len() - 1]);
         }
     }

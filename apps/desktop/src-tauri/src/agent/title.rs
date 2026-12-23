@@ -311,20 +311,30 @@ pub fn model_candidates(setting: Option<&str>, chat_model: Option<&str>) -> Vec<
     out
 }
 
-/// A mention token as the composer writes it: `@"quoted path"` or `@path` (no space, no `@` inside,
-/// no trailing punctuation the tokenizer would cut). Twin of `pathOfToken` in
-/// `features/agent/web/lib/inline-quote.ts`, pinned by `shared/inline-quote-vectors.json`.
-fn is_mention_token(token: &str) -> bool {
-    let Some(rest) = token.strip_prefix('@') else {
-        return false;
-    };
-    if let Some(inner) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        return !inner.is_empty() && !inner.contains('"') && !inner.contains('\n');
+/// The path of `token` when the whole token is exactly one mention token, else `None`. Mirrors
+/// `pathOfToken`'s single-segment rule in `features/agent/web/lib/inline-quote.ts`: `@"quoted
+/// path"` must have its closing quote last (text after it splits into another token), while a
+/// bare `@"name` with no closing quote is the unquoted path `"name`, as the tokenizer reads it.
+/// Pinned by `shared/inline-quote-vectors.json`.
+fn mention_token_path(token: &str) -> Option<String> {
+    let rest = token.strip_prefix('@')?;
+    if let Some(after_open) = rest.strip_prefix('"') {
+        if let Some(close) = after_open.find('"') {
+            let inner = &after_open[..close];
+            let tail = &after_open[close + 1..];
+            if !inner.is_empty() && !inner.contains('\n') {
+                return tail.is_empty().then(|| inner.to_string());
+            }
+        }
     }
-    !rest.is_empty()
-        && !rest.contains(char::is_whitespace)
-        && !rest.contains('@')
-        && !rest.ends_with(|c| ".,;:!?)]}'\"`>*~".contains(c))
+    if rest.is_empty()
+        || rest.contains(char::is_whitespace)
+        || rest.contains('@')
+        || rest.ends_with(|c| ".,;:!?)]}'\"`>*~".contains(c))
+    {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// Is `line` the header of an inline quote: `> [from <mention token>, lines A-B]`?
@@ -333,15 +343,7 @@ fn quote_header(line: &str) -> Option<(String, u32, u32)> {
         regex_lite::Regex::new(r"^>[ ]?\[from (.+), lines (\d+)-(\d+)\]$").expect("header regex")
     });
     let c = HEADER.captures(line)?;
-    let token = c.get(1)?.as_str();
-    if !is_mention_token(token) {
-        return None;
-    }
-    let path = if let Some(inner) = token.strip_prefix("@\"").and_then(|t| t.strip_suffix('"')) {
-        inner.to_string()
-    } else {
-        token.strip_prefix('@')?.to_string()
-    };
+    let path = mention_token_path(c.get(1)?.as_str())?;
     let from = c.get(2)?.as_str().parse().ok()?;
     let to = c.get(3)?.as_str().parse().ok()?;
     Some((path, from, to))

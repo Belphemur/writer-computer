@@ -165,6 +165,8 @@ type WriterTable = {
   toolInputChars: number;
   /** The field caps `capWriterArgs` tries in order (UTF-16 units). */
   writerFieldCaps: number[];
+  /** The show kinds a Writer row turns into a link (a cut value would link elsewhere). */
+  linkShows: WriterShow[];
   /** The accepted prefixes of Writer's MCP server across the backend tables. */
   mcpPrefixes: string[];
   /** The keys the permission card takes a Writer tool's argument from, by its card kind. */
@@ -178,6 +180,8 @@ const WRITER = writerCommands as unknown as WriterTable;
 export const MAX_TOOL_INPUT_CHARS = WRITER.toolInputChars;
 /** The field caps `capWriterArgs` tries in order, shared with the Rust fold. */
 export const WRITER_FIELD_CAPS: readonly number[] = WRITER.writerFieldCaps;
+/** The show kinds a Writer row turns into a link (shared with the Rust fold). */
+export const LINK_SHOWS: ReadonlySet<WriterShow> = new Set(WRITER.linkShows);
 
 const WRITER_SPECS = new Map<string, WriterCommandSpec>(
   Object.entries(WRITER.commands).map(([name, c]) => [name, { ...c, name }]),

@@ -35,9 +35,6 @@ fn max_subagent_summary_chars() -> usize {
     *CAP
 }
 
-/// The link show kinds: a value the row links is never cut (a cut one would link elsewhere).
-const LINK_SHOWS: [&str; 2] = ["path", "note"];
-
 #[derive(Debug, Deserialize)]
 struct WriterCommandsFile {
     commands: HashMap<String, WriterCommandEntry>,
@@ -45,6 +42,8 @@ struct WriterCommandsFile {
     tool_input_chars: usize,
     #[serde(rename = "writerFieldCaps")]
     writer_field_caps: Vec<usize>,
+    #[serde(rename = "linkShows")]
+    link_shows: Vec<String>,
     #[serde(rename = "mcpPrefixes")]
     mcp_prefixes: Vec<String>,
 }
@@ -78,11 +77,8 @@ struct WriterCommands {
 }
 
 impl WriterCommands {
-    fn load() -> Self {
-        let file: WriterCommandsFile = serde_json::from_str(include_str!(
-            "../../../shared/agent-tools/writer-commands.json"
-        ))
-        .expect("shared/agent-tools/writer-commands.json is a valid table");
+    fn from_file(file: WriterCommandsFile) -> Self {
+        let link_shows: HashSet<String> = file.link_shows.into_iter().collect();
         let mut by_name = HashMap::new();
         let mut by_tool = HashMap::new();
         for (name, entry) in file.commands {
@@ -92,7 +88,7 @@ impl WriterCommands {
             let links: HashSet<String> = entry
                 .params
                 .into_iter()
-                .filter(|p| LINK_SHOWS.contains(&p.show.as_str()))
+                .filter(|p| link_shows.contains(&p.show))
                 .map(|p| p.name)
                 .collect();
             by_name.insert(name, WriterSpec { links });
@@ -106,6 +102,14 @@ impl WriterCommands {
             writer_field_caps: file.writer_field_caps,
             mcp_prefixes: file.mcp_prefixes,
         }
+    }
+
+    fn load() -> Self {
+        let file: WriterCommandsFile = serde_json::from_str(include_str!(
+            "../../../shared/agent-tools/writer-commands.json"
+        ))
+        .expect("shared/agent-tools/writer-commands.json is a valid table");
+        Self::from_file(file)
     }
 }
 
@@ -498,6 +502,21 @@ impl<'de> Deserialize<'de> for Tool {
     }
 }
 
+/// Keep only the entries a `Tool` deserializer accepts from a raw `writer:tools` JSON value,
+/// skipping a malformed entry individually on both twins (an AST value of the kept raw entries;
+/// `None` when the value is not an array). The note parser (`chat_store::parse_section`) uses the
+/// same rule so the raw turn JSON and the folded state agree.
+pub(crate) fn filter_tool_entries(value: &Value) -> Option<Value> {
+    let items = value.as_array()?;
+    Some(Value::Array(
+        items
+            .iter()
+            .filter(|item| serde_json::from_value::<Tool>((*item).clone()).is_ok())
+            .cloned()
+            .collect(),
+    ))
+}
+
 impl Tool {
     fn new(id: String, tool: String, parent: Option<String>, foreign: bool) -> Self {
         let mut order = vec!["id", "tool", "input", "outcome"];
@@ -726,10 +745,32 @@ pub fn session_changes_files(s: &SessionChangesState) -> Vec<FileChangeSummary> 
 // ---------------------------------------------------------------------------------------------
 // State constructors and messages
 
-const DEFAULT_BACKEND_ID: &str = "claude";
+/// The backend facts shared with the web picker (`shared/agent-backends.json`): the default
+/// backend id and which backend ids use the chat id as their CLI session id.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBackends {
+    pub default_backend_id: String,
+    pub session_backend_ids: Vec<String>,
+}
+
+impl AgentBackends {
+    /// Is the chat id also the backend's session id? An empty id is never a backend.
+    pub fn chat_id_is_session(&self, backend_id: &str) -> bool {
+        !backend_id.is_empty() && self.session_backend_ids.iter().any(|id| id == backend_id)
+    }
+}
+
+fn agent_backends() -> &'static AgentBackends {
+    static BACKENDS: LazyLock<AgentBackends> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../shared/agent-backends.json"))
+            .expect("shared/agent-backends.json is valid")
+    });
+    &BACKENDS
+}
 
 fn chat_id_is_session(backend_id: &str) -> bool {
-    backend_id == DEFAULT_BACKEND_ID || backend_id.is_empty()
+    agent_backends().chat_id_is_session(backend_id)
 }
 
 pub fn empty_meta(chat_id: &str, now: i64, backend_id: &str) -> NoteMeta {
@@ -1078,7 +1119,7 @@ pub fn apply_subagent_event(sub: &mut Sub, ev: &AgentEvent, calls: usize) -> boo
                 changed = true;
             }
             if let Some(r) = report {
-                if !r.is_empty() && sub.summary.is_none() {
+                if !r.is_empty() && sub.summary.as_deref().is_none_or(str::is_empty) {
                     push_key(&mut sub.order, "summary");
                     sub.summary = Some(kept_report(r));
                     changed = true;
@@ -2023,9 +2064,16 @@ pub fn parse_note(text: &str) -> Result<NoteState, String> {
                 chat_store::Role::User => Role::User,
                 chat_store::Role::Assistant => Role::Assistant,
             };
-            let tools = t
-                .tools
-                .and_then(|v| serde_json::from_value::<Vec<Tool>>(v).ok());
+            // a hand-edited tool list keeps its well-formed entries and skips a malformed one
+            let tools = t.tools.and_then(|v| {
+                let items = v.as_array()?;
+                Some(
+                    items
+                        .iter()
+                        .filter_map(|item| serde_json::from_value::<Tool>(item.clone()).ok())
+                        .collect::<Vec<Tool>>(),
+                )
+            });
             let changes = t
                 .changes
                 .and_then(|v| serde_json::from_value::<TurnChangesSummary>(v).ok());

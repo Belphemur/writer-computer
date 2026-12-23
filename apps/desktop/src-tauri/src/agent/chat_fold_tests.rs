@@ -472,24 +472,60 @@ fn subagent_report_cap_comes_from_the_shared_file() {
 #[test]
 fn malformed_fields_match_the_ts_projection() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes");
-    let md = std::fs::read_to_string(dir.join("malformed-fields.md")).unwrap();
-    let golden: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("malformed-fields.parsed.json")).unwrap(),
-    )
-    .unwrap();
-    // raw parse: meta, turns and trimmed equal the TS parseChatNote projection
-    let (meta, body) = chat_store::parse_note(&md).unwrap();
-    assert_eq!(serde_json::to_value(&meta).unwrap(), golden["meta"], "meta");
-    assert_eq!(
-        serde_json::to_value(&body.turns).unwrap(),
-        golden["turns"],
-        "turns"
-    );
-    assert_eq!(body.trimmed as u64, golden["trimmed"].as_u64().unwrap());
+    for name in ["malformed-fields", "malformed-trimmed-float"] {
+        let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
+        let golden: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!("{name}.parsed.json"))).unwrap(),
+        )
+        .unwrap();
+        // raw parse: meta, turns and trimmed equal the TS parseChatNote projection
+        let (meta, body) = chat_store::parse_note(&md).unwrap();
+        assert_eq!(
+            serde_json::to_value(&meta).unwrap(),
+            golden["meta"],
+            "{name} meta"
+        );
+        assert_eq!(
+            serde_json::to_value(&body.turns).unwrap(),
+            golden["turns"],
+            "{name} turns"
+        );
+        assert_eq!(
+            body.trimmed as u64,
+            golden["trimmed"].as_u64().unwrap(),
+            "{name} trimmed"
+        );
+        let state = parse_note(&md).unwrap();
+        assert_eq!(
+            state.trimmed, 0,
+            "{name}: an out-of-range trimmed count is 0"
+        );
+        let doc = ChatNoteDoc {
+            meta: state.meta.clone(),
+            messages: state.messages.clone(),
+            trimmed: state.trimmed,
+            session_changes: state.session_changes.as_ref().map(session_changes_files),
+            extra_frontmatter: state.extra_frontmatter.clone(),
+            handoff: state.handoff.clone(),
+        };
+        assert_eq!(
+            serialize_note(&doc),
+            golden["serialized"].as_str().unwrap(),
+            "{name}: serialized round trip"
+        );
+    }
 
     // fold state: same strict field rules as the TS twin
+    let md = std::fs::read_to_string(dir.join("malformed-fields.md")).unwrap();
     let state = parse_note(&md).unwrap();
+    assert_eq!(state.meta.backend, None, "an empty backend id is absent");
     assert_eq!(state.messages[0].reason, None);
+    assert!(state.messages[0]
+        .text
+        .contains("> [from @a.md, lines 4294967296-4294967297]"));
+    assert!(state.messages[0]
+        .text
+        .contains("> [from @\"a\"x, lines 1-2]"));
     assert_eq!(state.messages[1].reason, Some(TurnFinishReason::MaxTurns));
     assert_eq!(
         serde_json::to_value(state.messages[0].selections.as_ref().unwrap()).unwrap(),
@@ -505,25 +541,63 @@ fn malformed_fields_match_the_ts_projection() {
             {"chatId": "p4", "title": "FalseReplay", "text": "sum", "replay": false}
         ])
     );
+    let tools = state.messages[1].tools.as_ref().expect("valid tools kept");
+    assert_eq!(tools.len(), 2, "one malformed tool entry is skipped");
+    assert_eq!(tools[0].id, "toolu_1");
+    assert_eq!(tools[1].sub.as_ref().unwrap().summary.as_deref(), Some(""));
     let files = state.session_changes.as_ref().map(session_changes_files);
+    let golden: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("malformed-fields.parsed.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         serde_json::to_value(files).unwrap(),
         golden["sessionChanges"],
         "last valid session-changes wins"
     );
+}
 
-    // parse -> serialize agrees byte for byte with the golden TS serializeChatNote
-    let doc = ChatNoteDoc {
-        meta: state.meta.clone(),
-        messages: state.messages.clone(),
-        trimmed: state.trimmed,
-        session_changes: state.session_changes.as_ref().map(session_changes_files),
-        extra_frontmatter: state.extra_frontmatter.clone(),
-        handoff: state.handoff.clone(),
-    };
-    assert_eq!(
-        serialize_note(&doc),
-        golden["serialized"].as_str().unwrap(),
-        "serialized round trip"
-    );
+#[test]
+fn chat_id_is_session_and_the_default_backend_come_from_the_shared_file() {
+    assert!(chat_id_is_session("claude"));
+    assert!(!chat_id_is_session(""));
+    assert!(!chat_id_is_session("other"));
+    assert_eq!(agent_backends().default_backend_id, "claude");
+    // change the parsed object, not the source: the rule follows the shared file's values
+    let mut v: Value =
+        serde_json::from_str(include_str!("../../../shared/agent-backends.json")).unwrap();
+    let base: AgentBackends = serde_json::from_value(v.clone()).unwrap();
+    assert!(base.chat_id_is_session("claude"));
+    v["sessionBackendIds"] = serde_json::json!(["other"]);
+    v["defaultBackendId"] = serde_json::json!("other");
+    let changed: AgentBackends = serde_json::from_value(v).unwrap();
+    assert!(!changed.chat_id_is_session("claude"));
+    assert!(changed.chat_id_is_session("other"));
+    assert!(!changed.chat_id_is_session(""));
+    assert_eq!(changed.default_backend_id, "other");
+}
+
+#[test]
+fn link_shows_come_from_the_shared_writer_commands_table() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shared/agent-tools/writer-commands.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let base: WriterCommandsFile = serde_json::from_value(v.clone()).unwrap();
+    let base_links = WriterCommands::from_file(base)
+        .by_name
+        .get("read")
+        .expect("read command")
+        .links
+        .clone();
+    assert!(base_links.contains("file") && base_links.contains("path"));
+    // change the parsed object, not the source: the link kinds follow the shared table
+    v["linkShows"] = serde_json::json!(["text"]);
+    let changed: WriterCommandsFile = serde_json::from_value(v).unwrap();
+    let changed_links = WriterCommands::from_file(changed)
+        .by_name
+        .get("read")
+        .expect("read command")
+        .links
+        .clone();
+    assert!(!changed_links.contains("file") && !changed_links.contains("path"));
 }

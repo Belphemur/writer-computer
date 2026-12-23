@@ -19,6 +19,9 @@ pub const PATH: &str = "../shared/agent-tools/writer-commands.json";
 pub const TOOL_INPUT_CHARS: usize = 500;
 /// The caps `capWriterArgs` tries in order on each text value of a Writer call's arguments.
 pub const WRITER_FIELD_CAPS: [usize; 3] = [200, 60, 20];
+/// The show kinds a Writer row turns into a link: a cut value would link to another file. Shared
+/// with the Rust fold and the web note writer through the generated table (`linkShows`).
+pub const LINK_SHOWS: [&str; 2] = ["path", "note"];
 
 /// The accepted prefixes of Writer's MCP server across the backend tables: each table's
 /// `mcp.serverPrefix` with `{server}` replaced by Writer's server name, sorted.
@@ -61,6 +64,7 @@ pub fn table_of<'a>(commands: impl Iterator<Item = &'a CommandSpec>) -> Value {
         "server": mcp::SERVER_NAME,
         "toolInputChars": TOOL_INPUT_CHARS,
         "writerFieldCaps": WRITER_FIELD_CAPS,
+        "linkShows": LINK_SHOWS,
         "mcpPrefixes": mcp_prefixes(),
         "cardArgs": card_args(),
         "commands": out,
