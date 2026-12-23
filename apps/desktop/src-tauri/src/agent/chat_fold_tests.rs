@@ -115,9 +115,6 @@ struct Fixture {
     now: i64,
     #[serde(default)]
     owner: Option<OwnerFact>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    max_bytes: Option<usize>,
 }
 
 fn fixture_dir() -> PathBuf {
@@ -283,6 +280,21 @@ fn event_sequence_goldens_match_the_shared_fixtures() {
             body.trimmed as u64,
             golden["trimmed"].as_u64().unwrap(),
             "{stem}: trimmed"
+        );
+        // parse -> serialize round-trips: a dropped field (selections, summaries, key order) fails
+        let state = parse_note(&expected_md).unwrap_or_else(|e| panic!("{stem}: parse_note: {e}"));
+        let doc = ChatNoteDoc {
+            meta: state.meta.clone(),
+            messages: state.messages.clone(),
+            trimmed: state.trimmed,
+            session_changes: state.session_changes.as_ref().map(session_changes_files),
+            extra_frontmatter: state.extra_frontmatter.clone(),
+            handoff: state.handoff.clone(),
+        };
+        assert_eq!(
+            serialize_note(&doc),
+            expected_md,
+            "{stem}: parse -> serialize round trip"
         );
     }
 }

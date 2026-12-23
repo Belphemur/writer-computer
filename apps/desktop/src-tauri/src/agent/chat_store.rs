@@ -243,11 +243,24 @@ impl Role {
 }
 
 /// One message of the transcript.
+/// One quoted selection of a user message (its `writer:msg` comment's `selections`): what was
+/// sent, so a reopened chat renders the same blockquote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionQuote {
+    pub path: String,
+    pub from: u32,
+    pub to: u32,
+    pub text: String,
+}
+
 /// A branch summary a user message carried (its `writer:msg` comment's `summaries`): the summary of
 /// the parent chat the new chat started from. Kept for the replay, so a resumed branched chat
 /// still knows where it came from.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SummaryQuote {
+    pub chat_id: String,
     pub title: String,
     pub text: String,
     /// The text is a replay of the parent, not a summary the agent wrote.
@@ -286,9 +299,13 @@ pub struct Turn {
     #[specta(type = Option<specta_typescript::Unknown>)]
     pub changes: Option<Value>,
     /// The branch summaries of a user message (the pane reads them from the note itself).
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     #[specta(skip)]
     pub summaries: Vec<SummaryQuote>,
+    /// The quoted selections of a user message (its `writer:msg` comment's `selections`).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[specta(skip)]
+    pub selections: Vec<SelectionQuote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
@@ -467,6 +484,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut steer = false;
     let mut unsent = false;
     let mut summaries: Vec<SummaryQuote> = Vec::new();
+    let mut selections: Vec<SelectionQuote> = Vec::new();
     if let Some(first) = rest.first() {
         if let Some(p) = comment_payload(first, "msg") {
             if let Ok(v) = serde_json::from_str::<Value>(p) {
@@ -481,6 +499,11 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
                     .get("summaries")
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(summary_quote).collect())
+                    .unwrap_or_default();
+                selections = v
+                    .get("selections")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(selection_quote).collect())
                     .unwrap_or_default();
                 steer = v.get("steer").and_then(Value::as_bool) == Some(true);
                 unsent = v.get("unsent").and_then(Value::as_bool) == Some(true);
@@ -547,14 +570,32 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
         tools,
         changes,
         summaries,
+        selections,
     }
 }
 
 fn summary_quote(v: &Value) -> Option<SummaryQuote> {
     Some(SummaryQuote {
+        chat_id: v.get("chatId")?.as_str()?.to_string(),
         title: v.get("title")?.as_str()?.to_string(),
         text: v.get("text")?.as_str()?.to_string(),
         replay: v.get("replay").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+fn selection_quote(v: &Value) -> Option<SelectionQuote> {
+    let path = v.get("path")?.as_str()?.to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let from = u32::try_from(v.get("from")?.as_u64()?).ok()?;
+    let to = u32::try_from(v.get("to")?.as_u64()?).ok()?;
+    let text = v.get("text")?.as_str()?.to_string();
+    Some(SelectionQuote {
+        path,
+        from,
+        to,
+        text,
     })
 }
 

@@ -69,7 +69,6 @@ type SequenceInput = {
   steps: Step[];
   now: number;
   owner: { device: string; epoch: number } | null;
-  maxBytes?: number;
 };
 
 /** Run one fixture input through the TS fold (the one algorithm both twins share). */

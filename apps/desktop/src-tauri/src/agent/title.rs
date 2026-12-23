@@ -324,19 +324,56 @@ fn is_mention_token(token: &str) -> bool {
 }
 
 /// Is `line` the header of an inline quote: `> [from <mention token>, lines A-B]`?
-fn is_quote_header(line: &str) -> bool {
+fn quote_header(line: &str) -> Option<(String, u32, u32)> {
     static HEADER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^>[ ]?\[from (.+), lines (\d+)-(\d+)\]$").expect("header regex")
     });
-    HEADER
-        .captures(line)
-        .is_some_and(|c| is_mention_token(&c[1]))
+    let c = HEADER.captures(line)?;
+    let token = c.get(1)?.as_str();
+    if !is_mention_token(token) {
+        return None;
+    }
+    let path = if let Some(inner) = token.strip_prefix("@\"").and_then(|t| t.strip_suffix('"')) {
+        inner.to_string()
+    } else {
+        token.strip_prefix('@')?.to_string()
+    };
+    let from = c.get(2)?.as_str().parse().ok()?;
+    let to = c.get(3)?.as_str().parse().ok()?;
+    Some((path, from, to))
+}
+
+fn is_quote_header(line: &str) -> bool {
+    quote_header(line).is_some()
+}
+
+/// The inline-quote headers of `text` (path and line range of each block), in order. Mirrors
+/// `parseQuotes` in `features/agent/web/lib/inline-quote.ts`.
+pub(crate) fn quote_refs(text: &str) -> Vec<(String, u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur: Option<(String, u32, u32)> = None;
+    for line in text.lines() {
+        if let Some(h) = quote_header(line) {
+            if let Some(q) = cur.take() {
+                out.push(q);
+            }
+            cur = Some(h);
+        } else if cur.is_some() && line.starts_with('>') {
+            // the block continues through its `>` lines
+        } else if let Some(q) = cur.take() {
+            out.push(q);
+        }
+    }
+    if let Some(q) = cur {
+        out.push(q);
+    }
+    out
 }
 
 /// A user message without its inline quotes (a header line and the `>` lines under it, the note
 /// selection the composer put in the text): the title is about what the user asked, not what they
 /// quoted. A `>` line outside a block is the user's own quote and stays.
-fn without_quotes(text: &str) -> String {
+pub(crate) fn without_quotes(text: &str) -> String {
     let mut in_block = false;
     text.lines()
         .filter(|l| {

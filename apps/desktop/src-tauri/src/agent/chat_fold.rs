@@ -4,20 +4,185 @@
 //! `apps/desktop/tests/fixtures/agent-chat-notes/event-sequences/` pin both sides byte for byte.
 //! No clock, no IO, no randomness: `now` is passed in.
 
-use super::chat_store::{self, HandoffComment};
+use super::chat_store::{self, HandoffComment, SelectionQuote, SummaryQuote};
 use super::events::{
     AgentEvent, ContextRef, FileChangeSummary, QuestionAnswer, QuestionResolution,
     SessionChangesSummary, SubagentRunStatus, ToolOutcome, TurnChangesSummary, TurnFinishReason,
     UsageScope,
 };
 use super::ports::ChatSessionInfo;
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 pub const DEFAULT_REPLAY_TOKENS: usize = chat_store::DEFAULT_REPLAY_TOKENS;
 const MAX_SUBAGENT_SUMMARY_CHARS: usize = 16 * 1024;
 const MAX_TOOL_INPUT_CHARS: usize = 500;
+
+/// The caps `capWriterArgs` tries in order on each text value of a Writer call's arguments.
+const WRITER_FIELD_CAPS: [usize; 3] = [200, 60, 20];
+
+/// The link show kinds: a value the row links is never cut (a cut one would link elsewhere).
+const LINK_SHOWS: [&str; 2] = ["path", "note"];
+
+#[derive(Debug, Deserialize)]
+struct WriterCommandsFile {
+    commands: HashMap<String, WriterCommandEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriterCommandEntry {
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    params: Vec<WriterParamEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriterParamEntry {
+    name: String,
+    show: String,
+}
+
+/// One Writer command's arguments as the note's folds read them: the keys a row links.
+#[derive(Debug)]
+struct WriterSpec {
+    links: HashSet<String>,
+}
+
+struct WriterCommands {
+    by_name: HashMap<String, WriterSpec>,
+    by_tool: HashMap<String, String>,
+}
+
+impl WriterCommands {
+    fn load() -> Self {
+        let file: WriterCommandsFile = serde_json::from_str(include_str!(
+            "../../../shared/agent-tools/writer-commands.json"
+        ))
+        .expect("shared/agent-tools/writer-commands.json is a valid table");
+        let mut by_name = HashMap::new();
+        let mut by_tool = HashMap::new();
+        for (name, entry) in file.commands {
+            if let Some(tool) = entry.tool {
+                by_tool.insert(tool, name.clone());
+            }
+            let links: HashSet<String> = entry
+                .params
+                .into_iter()
+                .filter(|p| LINK_SHOWS.contains(&p.show.as_str()))
+                .map(|p| p.name)
+                .collect();
+            by_name.insert(name, WriterSpec { links });
+        }
+        // a tool name must resolve to the command's spec even when that command is removed
+        by_tool.retain(|_, command| by_name.contains_key(command));
+        Self { by_name, by_tool }
+    }
+}
+
+fn writer_commands() -> &'static WriterCommands {
+    static TABLE: LazyLock<WriterCommands> = LazyLock::new(WriterCommands::load);
+    &TABLE
+}
+
+/// `writerCommandSpec` for a command name.
+fn writer_command_spec(command: &str) -> Option<&'static WriterSpec> {
+    writer_commands().by_name.get(command)
+}
+
+/// Is `prefix` the MCP server prefix of Writer's server? (Every backend's table prefix ends in
+/// `_` and names Writer's server `writer`.)
+fn is_writer_tool_prefix(prefix: &str) -> bool {
+    if !prefix.ends_with('_') {
+        return false;
+    }
+    let trimmed = prefix.trim_end_matches('_');
+    trimmed == "writer" || trimmed.ends_with("_writer")
+}
+
+/// `writerCommandOf`: the Writer command a call's `tool` names, `None` for any other tool or a
+/// call marked another server's (`foreign`). Reads `shared/agent-tools/writer-commands.json`.
+fn writer_command_of(tool: &str, foreign: bool) -> Option<&'static str> {
+    if foreign {
+        return None;
+    }
+    let table = writer_commands();
+    table.by_tool.iter().find_map(|(name, command)| {
+        let prefix = tool.strip_suffix(name)?;
+        (prefix.ends_with('_')
+            && is_writer_tool_prefix(prefix)
+            && table.by_name.contains_key(command))
+        .then_some(command.as_str())
+    })
+}
+
+/// `overChars` + `truncate` from `tool-kinds.ts`: whole when at most `max` code points (and no
+/// longer than `max` UTF-16 units), else the first `max - 1` code points and `…`.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if utf16_len(text) <= max {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > max {
+        let mut out: String = chars.iter().take(max - 1).collect();
+        out.push('…');
+        out
+    } else {
+        text.to_string()
+    }
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The longest prefix of `text` of at most `max_units` UTF-16 units, kept on a character boundary.
+fn take_utf16(text: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (i, c) in text.char_indices() {
+        let u = c.len_utf16();
+        if units + u > max_units {
+            return &text[..i];
+        }
+        units += u;
+    }
+    text
+}
+
+fn json_utf16_len(value: &Value) -> usize {
+    utf16_len(&serde_json::to_string(value).unwrap_or_default())
+}
+
+/// `capWriterArgs` (chat-note.ts): a call's arguments for the note, whole when they fit, else each
+/// text value capped in place (a linked value never cut), falling back to `capToolInput`.
+fn cap_writer_args(input: &Value, spec: Option<&WriterSpec>) -> Value {
+    let Some(rec) = input.as_object() else {
+        return cap_tool_input(input);
+    };
+    if json_utf16_len(input) <= MAX_TOOL_INPUT_CHARS {
+        return input.clone();
+    }
+    let empty = HashSet::new();
+    let links = spec.map(|s| &s.links).unwrap_or(&empty);
+    for max in WRITER_FIELD_CAPS {
+        let mut capped = serde_json::Map::new();
+        for (k, v) in rec {
+            let value = match v {
+                Value::String(s) if !links.contains(k) => Value::String(truncate_chars(s, max)),
+                _ => v.clone(),
+            };
+            capped.insert(k.clone(), value);
+        }
+        let value = Value::Object(capped);
+        if json_utf16_len(&value) <= MAX_TOOL_INPUT_CHARS {
+            return value;
+        }
+    }
+    cap_tool_input(input)
+}
 
 // ---------------------------------------------------------------------------------------------
 // Note state and wire shapes (mirroring `chat-note.ts`)
@@ -134,25 +299,9 @@ impl Default for NoteMeta {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SelectionQuote {
-    pub path: String,
-    pub from: u32,
-    pub to: u32,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SummaryQuote {
-    pub chat_id: String,
-    pub title: String,
-    pub text: String,
-    pub replay: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One resume of a sub-agent run (a `running` status after it ended): the call count then and
+/// the report/interruption it had.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubResume {
     pub at: usize,
@@ -162,27 +311,73 @@ pub struct SubResume {
     pub interrupted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Sub {
-    #[serde(default)]
     pub role: Option<String>,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub ran_on: Option<String>,
-    #[serde(default)]
     pub status: Option<SubagentRunStatus>,
-    #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
     pub interrupted: bool,
-    #[serde(default)]
     pub resumes: Vec<SubResume>,
-    #[serde(skip, default)]
     pub order: Vec<&'static str>,
+}
+
+impl<'de> Deserialize<'de> for Sub {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct SubVisitor;
+        impl<'de> Visitor<'de> for SubVisitor {
+            type Value = Sub;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sub-agent note")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Sub, A::Error> {
+                let mut s = Sub::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "role" => {
+                            s.role = map.next_value()?;
+                            s.order.push("role");
+                        }
+                        "name" => {
+                            s.name = map.next_value()?;
+                            s.order.push("name");
+                        }
+                        "model" => {
+                            s.model = map.next_value()?;
+                            s.order.push("model");
+                        }
+                        "ranOn" => {
+                            s.ran_on = map.next_value()?;
+                            s.order.push("ranOn");
+                        }
+                        "status" => {
+                            s.status = map.next_value()?;
+                            s.order.push("status");
+                        }
+                        "summary" => {
+                            s.summary = map.next_value()?;
+                            s.order.push("summary");
+                        }
+                        "interrupted" => {
+                            s.interrupted = map.next_value()?;
+                            s.order.push("interrupted");
+                        }
+                        "resumes" => {
+                            s.resumes = map.next_value()?;
+                            s.order.push("resumes");
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(s)
+            }
+        }
+        d.deserialize_map(SubVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,33 +397,89 @@ pub struct WriterCommandNote {
     pub vault: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub tool: String,
-    #[serde(default)]
     pub input: Value,
-    #[serde(default = "default_outcome")]
     pub outcome: ToolOutcome,
-    #[serde(default)]
     pub parent: Option<String>,
-    #[serde(default)]
     pub foreign: bool,
-    #[serde(default)]
     pub sub: Option<Sub>,
-    #[serde(default)]
     pub writer_command: Option<WriterCommandNote>,
-    #[serde(default)]
     pub ask: Option<Ask>,
-    #[serde(skip, default)]
     pub order: Vec<&'static str>,
 }
 
-fn default_outcome() -> ToolOutcome {
-    ToolOutcome::Rejected
+impl<'de> Deserialize<'de> for Tool {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ToolVisitor;
+        impl<'de> Visitor<'de> for ToolVisitor {
+            type Value = Tool;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a tool note")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Tool, A::Error> {
+                let mut t = Tool {
+                    id: String::new(),
+                    tool: String::new(),
+                    input: Value::Null,
+                    outcome: ToolOutcome::Rejected,
+                    parent: None,
+                    foreign: false,
+                    sub: None,
+                    writer_command: None,
+                    ask: None,
+                    order: Vec::new(),
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" => {
+                            t.id = map.next_value()?;
+                            t.order.push("id");
+                        }
+                        "tool" => {
+                            t.tool = map.next_value()?;
+                            t.order.push("tool");
+                        }
+                        "input" => {
+                            t.input = map.next_value()?;
+                            t.order.push("input");
+                        }
+                        "outcome" => {
+                            t.outcome = map.next_value()?;
+                            t.order.push("outcome");
+                        }
+                        "parent" => {
+                            t.parent = map.next_value()?;
+                            t.order.push("parent");
+                        }
+                        "foreign" => {
+                            t.foreign = map.next_value()?;
+                            t.order.push("foreign");
+                        }
+                        "sub" => {
+                            t.sub = map.next_value()?;
+                            t.order.push("sub");
+                        }
+                        "writerCommand" => {
+                            t.writer_command = map.next_value()?;
+                            t.order.push("writerCommand");
+                        }
+                        "ask" => {
+                            t.ask = map.next_value()?;
+                            t.order.push("ask");
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(t)
+            }
+        }
+        d.deserialize_map(ToolVisitor)
+    }
 }
 
 impl Tool {
@@ -491,28 +742,21 @@ pub fn note_state_from_doc(doc: ChatNoteDoc) -> NoteState {
 }
 
 fn preview_of(text: &str) -> String {
-    let one = strip_quotes_min(text)
+    let one = super::title::without_quotes(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let count = one.chars().count();
-    if count > 160 {
-        format!("{}…", one.chars().take(159).collect::<String>())
+    if utf16_len(&one) > 160 {
+        format!("{}…", take_utf16(&one, 159))
     } else {
         one
     }
 }
 
-/// The inline-quote blocks are UI syntax; a plain text (the common case) is returned as it is.
-fn strip_quotes_min(text: &str) -> String {
-    text.to_string()
-}
-
 fn title_from_message(text: &str) -> String {
     let one = preview_of(text);
-    let count = one.chars().count();
-    if count > 60 {
-        format!("{}…", one.chars().take(59).collect::<String>().trim_end())
+    if utf16_len(&one) > 60 {
+        format!("{}…", take_utf16(&one, 59).trim_end())
     } else if one.is_empty() {
         "New chat".into()
     } else {
@@ -597,7 +841,9 @@ fn is_chat_file_ref(r: &ContextRef) -> Option<&str> {
     }
 }
 
-fn selection_quotes(refs: &[ContextRef]) -> Vec<SelectionQuote> {
+fn selection_quotes(refs: &[ContextRef], text: &str) -> Vec<SelectionQuote> {
+    // an inline quote's footer entry has no text of its own: it is in the message text
+    let quotes = super::title::quote_refs(text);
     refs.iter()
         .filter_map(|r| match r {
             ContextRef::Selection {
@@ -605,12 +851,21 @@ fn selection_quotes(refs: &[ContextRef]) -> Vec<SelectionQuote> {
                 text,
                 from_line,
                 to_line,
-            } => Some(SelectionQuote {
-                path: path.clone(),
-                from: *from_line,
-                to: *to_line,
-                text: text.clone(),
-            }),
+            } => {
+                let quote_ref = text.is_empty()
+                    && quotes
+                        .iter()
+                        .any(|(p, f, t)| p == path && *f == *from_line && *t == *to_line);
+                if quote_ref {
+                    return None;
+                }
+                Some(SelectionQuote {
+                    path: path.clone(),
+                    from: *from_line,
+                    to: *to_line,
+                    text: text.clone(),
+                })
+            }
             _ => None,
         })
         .collect()
@@ -643,7 +898,7 @@ fn user_note_message(msg: &SentMessage) -> ChatNoteMessage {
         .filter_map(is_chat_file_ref)
         .map(str::to_string)
         .collect();
-    let selections = selection_quotes(&msg.context);
+    let selections = selection_quotes(&msg.context, &msg.text);
     let summaries = summary_quotes(&msg.context);
     ChatNoteMessage {
         role: Role::User,
@@ -802,10 +1057,10 @@ pub fn calls_of_run(written: &[ChatNoteMessage], in_flight: &[Tool], call_id: &s
 
 fn cap_tool_input(input: &Value) -> Value {
     let json = serde_json::to_string(input).unwrap_or_default();
-    if json.chars().count() <= MAX_TOOL_INPUT_CHARS {
+    if utf16_len(&json) <= MAX_TOOL_INPUT_CHARS {
         return input.clone();
     }
-    let body: String = json.chars().take(MAX_TOOL_INPUT_CHARS - 1).collect();
+    let body = take_utf16(&json, MAX_TOOL_INPUT_CHARS - 1);
     Value::String(format!("{body}…"))
 }
 
@@ -899,14 +1154,15 @@ fn tools_of(events: &[AgentEvent], written: &[ChatNoteMessage]) -> AssistantFold
                 let Some(t) = find_tool_mut(&mut tools, tool_call_id) else {
                     continue;
                 };
-                t.input = cap_tool_input(input);
+                let writer = writer_command_of(&t.tool, t.foreign);
+                let spec = writer.and_then(writer_command_spec);
+                t.input = cap_writer_args(input, spec);
                 if let Some(w) = writer_command {
                     t.push_order("writerCommand");
+                    let writer_input = serde_json::to_value(&w.input).unwrap_or(Value::Null);
                     t.writer_command = Some(WriterCommandNote {
                         command: w.command.clone(),
-                        input: cap_tool_input(
-                            &serde_json::to_value(&w.input).unwrap_or(Value::Null),
-                        ),
+                        input: cap_writer_args(&writer_input, writer_command_spec(&w.command)),
                         streamed: w.streamed.clone(),
                         vault: w.vault.clone(),
                     });
@@ -1732,8 +1988,8 @@ pub fn parse_note(text: &str) -> Result<NoteState, String> {
                 reason: t.reason.as_deref().and_then(parse_finish_reason),
                 text: t.text,
                 context: t.context,
-                selections: None,
-                summaries: None,
+                selections: (!t.selections.is_empty()).then_some(t.selections),
+                summaries: (!t.summaries.is_empty()).then_some(t.summaries),
                 images: t.images,
                 steer: t.steer,
                 unsent: t.unsent,
