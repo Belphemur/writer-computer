@@ -29,6 +29,7 @@ import { useSettingsStore } from "@/stores/settings-store";
 import { FIXTURE_ID, registerFixtureBackend } from "./helpers/fixture-backend";
 import backendsSpec from "@shared/agent-backends.json";
 import { chatIdIsSession, DEFAULT_BACKEND_ID } from "@features/agent/web/lib/backends";
+import { agentSettingDefault } from "@features/agent/web/lib/agent-settings";
 
 const get = () => useAgentStore.getState();
 const backendOf = (id: string) => get().chats[id]!.backendId;
@@ -154,6 +155,8 @@ describe("Choose binary…", () => {
 describe("shared backend rules", () => {
   it("reads the default and session backends from shared/agent-backends.json", () => {
     expect(DEFAULT_BACKEND_ID).toBe(backendsSpec.defaultBackendId);
+    // the settings schema keeps the same default as the shared table (one contract, no drift)
+    expect(agentSettingDefault("agent.default-backend")).toBe(backendsSpec.defaultBackendId);
     expect(chatIdIsSession(DEFAULT_BACKEND_ID)).toBe(
       backendsSpec.sessionBackendIds.includes(DEFAULT_BACKEND_ID),
     );
