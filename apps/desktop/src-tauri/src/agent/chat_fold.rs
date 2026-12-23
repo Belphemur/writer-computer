@@ -618,14 +618,25 @@ impl<'de> Deserialize<'de> for Tool {
 /// Keep only the entries a `Tool` deserializer accepts from a raw `writer:tools` JSON value,
 /// skipping a malformed entry individually on both twins (an AST value of the kept raw entries;
 /// `None` when the value is not an array). The note parser (`chat_store::parse_section`) uses the
-/// same rule so the raw turn JSON and the folded state agree.
+/// same rule so the raw turn JSON and the folded state agree. The nested `writerCommand` and `ask`
+/// objects are reduced to the canonical shape the TS `normalizeToolEntry` writes (dropping an
+/// explicit `vault: null` and canonical key order); the rest of each entry stays verbatim.
 pub(crate) fn filter_tool_entries(value: &Value) -> Option<Value> {
     let items = value.as_array()?;
     Some(Value::Array(
         items
             .iter()
-            .filter(|item| serde_json::from_value::<Tool>((*item).clone()).is_ok())
-            .cloned()
+            .filter_map(|item| {
+                let tool: Tool = serde_json::from_value(item.clone()).ok()?;
+                let mut obj = item.as_object()?.clone();
+                if let Some(w) = &tool.writer_command {
+                    obj.insert("writerCommand".into(), serde_json::to_value(w).ok()?);
+                }
+                if let Some(a) = &tool.ask {
+                    obj.insert("ask".into(), serde_json::to_value(a).ok()?);
+                }
+                Some(Value::Object(obj))
+            })
             .collect(),
     ))
 }
@@ -2182,7 +2193,7 @@ pub fn parse_note(text: &str) -> Result<NoteState, String> {
             });
             let changes = t
                 .changes
-                .and_then(|v| serde_json::from_value::<TurnChangesSummary>(v).ok());
+                .and_then(|v| chat_store::parse_turn_changes_summary(&v));
             ChatNoteMessage {
                 role,
                 id: t.id,

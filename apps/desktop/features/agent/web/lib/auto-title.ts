@@ -88,12 +88,14 @@ export const REGENERATE_REFUSAL_TEXT: Record<RegenerateRefusal, string> = {
 /** The sentence for a refusal, naming the chat's agent (`product` of its backend descriptor) when
  *  the caller knows it. */
 export function refusalText(reason: RegenerateRefusal, product?: string): string {
-  if (!product) return REGENERATE_REFUSAL_TEXT[reason];
+  const table = REGENERATE_REFUSAL_TEXT as Record<string, string | undefined>;
+  const known = table[reason] ?? `Could not regenerate the title: ${String(reason)}`;
+  if (!product) return known;
   if (reason === "no-binary") return `${product} was not found. Check Settings > Agent.`;
   if (reason === "unavailable") {
     return `${product} is turned off. Turn it on in Settings > Features.`;
   }
-  return REGENERATE_REFUSAL_TEXT[reason];
+  return known;
 }
 
 /** "Regenerate title" needs something to title: at least one user message (the saved note holds

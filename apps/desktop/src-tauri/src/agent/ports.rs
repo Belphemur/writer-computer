@@ -1018,7 +1018,7 @@ mod tests {
         );
         assert!(seed.contains("[Handed off from Studio Mac]"));
         assert!(seed.ends_with(chat_store::replay_intro_last_sentence()));
-        assert!(seed.matches('é').count() <= crate::agent::branch::MAX_SUMMARY_CHARS);
+        assert!(seed.matches('é').count() <= crate::agent::branch::max_summary_chars());
 
         // a hand-edited note with an oversized summary seeds a bounded prefix too
         let (_d, root) = owner_vault();
@@ -1030,7 +1030,7 @@ mod tests {
             .replay_seed(&root, OWNER_ID, FreshStart::NoSession)
             .expect("seed");
         assert!(seed.chars().count() <= MAX_SEED_CHARS);
-        assert!(seed.matches('z').count() <= crate::agent::branch::MAX_SUMMARY_CHARS);
+        assert!(seed.matches('z').count() <= crate::agent::branch::max_summary_chars());
         assert!(seed.contains("[Handed off from Studio Mac]"));
         assert!(seed.ends_with(chat_store::replay_intro_last_sentence()));
     }

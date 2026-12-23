@@ -333,13 +333,13 @@ fn handoff_summary_bounds_notes_first_and_cuts_at_a_line() {
         .collect();
     let notes = Notes::for_test("Read", links);
     let section = notes.section();
-    assert!(section.chars().count() > MAX_SUMMARY_CHARS);
+    assert!(section.chars().count() > max_summary_chars());
 
     // a short base keeps all of itself and only the Notes list is cut, at a whole line
     let base = "Goal: ship the review.";
     let out = handoff_summary(base, &notes);
     assert!(out.starts_with(base));
-    assert!(out.chars().count() <= MAX_SUMMARY_CHARS);
+    assert!(out.chars().count() <= max_summary_chars());
     assert!(!out.contains("## Notes\n\n**Read**\n\n"));
     assert!(
         out.lines()
@@ -350,10 +350,10 @@ fn handoff_summary_bounds_notes_first_and_cuts_at_a_line() {
     );
 
     // a base that already fills the cap drops the Notes list entirely
-    let long_base = "b".repeat(MAX_SUMMARY_CHARS + 50);
+    let long_base = "b".repeat(max_summary_chars() + 50);
     let out = handoff_summary(&long_base, &notes);
-    assert_eq!(out.chars().count(), MAX_SUMMARY_CHARS);
-    assert_eq!(out, "b".repeat(MAX_SUMMARY_CHARS));
+    assert_eq!(out.chars().count(), max_summary_chars());
+    assert_eq!(out, "b".repeat(max_summary_chars()));
     assert!(!out.contains("## Notes"));
 
     // the exact boundary: base + section fits exactly, one more base char trims the section
@@ -362,14 +362,14 @@ fn handoff_summary_bounds_notes_first_and_cuts_at_a_line() {
         vec!["Notes/small.md".into(), "Notes/other.md".into()],
     );
     let small_section = small_notes.section();
-    assert!(small_section.chars().count() < MAX_SUMMARY_CHARS);
-    let exact_base = "a".repeat(MAX_SUMMARY_CHARS - small_section.chars().count());
+    assert!(small_section.chars().count() < max_summary_chars());
+    let exact_base = "a".repeat(max_summary_chars() - small_section.chars().count());
     let out = handoff_summary(&exact_base, &small_notes);
     assert_eq!(out, format!("{exact_base}{small_section}"));
-    assert_eq!(out.chars().count(), MAX_SUMMARY_CHARS);
+    assert_eq!(out.chars().count(), max_summary_chars());
     let one_more = format!("{exact_base}a");
     let out = handoff_summary(&one_more, &small_notes);
-    assert!(out.chars().count() <= MAX_SUMMARY_CHARS);
+    assert!(out.chars().count() <= max_summary_chars());
     assert!(out.starts_with(&one_more));
     assert!(out.len() < format!("{one_more}{small_section}").len());
 }

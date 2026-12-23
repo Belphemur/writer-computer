@@ -71,6 +71,7 @@ import {
 } from "@features/agent/web/hooks/agent-api";
 import { useSettingsStore } from "@/stores/settings-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
+import type { RegenerateOutcome } from "@features/agent/web/lib/auto-title";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const g = goldens as unknown as Goldens;
@@ -884,6 +885,89 @@ describe("autosave from the store", () => {
       act(() => root.unmount());
       container.remove();
     }
+  });
+
+  it("an ownership refusal from the /regenerate-title slash command takes the open chat read-only", async () => {
+    const { client } = fakeHistory({
+      regenerateTitle: vi.fn(async () => {
+        throw new Error(CHAT_OWNERSHIP_REFUSED);
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    const start = vi.spyOn(mock, "start");
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    const id = SUMMARY.chatId;
+    const doc = NOTE_DOC();
+    useAgentStore.setState({
+      chats: { [id]: chatFromNote(doc, SUMMARY) },
+      order: [id],
+      activeChatId: id,
+      notes: { [id]: noteStateFromDoc(doc) },
+    });
+    await get().sendMessage("/regenerate-title");
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(close).toHaveBeenCalledWith({ chatId: id });
+    expect(get().chats[id]!.ownershipRefused).toBe(true);
+    expect(get().chats[id]!.state).toBe("ended");
+    expect(isComposerDisabled(get().chats[id]!)).toBe(true);
+    expect(get().chats[id]!.localNotice).toContain(CHAT_OWNERSHIP_REFUSED);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("an ownership refusal returned as a /regenerate-title refusal outcome takes the open chat read-only", async () => {
+    const { client } = fakeHistory({
+      regenerateTitle: vi.fn(
+        async () =>
+          ({ status: "refused", reason: CHAT_OWNERSHIP_REFUSED }) as unknown as RegenerateOutcome,
+      ),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    const id = SUMMARY.chatId;
+    const doc = NOTE_DOC();
+    useAgentStore.setState({
+      chats: { [id]: chatFromNote(doc, SUMMARY) },
+      order: [id],
+      activeChatId: id,
+      notes: { [id]: noteStateFromDoc(doc) },
+    });
+    await get().sendMessage("/regenerate-title");
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(close).toHaveBeenCalledWith({ chatId: id });
+    expect(get().chats[id]!.ownershipRefused).toBe(true);
+    expect(get().chats[id]!.state).toBe("ended");
+    expect(isComposerDisabled(get().chats[id]!)).toBe(true);
+    expect(get().chats[id]!.localNotice).toContain(CHAT_OWNERSHIP_REFUSED);
+  });
+
+  it("a non-ownership refusal from /regenerate-title only shows the notice", async () => {
+    const { client } = fakeHistory({
+      regenerateTitle: vi.fn(async () => ({ status: "refused", reason: "no-reply" }) as const),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    const id = SUMMARY.chatId;
+    const doc = NOTE_DOC();
+    useAgentStore.setState({
+      chats: { [id]: chatFromNote(doc, SUMMARY) },
+      order: [id],
+      activeChatId: id,
+      notes: { [id]: noteStateFromDoc(doc) },
+    });
+    await get().sendMessage("/regenerate-title");
+    expect(get().chats[id]!.ownershipRefused).toBeUndefined();
+    expect(get().chats[id]!.state).not.toBe("ended");
+    expect(get().chats[id]!.localNotice).toBe("This chat has no reply to title yet.");
+    expect(close).not.toHaveBeenCalled();
   });
 
   it("an ownership refusal from history clean-up takes the open chat read-only", async () => {

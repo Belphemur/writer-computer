@@ -477,6 +477,7 @@ fn malformed_fields_match_the_ts_projection() {
         "malformed-trimmed-float",
         "malformed-numbers",
         "tool-roundtrip",
+        "reordered-changes",
     ] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(
@@ -636,4 +637,76 @@ fn link_shows_come_from_the_shared_writer_commands_table() {
         .links
         .clone();
     assert!(!changed_links.contains("file") && !changed_links.contains("path"));
+}
+
+#[test]
+fn reordered_changes_and_nested_tools_normalize_and_huge_at_values_drop() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes");
+    let md = std::fs::read_to_string(dir.join("reordered-changes.md")).unwrap();
+    let state = parse_note(&md).unwrap();
+    assert_eq!(state.messages[0].context.as_deref(), Some(""));
+    assert_eq!(
+        serde_json::to_value(state.messages[0].selections.as_ref().unwrap()).unwrap(),
+        serde_json::json!([{"path": "A.md", "from": 1, "to": 2, "text": "ok"}])
+    );
+    assert_eq!(
+        serde_json::to_value(state.messages[0].summaries.as_ref().unwrap()).unwrap(),
+        serde_json::json!([{"chatId": "p1", "title": "Parent", "text": "sum", "replay": true}])
+    );
+    let changes = state.messages[1].changes.as_ref().expect("changes kept");
+    assert!(!changes.bash, "explicit bash:false is dropped");
+    assert_eq!(
+        changes.files.len(),
+        2,
+        "the malformed file entry is skipped"
+    );
+    assert_eq!(changes.files[0].path, "Plan.md");
+    assert_eq!(changes.files[1].path, "New.md");
+    assert!(changes.files[1].no_diff);
+    let doc = ChatNoteDoc {
+        meta: state.meta.clone(),
+        messages: state.messages.clone(),
+        trimmed: state.trimmed,
+        session_changes: state.session_changes.as_ref().map(session_changes_files),
+        extra_frontmatter: state.extra_frontmatter.clone(),
+        handoff: state.handoff.clone(),
+    };
+    let serialized = serialize_note(&doc);
+    assert!(
+        !serialized.contains("> context:"),
+        "empty context is omitted"
+    );
+    assert!(
+        serialized.contains(
+            "{\"turnId\":\"t-reordered\",\"files\":[{\"path\":\"Plan.md\",\"status\":\"modified\",\"added\":3,\"removed\":1},{\"path\":\"New.md\",\"status\":\"added\",\"added\":12,\"removed\":0,\"noDiff\":true}]}"
+        ),
+        "{serialized}"
+    );
+    // a programmatic whitespace-only context is omitted on serialization too
+    let mut only_space = state.messages[0].clone();
+    only_space.context = Some(" \t ".into());
+    assert!(!serialize_message(&only_space).contains("> context:"));
+
+    // out-of-safe-range at values are dropped by both twins: the handoff comment and writer:msg
+    let nums = std::fs::read_to_string(dir.join("malformed-numbers.md")).unwrap();
+    let numbers = parse_note(&nums).unwrap();
+    assert_eq!(numbers.handoff.as_ref().unwrap().summary, "ok");
+    assert_eq!(numbers.handoff.as_ref().unwrap().at, 5000);
+    let last = numbers.messages.last().unwrap();
+    assert_eq!(last.id, "m-huge-at");
+    assert_eq!(last.at, 1_794_906_840_000);
+
+    // nested writerCommand vault:null and reversed keys normalize canonically
+    let tools_md = std::fs::read_to_string(dir.join("tool-roundtrip.md")).unwrap();
+    let tools = parse_note(&tools_md).unwrap();
+    let tool_list = tools.messages[1].tools.as_ref().unwrap();
+    let t8 = tool_list.iter().find(|t| t.id == "t8").unwrap();
+    let wc = t8.writer_command.as_ref().unwrap();
+    assert_eq!(wc.command, "create");
+    assert_eq!(wc.vault, None);
+    let t9 = tool_list.iter().find(|t| t.id == "t9").unwrap();
+    assert_eq!(
+        serde_json::to_string(t9.ask.as_ref().unwrap()).unwrap(),
+        "{\"status\":\"answered\",\"answers\":[{\"question\":\"Proceed?\",\"answers\":[\"yes\"]}]}"
+    );
 }

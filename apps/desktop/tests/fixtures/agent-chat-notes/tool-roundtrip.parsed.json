@@ -87,6 +87,34 @@
             "streamed": [],
             "vault": ""
           }
+        },
+        {
+          "id": "t8",
+          "tool": "Bash",
+          "input": {},
+          "outcome": "ok",
+          "writerCommand": {
+            "command": "create",
+            "input": {},
+            "streamed": []
+          }
+        },
+        {
+          "id": "t9",
+          "tool": "Ask",
+          "input": {},
+          "outcome": "ok",
+          "ask": {
+            "status": "answered",
+            "answers": [
+              {
+                "question": "Proceed?",
+                "answers": [
+                  "yes"
+                ]
+              }
+            ]
+          }
         }
       ],
       "changes": {
@@ -103,5 +131,5 @@
       }
     }
   ],
-  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Plan the Q4 review\nwriter-chat-backend: claude\nwriter-chat-session-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-project: Demo\nwriter-chat-project-path: Projects/Demo\nwriter-chat-cli-version: \"2.1.325\"\nwriter-chat-model: claude-sonnet-5-5\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\nwriter-chat-usage:\n  inputTokens: 120\n  outputTokens: 45\n  costUsd: 0.0123\nwriter-chat-preview: \"Summarise the notes tagged #client.\"\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m-user-1\",\"at\":1794906725123} -->\n\nSummarise the notes tagged #client.\n\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {\"id\":\"m-asst-1\",\"at\":1794906785123,\"reason\":\"completed\"} -->\n\nHere is the summary.\n\n<!-- writer:tools [{\"id\":\"t1\",\"tool\":\"Bash\",\"input\":{},\"outcome\":\"ok\",\"foreign\":false},{\"id\":\"t2\",\"tool\":\"Agent\",\"input\":null,\"outcome\":\"ok\",\"sub\":{\"role\":\"worker\",\"name\":\"w\",\"model\":null,\"status\":\"completed\",\"summary\":null,\"interrupted\":false,\"ranOn\":null,\"resumes\":[{\"at\":1,\"summary\":null,\"interrupted\":false}]}},{\"id\":\"t3\",\"tool\":\"Read\",\"input\":{},\"outcome\":\"ok\",\"parent\":null,\"sub\":null,\"writerCommand\":null,\"ask\":null},{\"id\":\"t4\",\"tool\":\"Bash\",\"input\":{},\"outcome\":\"ok\",\"writerCommand\":{\"command\":\"create\",\"input\":{},\"streamed\":[],\"vault\":\"\"}}] -->\n\n<!-- writer:changes {\"turnId\":\"t1\",\"files\":[{\"path\":\"Plan.md\",\"status\":\"modified\",\"added\":1,\"removed\":0}],\"bash\":true} -->\n"
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Plan the Q4 review\nwriter-chat-backend: claude\nwriter-chat-session-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-project: Demo\nwriter-chat-project-path: Projects/Demo\nwriter-chat-cli-version: \"2.1.325\"\nwriter-chat-model: claude-sonnet-5-5\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\nwriter-chat-usage:\n  inputTokens: 120\n  outputTokens: 45\n  costUsd: 0.0123\nwriter-chat-preview: \"Summarise the notes tagged #client.\"\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m-user-1\",\"at\":1794906725123} -->\n\nSummarise the notes tagged #client.\n\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {\"id\":\"m-asst-1\",\"at\":1794906785123,\"reason\":\"completed\"} -->\n\nHere is the summary.\n\n<!-- writer:tools [{\"id\":\"t1\",\"tool\":\"Bash\",\"input\":{},\"outcome\":\"ok\",\"foreign\":false},{\"id\":\"t2\",\"tool\":\"Agent\",\"input\":null,\"outcome\":\"ok\",\"sub\":{\"role\":\"worker\",\"name\":\"w\",\"model\":null,\"status\":\"completed\",\"summary\":null,\"interrupted\":false,\"ranOn\":null,\"resumes\":[{\"at\":1,\"summary\":null,\"interrupted\":false}]}},{\"id\":\"t3\",\"tool\":\"Read\",\"input\":{},\"outcome\":\"ok\",\"parent\":null,\"sub\":null,\"writerCommand\":null,\"ask\":null},{\"id\":\"t4\",\"tool\":\"Bash\",\"input\":{},\"outcome\":\"ok\",\"writerCommand\":{\"command\":\"create\",\"input\":{},\"streamed\":[],\"vault\":\"\"}},{\"id\":\"t8\",\"tool\":\"Bash\",\"input\":{},\"outcome\":\"ok\",\"writerCommand\":{\"command\":\"create\",\"input\":{},\"streamed\":[]}},{\"id\":\"t9\",\"tool\":\"Ask\",\"input\":{},\"outcome\":\"ok\",\"ask\":{\"status\":\"answered\",\"answers\":[{\"question\":\"Proceed?\",\"answers\":[\"yes\"]}]}}] -->\n\n<!-- writer:changes {\"turnId\":\"t1\",\"files\":[{\"path\":\"Plan.md\",\"status\":\"modified\",\"added\":1,\"removed\":0}],\"bash\":true} -->\n"
 }

@@ -1181,13 +1181,25 @@ export async function regenerateChatTitle(
 ): Promise<RegenerateOutcome> {
   await persistence.saver().flush(chatId);
   const backendId = useAgentStore.getState().chats[chatId]?.backendId;
-  const outcome = await persistence.history.regenerateTitle(
-    chatId,
-    titleModelSetting(backendId ?? backendOrDefault(null).id),
-    hint,
-  );
-  if (outcome.status === "done") adoptTitleSummary(chatId, outcome.summary);
-  return outcome;
+  try {
+    const outcome = await persistence.history.regenerateTitle(
+      chatId,
+      titleModelSetting(backendId ?? backendOrDefault(null).id),
+      hint,
+    );
+    if (outcome.status === "done") adoptTitleSummary(chatId, outcome.summary);
+    // an ownership refusal may also come back as a refusal outcome: take the pane read-only too
+    else if (outcome.status === "refused" && isOwnershipRefusal(String(outcome.reason)))
+      applyOwnershipRefusal(chatId);
+    return outcome;
+  } catch (e) {
+    // the command refuses a chat owned by another device with the shared message: the pane
+    // must stop here before the slash command turns the throw into a plain notice
+    if (isOwnershipRefusal(classifyStartError(e).message) || isOwnershipRefusal(String(e))) {
+      applyOwnershipRefusal(chatId);
+    }
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

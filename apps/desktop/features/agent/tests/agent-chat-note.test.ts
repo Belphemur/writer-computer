@@ -787,6 +787,7 @@ describe("malformed note fields follow the shared strict rules", () => {
       "malformed-trimmed-float",
       "malformed-numbers",
       "tool-roundtrip",
+      "reordered-changes",
     ]) {
       const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
       const parsed = parseChatNote(text);
@@ -828,5 +829,60 @@ describe("malformed note fields follow the shared strict rules", () => {
     expect(parsed.sessionChanges).toEqual([
       { path: "Second.md", status: "added", added: 2, removed: 0 },
     ]);
+  });
+
+  it("normalises reordered changes, selections and summaries with per-entry filtering", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "reordered-changes.md"), "utf8"));
+    expect(parsed.messages[0]!.selections).toEqual([{ path: "A.md", from: 1, to: 2, text: "ok" }]);
+    expect(parsed.messages[0]!.summaries).toEqual([
+      { chatId: "p1", title: "Parent", text: "sum", replay: true },
+    ]);
+    expect(parsed.messages[0]!.context).toBe("");
+    expect(parsed.messages[1]!.changes).toEqual({
+      turnId: "t-reordered",
+      files: [
+        { path: "Plan.md", status: "modified", added: 3, removed: 1 },
+        { path: "New.md", status: "added", added: 12, removed: 0, noDiff: true },
+      ],
+    });
+    const serialized = serializeChatNote(parsed);
+    expect(serialized).not.toContain("> context:");
+    expect(serialized).toContain(
+      '{"turnId":"t-reordered","files":[{"path":"Plan.md","status":"modified","added":3,"removed":1},{"path":"New.md","status":"added","added":12,"removed":0,"noDiff":true}]}',
+    );
+  });
+
+  it("normalises nested writerCommand and ask fields in tool entries", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "tool-roundtrip.md"), "utf8"));
+    const tools = parsed.messages[1]!.tools!;
+    const t8 = tools.find((t) => t.id === "t8")!;
+    expect(t8.writerCommand).toEqual({ command: "create", input: {}, streamed: [] });
+    expect("vault" in t8.writerCommand!).toBe(false);
+    const t9 = tools.find((t) => t.id === "t9")!;
+    expect(t9.ask).toEqual({
+      status: "answered",
+      answers: [{ question: "Proceed?", answers: ["yes"] }],
+    });
+    const serialized = serializeChatNote(parsed);
+    expect(serialized).toContain('"writerCommand":{"command":"create","input":{},"streamed":[]}');
+    expect(serialized).toContain(
+      '"ask":{"status":"answered","answers":[{"question":"Proceed?","answers":["yes"]}]}',
+    );
+  });
+
+  it("drops an out-of-safe-range at on writer:msg and on the handoff comment", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "malformed-numbers.md"), "utf8"));
+    const last = parsed.messages[parsed.messages.length - 1]!;
+    expect(last.id).toBe("m-huge-at");
+    expect(last.at).toBe(1794906840000);
+    expect(parsed.handoff?.summary).toBe("ok");
+    expect(parsed.handoff?.at).toBe(5000);
+  });
+
+  it("omits a whitespace-only message context on serialisation", () => {
+    const doc = base();
+    doc.messages[0]!.context = " ";
+    const note = serializeChatNote(doc);
+    expect(note).not.toContain("> context:");
   });
 });

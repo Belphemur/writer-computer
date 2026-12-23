@@ -560,17 +560,30 @@ function serializeMessage(m: ChatNoteMessage): string {
   if (images.length > 0) msg.images = images;
   // the quoted selections ride in the message comment (the one comment every parser consumes);
   // a sibling comment would land in the Rust parser's message text
-  if (m.selections && m.selections.length > 0) msg.selections = m.selections;
-  if (m.summaries && m.summaries.length > 0) msg.summaries = m.summaries;
+  const selections = (m.selections ?? [])
+    .map(normalizeSelectionQuote)
+    .filter((q): q is ChatNoteSelection => q !== null);
+  const summaries = (m.summaries ?? [])
+    .map(normalizeSummaryQuote)
+    .filter((q): q is ChatNoteSummary => q !== null);
+  if (selections.length > 0) msg.selections = selections;
+  if (summaries.length > 0) msg.summaries = summaries;
   const blocks = [`## ${m.role} · ${headerTime(m.at)}\n<!-- writer:msg ${commentJson(msg)} -->`];
   if (images.length > 0) blocks.push(images.map((p) => embedLine(p, "")).join("\n"));
   const text = normalizeText(m.text);
   if (text) blocks.push(escapeText(text));
-  if (m.context) blocks.push(`> context: ${m.context.replace(/\s+/g, " ").trim()}`);
-  if (m.tools && m.tools.length > 0) blocks.push(`<!-- writer:tools ${commentJson(m.tools)} -->`);
+  if (m.context) {
+    const one = m.context.replace(/\s+/g, " ").trim();
+    if (one) blocks.push(`> context: ${one}`);
+  }
+  const tools = (m.tools ?? [])
+    .map(normalizeToolEntry)
+    .filter((t): t is ChatNoteTool => t !== null);
+  if (tools.length > 0) blocks.push(`<!-- writer:tools ${commentJson(tools)} -->`);
   // always the last comment of a message (the Rust parser reads it first)
-  if (m.changes && m.changes.files.length > 0)
-    blocks.push(`<!-- writer:changes ${commentJson(m.changes)} -->`);
+  const changes = m.changes ? normalizeTurnChangesSummary(m.changes) : undefined;
+  if (changes && changes.files.length > 0)
+    blocks.push(`<!-- writer:changes ${commentJson(changes)} -->`);
   return blocks.join("\n\n");
 }
 
@@ -856,13 +869,67 @@ function normalizeFileChangeSummary(v: unknown): FileChangeSummary | null {
   return out;
 }
 
-/** A `writer:changes` payload: kept as written when it is an object with a `files` array (the
- *  Rust `chat_store::parse_section` rule; `{"files":"x"}` is dropped, the typed summary parse
- *  happens in the folds). */
-function parseTurnChangesSummary(v: unknown): TurnChangesSummary | undefined {
+/** A `writer:changes` payload in the canonical typed shape (Rust `TurnChangesSummary` field order
+ *  `turnId`, `files`, `bash`, explicit defaults dropped, malformed file entries skipped one by
+ *  one). */
+function normalizeTurnChangesSummary(v: unknown): TurnChangesSummary | undefined {
   if (!isRecord(v)) return undefined;
+  if (typeof v.turnId !== "string") return undefined;
   if (!Array.isArray(v.files)) return undefined;
-  return v as unknown as TurnChangesSummary;
+  if (v.bash !== undefined && typeof v.bash !== "boolean") return undefined;
+  const files: FileChangeSummary[] = [];
+  for (const entry of v.files) {
+    const normalized = normalizeFileChangeSummary(entry);
+    if (normalized) files.push(normalized);
+  }
+  const out: TurnChangesSummary = { turnId: v.turnId, files };
+  if (v.bash === true) out.bash = true;
+  return out;
+}
+
+/** A selection quote in the canonical typed shape (Rust `SelectionQuote` order and fields; extra
+ *  keys dropped, malformed entries skipped). */
+function normalizeSelectionQuote(v: unknown): ChatNoteSelection | null {
+  if (!isRecord(v)) return null;
+  if (typeof v.path !== "string" || v.path === "") return null;
+  if (!isU32(v.from) || !isU32(v.to)) return null;
+  if (typeof v.text !== "string") return null;
+  return { path: v.path, from: v.from, to: v.to, text: v.text };
+}
+
+/** A branch summary quote in the canonical typed shape (Rust `SummaryQuote` order and fields). */
+function normalizeSummaryQuote(v: unknown): ChatNoteSummary | null {
+  if (!isRecord(v)) return null;
+  if (
+    typeof v.chatId !== "string" ||
+    typeof v.title !== "string" ||
+    typeof v.text !== "string" ||
+    typeof v.replay !== "boolean"
+  )
+    return null;
+  return { chatId: v.chatId, title: v.title, text: v.text, replay: v.replay };
+}
+
+/** A tool entry with its nested `writerCommand`/`ask` in canonical shape (null/default fields
+ *  dropped, canonical key order) like the Rust serializers, the rest of the entry verbatim. */
+function normalizeToolEntry(v: unknown): ChatNoteTool | null {
+  if (!isToolEntry(v)) return null;
+  const out: ChatNoteTool = { ...v };
+  if (v.writerCommand !== null && v.writerCommand !== undefined) {
+    const w = v.writerCommand;
+    out.writerCommand = { command: w.command, input: w.input, streamed: w.streamed };
+    if (typeof w.vault === "string") out.writerCommand.vault = w.vault;
+  }
+  if (v.ask !== null && v.ask !== undefined) {
+    out.ask = {
+      status: v.ask.status,
+      answers: v.ask.answers.map((a): QuestionAnswer => ({
+        question: a.question,
+        answers: a.answers,
+      })),
+    };
+  }
+  return out;
 }
 
 function parseSection(index: number, role: "user" | "assistant", when: string, raw: string[]) {
@@ -891,11 +958,15 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
       // the quoted selections the message carried (Writer-owned; only entries of the shape
       // written are read — the note is a file a person can edit)
       if (Array.isArray(msg.selections)) {
-        const quotes = msg.selections.filter(isSelectionQuote);
+        const quotes = msg.selections
+          .map(normalizeSelectionQuote)
+          .filter((q): q is ChatNoteSelection => q !== null);
         if (quotes.length > 0) selections = quotes;
       }
       if (Array.isArray(msg.summaries)) {
-        const found = msg.summaries.filter(isSummaryQuote);
+        const found = msg.summaries
+          .map(normalizeSummaryQuote)
+          .filter((q): q is ChatNoteSummary => q !== null);
         if (found.length > 0) summaries = found;
       }
     }
@@ -911,7 +982,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0) {
     const p = payload(rest[rest.length - 1], "changes");
     if (p !== null) {
-      changes = parseTurnChangesSummary(jsonOr<unknown>(p));
+      changes = normalizeTurnChangesSummary(jsonOr<unknown>(p));
       rest = trimEdges(rest.slice(0, -1));
     }
   }
@@ -920,7 +991,8 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
     const p = payload(rest[rest.length - 1], "tools");
     if (p !== null) {
       const raw = jsonOr<unknown>(p);
-      if (Array.isArray(raw)) tools = raw.filter(isToolEntry);
+      if (Array.isArray(raw))
+        tools = raw.map(normalizeToolEntry).filter((t): t is ChatNoteTool => t !== null);
       rest = trimEdges(rest.slice(0, -1));
     }
   }
@@ -944,35 +1016,6 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
 
 const isU32 = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
-
-/** Only entries of the shape `selectionQuotes` writes are read back (integer u32 offsets, like
- *  the Rust store's `as_u64` + `u32::try_from`). */
-function isSelectionQuote(v: unknown): v is ChatNoteSelection {
-  const s = v as ChatNoteSelection;
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    typeof s.path === "string" &&
-    s.path !== "" &&
-    isU32(s.from) &&
-    isU32(s.to) &&
-    typeof s.text === "string"
-  );
-}
-
-/** Only entries of the shape `summaryQuotes` writes are read back (boolean `replay`, like the
- *  Rust store's required boolean). */
-function isSummaryQuote(v: unknown): v is ChatNoteSummary {
-  const s = v as ChatNoteSummary;
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    typeof s.chatId === "string" &&
-    typeof s.title === "string" &&
-    typeof s.text === "string" &&
-    typeof s.replay === "boolean"
-  );
-}
 
 /** The `TurnFinishReason` union (`bindings.ts`, generated from `events.rs`): an unknown reason in
  *  a hand-edited note is dropped, matching the Rust parser. */

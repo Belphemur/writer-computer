@@ -525,7 +525,7 @@ fn handoff_rules_come_from_the_shared_file_and_keep_the_field_order() {
     assert_eq!(max_handoff_reason_chars(), 120);
     assert_eq!(
         max_handoff_summary_chars(),
-        crate::agent::branch::MAX_SUMMARY_CHARS
+        crate::agent::branch::max_summary_chars()
     );
     assert_eq!(
         handoff_field_order(),
@@ -1447,7 +1447,7 @@ fn an_untrusted_handoff_comment_is_bounded_on_parse() {
     );
     let parsed = parse_body(&note[frontmatter::split(&note).body_start..]);
     let h = parsed.handoff.expect("parsed");
-    assert!(h.summary.chars().count() <= crate::agent::branch::MAX_SUMMARY_CHARS);
+    assert!(h.summary.chars().count() <= crate::agent::branch::max_summary_chars());
     assert!(h.summary.ends_with('…'));
     assert_eq!(
         h.reason.as_deref().map(|r| r.chars().count()),
@@ -1463,7 +1463,7 @@ fn an_untrusted_handoff_comment_is_bounded_on_parse() {
     let h = parse_body(&note[frontmatter::split(&note).body_start..])
         .handoff
         .expect("parsed");
-    assert!(h.summary.chars().count() <= crate::agent::branch::MAX_SUMMARY_CHARS);
+    assert!(h.summary.chars().count() <= crate::agent::branch::max_summary_chars());
     assert!(h.summary.ends_with('…'));
     assert!(h.summary.is_char_boundary(h.summary.len()));
 

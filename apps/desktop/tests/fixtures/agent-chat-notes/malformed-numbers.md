@@ -27,6 +27,7 @@ writer-chat-preview: "Summarise the notes tagged #client."
 Hello numbers.
 
 <!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2.0,"at":5000.0,"source":"agent","summary":"ok"} -->
+<!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2.0,"at":9007199254740993,"source":"agent","summary":"bad"} -->
 
 ## assistant · 2026-11-17 09:13
 <!-- writer:msg {"id":"m-asst-1","at":1794906785123,"reason":"completed"} -->
@@ -34,3 +35,8 @@ Hello numbers.
 Changed notes with a malformed changes summary.
 
 <!-- writer:changes {"files":"x"} -->
+
+## user · 2026-11-17 09:14
+<!-- writer:msg {"id":"m-huge-at","at":9007199254740993} -->
+
+Huge at falls back to the header time.

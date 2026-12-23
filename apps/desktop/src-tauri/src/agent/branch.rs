@@ -32,8 +32,11 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 1
 /// A reply shorter than this is not a summary (an agent that answered like a title).
 // used by phase 4 host handoff (the host summary step reads it; TODOS.md server mode)
 pub const MIN_SUMMARY_CHARS: usize = 120;
-/// A reply is cut here: a summary is a page, and the card is edited by hand.
-pub const MAX_SUMMARY_CHARS: usize = 16_000;
+/// A reply is cut here: a summary is a page, and the card is edited by hand. One source: the
+/// shared `agent-chat-handoff.json` through `chat_store::max_handoff_summary_chars`.
+pub fn max_summary_chars() -> usize {
+    chat_store::max_handoff_summary_chars()
+}
 
 /// The system prompt of the call, for every backend (a backend that cannot replace its system
 /// prompt puts it in front of the request).
@@ -148,24 +151,25 @@ fn usable(text: &str) -> Option<String> {
     if t.chars().count() < MIN_SUMMARY_CHARS {
         return None;
     }
-    Some(t.chars().take(MAX_SUMMARY_CHARS).collect())
+    Some(t.chars().take(max_summary_chars()).collect())
 }
 
 /// The handoff summary stored in the note: the agent's (or the replay's) text plus Writer's
-/// `## Notes` list, bounded at [`MAX_SUMMARY_CHARS`] in all, cutting the Notes list first (and at a
+/// `## Notes` list, bounded at [`max_summary_chars`] in all, cutting the Notes list first (and at a
 /// line boundary so a heading or bullet is never cut in half).
 // used by phase 4 host handoff (the host handoff writer calls it; TODOS.md server mode)
 pub fn handoff_summary(text: &str, notes: &Notes) -> String {
     let base = text.trim_end();
     let section = notes.section();
     let base_n = base.chars().count();
-    if base_n + section.chars().count() <= MAX_SUMMARY_CHARS {
+    let max = max_summary_chars();
+    if base_n + section.chars().count() <= max {
         return format!("{base}{section}");
     }
-    if base_n >= MAX_SUMMARY_CHARS {
-        return base.chars().take(MAX_SUMMARY_CHARS).collect();
+    if base_n >= max {
+        return base.chars().take(max).collect();
     }
-    let room = MAX_SUMMARY_CHARS - base_n;
+    let room = max - base_n;
     let prefix: String = section.chars().take(room).collect();
     let kept = if prefix.chars().count() == section.chars().count() {
         prefix

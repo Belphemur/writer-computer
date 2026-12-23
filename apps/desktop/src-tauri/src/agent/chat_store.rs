@@ -51,7 +51,9 @@
 //! ([`MAX_NOTE_BYTES`]): the oldest messages are dropped first and counted in a
 //! `writer:trimmed` marker. Nothing here logs note content.
 
-use super::events::{ChatSummary, FileChangeSummary, TitleSource, TurnFinishReason};
+use super::events::{
+    ChatSummary, FileChangeSummary, TitleSource, TurnChangesSummary, TurnFinishReason,
+};
 use crate::index::frontmatter::{self, fm_span};
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::vault_ops::{self, VaultOpError};
@@ -472,24 +474,35 @@ fn clean_handoff_id(s: &str) -> String {
     clamp_chars(one_line.trim(), max_handoff_device_id_chars())
 }
 
+/// The largest integer a JavaScript number represents exactly (both twins reject a JSON
+/// comment timestamp beyond it, e.g. a hand-edited `9007199254740993`).
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
 /// A JSON number read as a whole `u64`: an unsigned integer, or an integral float (the TS twin's
-/// `JSON.parse` cannot tell `2.0` from `2`, so both accept it). Strings and fractions fail.
+/// `JSON.parse` cannot tell `2.0` from `2`, so both accept it). Strings, fractions and numbers
+/// beyond the JS safe-integer range fail.
 pub(crate) fn whole_u64(v: &Value) -> Option<u64> {
     if let Some(n) = v.as_u64() {
-        return Some(n);
+        return (n <= MAX_SAFE_INTEGER as u64).then_some(n);
     }
     let f = v.as_f64()?;
-    (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 18_446_744_073_709_551_616.0)
+    (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_SAFE_INTEGER as f64)
         .then_some(f as u64)
 }
 
-/// A JSON number read as a whole `i64` (see [`whole_u64`]): signed integers and integral floats.
+/// A JSON number read as a whole `i64` (see [`whole_u64`]): signed integers and integral floats
+/// within the JS safe-integer range, so both twins reject the same out-of-range values.
 pub(crate) fn whole_i64(v: &Value) -> Option<i64> {
     if let Some(n) = v.as_i64() {
-        return Some(n);
+        return (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+            .contains(&n)
+            .then_some(n);
     }
     let f = v.as_f64()?;
-    (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0)
+    (f.is_finite()
+        && f.fract() == 0.0
+        && f >= -MAX_SAFE_INTEGER as f64
+        && f <= MAX_SAFE_INTEGER as f64)
         .then_some(f as i64)
 }
 
@@ -521,13 +534,33 @@ pub(crate) fn parse_file_change_summary(v: &Value) -> Option<FileChangeSummary> 
     serde_json::from_value::<FileChangeSummary>(Value::Object(normalized)).ok()
 }
 
-/// A `writer:changes` payload: kept as written when it is an object with a `files` array (the
-/// TS `parseBody` rule; `{"files":"x"}` is dropped, a malformed entry inside stays raw). The
-/// typed `TurnChangesSummary` parse happens when the Rust fold reads the note.
-pub(crate) fn parse_turn_changes(v: &Value) -> Option<Value> {
+/// A `writer:changes` payload: one canonical `TurnChangesSummary` (the same field order and
+/// default-dropping rules the Rust serializer writes, the TS `parseTurnChangesSummary` rule).
+/// `turnId` must be a string, `files` an array whose malformed entries are skipped one by one
+/// (a valid sibling stays), and `bash` a boolean when present; anything else drops the summary.
+pub(crate) fn parse_turn_changes_summary(v: &Value) -> Option<TurnChangesSummary> {
     let obj = v.as_object()?;
-    obj.get("files")?.as_array()?;
-    Some(v.clone())
+    let turn_id = obj.get("turnId")?.as_str()?.to_string();
+    let raw_files = obj.get("files")?.as_array()?;
+    let bash = match obj.get("bash") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return None,
+    };
+    Some(TurnChangesSummary {
+        turn_id,
+        files: raw_files
+            .iter()
+            .filter_map(parse_file_change_summary)
+            .collect(),
+        bash,
+    })
+}
+
+/// The canonical JSON value of a `writer:changes` payload ([`parse_turn_changes_summary`]).
+pub(crate) fn parse_turn_changes(v: &Value) -> Option<Value> {
+    let summary = parse_turn_changes_summary(v)?;
+    serde_json::to_value(summary).ok()
 }
 
 /// `s` cut to at most `max` characters (never inside a character), ending in `…` when cut.
