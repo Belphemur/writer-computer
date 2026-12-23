@@ -1055,6 +1055,7 @@ fn vault_err(e: crate::vault_ops::VaultOpError) -> AppError {
         V::NotFound(m) => AppError::NotFound(m),
         V::Invalid(m) if m.ends_with("already exists") => AppError::AlreadyExists(m),
         V::Invalid(m) => AppError::InvalidPath(m),
+        V::Refused(m) => AppError::Refused(m),
         other => AppError::Io(other.to_string()),
     }
 }
@@ -1087,9 +1088,9 @@ fn local_device_id<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<Strin
         .and_then(|dir| crate::device::existing_id(&dir))
 }
 
-/// [`relocate_in`] with the link pass admitting `edits`: a chat rename skips chat-note referrers
-/// (the chat store's ownership-aware child relink owns their links), while every non-chat
-/// referrer is still rewritten.
+/// [`relocate_in`] with the link pass admitting `edits`: the chat rename passes the acting device
+/// (`LinkEdits::All(device)`), while a caller that deliberately skips chat-note referrers passes
+/// `LinkEdits::ExceptChatNotes`.
 pub(crate) fn relocate_in_filtered(
     root: &Path,
     index: Option<&crate::index::Index>,
@@ -1182,9 +1183,16 @@ pub async fn retitle_note(
         let (_, index) = crate::commands::index::window_index(&app, &webview)?;
         let links_updated = update_links && index.is_ready();
         let root = index.root().canonicalize()?;
-        let r =
-            crate::relocate::retitle::plan(&root, &index, &path, title.as_deref(), links_updated)
-                .map_err(vault_err)?;
+        let device = local_device_id(&app);
+        let r = crate::relocate::retitle::plan(
+            &root,
+            &index,
+            &path,
+            title.as_deref(),
+            links_updated,
+            device.as_deref(),
+        )
+        .map_err(vault_err)?;
         let changed = !r.plan.edits.is_empty();
         if changed && !dry_run {
             crate::relocate::apply(&r.plan).map_err(|e| AppError::Io(e.to_string()))?;

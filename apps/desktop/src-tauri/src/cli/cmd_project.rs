@@ -19,6 +19,11 @@ fn run(ctx: &Ctx, args: &Args, archived: bool) -> Result<String, CliError> {
     let setting = crate::archive::cli_setting(ctx.env.data_dir().ok().as_deref());
     let folder = crate::archive::resolve(root, setting.as_deref()).map_err(|e| fail(e.into()))?;
     let from = ctx.confine(path)?.rel;
+    let device = ctx
+        .env
+        .app_data_dir
+        .as_deref()
+        .and_then(crate::device::existing_id);
     let moved = project::archive(
         root,
         Some(&**ctx.index()?),
@@ -26,6 +31,7 @@ fn run(ctx: &Ctx, args: &Args, archived: bool) -> Result<String, CliError> {
         archived,
         &folder,
         project::now_ms(),
+        device.as_deref(),
     )
     .map_err(fail)?;
     let verb = if archived { "Archived" } else { "Unarchived" };

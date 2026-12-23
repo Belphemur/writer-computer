@@ -427,12 +427,18 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
     }
     let root = ctx.root()?.to_path_buf();
     let dry = args.flag("dry-run");
+    let device = ctx
+        .env
+        .app_data_dir
+        .as_deref()
+        .and_then(crate::device::existing_id);
     let r = crate::relocate::retitle::plan(
         &root,
         ctx.index()?,
         &t.rel,
         set,
         !args.flag("no-update-links"),
+        device.as_deref(),
     )?;
     for u in &r.plan.unreadable {
         ctx.warn(format!("{u} is not UTF-8 text; its links were not checked"));

@@ -60,13 +60,17 @@ pub fn normalize_title(new: Option<&str>) -> Result<Option<String>, VaultOpError
 }
 
 /// Compute (without writing) the edits that give `file` the display title `new` (`None` clears
-/// it). `update_links: false` changes only the note's own frontmatter.
+/// it). `update_links: false` changes only the note's own frontmatter. `device` is the acting
+/// device identity: a chat-note referrer is rewritten only when that device owns it (or it is
+/// legacy/unowned), and a chat note the device does not own cannot be retitled at all (refused
+/// with the shared ownership-refusal message, like the chat store's writes).
 pub fn plan(
     root: &Path,
     index: &Index,
     file: &str,
     new: Option<&str>,
     update_links: bool,
+    device: Option<&str>,
 ) -> Result<Retitle, VaultOpError> {
     let src = vault_ops::confine_markdown(root, file)?;
     if !src.abs.is_file() {
@@ -77,6 +81,13 @@ pub fn plan(
     }
     let new = normalize_title(new)?;
     let text = vault_ops::read_text(&src.abs)?;
+    if crate::agent::chat_store::is_chat_note_path(&src.rel)
+        && !super::chat_note_allows(&text, device)
+    {
+        return Err(VaultOpError::Refused(
+            crate::agent::chat_store::ownership_refused_message().to_string(),
+        ));
+    }
     let old = read_title(&text);
     let mut plan = Plan {
         root: root.to_path_buf(),
@@ -110,7 +121,8 @@ pub fn plan(
                 .backlinks(&src.rel)
                 .map_err(|e| VaultOpError::Io(e.to_string()))?
                 .into_iter()
-                // every note, chat notes included, like a move
+                // every note, chat notes included, like a move; chat-note referrers are gated by
+                // ownership below
                 .map(|b| b.source),
         );
     }
@@ -120,6 +132,7 @@ pub fn plan(
             continue;
         }
         let is_self = s == src.rel;
+        let is_chat = crate::agent::chat_store::is_chat_note_path(&s);
         let before = if is_self {
             text.clone()
         } else {
@@ -131,6 +144,11 @@ pub fn plan(
                 }
             }
         };
+        // a chat-note referrer is rewritten only when the acting device owns it (or it is
+        // legacy/unowned); the target itself was checked above
+        if is_chat && !is_self && !super::chat_note_allows(&before, device) {
+            continue;
+        }
         let base = if is_self {
             own_after.clone()
         } else {

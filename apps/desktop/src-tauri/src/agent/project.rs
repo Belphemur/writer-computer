@@ -1195,6 +1195,7 @@ fn split_folder(rel: &str) -> (String, String) {
 /// The one move of a project folder: write `next` over `project.md`, rename the whole folder
 /// (chats, memory and all) to `<dest_parent>/<name>` (suffixed when taken, the parent created),
 /// and put `project.md` back as it was if the move fails. Returns the new vault-relative path.
+#[allow(clippy::too_many_arguments)] // the archive move's flat context, one line each
 fn move_project(
     root: &Path,
     index: Option<&crate::index::Index>,
@@ -1203,6 +1204,7 @@ fn move_project(
     next: &str,
     dest_parent: &str,
     name: &str,
+    device: Option<&str>,
 ) -> Res<String> {
     let parent_abs = if dest_parent.is_empty() {
         root.to_path_buf()
@@ -1222,12 +1224,13 @@ fn move_project(
         .and_then(|()| {
             let name = free_name(&parent_abs, name);
             let to = parent_abs.join(&name);
-            crate::relocate::move_path(
+            crate::relocate::move_path_filtered(
                 root,
                 index,
                 crate::relocate::MoveScope::Strict,
                 &from.abs.to_string_lossy(),
                 &to.to_string_lossy(),
+                crate::relocate::LinkEdits::All(device),
             )
             .map(|_| name)
             .map_err(ProjectError::from)
@@ -1264,6 +1267,7 @@ pub fn archive(
     archived: bool,
     archive_folder: &str,
     now_ms: i64,
+    device: Option<&str>,
 ) -> Res<ProjectDetail> {
     let root = root.canonicalize()?;
     let c = confine_dir(&root, rel)?;
@@ -1300,7 +1304,9 @@ pub fn archive(
         (next, dest)
     };
     let new_rel = match dest {
-        Some((parent, name)) => move_project(&root, index, &c, &text, &next, &parent, &name)?,
+        Some((parent, name)) => {
+            move_project(&root, index, &c, &text, &next, &parent, &name, device)?
+        }
         None => {
             if next != text {
                 vault_ops::write_note_at(
@@ -1886,7 +1892,7 @@ custom: value\n---\nfree notes\n";
     const ARCH: &str = crate::archive::DEFAULT_FOLDER;
 
     fn archive_to_default(root: &Path, rel: &str, archived: bool, now: i64) -> Res<ProjectDetail> {
-        archive(root, None, rel, archived, ARCH, now)
+        archive(root, None, rel, archived, ARCH, now, None)
     }
 
     fn read_md(root: &Path, rel: &str) -> String {
@@ -2050,7 +2056,16 @@ custom: value\n---\nfree notes\n";
         let (_d, root) = vault();
         create(&root, &req("Arc"), NOW).unwrap();
         create(&root, &req("Two"), NOW).unwrap();
-        let p = archive(&root, None, "Projects/Arc", true, "Old/Stuff", NOW + 1).unwrap();
+        let p = archive(
+            &root,
+            None,
+            "Projects/Arc",
+            true,
+            "Old/Stuff",
+            NOW + 1,
+            None,
+        )
+        .unwrap();
         assert_eq!(p.info.path, "Old/Stuff/Projects/Arc");
         // a project elsewhere in the archive folder is only flagged, not moved
         std::fs::create_dir_all(root.join("Old/Stuff/Notes")).unwrap();
@@ -2062,6 +2077,7 @@ custom: value\n---\nfree notes\n";
             true,
             "Old/Stuff",
             NOW + 2,
+            None,
         )
         .unwrap();
         assert_eq!(p.info.path, "Old/Stuff/Notes/Two");
@@ -2085,7 +2101,16 @@ custom: value\n---\nfree notes\n";
             Err(ProjectError::Invalid(_))
         ));
         // the folder `archive` really moves into is the one shown
-        let moved = archive(&root, None, "Projects/Arc", true, "Old/Stuff", NOW + 1).unwrap();
+        let moved = archive(
+            &root,
+            None,
+            "Projects/Arc",
+            true,
+            "Old/Stuff",
+            NOW + 1,
+            None,
+        )
+        .unwrap();
         assert_eq!(moved.info.path, "Old/Stuff/Projects/Arc");
     }
 
@@ -2093,10 +2118,91 @@ custom: value\n---\nfree notes\n";
     fn an_archive_folder_inside_the_project_is_refused() {
         let (_d, root) = vault();
         create(&root, &req("Arc"), NOW).unwrap();
-        let err = archive(&root, None, "Projects/Arc", true, "Projects/Arc/old", NOW).unwrap_err();
+        let err = archive(
+            &root,
+            None,
+            "Projects/Arc",
+            true,
+            "Projects/Arc/old",
+            NOW,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, ProjectError::Invalid(_)));
         assert!(root.join("Projects/Arc").is_dir());
         assert!(!read_md(&root, "Projects/Arc").contains(KEY_ARCHIVED));
+    }
+
+    #[test]
+    fn archiving_a_project_rewrites_only_the_chat_notes_this_device_may_edit() {
+        let (_d, root) = vault();
+        create(&root, &req("Arc"), NOW).unwrap();
+        std::fs::write(root.join("Projects/Arc/Note.md"), "# Note\n").unwrap();
+        let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[Projects/Arc/Note]]\n";
+        let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Projects/Arc/Note]]\n";
+        let legacy = "---\nwriter-chat-id: 33333333-3333-4333-8333-333333333333\n---\n\n[[Projects/Arc/Note]]\n";
+        let chats = root.join("Projects/Arc/.chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(chats.join("2026-01-01-own-22222222.md"), own).unwrap();
+        std::fs::write(chats.join("2026-01-01-foreign-11111111.md"), foreign).unwrap();
+        std::fs::write(chats.join("2026-01-01-legacy-33333333.md"), legacy).unwrap();
+        let data = TempDir::new().unwrap();
+        let index = crate::index::Index::open_for_cli(&root, Some(data.path())).unwrap();
+        let p = archive(
+            &root,
+            Some(&index),
+            "Projects/Arc",
+            true,
+            ARCH,
+            NOW + 1,
+            Some("dev-a"),
+        )
+        .unwrap();
+        assert_eq!(p.info.path, "Archive/Projects/Arc");
+        let moved = root.join("Archive/Projects/Arc/.chats");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("2026-01-01-own-22222222.md")).unwrap(),
+            own.replace("Projects/Arc/Note", "Archive/Projects/Arc/Note"),
+            "this device's own chat note follows the folder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("2026-01-01-foreign-11111111.md")).unwrap(),
+            foreign,
+            "another device's chat note is untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("2026-01-01-legacy-33333333.md")).unwrap(),
+            legacy.replace("Projects/Arc/Note", "Archive/Projects/Arc/Note"),
+            "a legacy/unowned chat note follows the folder"
+        );
+        // unarchive back: a fresh index sees the archived paths
+        let data2 = TempDir::new().unwrap();
+        let index2 = crate::index::Index::open_for_cli(&root, Some(data2.path())).unwrap();
+        let p = archive(
+            &root,
+            Some(&index2),
+            "Archive/Projects/Arc",
+            false,
+            ARCH,
+            NOW + 2,
+            Some("dev-a"),
+        )
+        .unwrap();
+        assert_eq!(p.info.path, "Projects/Arc");
+        assert_eq!(
+            std::fs::read_to_string(root.join("Projects/Arc/.chats/2026-01-01-own-22222222.md"))
+                .unwrap(),
+            own,
+            "the own chat note's link comes back with the folder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                root.join("Projects/Arc/.chats/2026-01-01-foreign-11111111.md")
+            )
+            .unwrap(),
+            foreign,
+            "the foreign chat note stays untouched on the way back"
+        );
     }
 
     #[test]

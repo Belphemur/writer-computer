@@ -2352,6 +2352,38 @@ fn title_sets_clears_and_rewrites_alias_links_without_renaming() {
 }
 
 #[test]
+fn title_respects_chat_note_ownership_like_a_move() {
+    let t = T::new();
+    fs::write(t.data.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    t.write("Spec.md", "---\ntitle: Old\n---\n# Heading\n");
+    let own_path = ".writer/chats/2026-01-01-own-22222222.md";
+    let foreign_path = ".writer/chats/2026-01-01-foreign-11111111.md";
+    let legacy_path = ".writer/chats/2026-01-01-legacy-33333333.md";
+    let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[Spec|Old]]\n";
+    let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Spec|Old]]\n";
+    let legacy = "---\nwriter-chat-id: 33333333-3333-4333-8333-333333333333\n---\n\n[[Spec|Old]]\n";
+    t.write(own_path, own);
+    t.write(foreign_path, foreign);
+    t.write(legacy_path, legacy);
+    t.ok(&["title", "file=Spec", "set=New"]);
+    assert_eq!(t.read(own_path), own.replace("Old", "New"));
+    assert_eq!(t.read(legacy_path), legacy.replace("Old", "New"));
+    assert_eq!(
+        t.read(foreign_path),
+        foreign,
+        "a foreign chat note is untouched"
+    );
+    // retitling a foreign-owned chat note itself is refused and writes nothing
+    let before = t.read(foreign_path);
+    let o = t.run(&["title", &format!("path={foreign_path}"), "set=Hijack"]);
+    assert_eq!(o.code, EXIT_FAIL, "{}", o.stderr);
+    assert_eq!(t.read(foreign_path), before);
+    // this device's own chat note may be retitled
+    t.ok(&["title", &format!("path={own_path}"), "set=Own title"]);
+    assert!(t.read(own_path).contains("title: Own title"));
+}
+
+#[test]
 fn search_finds_a_note_by_its_title_override_and_prints_only_paths() {
     let t = T::new();
     t.write(
@@ -2427,6 +2459,51 @@ fn project_archive_and_unarchive_round_trip_through_the_one_function() {
     );
     assert!(t.exists("Work/Demo/.chats/c.md") && !t.exists("Archive/Projects/Demo"));
     assert!(!t.read("Work/Demo/project.md").contains("archived"));
+}
+
+#[test]
+fn project_archive_rewrites_own_and_legacy_chat_links_and_skips_a_foreign_chat() {
+    let t = T::new();
+    t.default_archive();
+    fs::write(t.data.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    make_project(&t, "Work/Demo");
+    t.write("Work/Demo/Note.md", "# Note\n");
+    let own_path = "Work/Demo/.chats/2026-01-01-own-22222222.md";
+    let foreign_path = "Work/Demo/.chats/2026-01-01-foreign-11111111.md";
+    let legacy_path = "Work/Demo/.chats/2026-01-01-legacy-33333333.md";
+    let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[Work/Demo/Note]]\n";
+    let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Work/Demo/Note]]\n";
+    let legacy =
+        "---\nwriter-chat-id: 33333333-3333-4333-8333-333333333333\n---\n\n[[Work/Demo/Note]]\n";
+    t.write(own_path, own);
+    t.write(foreign_path, foreign);
+    t.write(legacy_path, legacy);
+    assert_eq!(
+        t.ok(&["project:archive", "path=Work/Demo"]),
+        "Archived Work/Demo -> Archive/Projects/Demo\n"
+    );
+    assert_eq!(
+        t.read("Archive/Projects/Demo/.chats/2026-01-01-own-22222222.md"),
+        own.replace("Work/Demo/Note", "Archive/Projects/Demo/Note"),
+        "the own chat note's link follows the folder"
+    );
+    assert_eq!(
+        t.read("Archive/Projects/Demo/.chats/2026-01-01-foreign-11111111.md"),
+        foreign,
+        "the foreign chat note is untouched"
+    );
+    assert_eq!(
+        t.read("Archive/Projects/Demo/.chats/2026-01-01-legacy-33333333.md"),
+        legacy.replace("Work/Demo/Note", "Archive/Projects/Demo/Note"),
+        "the legacy chat note's link follows the folder"
+    );
+    t.ok(&["project:unarchive", "path=Archive/Projects/Demo"]);
+    assert_eq!(
+        t.read(own_path),
+        own,
+        "the own chat note's link comes back on unarchive"
+    );
+    assert_eq!(t.read(foreign_path), foreign);
 }
 
 #[test]

@@ -141,9 +141,20 @@ pub enum LinkEdits<'a> {
     /// the acting `device` owns it (or it is a legacy/unowned note): `None` cannot prove ownership
     /// of an owned chat note, so a foreign device's note is never rewritten.
     All(Option<&'a str>),
-    /// Skip chat notes entirely: the chat store's ownership-aware child relink owns their links
-    /// (a chat rename must not rewrite another device's note). Non-chat referrers are still edited.
+    /// Skip chat notes entirely (a caller that leaves their links to another pass, and tests of
+    /// that policy). Production callers use [`LinkEdits::All`] with the acting device so own and
+    /// legacy chat notes follow while a foreign device's note is never rewritten.
     ExceptChatNotes,
+}
+
+/// Can the acting device rewrite the chat-note referrer holding `text`? A chat note is edited
+/// only when the device owns it (or it is legacy/unowned); a foreign, half-owned or malformed
+/// note is left untouched. The one ownership guard shared by every link-rewriting caller.
+pub(crate) fn chat_note_allows(text: &str, device: Option<&str>) -> bool {
+    let Ok(Some(meta)) = crate::agent::chat_store::meta_from_text(text) else {
+        return false;
+    };
+    crate::agent::chat_store::owner_allows(&meta, device).is_ok()
 }
 
 /// Is `rel` somewhere a link can point: not in a hidden or protected folder (a chat note is the
@@ -349,10 +360,7 @@ fn plan_with(
                 LinkEdits::All(device) => device,
                 LinkEdits::ExceptChatNotes => None,
             };
-            let Ok(Some(meta)) = crate::agent::chat_store::meta_from_text(&text) else {
-                continue;
-            };
-            if crate::agent::chat_store::owner_allows(&meta, device).is_err() {
+            if !chat_note_allows(&text, device) {
                 continue;
             }
         }
