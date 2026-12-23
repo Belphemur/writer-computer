@@ -37,7 +37,7 @@ fn production(text: &str) -> &str {
 /// core-names test and the `serve/` boundary test.
 pub(crate) fn literal_feature_calls(text: &str) -> Vec<String> {
     let call = Regex::new(
-        r#"\b(is_live|cli_enabled|cli_off|is_enabled|off_reason|is_live_host|live_host|state_of_host|scope_of_host)\s*(?:::\s*<[^;{}]*>)?\s*\([^;{}]*"[a-z][a-z0-9-]*""#,
+        r#"\b(is_live|cli_enabled|cli_off|is_enabled|off_reason|is_live_host|state_of|scope_of)\s*(?:::\s*<[^;{}]*>)?\s*\([^;{}]*"[a-z][a-z0-9-]*""#,
     )
     .unwrap();
     call.find_iter(text)
@@ -69,20 +69,22 @@ fn core_asks_no_feature_by_a_literal_id() {
     );
 }
 
-/// The scan is not vacuous: every call shape it guards (turbofish, plain, host variants) is
-/// caught with a literal id and passes with a variable.
+/// The scan is not vacuous: every real call shape it guards (turbofish, plain, host variants,
+/// `state_of`/`scope_of` with their real qualified names) is caught with a literal id and passes
+/// with a variable.
 #[test]
 fn the_literal_scan_catches_a_feature_id_in_every_call_shape() {
     for sample in [
         r#"is_live(app, "agent")"#,
-        r#"state_of_host::<crate::agent::session::AgentSessions>(self, "agent")"#,
-        r#"scope_of_host(self, "python")"#,
+        r#"lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")"#,
+        r#"scope_of(features, "python")"#,
         r#"is_live_host(&host, "python")"#,
-        r#"live_host(&host, "agent")"#,
+        r#"state_of::<crate::agent::session::AgentSessions>(features, "agent")"#,
     ] {
         assert_eq!(literal_feature_calls(sample).len(), 1, "{sample}");
     }
-    assert!(literal_feature_calls(r#"state_of_host::<T>(host, id)"#).is_empty());
+    assert!(literal_feature_calls(r#"state_of::<T>(features, id)"#).is_empty());
+    assert!(literal_feature_calls(r#"scope_of(features, id)"#).is_empty());
     assert!(literal_feature_calls("is_live_host(&host, id)").is_empty());
 }
 

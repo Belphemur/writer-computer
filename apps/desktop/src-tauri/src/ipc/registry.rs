@@ -84,7 +84,8 @@ pub struct Call {
     pub command: &'static dyn Endpoint,
     /// Who the request says it is for (the envelope's `routing`, never an argument).
     pub routing: Routing,
-    /// The typed arguments as the named wire map (the call digest reads this).
+    /// The raw wire arguments for `Socket`/`InApp`; `rmpv::Value::Nil` for `Origin::Control` (its
+    /// decoded `T::Args` stays local to the handler).
     pub args: rmpv::Value,
     /// Who made the call: a process on the socket, or a tool the app serves in-process.
     pub origin: Origin,

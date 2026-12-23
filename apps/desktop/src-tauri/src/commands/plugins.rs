@@ -166,8 +166,9 @@ pub async fn plugins_set_trust(
 pub fn stop_vault_work(app: &tauri::AppHandle, root: &Path) {
     app.state::<StreamRegistry>().cancel_root(root);
     app.state::<ProcManager>().kill_root(root);
-    if let Some(agents) =
-        crate::features::state_of::<_, crate::agent::session::AgentSessions>(app, "agent")
+    if let Some(agents) = app
+        .try_state::<Arc<crate::features::runtime::Features>>()
+        .and_then(|features| crate::features::agent_sessions(&features))
     {
         agents.kill_root(root);
     }

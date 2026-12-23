@@ -235,6 +235,28 @@ mod tests {
                 .iter()
                 .any(|(_, event, _)| event == "index:complete")
         });
+        close_host(
+            &host,
+            "serve",
+            &root,
+            crate::close::Limit::until(Instant::now() + Duration::from_secs(10)),
+        );
+        assert!(
+            host.index_registry()
+                .unwrap()
+                .entries_lock()
+                .lock()
+                .get("serve")
+                .is_none(),
+            "no serve index entry remains"
+        );
+        assert!(
+            host.workspace_state("serve")
+                .expect("the workspace state stays")
+                .workspace_snapshot()
+                .is_none(),
+            "the workspace snapshot is cleared"
+        );
     }
 
     /// Starts the watcher and the vault index on a temp vault with no Tauri app, observes a file
@@ -295,5 +317,27 @@ mod tests {
         assert!(found, "the index query resolved the written note");
 
         scope.shutdown(Duration::from_secs(1));
+        close_host(
+            &host,
+            "serve",
+            &root,
+            crate::close::Limit::until(Instant::now() + Duration::from_secs(10)),
+        );
+        assert!(
+            host.index_registry()
+                .unwrap()
+                .entries_lock()
+                .lock()
+                .get("serve")
+                .is_none(),
+            "no serve index entry remains"
+        );
+        assert!(
+            host.workspace_state("serve")
+                .expect("the workspace state stays")
+                .workspace_snapshot()
+                .is_none(),
+            "the workspace snapshot is cleared"
+        );
     }
 }
