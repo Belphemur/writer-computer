@@ -51,6 +51,7 @@ import {
   configureRefIoForTests,
   configureChatPersistenceForTests,
   flushAgentChats,
+  notifyChatSaveErrorForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
@@ -437,6 +438,29 @@ describe("chat saver", () => {
     await saver.flush("c");
     expect(save).toHaveBeenCalledTimes(1);
   });
+
+  it("cancel during the failing write stops the queued follow-up", async () => {
+    let rejectSave!: (e: Error) => void;
+    const save = vi.fn(
+      () =>
+        new Promise<typeof summary>((_, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    let saver!: ReturnType<typeof createChatSaver>;
+    const onError = vi.fn((chatId: string) => saver.cancel(chatId));
+    saver = createChatSaver({ save, onError, delayMs: 1 });
+    saver.schedule("c", () => ({ markdown: "first", titleHint: "t" }));
+    await vi.advanceTimersByTimeAsync(2);
+    expect(save).toHaveBeenCalledTimes(1);
+    // a change while the failing write is in flight marks the slot dirty
+    saver.schedule("c", () => ({ markdown: "second", titleHint: "t" }));
+    await vi.advanceTimersByTimeAsync(2);
+    rejectSave(new Error(CHAT_OWNERSHIP_REFUSED));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -601,12 +625,129 @@ describe("autosave from the store", () => {
       }),
     });
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
-    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
     resetStore();
     get().openPane();
     await get().sendMessage("hi");
     await vi.waitFor(() => expect(chat().saveError).toBe(CHAT_OWNERSHIP_REFUSED));
     expect(chat().state).toBe("ended");
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+  });
+
+  it("ownership refusal refuses further sends, ignores later events and never saves again", async () => {
+    const save = vi.fn(async () => {
+      throw new Error(CHAT_OWNERSHIP_REFUSED);
+    });
+    const { client } = fakeHistory({ save });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    const start = vi.spyOn(mock, "start");
+    const send = vi.spyOn(mock, "send");
+    const steer = vi.spyOn(mock, "steer");
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().saveError).toBe(CHAT_OWNERSHIP_REFUSED));
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(close).toHaveBeenCalledWith({ chatId: id });
+    const savesAfterRefusal = save.mock.calls.length;
+    const calls = {
+      start: start.mock.calls.length,
+      send: send.mock.calls.length,
+      steer: steer.mock.calls.length,
+    };
+    const noteBefore = structuredClone(get().notes[id]!);
+    const turnsBefore = structuredClone(chat().turns);
+    // another send is refused with a notice: no session started or touched
+    await get().sendMessage("again");
+    expect(start).toHaveBeenCalledTimes(calls.start);
+    expect(send).toHaveBeenCalledTimes(calls.send);
+    expect(steer).toHaveBeenCalledTimes(calls.steer);
+    expect(chat().localNotice).toContain("another device");
+    expect(get().notes[id]!.messages).toEqual(noteBefore.messages);
+    // late events from the draining process are not folded into the read-only pane
+    act(() =>
+      get().ingest(
+        id,
+        [
+          { type: "text-delta", messageId: "m", blockIndex: 0, text: "late" },
+          {
+            type: "turn-finished",
+            reason: "completed",
+            durationMs: 1,
+            isError: false,
+            errors: [],
+          },
+        ] as unknown as AgentEvent[],
+        99,
+      ),
+    );
+    expect(chat().turns).toEqual(turnsBefore);
+    expect(get().notes[id]!).toEqual(noteBefore);
+    await settle(20);
+    expect(save.mock.calls.length).toBe(savesAfterRefusal);
+  });
+
+  it("a repeated refusal error keeps one close and schedules no save", async () => {
+    const save = vi.fn(async () => {
+      throw new Error(CHAT_OWNERSHIP_REFUSED);
+    });
+    const { client } = fakeHistory({ save });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().saveError).toBe(CHAT_OWNERSHIP_REFUSED));
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    const savesAfterRefusal = save.mock.calls.length;
+    // a repeated error callback closes nothing twice and schedules nothing
+    notifyChatSaveErrorForTests(id, new Error(CHAT_OWNERSHIP_REFUSED));
+    await settle(10);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls.length).toBe(savesAfterRefusal);
+    // a chat that was not refused keeps saving normally
+    const other = get().newChat();
+    expect(other).not.toBe(id);
+    expect(get().chats[other]!.ownershipRefused).toBeUndefined();
+  });
+
+  it("a successful save clears the refusal marker and the error", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({
+      history: client,
+      delayMs: 60_000,
+      reload: async () => false,
+    });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("hi");
+    // the write is scheduled but not run yet: mark refused (as if the refusal came and went)
+    useAgentStore.setState((s) => ({
+      chats: {
+        ...s.chats,
+        [id]: {
+          ...s.chats[id]!,
+          ownershipRefused: true,
+          state: "ended",
+          saveError: CHAT_OWNERSHIP_REFUSED,
+        },
+      },
+    }));
+    await flushAgentChats();
+    expect(saves.length).toBe(1);
+    expect(get().chats[id]!.ownershipRefused).toBe(false);
+    expect(get().chats[id]!.saveError).toBeNull();
   });
 });
 

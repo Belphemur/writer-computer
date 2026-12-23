@@ -724,6 +724,10 @@ const shortId = (id: string) => id.slice(0, 8);
  *  shared source: `shared/agent-chat-errors.json`. */
 export const CHAT_OWNERSHIP_REFUSED = chatErrors.ownershipRefused;
 
+/** Shown when a send lands after another device took the chat: this device runs no turn. */
+export const CHAT_OWNERSHIP_REFUSED_NOTICE =
+  "This chat is read-only on this device: another device now owns it.";
+
 /** Stop found nothing to stop at the backend: "Stopping…" ends at once. A turn that got no event
  *  from the backend was never taken (the optimistic one of a send that was lost): it shows as not
  *  sent, so the user can send again. A turn that did get events stays as it is. */
@@ -775,7 +779,14 @@ const persistence = {
         useAgentStore.setState((s) => {
           const chat = s.chats[chatId];
           const note = s.notes[chatId];
-          const clearError = chat?.saveError ? { ...chat, saveError: null } : null;
+          const clearError =
+            chat?.saveError || chat?.ownershipRefused
+              ? {
+                  ...chat,
+                  saveError: null,
+                  ...(chat.ownershipRefused ? { ownershipRefused: false } : {}),
+                }
+              : null;
           // a first save claims a new/legacy note for this device: adopt the claimed owner keys
           // into the note so the next save sends the matching expectation
           const claimed =
@@ -807,31 +818,55 @@ const persistence = {
           logger.warn("agent", `could not reload the open chat note: ${String(e)}`),
         );
       },
-      onError: (chatId, e) => {
-        logger.warn("agent", `chat save failed: ${String(e)}`);
-        const message = classifyStartError(e).message;
-        // ownership moved on: this pane must not keep saving or running the chat
-        const ownership = message.includes(CHAT_OWNERSHIP_REFUSED);
-        if (ownership) persistence.saver().cancel(chatId);
-        useAgentStore.setState((s) =>
-          s.chats[chatId]
-            ? {
-                chats: {
-                  ...s.chats,
-                  [chatId]: {
-                    ...s.chats[chatId]!,
-                    saveError: message,
-                    ...(ownership ? { state: "ended" as const } : {}),
-                  },
-                },
-              }
-            : s,
-        );
-      },
+      onError: (chatId, e) => onChatSaveError(chatId, e),
     });
     return this.instance;
   },
 };
+
+/** A save failure: ownership refusal also stops this device's session for the chat and keeps
+ *  the pane from running or saving it again (spec 3.1/3.2). Idempotent: one close per refusal. */
+function onChatSaveError(chatId: ChatId, e: unknown) {
+  logger.warn("agent", `chat save failed: ${String(e)}`);
+  const message = classifyStartError(e).message;
+  // ownership moved on: this pane must not keep saving or running the chat
+  const ownership = message.includes(CHAT_OWNERSHIP_REFUSED);
+  const current = useAgentStore.getState().chats[chatId];
+  if (!current) return;
+  if (ownership && !current.ownershipRefused) {
+    persistence.saver().cancel(chatId);
+    // an in-flight deliver stops at its next await, before start/send/steer
+    stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+    // stop the CLI session that is still running here; a refusal already past is idempotent
+    void ensureRuntime()
+      .then((r) => r.client.close({ chatId }))
+      .catch(() => {});
+  }
+  useAgentStore.setState((s) => {
+    const chat = s.chats[chatId];
+    if (!chat) return s;
+    if (
+      chat.saveError === message &&
+      (!ownership || (chat.state === "ended" && chat.ownershipRefused === true))
+    )
+      return s;
+    return {
+      chats: {
+        ...s.chats,
+        [chatId]: {
+          ...chat,
+          saveError: message,
+          ...(ownership ? { state: "ended" as const, ownershipRefused: true } : {}),
+        },
+      },
+    };
+  });
+}
+
+/** Test seam: drive the persistence failure handler (the same one the saver calls). */
+export function notifyChatSaveErrorForTests(chatId: ChatId, e: unknown) {
+  onChatSaveError(chatId, e);
+}
 
 /** Test seam: swap the history client, the debounce and the editor reload, dropping pending saves. */
 export function configureChatPersistenceForTests(opts: {
@@ -959,6 +994,9 @@ function scheduleOpenChatsSave() {
 }
 
 function scheduleSave(chatId: ChatId) {
+  const chat = useAgentStore.getState().chats[chatId];
+  // a chat refused for another owner's ownership stays read-only: no saver slot for it
+  if (!chat || chat.ownershipRefused) return;
   persistence.saver().schedule(chatId, () => {
     const { chats, notes, chatModels } = useAgentStore.getState();
     const chat = chats[chatId];
@@ -1245,6 +1283,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
   ) {
     const before = get().chats[chatId];
     if (!before) return;
+    if (before.ownershipRefused) {
+      set((s) =>
+        s.chats[chatId]
+          ? withChat(s, chatId, {
+              ...s.chats[chatId]!,
+              localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
+            })
+          : s,
+      );
+      return;
+    }
     const live = before.session !== null && before.state !== "ended" && before.state !== "error";
     const messageId = opts.queue ?? newId();
     const resumeSessionId = opts.replay
@@ -1798,6 +1847,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = chatId ? get().chats[chatId] : null;
       const text = rawText.trim();
       if (!chatId || !chat || !text || isComposerDisabled(chat)) return;
+      if (chat.ownershipRefused) {
+        set((s) =>
+          s.chats[chatId]
+            ? withChat(s, chatId, {
+                ...s.chats[chatId]!,
+                localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
+              })
+            : s,
+        );
+        return;
+      }
       // a branched chat sends once its summary exists (the composer says so; this is the rule)
       const wait = useBranchLoadStore.getState().loads[chatId];
       if (wait?.status === "loading") return;
@@ -1850,6 +1910,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = chatId ? get().chats[chatId] : null;
       const queued = chatId ? get().queued[chatId] : undefined;
       if (!chatId || !chat || !queued || !(canSteer(chat) || !isBusy(chat))) return;
+      if (chat.ownershipRefused) {
+        set((s) =>
+          s.chats[chatId]
+            ? withChat(s, chatId, {
+                ...s.chats[chatId]!,
+                localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
+              })
+            : s,
+        );
+        return;
+      }
       if (queued.id !== null) {
         // written to the CLI: take it back first; one the CLI already took is on its way anyway
         let gone = false;
@@ -2128,7 +2199,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
     closeNewProjectDialog: () => set({ newProjectDialog: { open: false, folder: null } }),
 
     ingest: (chatId, incoming, lastSeq) => {
-      if (!get().chats[chatId]) return;
+      const current = get().chats[chatId];
+      if (!current) return;
+      // another device owns the chat now: its events are not folded into this read-only pane
+      if (current.ownershipRefused) return;
       // `agent.show-turn-changes` off: the card (and its note summary) and the changed-notes
       // row never appear
       const showChanges = useSettingsStore.getState().settings["agent.show-turn-changes"] !== false;

@@ -23,6 +23,7 @@ type Slot = {
   timer: ReturnType<typeof setTimeout> | null;
   inFlight: Promise<void> | null;
   dirty: boolean;
+  cancelled: boolean;
   build: () => SaveRequest | null;
 };
 
@@ -42,22 +43,23 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
 
   async function run(chatId: ChatId, slot: Slot): Promise<void> {
     slot.timer = null;
+    if (slot.cancelled) return;
     if (slot.inFlight) {
       slot.dirty = true;
       return slot.inFlight;
     }
     const req = slot.build();
-    if (!req) return;
+    if (!req || slot.cancelled) return;
     slot.inFlight = (async () => {
       try {
         const summary = await opts.save(chatId, req);
-        opts.onSaved?.(chatId, summary);
+        if (!slot.cancelled) opts.onSaved?.(chatId, summary);
       } catch (e) {
-        opts.onError?.(chatId, e);
+        if (!slot.cancelled) opts.onError?.(chatId, e);
       } finally {
         slot.inFlight = null;
       }
-      if (slot.dirty) {
+      if (!slot.cancelled && slot.dirty) {
         slot.dirty = false;
         await run(chatId, slot);
       }
@@ -67,7 +69,13 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
 
   return {
     schedule(chatId, build) {
-      const slot = slots.get(chatId) ?? { timer: null, inFlight: null, dirty: false, build };
+      const slot = slots.get(chatId) ?? {
+        timer: null,
+        inFlight: null,
+        dirty: false,
+        cancelled: false,
+        build,
+      };
       slots.set(chatId, slot);
       slot.build = build;
       if (slot.timer) clearTimeout(slot.timer);
@@ -84,7 +92,10 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
     },
     cancel(chatId) {
       const slot = slots.get(chatId);
-      if (slot?.timer) clearTimeout(slot.timer);
+      if (slot) {
+        slot.cancelled = true;
+        if (slot.timer) clearTimeout(slot.timer);
+      }
       slots.delete(chatId);
     },
     pending(chatId) {

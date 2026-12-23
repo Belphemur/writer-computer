@@ -359,6 +359,9 @@ export type Chat = {
   resumeSessionId: string | null;
   /** The last save failed: the message, shown under the composer. */
   saveError: string | null;
+  /** Another device took ownership of the note: this tap must neither save nor run the chat
+   *  (spec 3.1/3.2). In memory only; a successful save or opening the note clears it. */
+  ownershipRefused?: boolean;
   /** The notes this chat changed (the tray row and the Session changes tab). Read through
    *  `selectSessionChanges`. */
   sessionChanges?: SessionChangesState;
