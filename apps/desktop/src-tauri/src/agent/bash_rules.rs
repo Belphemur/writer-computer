@@ -14,7 +14,10 @@
 //! - A segment that is only assignments (`P=x`) or `cd` needs no rule; neither refuses the rest.
 //! - Arguments after the subcommand never matter (`:*`), so `$P` as an argument is fine; `$P` as
 //!   the program or where the subcommand would be is unknown text and refuses.
-//! - Read-only filters (`head`, `tail`, `grep`, `wc`, `sort`, `uniq`, `cut`, `jq`) need no rule.
+//! - Read-only filters (`head`, `tail`, `grep`, `wc`, `sort`, `uniq`, `cut`, `jq`) get no rule.
+//! - A prefix set is offered only when [`covered_by`] accepts it for this same line, so what the
+//!   user approves is never asked again; otherwise (a filter that does not only read, a `cd`, a
+//!   leading `VAR=value`, a flag before the subcommand) the card offers the exact command alone.
 //! - One refused segment refuses every prefix rule (a rule set that does not cover the whole
 //!   command would only half-work); the card then offers "This exact command" alone. Refused:
 //!   `$(...)`, backticks, `(...)` groups, `<<`, process substitution, a redirection to a file
@@ -64,8 +67,27 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "!",
 ];
 
-/// The shells: a program that runs the text of its `-c` argument.
+/// The shells: a program that runs the text of its `-c` argument. The first [`POSIX_SHELLS`]
+/// read a line the way [`scan`] does.
 pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"];
+const POSIX_SHELLS: usize = 5;
+
+/// The shells whose quoting the scanner models: the only ones that may run what it judged.
+pub(crate) fn posix_shells() -> &'static [&'static str] {
+    &SHELLS[..POSIX_SHELLS]
+}
+
+/// `text` without its line continuations (a backslash before a newline), which a POSIX shell
+/// deletes before it reads a word.
+pub(super) fn join_continued_lines(text: &str) -> String {
+    text.replace("\\\n", "")
+}
+
+/// A space or a tab: what separates words. A shell keeps every other blank (`\r`, a no-break
+/// space) as part of the word.
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
 /// Wrappers that only start the command that follows them.
 pub(crate) const PLAIN_WRAPPERS: &[&str] = &["exec", "command", "builtin", "nohup", "time"];
 /// Programs that run another command from their arguments, so what they start cannot be read.
@@ -118,12 +140,17 @@ pub struct BashProposal {
 
 pub fn propose(command: &str) -> BashProposal {
     let exact = command.trim().to_string();
+    let mut prefixes: Vec<String> = prefix_rules(command)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| !is_writer_rule(r))
+        .collect();
+    // judged without a vault (no absolute path counts as inside): what covers here covers there
+    if !covers(&prefixes, command, None) {
+        prefixes.clear();
+    }
     BashProposal {
-        prefixes: prefix_rules(command)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| !is_writer_rule(r))
-            .collect(),
+        prefixes,
         // Writer's own command is never a shell rule (its writes have their own cards)
         exact: if is_writer_rule(&exact) {
             String::new()
@@ -178,6 +205,10 @@ pub fn drop_writer_rules(suggestions: &mut Vec<Value>) {
 /// none is never covered by a prefix or glob rule. A line the scanner refuses (`$(...)`,
 /// backticks, a redirection to a file, a here-document) is covered by an exact rule only.
 pub fn covered_by(rules: &[String], command: &str, root: &Path) -> bool {
+    covers(rules, command, Some(root))
+}
+
+fn covers(rules: &[String], command: &str, root: Option<&Path>) -> bool {
     let command = command.trim();
     if command.is_empty() || rules.is_empty() {
         return false;
@@ -205,7 +236,7 @@ pub fn covered_by(rules: &[String], command: &str, root: &Path) -> bool {
             && rules.iter().any(|r| rule_covers(r, words));
         if named {
             covered = true;
-        } else if !super::shell_readonly::segment_reads(seg, Some(root)) {
+        } else if !super::shell_readonly::segment_reads(seg, root) {
             return false;
         }
     }
@@ -389,6 +420,15 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
+    /// Passes the line continuations here; `true` when there was one.
+    fn skip_continuations(&mut self) -> bool {
+        let from = self.at;
+        while self.text[self.at..].starts_with("\\\n") {
+            self.at += 2;
+        }
+        self.at > from
+    }
+
     fn peek(&self) -> Option<char> {
         self.text[self.at..].chars().next()
     }
@@ -419,6 +459,9 @@ struct Scanner {
     at: usize,
     pending: Option<Redirect>,
     redirect_start: usize,
+    /// The command being read has a `&>`: a redirection to bash and zsh, but `&` and then `>`
+    /// to dash and ksh, where the words after its target are a command of their own.
+    amp_redirect: bool,
     /// Here-documents whose body starts at the next newline: (segment, redirection) indexes.
     awaiting: Vec<(usize, usize)>,
     refused: bool,
@@ -446,6 +489,7 @@ impl Scanner {
         self.in_word = false;
         match self.pending.take() {
             None => {
+                self.refused |= self.amp_redirect;
                 self.words.push(text);
                 self.spans.push((self.word_start, self.at));
                 self.word_live.push(live);
@@ -471,6 +515,7 @@ impl Scanner {
 
     fn end_segment(&mut self) {
         self.end_word();
+        self.amp_redirect = false;
         if self.pending.take().is_some() {
             self.refused = true; // `echo >` with no target
         }
@@ -560,7 +605,7 @@ impl Scanner {
         let mut tag = String::new();
         let mut quoted = false;
         while let Some(c) = cur.peek() {
-            if c.is_whitespace() || ";&|<>()".contains(c) {
+            if is_blank(c) || c == '\n' || ";&|<>()".contains(c) {
                 break;
             }
             cur.next();
@@ -625,6 +670,9 @@ impl Scanner {
             let mut joined = String::new();
             let body_start = cur.at;
             let mut body_end = cur.at;
+            // bash and zsh join a continued line before they look for the delimiter (unquoted
+            // body), dash and ksh do not: a delimiter made that way ends the body for only some
+            let mut continued = String::new();
             loop {
                 if cur.at >= cur.text.len() {
                     self.refused = true; // no delimiter line
@@ -644,13 +692,25 @@ impl Scanner {
                 if compared == h.tag {
                     break;
                 }
+                let odd =
+                    !h.quoted && line.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+                if odd {
+                    continued.push_str(&compared[..compared.len() - 1]);
+                } else if !continued.is_empty() {
+                    continued.push_str(line);
+                    if continued == h.tag {
+                        self.refused = true;
+                        return;
+                    }
+                    continued.clear();
+                }
                 joined.push_str(line);
                 joined.push('\n');
                 body_end = cur.at;
             }
             // an unquoted body is read by the shell with every backslash-newline pair removed
             // (`$\<newline>(cmd)` is `$(cmd)`)
-            let joined = joined.replace("\\\n", "");
+            let joined = join_continued_lines(&joined);
             let expands = !h.quoted && joined.contains(['$', '`', '\\']);
             let runs = !h.quoted && (joined.contains("$(") || joined.contains('`'));
             if let Some(h) = self.segments[seg].redirects[red].heredoc.as_mut() {
@@ -697,6 +757,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
         at: 0,
         pending: None,
         redirect_start: 0,
+        amp_redirect: false,
         awaiting: Vec::new(),
         refused: false,
     };
@@ -714,6 +775,10 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
         if LIVE.contains(c) || initial_eq {
             s.live.push(c);
         }
+        // `$\<newline>(` is `$(`: the shell joins the lines before it reads the `$`
+        if c == '$' && cur.skip_continuations() {
+            s.rewritten = true;
+        }
         match c {
             '\n' => {
                 s.end_segment();
@@ -722,14 +787,17 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 }
             }
             ';' => s.end_segment(),
-            c if c.is_whitespace() => s.end_word(),
+            c if is_blank(c) => s.end_word(),
             '&' => match cur.peek() {
                 Some('&') => {
                     cur.next();
                     s.end_segment();
                 }
                 // `&>/dev/null`: the `&` belongs to the redirection
-                Some('>') => s.end_word(),
+                Some('>') => {
+                    s.end_word();
+                    s.amp_redirect = true;
+                }
                 _ => s.end_segment(),
             },
             '|' => {
@@ -793,9 +861,12 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                     match cur.next()? {
                         '"' => break,
                         '`' => return None,
-                        '$' if cur.peek() == Some('(') => return None,
                         // `$VAR` expands inside double quotes; `$"` closing the quote does not
                         '$' => {
+                            s.rewritten |= cur.skip_continuations();
+                            if cur.peek() == Some('(') {
+                                return None;
+                            }
                             if cur.peek() != Some('"') {
                                 s.live.push('$');
                                 s.cur_live = true;
@@ -804,6 +875,8 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                         }
                         '\\' => match cur.next()? {
                             n @ ('"' | '\\' | '$' | '`') => s.cur.push(n),
+                            // a line continuation: the shell deletes both characters
+                            '\n' => s.rewritten = true,
                             n => {
                                 s.cur.push('\\');
                                 s.cur.push(n);
@@ -1025,18 +1098,106 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Whatever is offered covers the line it was offered for: an approval is never asked twice.
+    #[test]
+    fn every_proposed_prefix_set_covers_its_own_command() {
+        let offered = |c: &str| {
+            let p = propose(c).prefixes;
+            assert!(
+                p.is_empty() || covered_by(&p, c, Path::new("/v")),
+                "{p:?} does not cover {c:?}"
+            );
+            p
+        };
+        for c in [
+            "git status",
+            "git status | grep '@todo'",
+            "git log | head -5",
+            "make build 2>&1 | tail -n 5",
+            "cargo test && git status; ls",
+            "npm run lint | wc -l",
+        ] {
+            assert!(!offered(c).is_empty(), "{c:?}");
+        }
+        for c in [
+            "git log | sort --batch-size=4",
+            "git log | sort -o out",
+            "git log; md5sum -c list",
+            "md5sum -c list",
+            "git status | jq .a",
+            "git status | grep x *.md",
+            "git -C repo status",
+            "aws --profile p s3 ls",
+            "FOO=1 cargo test",
+            "P=x; aws s3 ls",
+            "cd sub && make build",
+            "cat < in.txt",
+            "writer run_python code=1; git status",
+        ] {
+            assert_eq!(offered(c), strs(&[]), "{c:?}");
+        }
+        for c in ["git log | sort -o out", "git log; md5sum -c list"] {
+            assert!(
+                !covered_by(&saved(&["git log:*"]), c, Path::new("/v")),
+                "{c:?}"
+            );
+        }
+    }
+
+    /// The words the scanner reads are the words a POSIX shell runs the program with.
+    #[test]
+    fn line_continuations_and_blanks_are_read_as_the_shell_reads_them() {
+        let words = |c: &str| split(c).unwrap();
+        for (command, want) in [
+            ("cat \"\\\n/etc/passwd\"", vec!["cat", "/etc/passwd"]),
+            ("cat \".\\\n./secret\"", vec!["cat", "../secret"]),
+            ("find . \"\\\n-delete\"", vec!["find", ".", "-delete"]),
+            ("sort a \"\\\n-oout\"", vec!["sort", "a", "-oout"]),
+            ("cat \\\n/etc/passwd", vec!["cat", "/etc/passwd"]),
+            // only these are escapes inside double quotes; the rest keep their backslash
+            (r#"echo "a\b \\ \" \$ \`""#, vec!["echo", "a\\b \\ \" $ `"]),
+            // an escaped backslash before a newline continues nothing
+            ("echo \"a\\\\\nb\"", vec!["echo", "a\\\nb"]),
+            // literal in single quotes
+            ("echo 'a\\\nb'", vec!["echo", "a\\\nb"]),
+            // a shell splits on space, tab and newline only
+            ("echo a\u{a0}b\rc\u{b}d", vec!["echo", "a\u{a0}b\rc\u{b}d"]),
+        ] {
+            assert_eq!(words(command), [strs(&want)], "{command:?}");
+        }
+        // `$\<newline>(` is a substitution
+        assert!(scan("echo $\\\n(rm x)").is_none());
+        assert!(scan("echo \"$\\\n(rm x)\"").is_none());
+        // to dash and ksh `&>` is `&` then `>`: words after its target are a command of their own
+        assert!(scan("uniq a &>/dev/null cat").is_none());
+        assert!(scan("make &>/dev/null rm x").is_none());
+        assert!(scan("ls &>/dev/null; pwd").is_some());
+        // bash and zsh end this body at the joined `EOF` and run what follows; dash does not
+        assert!(scan_gate("cat <<EOF\nEO\\\nF\nrm x\nEOF").is_none());
+        assert!(scan_gate("cat <<EOF\na \\\nb\nEOF").is_some());
+    }
+
+    #[test]
+    fn the_posix_shells_are_the_first_of_the_one_list() {
+        assert_eq!(posix_shells(), ["sh", "bash", "zsh", "dash", "ksh"]);
+    }
+
     #[test]
     fn the_aws_example_from_the_decision() {
         let cmd = "P=sso-production-readonly; /opt/homebrew/bin/aws sts get-caller-identity --profile $P 2>&1 | head; /opt/homebrew/bin/aws ec2 describe-regions --profile $P --query 'Regions[].RegionName' --output text 2>&1 | head";
+        // the `P=` segment is one no rule covers, so only the exact command is offered
         let p = propose(cmd);
+        assert!(p.prefixes.is_empty(), "{:?}", p.prefixes);
+        assert_eq!(p.exact, cmd);
+        // without the assignment, the prefixes
+        let rest = cmd.split_once("; ").unwrap().1;
         assert_eq!(
-            p.prefixes,
+            propose(rest).prefixes,
             strs(&[
                 "/opt/homebrew/bin/aws sts get-caller-identity:*",
                 "/opt/homebrew/bin/aws ec2 describe-regions:*"
             ])
         );
-        assert_eq!(p.exact, cmd);
     }
 
     #[test]
@@ -1045,7 +1206,8 @@ mod tests {
             ("ls", &["ls:*"]),
             ("ls -la /tmp", &["ls:*"]),
             ("git status", &["git status:*"]),
-            ("git -C repo status", &["git repo:*"]),
+            // a prefix that would not cover the line it came from is not offered
+            ("git -C repo status", &[]),
             (
                 "git status && git diff --stat",
                 &["git status:*", "git diff:*"],
@@ -1056,24 +1218,26 @@ mod tests {
             ),
             ("git status; git status", &["git status:*"]),
             ("npm test\nnpm run lint", &["npm test:*", "npm run:*"]),
-            ("FOO=1 BAR=2 cargo test -p x", &["cargo test:*"]),
+            ("FOO=1 BAR=2 cargo test -p x", &[]),
             ("/usr/bin/git log -n 3", &["/usr/bin/git log:*"]),
-            ("cd /tmp && ls", &["ls:*"]),
+            ("cd /tmp && ls", &[]),
             ("echo hi > /dev/null", &["echo hi:*"]),
             ("make 2>&1 | tail -5", &["make:*"]),
             ("make &>/dev/null", &["make:*"]),
             ("make >&2", &["make:*"]),
-            ("cat < in.txt", &["cat:*"]),
+            ("cat < in.txt", &[]),
             ("make build &", &["make build:*"]),
             ("make build # then ship\nls", &["make build:*", "ls:*"]),
-            ("curl -s https://x.dev | jq .a", &["curl:*"]),
-            ("aws --profile p s3 ls", &["aws p s3:*"]),
+            ("curl -s https://x.dev | jq .a", &[]),
+            ("curl -s https://x.dev | head", &["curl:*"]),
+            ("aws --profile p s3 ls", &[]),
             (
                 "aws sts get-caller-identity",
                 &["aws sts get-caller-identity:*"],
             ),
             ("gh pr view 12 --json x", &["gh pr view:*"]),
             ("make X=1 build", &["make:*"]),
+            ("make &>/dev/null", &["make:*"]),
             (
                 "ls | grep foo | sort | uniq | wc -l | head | cut -d, -f1",
                 &["ls:*"],
@@ -1111,7 +1275,8 @@ mod tests {
         assert!(rules("P=x").is_empty());
         assert!(rules("P=x; Q=y").is_empty());
         // $P as an argument does not matter
-        assert_eq!(rules("P=x; aws s3 ls --profile $P"), strs(&["aws s3 ls:*"]));
+        assert_eq!(rules("aws s3 ls --profile $P"), strs(&["aws s3 ls:*"]));
+        assert!(rules("P=x; aws s3 ls --profile $P").is_empty());
         // $P as the program or where the subcommand goes is unknown text
         assert!(rules("$CMD run").is_empty());
         assert!(rules("aws $SUB ls").is_empty());

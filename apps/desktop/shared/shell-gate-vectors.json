@@ -969,6 +969,22 @@
       }
     },
     {
+      "name": "secrets: ipc folder split by a line continuation inside quotes",
+      "input": "cat \"/h/Library/Application Support/computer.writer.app/ip\\\nc/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: ipc folder split by a line continuation, unquoted",
+      "input": "cat ~/Library/Application\\ Support/computer.writer.app/i\\\npc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
       "name": "secrets: relative through cd",
       "input": "cd '/h/Library/Application Support/computer.writer.app' && cat ipc/ipc.token",
       "expect": {

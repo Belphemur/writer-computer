@@ -312,7 +312,10 @@ pub fn isolated_env(
 /// commands with `$SHELL`, so a command would see the password and Writer's settings in its
 /// environment. The wrapper unsets them, gives the shell and the `XDG_CONFIG_HOME` the user had
 /// back and runs that shell with the arguments it was given. Plain `sh`: it works whatever the
-/// user's shell is.
+/// user's shell is. Only a shell the gate's scanner reads like the shell does
+/// (`bash_rules::posix_shells`) is given back: fish and the others quote differently, so their
+/// users' agent commands run in `/bin/sh`, with the environment the server has (the login `PATH`
+/// Writer resolved), without their shell's own configuration.
 ///
 /// It does not hide anything from the process table: `ps -E` of the server's pid, by the same user,
 /// still shows its environment (12c). The password stays mandatory; there is no socket or file
@@ -324,6 +327,7 @@ pub fn shell_wrapper() -> String {
         .copied()
         .collect::<Vec<_>>()
         .join(" ");
+    let posix = crate::agent::bash_rules::posix_shells().join("|");
     format!(
         "#!/bin/sh\n\
          # Writer: the settings the OpenCode server was started with are not for the commands it runs.\n\
@@ -332,6 +336,7 @@ pub fn shell_wrapper() -> String {
          \x20 if [ -n \"${USER_XDG_VAR}\" ]; then XDG_CONFIG_HOME=${USER_XDG_VAR}; export XDG_CONFIG_HOME; else unset XDG_CONFIG_HOME; fi\n\
          fi\n\
          SHELL=${{{USER_SHELL_VAR}-}}\n\
+         case \"${{SHELL##*/}}\" in {posix}) ;; *) SHELL=/bin/sh ;; esac\n\
          [ -x \"$SHELL\" ] || SHELL=/bin/sh\n\
          export SHELL\n\
          unset {USER_SHELL_VAR} {USER_XDG_VAR}\n\
@@ -1046,6 +1051,8 @@ impl OpencodeServer {
             .clone()
             .unwrap_or_else(|| Value::Object(Default::default()));
         let mut doc = config::overrides(base, &self.overrides());
+        // a `shell` of the user's own config is run instead of `SHELL`, past the wrapper
+        doc["shell"] = json!(inner.settings.shell_wrapper);
         let plugin = self.declare_plugin(&mut doc);
         let text = serde_json::to_string_pretty(&doc).expect("a JSON value is text") + "\n";
         if written.as_deref() == Some(text.as_str()) {

@@ -272,6 +272,14 @@ EOF
 - **Pinned by** `shared/shell-gate-vectors.json`. It covers the failing call above, the refused forms listed here, and arguments to here-document code. Spec: `SPECs/agent-python-sandbox-spec.md`, the shell route.
 - **The assignment itself still asks (decided in auto mode, review).** In `cd X && f=… && python3 …` the Python part is rewritten, but the bare `f=…` command is not read-only today, so the rest of the line still shows its approval card. Allowing an assignment without a card needs a list of names that are always safe to set: it must refuse `PATH`, zsh's `path`, `LD_*`, `DYLD_*`, `PYTHON*` and the like. That is a security choice left to the maintainer.
 
+## Addendum (2026-12-23): only a POSIX shell runs what the gate read (decided in auto mode, review)
+
+The gate reads a command line as a POSIX shell does, and OpenCode ran it with the user's login shell. In fish `\'` escapes inside single quotes and `\x2e` is decoded, so a line judged read-only could run another command.
+
+- OpenCode's shell wrapper hands back the user's shell only when it is one of `bash_rules::posix_shells` (sh, bash, zsh, dash, ksh), else it runs `/bin/sh`. **Users of fish and other non-POSIX shells: the agent's commands run in `/bin/sh`.** They keep the environment of OpenCode's server (the login `PATH` Writer resolved at startup and the variables Writer passes to agent processes), not their shell's functions, aliases or variables set in its configuration.
+- Writer's OpenCode config sets `shell` to the wrapper: a `shell` key in the user's own config would otherwise run past it.
+- Claude Code runs its `Bash` tool in bash or zsh only, whatever the login shell, so that route has no such mismatch.
+
 ## Addendum (2026-12-16, testing follow-up to [ADR 2026-12-16](2026-12-16-make-code-modes-shell-pre-gate-rewrite-only-and-redirect-shell-python-at-runtime.md)): a plain `find` is not an opaque wrapper
 
 A runtime Code Mode `find .agents/skills/tower-new-service -maxdepth 2 -type f` was refused with "Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)" even though it only lists files. `find` is on `OPAQUE_WRAPPERS` for its predicates that run or write (`-exec`, `-delete`, `-fprint`...), and the gate treated every `find` whose arguments named a skill folder or Python as opaque. When `find`'s separate arguments pass the read-only list's `find` rule (`shell_readonly::args_allowed`: only the listed predicates, so none of `-delete`, `-exec`, `-fprint`...; an allow-list since 2026-12-23, ADR 2026-11-30), it cannot start or change anything and is judged as a normal read-only command: allowed inside the vault, asked otherwise. A `find` carrying one of those predicates stays opaque and keeps the wrapper refusal when its arguments name Python or a skill folder. Pinned in `shared/shell-gate-vectors.json`.

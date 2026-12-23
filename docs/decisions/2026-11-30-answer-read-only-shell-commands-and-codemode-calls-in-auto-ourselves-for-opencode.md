@@ -123,7 +123,16 @@ This partly supersedes item 4 of "Amended 2026-11-24 (later, decided with the us
 The list named each program's writing or running arguments, so a flag nobody had thought of was allowed: `sort --files0-from=list`, `md5sum -c list` and `strings @list` read every file named in the list, anywhere on disk. The same held for `file -f`, `find -files0-from`, `wc` and `du --files0-from`, `printf -v PATH` (which changes the programs the rest of the line runs), and for the words the check read badly (`tail -5f`, `grep -rf/etc/hosts`). This replaces the "listed program with an unknown writing flag" consequence above.
 
 - `shared/shell-readonly.json` lists, per program and per git subcommand, the only flags it may be given. A flag not listed asks. Long flags match exactly, so an abbreviation asks. There are no deny lists. Programs that only print their words (`echo`, `true`, `false`) take any flag.
-- A one-dash word is a listed whole word (`find -name`) or a cluster of listed letters, where a `valued` letter takes the rest of the cluster. No following word is ever skipped as a value: each word starting with `-` is judged, also after `--`. A letter is `valued` only when it takes a value on both the BSD and the GNU program.
-- A word starting with `@` asks, for every program (response files). This also cards `grep '@todo' a` and `git diff @~1`.
+- A one-dash word is a listed whole word (`find -name`) or a cluster of listed letters, where a `valued` letter takes the rest of the cluster. A letter is `valued` only when it takes a value on both the BSD and the GNU program.
+- The next word is read as a flag's value (not judged as a flag, not counted as an operand) only for the flags of `takesNext`, and only when the word before the flag could not have taken the flag itself (`find -name -perm -delete` judges `-delete`).
+- After `--` a word is judged as a flag, except where the rule says `endOfOptions` (grep, `rg`, `printf`). For `maxOperands` rules (`uniq`, `xxd`) every word after the first operand is an operand, dash or not: BSD programs read it as the output file. A `--` that may be the value of the flag before it ends nothing.
+- A word starting with `@` asks only for a program that reads response files (`responseFiles`: `strings`; the macOS manual pages of the other listed programs name none).
+- A word holding a text of `askIfContains` asks: `%G` (git's signature placeholders start the configured `gpg.program`), `signature` in `for-each-ref`, `branch` and `tag`, and `:/`, `:..`, `:(top`, `:!/`, `:^/` in any git word (a pathspec or `rev:path` that starts above the folder).
 - Flags that follow links are left out where they are not common (`find -L`, `rg -L`, `du -L`); `grep -R` and `file -L` stay.
 - A safe flag missing from the list costs a card; adding it is one word of JSON.
+- The scanner reads words as a POSIX shell does: a backslash-newline is deleted (also inside double quotes), only space, tab and newline separate words, words after the target of `&>` refuse the line (dash and ksh read `&` then `>`), and so does a here-document delimiter that only bash and zsh would see across two lines.
+
+Residuals, accepted (review):
+
+- A `pretty.<name>` alias of the user's git config can hold `%G`, and `log.showSignature` shows signatures with no flag.
+- In a vault inside a larger repository, git history reads are repository-wide: `git log -p` and `git show HEAD` print files above the vault, and `rev:path` without `./` (`git show HEAD:other/a.md`) is relative to the repository root, which no rule on the word can tell from a path below.

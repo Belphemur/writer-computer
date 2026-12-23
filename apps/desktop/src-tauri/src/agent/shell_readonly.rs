@@ -14,9 +14,14 @@
 //! - every word starting with `-` is a flag listed for that program (`find -delete`, `sort -o`
 //!   and `sort --files0-from` are not): a long one exactly (an abbreviation asks), a one-dash
 //!   word exactly or as a cluster of listed letters, where a `valued` letter takes the rest of
-//!   the cluster as its value. The next word is never taken as a value without being judged,
-//!   also after `--`;
-//! - no word starts with `@` (a response file: `strings @list` reads every file named in it);
+//!   the cluster as its value;
+//! - a word starting with `@` asks for a program that reads response files (`responseFiles`:
+//!   `strings @list` reads every file named in it);
+//! - a word the program takes as the value of the flag before it (`takesNext`) is not judged as a
+//!   flag, only when that reading is certain; after `--`, or after the first operand, words are
+//!   judged as the data says (`endOfOptions`, `optionsFirst`, `maxOperands`);
+//! - a word holding a text of `askIfContains` asks (git: a signature placeholder starts `gpg`, a
+//!   pathspec starts above the folder);
 //! - nothing live in any segment: the scanner of `bash_rules` records what it saw unquoted, and a
 //!   `$` (also inside double quotes, `$VAR`, `${X:=-delete}`, `$'..'`), `<`, `#`, `{`, `}` (brace
 //!   expansion: `sort a {-o,b}`), `*`, `?` and `[` (a glob can name a path no word does: `cat
@@ -56,6 +61,25 @@ struct Rule {
     operand_prefix: Option<String>,
     #[serde(default)]
     operands_only_with: Vec<String>,
+    /// Whole flags after which the next word is that option's value.
+    #[serde(default)]
+    takes_next: String,
+    /// After `--` a word is an operand, whatever it starts with.
+    #[serde(default)]
+    end_of_options: bool,
+    /// The program stops reading options at its first operand.
+    #[serde(default)]
+    options_first: bool,
+    /// A word starting with `@` names a file of further arguments.
+    #[serde(default)]
+    response_files: bool,
+    /// A word holding one of these asks.
+    #[serde(default)]
+    ask_if_contains: Vec<String>,
+    /// An operand starting with this asks.
+    operand_not_prefix: Option<String>,
+    /// The first operand, when there is one, is this word.
+    first_operand: Option<String>,
     #[serde(default)]
     global_flags: Vec<String>,
     #[serde(default)]
@@ -72,7 +96,7 @@ struct Table {
 }
 
 /// Add the flags of the sets `rule` names (and theirs) to it, and do the same for its
-/// subcommands. A set holds flags only; an unknown name is a broken data file.
+/// subcommands. A set holds what [`add_set`] adds; an unknown name is a broken data file.
 fn expand(rule: &mut Rule, sets: &HashMap<String, Rule>) {
     for name in std::mem::take(&mut rule.sets) {
         let mut set = sets
@@ -80,13 +104,20 @@ fn expand(rule: &mut Rule, sets: &HashMap<String, Rule>) {
             .unwrap_or_else(|| panic!("shell-readonly.json has no set {name}"))
             .clone();
         expand(&mut set, sets);
-        rule.flags = format!("{} {}", rule.flags, set.flags);
-        rule.short.push_str(&set.short);
-        rule.valued.push_str(&set.valued);
+        add_set(rule, set);
     }
     for sub in rule.subcommands.values_mut() {
         expand(sub, sets);
     }
+}
+
+fn add_set(rule: &mut Rule, set: Rule) {
+    rule.flags = format!("{} {}", rule.flags, set.flags);
+    rule.takes_next = format!("{} {}", rule.takes_next, set.takes_next);
+    rule.short.push_str(&set.short);
+    rule.valued.push_str(&set.valued);
+    rule.end_of_options |= set.end_of_options;
+    rule.ask_if_contains.extend(set.ask_if_contains);
 }
 
 fn table() -> &'static Table {
@@ -458,6 +489,9 @@ fn rule_allows(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
     if rule.subcommands.is_empty() {
         return flags_allowed(rule, args, root);
     }
+    if holds_any(args, &rule.ask_if_contains) {
+        return false;
+    }
     // `git [--no-pager] <subcommand> ...`: any other global option (-c, -C, --git-dir, ...) runs
     // or points somewhere Writer did not read
     let first = args
@@ -479,25 +513,76 @@ fn is_long(a: &str) -> bool {
     a.starts_with("--") && a.len() > 2
 }
 
-/// A short-option cluster (`-la`, `-n`), not a bare `-`, a long option or a number (`-5`).
+fn long_name(a: &str) -> &str {
+    a.split_once('=').map_or(a, |(n, _)| n)
+}
+
+/// Whether `word` is one of the space-separated words of `list`.
+fn listed(list: &str, word: &str) -> bool {
+    list.split_whitespace().any(|w| w == word)
+}
+
+fn holds_any(args: &[String], parts: &[String]) -> bool {
+    args.iter().any(|a| parts.iter().any(|p| a.contains(p)))
+}
+
+/// A one-dash word as `getopt` reads it: switch letters, then at most one `valued` letter, which
+/// takes the rest of the word. The one reading of a cluster.
+struct Cluster<'a> {
+    switches: &'a str,
+    value: Option<(char, &'a str)>,
+}
+
+impl<'a> Cluster<'a> {
+    fn read(rule: &Rule, letters: &'a str) -> Self {
+        match letters
+            .char_indices()
+            .find(|(_, c)| rule.valued.contains(*c))
+        {
+            Some((i, c)) => Cluster {
+                switches: &letters[..i],
+                value: Some((c, &letters[i + c.len_utf8()..])),
+            },
+            None => Cluster {
+                switches: letters,
+                value: None,
+            },
+        }
+    }
+
+    fn has(&self, letter: &str) -> bool {
+        self.switches.contains(letter) || self.value.is_some_and(|(c, _)| letter.starts_with(c))
+    }
+}
+
+/// The letters of a `-x` word: not a bare `-`, a long option or a number (`-5`).
 fn short_letters(a: &str) -> Option<&str> {
     let rest = a.strip_prefix('-')?;
     (!rest.is_empty() && !rest.starts_with('-') && !rest.starts_with(|c: char| c.is_ascii_digit()))
         .then_some(rest)
 }
 
-fn long_name(a: &str) -> &str {
-    a.split_once('=').map_or(a, |(n, _)| n)
+/// Whether the word `a` gives the flag `flag`.
+fn gives_flag(rule: &Rule, a: &str, flag: &str) -> bool {
+    if is_long(flag) {
+        long_name(a) == flag
+    } else {
+        short_letters(a).is_some_and(|l| Cluster::read(rule, l).has(flag.trim_start_matches('-')))
+    }
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().take_while(|a| *a != "--").any(|a| {
-        if is_long(flag) {
-            long_name(a) == flag
-        } else {
-            short_letters(a).is_some_and(|l| l.contains(flag.trim_start_matches('-')))
-        }
-    })
+/// Whether the program may take the word after `a` as `a`'s value: a long option without `=`, a
+/// listed one-dash word (`find -name`), a cluster ending in a `valued` letter. Errs towards yes.
+fn may_take_next(rule: &Rule, a: &str) -> bool {
+    if a.starts_with("--") {
+        return !a.contains('=');
+    }
+    listed(&rule.flags, a)
+        || short_letters(a).is_some_and(|l| {
+            Cluster::read(rule, l)
+                .value
+                .is_some_and(|(_, v)| v.is_empty())
+        })
 }
 
 /// `-5`, `-20`, and with a unit of `suffixes` (`find -size -1M`).
@@ -513,37 +598,42 @@ fn flag_allowed(rule: &Rule, a: &str, root: Option<&Path>) -> bool {
     if a == "--" || rule.any_flag {
         return true;
     }
-    let listed = |name: &str| rule.flags.split_whitespace().any(|f| f == name);
     if a.starts_with("--") {
-        return listed(long_name(a));
+        return listed(&rule.flags, long_name(a));
     }
     let rest = &a[1..];
-    if listed(a) || is_count(rest, &rule.count_suffix) {
+    if listed(&rule.flags, a) || is_count(rest, &rule.count_suffix) {
         return true;
     }
-    for (i, c) in rest.char_indices() {
-        if rule.valued.contains(c) {
-            // the rest is this letter's value: `-f/etc/hosts`, `-rf/etc/hosts`
-            return path_inside(&rest[i + c.len_utf8()..], root);
-        }
-        if !rule.short.contains(c) {
-            return false;
-        }
-    }
-    true
+    let cluster = Cluster::read(rule, rest);
+    cluster.switches.chars().all(|c| rule.short.contains(c))
+        // the value attached to a letter is a path as any other: `-f/etc/hosts`
+        && cluster.value.is_none_or(|(_, v)| path_inside(v, root))
 }
 
 /// The arguments of one program (or git subcommand) against its rule.
 fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
+    if holds_any(args, &rule.ask_if_contains) {
+        return false;
+    }
+    let takes_next = |w: &str| listed(&rule.takes_next, w);
     let mut operands = 0usize;
     let mut options_ended = false;
-    for a in args {
-        if a.starts_with('@') {
+    let mut listing = false;
+    for (i, a) in args.iter().enumerate() {
+        let previous = i.checked_sub(1).map(|j| args[j].as_str());
+        let may_be_value = !options_ended && previous.is_some_and(takes_next);
+        // certainly a value only when the word before the flag could not have taken the flag
+        // itself; a value is neither a flag nor an operand
+        if may_be_value && !(i >= 2 && may_take_next(rule, &args[i - 2])) {
+            continue;
+        }
+        if rule.response_files && a.starts_with('@') {
             return false;
         }
         let dashed = a.len() > 1 && a.starts_with('-');
-        // a word after `--` that looks like a flag is judged as one too, and counted
-        if dashed && !flag_allowed(rule, a, root) {
+        // a word after `--` that looks like a flag is judged as one unless the rule says not
+        if dashed && !(options_ended && rule.end_of_options) && !flag_allowed(rule, a, root) {
             return false;
         }
         if options_ended || !dashed {
@@ -551,20 +641,31 @@ fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
                 .operand_prefix
                 .as_ref()
                 .is_some_and(|p| !a.starts_with(p.as_str()))
+                || rule
+                    .operand_not_prefix
+                    .as_ref()
+                    .is_some_and(|p| a.starts_with(p.as_str()))
+                || (operands == 0 && rule.first_operand.as_ref().is_some_and(|f| f != a))
             {
                 return false;
             }
             operands += 1;
+            // BSD `uniq` and `xxd` read the word after their input as the file to write
+            options_ended |= rule.options_first || rule.max_operands.is_some();
+        } else if !may_be_value {
+            listing |= rule
+                .operands_only_with
+                .iter()
+                .any(|f| gives_flag(rule, a, f));
         }
-        options_ended |= a == "--";
+        // a `--` the program may read as a value ends nothing
+        options_ended |= a == "--" && !previous.is_some_and(|p| may_take_next(rule, p));
     }
     if rule.max_operands.is_some_and(|m| operands > m) {
         return false;
     }
     // a listing form takes no operand unless a flag says what the operand is (a pattern, a commit)
-    operands == 0
-        || rule.operands_only_with.is_empty()
-        || rule.operands_only_with.iter().any(|f| has_flag(args, f))
+    operands == 0 || rule.operands_only_with.is_empty() || listing
 }
 
 /// Whether a word stays where the agent works: it names no path outside the vault. Looked at
@@ -814,9 +915,6 @@ mod tests {
             "find -- . -delete",
             "uniq -- a out",
             "uniq -- -c out",
-            "grep -e'@x' -- -f @y a",
-            "grep '@todo' a",
-            "git diff @~1",
             "git branch newname -- --merged",
             "git remote show origin",
             "git log --show-signature",
@@ -828,6 +926,292 @@ mod tests {
             "date -f a",
         ] {
             no(c);
+        }
+    }
+
+    #[test]
+    fn a_continued_line_hides_no_path_or_flag() {
+        for c in [
+            "cat \"\\\n/etc/passwd\"",
+            "cat \".\\\n./secret\"",
+            "find . \"\\\n-delete\"",
+            "sort a \"\\\n-oout\"",
+        ] {
+            no(c);
+        }
+    }
+
+    /// BSD `uniq` and `xxd` stop reading options at their input: the next word is the output.
+    #[test]
+    fn a_word_after_the_input_of_uniq_or_xxd_asks() {
+        for c in [
+            "uniq a.md -c",
+            "uniq a.md --count",
+            "uniq a.md '--count=x y'",
+            "uniq a.md -sfoo.md",
+            "uniq a.md -5",
+            "uniq a.md --",
+            "uniq -f 1 f out",
+            "uniq -cs -f in out",
+            "uniq --skip-fields -f in out",
+            "xxd a.md -p",
+            "xxd -pl a.md out",
+            "xxd -n -l in out",
+        ] {
+            no(c);
+        }
+        for c in ["uniq -c a", "uniq -f 1 f", "xxd -l 64 f"] {
+            yes(c);
+        }
+    }
+
+    /// git would start the configured `gpg.program`, or read above the folder.
+    #[test]
+    fn a_git_signature_or_a_path_above_the_folder_asks() {
+        for c in [
+            "git log -1 '--format=%G?'",
+            "git log -1 '--pretty=format:%h %GS'",
+            "git shortlog '--group=format:%GS'",
+            "git show '--format=%+G?'",
+            "git rev-list '--format=%GK' HEAD",
+            "git for-each-ref '--format=%(signature:grade)'",
+            "git branch --sort=signature",
+            "git tag -l '--format=%(*signature)'",
+            "git show HEAD:../secret.md",
+            "git show HEAD:other/../secret.md",
+            "git grep x ':/'",
+            "git grep x ':(top)'",
+            "git log -- ':!/a'",
+            "git reflog expire --all",
+            "git reflog delete HEAD",
+            "git reflog --all expire",
+            "git reflog HEAD",
+            "git branch --format --list newname",
+            "git branch --all --sort --list newname",
+            "git tag --sort --list v2",
+            "git tag -nl v1",
+            "git shortlog -nO/nonexistent",
+            "git for-each-ref --stdin",
+        ] {
+            no(c);
+        }
+        yes("git show HEAD:notes/a.md");
+        yes("git log --format=%h");
+    }
+
+    #[test]
+    fn an_at_sign_is_a_response_file_only_for_the_program_that_reads_one() {
+        for c in [
+            "grep '@todo' a",
+            "rg '@media' src",
+            "echo '@x'",
+            "git diff @~1",
+            "git show @",
+            "git log '@{u}..HEAD'",
+            "git diff HEAD~1 -- '@types/a.ts'",
+        ] {
+            yes(c);
+        }
+    }
+
+    #[test]
+    fn after_the_end_of_options_a_pattern_is_not_a_flag() {
+        for c in [
+            "grep -rn -- '- [ ]' .",
+            "grep -- '--flag' f",
+            "rg -- '->' src",
+            "rg -e '--flag'",
+            "grep -rn -e '- [ ]' .",
+            "printf -- '---\\n'",
+            "printf '%s\\n' '- a'",
+            "grep -e'@x' -- -f @y a",
+        ] {
+            yes(c);
+        }
+        for c in [
+            // a `--` or a `-e` the flag before it takes as its value ends or takes nothing
+            "rg -g -- --pre=x pattern",
+            "rg -g -e --pre=x",
+            "rg --glob -e --pre=x",
+            "find . -name -perm -delete",
+            "find . -newer -perm -delete",
+            "date --date -r 010100002025",
+            "date -z -r 010100002025",
+            "grep -- -x ../a",
+            "printf -v PATH x",
+        ] {
+            no(c);
+        }
+    }
+
+    #[test]
+    fn a_checksum_list_bundled_after_the_algorithm_asks() {
+        for c in [
+            "shasum -a1c list",
+            "shasum -a256c list",
+            "shasum -a 256 -c list",
+            "shasum -ac list",
+        ] {
+            no(c);
+        }
+        for c in ["shasum -a 256 f", "shasum -a256 f", "shasum -a512256 f"] {
+            yes(c);
+        }
+    }
+
+    #[test]
+    fn the_obsolete_form_of_tail_asks() {
+        no("tail +5f log");
+        no("tail -q +5f log");
+        yes("tail -n +5 log");
+    }
+
+    #[test]
+    fn safe_flags_and_programs_are_listed() {
+        for c in [
+            "stat -f%z f",
+            "find . -newermt 2026-01-01",
+            "find . -perm -u+x",
+            "date -v -1d +%F",
+            "date -d yesterday +%F",
+            "date -r 1700000000 +%F",
+            "git log --glob=x --exclude=y --reflog --no-abbrev --no-show-signature",
+            "git rev-parse --path-format=absolute --git-dir",
+            "git diff --ws-error-highlight=all --output-indicator-new=x --default-prefix",
+            "rg --no-config --line-buffered --glob-case-insensitive --no-require-git --no-hidden --no-ignore-files x",
+            "df -B1",
+            "diff --unchanged-line-format= a b",
+            "git branch --sort=-committerdate --format='%(refname)'",
+            "git branch --sort -committerdate",
+            "git tag --sort=version:refname",
+            "xxd -l 64 f",
+            "uniq -f 1 f",
+            "ls -w80",
+            "sha512sum f",
+            "git merge-base main HEAD",
+            "git for-each-ref --format='%(refname:short)' refs/heads",
+            "git reflog",
+            "git reflog show HEAD",
+        ] {
+            yes(c);
+        }
+        for c in ["find -L . -name x", "rg -L x", "du -L ."] {
+            no(c);
+        }
+    }
+
+    #[test]
+    fn the_everyday_commands_are_allowed() {
+        for c in [
+            "ls -la",
+            "cat f",
+            "head -n 5 f",
+            "tail -n 20 f",
+            "wc -l f",
+            "sort f",
+            "grep -rn x .",
+            "rg x",
+            "rg -n -i x dir",
+            "find . -name '*.md' -type f",
+            "git status",
+            "git diff",
+            "git log --oneline -20",
+            "git show HEAD --stat",
+        ] {
+            yes(c);
+        }
+    }
+
+    /// A list that lost its entries, or gained a flag that writes, runs or reads named files.
+    #[test]
+    fn no_rule_lists_a_dangerous_flag_and_every_program_still_takes_a_command() {
+        let banned = [
+            "--files0-from",
+            "--files-from",
+            "--compress-program",
+            "--pre",
+            "--ext-diff",
+            "--textconv",
+            "--open-files-in-pager",
+            "--output",
+        ];
+        for (name, rule) in &table().programs {
+            for r in std::iter::once(rule).chain(rule.subcommands.values()) {
+                for f in banned {
+                    let allowed = f == "--output" && name == "df";
+                    assert!(allowed || !listed(&r.flags, f), "{name}: {f}");
+                }
+            }
+        }
+        let commands = [
+            "ls -l",
+            "cat -n f",
+            "head -n 1 f",
+            "tail -n 1 f",
+            "wc -w f",
+            "nl -ba f",
+            "tac f",
+            "rev f",
+            "fold -w 80 f",
+            "column -t f",
+            "paste -s f",
+            "join a b",
+            "comm a b",
+            "cut -f1 f",
+            "tr -d x",
+            "expand -t 4 f",
+            "unexpand -a f",
+            "diff -u a b",
+            "sort -r f",
+            "uniq -c f",
+            "grep -n x f",
+            "egrep x f",
+            "fgrep x f",
+            "rg -l x",
+            "find . -type d",
+            "pwd -P",
+            "echo a",
+            "printf a",
+            "true",
+            "false",
+            "which -a ls",
+            "whoami",
+            "id -u",
+            "uname -a",
+            "sw_vers -productVersion",
+            "date -u",
+            "file -b f",
+            "stat -x f",
+            "tree -a",
+            "du -s .",
+            "df -k",
+            "basename a/b",
+            "dirname a/b",
+            "realpath f",
+            "readlink -f f",
+            "seq 1 3",
+            "md5 -q f",
+            "md5sum -b f",
+            "shasum -b f",
+            "sha1sum f",
+            "sha256sum f",
+            "sha512sum f",
+            "cksum f",
+            "od -c f",
+            "hexdump -C f",
+            "xxd -p f",
+            "strings -a f",
+        ];
+        for c in commands {
+            yes(c);
+        }
+        for (name, rule) in &table().programs {
+            if rule.subcommands.is_empty() {
+                assert!(
+                    commands.iter().any(|c| c.split(' ').next() == Some(name)),
+                    "{name} has no command here"
+                );
+            }
         }
     }
 
@@ -855,7 +1239,6 @@ mod tests {
             "strings @list",
             "strings -- @list",
             "strings '@list'",
-            "cat @list",
             "grep -rf/etc/hosts a",
             "tail -1f log",
             "printf -v PATH x",
@@ -1189,7 +1572,9 @@ mod tests {
                     }
                 }
                 no(&format!("{prefix} '-!'"));
-                no(&format!("{prefix} @list"));
+                if r.response_files {
+                    no(&format!("{prefix} @list"));
+                }
             }
         };
         for (name, rule) in &table().programs {

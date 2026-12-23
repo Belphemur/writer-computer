@@ -1,5 +1,5 @@
 {
-  "$comment": "The one list of shell programs that only read (ADR 2026-11-30 read-only shell). Read by src-tauri/src/agent/shell_readonly.rs; a command is read-only only when every segment is a program of this list with nothing but its listed flags. A program or flag not listed asks, and so does any word starting with @ (a response file). List a flag only when it neither writes, runs a program, follows a link nor reads files named by data (a list of names) on both the BSD and GNU program. Fields: flags (whole words separated by spaces: --long, matched on the name before =, or a one-dash word such as find's -name), short (letters of a -x cluster that take no value), valued (letters whose value is the rest of the cluster; only when that is so on both platforms), countSuffix (units a -<digits> word may end with; -<digits> alone is always allowed), anyFlag (the program only prints its words), use (names of sets to add), maxOperands (non-flag words), operandPrefix (every operand starts with it), operandsOnlyWith (operands need one of these flags), subcommands (git: the word after the program). Never list an abbreviation of a flag that is left out.",
+  "$comment": "The one list of shell programs that only read (ADR 2026-11-30 read-only shell). Read by src-tauri/src/agent/shell_readonly.rs; a command is read-only only when every segment is a program of this list with nothing but its listed flags. A program or flag not listed asks. List a flag only when it neither writes, runs a program, follows a link nor reads files named by data (a list of names) on both the BSD and GNU program. Fields: flags (whole words separated by spaces: --long, matched on the name before =, or a one-dash word such as find's -name), short (letters of a -x cluster that take no value), valued (letters whose value is the rest of the cluster; only when that is so on both platforms), countSuffix (units a -<digits> word may end with; -<digits> alone is always allowed), anyFlag (the program only prints its words), use (names of sets to add), maxOperands (non-flag words), operandPrefix (every operand starts with it), operandsOnlyWith (operands need one of these flags), takesNext (whole flags whose value is the next word, which is then neither a flag nor an operand; a rule that has it lists every listed flag taking a separate value it needs skipped), endOfOptions (after -- words are operands, never flags), optionsFirst (no word after the first operand is a flag), responseFiles (a word starting with @ names a file of arguments), askIfContains (a word holding one asks), operandNotPrefix (an operand starting with it asks), firstOperand (the first operand, if any, is this word), subcommands (git: the word after the program). Never list an abbreviation of a flag that is left out.",
   "sets": {
     "help": { "flags": "--help --version" },
     "sums": {
@@ -11,30 +11,33 @@
       "use": ["help"],
       "flags": "--extended-regexp --fixed-strings --basic-regexp --perl-regexp --regexp --file --ignore-case --no-ignore-case --invert-match --word-regexp --line-regexp --count --color --colour --files-without-match --files-with-matches --max-count --only-matching --quiet --silent --no-messages --byte-offset --with-filename --no-filename --label --line-number --initial-tab --null --after-context --before-context --context --group-separator --no-group-separator --text --binary-files --binary --directories --devices --recursive --dereference-recursive --include --exclude --exclude-dir --line-buffered --null-data",
       "short": "EFGPivwxcLloqsbHhnTZzaIrRUVy",
-      "valued": "efmABCdD"
+      "valued": "efmABCdD",
+      "takesNext": "-e --regexp",
+      "endOfOptions": true
     },
     "gitRevisions": {
-      "flags": "--all --branches --tags --remotes --not --first-parent --merges --no-merges --min-parents --max-parents --max-count --skip --since --after --until --before --author --committer --grep --all-match --invert-grep --regexp-ignore-case --extended-regexp --fixed-strings --perl-regexp --reverse --topo-order --date-order --author-date-order --ancestry-path --left-right --left-only --right-only --cherry --cherry-pick --cherry-mark --boundary --simplify-by-decoration --full-history --dense --sparse --walk-reflogs --merge --count --parents --children --objects --no-walk --end-of-options --abbrev-commit --no-abbrev-commit --abbrev --pretty --format --oneline --date --relative-date",
+      "flags": "--all --branches --tags --remotes --not --first-parent --merges --no-merges --min-parents --max-parents --max-count --skip --since --after --until --before --author --committer --grep --all-match --invert-grep --regexp-ignore-case --extended-regexp --fixed-strings --perl-regexp --reverse --topo-order --date-order --author-date-order --ancestry-path --left-right --left-only --right-only --cherry --cherry-pick --cherry-mark --boundary --simplify-by-decoration --full-history --dense --sparse --walk-reflogs --merge --count --parents --children --objects --no-walk --end-of-options --abbrev-commit --no-abbrev-commit --abbrev --no-abbrev --glob --exclude --reflog --pretty --format --oneline --date --relative-date",
       "short": "giEFP",
-      "valued": "n"
+      "askIfContains": ["%G", "%+G", "%-G", "% G"]
     },
     "gitDiff": {
-      "flags": "--patch --no-patch --unified --raw --patch-with-raw --patch-with-stat --stat --stat-width --stat-name-width --stat-count --compact-summary --numstat --shortstat --dirstat --summary --name-only --name-status --color --no-color --color-words --color-moved --color-moved-ws --word-diff --word-diff-regex --no-renames --find-renames --find-copies --find-copies-harder --break-rewrites --irreversible-delete --diff-filter --pickaxe-all --pickaxe-regex --relative --no-relative --text --ignore-cr-at-eol --ignore-space-at-eol --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --inter-hunk-context --function-context --exit-code --quiet --no-ext-diff --no-textconv --abbrev --full-index --binary --no-prefix --src-prefix --dst-prefix --line-prefix --submodule --ignore-submodules --diff-algorithm --patience --histogram --minimal --anchored --indent-heuristic --no-indent-heuristic --check --full-diff --cc --combined-all-paths --diff-merges --no-diff-merges",
+      "flags": "--patch --no-patch --unified --raw --patch-with-raw --patch-with-stat --stat --stat-width --stat-name-width --stat-count --compact-summary --numstat --shortstat --dirstat --summary --name-only --name-status --color --no-color --color-words --color-moved --color-moved-ws --word-diff --word-diff-regex --no-renames --find-renames --find-copies --find-copies-harder --break-rewrites --irreversible-delete --diff-filter --pickaxe-all --pickaxe-regex --relative --no-relative --text --ignore-cr-at-eol --ignore-space-at-eol --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --inter-hunk-context --function-context --exit-code --quiet --no-ext-diff --no-textconv --abbrev --full-index --binary --no-prefix --src-prefix --dst-prefix --line-prefix --submodule --ignore-submodules --diff-algorithm --patience --histogram --minimal --anchored --indent-heuristic --no-indent-heuristic --check --full-diff --cc --combined-all-paths --diff-merges --no-diff-merges --ws-error-highlight --output-indicator-new --output-indicator-old --output-indicator-context --default-prefix",
       "short": "puRabwWzsDtrc",
       "valued": "UMCBSGlX"
     },
     "gitHistory": {
       "use": ["gitRevisions", "gitDiff"],
-      "flags": "--graph --decorate --no-decorate --decorate-refs --source --follow --log-size --mailmap --use-mailmap --no-notes --notes --show-pulls",
+      "flags": "--graph --decorate --no-decorate --decorate-refs --source --follow --log-size --mailmap --use-mailmap --no-notes --notes --show-pulls --no-show-signature",
       "short": "qm",
-      "valued": "L"
+      "valued": "Ln"
     }
   },
   "programs": {
     "ls": {
       "use": ["help"],
       "flags": "--all --almost-all --author --escape --ignore-backups --color --directory --classify --file-type --format --full-time --group-directories-first --no-group --human-readable --si --dereference-command-line --hide --hyperlink --indicator-style --inode --kibibytes --dereference --numeric-uid-gid --literal --hide-control-chars --show-control-chars --quote-name --quoting-style --reverse --recursive --size --sort --time --time-style --context --block-size",
-      "short": "@ABCFGHILOPRSTUWabcdefghiklmnopqrstuvwxy1%,XZ"
+      "short": "@ABCFGHILOPRSTUWabcdefghiklmnopqrstuvxy1%,XZ",
+      "valued": "w"
     },
     "cat": {
       "use": ["help"],
@@ -51,7 +54,9 @@
       "use": ["help"],
       "flags": "--bytes --lines --quiet --silent --verbose --zero-terminated",
       "short": "qvzr",
-      "valued": "ncb"
+      "valued": "ncb",
+      "takesNext": "-n -c -b --lines --bytes",
+      "operandNotPrefix": "+"
     },
     "wc": {
       "use": ["help"],
@@ -125,7 +130,7 @@
     },
     "diff": {
       "use": ["help"],
-      "flags": "--normal --brief --report-identical-files --context --unified --ed --rcs --side-by-side --width --left-column --suppress-common-lines --show-c-function --show-function-line --label --expand-tabs --initial-tab --tabsize --suppress-blank-empty --recursive --no-dereference --new-file --unidirectional-new-file --ignore-file-name-case --no-ignore-file-name-case --exclude --starting-file --ignore-case --ignore-tab-expansion --ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --text --strip-trailing-cr --ifdef --minimal --speed-large-files --color",
+      "flags": "--normal --old-line-format --new-line-format --unchanged-line-format --brief --report-identical-files --context --unified --ed --rcs --side-by-side --width --left-column --suppress-common-lines --show-c-function --show-function-line --label --expand-tabs --initial-tab --tabsize --suppress-blank-empty --recursive --no-dereference --new-file --unidirectional-new-file --ignore-file-name-case --no-ignore-file-name-case --exclude --starting-file --ignore-case --ignore-tab-expansion --ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --text --strip-trailing-cr --ifdef --minimal --speed-large-files --color",
       "short": "qsceuynptTrNPiEZbwBaduf",
       "valued": "CUWFLxSDI"
     },
@@ -140,6 +145,7 @@
       "flags": "--count --repeated --all-repeated --skip-fields --group --ignore-case --skip-chars --unique --zero-terminated --check-chars",
       "short": "cdDuiz",
       "valued": "fsw",
+      "takesNext": "-f -s -w --skip-fields --skip-chars --check-chars",
       "maxOperands": 1
     },
     "grep": { "use": ["grep"] },
@@ -147,17 +153,20 @@
     "fgrep": { "use": ["grep"] },
     "rg": {
       "use": ["help"],
-      "flags": "--regexp --file --ignore-case --smart-case --case-sensitive --no-ignore --no-ignore-vcs --no-ignore-parent --no-ignore-global --hidden --glob --iglob --type --type-not --type-list --type-add --files --files-with-matches --files-without-match --count --count-matches --line-number --no-line-number --no-filename --with-filename --only-matching --invert-match --word-regexp --line-regexp --fixed-strings --pcre2 --multiline --multiline-dotall --after-context --before-context --context --max-count --max-depth --max-columns --max-columns-preview --max-filesize --color --colors --heading --no-heading --column --no-column --vimgrep --json --stats --sort --sortr --replace --passthru --trim --text --binary --crlf --null --null-data --quiet --no-messages --unrestricted --pretty --byte-offset --context-separator --field-context-separator --field-match-separator --path-separator --one-file-system --threads --encoding --engine",
+      "flags": "--regexp --file --ignore-case --smart-case --case-sensitive --no-ignore --no-ignore-vcs --no-ignore-parent --no-ignore-global --hidden --glob --iglob --type --type-not --type-list --type-add --files --files-with-matches --files-without-match --count --count-matches --line-number --no-line-number --no-filename --with-filename --only-matching --invert-match --word-regexp --line-regexp --fixed-strings --pcre2 --multiline --multiline-dotall --after-context --before-context --context --max-count --max-depth --max-columns --max-columns-preview --max-filesize --color --colors --heading --no-heading --column --no-column --vimgrep --json --stats --sort --sortr --replace --passthru --trim --text --binary --crlf --null --null-data --quiet --no-messages --unrestricted --pretty --byte-offset --context-separator --field-context-separator --field-match-separator --path-separator --one-file-system --threads --encoding --engine --no-config --line-buffered --glob-case-insensitive --no-require-git --no-hidden --no-ignore-files",
       "short": "iSsnNHIlcovwxFPUuapqbh.V0",
-      "valued": "efgtTABCmMEjdr"
+      "valued": "efgtTABCmMEjdr",
+      "takesNext": "-e --regexp",
+      "endOfOptions": true
     },
     "find": {
-      "flags": "-name -iname -path -ipath -wholename -iwholename -lname -ilname -regex -iregex -regextype -type -xtype -maxdepth -mindepth -depth -d -mtime -mmin -ctime -cmin -atime -amin -newer -anewer -cnewer -size -empty -perm -user -group -uid -gid -nouser -nogroup -links -inum -samefile -readable -writable -executable -daystart -xdev -mount -prune -quit -print -print0 -printf -ls -not -a -o -and -or -true -false -E -H -P -x -s",
-      "countSuffix": "bcwkMGTPsmhd"
+      "flags": "-name -iname -path -ipath -wholename -iwholename -lname -ilname -regex -iregex -regextype -type -xtype -maxdepth -mindepth -depth -d -mtime -mmin -ctime -cmin -atime -amin -newer -newermt -anewer -cnewer -size -empty -perm -user -group -uid -gid -nouser -nogroup -links -inum -samefile -readable -writable -executable -daystart -xdev -mount -prune -quit -print -print0 -printf -ls -not -a -o -and -or -true -false -E -H -P -x -s",
+      "countSuffix": "bcwkMGTPsmhd",
+      "takesNext": "-perm"
     },
     "pwd": { "use": ["help"], "short": "LP" },
     "echo": { "anyFlag": true },
-    "printf": {},
+    "printf": { "optionsFirst": true, "endOfOptions": true },
     "true": { "anyFlag": true },
     "false": { "anyFlag": true },
     "which": { "use": ["help"], "flags": "--all", "short": "as" },
@@ -179,7 +188,8 @@
       "use": ["help"],
       "flags": "--utc --universal --iso-8601 --rfc-3339 --rfc-email --date --reference",
       "short": "uRnj",
-      "valued": "Irvz",
+      "valued": "Irvzd",
+      "takesNext": "-v -r -d --date --reference --rfc-3339",
       "operandPrefix": "+"
     },
     "file": {
@@ -191,8 +201,8 @@
     "stat": {
       "use": ["help"],
       "flags": "--format --printf --dereference --file-system --terse",
-      "short": "FLnqlrsxtf",
-      "valued": "c"
+      "short": "FLnqlrsx",
+      "valued": "cft"
     },
     "tree": {
       "use": ["help"],
@@ -208,7 +218,8 @@
     "df": {
       "use": ["help"],
       "flags": "--all --block-size --total --human-readable --si --inodes --local --portability --type --exclude-type --print-type --output",
-      "short": "abgHhiIklmPTYct,"
+      "short": "abgHhiIklmPTYct,",
+      "valued": "B"
     },
     "basename": {
       "use": ["help"],
@@ -237,12 +248,12 @@
     "md5sum": { "use": ["sums"] },
     "shasum": {
       "use": ["sums"],
-      "flags": "--algorithm --UNIVERSAL --01",
-      "short": "pU0",
-      "valued": "a"
+      "flags": "--algorithm --UNIVERSAL --01 -a1 -a224 -a256 -a384 -a512 -a512224 -a512256",
+      "short": "pU0a"
     },
     "sha1sum": { "use": ["sums"] },
     "sha256sum": { "use": ["sums"] },
+    "sha512sum": { "use": ["sums"] },
     "cksum": { "use": ["help"], "flags": "--algorithm --tag --base64 --raw", "valued": "ao" },
     "od": {
       "use": ["help"],
@@ -254,16 +265,19 @@
     "xxd": {
       "short": "abCdeEipuh",
       "valued": "lscgonR",
+      "takesNext": "-l -s -c -g -o -n -R",
       "maxOperands": 1
     },
     "strings": {
       "use": ["help"],
       "flags": "--all --print-file-name --bytes --radix --encoding --include-all-whitespace --output-separator",
       "short": "afowh",
-      "valued": "ntes"
+      "valued": "ntes",
+      "responseFiles": true
     },
     "git": {
       "globalFlags": ["--no-pager", "--no-optional-locks"],
+      "askIfContains": [":/", ":..", ":(top", ",top)", ":!/", ":^/"],
       "subcommands": {
         "status": {
           "flags": "--short --branch --show-stash --porcelain --long --verbose --untracked-files --ignored --ignore-submodules --null --column --no-column --ahead-behind --no-ahead-behind --renames --no-renames --find-renames",
@@ -284,19 +298,29 @@
         "shortlog": {
           "use": ["gitRevisions"],
           "flags": "--numbered --summary --email --group",
-          "short": "sec",
+          "short": "secn",
           "valued": "w"
         },
         "describe": {
           "flags": "--all --tags --contains --debug --long --abbrev --candidates --exact-match --match --exclude --always --first-parent --dirty --broken"
         },
         "rev-parse": {
-          "flags": "--short --verify --quiet --abbrev-ref --symbolic --symbolic-full-name --all --branches --tags --remotes --glob --exclude --show-toplevel --show-prefix --show-cdup --git-dir --absolute-git-dir --git-common-dir --is-inside-work-tree --is-inside-git-dir --is-bare-repository --is-shallow-repository --show-superproject-working-tree --git-path --default --revs-only --no-revs --flags --no-flags --sq --not --since --until --show-object-format",
+          "flags": "--short --verify --quiet --abbrev-ref --symbolic --symbolic-full-name --all --branches --tags --remotes --glob --exclude --show-toplevel --show-prefix --show-cdup --git-dir --absolute-git-dir --git-common-dir --is-inside-work-tree --is-inside-git-dir --is-bare-repository --is-shallow-repository --show-superproject-working-tree --git-path --path-format --default --revs-only --no-revs --flags --no-flags --sq --not --since --until --show-object-format",
           "short": "q"
         },
         "rev-list": {
           "use": ["gitRevisions"],
-          "flags": "--quiet --timestamp --header --bisect --use-bitmap-index --filter --missing --disk-usage --object-names --no-object-names"
+          "flags": "--quiet --timestamp --header --bisect --use-bitmap-index --filter --missing --disk-usage --object-names --no-object-names",
+          "valued": "n"
+        },
+        "reflog": { "use": ["gitHistory"], "firstOperand": "show" },
+        "merge-base": {
+          "flags": "--all --octopus --independent --is-ancestor --fork-point",
+          "short": "a"
+        },
+        "for-each-ref": {
+          "flags": "--count --sort --format --points-at --merged --no-merged --contains --no-contains --ignore-case --include-root-refs --exclude --start-after --shell --perl --python --tcl",
+          "askIfContains": ["signature"]
         },
         "ls-files": {
           "flags": "--cached --deleted --modified --others --ignored --stage --unmerged --killed --directory --no-empty-directory --empty-directory --exclude --exclude-standard --exclude-per-directory --error-unmatch --full-name --abbrev --debug --deduplicate --eol --format",
@@ -317,8 +341,10 @@
           "valued": "efABCm"
         },
         "branch": {
-          "flags": "--all --remotes --verbose --list --show-current --merged --no-merged --contains --no-contains --no-color --color --column --no-column",
+          "flags": "--all --remotes --verbose --list --show-current --merged --no-merged --contains --no-contains --no-color --color --column --no-column --sort --format",
           "short": "arvl",
+          "takesNext": "--sort --format",
+          "askIfContains": ["signature"],
           "operandsOnlyWith": [
             "-l",
             "--list",
@@ -329,9 +355,11 @@
           ]
         },
         "tag": {
-          "flags": "--list --contains --no-contains --merged --no-merged",
+          "flags": "--list --contains --no-contains --merged --no-merged --sort",
           "short": "l",
           "valued": "n",
+          "takesNext": "--sort",
+          "askIfContains": ["signature"],
           "operandsOnlyWith": [
             "-l",
             "--list",

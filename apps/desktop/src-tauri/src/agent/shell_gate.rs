@@ -51,7 +51,9 @@
 //! What text analysis cannot see (a script that writes a copy of a skill's script elsewhere, a
 //! link made at run time) is the ADR's recorded limit.
 
-use super::bash_rules::{glob, scan_gate, Segment, OPAQUE_WRAPPERS, PLAIN_WRAPPERS, SHELLS};
+use super::bash_rules::{
+    glob, join_continued_lines, scan_gate, Segment, OPAQUE_WRAPPERS, PLAIN_WRAPPERS, SHELLS,
+};
 use super::mcp_wiring::KEYCHAIN_CLI_DENIED;
 use super::shell_readonly;
 use crate::skills_run;
@@ -1175,7 +1177,8 @@ fn names_skill(text: &str, ctx: &Cx) -> bool {
 
 /// `text` without quotes and backslashes: how a path written with escapes or quotes reads.
 fn unquote(text: &str) -> String {
-    text.chars()
+    join_continued_lines(text)
+        .chars()
         .filter(|c| !matches!(c, '\\' | '\'' | '"'))
         .collect()
 }

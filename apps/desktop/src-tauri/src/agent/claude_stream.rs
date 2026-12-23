@@ -3450,7 +3450,7 @@ mod tests {
     fn bash_request_without_a_rule_suggestion_gets_writers_proposal() {
         let req = |suggestions: Value| {
             json!({"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool",
-              "tool_name":"Bash","input":{"command":"P=x; aws s3 ls --profile $P | head"},
+              "tool_name":"Bash","input":{"command":"aws s3 ls --profile $P | head"},
               "permission_suggestions":suggestions,"tool_use_id":"t1"}})
             .to_string()
         };
