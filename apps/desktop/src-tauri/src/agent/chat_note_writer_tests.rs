@@ -1,0 +1,377 @@
+use super::*;
+use crate::agent::chat_fold::{self, BuildChat, SessionFacts};
+use crate::agent::chat_store::{
+    self, ExpectedWriter, HandoffComment, HandoffSource, Quiet, Writes,
+};
+use crate::agent::events::{AgentEvent, TurnFinishReason};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use tempfile::TempDir;
+
+const ID: &str = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+const T0: i64 = 1_794_906_725_123;
+
+fn vault() -> (TempDir, PathBuf) {
+    let d = TempDir::new().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    (d, root)
+}
+
+fn fixture(name: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/agent-chat-notes")
+        .join(name);
+    std::fs::read_to_string(p).unwrap()
+}
+
+fn chat_facts(with_session: bool) -> BuildChat {
+    BuildChat {
+        title: "Plan the review".into(),
+        project_path: Some("Projects/Demo".into()),
+        backend_id: Some("claude".into()),
+        session: with_session.then(|| SessionFacts {
+            session_id: ID.into(),
+            cli_version: Some("2.1.325".into()),
+            model: Some("claude-sonnet-5-5".into()),
+        }),
+        resume_session_id: None,
+        reported_model: None,
+    }
+}
+
+fn fresh_state() -> chat_fold::NoteState {
+    chat_fold::new_note_state(ID, Some("Projects/Demo"), T0, "claude")
+}
+
+struct RecordingWrites {
+    paths: Mutex<Vec<PathBuf>>,
+    window: String,
+}
+
+impl Writes for RecordingWrites {
+    fn wrote(&self, path: &Path) {
+        self.paths.lock().unwrap().push(path.to_path_buf());
+    }
+    fn window(&self) -> &str {
+        &self.window
+    }
+}
+
+fn recording(label: &str) -> (Arc<RecordingWrites>, WritesFor) {
+    let rec = Arc::new(RecordingWrites {
+        paths: Mutex::new(Vec::new()),
+        window: label.to_string(),
+    });
+    let r = Arc::clone(&rec);
+    let f: WritesFor = Arc::new(move |_label| {
+        let b: Arc<dyn Writes + Send + Sync> = r.clone();
+        b
+    });
+    (rec, f)
+}
+
+fn text_ev(id: &str, text: &str) -> AgentEvent {
+    AgentEvent::Text {
+        message_id: id.into(),
+        block_index: 0,
+        text: text.into(),
+    }
+}
+
+fn turn_finished() -> AgentEvent {
+    AgentEvent::TurnFinished {
+        reason: TurnFinishReason::Completed,
+        duration_ms: 10,
+        api_duration_ms: None,
+        num_turns: Some(1),
+        is_error: false,
+        result: None,
+        session_id: None,
+        errors: Vec::new(),
+    }
+}
+
+fn session_started(session_id: &str, cli_version: &str, model: Option<&str>) -> AgentEvent {
+    AgentEvent::SessionStarted {
+        session_id: session_id.into(),
+        model: model.map(str::to_string),
+        cwd: "/v".into(),
+        permission_mode: None,
+        tools: Vec::new(),
+        slash_commands: Vec::new(),
+        skills: Vec::new(),
+        mcp_servers: Vec::new(),
+        cli_version: Some(cli_version.into()),
+    }
+}
+
+fn msg(id: &str, text: &str) -> SentMessage {
+    SentMessage {
+        message_id: id.into(),
+        text: text.into(),
+        context: Vec::new(),
+        ts: T0,
+    }
+}
+
+#[test]
+fn a_send_and_turn_finished_coalesce_into_one_write_with_the_writes_mark() {
+    let (_d, root) = vault();
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    writer.send(ID, &msg("m-u1", "Hello."));
+    writer.event(ID, &text_ev("a1", "Hi there."), T0 + 100, None);
+    writer.event(ID, &turn_finished(), T0 + 200, None);
+    writer.flush_all();
+    let paths = rec.paths.lock().unwrap().clone();
+    assert_eq!(paths.len(), 1, "one coalesced write: {paths:?}");
+    let note_path = chat_store::find(&root, ID).unwrap().unwrap();
+    assert_eq!(
+        paths[0], note_path,
+        "the writer's own-write mark was told the path"
+    );
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Hello."));
+    assert!(md.contains("Hi there."));
+    assert!(md.contains("## assistant"));
+}
+
+#[test]
+fn a_burst_of_streaming_deltas_saves_nothing() {
+    let (_d, root) = vault();
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    writer.send(ID, &msg("m-u1", "Hello."));
+    writer.flush(ID);
+    let baseline = rec.paths.lock().unwrap().len();
+    assert_eq!(baseline, 1);
+    for i in 0..50 {
+        writer.event(
+            ID,
+            &AgentEvent::TextDelta {
+                message_id: "a1".into(),
+                block_index: 0,
+                text: format!("delta {i} "),
+            },
+            T0 + 100 + i,
+            None,
+        );
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        rec.paths.lock().unwrap().len(),
+        baseline,
+        "text deltas never schedule a write"
+    );
+    let state = writer.note(ID).unwrap();
+    assert_eq!(
+        state.messages.len(),
+        1,
+        "the streamed turn is still pending"
+    );
+    assert!(!state.pending.is_empty());
+}
+
+struct BlockingWrites {
+    calls: AtomicUsize,
+    paths: Mutex<Vec<PathBuf>>,
+    window: String,
+    entered: (Mutex<bool>, Condvar),
+    release: (Mutex<bool>, Condvar),
+}
+
+impl Writes for BlockingWrites {
+    fn wrote(&self, path: &Path) {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            {
+                let mut g = self.entered.0.lock().unwrap();
+                *g = true;
+                self.entered.1.notify_all();
+            }
+            let mut g = self.release.0.lock().unwrap();
+            while !*g {
+                g = self.release.1.wait(g).unwrap();
+            }
+        }
+        self.paths.lock().unwrap().push(path.to_path_buf());
+    }
+    fn window(&self) -> &str {
+        &self.window
+    }
+}
+
+#[test]
+fn a_change_during_an_in_flight_write_schedules_exactly_one_follow_up() {
+    let (_d, root) = vault();
+    let blocking = Arc::new(BlockingWrites {
+        calls: AtomicUsize::new(0),
+        paths: Mutex::new(Vec::new()),
+        window: "main".into(),
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+    });
+    let b = Arc::clone(&blocking);
+    let writes: WritesFor = Arc::new(move |_label| {
+        let w: Arc<dyn Writes + Send + Sync> = b.clone();
+        w
+    });
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    writer.send(ID, &msg("m-u1", "Hello."));
+    // wait for the first save to be in flight (blocked in its own-write mark)
+    {
+        let mut g = blocking.entered.0.lock().unwrap();
+        while !*g {
+            g = blocking.entered.1.wait(g).unwrap();
+        }
+    }
+    // change the note while that write is in flight
+    writer.event(ID, &text_ev("a1", "Answered."), T0 + 100, None);
+    writer.event(ID, &turn_finished(), T0 + 200, None);
+    {
+        let mut g = blocking.release.0.lock().unwrap();
+        *g = true;
+        blocking.release.1.notify_all();
+    }
+    writer.flush_all();
+    assert_eq!(
+        blocking.calls.load(Ordering::SeqCst),
+        2,
+        "the change during the write caused exactly one follow-up write"
+    );
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Answered."), "the follow-up saved the new turn");
+}
+
+#[test]
+fn session_started_replaces_the_handoff_comment_and_writes_the_session_id() {
+    let (_d, root) = vault();
+    chat_store::save(&root, ID, &fixture("basic.md"), None).unwrap();
+    chat_store::claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let disk = chat_store::load(&root, ID).unwrap().1;
+    let meta = chat_store::meta_from_text(&disk).unwrap().unwrap();
+    let (final_md, _epoch) = chat_store::handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        HandoffComment {
+            from: "dev-a".into(),
+            from_name: Some("Studio Mac".into()),
+            to: "dev-b".into(),
+            epoch: 0,
+            at: 0,
+            source: HandoffSource::Agent,
+            reason: None,
+            summary: "Goal: carry on.".into(),
+        },
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let state = chat_fold::parse_note(&final_md).unwrap();
+    assert!(state.handoff.is_some());
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+    );
+    writer.open(
+        ID,
+        "main",
+        chat_facts(false),
+        state,
+        Some("dev-b".into()),
+        Some(2),
+    );
+    writer.event(
+        ID,
+        &session_started("ses-new", "2.1.346", Some("claude-opus-5")),
+        6000,
+        None,
+    );
+    writer.flush_all();
+    let (meta, body) = chat_store::parse_note(&chat_store::load(&root, ID).unwrap().1).unwrap();
+    assert_eq!(meta.session_id.as_deref(), Some("ses-new"));
+    assert_eq!(meta.cli_version.as_deref(), Some("2.1.346"));
+    assert_eq!(meta.model.as_deref(), Some("claude-opus-5"));
+    assert!(body.handoff.is_none(), "the comment is gone from disk");
+    let kept = writer.note(ID).unwrap();
+    assert!(kept.handoff.is_none(), "the fold state cleared it");
+    let paths = rec.paths.lock().unwrap().clone();
+    assert_eq!(paths, vec![chat_store::find(&root, ID).unwrap().unwrap()]);
+    // the expected owner/epoch fence was used: the note is still dev-b/2
+    assert_eq!(meta.owner.as_deref(), Some("dev-b"));
+    assert_eq!(meta.owner_epoch, Some(2));
+}
+
+#[test]
+fn a_stale_writer_expectation_refuses_and_leaves_the_note_untouched() {
+    let (_d, root) = vault();
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+    );
+    // the note on disk is owned by dev-b at epoch 2, the writer thinks it is dev-a/1
+    chat_store::save(&root, ID, &fixture("basic.md"), None).unwrap();
+    chat_store::claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let disk = chat_store::load(&root, ID).unwrap().1;
+    let meta = chat_store::meta_from_text(&disk).unwrap().unwrap();
+    let (final_md, _) = chat_store::handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        HandoffComment {
+            from: "dev-a".into(),
+            from_name: None,
+            to: "dev-b".into(),
+            epoch: 0,
+            at: 0,
+            source: HandoffSource::Agent,
+            reason: None,
+            summary: "Goal: carry on.".into(),
+        },
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let state = chat_fold::parse_note(&final_md).unwrap();
+    writer.open(
+        ID,
+        "main",
+        chat_facts(false),
+        state,
+        Some("dev-a".into()),
+        Some(1),
+    );
+    writer.send(ID, &msg("m-u1", "Should not land."));
+    writer.flush_all();
+    assert_eq!(chat_store::load(&root, ID).unwrap().1, final_md);
+    let _ = rec;
+}

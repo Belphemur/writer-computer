@@ -1,0 +1,374 @@
+//! The host's chat-note writer (spec `SPECs/server-mode-spec.md` 3.5): one serialised, debounced
+//! writer per chat, mirroring `chat-saver.ts`. It owns the in-memory `NoteState`, folds events and
+//! accepted sends/steers through `chat_fold`, writes through `chat_store::save_with` with the
+//! chat's `(owner, epoch)` expectation and the caller's own-write marks. No Tauri types, no clock
+//! of its own beyond the injected clock; never logs note contents.
+
+use super::chat_fold::{self, BuildChat, NoteState, SentMessage};
+use super::chat_store::{self, ExpectedWriter, Writes};
+use super::events::AgentEvent;
+use super::ports::ChatSessionInfo;
+use crate::features::scope::Spawner;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// The own-write marks for one window label (the app supplies its `WorkspaceState` marks).
+pub type WritesFor = Arc<dyn Fn(&str) -> Arc<dyn Writes + Send + Sync> + Send + Sync>;
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+struct Slot {
+    note: NoteState,
+    chat: BuildChat,
+    chosen_model: Option<Option<String>>,
+    owner: Option<String>,
+    epoch: Option<u32>,
+    label: String,
+    dirty: bool,
+    writing: bool,
+    due: Option<Instant>,
+}
+
+struct Inner {
+    slots: HashMap<String, Slot>,
+    stop: bool,
+    worker_done: bool,
+}
+
+struct Shared {
+    root: PathBuf,
+    delay: Duration,
+    clock: Clock,
+    writes_for: WritesFor,
+    inner: Mutex<Inner>,
+    cv: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The host's serialised, debounced chat-note writer. One worker thread serves every chat; one
+/// chat's writes never overlap, and a change during a write schedules exactly one follow-up write.
+pub struct ChatNoteWriter {
+    shared: Arc<Shared>,
+}
+
+impl ChatNoteWriter {
+    /// Create the writer (and its one worker thread) for a vault root.
+    pub fn new(root: PathBuf, delay: Duration, writes_for: WritesFor) -> Self {
+        Self::with_clock(root, delay, writes_for, Arc::new(chat_store::now_ms))
+    }
+
+    /// [`Self::new`] with an injected clock (tests).
+    pub fn with_clock(root: PathBuf, delay: Duration, writes_for: WritesFor, clock: Clock) -> Self {
+        Self::with_spawner(Spawner::detached(), root, delay, writes_for, clock)
+    }
+
+    /// [`Self::with_clock`] on a feature scope's spawner (the host's scope owns the worker thread).
+    pub fn with_spawner(
+        spawner: Spawner,
+        root: PathBuf,
+        delay: Duration,
+        writes_for: WritesFor,
+        clock: Clock,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            root,
+            delay,
+            clock,
+            writes_for,
+            inner: Mutex::new(Inner {
+                slots: HashMap::new(),
+                stop: false,
+                worker_done: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        if let Err(e) = spawner.spawn("agent-chat-note-writer", move |_| worker(worker_shared)) {
+            log::warn!(target: "agent", "agent: chat note writer thread did not start ({})", e.kind());
+            shared.lock().worker_done = true;
+        }
+        Self { shared }
+    }
+
+    /// Register (or replace) a chat's in-memory state. The first write comes after a send, a
+    /// turn end, a session change or `system/init`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        &self,
+        chat_id: &str,
+        label: &str,
+        chat: BuildChat,
+        note: NoteState,
+        owner: Option<String>,
+        epoch: Option<u32>,
+    ) {
+        let mut g = self.shared.lock();
+        g.slots.insert(
+            chat_id.to_string(),
+            Slot {
+                note,
+                chat,
+                chosen_model: None,
+                owner,
+                epoch,
+                label: label.to_string(),
+                dirty: false,
+                writing: false,
+                due: None,
+            },
+        );
+        self.shared.cv.notify_all();
+    }
+
+    /// Set the chosen model (the composer's choice) for a chat's next writes.
+    pub fn set_chosen_model(&self, chat_id: &str, chosen_model: Option<Option<String>>) {
+        let mut g = self.shared.lock();
+        if let Some(slot) = g.slots.get_mut(chat_id) {
+            slot.chosen_model = chosen_model;
+        }
+    }
+
+    /// Record an accepted send: the note has the message at once (marked unsent) and a write is
+    /// scheduled after the debounce.
+    pub fn send(&self, chat_id: &str, msg: &SentMessage) {
+        self.update(chat_id, |note| chat_fold::record_send(note, msg), true);
+    }
+
+    /// Record an accepted steer: it joins the note after the running turn's assistant message.
+    pub fn steer(&self, chat_id: &str, msg: &SentMessage) {
+        self.update(chat_id, |note| chat_fold::record_steer(note, msg), true);
+    }
+
+    /// The backend took the message: its `unsent` mark clears.
+    pub fn mark_delivered(&self, chat_id: &str, message_id: &str) {
+        let id = message_id.to_string();
+        self.update(chat_id, |note| chat_fold::mark_delivered(note, &id), true);
+    }
+
+    /// The message never went out: it leaves the note.
+    pub fn unrecord_send(&self, chat_id: &str, message_id: &str) {
+        let id = message_id.to_string();
+        self.update(chat_id, |note| chat_fold::unrecord_send(note, &id), true);
+    }
+
+    /// One backend event. Streaming deltas do not schedule a write; `turn-finished`, session
+    /// changes and `system/init` do.
+    pub fn event(
+        &self,
+        chat_id: &str,
+        event: &AgentEvent,
+        now: i64,
+        lines: Option<chat_fold::LineLookup<'_>>,
+    ) {
+        let mut g = self.shared.lock();
+        let Some(slot) = g.slots.get_mut(chat_id) else {
+            return;
+        };
+        let before = slot.note.clone();
+        let note = std::mem::take(&mut slot.note);
+        let res = chat_fold::record_events(note, std::slice::from_ref(event), now, lines);
+        let mut next = res.note;
+        let mut dirty = res.finished;
+        if let AgentEvent::SessionStarted {
+            session_id,
+            cli_version,
+            model,
+            ..
+        } = event
+        {
+            let info = ChatSessionInfo {
+                chat_id: chat_id.to_string(),
+                session_id: session_id.clone(),
+                cli_version: cli_version.clone(),
+                model: model.clone(),
+                project_path: slot.chat.project_path.clone(),
+            };
+            slot.chat.session = Some(chat_fold::SessionFacts {
+                session_id: session_id.clone(),
+                cli_version: cli_version.clone(),
+                model: model.clone(),
+            });
+            next = chat_fold::apply_session_started(next, &info);
+            let changed = before.handoff.is_some()
+                || before.meta.session_id.as_deref() != Some(session_id.as_str())
+                || before.meta.cli_version.as_deref() != cli_version.as_deref()
+                || (model.is_some() && before.meta.model.as_deref() != model.as_deref());
+            if changed {
+                dirty = true;
+            }
+        }
+        slot.note = next;
+        if dirty {
+            slot.dirty = true;
+            slot.due = Some(Instant::now() + self.shared.delay);
+            self.shared.cv.notify_all();
+        }
+    }
+
+    /// A snapshot of a chat's in-memory note state (tests and callers that inspect it).
+    pub fn note(&self, chat_id: &str) -> Option<NoteState> {
+        self.shared
+            .lock()
+            .slots
+            .get(chat_id)
+            .map(|s| s.note.clone())
+    }
+
+    fn update(&self, chat_id: &str, f: impl FnOnce(NoteState) -> NoteState, dirty: bool) {
+        let mut g = self.shared.lock();
+        let Some(slot) = g.slots.get_mut(chat_id) else {
+            return;
+        };
+        let note = std::mem::take(&mut slot.note);
+        slot.note = f(note);
+        if dirty {
+            slot.dirty = true;
+            slot.due = Some(Instant::now() + self.shared.delay);
+            self.shared.cv.notify_all();
+        }
+    }
+
+    /// Write now (ignoring the debounce) and wait until the chat has no pending write.
+    pub fn flush(&self, chat_id: &str) {
+        let mut g = self.shared.lock();
+        loop {
+            let Some(slot) = g.slots.get_mut(chat_id) else {
+                return;
+            };
+            if !slot.dirty && !slot.writing {
+                return;
+            }
+            if slot.dirty && !slot.writing {
+                slot.due = Some(Instant::now());
+                self.shared.cv.notify_all();
+            }
+            g = self.shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Flush every chat (shutdown, tests).
+    pub fn flush_all(&self) {
+        let ids: Vec<String> = self.shared.lock().slots.keys().cloned().collect();
+        for id in ids {
+            self.flush(&id);
+        }
+    }
+
+    /// Flush everything, stop the worker thread and join it.
+    pub fn shutdown(&self) {
+        self.flush_all();
+        {
+            let mut g = self.shared.lock();
+            g.stop = true;
+        }
+        self.shared.cv.notify_all();
+        let mut g = self.shared.lock();
+        while !g.worker_done {
+            g = self.shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for ChatNoteWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct SaveJob {
+    chat_id: String,
+    label: String,
+    expected: ExpectedWriter,
+    markdown: String,
+    title_hint: String,
+}
+
+fn worker(shared: Arc<Shared>) {
+    loop {
+        let job = {
+            let mut g = shared.lock();
+            loop {
+                if g.stop && g.slots.values().all(|s| !s.dirty && !s.writing) {
+                    g.worker_done = true;
+                    shared.cv.notify_all();
+                    return;
+                }
+                let now = Instant::now();
+                let due = g
+                    .slots
+                    .iter()
+                    .filter(|(_, s)| s.dirty && !s.writing)
+                    .filter_map(|(id, s)| s.due.map(|d| (d, id.clone())))
+                    .min_by_key(|(d, _)| *d);
+                match due {
+                    Some((when, id)) if when <= now => {
+                        let slot = g.slots.get_mut(&id).expect("slot exists");
+                        let built = chat_fold::build_note(
+                            &slot.chat,
+                            &slot.note,
+                            (shared.clock)(),
+                            slot.chosen_model.clone(),
+                        );
+                        let job = SaveJob {
+                            chat_id: id,
+                            label: slot.label.clone(),
+                            expected: ExpectedWriter::at(slot.owner.clone(), slot.epoch),
+                            markdown: built.markdown,
+                            title_hint: built.title_hint,
+                        };
+                        slot.dirty = false;
+                        slot.due = None;
+                        slot.writing = true;
+                        break Some(job);
+                    }
+                    Some((when, _)) => {
+                        let (g2, _) = shared
+                            .cv
+                            .wait_timeout(g, when.saturating_duration_since(now))
+                            .unwrap_or_else(|e| e.into_inner());
+                        g = g2;
+                    }
+                    None => {
+                        let (g2, _) = shared
+                            .cv
+                            .wait_timeout(g, Duration::from_millis(50))
+                            .unwrap_or_else(|e| e.into_inner());
+                        g = g2;
+                    }
+                }
+            }
+        };
+        if let Some(job) = job {
+            let writes = (shared.writes_for)(&job.label);
+            let marks: &dyn Writes = writes.as_ref();
+            if chat_store::save_with(
+                &shared.root,
+                &job.chat_id,
+                &job.markdown,
+                Some(job.title_hint.as_str()),
+                &job.expected,
+                marks,
+            )
+            .is_err()
+            {
+                log::warn!(target: "agent", "agent: chat note write failed");
+            }
+            let mut g = shared.lock();
+            if let Some(slot) = g.slots.get_mut(&job.chat_id) {
+                slot.writing = false;
+            }
+            shared.cv.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "chat_note_writer_tests.rs"]
+mod tests;

@@ -20,6 +20,7 @@ pub mod branch_notes;
 pub mod card_note;
 pub mod changes;
 pub mod chat_fold;
+pub mod chat_note_writer;
 pub mod chat_store;
 pub mod claude_adapter;
 pub mod claude_stream;
