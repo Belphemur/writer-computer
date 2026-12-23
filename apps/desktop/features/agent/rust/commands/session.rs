@@ -254,7 +254,7 @@ pub async fn agent_start<R: Runtime>(
         let sessions = sessions(&app)?;
         let params = assemble_start(
             sessions.ports(),
-            super::super::desktop_chats(&app),
+            Arc::new(super::super::desktop_chats(&app)),
             StartInput {
                 label,
                 root,

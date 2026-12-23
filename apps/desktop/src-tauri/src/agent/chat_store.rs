@@ -123,7 +123,7 @@ pub const PROP_BRANCHED_FROM: &str = "branched-from";
 /// overwrites them, so a stale pane cannot undo a rename or a pin made from the history list.
 const ACTION_OWNED: [&str; 5] = [K_RENAMED, K_TITLE_AUTO, K_PINNED, K_ARCHIVED_AT, K_TITLE];
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ChatStoreError {
     #[error("{0}")]
     Invalid(String),

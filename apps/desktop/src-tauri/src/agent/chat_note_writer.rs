@@ -5,7 +5,7 @@
 //! of its own beyond the injected clock; never logs note contents.
 
 use super::chat_fold::{self, BuildChat, NoteState, SentMessage};
-use super::chat_store::{self, ExpectedWriter, Writes};
+use super::chat_store::{self, ChatStoreError, ExpectedWriter, Writes};
 use super::events::AgentEvent;
 use super::ports::ChatSessionInfo;
 use crate::features::scope::Spawner;
@@ -29,6 +29,7 @@ struct Slot {
     dirty: bool,
     writing: bool,
     due: Option<Instant>,
+    last_error: Option<ChatStoreError>,
 }
 
 struct Inner {
@@ -109,6 +110,11 @@ impl ChatNoteWriter {
         owner: Option<String>,
         epoch: Option<u32>,
     ) {
+        let exists = self.shared.lock().slots.contains_key(chat_id);
+        if exists {
+            // a pending write of the slot being replaced lands first: queueing it would lose it
+            self.flush(chat_id);
+        }
         let mut g = self.shared.lock();
         g.slots.insert(
             chat_id.to_string(),
@@ -122,9 +128,28 @@ impl ChatNoteWriter {
                 dirty: false,
                 writing: false,
                 due: None,
+                last_error: None,
             },
         );
         self.shared.cv.notify_all();
+    }
+
+    /// Flush any pending write and drop the chat's in-memory state (the host closes a chat's
+    /// session or deletes it): the slot no longer grows the map or takes part in worker wakes.
+    pub fn close(&self, chat_id: &str) {
+        self.flush(chat_id);
+        let mut g = self.shared.lock();
+        g.slots.remove(chat_id);
+        self.shared.cv.notify_all();
+    }
+
+    /// The last failed save of a chat, when it has one not yet superseded by a successful write.
+    pub fn last_error(&self, chat_id: &str) -> Option<ChatStoreError> {
+        self.shared
+            .lock()
+            .slots
+            .get(chat_id)
+            .and_then(|s| s.last_error.clone())
     }
 
     /// Set the chosen model (the composer's choice) for a chat's next writes.
@@ -171,7 +196,17 @@ impl ChatNoteWriter {
         let Some(slot) = g.slots.get_mut(chat_id) else {
             return;
         };
-        let before = slot.note.clone();
+        // only the session-start arm needs the pre-event facts; the streaming delta path copies
+        // nothing out of the note
+        let before_session = match event {
+            AgentEvent::SessionStarted { .. } => Some((
+                slot.note.handoff.is_some(),
+                slot.note.meta.session_id.clone(),
+                slot.note.meta.cli_version.clone(),
+                slot.note.meta.model.clone(),
+            )),
+            _ => None,
+        };
         let note = std::mem::take(&mut slot.note);
         let res = chat_fold::record_events(note, std::slice::from_ref(event), now, lines);
         let mut next = res.note;
@@ -196,10 +231,12 @@ impl ChatNoteWriter {
                 model: model.clone(),
             });
             next = chat_fold::apply_session_started(next, &info);
-            let changed = before.handoff.is_some()
-                || before.meta.session_id.as_deref() != Some(session_id.as_str())
-                || before.meta.cli_version.as_deref() != cli_version.as_deref()
-                || (model.is_some() && before.meta.model.as_deref() != model.as_deref());
+            let (had_handoff, had_session, had_cli, had_model) =
+                before_session.expect("captured for session-started events");
+            let changed = had_handoff
+                || had_session.as_deref() != Some(session_id.as_str())
+                || had_cli.as_deref() != cli_version.as_deref()
+                || (model.is_some() && had_model.as_deref() != model.as_deref());
             if changed {
                 dirty = true;
             }
@@ -235,10 +272,14 @@ impl ChatNoteWriter {
         }
     }
 
-    /// Write now (ignoring the debounce) and wait until the chat has no pending write.
+    /// Write now (ignoring the debounce) and wait until the chat has no pending write. Returns at
+    /// once when the worker never started (a failed spawn cannot write anything).
     pub fn flush(&self, chat_id: &str) {
         let mut g = self.shared.lock();
         loop {
+            if g.worker_done {
+                return;
+            }
             let Some(slot) = g.slots.get_mut(chat_id) else {
                 return;
             };
@@ -263,7 +304,10 @@ impl ChatNoteWriter {
 
     /// Flush everything, stop the worker thread and join it.
     pub fn shutdown(&self) {
-        self.flush_all();
+        let worker_alive = !self.shared.lock().worker_done;
+        if worker_alive {
+            self.flush_all();
+        }
         {
             let mut g = self.shared.lock();
             g.stop = true;
@@ -348,21 +392,21 @@ fn worker(shared: Arc<Shared>) {
         if let Some(job) = job {
             let writes = (shared.writes_for)(&job.label);
             let marks: &dyn Writes = writes.as_ref();
-            if chat_store::save_with(
+            let result = chat_store::save_with(
                 &shared.root,
                 &job.chat_id,
                 &job.markdown,
                 Some(job.title_hint.as_str()),
                 &job.expected,
                 marks,
-            )
-            .is_err()
-            {
+            );
+            if result.is_err() {
                 log::warn!(target: "agent", "agent: chat note write failed");
             }
             let mut g = shared.lock();
             if let Some(slot) = g.slots.get_mut(&job.chat_id) {
                 slot.writing = false;
+                slot.last_error = result.err();
             }
             shared.cv.notify_all();
         }

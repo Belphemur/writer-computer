@@ -4,6 +4,7 @@ use crate::agent::chat_store::{
     self, ExpectedWriter, HandoffComment, HandoffSource, Quiet, Writes,
 };
 use crate::agent::events::{AgentEvent, TurnFinishReason};
+use crate::features::scope::Spawner;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -116,6 +117,20 @@ fn msg(id: &str, text: &str) -> SentMessage {
     }
 }
 
+fn wait_until(flag: &(Mutex<bool>, Condvar), what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut g = flag.0.lock().unwrap();
+    while !*g {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for {what}");
+        let (next, timeout) = flag.1.wait_timeout(g, left).unwrap();
+        g = next;
+        if timeout.timed_out() && !*g {
+            panic!("timed out waiting for {what}");
+        }
+    }
+}
+
 #[test]
 fn a_send_and_turn_finished_coalesce_into_one_write_with_the_writes_mark() {
     let (_d, root) = vault();
@@ -159,6 +174,7 @@ fn a_burst_of_streaming_deltas_saves_nothing() {
     writer.flush(ID);
     let baseline = rec.paths.lock().unwrap().len();
     assert_eq!(baseline, 1);
+    chat_fold::reset_note_state_clones();
     for i in 0..50 {
         writer.event(
             ID,
@@ -171,7 +187,12 @@ fn a_burst_of_streaming_deltas_saves_nothing() {
             None,
         );
     }
-    std::thread::sleep(Duration::from_millis(80));
+    writer.flush(ID);
+    assert_eq!(
+        chat_fold::note_state_clones(),
+        0,
+        "streaming deltas never clone the note state"
+    );
     assert_eq!(
         rec.paths.lock().unwrap().len(),
         baseline,
@@ -204,8 +225,15 @@ impl Writes for BlockingWrites {
                 self.entered.1.notify_all();
             }
             let mut g = self.release.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !*g {
-                g = self.release.1.wait(g).unwrap();
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "timed out waiting for the release");
+                let (next, timeout) = self.release.1.wait_timeout(g, left).unwrap();
+                g = next;
+                if timeout.timed_out() && !*g {
+                    panic!("timed out waiting for the release");
+                }
             }
         }
         self.paths.lock().unwrap().push(path.to_path_buf());
@@ -239,12 +267,10 @@ fn a_change_during_an_in_flight_write_schedules_exactly_one_follow_up() {
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Hello."));
     // wait for the first save to be in flight (blocked in its own-write mark)
-    {
-        let mut g = blocking.entered.0.lock().unwrap();
-        while !*g {
-            g = blocking.entered.1.wait(g).unwrap();
-        }
-    }
+    wait_until(
+        &blocking.entered,
+        "the first save to enter the own-write mark",
+    );
     // change the note while that write is in flight
     writer.event(ID, &text_ev("a1", "Answered."), T0 + 100, None);
     writer.event(ID, &turn_finished(), T0 + 200, None);
@@ -330,7 +356,7 @@ fn session_started_replaces_the_handoff_comment_and_writes_the_session_id() {
 #[test]
 fn a_stale_writer_expectation_refuses_and_leaves_the_note_untouched() {
     let (_d, root) = vault();
-    let (rec, writes) = recording("main");
+    let (_rec, writes) = recording("main");
     let writer = ChatNoteWriter::with_clock(
         root.clone(),
         Duration::from_secs(30),
@@ -373,5 +399,68 @@ fn a_stale_writer_expectation_refuses_and_leaves_the_note_untouched() {
     writer.send(ID, &msg("m-u1", "Should not land."));
     writer.flush_all();
     assert_eq!(chat_store::load(&root, ID).unwrap().1, final_md);
-    let _ = rec;
+    assert!(
+        matches!(
+            writer.last_error(ID),
+            Some(chat_store::ChatStoreError::OwnershipChanged { .. })
+        ),
+        "the writer surfaces the typed ownership-changed error, not a generic one"
+    );
+}
+
+#[test]
+fn close_flushes_and_drops_the_slot() {
+    let (_d, root) = vault();
+    let (_rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    writer.send(ID, &msg("m-u1", "Hello."));
+    writer.close(ID);
+    assert!(writer.note(ID).is_none(), "the slot is removed");
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Hello."), "the pending write flushed first");
+}
+
+#[test]
+fn reopening_a_dirty_slot_flushes_the_pending_write_first() {
+    let (_d, root) = vault();
+    let (_rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    writer.send(ID, &msg("m-u1", "Old message."));
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(
+        md.contains("Old message."),
+        "the replaced dirty slot's write landed"
+    );
+    assert!(writer.note(ID).unwrap().messages.is_empty());
+}
+
+#[test]
+fn flush_and_shutdown_return_when_the_worker_failed_to_start() {
+    let (_d, root) = vault();
+    let (_rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_spawner(
+        Spawner::refusing(),
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    writer.send(ID, &msg("m-u1", "Never written."));
+    writer.flush(ID);
+    writer.flush_all();
+    writer.shutdown();
 }

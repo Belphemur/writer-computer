@@ -719,6 +719,9 @@ function settleUnsent(chatId: ChatId, messageId: string) {
 const OPEN_SOURCE = "agent-open";
 const shortId = (id: string) => id.slice(0, 8);
 
+/** The refusal Rust answers when the note on disk is owned by another device (spec 3.1). */
+export const CHAT_OWNERSHIP_REFUSED = "the chat was handed off to another owner";
+
 /** Stop found nothing to stop at the backend: "Stopping…" ends at once. A turn that got no event
  *  from the backend was never taken (the optimistic one of a send that was lost): it shows as not
  *  sent, so the user can send again. A turn that did get events stays as it is. */
@@ -782,12 +785,20 @@ const persistence = {
       },
       onError: (chatId, e) => {
         logger.warn("agent", `chat save failed: ${String(e)}`);
+        const message = classifyStartError(e).message;
+        // ownership moved on: this pane must not keep saving or running the chat
+        const ownership = message.includes(CHAT_OWNERSHIP_REFUSED);
+        if (ownership) persistence.saver().cancel(chatId);
         useAgentStore.setState((s) =>
           s.chats[chatId]
             ? {
                 chats: {
                   ...s.chats,
-                  [chatId]: { ...s.chats[chatId]!, saveError: classifyStartError(e).message },
+                  [chatId]: {
+                    ...s.chats[chatId]!,
+                    saveError: message,
+                    ...(ownership ? { state: "ended" as const } : {}),
+                  },
                 },
               }
             : s,

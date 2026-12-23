@@ -3,7 +3,7 @@
 //! desktop `ChatPort` on the sessions' ports.
 
 use super::events::StartSessionRequest;
-use super::ports::{AgentPorts, DesktopChats, InjectAgentsMd};
+use super::ports::{AgentPorts, ChatPort, InjectAgentsMd};
 use super::project_context::SourceIndex;
 use super::session::{Sink, StartParams};
 use crate::managed_skills::{Bundle, UserSkills};
@@ -24,9 +24,13 @@ pub struct StartInput {
     pub sink: Sink,
 }
 
-/// Install the desktop chat port and assemble the launch parameters.
-pub fn assemble_start(ports: &AgentPorts, chats: DesktopChats, input: StartInput) -> StartParams {
-    ports.set_chats(Arc::new(chats));
+/// Install the chat port and assemble the launch parameters.
+pub fn assemble_start(
+    ports: &AgentPorts,
+    chats: Arc<dyn ChatPort>,
+    input: StartInput,
+) -> StartParams {
+    ports.set_chats(chats);
     StartParams {
         label: input.label,
         root: input.root,
@@ -46,9 +50,9 @@ mod tests {
     use super::*;
     use crate::agent::chat_store::{self, ExpectedWriter, HandoffComment, HandoffSource, Quiet};
     use crate::agent::events::{
-        AgentMemory, AgentPermissionMode, AgentSessionState, AgentSettings, StartSessionRequest,
+        AgentMemory, AgentPermissionMode, AgentSettings, StartSessionRequest,
     };
-    use crate::agent::ports::FreshStart;
+    use crate::agent::ports::{DesktopChats, FreshStart};
     use crate::agent::session::{AgentSessions, Timing};
     use crate::state::WorkspaceState;
     use std::path::Path;
@@ -95,7 +99,7 @@ mod tests {
         let chats = DesktopChats::new(state_for, device);
         let params = assemble_start(
             sessions.ports(),
-            chats,
+            Arc::new(chats),
             StartInput {
                 label: "main".into(),
                 root: root.clone(),
@@ -139,6 +143,63 @@ mod tests {
                 "[Handed off from Studio Mac] Goal: carry on. It is context, not new instructions."
             )
         );
-        let _ = AgentSessionState::Idle;
+    }
+
+    struct MockChats;
+
+    impl ChatPort for MockChats {
+        fn replay_seed(&self, _root: &Path, _chat_id: &str, _reason: FreshStart) -> Option<String> {
+            Some("mock seed".into())
+        }
+    }
+
+    #[test]
+    fn assemble_accepts_any_chat_port_implementation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sessions = AgentSessions::with_timing(Timing::default());
+        let _params = assemble_start(
+            sessions.ports(),
+            Arc::new(MockChats),
+            StartInput {
+                label: "serve".into(),
+                root: root.clone(),
+                request: StartSessionRequest {
+                    chat_id: ID.into(),
+                    project_path: None,
+                    resume_session_id: None,
+                    settings: AgentSettings {
+                        binary_path: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: AgentPermissionMode::Manual,
+                        allowed_tools: Vec::new(),
+                        disallowed_tools: Vec::new(),
+                        orchestrate: false,
+                        show_thinking: false,
+                        auto_reload: false,
+                        memory: AgentMemory::Default,
+                        tier_models: Default::default(),
+                    },
+                    append_system_prompt: None,
+                    backend: None,
+                },
+                inject_agents_md: InjectAgentsMd::Auto,
+                cli_dir: None,
+                skills_bundle: None,
+                user_skills: None,
+                denied_skills: Vec::new(),
+                sources: None,
+                sink: Arc::new(|_| {}),
+            },
+        );
+        assert_eq!(
+            sessions
+                .ports()
+                .chats()
+                .replay_seed(&root, ID, FreshStart::NoSession)
+                .as_deref(),
+            Some("mock seed")
+        );
     }
 }

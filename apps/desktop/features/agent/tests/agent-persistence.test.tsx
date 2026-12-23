@@ -46,6 +46,7 @@ import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
 import { canStop, createChat, reduceEvent } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
+  CHAT_OWNERSHIP_REFUSED,
   configureAgentRuntimeForTests,
   configureRefIoForTests,
   configureChatPersistenceForTests,
@@ -562,6 +563,21 @@ describe("autosave from the store", () => {
     get().openPane();
     await get().sendMessage("hi");
     await vi.waitFor(() => expect(chat().saveError).toMatch(/disk full/));
+  });
+
+  it("an ownership-changed save failure stops the chat session and shows the error", async () => {
+    const { client } = fakeHistory({
+      save: vi.fn(async () => {
+        throw new Error(CHAT_OWNERSHIP_REFUSED);
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    get().openPane();
+    await get().sendMessage("hi");
+    await vi.waitFor(() => expect(chat().saveError).toBe(CHAT_OWNERSHIP_REFUSED));
+    expect(chat().state).toBe("ended");
   });
 });
 

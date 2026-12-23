@@ -578,7 +578,7 @@ pub struct SessionChangesState {
 }
 
 /// The chat's mutable fold state (mirror of TS `NoteState`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub struct NoteState {
     pub meta: NoteMeta,
     pub messages: Vec<ChatNoteMessage>,
@@ -588,6 +588,36 @@ pub struct NoteState {
     pub pending: Vec<AgentEvent>,
     pub steers: Vec<ChatNoteMessage>,
     pub handoff: Option<HandoffComment>,
+}
+
+#[cfg(test)]
+static NOTE_STATE_CLONES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn note_state_clones() -> usize {
+    NOTE_STATE_CLONES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_note_state_clones() {
+    NOTE_STATE_CLONES.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Clone for NoteState {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        NOTE_STATE_CLONES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            meta: self.meta.clone(),
+            messages: self.messages.clone(),
+            trimmed: self.trimmed,
+            extra_frontmatter: self.extra_frontmatter.clone(),
+            session_changes: self.session_changes.clone(),
+            pending: self.pending.clone(),
+            steers: self.steers.clone(),
+            handoff: self.handoff.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
