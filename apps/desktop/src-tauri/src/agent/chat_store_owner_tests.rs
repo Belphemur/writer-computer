@@ -1494,3 +1494,183 @@ fn handoff_refuses_to_bump_the_epoch_past_u32_max() {
     assert!(matches!(err, ChatStoreError::Invalid(_)), "{err:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), max_epoch);
 }
+
+#[test]
+fn handoff_helpers_only_touch_body_lines_never_frontmatter_scalars() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let base = fixture("basic.md");
+    let close = base.find("\n---\n").unwrap() + 1;
+    let block = "example: |\n  <!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5000,\"source\":\"agent\",\"summary\":\"Goal\"} -->\n  <!-- writer:handoff is an HTML comment -->\n";
+    let mut note = String::new();
+    note.push_str(&base[..close]);
+    note.push_str(block);
+    note.push_str(&base[close..]);
+    let path = find(&root, ID).unwrap().unwrap();
+    std::fs::write(&path, &note).unwrap();
+
+    // the frontmatter block scalar is never scanned or rewritten by the body helpers
+    assert_eq!(strip_handoff_comment(&note), note);
+    let c = comment("dev-b", "Goal: carry on.");
+    let with = with_handoff_comment(&note, &c);
+    assert!(
+        with.starts_with(&note[..close + block.len()]),
+        "frontmatter byte-identical"
+    );
+    assert!(with.contains("  <!-- writer:handoff is an HTML comment -->\n"));
+    assert!(
+        with.ends_with(&format!("{}\n", c.comment_line())),
+        "real comment appended at the end of the body"
+    );
+    let parsed = parse_note(&with).unwrap().1;
+    assert_eq!(parsed.handoff, Some(c.sanitized()));
+    assert!(
+        parsed
+            .turns
+            .iter()
+            .all(|t| !t.text.contains("writer:handoff")),
+        "the frontmatter example is not a body comment"
+    );
+    // a real trailing handoff comment is still stripped, leaving the original bytes
+    assert_eq!(strip_handoff_comment(&with), note);
+
+    // update_session_fields writes nothing when the session fields already match
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    update_session_fields(
+        &root,
+        ID,
+        &ExpectedWriter::none(),
+        None,
+        "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        Some("2.1.325"),
+        true,
+        &count,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), note);
+}
+
+#[test]
+fn handoff_and_claim_refuse_empty_or_whitespace_device_ids() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let before = load(&root, ID).unwrap().1;
+    for bad in ["", "   ", "\t"] {
+        let err = claim_if_unowned(&root, ID, bad, 1000, &Quiet).unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "claim {bad:?}: {err:?}"
+        );
+    }
+    assert_eq!(load(&root, ID).unwrap().1, before, "nothing written");
+
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let owned = load(&root, ID).unwrap().1;
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    for bad in ["", "   "] {
+        let err = handoff(
+            &root,
+            ID,
+            &expected,
+            bad,
+            comment("dev-b", "Goal"),
+            5000,
+            &Quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "handoff {bad:?}: {err:?}"
+        );
+    }
+    assert_eq!(load(&root, ID).unwrap().1, owned, "nothing written");
+    let (_, epoch) = handoff(
+        &root,
+        ID,
+        &expected,
+        "dev-b",
+        comment("dev-b", "Goal"),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch, 2);
+    assert_eq!(
+        owner_of(&load(&root, ID).unwrap().1),
+        (Some("dev-b".into()), Some(2), Some(5000))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn chats_dir_refuses_absolute_project_paths_and_relative_symlinks() {
+    use std::os::unix::fs::symlink;
+    let (_d, root) = vault();
+    let real_project = root.join("RealProject");
+    std::fs::create_dir_all(real_project.join(".chats")).unwrap();
+    symlink(&real_project, root.join("Projects/Linked")).unwrap();
+    let abs_link = root.join("Projects/Linked");
+    assert!(
+        matches!(
+            chats_dir(&root, Some(abs_link.to_str().unwrap())),
+            Err(ChatStoreError::Invalid(_))
+        ),
+        "absolute project path is refused even when it stays in the vault"
+    );
+    // the vault-relative symlink is still refused by the no-links rule
+    assert!(chats_dir(&root, Some("Projects/Linked")).is_err());
+    // an absolute path to a real project folder is refused too: the format is vault-relative
+    let abs_real = root.join("Projects/Demo");
+    assert!(matches!(
+        chats_dir(&root, Some(abs_real.to_str().unwrap())),
+        Err(ChatStoreError::Invalid(_))
+    ));
+    // a normal vault-relative project still works
+    assert_eq!(
+        chats_dir(&root, Some("Projects/Demo")).unwrap(),
+        root.join("Projects/Demo/.chats")
+    );
+}
+
+#[test]
+fn adopt_refuses_a_disk_note_with_only_owner_at_as_half_owned() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let path = find(&root, ID).unwrap().unwrap();
+    let malformed = patch::set_property(
+        &patch::set_property(&fixture("basic.md"), K_OWNER_AT, &json!(900), None).unwrap(),
+        K_UPDATED,
+        &json!(9999),
+        None,
+    )
+    .unwrap();
+    std::fs::write(&path, &malformed).unwrap();
+    let adopt = patch::set_property(
+        &patch::set_property(
+            &patch::set_property(&fixture("basic.md"), K_OWNER, &json!("dev-b"), None).unwrap(),
+            K_OWNER_EPOCH,
+            &json!(2u32),
+            None,
+        )
+        .unwrap(),
+        K_UPDATED,
+        &json!(5000),
+        None,
+    )
+    .unwrap();
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &adopt, 2, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "expected OwnershipChanged, got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        malformed,
+        "the malformed disk note is untouched"
+    );
+}

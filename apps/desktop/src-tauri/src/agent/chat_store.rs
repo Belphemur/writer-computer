@@ -953,6 +953,11 @@ pub fn chats_dir(root: &Path, project_path: Option<&str>) -> Result<PathBuf> {
     match project_path.map(str::trim).filter(|p| !p.is_empty()) {
         None => confine_chat(root, VAULT_CHATS_DIR),
         Some(p) => {
+            if Path::new(p).is_absolute() {
+                return Err(ChatStoreError::Invalid(
+                    "writer-chat-project-path must be vault-relative".into(),
+                ));
+            }
             let c = vault_ops::confine_with(root, p, &[])?;
             if !c.abs.is_dir() {
                 return Err(ChatStoreError::NotFound(format!(
@@ -1372,6 +1377,11 @@ pub fn claim_if_unowned(
     on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
+    if device_id.trim().is_empty() {
+        return Err(ChatStoreError::Invalid(
+            "the claiming device id is empty".into(),
+        ));
+    }
     let _guard = write_lock().lock();
     let abs = require(root, chat_id)?;
     let text = read_whole(&abs)?;
@@ -1409,6 +1419,11 @@ pub fn handoff(
     on_write: OnWrite,
 ) -> Result<(String, u32)> {
     check_id(chat_id)?;
+    if to_device_id.trim().is_empty() {
+        return Err(ChatStoreError::Invalid(
+            "the handoff target device id is empty".into(),
+        ));
+    }
     let _guard = write_lock().lock();
     let abs = require(root, chat_id)?;
     let text = read_whole(&abs)?;
@@ -1474,7 +1489,12 @@ pub fn adopt_owned_handoff(
             let disk = read_whole(&a)?;
             let disk_meta = meta_from_text(&disk)?
                 .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
-            let owned = disk_meta.owner.is_some() || disk_meta.owner_epoch.is_some();
+            // the one ownership-shape rule: a malformed half-owned disk note (or one with only
+            // `owner-at`) is refused, never overwritten as if it were legacy
+            if !ownership_shape_ok(&disk_meta) {
+                return Err(ownership_changed(&disk_meta));
+            }
+            let owned = disk_meta.owner.is_some();
             if owned
                 && (disk_meta.owner.as_deref() != Some(device_id)
                     || disk_meta.owner_epoch != Some(expected_epoch))
@@ -1536,32 +1556,48 @@ fn section_starts(text: &str, from: usize) -> Vec<usize> {
 const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
 
 /// The byte offset where a trailing handoff comment line starts, if the note ends with one.
+/// Only body lines count: frontmatter is never scanned for handoff comments.
 fn trailing_handoff_start(text: &str) -> Option<usize> {
+    let body_start = frontmatter::split(text).body_start;
     let end = text.trim_end().len();
+    if end <= body_start {
+        return None;
+    }
     let line_start = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    if line_start < body_start {
+        return None;
+    }
     let line = &text[line_start..end];
     parse_handoff_comment(line.trim()).map(|_| line_start)
 }
 
 /// `text` with every handoff-comment line removed from its body, preserving the rest (the same
-/// lines `parse_body` skips). A trailing comment keeps the store's single-final-newline form.
+/// lines `parse_body` skips). The frontmatter is never scanned: an indented comment-looking line
+/// inside a YAML block scalar is user frontmatter, kept byte-identical. A trailing comment keeps
+/// the store's single-final-newline form.
 pub fn strip_handoff_comment(text: &str) -> String {
-    if !text.lines().any(is_handoff_comment_line) {
+    let body_start = frontmatter::split(text).body_start;
+    let head = &text[..body_start];
+    let body = &text[body_start..];
+    if !body.lines().any(is_handoff_comment_line) {
         return text.to_string();
     }
-    let trailing = text
+    let trailing = body
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
         .is_some_and(is_handoff_comment_line);
-    let kept: String = text
+    let kept: String = body
         .split_inclusive('\n')
         .filter(|line| !is_handoff_comment_line(line))
         .collect();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(head);
     if !trailing {
-        return kept;
+        out.push_str(&kept);
+        return out;
     }
-    let mut out = kept.trim_end_matches('\n').to_string();
+    out.push_str(kept.trim_end_matches('\n'));
     if !out.ends_with('\n') && !out.ends_with("---") {
         out.push('\n');
     }
