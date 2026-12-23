@@ -145,6 +145,14 @@ pub struct ChartSpec {
 }
 
 impl ChartSpec {
+    /// The series the chart draws: every one, or a pie's first.
+    pub fn drawn(&self) -> &[Series] {
+        match self.kind {
+            ChartType::Pie => &self.y[..self.y.len().min(1)],
+            _ => &self.y,
+        }
+    }
+
     /// Do the series combine rows (they all have an aggregate)?
     pub fn aggregates(&self) -> bool {
         self.y.iter().all(|s| s.aggregate.is_some()) && !self.y.is_empty()
@@ -191,7 +199,16 @@ impl ChartFile {
     /// Reads a chart file. An error when it is not YAML or not a mapping of keys.
     pub fn parse(text: &str) -> Result<ChartFile, String> {
         match yaml::parse(text)? {
-            Some(YNode::Map(keys)) => Ok(ChartFile { keys }),
+            Some(YNode::Map(mut keys)) => {
+                // a `source` written without quotes reads as a list in a list: it is the link, and a
+                // rewrite writes it quoted (the emitter would spread the list over several lines)
+                if let Some((_, node)) = keys.iter_mut().find(|(k, _)| k == "source") {
+                    if let Some(s) = crate::index::frontmatter::unquoted_link(node) {
+                        *node = YNode::Str { s, quoted: true };
+                    }
+                }
+                Ok(ChartFile { keys })
+            }
             None => Err(
                 "the file is empty; a chart is a YAML mapping of keys (type, source, x, y)".into(),
             ),
@@ -264,12 +281,11 @@ impl ChartFile {
     /// The `source` as a link (`[[x]]`), quoted or not, whatever else the file holds: the lenient
     /// reading the index and the rename use. `None` when there is no such text.
     pub fn source_link(&self) -> Option<String> {
-        let node = self.get("source")?;
-        let link = match node {
-            YNode::Str { s, .. } => s.trim().to_string(),
-            other => crate::index::frontmatter::unquoted_link(other)?,
+        let YNode::Str { s, .. } = self.get("source")? else {
+            return None;
         };
-        (link.starts_with("[[") && link.ends_with("]]")).then_some(link)
+        let link = s.trim();
+        (link.starts_with("[[") && link.ends_with("]]")).then(|| link.to_string())
     }
 
     /// The text of `title`, if it is text.
@@ -547,12 +563,12 @@ impl Check {
         if by == "x" || by == spec.x {
             return sort(SortBy::X);
         }
-        if !spec.y.iter().any(|s| s.field == by) {
-            let fields: Vec<&str> = spec.y.iter().map(|s| s.field.as_str()).collect();
+        let fields: Vec<&str> = spec.drawn().iter().map(|s| s.field.as_str()).collect();
+        if !fields.contains(&by.as_str()) {
             self.problem(
                 "sort",
                 format!(
-                    "\"{by}\" is not x or a series field; give x, -x{}",
+                    "\"{by}\" is not x or the field of a drawn series; give x, -x{}",
                     fields
                         .iter()
                         .map(|f| format!(", {f}, -{f}"))
@@ -648,7 +664,8 @@ fn yaml_of(node: &YNode) -> yaml_rust2::Yaml {
         YNode::Null => Yaml::Null,
         YNode::Bool(b) => Yaml::Boolean(*b),
         YNode::Int(i) => Yaml::Integer(*i),
-        YNode::Float(f) => Yaml::Real(format!("{f}")),
+        // `5.0` and `1e20`, which read back as floats (`{f}` would write them as whole numbers)
+        YNode::Float(f) => Yaml::Real(format!("{f:?}")),
         YNode::Str { s, .. } | YNode::Date { raw: s, .. } | YNode::DateTime { raw: s, .. } => {
             Yaml::String(s.clone())
         }
@@ -790,7 +807,7 @@ mod tests {
         );
         assert_eq!(
             problems(&format!("{base}type: bar\ny:\n  - field: a\nsort: b\n")),
-            ["sort: \"b\" is not x or a series field; give x, -x, a, -a"]
+            ["sort: \"b\" is not x or the field of a drawn series; give x, -x, a, -a"]
         );
         assert_eq!(
             problems(&format!(
@@ -865,6 +882,50 @@ mod tests {
         assert_eq!(
             ChartFile::parse("source: plain\n").unwrap().source_link(),
             None
+        );
+    }
+
+    #[test]
+    fn a_source_written_without_quotes_stays_a_link_through_a_rewrite() {
+        let mut f = ChartFile::parse("# by hand\ntype: bar\nsource: [[Budget#^q3]]\n").unwrap();
+        assert_eq!(f.to_json()["source"], "[[Budget#^q3]]");
+        f.update(json!({"x": "m"}).as_object().unwrap());
+        assert_eq!(
+            f.to_yaml(),
+            "type: bar\nsource: \"[[Budget#^q3]]\"\nx: m\n",
+            "on its line and quoted, where a rename finds it; comments are not kept"
+        );
+    }
+
+    #[test]
+    fn numbers_and_text_keep_their_kind_through_a_rewrite() {
+        let text = "title: \"2026\"\na: 5.0\nb: 1e20\nc: \"true\"\nd: 7\n";
+        let file = ChartFile::parse(text).unwrap();
+        assert_eq!(
+            ChartFile::parse(&file.to_yaml()).unwrap().to_json(),
+            file.to_json()
+        );
+        assert_eq!(file.to_json()["title"], "2026");
+    }
+
+    #[test]
+    fn a_pie_sorts_by_the_series_it_draws() {
+        let pie = "type: pie\nsource: \"[[B#^t]]\"\nx: m\ny:\n  - field: a\n  - field: b\n";
+        assert_eq!(
+            problems(&format!("{pie}sort: -b\n")),
+            ["sort: \"b\" is not x or the field of a drawn series; give x, -x, a, -a"]
+        );
+        assert!(problems(&format!("{pie}sort: -a\n")).is_empty());
+    }
+
+    #[test]
+    fn a_scatter_ignores_stack_with_a_warning() {
+        let c =
+            checked("type: scatter\nsource: \"[[B#^t]]\"\nx: m\ny:\n  - field: a\nstack: true\n");
+        assert!(c.problems.is_empty());
+        assert_eq!(
+            c.warnings,
+            ["stack: a scatter does not stack; it is ignored"]
         );
     }
 

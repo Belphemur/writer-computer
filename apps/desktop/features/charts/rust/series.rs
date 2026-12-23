@@ -6,6 +6,7 @@ use super::chart_file::{Aggregate, Axis, ChartSpec, ChartType, Problem, SortBy};
 use super::source::{self, SourceEnv, SourceKind};
 use super::table::{Column, ColumnType, Datum, Table};
 use serde_json::{json, Value as Json};
+use std::collections::HashMap;
 
 /// One series as drawn: a `y` entry, split by a `group` value when there is one.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,7 +78,9 @@ pub fn chart_data(env: &SourceEnv<'_>, spec: &ChartSpec) -> Result<ChartData, Ve
     })
 }
 
-/// Every key of the spec that names a column the source does not have, or one of the wrong type.
+/// Every key of the spec that names a column the source does not have, or one of the wrong type. A
+/// column with no value at all has no wrong type: a source with no rows (yet) is a chart with no
+/// data, not a broken one.
 pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
     let mut out = Vec::new();
     let missing = |name: &str| {
@@ -86,12 +89,13 @@ pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
             table.names()
         )
     };
-    let column = |name: &str| table.column(name).map(|i| &table.columns[i]);
+    let column = |name: &str| table.column(name).map(|i| (i, &table.columns[i]));
     if !spec.x.is_empty() {
         match column(&spec.x) {
             None => out.push(Problem::new("x", missing(&spec.x))),
-            Some(c)
+            Some((i, c))
                 if spec.kind == ChartType::Scatter
+                    && table.has_values(i)
                     && !matches!(c.ty, ColumnType::Number | ColumnType::Date) =>
             {
                 out.push(Problem::new(
@@ -110,11 +114,15 @@ pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
         let key = format!("y[{}].field", s.at);
         match column(&s.field) {
             None => out.push(Problem::new(key, missing(&s.field))),
-            Some(c) if c.ty != ColumnType::Number && s.aggregate != Some(Aggregate::Count) => {
+            Some((i, c))
+                if c.ty != ColumnType::Number
+                    && s.aggregate != Some(Aggregate::Count)
+                    && table.has_values(i) =>
+            {
                 out.push(Problem::new(
                     key,
                     format!(
-                        "\"{}\" is {}; a series needs a number column, or aggregate: count",
+                        "\"{0}\" is {1}; a series needs a number column: use aggregate: count, or set columns: {{{0}: number}} to leave out the values that are not numbers",
                         c.name,
                         c.ty.name()
                     ),
@@ -147,10 +155,7 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
     let col = |name: &str| table.column(name).expect("checked by check_columns");
     let xi = col(&spec.x);
     let gi = spec.group.as_deref().map(col);
-    let y = match spec.kind {
-        ChartType::Pie => &spec.y[..spec.y.len().min(1)],
-        _ => &spec.y[..],
-    };
+    let y = spec.drawn();
     let yi: Vec<usize> = y.iter().map(|s| col(&s.field)).collect();
     let group_of = |row: &[Option<Datum>]| {
         gi.map(|g| {
@@ -171,9 +176,11 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
     }
     // the groups, in the order they first appear
     let mut groups: Vec<Option<String>> = Vec::new();
+    let mut group_at: HashMap<Option<String>, usize> = HashMap::new();
     for r in &rows {
         let g = group_of(r);
-        if !groups.contains(&g) {
+        if !group_at.contains_key(&g) {
+            group_at.insert(g.clone(), groups.len());
             groups.push(g);
         }
     }
@@ -198,24 +205,18 @@ pub fn draw(spec: &ChartSpec, table: &Table) -> Drawn {
         })
         .collect();
     // the series a row's values go to: each y in its row's group
-    let slot = |yk: usize, g: &Option<String>| {
-        yk * groups.len() + groups.iter().position(|x| x == g).unwrap_or(0)
-    };
+    let slot =
+        |yk: usize, g: &Option<String>| yk * groups.len() + group_at.get(g).copied().unwrap_or(0);
     let mut out: Vec<DrawnRow> = Vec::new();
     if spec.aggregates() {
-        let mut keys: Vec<String> = Vec::new();
+        let mut bucket_at: HashMap<String, usize> = HashMap::new();
         let mut acc: Vec<(Datum, Vec<Acc>)> = Vec::new();
         for r in &rows {
             let x = r[xi].clone().expect("rows have an x value");
-            let key = x.text();
-            let at = match keys.iter().position(|k| *k == key) {
-                Some(at) => at,
-                None => {
-                    keys.push(key);
-                    acc.push((x, vec![Acc::default(); series.len()]));
-                    acc.len() - 1
-                }
-            };
+            let at = *bucket_at.entry(x.text()).or_insert_with(|| {
+                acc.push((x, vec![Acc::default(); series.len()]));
+                acc.len() - 1
+            });
             let g = group_of(r);
             for (yk, &c) in yi.iter().enumerate() {
                 acc[at].1[slot(yk, &g)].add(r[c].as_ref());
@@ -468,6 +469,63 @@ mod tests {
     }
 
     #[test]
+    fn a_row_without_a_group_value_is_in_the_group_none() {
+        let t = table(&["m", "g", "v"], &[&["a", "", "1"], &["a", "north", "2"]]);
+        let s = spec("type: bar\nx: m\ngroup: g\ny:\n  - field: v\n");
+        let d = draw(&s, &t);
+        assert_eq!(d.header(), ["m", "(none)", "north"]);
+        assert_eq!(d.rows[0].values, [Some(1.0), None]);
+        assert_eq!(d.rows[1].values, [None, Some(2.0)]);
+    }
+
+    #[test]
+    fn without_a_number_only_count_has_a_value() {
+        let t = table(&["m", "v", "w"], &[&["a", "", "x"], &["b", "1", "y"]]);
+        let s = spec("type: bar\nx: m\ny:\n  - field: v\n    aggregate: count\n  - field: v\n    aggregate: sum\n  - field: v\n    aggregate: avg\n  - field: v\n    aggregate: min\n  - field: v\n    aggregate: max\n  - field: w\n    aggregate: count\n");
+        let d = draw(&s, &t);
+        assert_eq!(
+            d.rows[0].values,
+            [Some(0.0), None, None, None, None, Some(1.0)],
+            "count counts values of any type"
+        );
+        assert_eq!(d.rows[1].values, [Some(1.0); 6]);
+    }
+
+    #[test]
+    fn a_sort_by_a_field_puts_no_value_last_both_ways() {
+        let t = table(&["m", "v"], &[&["a", ""], &["b", "2"], &["c", "1"]]);
+        for (sort, want) in [("v", ["c", "b", "a"]), ("-v", ["b", "c", "a"])] {
+            let s = spec(&format!(
+                "type: bar\nx: m\ny:\n  - field: v\nsort: {sort}\n"
+            ));
+            let xs: Vec<String> = draw(&s, &t).rows.iter().map(|r| r.x.text()).collect();
+            assert_eq!(xs, want, "{sort}");
+        }
+    }
+
+    #[test]
+    fn columns_match_with_their_case() {
+        let t = table(&["Month", "v"], &[&["a", "1"]]);
+        let s = spec("type: bar\nx: month\ny:\n  - field: v\n");
+        assert_eq!(
+            check_columns(&s, &t)[0].to_string(),
+            "x: no column \"month\" in the source; columns: Month, v"
+        );
+    }
+
+    #[test]
+    fn a_column_without_values_has_no_wrong_type() {
+        let s = spec("type: scatter\nx: m\ny:\n  - field: v\n");
+        let none = table(&["m", "v"], &[]);
+        assert!(check_columns(&s, &none).is_empty());
+        assert!(draw(&s, &none).rows.is_empty());
+        let blank = table(&["m", "v"], &[&["1", ""]]);
+        assert!(check_columns(&s, &blank).is_empty());
+        let text = table(&["m", "v"], &[&["1", "n/a"]]);
+        assert_eq!(check_columns(&s, &text).len(), 1);
+    }
+
+    #[test]
     fn a_pie_draws_its_first_series() {
         let s = spec("type: pie\nx: region\ny:\n  - field: revenue\n    aggregate: sum\n  - field: cost\n    aggregate: sum\n");
         assert_eq!(draw(&s, &sales()).header(), ["region", "revenue"]);
@@ -485,7 +543,7 @@ mod tests {
             [
                 "x: a scatter needs a number or date column; \"region\" is text",
                 "y[0].field: no column \"cots\" in the source; columns: month, region, revenue, cost",
-                "y[1].field: \"region\" is text; a series needs a number column, or aggregate: count",
+                "y[1].field: \"region\" is text; a series needs a number column: use aggregate: count, or set columns: {region: number} to leave out the values that are not numbers",
                 "group: no column \"zone\" in the source; columns: month, region, revenue, cost",
                 "columns.revnue: no column \"revnue\" in the source; columns: month, region, revenue, cost",
             ]

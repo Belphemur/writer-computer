@@ -7,7 +7,7 @@ use super::*;
 use crate::cli::{execute, Env, Outcome, EXIT_FAIL, EXIT_OK, EXIT_USAGE};
 use crate::code_files::{with_policy_for_test, Policy};
 use crate::features::Manifest;
-use crate::index::Index;
+use crate::index::{Index, OpenParams};
 use crate::relocate::{apply, plan};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -89,9 +89,22 @@ impl Vault {
         Index::open_for_cli(self.vault.path(), Some(self.data.path())).unwrap()
     }
 
-    /// The vault's index as the app keeps it with `policy` in force (a feature switched off).
-    fn index_under(&self, policy: Policy) -> Index {
-        let index = self.index();
+    /// An index with `policy` in force: from its first scan, or (`switched`) after one with every
+    /// feature on.
+    fn index_under(&self, policy: Policy, switched: bool) -> Index {
+        let data = self.data.path().join("under-policy");
+        let _ = std::fs::remove_dir_all(&data);
+        let index = Index::open(OpenParams {
+            root: self.vault.path().to_path_buf(),
+            app_data_dir: data,
+            cancel: Default::default(),
+            on_change: None,
+        })
+        .unwrap();
+        if switched {
+            index.set_policy_for_test(Some(Policy::default()));
+            index.refresh_blocking().unwrap();
+        }
         index.set_policy_for_test(Some(policy));
         index.refresh_blocking().unwrap();
         index
@@ -151,6 +164,25 @@ fn the_help_and_the_messages_name_every_key_and_word_of_the_model() {
     assert!(doc.contains(&source::forms()), "{doc}");
     for s in source::SOURCES {
         assert!(cli::SPEC_HELP.contains(s.form), "{}", s.form);
+    }
+}
+
+/// The spec's section "The file" names every key the model reads, in its example or its list.
+#[test]
+fn the_spec_document_names_every_key_of_the_model() {
+    use chart_file::{KEYS, SERIES_KEYS};
+    let doc = include_str!("../../../../../SPECs/charts-spec.md");
+    let section = doc
+        .split("\n## ")
+        .find(|s| s.starts_with("The file\n"))
+        .unwrap();
+    for k in KEYS.iter().chain(SERIES_KEYS) {
+        assert!(
+            section.contains(&format!("`{}`", k.name))
+                || section.contains(&format!("`{}: ", k.name)),
+            "SPECs/charts-spec.md \"The file\" lacks {}",
+            k.name
+        );
     }
 }
 
@@ -262,12 +294,128 @@ fn create_reads_a_base_view_through_the_engine() {
 }
 
 #[test]
+fn a_base_gives_its_first_view_with_its_filter_sort_and_limit_and_property_ids_as_columns() {
+    let v = Vault::new();
+    v.write(
+        "Orders.base",
+        "filters:\n  and:\n    - file.inFolder(\"Projects\")\nformulas:\n  double: hours * 2\n  me: this.file.name\nviews:\n  - type: table\n    name: Top\n    groupBy:\n      property: status\n      direction: ASC\n    order:\n      - file.name\n      - note.hours\n      - formula.double\n      - formula.me\n    sort:\n      - property: note.hours\n        direction: DESC\n    limit: 2\n  - type: table\n    name: Other\n    order:\n      - file.name\n",
+    );
+    v.ok(&[
+        "chart:create",
+        "path=O",
+        &spec(r#"{"type":"bar","source":"[[Orders.base]]","x":"file.name","y":[{"field":"formula.double"}],"sort":"-formula.double"}"#),
+    ]);
+    let raw = v.json(&["chart:data", "path=O", "format=json", "raw"]);
+    assert_eq!(
+        raw["header"],
+        json!(["file.name", "hours", "formula.double", "formula.me"])
+    );
+    assert_eq!(raw["total"], 2, "the view's limit applies: {raw}");
+    for row in raw["rows"].as_array().unwrap() {
+        assert_eq!(row[3], "Orders.base", "`this` is the base");
+    }
+    let d = v.json(&["chart:data", "path=O", "format=json"]);
+    assert_eq!(d["rows"][0][1], 10);
+}
+
+#[test]
+fn a_base_view_that_matches_nothing_is_a_chart_without_data() {
+    let v = Vault::new();
+    v.write("None.base", &BASE.replace("Projects", "Nowhere"));
+    let out = v.ok(&[
+        "chart:create",
+        "path=N",
+        &spec(&OVER_BASE.replace("Projects.base", "None.base")),
+    ]);
+    assert_eq!(
+        out,
+        "Created N.chart: bar chart, 1 series, 0 points from [[None.base#Open]]\n"
+    );
+}
+
+#[test]
+fn a_formula_that_fails_is_a_warning_and_no_value() {
+    let v = Vault::new();
+    v.write(
+        "F.base",
+        "filters:\n  and:\n    - file.inFolder(\"Projects\")\nformulas:\n  bad: nope(1)\nviews:\n  - type: table\n    name: V\n    order:\n      - status\n      - formula.bad\n",
+    );
+    let out = v.ok(&[
+        "chart:create",
+        "path=F",
+        &spec(
+            r#"{"type":"bar","source":"[[F.base#V]]","x":"status","y":[{"field":"formula.bad"}]}"#,
+        ),
+        "check",
+    ]);
+    assert!(
+        out.contains("\nwarning: Projects/A.md, formula.bad: ") && out.contains("; left out\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_spec_is_read_from_a_vault_file() {
+    let v = Vault::new();
+    v.write("spec.json", OVER_TABLE);
+    v.ok(&["chart:create", "path=R", "spec=@spec.json"]);
+    assert!(v.read("R.chart").starts_with("type: line\n"));
+}
+
+/// The index holds a row for a base even when `bases` was off from the first scan, so the link finds
+/// it, wherever it is, by the rules every link follows.
+#[test]
+fn a_base_is_found_by_name_or_path_in_an_index_built_with_bases_off() {
+    let v = Vault::new();
+    v.write("Work/Deep.base", BASE);
+    let policy = off(&["bases"]);
+    with_policy_for_test(policy.clone(), || {
+        let index = std::sync::Arc::new(v.index_under(policy, false));
+        for base in ["Projects.base", "Work/Deep.base"] {
+            let kind: String = index
+                .read(|c| {
+                    Ok(
+                        c.query_row("SELECT kind FROM files WHERE path = ?1", [base], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .unwrap();
+            assert_eq!(kind, "", "{base} is listed as no kind: bases was off");
+        }
+        let clock = crate::bases::context::FixedClock::at_in(
+            "2026-12-21T10:00:00",
+            crate::local_time::Zone::Fixed(0),
+        );
+        let root = v.vault.path().canonicalize().unwrap();
+        let env = source::SourceEnv {
+            root: &root,
+            index: &index,
+            clock: &clock,
+            from: "Charts/X.chart",
+        };
+        for (link, path) in [
+            ("[[Projects.base#Open]]", "Projects.base"),
+            ("[[Deep.base#Open]]", "Work/Deep.base"),
+            ("[[Work/Deep.base]]", "Work/Deep.base"),
+        ] {
+            let r = source::resolve(&env, link, &[]).unwrap_or_else(|e| panic!("{link}: {e}"));
+            assert_eq!((r.path.as_str(), r.table.rows.len()), (path, 3), "{link}");
+        }
+        assert_eq!(
+            source::resolve(&env, "[[Gone.base]]", &[]).err().unwrap(),
+            "no base \"Gone.base\" in the vault"
+        );
+    });
+}
+
+#[test]
 fn a_base_view_is_read_with_the_bases_feature_off() {
     let v = Vault::new();
     v.ok(&["chart:create", "path=Charts/Hours", &spec(OVER_BASE)]);
     let policy = off(&["bases"]);
     with_policy_for_test(policy.clone(), || {
-        let index = std::sync::Arc::new(v.index_under(policy));
+        let index = std::sync::Arc::new(v.index_under(policy, false));
         let file = chart_file::ChartFile::parse(&v.read("Charts/Hours.chart")).unwrap();
         let clock = crate::bases::context::FixedClock::at_in(
             "2026-12-21T10:00:00",
@@ -335,6 +483,19 @@ fn update_changes_the_keys_given_and_null_removes_one() {
         v.read("R.chart"),
         "type: bar\nsource: \"[[Budget#^sales-q3]]\"\nx: month\ny:\n  - field: Revenue\ntitle: Revenue\n"
     );
+    // refused for its source too, and an update of nothing is a usage error
+    let before = v.read("R.chart");
+    let err = v.fail(&[
+        "chart:update",
+        "path=R",
+        &spec(r#"{"source":"[[Budget#^nope]]"}"#),
+    ]);
+    assert!(err.contains("No table `^nope` in Budget"), "{err}");
+    assert_eq!(
+        v.run(&["chart:update", "path=R", &spec("{}")]).code,
+        EXIT_USAGE
+    );
+    assert_eq!(v.read("R.chart"), before);
     let out = v.ok(&["chart:update", "path=R", &spec(r#"{"title":null}"#)]);
     assert!(out.starts_with("Updated title in R.chart"), "{out}");
     assert!(!v.read("R.chart").contains("title"));
@@ -375,11 +536,15 @@ fn read_prints_the_spec_and_with_json_its_path_and_source() {
 #[test]
 fn data_prints_the_drawn_table_the_source_rows_and_the_warnings() {
     let v = Vault::new();
-    v.ok(&[
+    let created = v.ok(&[
         "chart:create",
         "path=C",
         &spec(r#"{"type":"bar","source":"[[Budget#^sales-q3]]","x":"month","y":[{"field":"cost"}],"columns":{"cost":"number"}}"#),
     ]);
+    assert_eq!(
+        created,
+        "Created C.chart: bar chart, 1 series, 3 points from [[Budget#^sales-q3]]\nwarning: row 2, cost: \"n/a\" is not a number; left out\n"
+    );
     let out = v.ok(&["chart:data", "path=C"]);
     assert_eq!(
         out,
@@ -443,7 +608,7 @@ fn switched_off_every_command_says_so_and_writes_nothing() {
     .unwrap();
     for line in [
         &["chart:create", "path=Z", &spec(OVER_TABLE)][..],
-        &["chart:update", "path=R", &spec("{}")],
+        &["chart:update", "path=R", &spec(r#"{"title":"T"}"#)],
         &["chart:read", "path=R"],
         &["chart:data", "path=R"],
     ] {
@@ -473,10 +638,45 @@ fn a_chart_is_in_the_backlinks_of_its_note_and_its_base() {
     assert_eq!(sources("Projects.base"), ["B.chart"]);
 }
 
+/// A chart is not read as a note: a comment is no heading, a link in the title is no edge, a
+/// `tags` key is no tag.
+#[test]
+fn only_the_source_of_a_chart_is_a_link() {
+    let v = Vault::new();
+    v.write("Other.md", "x\n");
+    v.write(
+        "T.chart",
+        "# Heading\ntitle: see [[Other]] #tagged\ntags: [money]\nsource: \"[[Budget#^sales-q3]]\"\n",
+    );
+    let index = v.index();
+    assert!(index.backlinks("Other.md").unwrap().is_empty());
+    assert_eq!(index.backlinks("Budget.md").unwrap().len(), 1);
+    let tags = v.ok(&["tags"]);
+    assert!(
+        !tags.contains("money") && !tags.contains("tagged"),
+        "{tags}"
+    );
+}
+
+/// A hand-written chart (an unquoted source) follows a rename after an update rewrote it.
+#[test]
+fn a_chart_rewritten_from_an_unquoted_source_still_follows_a_rename() {
+    let v = Vault::new();
+    v.write(
+        "H.chart",
+        "type: bar\nsource: [[Budget#^sales-q3]]\nx: month\ny:\n  - field: Revenue\n",
+    );
+    v.ok(&["chart:update", "path=H", &spec(r#"{"title":"T"}"#)]);
+    rename(&v, Policy::default(), false, "Budget.md", "Plan.md");
+    assert!(v
+        .read("H.chart")
+        .contains("source: \"[[Plan#^sales-q3]]\"\n"));
+}
+
 /// Renames `from` to `to` in the vault through `relocate`, under `policy` (the index too).
-fn rename(v: &Vault, policy: Policy, from: &str, to: &str) {
+fn rename(v: &Vault, policy: Policy, switched: bool, from: &str, to: &str) {
     with_policy_for_test(policy.clone(), || {
-        let index = v.index_under(policy);
+        let index = v.index_under(policy, switched);
         let root = v.vault.path().canonicalize().unwrap();
         let p = plan(&root, &index, from, to, true).unwrap();
         apply(&p).unwrap();
@@ -492,32 +692,41 @@ fn off(ids: &[&str]) -> Policy {
 
 #[test]
 fn renaming_the_note_or_the_base_rewrites_the_source_with_the_feature_on_or_off() {
-    for features_off in [&[][..], &["charts"], &["bases"], &["charts", "bases"]] {
-        let v = Vault::new();
-        v.ok(&["chart:create", "path=Charts/T", &spec(OVER_TABLE)]);
-        v.ok(&["chart:create", "path=Charts/B", &spec(OVER_BASE)]);
-        let table_before = v.read("Charts/T.chart");
-        rename(&v, off(features_off), "Budget.md", "Money/Budget 2026.md");
-        rename(
-            &v,
-            off(features_off),
-            "Projects.base",
-            "Work/Projects list.base",
-        );
-        assert_eq!(
-            v.read("Charts/T.chart"),
-            table_before.replace("[[Budget#^sales-q3]]", "[[Budget 2026#^sales-q3]]"),
-            "off: {features_off:?}"
-        );
-        assert!(
-            v.read("Charts/B.chart")
-                .contains("source: \"[[Projects list.base#Open]]\""),
-            "off: {features_off:?}: {}",
-            v.read("Charts/B.chart")
-        );
-        // and the charts still draw
-        v.ok(&["chart:data", "path=Charts/T"]);
-        v.ok(&["chart:data", "path=Charts/B"]);
+    for switched in [false, true] {
+        for features_off in [&[][..], &["charts"], &["bases"], &["charts", "bases"]] {
+            let v = Vault::new();
+            v.ok(&["chart:create", "path=Charts/T", &spec(OVER_TABLE)]);
+            v.ok(&["chart:create", "path=Charts/B", &spec(OVER_BASE)]);
+            let table_before = v.read("Charts/T.chart");
+            rename(
+                &v,
+                off(features_off),
+                switched,
+                "Budget.md",
+                "Money/Budget 2026.md",
+            );
+            rename(
+                &v,
+                off(features_off),
+                switched,
+                "Projects.base",
+                "Work/Projects list.base",
+            );
+            assert_eq!(
+                v.read("Charts/T.chart"),
+                table_before.replace("[[Budget#^sales-q3]]", "[[Budget 2026#^sales-q3]]"),
+                "off: {features_off:?}"
+            );
+            assert!(
+                v.read("Charts/B.chart")
+                    .contains("source: \"[[Projects list.base#Open]]\""),
+                "off: {features_off:?}: {}",
+                v.read("Charts/B.chart")
+            );
+            // and the charts still draw
+            v.ok(&["chart:data", "path=Charts/T"]);
+            v.ok(&["chart:data", "path=Charts/B"]);
+        }
     }
 }
 
@@ -526,7 +735,7 @@ fn a_moved_chart_keeps_reading_its_source() {
     let v = Vault::new();
     v.ok(&["chart:create", "path=T", &spec(OVER_TABLE)]);
     let before = v.read("T.chart");
-    rename(&v, Policy::default(), "T.chart", "Deep/Down/T.chart");
+    rename(&v, Policy::default(), false, "T.chart", "Deep/Down/T.chart");
     assert_eq!(v.read("Deep/Down/T.chart"), before);
     let out = v.ok(&["chart:data", "path=Deep/Down/T"]);
     assert!(out.contains("3 points"), "{out}");

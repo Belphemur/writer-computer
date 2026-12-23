@@ -274,6 +274,11 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
 pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let c = existing(ctx, args)?;
     let patch = spec_object(args)?;
+    if patch.is_empty() {
+        return Err(CliError::Usage(
+            "spec= has no keys; give the keys to change (null removes one)".into(),
+        ));
+    }
     let mut file = load(&c)?;
     file.update(&patch);
     let v = validate(ctx, &c.rel, &file, Vec::new())?;

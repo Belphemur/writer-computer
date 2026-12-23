@@ -1,5 +1,5 @@
 //! Where a chart's data comes from (`SPECs/charts-spec.md` "Sources"): one registry,
-//! [`SOURCES`], each entry a kind of link, how its file is found and how its rows are read into a
+//! [`SOURCES`], each entry a kind of link and how the rows of the file it names are read into a
 //! [`RawTable`]. The chart code never knows which source it reads: every one goes through
 //! [`table::type_table`] to the one table model. A new source (a CSV file) is one entry here.
 //!
@@ -40,13 +40,13 @@ pub struct Pointer {
 pub struct SourceKind {
     /// What `chart:read` and `chart:data` call it.
     pub id: &'static str,
+    /// What a message calls the file it is read from.
+    pub noun: &'static str,
     /// What a message calls it, and the form of its link.
     pub label: &'static str,
     pub form: &'static str,
     /// Is the link one of this kind's?
     pub claims: fn(&Pointer) -> bool,
-    /// The vault-relative path of the file the link names.
-    pub locate: fn(&SourceEnv<'_>, &Pointer) -> Result<String, String>,
     /// The rows of that file the link names.
     pub read: fn(&SourceEnv<'_>, &Pointer, &str) -> Result<RawTable, String>,
 }
@@ -55,18 +55,18 @@ pub struct SourceKind {
 pub static SOURCES: &[SourceKind] = &[
     SourceKind {
         id: "base",
+        noun: "base",
         label: "a base's view",
         form: "[[x.base#View]]",
         claims: |p| p.target.to_lowercase().ends_with(".base"),
-        locate: locate_base,
         read: read_base,
     },
     SourceKind {
         id: "table",
+        noun: "note",
         label: "a note's table",
         form: "[[Note#^id]]",
         claims: |p| p.sub.as_deref().is_some_and(|s| s.starts_with('^')),
-        locate: locate_note,
         read: read_note_table,
     },
 ];
@@ -109,11 +109,17 @@ pub fn check_link(link: &str) -> Result<(), String> {
     })
 }
 
-/// The link's kind and the file it names.
+/// The link's kind and the file it names, resolved as any link is, from the chart's place. The index
+/// holds a row for every visible file whatever its kind, so a base is found with `bases` off too.
 pub fn locate(env: &SourceEnv<'_>, link: &str) -> Result<(&'static SourceKind, String), String> {
     let p = pointer(link)?;
     let kind = kind_of(&p).ok_or_else(|| check_link(link).unwrap_err())?;
-    Ok((kind, (kind.locate)(env, &p)?))
+    let path = env
+        .index
+        .resolve_link(env.from, &p.target)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no {} \"{}\" in the vault", kind.noun, p.target))?;
+    Ok((kind, path))
 }
 
 /// What a link resolves to: its kind, the file, and its rows in the table model.
@@ -139,35 +145,14 @@ pub fn resolve(
     })
 }
 
-fn locate_base(env: &SourceEnv<'_>, p: &Pointer) -> Result<String, String> {
-    if let Some(rel) = env
-        .index
-        .resolve_link(env.from, &p.target)
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(rel);
-    }
-    // a base the index cannot resolve (it holds no row for it) is read as a path from the vault's
-    // root
-    match crate::vault_ops::confine(env.root, &p.target) {
-        Ok(c) if c.abs.is_file() => Ok(c.rel),
-        _ => Err(format!("no base \"{}\" in the vault", p.target)),
-    }
-}
-
 fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, String> {
     let abs = crate::vault_ops::confine(env.root, path)
         .map_err(|e| e.to_string())?
         .abs;
     let text = crate::vault_ops::read_text(&abs).map_err(|e| format!("{path}: {e}"))?;
     let doc = Document::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-    // `this` is the base, when the index lists it (not while the bases feature is off)
-    let this = env
-        .index
-        .get_file(path)
-        .map_err(|e| e.to_string())?
-        .map(|_| path);
-    let result = run_base_view(env.index, &doc, p.sub.as_deref(), this, env.clock)
+    // `this` is the base
+    let result = run_base_view(env.index, &doc, p.sub.as_deref(), Some(path), env.clock)
         .map_err(|e| format!("{path}: {e}"))?;
     if let Some(e) = &result.error {
         let mut msg = format!("{path}: {}", e.message);
@@ -176,7 +161,7 @@ fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, S
         }
         return Err(msg);
     }
-    let mut warnings: Vec<String> = result
+    let warnings: Vec<String> = result
         .warnings
         .iter()
         .map(|w| format!("{path}: {w}"))
@@ -193,14 +178,7 @@ fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, S
             cells: row
                 .cells
                 .iter()
-                .zip(&columns)
-                .map(|(cell, col)| match &cell.value {
-                    Value::Error(e) => {
-                        warnings.push(format!("{}, {col}: {}; left out", row.path, e.message));
-                        RawCell::Empty
-                    }
-                    v => base_cell(v, &cell.display),
-                })
+                .map(|cell| base_cell(&cell.value, &cell.display))
                 .collect(),
         })
         .collect();
@@ -212,10 +190,11 @@ fn read_base(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, S
 }
 
 /// A value of the Bases engine as a cell: its type kept (a text property stays text); a list, a
-/// link or a file is its text.
+/// link or a file is its text; a failed formula is no value, with its message.
 fn base_cell(v: &Value, display: &str) -> RawCell {
     match v {
         Value::Null => RawCell::Empty,
+        Value::Error(e) => RawCell::Invalid(e.message.clone()),
         Value::Bool(b) => RawCell::Value(Datum::Bool(*b)),
         Value::Number(n) if n.is_finite() => RawCell::Value(Datum::Number(*n)),
         Value::Date(d) => RawCell::Value(Datum::Date {
@@ -226,13 +205,6 @@ fn base_cell(v: &Value, display: &str) -> RawCell {
         _ if display.trim().is_empty() => RawCell::Empty,
         _ => RawCell::Value(Datum::Text(display.to_string())),
     }
-}
-
-fn locate_note(env: &SourceEnv<'_>, p: &Pointer) -> Result<String, String> {
-    env.index
-        .resolve_link(env.from, &p.target)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no note \"{}\" in the vault", p.target))
 }
 
 fn read_note_table(env: &SourceEnv<'_>, p: &Pointer, path: &str) -> Result<RawTable, String> {
@@ -333,6 +305,7 @@ mod tests {
         };
         for (source, want) in [
             ("unit_price", "unit_price"),
+            ("_emphasis_", "_emphasis_"),
             ("**Revenue**", "Revenue"),
             ("`code`", "code"),
             ("[[my_note|Sales]]", "Sales"),

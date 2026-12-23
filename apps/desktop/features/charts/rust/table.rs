@@ -121,6 +121,8 @@ pub enum RawCell {
     Text(String),
     /// A value the source typed itself (the Bases engine).
     Value(Datum),
+    /// No value, and why (a formula of a base that failed): a warning like a misfit's.
+    Invalid(String),
 }
 
 /// One row as a source read it, with what a warning calls it (`row 3`, a note's path).
@@ -154,6 +156,11 @@ pub struct Table {
 }
 
 impl Table {
+    /// Does some row have a value in the column? One without any decided no type.
+    pub fn has_values(&self, column: usize) -> bool {
+        self.rows.iter().any(|r| r[column].is_some())
+    }
+
     /// The column named exactly `name`.
     pub fn column(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
@@ -203,17 +210,11 @@ pub fn type_table(raw: RawTable, overrides: &[(String, ColumnType)], zone: Zone)
                 .enumerate()
                 .map(|(i, (cell, col))| {
                     let value = convert(cell, col.ty, zone);
-                    if let Err(text) = &value {
+                    if let Err(why) = &value {
                         let (count, listed) = &mut misfits[i];
                         *count += 1;
                         if listed.len() < WARNINGS_PER_COLUMN {
-                            listed.push(format!(
-                                "{}, {}: {} is not a {}; left out",
-                                row.label,
-                                col.name,
-                                json!(text),
-                                col.ty.name()
-                            ));
+                            listed.push(format!("{}, {}: {why}; left out", row.label, col.name));
                         }
                     }
                     value.ok().flatten()
@@ -225,12 +226,9 @@ pub fn type_table(raw: RawTable, overrides: &[(String, ColumnType)], zone: Zone)
         let shown = listed.len();
         warnings.extend(listed);
         if count > shown {
-            warnings.push(format!(
-                "{}: {} more values are not a {}; left out",
-                col.name,
-                count - shown,
-                col.ty.name()
-            ));
+            let more = count - shown;
+            let values = if more == 1 { "value" } else { "values" };
+            warnings.push(format!("{}: {more} more {values} left out", col.name));
         }
     }
     Table {
@@ -275,7 +273,7 @@ fn infer<'a>(cells: impl Iterator<Item = &'a RawCell>, zone: Zone) -> ColumnType
     let mut seen: Option<ColumnType> = None;
     for cell in cells {
         let ty = match cell {
-            RawCell::Empty => continue,
+            RawCell::Empty | RawCell::Invalid(_) => continue,
             RawCell::Value(d) => d.kind(),
             RawCell::Text(s) => text_type(s, zone),
         };
@@ -300,10 +298,11 @@ fn text_type(s: &str, zone: Zone) -> ColumnType {
     }
 }
 
-/// A cell as a value of `ty`: `Ok(None)` for no value, `Err(text)` when it does not fit.
+/// A cell as a value of `ty`: `Ok(None)` for no value, `Err(why)` when it does not fit.
 fn convert(cell: &RawCell, ty: ColumnType, zone: Zone) -> Result<Option<Datum>, String> {
     let text = match cell {
         RawCell::Empty => return Ok(None),
+        RawCell::Invalid(why) => return Err(why.clone()),
         RawCell::Value(d) if d.kind() == ty => return Ok(Some(d.clone())),
         RawCell::Value(d) => d.text(),
         RawCell::Text(s) => s.clone(),
@@ -316,7 +315,9 @@ fn convert(cell: &RawCell, ty: ColumnType, zone: Zone) -> Result<Option<Datum>, 
         }
         ColumnType::Boolean => parse_bool(&text).map(Datum::Bool),
     };
-    parsed.map(Some).ok_or(text)
+    parsed
+        .map(Some)
+        .ok_or_else(|| format!("{} is not a {}", json!(text), ty.name()))
 }
 
 /// Signs a number may lead or trail with (`$12`, `12 €`).
@@ -517,10 +518,32 @@ mod tests {
         let rows: Vec<&[&str]> = rows.iter().map(|r| r.as_slice()).collect();
         let t = type_table(raw(&["v"], &rows), &[("v".into(), ColumnType::Number)], UTC);
         assert_eq!(t.warnings.len(), WARNINGS_PER_COLUMN + 1);
-        assert_eq!(
-            t.warnings.last().unwrap(),
-            "v: 4 more values are not a number; left out"
+        assert_eq!(t.warnings.last().unwrap(), "v: 4 more values left out");
+    }
+
+    #[test]
+    fn a_value_its_source_could_not_give_is_a_capped_warning_and_decides_no_type() {
+        let t = type_table(
+            RawTable {
+                columns: vec!["f".into()],
+                rows: (0..7)
+                    .map(|i| RawRow {
+                        label: format!("N{i}.md"),
+                        cells: vec![match i {
+                            0 => RawCell::Value(Datum::Number(1.0)),
+                            _ => RawCell::Invalid("division by zero".into()),
+                        }],
+                    })
+                    .collect(),
+                warnings: vec![],
+            },
+            &[],
+            UTC,
         );
+        assert_eq!(t.columns[0].ty, ColumnType::Number);
+        assert_eq!(t.warnings.len(), WARNINGS_PER_COLUMN + 1);
+        assert_eq!(t.warnings[0], "N1.md, f: division by zero; left out");
+        assert_eq!(t.warnings[5], "f: 1 more value left out");
     }
 
     #[test]
