@@ -140,6 +140,7 @@ fn a_send_and_turn_finished_coalesce_into_one_write_with_the_writes_mark() {
         Duration::from_secs(30),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Hello."));
@@ -168,6 +169,7 @@ fn a_burst_of_streaming_deltas_saves_nothing() {
         Duration::from_millis(10),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Hello."));
@@ -263,6 +265,7 @@ fn a_change_during_an_in_flight_write_schedules_exactly_one_follow_up() {
         Duration::from_millis(10),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Hello."));
@@ -323,6 +326,7 @@ fn session_started_replaces_the_handoff_comment_and_writes_the_session_id() {
         Duration::from_secs(30),
         writes,
         Arc::new(|| T0),
+        Some("dev-b".into()),
     );
     writer.open(
         ID,
@@ -362,6 +366,7 @@ fn a_stale_writer_expectation_refuses_and_leaves_the_note_untouched() {
         Duration::from_secs(30),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     // the note on disk is owned by dev-b at epoch 2, the writer thinks it is dev-a/1
     chat_store::save(&root, ID, &fixture("basic.md"), None).unwrap();
@@ -417,6 +422,7 @@ fn close_flushes_and_drops_the_slot() {
         Duration::from_secs(30),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Hello."));
@@ -435,6 +441,7 @@ fn reopening_a_dirty_slot_flushes_the_pending_write_first() {
         Duration::from_secs(30),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Old message."));
@@ -457,6 +464,7 @@ fn flush_and_shutdown_return_when_the_worker_failed_to_start() {
         Duration::from_secs(30),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Never written."));
@@ -516,6 +524,7 @@ fn open_refuses_new_sends_while_replacing_and_flushes_every_accepted_one() {
         Duration::from_millis(1),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     ));
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     assert!(writer.send(ID, &msg("m-u1", "Accepted before replace.")));
@@ -561,6 +570,7 @@ fn close_refuses_new_sends_while_closing_and_flushes_every_accepted_one() {
         Duration::from_millis(1),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     ));
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     assert!(writer.send(ID, &msg("m-u1", "Accepted before close.")));
@@ -596,6 +606,7 @@ fn after_shutdown_updates_are_refused_and_close_flush_are_harmless_no_ops() {
         Duration::from_secs(30),
         writes,
         Arc::new(|| T0),
+        Some("dev-a".into()),
     );
     assert!(writer.open(ID, "main", chat_facts(true), fresh_state(), None, None));
     assert!(writer.send(ID, &msg("m-u1", "Saved.")));
@@ -626,4 +637,48 @@ fn after_shutdown_updates_are_refused_and_close_flush_are_harmless_no_ops() {
     assert!(!md.contains("Dropped.") && !md.contains("Late."));
     // the refused open did not replace the slot's state
     assert_eq!(writer.note(ID).unwrap(), before);
+}
+
+#[test]
+fn a_writer_identity_for_another_device_refuses_and_drops_the_slot() {
+    let (_d, root) = vault();
+    chat_store::save(&root, ID, &fixture("basic.md"), None).unwrap();
+    chat_store::claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let before = chat_store::load(&root, ID).unwrap().1;
+    let state = chat_fold::parse_note(&before).unwrap();
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-b".into()),
+    );
+    writer.open(
+        ID,
+        "main",
+        chat_facts(false),
+        state,
+        Some("dev-a".into()),
+        Some(1),
+    );
+    writer.send(ID, &msg("m-u1", "Foreign write."));
+    writer.flush_all();
+    assert_eq!(
+        chat_store::load(&root, ID).unwrap().1,
+        before,
+        "the foreign-owned note is untouched"
+    );
+    assert!(
+        matches!(
+            writer.last_error(ID),
+            Some(chat_store::ChatStoreError::OwnershipChanged { .. })
+        ),
+        "the writer surfaces OwnershipChanged"
+    );
+    assert!(writer.note(ID).is_none(), "the refused slot is dropped");
+    assert!(
+        rec.paths.lock().unwrap().is_empty(),
+        "nothing was marked written"
+    );
 }

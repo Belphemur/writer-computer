@@ -299,6 +299,19 @@ pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
     }
 }
 
+/// Refuse a host writer whose device does not own the note on disk (`owner_allows`): a missing
+/// note is allowed (a new chat starts from the unowned expectation path); a malformed or half-owned
+/// note and a foreign-owned note are refused with `OwnershipChanged`.
+pub fn check_device_owner(root: &Path, chat_id: &str, device: Option<&str>) -> Result<()> {
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(());
+    };
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    owner_allows(&meta, device)
+}
+
 impl ChatMeta {
     /// Who chose the title: the user (a rename always wins), an automatic title, or nobody yet
     /// (the first message cut to 60 characters). Derived from the two flags so a note written
@@ -1405,8 +1418,13 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
             if !name.to_str().is_some_and(|n| n.ends_with(&suffix)) {
                 continue;
             }
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let path = entry.path();
-            let path = confine_chat_abs(root, &path)?;
+            let Ok(path) = confine_chat_abs(root, &path) else {
+                continue;
+            };
             if let Ok(Some(meta)) = read_meta(&path) {
                 if meta.chat_id.eq_ignore_ascii_case(chat_id) {
                     remember(root, chat_id, &path);

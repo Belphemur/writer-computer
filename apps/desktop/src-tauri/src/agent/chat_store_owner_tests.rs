@@ -1086,23 +1086,10 @@ fn a_symlinked_chat_note_is_refused_and_the_outside_target_is_untouched() {
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
 
-    let adopt_md = patch::set_property(
-        &patch::set_property(&before, K_OWNER, &json!("dev-b"), None).unwrap(),
-        K_OWNER_EPOCH,
-        &json!(2),
-        None,
-    )
-    .unwrap();
-    assert!(
-        adopt_owned_handoff(&root, ID, "dev-b", &adopt_md, 2, &Quiet).is_err(),
-        "adopt_owned_handoff refuses a symlinked leaf"
-    );
-    assert_eq!(std::fs::read_to_string(&outside).unwrap(), before);
-
     std::fs::write(&outside, &base).unwrap();
     assert!(
         claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).is_err(),
-        "claim_if_unowned refuses a symlinked leaf"
+        "claim_if_unowned skips the symlink and finds no note"
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), base);
     assert!(meta_from_text(&std::fs::read_to_string(&outside).unwrap())
@@ -1110,6 +1097,26 @@ fn a_symlinked_chat_note_is_refused_and_the_outside_target_is_untouched() {
         .unwrap()
         .owner
         .is_none());
+
+    // adopt skips the symlinked candidate (no note found) and creates the real note in the vault,
+    // never writing through the link
+    let adopt_md = patch::set_property(
+        &patch::set_property(&base, K_OWNER, &json!("dev-b"), None).unwrap(),
+        K_OWNER_EPOCH,
+        &json!(2),
+        None,
+    )
+    .unwrap();
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &adopt_md, 2, &Quiet)
+        .expect("adopt creates a real note instead of writing through the symlink");
+    assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), base);
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let real = find(&root, ID).unwrap().unwrap();
+    assert_ne!(real, link);
 }
 
 #[test]
@@ -1325,7 +1332,9 @@ fn symlinks_inside_the_vault_are_refused_too() {
     std::fs::write(&target, &target_text).unwrap();
     let leaf = root3.join(format!("Projects/Demo/.chats/x-{}.md", id8(ID)));
     symlink(&target, &leaf).unwrap();
-    assert!(find(&root3, ID).is_err());
+    // a symlinked candidate is skipped, never aborted on: nothing is found and nothing is written
+    // through the link
+    assert!(find(&root3, ID).unwrap().is_none());
     assert!(save_with(
         &root3,
         ID,
@@ -1334,8 +1343,26 @@ fn symlinks_inside_the_vault_are_refused_too() {
         &ExpectedWriter::none(),
         &Quiet,
     )
-    .is_err());
+    .is_ok());
+    assert!(std::fs::symlink_metadata(&leaf)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), target_text);
+
+    // a symlinked candidate earlier in walk order does not stop `find` reaching the real note
+    let (_d4, root4) = vault();
+    std::fs::create_dir_all(root4.join(".writer/chats")).unwrap();
+    std::fs::create_dir_all(root4.join("Projects/Demo/.chats")).unwrap();
+    let decoy = root4.join("Decoy.md");
+    std::fs::write(&decoy, "not a chat\n").unwrap();
+    let bad = root4.join(format!(".writer/chats/x-{}.md", id8(ID)));
+    symlink(&decoy, &bad).unwrap();
+    let real = root4.join(format!("Projects/Demo/.chats/real-{}.md", id8(ID)));
+    std::fs::write(&real, fixture("basic.md")).unwrap();
+    let found = find(&root4, ID).unwrap().expect("the real note is found");
+    assert_eq!(found, real);
+    assert_eq!(load(&root4, ID).unwrap().0.chat_id, ID);
 }
 
 #[test]

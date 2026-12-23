@@ -1068,14 +1068,23 @@ pub(crate) fn relocate_in(
     index: Option<&crate::index::Index>,
     old_path: &str,
     new_path: &str,
+    device: Option<&str>,
 ) -> Result<RelocateResult, AppError> {
     relocate_in_filtered(
         root,
         index,
         old_path,
         new_path,
-        crate::relocate::LinkEdits::All,
+        crate::relocate::LinkEdits::All(device),
     )
+}
+
+/// This device's id read from the app data folder (never created here).
+fn local_device_id<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| crate::device::existing_id(&dir))
 }
 
 /// [`relocate_in`] with the link pass admitting `edits`: a chat rename skips chat-note referrers
@@ -1086,7 +1095,7 @@ pub(crate) fn relocate_in_filtered(
     index: Option<&crate::index::Index>,
     old_path: &str,
     new_path: &str,
-    edits: crate::relocate::LinkEdits,
+    edits: crate::relocate::LinkEdits<'_>,
 ) -> Result<RelocateResult, AppError> {
     let scope = crate::relocate::MoveScope::Authorized;
     let moved = crate::relocate::move_path_filtered(root, index, scope, old_path, new_path, edits)
@@ -1112,7 +1121,8 @@ pub async fn relocate_entry(
     let state = authorized_state(&app, &webview, &[&old_path, &new_path])?;
     blocking(move || {
         let index = crate::commands::index::window_index(&app, &webview).map(|(_, i)| i);
-        relocate_window(&state, index, &old_path, &new_path)
+        let device = local_device_id(&app);
+        relocate_window(&state, index, &old_path, &new_path, device.as_deref())
     })
     .await
 }
@@ -1125,6 +1135,7 @@ pub(crate) fn relocate_window(
     index: Result<Arc<crate::index::Index>, AppError>,
     old_path: &str,
     new_path: &str,
+    device: Option<&str>,
 ) -> Result<RelocateResult, AppError> {
     let index = index.ok();
     let root = match &index {
@@ -1135,7 +1146,7 @@ pub(crate) fn relocate_window(
             .clone()
             .ok_or(AppError::NoWorkspace)?,
     };
-    relocate_in(&root, index.as_deref(), old_path, new_path)
+    relocate_in(&root, index.as_deref(), old_path, new_path, device)
 }
 
 /// What [`retitle_note`] did (or, for a dry run, would do).
@@ -2340,6 +2351,7 @@ mod tests {
             None,
             &old_path.to_string_lossy(),
             &new_path.to_string_lossy(),
+            None,
         )
         .unwrap();
 
@@ -2362,10 +2374,11 @@ mod tests {
             None,
             &p(".obsidian/plugins/x/data.tmp"),
             &p(".obsidian/plugins/x/data.json"),
+            None,
         )
         .unwrap();
         assert!(root.join(".obsidian/plugins/x/data.json").is_file());
-        relocate_in(&root, None, &p("a#b.png"), &p("c#d.png")).unwrap();
+        relocate_in(&root, None, &p("a#b.png"), &p("c#d.png"), None).unwrap();
         assert!(root.join("c#d.png").is_file() && !root.join("a#b.png").exists());
     }
 
@@ -2381,6 +2394,7 @@ mod tests {
             Err(AppError::NoWorkspace),
             &root.join("a.md").to_string_lossy(),
             &root.join("b.md").to_string_lossy(),
+            None,
         );
         assert!(matches!(none, Err(AppError::NoWorkspace)));
         *state.workspace_root.write() = Some(root.clone());
@@ -2389,6 +2403,7 @@ mod tests {
             Err(AppError::Io("the index failed".into())),
             &root.join("a.md").to_string_lossy(),
             &root.join("b.md").to_string_lossy(),
+            None,
         )
         .unwrap();
         assert!(!r.links_updated);
@@ -2403,6 +2418,7 @@ mod tests {
             None,
             &dir.path().join("old.md").to_string_lossy(),
             &dir.path().join("new.md").to_string_lossy(),
+            None,
         );
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
     }
@@ -2420,6 +2436,7 @@ mod tests {
             None,
             &old_path.to_string_lossy(),
             &new_path.to_string_lossy(),
+            None,
         );
         assert!(matches!(result.unwrap_err(), AppError::AlreadyExists(_)));
     }

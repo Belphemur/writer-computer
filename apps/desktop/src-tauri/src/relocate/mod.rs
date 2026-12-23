@@ -136,11 +136,13 @@ pub enum MoveScope {
 
 /// Which referrers the link pass may edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkEdits {
-    /// Every referrer with a link to what moves.
-    All,
-    /// Skip chat notes: the chat store's ownership-aware child relink owns their links (a chat
-    /// rename must not rewrite another device's note). Non-chat referrers are still edited.
+pub enum LinkEdits<'a> {
+    /// Every non-chat referrer with a link to what moves. A chat-note referrer is edited only when
+    /// the acting `device` owns it (or it is a legacy/unowned note): `None` cannot prove ownership
+    /// of an owned chat note, so a foreign device's note is never rewritten.
+    All(Option<&'a str>),
+    /// Skip chat notes entirely: the chat store's ownership-aware child relink owns their links
+    /// (a chat rename must not rewrite another device's note). Non-chat referrers are still edited.
     ExceptChatNotes,
 }
 
@@ -166,7 +168,28 @@ pub fn plan(
         to,
         update_links,
         MoveScope::Strict,
-        LinkEdits::All,
+        LinkEdits::All(None),
+    )
+}
+
+/// [`plan`] with the acting device identity: a chat-note referrer is edited only when that device
+/// owns it (or it is legacy/unowned). `writer move` uses this.
+pub fn plan_for_device(
+    root: &Path,
+    index: &Index,
+    from: &str,
+    to: &str,
+    update_links: bool,
+    device: Option<&str>,
+) -> Result<Plan, VaultOpError> {
+    plan_with(
+        root,
+        Some(index),
+        from,
+        to,
+        update_links,
+        MoveScope::Strict,
+        LinkEdits::All(device),
     )
 }
 
@@ -177,7 +200,7 @@ fn plan_with(
     to: &str,
     update_links: bool,
     scope: MoveScope,
-    edits: LinkEdits,
+    edits: LinkEdits<'_>,
 ) -> Result<Plan, VaultOpError> {
     let confine_any = |p: &str| match scope {
         MoveScope::Strict => vault_ops::confine(root, p),
@@ -304,7 +327,8 @@ fn plan_with(
     sources.extend(named_referrers(root, &cached, &unlisted, &plan.moved));
     let moves = plan.moved.clone();
     for s in sources {
-        if edits == LinkEdits::ExceptChatNotes && crate::agent::chat_store::is_chat_note_path(&s) {
+        let is_chat = crate::agent::chat_store::is_chat_note_path(&s);
+        if is_chat && matches!(edits, LinkEdits::ExceptChatNotes) {
             continue;
         }
         let Some((_, links)) = kinds::link_kind_of(&s) else {
@@ -318,6 +342,20 @@ fn plan_with(
                 continue;
             }
         };
+        if is_chat {
+            // ownership-aware: a chat note is rewritten only when the caller's device owns it
+            // (or it is legacy/unowned); a foreign or malformed note is left untouched
+            let device = match edits {
+                LinkEdits::All(device) => device,
+                LinkEdits::ExceptChatNotes => None,
+            };
+            let Ok(Some(meta)) = crate::agent::chat_store::meta_from_text(&text) else {
+                continue;
+            };
+            if crate::agent::chat_store::owner_allows(&meta, device).is_err() {
+                continue;
+            }
+        }
         let s_after = moves.get(&s).map_or(s.as_str(), String::as_str);
         let rewritten = (links.rewrite)(&LinkSource {
             text: &text,
@@ -697,7 +735,7 @@ pub fn move_path(
     from: &str,
     to: &str,
 ) -> Result<Moved, VaultOpError> {
-    move_path_filtered(root, index, scope, from, to, LinkEdits::All)
+    move_path_filtered(root, index, scope, from, to, LinkEdits::All(None))
 }
 
 /// [`move_path`] with the link pass admitting `edits` (the chat rename skips chat-note
@@ -708,7 +746,7 @@ pub fn move_path_filtered(
     scope: MoveScope,
     from: &str,
     to: &str,
-    edits: LinkEdits,
+    edits: LinkEdits<'_>,
 ) -> Result<Moved, VaultOpError> {
     let root = prepare(root, from)?;
     let ready = index.filter(|i| i.is_ready());

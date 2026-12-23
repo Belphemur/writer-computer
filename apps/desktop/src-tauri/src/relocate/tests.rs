@@ -75,12 +75,25 @@ fn move_path_filtered_except_chat_notes_skips_chat_referrers_and_edits_notes() {
         ("Home.md", "[[Old]]\n"),
         (
             ".writer/chats/2026-01-01-parent.md",
-            "---\ntitle: Parent\n---\n\n[[Old]]\n",
+            "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\n---\n\n[[Old]]\n",
+        ),
+        (
+            ".writer/chats/2026-01-01-foreign.md",
+            "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Old]]\n",
         ),
     ]);
-    // non-chat callers still rewrite chat-note referrers
+    // non-chat callers still rewrite a legacy/unowned chat-note referrer, but never a foreign-owned
+    // chat note (the default link policy is ownership-aware)
     let full = plan(&root, &index, "Old.md", "New.md", true).unwrap();
     assert_eq!(full.edits.len(), 2);
+    assert!(full
+        .edits
+        .iter()
+        .any(|e| e.rel == ".writer/chats/2026-01-01-parent.md"));
+    assert!(!full
+        .edits
+        .iter()
+        .any(|e| e.rel == ".writer/chats/2026-01-01-foreign.md"));
     let moved = move_path_filtered(
         &root,
         Some(&index),
@@ -98,8 +111,13 @@ fn move_path_filtered_except_chat_notes_skips_chat_referrers_and_edits_notes() {
     );
     assert_eq!(
         fs::read_to_string(root.join(".writer/chats/2026-01-01-parent.md")).unwrap(),
-        "---\ntitle: Parent\n---\n\n[[Old]]\n",
+        "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\n---\n\n[[Old]]\n",
         "the chat-note referrer is skipped"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".writer/chats/2026-01-01-foreign.md")).unwrap(),
+        "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Old]]\n",
+        "the foreign-owned chat note is never rewritten"
     );
 }
 

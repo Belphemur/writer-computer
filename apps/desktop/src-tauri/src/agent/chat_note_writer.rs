@@ -45,6 +45,9 @@ struct Slot {
 
 struct Inner {
     slots: HashMap<String, Slot>,
+    /// `OwnershipChanged` refusals of slots dropped for a foreign device: readable through
+    /// [`ChatNoteWriter::last_error`] after the slot is gone.
+    errors: HashMap<String, ChatStoreError>,
     stop: bool,
     worker_done: bool,
 }
@@ -54,6 +57,8 @@ struct Shared {
     delay: Duration,
     clock: Clock,
     writes_for: WritesFor,
+    /// This process's device id (spec 3.1): a write to a note owned by another device refuses.
+    device: Option<String>,
     inner: Mutex<Inner>,
     cv: Condvar,
 }
@@ -71,14 +76,32 @@ pub struct ChatNoteWriter {
 }
 
 impl ChatNoteWriter {
-    /// Create the writer (and its one worker thread) for a vault root.
-    pub fn new(root: PathBuf, delay: Duration, writes_for: WritesFor) -> Self {
-        Self::with_clock(root, delay, writes_for, Arc::new(chat_store::now_ms))
+    /// Create the writer (and its one worker thread) for a vault root, as `device` (spec 3.1):
+    /// a write to a note owned by another device refuses instead of writing into it.
+    pub fn new(
+        root: PathBuf,
+        delay: Duration,
+        writes_for: WritesFor,
+        device: Option<String>,
+    ) -> Self {
+        Self::with_clock(
+            root,
+            delay,
+            writes_for,
+            Arc::new(chat_store::now_ms),
+            device,
+        )
     }
 
     /// [`Self::new`] with an injected clock (tests).
-    pub fn with_clock(root: PathBuf, delay: Duration, writes_for: WritesFor, clock: Clock) -> Self {
-        Self::with_spawner(Spawner::detached(), root, delay, writes_for, clock)
+    pub fn with_clock(
+        root: PathBuf,
+        delay: Duration,
+        writes_for: WritesFor,
+        clock: Clock,
+        device: Option<String>,
+    ) -> Self {
+        Self::with_spawner(Spawner::detached(), root, delay, writes_for, clock, device)
     }
 
     /// [`Self::with_clock`] on a feature scope's spawner (the host's scope owns the worker thread).
@@ -88,14 +111,17 @@ impl ChatNoteWriter {
         delay: Duration,
         writes_for: WritesFor,
         clock: Clock,
+        device: Option<String>,
     ) -> Self {
         let shared = Arc::new(Shared {
             root,
             delay,
             clock,
             writes_for,
+            device,
             inner: Mutex::new(Inner {
                 slots: HashMap::new(),
+                errors: HashMap::new(),
                 stop: false,
                 worker_done: false,
             }),
@@ -143,6 +169,7 @@ impl ChatNoteWriter {
         if g.stop || g.worker_done {
             return false;
         }
+        g.errors.remove(chat_id);
         g.slots.insert(
             chat_id.to_string(),
             Slot {
@@ -190,11 +217,11 @@ impl ChatNoteWriter {
 
     /// The last failed save of a chat, when it has one not yet superseded by a successful write.
     pub fn last_error(&self, chat_id: &str) -> Option<ChatStoreError> {
-        self.shared
-            .lock()
-            .slots
+        let g = self.shared.lock();
+        g.slots
             .get(chat_id)
             .and_then(|s| s.last_error.clone())
+            .or_else(|| g.errors.get(chat_id).cloned())
     }
 
     /// Set the chosen model (the composer's choice) for a chat's next writes.
@@ -457,21 +484,37 @@ fn worker(shared: Arc<Shared>) {
         if let Some(job) = job {
             let writes = (shared.writes_for)(&job.label);
             let marks: &dyn Writes = writes.as_ref();
-            let result = chat_store::save_with(
+            let result = match chat_store::check_device_owner(
                 &shared.root,
                 &job.chat_id,
-                &job.markdown,
-                Some(job.title_hint.as_str()),
-                &job.expected,
-                marks,
-            );
+                shared.device.as_deref(),
+            ) {
+                Ok(()) => chat_store::save_with(
+                    &shared.root,
+                    &job.chat_id,
+                    &job.markdown,
+                    Some(job.title_hint.as_str()),
+                    &job.expected,
+                    marks,
+                ),
+                Err(e) => Err(e),
+            };
             if result.is_err() {
                 log::warn!(target: "agent", "agent: chat note write failed");
             }
             let mut g = shared.lock();
+            let refused = matches!(&result, Err(ChatStoreError::OwnershipChanged { .. }));
+            let err = result.err();
             if let Some(slot) = g.slots.get_mut(&job.chat_id) {
                 slot.writing = false;
-                slot.last_error = result.err();
+                slot.last_error = err.clone();
+            }
+            if refused {
+                // the note belongs to another device: drop the slot so nothing more lands in it
+                g.slots.remove(&job.chat_id);
+                if let Some(e) = err {
+                    g.errors.insert(job.chat_id.clone(), e);
+                }
             }
             shared.cv.notify_all();
         }

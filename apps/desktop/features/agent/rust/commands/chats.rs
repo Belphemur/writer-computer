@@ -1770,6 +1770,7 @@ mod tests {
             Some(&index),
             again.to_str().unwrap(),
             to.to_str().unwrap(),
+            None,
         )
         .unwrap();
         assert!(!r.links_updated);

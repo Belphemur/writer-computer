@@ -442,6 +442,47 @@ fn rename_and_move_update_links_everywhere() {
 }
 
 #[test]
+fn move_of_a_chat_note_relinks_only_a_child_owned_by_this_device() {
+    let t = T::new();
+    // this process's device id (what `writer move` reads from the app data dir)
+    fs::write(t.data.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    let old_stem = "2026-01-01-0900-old-parent-11111111";
+    let new_stem = "2026-01-01-0900-new-parent-11111111";
+    let parent = format!(".writer/chats/{old_stem}.md");
+    t.write(
+        &parent,
+        "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-title: Parent\n---\n\nParent body.\n",
+    );
+    let foreign_path = ".writer/chats/2026-01-02-0900-foreign-child-22222222.md";
+    let foreign = format!(
+        "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-title: Foreign\nwriter-chat-parent: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\nbranched-from: \"[[{old_stem}]]\"\n---\n\nForeign child.\n"
+    );
+    t.write(foreign_path, &foreign);
+    let own_path = ".writer/chats/2026-01-03-0900-own-child-33333333.md";
+    let own = format!(
+        "---\nwriter-chat-id: 33333333-3333-4333-8333-333333333333\nwriter-chat-title: Own\nwriter-chat-parent: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\nbranched-from: \"[[{old_stem}]]\"\n---\n\nOwn child.\n"
+    );
+    t.write(own_path, &own);
+    t.ok(&[
+        "move",
+        &format!("path={parent}"),
+        &format!("to=.writer/chats/{new_stem}.md"),
+    ]);
+    assert!(t.exists(&format!(".writer/chats/{new_stem}.md")));
+    assert_eq!(
+        t.read(foreign_path),
+        foreign,
+        "the foreign-owned child is untouched"
+    );
+    assert!(
+        t.read(own_path)
+            .contains(&format!("branched-from: \"[[{new_stem}]]\"")),
+        "this device's own child is relinked: {}",
+        t.read(own_path)
+    );
+}
+
+#[test]
 fn delete_permanent_and_missing() {
     let t = T::new();
     assert_eq!(
