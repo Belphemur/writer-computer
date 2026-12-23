@@ -1,6 +1,6 @@
 # Server mode: a chat gateway over Matrix
 
-Status: **parked** (2026-12-03). Not planned, no ADR.
+Status: **moved forward** (2026-12-22) to [SPECs/server-mode-spec.md](../../SPECs/server-mode-spec.md) and [ADR 2026-12-22](../decisions/2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md) (the original 2026-12-03 idea text below is kept as history). The spec changed these parts: self-hosted Docker only (hosted cloud is parked in [cloud-mode.md](cloud-mode.md)); setup and agent logins are driven from the desktop over a live TLS control channel; a chat has one owning device with an explicit handoff summary; `/new` runs in one control room and creates a room per chat; the gateway is the built-in feature `gateway` with an internal transport seam rather than a public provider point yet; archiving maps a chat archive to a bot line and leaving the room.
 
 The maintainer, 2026-12-03: first "a server mode with web ui that could be used on mobile directly and rely on git sync", then, after weighing a Telegram bot and end-to-end options: Matrix, a slim version, with an allowlist, and the agent chosen and switchable from the chat.
 
