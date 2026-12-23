@@ -1515,7 +1515,7 @@ pub fn build_note(
 }
 
 fn comment_json(value: &str) -> String {
-    value.replace('<', "\\u003c").replace('>', "\\u003e")
+    chat_store::comment_json(value)
 }
 
 fn json_str(s: &str) -> String {

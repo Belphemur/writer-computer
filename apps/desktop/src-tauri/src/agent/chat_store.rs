@@ -350,8 +350,7 @@ impl HandoffComment {
         let mut c = self.clone();
         c = c.sanitized();
         let json = serde_json::to_string(&c).unwrap_or_default();
-        let escaped = json.replace('<', "\\u003c").replace('>', "\\u003e");
-        format!("<!-- writer:handoff {escaped} -->")
+        format!("<!-- writer:handoff {} -->", comment_json(&json))
     }
 
     /// Cap the display name: an oversized name is omitted (the seed falls back to the device id).
@@ -365,6 +364,12 @@ impl HandoffComment {
         }
         self
     }
+}
+
+/// JSON that is safe inside an HTML comment: `<` and `>` become unicode escapes. One owner for
+/// both note folds (`chat_fold::comment_json` delegates here).
+pub fn comment_json(json: &str) -> String {
+    json.replace('<', "\\u003c").replace('>', "\\u003e")
 }
 
 fn parse_handoff_comment(line: &str) -> Option<HandoffComment> {
@@ -437,14 +442,19 @@ fn trim_blank_edges<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
 /// `writer:msg` comment still yields its messages (synthetic id and the header time).
 pub fn parse_body(body: &str) -> ParsedBody {
     let body = body.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = body.split('\n').collect();
-    // The handoff comment is the trailing non-empty line of the body; it is never message text.
+    let raw_lines: Vec<&str> = body.split('\n').collect();
+    // a handoff comment line anywhere in the body is never message text; the last valid one wins
     let mut handoff = None;
-    if let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) {
-        if let Some(comment) = parse_handoff_comment(lines[last].trim()) {
-            handoff = Some(comment);
-            lines.remove(last);
+    let mut lines: Vec<&str> = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("<!-- writer:handoff") {
+            if let Some(comment) = parse_handoff_comment(trimmed) {
+                handoff = Some(comment);
+            }
+            continue;
         }
+        lines.push(line);
     }
     let mut trimmed = 0u32;
     let mut sections: Vec<(Role, &str, Vec<&str>)> = Vec::new();
@@ -1237,6 +1247,8 @@ pub fn handoff(
         .checked_add(1)
         .ok_or_else(|| ChatStoreError::Invalid("the chat owner epoch is at its maximum".into()))?;
     let mut c = comment.sanitized();
+    c.from = expected.owner.clone().unwrap_or_default();
+    c.to = to_device_id.to_string();
     c.epoch = new_epoch;
     c.at = now;
     if c.summary.chars().count() > super::branch::MAX_SUMMARY_CHARS {
@@ -1403,24 +1415,15 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
             ));
         }
         let core = &text[..start];
-        let sep = if core.is_empty() || core.ends_with('\n') {
-            0
-        } else {
-            1
-        };
+        let sep = usize::from(!core.is_empty() && !core.ends_with('\n'));
         let budget = max
             .checked_sub(tail.len() + sep)
             .ok_or_else(front_matter_too_large)?;
         let bounded = bound_note(core, budget)?;
-        let sep2 = if bounded.is_empty() || bounded.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        let mut out = String::with_capacity(bounded.len() + sep2.len() + tail.len());
+        let need_sep = !bounded.is_empty() && !bounded.ends_with('\n');
+        let mut out = String::with_capacity(bounded.len() + usize::from(need_sep) + tail.len());
         out.push_str(&bounded);
-        out.push_str(sep2);
-        if sep == 1 && !bounded.ends_with('\n') {
+        if need_sep {
             out.push('\n');
         }
         out.push_str(tail);
@@ -1658,8 +1661,12 @@ fn ownership_changed(meta: &ChatMeta) -> ChatStoreError {
 }
 
 /// The fence of a regular write: refuse when the disk's owner differs from the expectation or the
-/// disk's epoch differs. A legacy disk (no owner keys) is writable by any expectation.
+/// disk's epoch differs. A legacy disk (no owner keys) is writable by any expectation; a disk
+/// carrying only one of the two ownership keys is malformed and refused.
 fn check_writer(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
+    if disk.owner.is_some() != disk.owner_epoch.is_some() {
+        return Err(ownership_changed(disk));
+    }
     if let Some(owner) = &disk.owner {
         if expected.owner.as_deref() != Some(owner.as_str()) {
             return Err(ownership_changed(disk));
@@ -1673,8 +1680,14 @@ fn check_writer(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
     Ok(())
 }
 
-/// The strict fence of ownership changes (`handoff`, owned adoption): both values must match.
+/// The strict fence of ownership changes (`handoff`): the expected pair must be complete (a
+/// legacy note has no owner to hand off from) and both values must match exactly.
 fn check_exact(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
+    if expected.owner.is_none() || expected.epoch.is_none() {
+        return Err(ChatStoreError::Invalid(
+            "a handoff needs the current owner and epoch".into(),
+        ));
+    }
     if disk.owner != expected.owner || disk.owner_epoch != expected.epoch {
         return Err(ownership_changed(disk));
     }

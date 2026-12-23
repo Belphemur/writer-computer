@@ -151,7 +151,8 @@ fn usable(text: &str) -> Option<String> {
 }
 
 /// The handoff summary stored in the note: the agent's (or the replay's) text plus Writer's
-/// `## Notes` list, bounded at [`MAX_SUMMARY_CHARS`] in all, cutting the Notes list first.
+/// `## Notes` list, bounded at [`MAX_SUMMARY_CHARS`] in all, cutting the Notes list first (and at a
+/// line boundary so a heading or bullet is never cut in half).
 pub fn handoff_summary(text: &str, notes: &Notes) -> String {
     let base = text.trim_end();
     let section = notes.section();
@@ -163,7 +164,14 @@ pub fn handoff_summary(text: &str, notes: &Notes) -> String {
         return base.chars().take(MAX_SUMMARY_CHARS).collect();
     }
     let room = MAX_SUMMARY_CHARS - base_n;
-    let kept: String = section.chars().take(room).collect();
+    let prefix: String = section.chars().take(room).collect();
+    let kept = if prefix.chars().count() == section.chars().count() {
+        prefix
+    } else if let Some(i) = prefix.rfind('\n') {
+        prefix[..i].to_string()
+    } else {
+        prefix
+    };
     format!("{base}{kept}")
 }
 

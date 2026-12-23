@@ -501,3 +501,160 @@ fn handoff_comment_json_escapes_and_omits_an_oversized_from_name() {
         "{line}"
     );
 }
+
+#[test]
+fn handoff_requires_a_complete_current_ownership_pair() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let before = load(&root, ID).unwrap().1;
+    // a legacy note has no owner to hand off from: ExpectedWriter::none() is refused
+    let err = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::none(),
+        "dev-b",
+        comment("dev-b", "summary"),
+        5000,
+        &Quiet,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ChatStoreError::Invalid(_)), "{err:?}");
+    assert_eq!(load(&root, ID).unwrap().1, before);
+
+    // an owner without an epoch is malformed: refused by handoff and by a regular save
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let path = find(&root, ID).unwrap().unwrap();
+    let claimed = load(&root, ID).unwrap().1;
+    let broken = patch::remove_property(&claimed, K_OWNER_EPOCH).unwrap();
+    std::fs::write(&path, &broken).unwrap();
+    let meta = meta_from_text(&broken).unwrap().unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("dev-a"));
+    assert_eq!(meta.owner_epoch, None);
+    let err = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "summary"),
+        5000,
+        &Quiet,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ChatStoreError::Invalid(_)), "{err:?}");
+    let incoming = broken.replace("Plan the Q4 review", "Other title");
+    let err = save_with(
+        &root,
+        ID,
+        &incoming,
+        None,
+        &ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+        &Quiet,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, broken);
+}
+
+#[test]
+fn handoff_derives_comment_to_and_from_from_the_ownership_change() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let mut c = comment("dev-x", "Goal: carry on.");
+    c.from = "dev-wrong".into();
+    let (final_md, _) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        c,
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let (meta, body) = parse_note(&final_md).unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("dev-b"));
+    let c = body.handoff.expect("handoff comment");
+    assert_eq!(c.to, "dev-b", "the comment target is the handoff target");
+    assert_eq!(c.from, "dev-a", "the comment source is the current owner");
+}
+
+#[test]
+fn bound_note_fits_a_handoff_comment_at_an_exact_tight_bound() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let (final_md, _) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: summary."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let line = final_md
+        .lines()
+        .find(|l| l.contains("writer:handoff"))
+        .unwrap();
+    // grow the core with a long section so the bound must trim, then trim to the smallest max
+    // that still fits the newest section and the comment by binary search
+    let body_start = crate::index::frontmatter::split(&final_md).body_start;
+    let mut big = final_md[..body_start].to_string();
+    for i in 0..40 {
+        big.push_str(&format!(
+            "\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {{\"id\":\"a{i}\",\"at\":1}} -->\n\n{}\n",
+            "x".repeat(200)
+        ));
+    }
+    big.push('\n');
+    big.push_str(line);
+    big.push('\n');
+    let mut lo = 0usize;
+    let mut hi = big.len();
+    let mut best = None;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        match bound_note(&big, mid) {
+            Ok(out) if out.len() <= mid && out.contains(line) => {
+                best = Some((mid, out));
+                hi = mid;
+            }
+            _ => lo = mid + 1,
+        }
+    }
+    let (max, out) = best.expect("a bound exists");
+    assert!(out.len() <= max);
+    assert!(out.ends_with(&format!("{line}\n")));
+    assert!(parse_note(&out).unwrap().1.handoff.is_some());
+    // at that exact max the note still fits without spurious overshoot
+    assert!(bound_note(&big, max).unwrap().len() <= max);
+}
+
+#[test]
+fn a_handoff_comment_is_never_message_text_even_mid_body() {
+    let note = format!(
+        "---\nwriter-chat-id: {ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"m1\",\"at\":1}} -->\n\n<!-- writer:handoff {{\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\"}} -->\n\nAfter the comment.\n"
+    );
+    // the comment line sits between the message header and its text
+    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    assert!(body.handoff.is_some(), "parsed anywhere in the body");
+    assert!(
+        body.turns
+            .iter()
+            .all(|t| !t.text.contains("writer:handoff")),
+        "never message text: {:?}",
+        body.turns.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    assert_eq!(body.turns[0].text, "After the comment.");
+}

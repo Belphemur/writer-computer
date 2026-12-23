@@ -348,5 +348,19 @@ impl Notes {
 }
 
 #[cfg(test)]
+impl Notes {
+    /// A one-group notes list for the summary-bound tests.
+    pub(crate) fn for_test(label: &'static str, links: Vec<String>) -> Self {
+        Self {
+            groups: vec![Group {
+                label,
+                items: links.into_iter().map(Item::Link).collect(),
+                more: 0,
+            }],
+        }
+    }
+}
+
+#[cfg(test)]
 #[path = "branch_notes_tests.rs"]
 mod tests;

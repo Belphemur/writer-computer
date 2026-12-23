@@ -764,17 +764,17 @@ export function parseBody(body: string): {
   messages: ChatNoteMessage[];
   handoff?: HandoffComment;
 } {
-  const lines = body.replace(/\r\n/g, "\n").split("\n");
-  // the trailing handoff comment is never message text
+  // a handoff comment line anywhere in the body is never message text; the last valid one wins
   let handoff: HandoffComment | undefined;
-  let last = lines.length - 1;
-  while (last >= 0 && lines[last]!.trim() === "") last--;
-  if (last >= 0) {
-    const parsed = jsonOr<HandoffComment>(payload(lines[last]!, "handoff"));
-    if (parsed && isHandoffComment(parsed)) {
-      handoff = sanitizeHandoff(parsed);
-      lines.splice(last, 1);
+  const lines: string[] = [];
+  for (const raw of body.replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("<!-- writer:handoff")) {
+      const parsed = jsonOr<HandoffComment>(payload(line, "handoff"));
+      if (parsed && isHandoffComment(parsed)) handoff = sanitizeHandoff(parsed);
+      continue;
     }
+    lines.push(raw);
   }
   let trimmed = 0;
   let sessionChanges: FileChangeSummary[] | undefined;

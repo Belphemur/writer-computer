@@ -566,3 +566,14 @@ describe("folding events", () => {
     }
   });
 });
+
+describe("handoff comment parse", () => {
+  it("recognises a handoff comment anywhere in the body and never as message text", () => {
+    const line = `<!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2,"at":5,"source":"agent","summary":"Goal"} -->`;
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {"id":"m1","at":1} -->\n\n${line}\n\nAfter the comment.\n`;
+    const parsed = parseChatNote(note);
+    expect(parsed.handoff?.summary).toBe("Goal");
+    expect(parsed.messages[0]!.text).toBe("After the comment.");
+    expect(parsed.messages.every((m) => !m.text.includes("writer:handoff"))).toBe(true);
+  });
+});
