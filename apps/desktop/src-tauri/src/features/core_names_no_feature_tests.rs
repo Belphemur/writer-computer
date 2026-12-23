@@ -33,12 +33,20 @@ fn production(text: &str) -> &str {
         .map_or(text, |i| &text[..i])
 }
 
-#[test]
-fn core_asks_no_feature_by_a_literal_id() {
+/// Calls that name a feature by a string literal (outside `features/`). The one pattern for the
+/// core-names test and the `serve/` boundary test.
+pub(crate) fn literal_feature_calls(text: &str) -> Vec<String> {
     let call = Regex::new(
-        r#"\b(is_live|cli_enabled|cli_off|is_enabled|off_reason)\s*\([^;{}]*"[a-z][a-z0-9-]*""#,
+        r#"\b(is_live|cli_enabled|cli_off|is_enabled|off_reason|is_live_host|live_host|state_of_host|scope_of_host)\s*(?:::\s*<[^;{}]*>)?\s*\([^;{}]*"[a-z][a-z0-9-]*""#,
     )
     .unwrap();
+    call.find_iter(text)
+        .map(|m| m.as_str().to_string())
+        .collect()
+}
+
+#[test]
+fn core_asks_no_feature_by_a_literal_id() {
     let mut files = Vec::new();
     rust_files(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
@@ -51,14 +59,31 @@ fn core_asks_no_feature_by_a_literal_id() {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
-        for m in call.find_iter(production(&text)) {
-            found.push(format!("{}: {}", file.display(), m.as_str()));
+        for call in literal_feature_calls(production(&text)) {
+            found.push(format!("{}: {call}", file.display()));
         }
     }
     assert!(
         found.is_empty(),
         "core must not name a feature (ask the feature through a trait method or a point): {found:#?}"
     );
+}
+
+/// The scan is not vacuous: every call shape it guards (turbofish, plain, host variants) is
+/// caught with a literal id and passes with a variable.
+#[test]
+fn the_literal_scan_catches_a_feature_id_in_every_call_shape() {
+    for sample in [
+        r#"is_live(app, "agent")"#,
+        r#"state_of_host::<crate::agent::session::AgentSessions>(self, "agent")"#,
+        r#"scope_of_host(self, "python")"#,
+        r#"is_live_host(&host, "python")"#,
+        r#"live_host(&host, "agent")"#,
+    ] {
+        assert_eq!(literal_feature_calls(sample).len(), 1, "{sample}");
+    }
+    assert!(literal_feature_calls(r#"state_of_host::<T>(host, id)"#).is_empty());
+    assert!(literal_feature_calls("is_live_host(&host, id)").is_empty());
 }
 
 /// The CLI's core commands reach a feature only through a core hook (`cli::versions` is the one

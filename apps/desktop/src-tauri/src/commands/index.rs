@@ -261,15 +261,17 @@ pub fn stop_window<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     let Some(registry) = app.try_state::<IndexRegistry>() else {
         return;
     };
-    stop_window_in(&registry, label);
+    let _ = stop_window_in(&registry, label);
 }
 
-/// [`stop_window`] against a registry directly (the host-neutral seam).
-pub fn stop_window_in(registry: &IndexRegistry, label: &str) {
+/// [`stop_window`] against a registry directly (the host-neutral seam): removes the entry and
+/// returns the thread closing its writer (joining it finishes the close).
+pub fn stop_window_in(
+    registry: &IndexRegistry,
+    label: &str,
+) -> Option<std::thread::JoinHandle<()>> {
     let removed = registry.entries_lock().lock().remove(label);
-    if let Some(entry) = removed {
-        std::thread::spawn(move || entry.index.close());
-    }
+    removed.map(|entry| std::thread::spawn(move || entry.index.close()))
 }
 
 /// Accept a workspace-relative path or an absolute path inside the workspace

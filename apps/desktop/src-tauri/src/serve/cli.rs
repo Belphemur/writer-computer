@@ -345,13 +345,10 @@ fn run_host(options: &ServeOptions) -> ExitCode {
 
     let until = Instant::now() + crate::close::CLOSE_TOTAL;
     log::info!(target: "serve", "shutdown requested");
-    // Stop accepting and close the gateway: none until the control channel and gateway feature
-    // land. Then the ordered close within the existing close.rs budget.
-    crate::features::lifecycle::workspace_close_bounded(
-        &host,
-        SERVE_LABEL,
-        crate::close::Limit::until(until),
-    );
+    // The ordered close within the existing close.rs budget: feature close hooks, then the
+    // workspace state cleared and the vault index closed (the host has no gateway or listener
+    // until those features land).
+    crate::workspace::close_host(&host, SERVE_LABEL, vault, crate::close::Limit::until(until));
     reporter.close();
     crate::features::lifecycle::exit_until(&host, until);
     ExitCode::from(EXIT_SUCCESS)

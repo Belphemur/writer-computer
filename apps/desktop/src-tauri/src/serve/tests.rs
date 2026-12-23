@@ -203,6 +203,70 @@ fn prepare_data_dir_refuses_the_vault_and_a_symlink_inside_it_without_creating_o
     assert!(canonical.is_dir());
 }
 
+/// Recursively collect the Rust sources under `dir` (a future `serve/<sub>/*.rs` is covered).
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn boundary_files() -> Vec<std::path::PathBuf> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve");
+    let mut files = Vec::new();
+    rust_files(&dir, &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "the serve directory is scanned");
+    files
+}
+
+#[test]
+fn close_host_stops_the_index_and_clears_the_workspace_state() {
+    let (data, _vault, root) = host_dirs();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let features = Arc::new(Features::new(Boot::none(), Vec::new(), HostKind::Host));
+    host.set_features(features);
+    crate::workspace::open_host(&host, SERVE_LABEL, &root).unwrap();
+
+    let registry = FeatureHost::index_registry(&host).unwrap();
+    let index = {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(entry) = registry.entries_lock().lock().get(SERVE_LABEL) {
+                break Arc::clone(&entry.index);
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "the vault index was opened"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+    let state = FeatureHost::workspace_state(&host, SERVE_LABEL).unwrap();
+    assert_eq!(
+        state.workspace_snapshot().map(|(r, _)| r),
+        Some(root.clone())
+    );
+
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    crate::workspace::close_host(&host, SERVE_LABEL, &root, crate::close::Limit::until(until));
+
+    assert!(
+        registry.entries_lock().lock().get(SERVE_LABEL).is_none(),
+        "no serve index entry remains"
+    );
+    assert!(
+        state.workspace_snapshot().is_none(),
+        "the workspace snapshot is cleared"
+    );
+    assert!(index.is_closed(), "the index writer closed");
+}
+
 #[test]
 fn serve_never_names_a_tauri_type() {
     let forbidden = [
@@ -210,22 +274,47 @@ fn serve_never_names_a_tauri_type() {
         concat!("App", "Handle"),
         concat!("W", "ry"),
     ];
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve");
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
-    files.sort();
-    assert!(!files.is_empty(), "the serve directory is scanned");
-    for path in files {
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    for path in boundary_files() {
+        let name = path
+            .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+            .unwrap_or(&path);
         let source = std::fs::read_to_string(&path).unwrap();
         for word in forbidden {
-            assert!(!source.contains(word), "src/serve/{name} names {word}");
+            assert!(!source.contains(word), "{}: names {word}", name.display());
         }
     }
+}
+
+/// The M1 feature-id scan over `src/serve/`'s production files: `serve/` never asks for a
+/// feature by a literal id (the shared `ipc::chat` / `features` helpers do).
+#[test]
+fn serve_never_names_a_feature_id_literally() {
+    for path in boundary_files() {
+        let file = path.file_name().unwrap().to_string_lossy();
+        if file == "tests.rs" || file.ends_with("_tests.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let found = crate::features::core_names_no_feature_tests::literal_feature_calls(&source);
+        assert!(
+            found.is_empty(),
+            "{} names a feature id: {found:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn the_recursive_scan_finds_a_nested_serve_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("control").join("deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(dir.path().join("top.rs"), "").unwrap();
+    std::fs::write(nested.join("nested.rs"), "").unwrap();
+    let mut files = Vec::new();
+    rust_files(dir.path(), &mut files);
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(files.iter().any(|p| p.ends_with("control/deep/nested.rs")));
 }
 
 #[test]

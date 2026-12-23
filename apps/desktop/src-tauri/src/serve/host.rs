@@ -203,26 +203,6 @@ impl Host for ServeHost {
     }
 }
 
-impl ServeHost {
-    /// The host's live chat of `chat_id` (host-backed, through the `agent` feature's state).
-    fn host_chat(&self, chat_id: &str) -> Option<Arc<dyn ChatHandle>> {
-        let sessions =
-            crate::features::state_of_host::<crate::agent::session::AgentSessions>(self, "agent")?;
-        let session = sessions.by_chat(chat_id).filter(|s| s.is_live())?;
-        Some(Arc::new(crate::ipc::chat::SessionChat(session)))
-    }
-
-    /// The host's live chat whose backend session is `session`.
-    fn host_chat_for_session(&self, session: &str) -> Option<Arc<dyn ChatHandle>> {
-        let sessions =
-            crate::features::state_of_host::<crate::agent::session::AgentSessions>(self, "agent")?;
-        let session = sessions
-            .by_backend_session(session)
-            .filter(|s| s.is_live())?;
-        Some(Arc::new(crate::ipc::chat::SessionChat(session)))
-    }
-}
-
 impl IpcHost for ServeHost {
     fn app_version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_string()
@@ -282,14 +262,14 @@ impl IpcHost for ServeHost {
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
-        crate::features::scope_of_host(self, "python").map(|scope| scope.spawner())
+        crate::ipc::chat::python_spawner(self.features_arc().as_deref())
     }
 
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn ChatHandle>> {
-        self.host_chat(chat_id)
+        crate::ipc::chat::live_chat(self.features_arc().as_deref(), chat_id)
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn ChatHandle>> {
-        self.host_chat_for_session(session)
+        crate::ipc::chat::live_chat_for_session(self.features_arc().as_deref(), session)
     }
 }

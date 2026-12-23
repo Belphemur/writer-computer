@@ -1,11 +1,51 @@
 //! A chat's live session as the socket sees it (`ipc::ChatHandle`), shared by the desktop's
 //! `TauriIpcHost` and the headless `ServeHost`.
 
+use crate::features::runtime::Features;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A chat's live session as the socket sees it ([`crate::ipc::ChatHandle`]).
 pub(crate) struct SessionChat(pub(crate) Arc<crate::agent::runner::Session>);
+
+/// The agent feature's session store for the host whose feature runtime is `features` (one
+/// shared lookup for both `ipc::Host` implementations).
+pub(crate) fn agent_sessions(
+    features: Option<&Features>,
+) -> Option<Arc<crate::agent::session::AgentSessions>> {
+    crate::features::agent_sessions(features?)
+}
+
+/// The live chat `chat_id` of the agent feature's sessions (`None` when the feature is off or
+/// the session ended): the one chat lookup both `ipc::Host` implementations use.
+pub(crate) fn live_chat(
+    features: Option<&Features>,
+    chat_id: &str,
+) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+    let session = agent_sessions(features)?
+        .by_chat(chat_id)
+        .filter(|s| s.is_live())?;
+    Some(Arc::new(SessionChat(session)))
+}
+
+/// The live chat whose backend session is `session` (OpenCode's own id).
+pub(crate) fn live_chat_for_session(
+    features: Option<&Features>,
+    session: &str,
+) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+    let session = agent_sessions(features)?
+        .by_backend_session(session)
+        .filter(|s| s.is_live())?;
+    Some(Arc::new(SessionChat(session)))
+}
+
+/// The Python feature's spawner on the host whose feature runtime is `features` (`None` while
+/// the feature is not started: a run is refused, never unowned).
+pub(crate) fn python_spawner(
+    features: Option<&Features>,
+) -> Option<crate::features::scope::Spawner> {
+    crate::features::python_scope(features?).map(|scope| scope.spawner())
+}
 
 impl crate::ipc::ChatHandle for SessionChat {
     fn id(&self) -> String {

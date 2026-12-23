@@ -7,7 +7,6 @@ use crate::commands::blocking;
 use crate::error::AppError;
 use crate::features;
 use crate::ipc::bridge::WindowBridge;
-use crate::ipc::chat::SessionChat;
 use crate::ipc::host::BoxFuture;
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::server::{self, Dispatcher, ServerHandle};
@@ -80,6 +79,12 @@ fn points_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<features::points::
         .map(|f| f.points.clone())
 }
 
+/// The composed feature runtime managed by the app (None before the features are installed).
+fn features_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Arc<features::Features>> {
+    app.try_state::<Arc<features::Features>>()
+        .map(|f| f.inner().clone())
+}
+
 struct TauriIpcHost<R: tauri::Runtime> {
     app: AppHandle<R>,
 }
@@ -125,24 +130,16 @@ impl<R: tauri::Runtime> Host for TauriIpcHost<R> {
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
-        features::scope_of::<R>(&self.app, "python").map(|s| s.spawner())
+        crate::ipc::chat::python_spawner(features_of(&self.app).as_deref())
     }
 
     /// A chat with a live agent only: a session that ended is not a chat that can ask.
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        let session =
-            features::state_of::<R, crate::agent::session::AgentSessions>(&self.app, "agent")?
-                .by_chat(chat_id)
-                .filter(|s| s.is_live())?;
-        Some(Arc::new(SessionChat(session)))
+        crate::ipc::chat::live_chat(features_of(&self.app).as_deref(), chat_id)
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        let session =
-            features::state_of::<R, crate::agent::session::AgentSessions>(&self.app, "agent")?
-                .by_backend_session(session)
-                .filter(|s| s.is_live())?;
-        Some(Arc::new(SessionChat(session)))
+        crate::ipc::chat::live_chat_for_session(features_of(&self.app).as_deref(), session)
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {
@@ -359,6 +356,81 @@ mod tests {
             tool_call: None,
             alive: Arc::new(|| true),
         }
+    }
+
+    struct FakeAgentFeature;
+
+    impl crate::features::Feature for FakeAgentFeature {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"agent","name":"Agent","version":"0.0.0","description":"test","enabledByDefault":true,"host":true}"#
+        }
+        fn start(
+            &self,
+            _host: &dyn crate::features::host::Host,
+            scope: &crate::features::scope::FeatureScope,
+        ) -> Result<(), String> {
+            scope.manage(crate::agent::session::AgentSessions::with_timing(
+                Default::default(),
+            ));
+            Ok(())
+        }
+    }
+    static FAKE_AGENT: FakeAgentFeature = FakeAgentFeature;
+
+    struct FakePythonFeature;
+
+    impl crate::features::Feature for FakePythonFeature {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"python","name":"Python","version":"0.0.0","description":"test","enabledByDefault":true,"host":true}"#
+        }
+    }
+    static FAKE_PYTHON: FakePythonFeature = FakePythonFeature;
+
+    /// M1: the shared chat/python lookups resolve the feature runtime's state through both
+    /// `ipc::Host` implementations (desktop Tauri host and headless `ServeHost`).
+    #[test]
+    fn the_shared_chat_and_spawner_lookups_resolve_a_state_on_both_hosts() {
+        let features = Arc::new(crate::features::Features::new(
+            crate::features::Boot::none(),
+            vec![&FAKE_AGENT, &FAKE_PYTHON],
+            crate::features::HostKind::Host,
+        ));
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let settings = crate::config::Settings::new_with_schema(
+            data.path().to_path_buf(),
+            crate::features::HostKind::Host,
+        )
+        .unwrap();
+        let serve_host =
+            crate::serve::ServeHost::new(data.path().to_path_buf(), root, settings).unwrap();
+        serve_host.set_features(Arc::clone(&features));
+        crate::features::lifecycle::start_feature(&features, &serve_host, &FAKE_AGENT).unwrap();
+        crate::features::lifecycle::start_feature(&features, &serve_host, &FAKE_PYTHON).unwrap();
+        let expected = crate::features::agent_sessions(&features).expect("fake agent state");
+
+        let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&features));
+        let tauri_host = TauriIpcHost::new(app.handle());
+
+        // Both hosts feed the shared helper their own feature runtime.
+        let serve_features = crate::features::Host::features(&serve_host).unwrap();
+        let tauri_features = features_of(app.handle()).unwrap();
+        for runtime in [&serve_features, &tauri_features] {
+            let resolved = crate::ipc::chat::agent_sessions(Some(runtime)).unwrap();
+            assert!(Arc::ptr_eq(&resolved, &expected));
+            assert!(crate::ipc::chat::python_spawner(Some(runtime)).is_some());
+        }
+        assert!(Host::python_spawner(&serve_host).is_some());
+        assert!(Host::python_spawner(&tauri_host).is_some());
+        assert!(Host::chat(&serve_host, "missing").is_none());
+        assert!(Host::chat(&tauri_host, "missing").is_none());
+        assert!(Host::chat_for_session(&serve_host, "missing").is_none());
+        assert!(Host::chat_for_session(&tauri_host, "missing").is_none());
+
+        crate::features::lifecycle::stop_feature(&features, &serve_host, "agent", false);
+        crate::features::lifecycle::stop_feature(&features, &serve_host, "python", false);
     }
 
     /// ADR 2026-12-15: the agent's link in the app is the launch's dispatcher once it is managed

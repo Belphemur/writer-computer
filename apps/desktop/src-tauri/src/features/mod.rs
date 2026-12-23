@@ -170,7 +170,7 @@ mod containment_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
-mod core_names_no_feature_tests;
+pub(crate) mod core_names_no_feature_tests;
 #[cfg(test)]
 mod escape_hatch_tests;
 #[cfg(test)]
@@ -1465,15 +1465,14 @@ pub fn busy<R: Runtime>(app: &AppHandle<R>) -> Vec<Busy> {
 }
 
 /// The started feature's scope (any host: the desktop's `TauriHost` or the headless host).
-pub fn scope_of_host(host: &dyn Host, id: &str) -> Option<FeatureScope> {
-    host.features().and_then(|f| lifecycle::scope_of(&f, id))
+/// The agent feature's session store on any host (the one lookup that names the `agent` id).
+pub fn agent_sessions(features: &Features) -> Option<Arc<crate::agent::session::AgentSessions>> {
+    lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")
 }
 
-/// The state of type `T` that feature `id` keeps in its scope, on any host (`None` while the
-/// feature is not started).
-pub fn state_of_host<T: Send + Sync + 'static>(host: &dyn Host, id: &str) -> Option<Arc<T>> {
-    host.features()
-        .and_then(|f| lifecycle::state_of::<T>(&f, id))
+/// The Python feature's scope on any host (its spawner owns an in-app run's processes).
+pub fn python_scope(features: &Features) -> Option<FeatureScope> {
+    lifecycle::scope_of(features, "python")
 }
 
 /// The started feature's scope.

@@ -77,6 +77,26 @@ pub fn open_host(host: &dyn Host, label: &str, root: &Path) -> Result<u64, AppEr
     Ok(epoch)
 }
 
+/// Close `label`'s workspace on any host — the counterpart of [`open_host`]: the features'
+/// `on_workspace_close` hooks under `limit`, then the workspace state cleared (the watcher
+/// dropped off-thread, the snapshot gone) and its vault index stopped with the writer joined
+/// inside the same budget.
+pub fn close_host(host: &dyn Host, label: &str, root: &Path, limit: crate::close::Limit) {
+    crate::features::lifecycle::workspace_close_bounded(host, label, limit);
+    if let Some(state) = host.workspace_state(label) {
+        if let Ok(runtime) = state.clear_workspace_if_current(root) {
+            drop_workspace_runtime_off_thread(runtime);
+        }
+    }
+    if let Some(registry) = host.index_registry() {
+        if let Some(handle) = crate::commands::index::stop_window_in(&registry, label) {
+            crate::close::step("vault index", limit.next(), move || {
+                let _ = handle.join();
+            });
+        }
+    }
+}
+
 /// The background half of [`open_host`]: starts the watcher, loads the full gitignore matcher,
 /// opens the vault index and waits for its scan — each step guarded by `epoch`.
 fn bootstrap(host: &dyn Host, label: &str, root: &Path, epoch: u64, cancel: Arc<AtomicBool>) {
