@@ -1040,7 +1040,13 @@ fn rel_string(root: &Path, abs: &Path) -> Option<String> {
 /// (`.writer`, a project folder, `.chats`, the note leaf) is refused, never followed. One seam
 /// for every chat read and write.
 fn confine_chat(root: &Path, rel: &str) -> Result<PathBuf> {
-    Ok(vault_ops::confine_with(root, rel, &[])?.abs)
+    let c = vault_ops::confine_with(root, rel, &[])?;
+    if vault_ops::is_protected_rel(&c.rel) {
+        return Err(ChatStoreError::Invalid(
+            "a chat path is inside a protected folder".into(),
+        ));
+    }
+    Ok(c.abs)
 }
 
 /// [`confine_chat`] for a path the store holds absolute.
@@ -1062,6 +1068,11 @@ pub fn chats_dir(root: &Path, project_path: Option<&str>) -> Result<PathBuf> {
                 ));
             }
             let c = vault_ops::confine_with(root, p, &[])?;
+            if vault_ops::is_protected_rel(&c.rel) {
+                return Err(ChatStoreError::Invalid(
+                    "a chat path is inside a protected folder".into(),
+                ));
+            }
             if !c.abs.is_dir() {
                 return Err(ChatStoreError::NotFound(format!(
                     "project folder {} does not exist",
@@ -1650,22 +1661,30 @@ pub fn adopt_owned_handoff(
                 return Err(ownership_changed(&disk_meta));
             }
             let owned = disk_meta.owner.is_some();
-            if owned
-                && (disk_meta.owner.as_deref() != Some(device_id)
-                    || disk_meta.owner_epoch != Some(expected_epoch))
-            {
+            // one fence advance per handoff: a lower disk epoch is the pre-handoff state
+            // (even when another owner wrote it, or legacy/unowned at epoch 0) and is
+            // overwritten; a higher epoch moved past this handoff and refuses; the same
+            // epoch is the same owner's content, so an exact replay is a no-op and
+            // newer/equal-stamped different bytes refuse rather than rewind.
+            let disk_epoch = disk_meta.owner_epoch.unwrap_or(0);
+            if disk_epoch > expected_epoch {
                 return Err(ownership_changed(&disk_meta));
             }
-            if owned {
-                // a replayed adopt over an unchanged note is an idempotent no-op
-                if disk == markdown {
-                    remember(root, chat_id, &a);
-                    return finish(root, &a);
-                }
-                // the note moved on since the handoff snapshot (same owner/epoch but newer or
-                // equal-stamped different content): refuse instead of rewinding it
-                if disk_meta.updated_at >= meta.updated_at {
+            if disk_epoch == expected_epoch {
+                if owned && disk_meta.owner.as_deref() != Some(device_id) {
                     return Err(ownership_changed(&disk_meta));
+                }
+                if owned {
+                    // a replayed adopt over an unchanged note is an idempotent no-op
+                    if disk == markdown {
+                        remember(root, chat_id, &a);
+                        return finish(root, &a);
+                    }
+                    // the note moved on since the handoff snapshot (same owner/epoch but newer or
+                    // equal-stamped different content): refuse instead of rewinding it
+                    if disk_meta.updated_at >= meta.updated_at {
+                        return Err(ownership_changed(&disk_meta));
+                    }
                 }
             }
             a
@@ -2482,6 +2501,11 @@ fn apply_action(
     let disk_meta = read_meta(&abs)?
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
     check_writer(&disk_meta, expected)?;
+    // the acting device may only write a note it owns: a loaded expectation is not an
+    // identity (a foreign caller could pass the disk's own fence)
+    if device.is_some() {
+        owner_allows(&disk_meta, device)?;
+    }
     let done = |s: ChatSummary| Some(s);
     match action {
         ChatAction::Delete => {

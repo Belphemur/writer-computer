@@ -2131,3 +2131,267 @@ fn owner_allows_treats_an_empty_or_whitespace_device_id_as_no_identity() {
     assert!(owner_allows(&meta, Some("   ")).is_err());
     assert!(owner_allows(&meta, None).is_ok());
 }
+
+#[test]
+fn adopt_owned_handoff_advances_a_lower_epoch_fence() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let pre_handoff = load(&root, ID).unwrap().1;
+    let meta = meta_from_text(&pre_handoff).unwrap().unwrap();
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: carry on."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch, 2);
+    let path = find(&root, ID).unwrap().unwrap();
+
+    // the target's local disk still holds the outgoing owner/epoch (the ordinary live handoff)
+    std::fs::write(&path, &pre_handoff).unwrap();
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &count).unwrap();
+    assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
+    assert_eq!(adopted.owner_epoch, Some(2));
+    assert_eq!(load(&root, ID).unwrap().1, final_md, "byte exact");
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // a lower-epoch disk stamped NEWER than the handoff still loses to the epoch fence
+    let newer_old_epoch = patch::set_property(&pre_handoff, K_UPDATED, &json!(9000), None).unwrap();
+    std::fs::write(&path, &newer_old_epoch).unwrap();
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap();
+    assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
+    assert_eq!(load(&root, ID).unwrap().1, final_md);
+
+    // a legacy/unowned disk is epoch 0 and is overwritten by the handoff
+    std::fs::write(&path, fixture("basic.md")).unwrap();
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap();
+    assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
+    assert_eq!(adopted.owner_epoch, Some(2));
+    assert_eq!(
+        owner_of(&load(&root, ID).unwrap().1),
+        (Some("dev-b".into()), Some(2), Some(5000))
+    );
+}
+
+#[test]
+fn adopt_owned_handoff_same_epoch_requires_the_same_owner_and_no_rewind() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let meta = meta_from_text(&load(&root, ID).unwrap().1)
+        .unwrap()
+        .unwrap();
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        comment("dev-b", "Goal: carry on."),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let path = find(&root, ID).unwrap().unwrap();
+
+    // identical bytes at the same owner/epoch: idempotent no-op
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    let count = |_: &Path| {
+        writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    let again = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &count).unwrap();
+    assert_eq!(again.owner.as_deref(), Some("dev-b"));
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(load(&root, ID).unwrap().1, final_md);
+
+    // same owner/epoch, different bytes with an equal/newer stamp: refuse the rewind
+    let local = patch::set_property(
+        &final_md.replace("Plan the Q4 review", "Local title"),
+        K_UPDATED,
+        &json!(5000),
+        None,
+    )
+    .unwrap();
+    std::fs::write(&path, &local).unwrap();
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), local);
+
+    // same epoch but a different owner: the fence is not ours
+    let foreign_same_epoch =
+        patch::set_property(&final_md, K_OWNER, &json!("dev-c"), None).unwrap();
+    std::fs::write(&path, &foreign_same_epoch).unwrap();
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap_err();
+    match err {
+        ChatStoreError::OwnershipChanged { owner, epoch } => {
+            assert_eq!(owner.as_deref(), Some("dev-c"));
+            assert_eq!(epoch, Some(2));
+        }
+        other => panic!("expected OwnershipChanged, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign_same_epoch);
+}
+
+#[test]
+fn a_foreign_device_cannot_action_an_owned_note_even_with_a_matching_expectation() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let before = load(&root, ID).unwrap().1;
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+
+    for (action, title) in [
+        (ChatAction::Rename, Some("Hijacked")),
+        (ChatAction::Pin, None),
+        (ChatAction::Archive, None),
+        (ChatAction::Delete, None),
+    ] {
+        let err = action_with(
+            &root,
+            ID,
+            action,
+            title,
+            true,
+            &expected,
+            Some("dev-b"),
+            &Quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::OwnershipChanged { .. }),
+            "{action:?}: {err:?}"
+        );
+        assert_eq!(
+            load(&root, ID).unwrap().1,
+            before,
+            "{action:?} by dev-b wrote nothing"
+        );
+    }
+
+    // the owner itself may act with the same expectation
+    let renamed = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("Own rename"),
+        true,
+        &expected,
+        Some("dev-a"),
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(renamed.title, "Own rename");
+
+    // a device-less caller keeps the expectation-only behaviour
+    let pinned = action_with(
+        &root,
+        ID,
+        ChatAction::Pin,
+        None,
+        true,
+        &expected,
+        None,
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(pinned.pinned);
+
+    // a legacy/unowned note stays writable for any device id
+    let (_d2, root2) = vault();
+    save(&root2, ID, &fixture("basic.md"), None).unwrap();
+    let legacy_before = load(&root2, ID).unwrap().1;
+    assert!(meta_from_text(&legacy_before)
+        .unwrap()
+        .unwrap()
+        .owner
+        .is_none());
+    let renamed = action_with(
+        &root2,
+        ID,
+        ChatAction::Rename,
+        Some("Legacy rename"),
+        true,
+        &ExpectedWriter::none(),
+        Some("dev-a"),
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(renamed.title, "Legacy rename");
+}
+
+#[test]
+fn protected_folders_are_refused_for_chat_paths() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join(".obsidian/sub")).unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join(".obsidian/.chats")).unwrap();
+    std::fs::create_dir_all(root.join(".git/.chats")).unwrap();
+
+    for project in [".obsidian", ".obsidian/sub", ".git"] {
+        let err = chats_dir(&root, Some(project)).unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "{project}: {err:?}"
+        );
+    }
+    assert!(matches!(
+        chats_dir(&root, Some(".obsidian")),
+        Err(ChatStoreError::Invalid(ref m)) if m.contains("protected")
+    ));
+    // a normal project folder still works
+    assert_eq!(
+        chats_dir(&root, Some("Projects/Demo")).unwrap(),
+        root.join("Projects/Demo/.chats")
+    );
+
+    // a new chat whose copied note carries writer-chat-project-path: .obsidian is refused and
+    // creates nothing under .obsidian
+    let note = patch::set_property(
+        &fixture("basic.md"),
+        K_PROJECT_PATH,
+        &json!(".obsidian"),
+        None,
+    )
+    .unwrap();
+    let err = save_with(&root, ID, &note, None, &ExpectedWriter::none(), &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::Invalid(ref m) if m.contains("protected")),
+        "{err:?}"
+    );
+    assert!(
+        std::fs::read_dir(root.join(".obsidian/.chats"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "no chat note was created inside .obsidian"
+    );
+
+    // summary_of_path refuses a path inside a protected folder too
+    let err = summary_of_path(&root, ".obsidian/.chats/x.md").unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::Invalid(ref m) if m.contains("protected")),
+        "{err:?}"
+    );
+
+    // the all-chat-dirs walk never enters .obsidian or .git
+    let dirs = all_chat_dirs(&root);
+    assert!(
+        dirs.iter()
+            .all(|d| !d.starts_with(root.join(".obsidian")) && !d.starts_with(root.join(".git"))),
+        "{dirs:?}"
+    );
+}
