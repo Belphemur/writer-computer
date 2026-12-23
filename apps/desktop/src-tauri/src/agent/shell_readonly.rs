@@ -1,6 +1,6 @@
 //! Whether a shell command only reads (ADR 2026-11-30 "Answer read-only shell commands
 //! ourselves"). Pure and Tauri-free; the data is `shared/shell-readonly.json`, the one list of
-//! programs and of the arguments of each that write or run something. A backend that wants to
+//! programs and, for each, the only flags it may be given. A backend that wants to
 //! skip the card for such a command asks [`is_read_only`] and answers itself; nothing here is a
 //! permission rule, so no argument can widen it.
 //!
@@ -10,8 +10,13 @@
 //! the answer fails closed, so what is not understood asks:
 //!
 //! - the program is a bare name of the list (never `./ls` or `/tmp/cat`), with no leading
-//!   `VAR=value` (a changed `PATH` or `LD_PRELOAD` would change which program runs) and none of
-//!   the arguments the list denies (`find -delete`, `sort -o`, `git diff --output`);
+//!   `VAR=value` (a changed `PATH` or `LD_PRELOAD` would change which program runs);
+//! - every word starting with `-` is a flag listed for that program (`find -delete`, `sort -o`
+//!   and `sort --files0-from` are not): a long one exactly (an abbreviation asks), a one-dash
+//!   word exactly or as a cluster of listed letters, where a `valued` letter takes the rest of
+//!   the cluster as its value. The next word is never taken as a value without being judged,
+//!   also after `--`;
+//! - no word starts with `@` (a response file: `strings @list` reads every file named in it);
 //! - nothing live in any segment: the scanner of `bash_rules` records what it saw unquoted, and a
 //!   `$` (also inside double quotes, `$VAR`, `${X:=-delete}`, `$'..'`), `<`, `#`, `{`, `}` (brace
 //!   expansion: `sort a {-o,b}`), `*`, `?` and `[` (a glob can name a path no word does: `cat
@@ -31,20 +36,24 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Rule {
+    /// The sets whose flags are added to this rule's.
+    #[serde(default, rename = "use")]
+    sets: Vec<String>,
     #[serde(default)]
-    deny_exact: Vec<String>,
+    flags: String,
     #[serde(default)]
-    deny_long: Vec<String>,
+    short: String,
     #[serde(default)]
-    deny_short: String,
+    valued: String,
+    #[serde(default)]
+    count_suffix: String,
+    #[serde(default)]
+    any_flag: bool,
     max_operands: Option<usize>,
     operand_prefix: Option<String>,
-    allow_flags: Option<Vec<String>>,
-    #[serde(default)]
-    allow_short: String,
     #[serde(default)]
     operands_only_with: Vec<String>,
     #[serde(default)]
@@ -54,15 +63,42 @@ struct Rule {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Table {
+    #[serde(rename = "$comment")]
+    _comment: String,
+    sets: HashMap<String, Rule>,
     programs: HashMap<String, Rule>,
+}
+
+/// Add the flags of the sets `rule` names (and theirs) to it, and do the same for its
+/// subcommands. A set holds flags only; an unknown name is a broken data file.
+fn expand(rule: &mut Rule, sets: &HashMap<String, Rule>) {
+    for name in std::mem::take(&mut rule.sets) {
+        let mut set = sets
+            .get(&name)
+            .unwrap_or_else(|| panic!("shell-readonly.json has no set {name}"))
+            .clone();
+        expand(&mut set, sets);
+        rule.flags = format!("{} {}", rule.flags, set.flags);
+        rule.short.push_str(&set.short);
+        rule.valued.push_str(&set.valued);
+    }
+    for sub in rule.subcommands.values_mut() {
+        expand(sub, sets);
+    }
 }
 
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../shared/shell-readonly.json"))
-            .expect("shared/shell-readonly.json is valid")
+        let mut table: Table =
+            serde_json::from_str(include_str!("../../../shared/shell-readonly.json"))
+                .expect("shared/shell-readonly.json is valid");
+        for rule in table.programs.values_mut() {
+            expand(rule, &table.sets);
+        }
+        table
     })
 }
 
@@ -389,16 +425,15 @@ fn ps_env_arg(a: &str, prev: &str) -> bool {
     short_letters(a).is_some_and(|l| l.contains('E'))
 }
 
-/// Whether `program` is one of the listed readers and its separate `args` contain none of the
-/// arguments the list denies (`find -delete`, `find -exec`, ...). Shared with the shell gate so
-/// an opaque wrapper is read through when it is only a plain read-only form of the program
-/// (`find` in a skill's folder, without `-exec`). False when the program is not listed or has
-/// subcommands (only top-level flags are judged here).
+/// Whether `program` is one of the listed readers and its separate `args` are all ones the list
+/// allows. Shared with the shell gate so an opaque wrapper is read through when it is only a
+/// plain read-only form of the program (`find` in a skill's folder, without `-exec`). False when
+/// the program is not listed or has subcommands (only top-level flags are judged here).
 pub(super) fn args_allowed(program: &str, args: &[String]) -> bool {
     table()
         .programs
         .get(program)
-        .is_some_and(|rule| rule.subcommands.is_empty() && rule_allows(rule, args))
+        .is_some_and(|rule| rule.subcommands.is_empty() && flags_allowed(rule, args, None))
 }
 
 pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
@@ -416,12 +451,12 @@ pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
         return false;
     };
     let args = &words[1..];
-    args.iter().all(|w| stays_inside(w, root)) && rule_allows(rule, args)
+    args.iter().all(|w| stays_inside(w, root)) && rule_allows(rule, args, root)
 }
 
-fn rule_allows(rule: &Rule, args: &[String]) -> bool {
+fn rule_allows(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
     if rule.subcommands.is_empty() {
-        return flags_allowed(rule, args);
+        return flags_allowed(rule, args, root);
     }
     // `git [--no-pager] <subcommand> ...`: any other global option (-c, -C, --git-dir, ...) runs
     // or points somewhere Writer did not read
@@ -437,7 +472,7 @@ fn rule_allows(rule: &Rule, args: &[String]) -> bool {
     };
     rule.subcommands
         .get(sub.as_str())
-        .is_some_and(|r| flags_allowed(r, &args[first + 1..]))
+        .is_some_and(|r| flags_allowed(r, &args[first + 1..], root))
 }
 
 fn is_long(a: &str) -> bool {
@@ -456,7 +491,7 @@ fn long_name(a: &str) -> &str {
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| {
+    args.iter().take_while(|a| *a != "--").any(|a| {
         if is_long(flag) {
             long_name(a) == flag
         } else {
@@ -465,41 +500,53 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     })
 }
 
-/// The arguments of one program (or git subcommand) against its rule.
-fn flags_allowed(rule: &Rule, args: &[String]) -> bool {
-    let mut operands = 0usize;
-    for a in args {
-        if rule.deny_exact.iter().any(|d| {
-            a == d
-                || a.strip_prefix(d.as_str())
-                    .is_some_and(|r| r.starts_with('='))
-        }) {
+/// `-5`, `-20`, and with a unit of `suffixes` (`find -size -1M`).
+fn is_count(rest: &str, suffixes: &str) -> bool {
+    let digits = rest
+        .strip_suffix(|c: char| suffixes.contains(c))
+        .unwrap_or(rest);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Whether one word starting with `-` is a flag the rule lists.
+fn flag_allowed(rule: &Rule, a: &str, root: Option<&Path>) -> bool {
+    if a == "--" || rule.any_flag {
+        return true;
+    }
+    let listed = |name: &str| rule.flags.split_whitespace().any(|f| f == name);
+    if a.starts_with("--") {
+        return listed(long_name(a));
+    }
+    let rest = &a[1..];
+    if listed(a) || is_count(rest, &rule.count_suffix) {
+        return true;
+    }
+    for (i, c) in rest.char_indices() {
+        if rule.valued.contains(c) {
+            // the rest is this letter's value: `-f/etc/hosts`, `-rf/etc/hosts`
+            return path_inside(&rest[i + c.len_utf8()..], root);
+        }
+        if !rule.short.contains(c) {
             return false;
         }
-        if is_long(a) {
-            let name = long_name(a);
-            // abbreviations count: `--out` is `--output`
-            if rule.deny_long.iter().any(|d| d.starts_with(name)) {
-                return false;
-            }
-            if let Some(allowed) = &rule.allow_flags {
-                if !allowed.iter().any(|f| f == name) {
-                    return false;
-                }
-            }
-        } else if let Some(letters) = short_letters(a) {
-            if letters.chars().any(|c| rule.deny_short.contains(c)) {
-                return false;
-            }
-            if rule.allow_flags.is_some()
-                && (rule.allow_short.is_empty()
-                    || !letters.chars().all(|c| rule.allow_short.contains(c)))
-            {
-                return false;
-            }
-        } else if a.starts_with('-') && a.len() > 1 {
-            // `-5`, `-1`: a count, not a letter option
-        } else {
+    }
+    true
+}
+
+/// The arguments of one program (or git subcommand) against its rule.
+fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
+    let mut operands = 0usize;
+    let mut options_ended = false;
+    for a in args {
+        if a.starts_with('@') {
+            return false;
+        }
+        let dashed = a.len() > 1 && a.starts_with('-');
+        // a word after `--` that looks like a flag is judged as one too, and counted
+        if dashed && !flag_allowed(rule, a, root) {
+            return false;
+        }
+        if options_ended || !dashed {
             if rule
                 .operand_prefix
                 .as_ref()
@@ -509,25 +556,24 @@ fn flags_allowed(rule: &Rule, args: &[String]) -> bool {
             }
             operands += 1;
         }
+        options_ended |= a == "--";
     }
     if rule.max_operands.is_some_and(|m| operands > m) {
         return false;
     }
     // a listing form takes no operand unless a flag says what the operand is (a pattern, a commit)
     operands == 0
-        || rule.allow_flags.is_none()
+        || rule.operands_only_with.is_empty()
         || rule.operands_only_with.iter().any(|f| has_flag(args, f))
 }
 
 /// Whether a word stays where the agent works: it names no path outside the vault. Looked at
-/// whole, after the `=` of an option and after the letter of a short option (`-f/etc/hosts`).
+/// whole and after the `=` of an option; the value attached to a short option is
+/// [`flag_allowed`]'s.
 fn stays_inside(word: &str, root: Option<&Path>) -> bool {
     let mut parts = vec![word];
     if let Some((_, value)) = word.split_once('=') {
         parts.push(value);
-    }
-    if word.starts_with('-') && !word.starts_with("--") && word.len() > 2 {
-        parts.push(&word[word.char_indices().nth(2).map_or(word.len(), |(i, _)| i)..]);
     }
     parts.into_iter().all(|p| path_inside(p, root))
 }
@@ -722,6 +768,97 @@ mod tests {
             "../bin/ls",
             "r''m x",
             "\\rm x",
+        ] {
+            no(c);
+        }
+    }
+
+    #[test]
+    fn a_value_attached_or_bundled_is_the_same_flag() {
+        for c in [
+            "head -n5 a",
+            "head -c100 a",
+            "tail -n +5 a",
+            "cut -d, -f1 a",
+            "cut -d',' -f 2 a",
+            "sort -k2 -t, -rn a",
+            "sort -k 2,2 a",
+            "grep -A3 -B2 x a",
+            "grep -rn --include='*.md' --exclude-dir=node_modules x .",
+            "rg -n -g'*.md' --type md -C3 x",
+            "find . -type f -size -1M -mtime -7",
+            "find . -maxdepth 2 -not -path './.git/*' -print0",
+            "ls -1a",
+            "du -h -d1 .",
+            "stat -f %z a",
+            "tree -L2",
+            "git log -n5 --stat --graph --decorate",
+            "git log -p -S'needle' -- a.md",
+            "git diff --cached --stat -U3",
+            "git status -sb",
+            "git show --name-only -M HEAD",
+            "git blame -L1,5 a.md",
+            "git log --pretty=format:%h --since='2 weeks ago'",
+            "sort -- a",
+            "grep -- x a",
+            "echo '---'",
+            "printf '%s\n' a",
+        ] {
+            yes(c);
+        }
+        for c in [
+            "sort -bo out a",
+            "tail -5f log",
+            "tail -n5f -f log",
+            "find . -L -name x",
+            "find -- . -delete",
+            "uniq -- a out",
+            "uniq -- -c out",
+            "grep -e'@x' -- -f @y a",
+            "grep '@todo' a",
+            "git diff @~1",
+            "git branch newname -- --merged",
+            "git remote show origin",
+            "git log --show-signature",
+            "git rev-list --stdin",
+            "git blame --contents=a b",
+            "git ls-files --exclude-from=x",
+            "tree -Lo out",
+            "xxd -r a",
+            "date -f a",
+        ] {
+            no(c);
+        }
+    }
+
+    /// A list a program reads names files no argument shows.
+    #[test]
+    fn files_named_by_a_list_ask() {
+        for c in [
+            "sort --files0-from=list",
+            "sort --files0-from list",
+            "sort --files0=list",
+            "wc --files0-from=list",
+            "du --files0-from=list",
+            "find -files0-from list",
+            "md5sum -c list",
+            "md5sum --check list",
+            "md5sum --che list",
+            "sha1sum -c list",
+            "sha256sum -bc list",
+            "shasum -c list",
+            "md5 -c list",
+            "cksum --check list",
+            "file -f list",
+            "file --files-from=list",
+            "file -bf list",
+            "strings @list",
+            "strings -- @list",
+            "strings '@list'",
+            "cat @list",
+            "grep -rf/etc/hosts a",
+            "tail -1f log",
+            "printf -v PATH x",
         ] {
             no(c);
         }
@@ -999,10 +1136,68 @@ mod tests {
         ] {
             assert!(!t.programs.contains_key(p), "{p} is listed");
         }
-        // every git subcommand with a whitelist of flags says which short letters it takes
-        for (name, r) in &t.programs["git"].subcommands {
-            if r.allow_flags.is_some() {
-                assert!(!r.allow_short.is_empty(), "{name}");
+        // every set is used, and every listed word is a flag
+        let used: Vec<String> = {
+            let raw: serde_json::Value =
+                serde_json::from_str(include_str!("../../../shared/shell-readonly.json")).unwrap();
+            fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+                if let Some(o) = v.as_object() {
+                    for (k, x) in o {
+                        match x.as_array() {
+                            Some(a) if k == "use" => {
+                                out.extend(a.iter().map(|n| n.as_str().unwrap().to_string()))
+                            }
+                            _ => walk(x, out),
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(&raw, &mut out);
+            out
+        };
+        for name in t.sets.keys() {
+            assert!(used.contains(name), "set {name} is not used");
+        }
+        for (name, rule) in &t.programs {
+            for r in std::iter::once(rule).chain(rule.subcommands.values()) {
+                for f in r.flags.split_whitespace() {
+                    assert!(f.starts_with('-') && f.len() > 1, "{name}: {f}");
+                }
+                for c in r.valued.chars() {
+                    assert!(!r.short.contains(c), "{name}: -{c} is both");
+                }
+            }
+        }
+    }
+
+    /// Every listed flag of every program is read-only on its own, and a flag that is not
+    /// listed asks: the lists are the only way in.
+    #[test]
+    fn each_program_takes_its_listed_flags_and_no_other() {
+        let check = |prefix: &str, r: &Rule| {
+            for f in r.flags.split_whitespace() {
+                yes(&format!("{prefix} {f}"));
+            }
+            for c in r.short.chars().chain(r.valued.chars()) {
+                yes(&format!("{prefix} '-{c}'"));
+            }
+            if !r.any_flag {
+                for other in ["--no-such-flag", "--files0-from=x", "--output=x"] {
+                    if r.flags.split_whitespace().all(|f| f != long_name(other)) {
+                        no(&format!("{prefix} {other}"));
+                    }
+                }
+                no(&format!("{prefix} '-!'"));
+                no(&format!("{prefix} @list"));
+            }
+        };
+        for (name, rule) in &table().programs {
+            if rule.subcommands.is_empty() {
+                check(name, rule);
+            }
+            for (sub, r) in &rule.subcommands {
+                check(&format!("{name} {sub}"), r);
             }
         }
     }

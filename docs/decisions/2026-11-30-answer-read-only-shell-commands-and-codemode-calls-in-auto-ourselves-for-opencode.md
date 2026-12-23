@@ -117,3 +117,13 @@ This partly supersedes item 4 of "Amended 2026-11-24 (later, decided with the us
 ### Amended 2026-12-12: `auto` answers every shell command
 
 [ADR 2026-12-12](2026-12-12-answer-every-shell-command-in-auto-in-the-opencode-backend.md) — decided with the user. The "unseen shell commands" exception of the 2026-12-07 amendment above is gone: in `auto` every shell request is answered `once`, direct or inside a script, seen or not, a process-environment read included. The read-only shell answer above is unchanged in the other modes, and the shell gate still refuses what it refuses first.
+
+### Amended 2026-12-23: the read-only list is an allow-list of flags (decided in auto mode, review)
+
+The list named each program's writing or running arguments, so a flag nobody had thought of was allowed: `sort --files0-from=list`, `md5sum -c list` and `strings @list` read every file named in the list, anywhere on disk. The same held for `file -f`, `find -files0-from`, `wc` and `du --files0-from`, `printf -v PATH` (which changes the programs the rest of the line runs), and for the words the check read badly (`tail -5f`, `grep -rf/etc/hosts`). This replaces the "listed program with an unknown writing flag" consequence above.
+
+- `shared/shell-readonly.json` lists, per program and per git subcommand, the only flags it may be given. A flag not listed asks. Long flags match exactly, so an abbreviation asks. There are no deny lists. Programs that only print their words (`echo`, `true`, `false`) take any flag.
+- A one-dash word is a listed whole word (`find -name`) or a cluster of listed letters, where a `valued` letter takes the rest of the cluster. No following word is ever skipped as a value: each word starting with `-` is judged, also after `--`. A letter is `valued` only when it takes a value on both the BSD and the GNU program.
+- A word starting with `@` asks, for every program (response files). This also cards `grep '@todo' a` and `git diff @~1`.
+- Flags that follow links are left out where they are not common (`find -L`, `rg -L`, `du -L`); `grep -R` and `file -L` stay.
+- A safe flag missing from the list costs a card; adding it is one word of JSON.
