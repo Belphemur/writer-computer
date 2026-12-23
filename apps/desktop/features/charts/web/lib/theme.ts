@@ -72,6 +72,11 @@ export function seriesPalette(accent: string, named: readonly string[]): string[
   return [accent, ...named.filter((_, i) => i !== closest)];
 }
 
+/** The colour of the series, or the slice, at `index`: drawn and named with the same one. */
+export function seriesColor(palette: readonly string[], index: number): string {
+  return palette[index % palette.length]!;
+}
+
 export function readChartTheme(el: HTMLElement): ChartTheme {
   const c = readCanvasColors<Role | Hue>(el, COLORS);
   return {

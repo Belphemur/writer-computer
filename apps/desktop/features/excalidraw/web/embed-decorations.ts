@@ -37,11 +37,11 @@ class DrawingEmbedWidget extends ReactBlockWidget {
     return this.embed.target;
   }
 
-  protected content(host: HTMLElement): ReactElement {
+  protected content(_host: HTMLElement, view: EditorView): ReactElement {
     return createElement(DrawingEmbed, {
       target: this.embed.target,
       notePath: this.notePath,
-      host,
+      view,
     });
   }
 }

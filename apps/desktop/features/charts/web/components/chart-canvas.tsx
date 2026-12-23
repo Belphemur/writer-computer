@@ -3,12 +3,13 @@ import { useDateFormat } from "@/hooks/use-date-format";
 import { onThemeChange } from "@/lib/canvas-colors";
 import { formatWallDate } from "@/lib/stored-date";
 import type { ChartReady } from "../ipc";
-import { chartOption, structureKey } from "../lib/chart-option";
+import { chartOption, fitOption, structureKey, type Size } from "../lib/chart-option";
 import type { ChartInstance } from "../lib/echarts-lib";
 import { echartsLibrary } from "../lib/echarts-loader";
 import { readChartTheme, type ChartTheme } from "../lib/theme";
 import { chartTooltip } from "../lib/tooltip";
 import { reportDrawFailure } from "../lib/use-chart";
+import { Retry } from "./buttons";
 
 /** The screen's pixel ratio, current when the window moves to another display. */
 function usePixelRatio(): number {
@@ -44,12 +45,24 @@ function useChartTheme(ref: RefObject<HTMLElement | null>): ChartTheme | null {
   return theme;
 }
 
+const sizeOf = (el: HTMLElement): Size => ({ width: el.clientWidth, height: el.clientHeight });
+
+/** What a live chart shows, for the events that come between two draws. */
+interface Drawn {
+  chart: ChartInstance;
+  key: string;
+  table: ChartReady;
+  /** The legend's switches: a name that is false is off. */
+  selected: Record<string, boolean>;
+}
+
 /**
  * The one renderer of a chart: ECharts on a canvas that fills its box. `interactive` adds zoom and
  * pan on the axes, tooltips and the legend's switches; without it the chart is a picture that takes
  * no pointer or wheel, so the note under it scrolls. New data and new colours are merged into the
  * same chart, so the zoom and the hidden series stay; `resetZoom` is null while it shows
- * everything.
+ * everything. When ECharts does not load or draw, Retry starts over with a new chart; a picture has
+ * none, a click opens the full screen, which has.
  */
 export function ChartCanvas({
   table,
@@ -66,7 +79,8 @@ export function ChartCanvas({
   const box = useRef<HTMLDivElement>(null);
   const [chart, setChart] = useState<ChartInstance | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const drawn = useRef<{ chart: ChartInstance; key: string } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const drawn = useRef<Drawn | null>(null);
   const zoomed = useRef(onZoomed);
   const ratio = usePixelRatio();
   const theme = useChartTheme(box);
@@ -98,8 +112,16 @@ export function ChartCanvas({
                 }),
         );
       });
+      made.on("legendselectchanged", (e) => {
+        if (drawn.current) drawn.current.selected = (e as Pick<Drawn, "selected">).selected;
+      });
       if (typeof ResizeObserver !== "undefined") {
-        sizes = new ResizeObserver(() => made.resize());
+        sizes = new ResizeObserver(() => {
+          // drawn once, by `resize`, and without sending the data again
+          const now = drawn.current?.chart === made ? drawn.current : null;
+          if (now) made.setOption(fitOption(now.table, sizeOf(el)), { lazyUpdate: true });
+          made.resize();
+        });
         sizes.observe(el);
       }
       setChart(made);
@@ -111,24 +133,31 @@ export function ChartCanvas({
       setChart(null);
       zoomed.current?.(null);
     };
-  }, [ratio]);
+  }, [ratio, attempt]);
 
   useEffect(() => {
-    if (!chart || !theme) return;
+    const el = box.current;
+    if (!chart || !theme || !el) return;
     const formatDate = (iso: string) => formatWallDate(iso, format);
     const key = structureKey(table);
-    const same = drawn.current?.chart === chart && drawn.current.key === key;
+    const last = drawn.current;
+    const same = last?.chart === chart && last.key === key;
     try {
       chart.setOption(
         chartOption(table, {
           theme,
           interactive,
           formatDate,
-          tooltip: chartTooltip(table, formatDate),
+          size: sizeOf(el),
+          tooltip: chartTooltip(table, {
+            formatDate,
+            palette: theme.palette,
+            isOff: (name) => drawn.current?.selected[name] === false,
+          }),
         }),
         { notMerge: !same },
       );
-      drawn.current = { chart, key };
+      drawn.current = { chart, key, table, selected: same ? last.selected : {} };
       setFailure(null);
       if (!same) zoomed.current?.(null);
     } catch (e) {
@@ -137,6 +166,11 @@ export function ChartCanvas({
       setFailure("The chart could not be drawn");
     }
   }, [chart, table, theme, interactive, format]);
+
+  const retry = () => {
+    setFailure(null);
+    setAttempt((n) => n + 1);
+  };
 
   return (
     <div className="relative h-full w-full">
@@ -150,9 +184,10 @@ export function ChartCanvas({
       {failure ? (
         <div
           role="alert"
-          className="absolute inset-0 flex items-center justify-center bg-[var(--bg-base)] text-[12px] text-[var(--text-muted)]"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[var(--bg-base)] text-[12px] text-[var(--text-muted)]"
         >
           {failure}
+          {interactive ? <Retry onClick={retry} /> : null}
         </div>
       ) : null}
     </div>

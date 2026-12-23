@@ -18,7 +18,7 @@ import { series, table } from "./helpers/tables";
 type Fake = {
   options: Record<string, unknown>[];
   merged: boolean[];
-  on: Record<string, () => void>;
+  on: Record<string, (event?: unknown) => void>;
   actions: unknown[];
   zoom: { start: number; end: number };
   disposed: boolean;
@@ -29,6 +29,9 @@ const env = vi.hoisted(() => ({
   asked: [] as string[],
   opened: [] as { path: string; intent: string }[],
   resolved: {} as Record<string, string | null>,
+  resolveError: null as string | null,
+  loadError: null as Error | null,
+  sizes: [] as (() => void)[],
   batches: new Set<(b: unknown) => void>(),
 }));
 
@@ -49,9 +52,10 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@/lib/tauri", async (importActual) => ({
   ...(await importActual<typeof import("@/lib/tauri")>()),
-  resolveWikiLinkTarget: vi.fn(async (target: string) =>
-    target in env.resolved ? env.resolved[target] : `/v/${target}`,
-  ),
+  resolveWikiLinkTarget: vi.fn(async (target: string) => {
+    if (env.resolveError) throw env.resolveError;
+    return target in env.resolved ? env.resolved[target] : `/v/${target}`;
+  }),
 }));
 vi.mock("@/hooks/editor-api", async (importActual) => ({
   ...(await importActual<typeof import("@/hooks/editor-api")>()),
@@ -59,6 +63,15 @@ vi.mock("@/hooks/editor-api", async (importActual) => ({
   navigateToFile: vi.fn(async (path: string) => void env.opened.push({ path, intent: "current" })),
   openFileFromLink: vi.fn(async (path: string) => void env.opened.push({ path, intent: "new" })),
 }));
+// the loader of the library, whose first load can fail; the library itself is a fake
+vi.mock("../web/lib/echarts-loader", async () => {
+  const lib = await import("../web/lib/echarts-lib");
+  return {
+    echartsLibrary: {
+      loadOrError: async () => (env.loadError ? { error: env.loadError.message } : { lib }),
+    },
+  };
+});
 vi.mock("../web/lib/echarts-lib", () => ({
   createChart: () => {
     const fake: Fake = {
@@ -75,7 +88,7 @@ vi.mock("../web/lib/echarts-lib", () => ({
         fake.options.push(o);
         fake.merged.push(!notMerge);
       },
-      on: (event: string, run: () => void) => (fake.on[event] = run),
+      on: (event: string, run: (e?: unknown) => void) => (fake.on[event] = run),
       getOption: () => ({ dataZoom: [fake.zoom] }),
       dispatchAction: (a: unknown) => fake.actions.push(a),
       resize: () => {},
@@ -84,8 +97,10 @@ vi.mock("../web/lib/echarts-lib", () => ({
   },
 }));
 
+import building from "@shared/index-building.json";
 import { editorNotePath } from "@/lib/editor-views";
 import { closeFullscreen } from "@/lib/fullscreen-overlay";
+import { pageSlotProps, PAGE_ACTIVE_ATTR } from "@/lib/page-visibility";
 import { prosemarkMarkdownSyntaxExtensions } from "@/lib/prosemark-core/main";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { ChartView } from "../web/components/chart-view";
@@ -93,6 +108,8 @@ import { chartEmbedDecorations } from "../web/embed-decorations";
 import { REDRAW_DEBOUNCE_MS } from "../web/lib/use-chart";
 
 const SALES = table({ type: "bar" }, "text", [series("a")], [["Jan", 1]]);
+/** The same chart after an edit of its data. */
+const sales = (value: number) => table({ type: "bar" }, "text", [series("a")], [["Jan", value]]);
 const BASE = { ...SALES, source: { link: "[[P.base#Open]]", kind: "base", path: "P.base" } };
 
 let el: HTMLElement;
@@ -120,6 +137,7 @@ const click = (target: Element, init: MouseEventInit = {}, type = "click") =>
 beforeEach(() => {
   env.charts.length = env.asked.length = env.opened.length = 0;
   env.resolved = {};
+  env.resolveError = env.loadError = null;
   env.batches.clear();
   env.answer = async () => SALES;
   useWorkspaceStore.setState({ root: "/v", workspaceEpoch: 1 });
@@ -147,7 +165,9 @@ describe("the tab", () => {
     await settle(5);
     expect(env.charts).toHaveLength(1);
     expect((env.charts[0]!.options.at(-1)!.dataZoom as unknown[]).length).toBe(1);
-    expect(id("chart-canvas")!.getAttribute("aria-label")).toBe("Chart Sales");
+    expect(id("chart-canvas")!.getAttribute("aria-label")).toBe(
+      "Chart Sales, bar, 1 series, 1 row",
+    );
     await act(async () => root.render(null));
     expect(env.charts[0]!.disposed).toBe(true);
   });
@@ -204,7 +224,7 @@ describe("the tab", () => {
 
   it("an index being built says so and draws when it is ready", async () => {
     env.answer = async () => {
-      throw "the index is still being built";
+      throw `IO error: ${building.message}`;
     };
     await show();
     expect(id("chart-message")!.textContent).toContain("Indexing the vault");
@@ -224,6 +244,62 @@ describe("the tab", () => {
     await click(id("chart-message")!.querySelector("button")!);
     await settle(5);
     expect(env.charts).toHaveLength(1);
+  });
+
+  it("a failed load of the library shows, and Retry loads it again and draws", async () => {
+    env.loadError = new Error("echarts failed to load: offline");
+    await show();
+    const failure = () => document.querySelector<HTMLElement>("[role=alert]");
+    expect(failure()!.textContent).toContain("echarts failed to load: offline");
+    expect(env.charts).toHaveLength(0);
+    env.loadError = null;
+    await click(failure()!.querySelector("button")!);
+    await settle(5);
+    expect(failure()).toBeNull();
+    expect(env.charts).toHaveLength(1);
+    expect(env.charts[0]!.options).toHaveLength(1);
+  });
+
+  it("a series the legend switched off leaves the tooltip, until the chart is drawn from scratch", async () => {
+    const two = (type: "bar" | "line") =>
+      table({ type }, "text", [series("a", type), series("b", type)], [["Jan", 1, 2]]);
+    env.answer = async () => two("bar");
+    await show();
+    const [chart] = env.charts;
+    const hover = () => {
+      const { formatter } = chart!.options.at(-1)!.tooltip as {
+        formatter: (p: unknown) => HTMLElement;
+      };
+      return formatter([{ seriesIndex: 1, dataIndex: 0 }]).textContent;
+    };
+    expect(hover()).toBe("Jana1b2");
+    await act(async () => chart!.on.legendselectchanged!({ selected: { a: false, b: true } }));
+    expect(hover()).toBe("Janb2");
+    env.answer = async () => two("line");
+    await changed(["Sales.chart"]);
+    await redrawn();
+    expect(hover()).toBe("Jana1b2");
+  });
+
+  it("a new size cuts the names again without sending the data", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(run: () => void) {
+          env.sizes.push(run);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    await show();
+    const [chart] = env.charts;
+    const before = chart!.options.length;
+    await act(async () => env.sizes.at(-1)!());
+    expect(chart!.options).toHaveLength(before + 1);
+    expect(chart!.options.at(-1)).toHaveProperty("title");
+    expect(chart!.options.at(-1)).not.toHaveProperty("series");
+    vi.unstubAllGlobals();
   });
 
   it("Reset zoom is there only while zoomed, and shows the whole chart", async () => {
@@ -258,15 +334,38 @@ describe("staying current", () => {
     await changed(["Notes/Other.md"]);
     await redrawn();
     expect(env.asked).toHaveLength(1);
+    env.answer = async () => sales(2);
     await changed(["Notes/Budget.md"]);
     await changed(["Notes/Budget.md"]);
     await redrawn();
     expect(env.asked).toHaveLength(2); // a burst is one request
+    env.answer = async () => sales(3);
     await changed(["Sales.chart"]);
     await redrawn();
     expect(env.asked).toHaveLength(3);
     expect(env.charts).toHaveLength(1);
     expect(env.charts[0]!.merged).toEqual([false, true, true]);
+  });
+
+  it("an answer equal to the one on screen draws nothing", async () => {
+    await show();
+    await changed(["Sales.chart"]);
+    await redrawn();
+    expect(env.asked).toHaveLength(2);
+    expect(env.charts[0]!.options).toHaveLength(1);
+  });
+
+  it("a batch during a request is not judged by the source the chart is leaving", async () => {
+    await show();
+    let answer!: (t: ChartTable) => void;
+    env.answer = () => new Promise((r) => (answer = r));
+    await changed(["Sales.chart"]); // now it names a table of another note
+    await redrawn();
+    const source = { link: "[[Plan#^t]]", kind: "table", path: "Notes/Plan.md" };
+    await changed(["Notes/Plan.md"]);
+    await act(async () => answer({ ...SALES, source }));
+    await redrawn();
+    expect(env.asked).toHaveLength(3);
   });
 
   it("over a base: any file", async () => {
@@ -390,6 +489,35 @@ describe("in a note", () => {
     await changed(["Missing.chart"]);
     await settle(10);
     expect(pictures()).toHaveLength(1);
+  });
+
+  it("an index being built is a state of its own, and the picture comes with the first scan's end", async () => {
+    env.resolveError = `IO error: ${building.message}`;
+    await note("text\n\n![[Sales.chart]]\n");
+    const box = document.querySelector<HTMLElement>("[data-chart-embed]")!;
+    expect(box.textContent).toBe("Indexing the vault");
+    env.resolveError = null;
+    await changed([], { full: true });
+    await settle(10);
+    expect(pictures()).toHaveLength(1);
+  });
+
+  it("in a tab that is not shown it only remembers it is stale, and asks once when shown", async () => {
+    for (const [name, value] of Object.entries(pageSlotProps("file", false))) {
+      el.setAttribute(name, String(value));
+    }
+    await note("text\n\n![[Sales.chart]]\n");
+    expect(env.asked).toHaveLength(1);
+    await changed(["Sales.chart"]);
+    await changed(["Sales.chart"]);
+    await redrawn();
+    expect(env.asked).toHaveLength(1);
+    el.setAttribute(PAGE_ACTIVE_ATTR, "true");
+    await settle(10);
+    expect(env.asked).toHaveLength(2);
+    await changed(["Sales.chart"]);
+    await redrawn();
+    expect(env.asked).toHaveLength(3);
   });
 
   it("the source line shows, with the picture under it, while the caret is on it", async () => {

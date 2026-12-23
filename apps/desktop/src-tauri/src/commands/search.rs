@@ -3,8 +3,7 @@
 //! there is no separate file walker. See `index/names.rs`.
 
 use crate::commands::blocking;
-use crate::commands::index::app_err;
-use crate::commands::index::window_index;
+use crate::commands::index::{app_err, index_building, window_index};
 use crate::error::AppError;
 use crate::index::names::{NameFilter, RankContext};
 use serde::Serialize;
@@ -137,9 +136,7 @@ pub async fn find_file_by_name(
         match found.into_iter().next() {
             Some(rel) => Ok(Some(index.root().join(rel).to_string_lossy().into_owned())),
             None if index.is_ready() => Ok(None),
-            None => Err(AppError::Io(
-                "workspace index is still building; the file may not be indexed yet".into(),
-            )),
+            None => Err(index_building()),
         }
     })
     .await
@@ -177,9 +174,7 @@ pub async fn resolve_wiki_link(
         match index.resolve_link(&from, &target).map_err(app_err)? {
             Some(rel) => Ok(Some(index.root().join(rel).to_string_lossy().into_owned())),
             None if index.is_ready() => Ok(None),
-            None => Err(AppError::Io(
-                "workspace index is still building; the link may not resolve yet".into(),
-            )),
+            None => Err(index_building()),
         }
     })
     .await

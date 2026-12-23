@@ -130,19 +130,22 @@ Built 2026-12-23: the tab, the embed and the full screen. The spike's numbers an
 | `components/chart-canvas.tsx`    | The one renderer.                                                                                                                                                                             |
 | `components/chart.tsx`           | The chart with its states, source link, warnings and Reset zoom: the one component of the tab (`chart-view.tsx`), the embed (`chart-embed.tsx`) and the full screen (`chart-fullscreen.tsx`). |
 
-Core: the page kind `chart` (`claimsWhenOff`), `isChartPath`, the chart glyph on a sidebar row. Shared pieces moved to core, so nothing was copied: `lib/block-embed.ts` (where an embed may stand and its decoration shape; the Bases, drawing and PDF embeds use it too), `hooks/use-embedded-file.ts` (from Bases), `hooks/use-index-changed.ts`, `lib/canvas-colors.ts` (from the graph), `lib/error-message.ts` (from Bases).
+Core: the page kind `chart` (`claimsWhenOff`), `isChartPath`, the chart glyph on a sidebar row. Shared pieces in core: `lib/block-embed.ts` (where an embed may stand and its decoration shape), `hooks/use-embedded-file.ts` (from Bases: the file an embed names, its states and their text) and `hooks/use-pane-shown.ts`, all for every embed (Bases, drawings, PDFs, charts; the last for Bases and charts); `embedLinkProps` in `lib/link-activation.ts` (a picture that is a link: the drawing's gestures, first copied here, now one piece for both); `hooks/use-index-changed.ts`, `lib/canvas-colors.ts` (from the graph), `lib/error-message.ts` and `lib/json-equal.ts` (from Bases).
 
 Rules decided while building (all decided in auto mode, review):
 
 - **The x axis.** A scatter's number is a value axis. A date is a time axis, its rows drawn in time order (so `sort: -x` chooses the rows of a `limit`, not the direction). Everything else is one category per row, by place, a repeated name included. Dates that repeat are categories too for bars, lines and areas (on a time axis they would cover each other); points stay on the time axis. A number that is not a scatter's `x` is a name (`2026`).
-- Dates are drawn on the wall clock as Rust wrote them (the chart runs on UTC, so no day has 23 hours). Categories and tooltips show them in the format of `appearance.date-format`; the ticks of a time axis are ECharts'.
+- Dates are drawn on the wall clock as Rust wrote them (the chart runs on UTC, so no day has 23 hours). Categories and tooltips show them in the format of `appearance.date-format`.
+- **The marks of a time axis** are the rows' own dates, in that same format, up to 60 rows (a label that would overlap its neighbour is left out). ECharts marks the first of each month or year, so a bar of `2026-01-31` stood beside `Feb` and one of `2023-12-31` beside `2024`. Above 60 rows the marks are ECharts': there a month-end point still sits just before the mark of the next month, and only the tooltip names its date.
 - `stack` piles bars with bars and areas with areas, on their own axis; a line is never stacked. `yLabel` names the left axis, or the right one when it is the only one.
-- **A pie** draws no slice for a value below zero and says how many it left out, as a warning. Two slices with one name have two colours and one entry in the legend, which switches both.
+- **A pie** draws no slice for a value below zero and says how many it left out, as a warning. With no value above zero it is "No data"; zeroes are never drawn as equal parts. Two slices with one name are two entries in the legend, each with its colour and its switch.
+- **A tooltip** over an axis lists every series of the row, read from the table, except those the legend switched off. ECharts only says which row: it thins each dense line on its own and names just the series that kept that point.
+- **Long names.** ECharts cuts a title, a legend entry or an axis name only when told a width, so they get one from the chart's box (`fitOption`), again on a resize without sending the data. A tooltip line is cut at 240 px.
 - A point with no neighbour in a dense line (more than 60 rows) keeps its marker; the others have none.
 - **Colours.** The accent first, then the app's named colours (`shared/project-colors.json`) without the one closest to the accent, in the order blue, green, purple, red, teal, yellow, pink, orange; they repeat past eight. Among the orders of these colours it is the best that starts with blue: neighbours differ by at least 10.6 (OKLab, ×100) under simulated protanopia and deuteranopia in both themes. The dark values are lighter than a palette made for charts would be, and the default orange accent is just under 3:1 on white (2.87).
 - **Zoom** is of the axes: the wheel zooms and a drag pans the x axis (both axes of a scatter); a pie does not zoom. "Reset zoom" shows while zoomed. No shortcut, and none of the picture viewers' zoom pieces, which scale an image.
 - **An embed** is 320 px high in every state, so nothing under it moves while it loads. It shows the count of warnings as text; the list is one click away, in the full screen. It lists at most four problems.
-- **An index being built** shows "Indexing the vault" and is asked again when the index reports a change; it and a failed read have Retry in the tab and the full screen.
+- **An index being built** shows "Indexing the vault" and is asked again when the index reports a change; it, a failed read and a renderer that did not load or draw have Retry in the tab and the full screen. An embed has none: a click opens the full screen. After a Retry there, an embed whose own renderer had failed still says so until its note is opened again. An embed whose file is not found yet says "Indexing the vault" too, and appears when the scan reaches it.
 
 ## Block ids on tables (core, phase 1)
 
@@ -196,6 +199,7 @@ Every edit (the commands, Tab and Enter, paste, format on leave, the rendered ta
 - **States**, each with terse text: loading; no data (the source resolved to no rows); an error naming the cause (a bad file with the key, an unresolved source, a failed view); warnings (unparsable cells, renamed columns) as a count that opens the list.
 - **Theme**: colours from the app theme, following a light/dark, accent or contrast change.
 - **Safety**: tooltips and labels render data as text, never HTML. The renderer makes no network request.
+- **Screen reader**: the canvas is one image named by the chart's name, form and size (`Chart Sales, bar, 2 series, 12 rows`). Limits: the zoom and the legend's switches need a pointer, and colour alone tells lines apart.
 - **Off**: with the feature off, the tab says so (Turn on, Open as text), embeds stay plain links, and nothing of ECharts loads.
 
 ## Live
@@ -203,7 +207,9 @@ Every edit (the commands, Tab and Enter, paste, format on leave, the rendered ta
 - One source of truth: `index://changed`. It covers outside changes and Writer's own saves, and comes once the index holds them.
 - Over a base: any batch, since its rows may come from any file. Over a table: a batch with that note. Either: a batch with the chart file (an agent, sync), and a full one.
 - Debounced like Bases embeds (200 ms). One request at a time: a change during it asks once more after it, so an older answer never replaces a newer one. The chart on screen stays until the new data is there.
-- A tab that is not shown only remembers that it is stale, and asks when it is shown.
+- A tab that is not shown only remembers that it is stale, and asks when it is shown. An embed follows the tab of its note (`hooks/use-pane-shown.ts`, the Bases embeds too).
+- An answer equal to the one on screen draws nothing. The compare (`lib/json-equal.ts`) stops at the first difference and builds no text: at the bounds (10,000 rows of 50 series) 4 to 11 ms in Node, against a redraw of 140 to 315 ms.
+- A batch that comes during a request always asks once more: the source on screen may be the one the chart is leaving.
 
 ## Commands
 
@@ -272,4 +278,6 @@ Phase 3b (the real components were driven in headless Chrome with a fake backend
 - A window moved between displays of different pixel ratios: Chrome's emulation sends no event for it, so only the redraw was seen, after a resize event.
 - An accent, contrast or light/dark change from Settings with a chart on screen, and vibrancy behind a chart's tab.
 - The memory of many charts in kept-alive tabs.
+- Retry after the ECharts chunk failed to load: a webview may remember the failed import and refuse it again until the window reloads (tested with a fake loader only).
+- An embed in a note behind another tab: nothing asked for while hidden, one redraw when shown. A note opened while the first scan of a large vault runs: its embeds appear by themselves.
 - The off page and the embeds as links after switching the feature off with a chart open.

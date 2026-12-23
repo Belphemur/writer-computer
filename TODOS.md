@@ -280,6 +280,7 @@ Git: gix for everything but push and LFS, and Clone from Git ([ADR gix](docs/dec
 - [ ] Website download (2026-11-23): Chrome's reduced user agent says `x86_64` on every Linux machine and Chromebook, so ARM visitors get the x86_64 build. Read `navigator.userAgentData.getHighEntropyValues(["architecture"])` in `useDownloadOs` when it exists, else the user agent (`apps/website/src/download.ts`).
 - [ ] Website, for the owner: Cloudflare's managed robots.txt and AI-crawler 403s (dashboard), GitHub repo homepage and topics.
 - [ ] Telemetry review follow-ups: promote `track(&str)` to an `Event` enum with a unit test that parses the event table out of `docs/telemetry.md`; factor the enable and once-per-session state machine off the `OnceLock` static so `apply_settings` and the consent-time `app_opened` path get unit coverage; a keyed e2e build so `telemetry-consent.spec.js` runs in CI.
+- [ ] Low, DRY (review of charts phase 3b, 2026-12-23): `useBaseQuery` (`features/bases/web/view/use-base-query.ts`) keeps its own index listener and `features/bases/web/ipc.ts` its own `onIndexChanged` beside core's `useIndexChanged` (`src/hooks/use-index-changed.ts`). Move Bases to the core hook; its "live updates" error (`liveError`) needs a way out of the hook first.
 
 ## Backlog
 

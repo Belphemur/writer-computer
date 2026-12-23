@@ -58,9 +58,18 @@ const env = vi.hoisted(() => ({
   }[],
   opened: [] as { path: string; intent: string }[],
   urls: [] as string[],
+  missing: new Set<string>(),
+  batches: new Set<(batch: unknown) => void>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (event: string, handler: (e: { payload: unknown }) => void) => {
+    const h = (payload: unknown) => handler({ payload });
+    if (event === "index://changed") env.batches.add(h);
+    return () => env.batches.delete(h);
+  }),
+}));
 vi.mock("@/lib/tauri", () => ({
   readFile: vi.fn(async (p: string) => ({ content: env.disk[p] ?? "" })),
   writeFile: vi.fn(),
@@ -82,7 +91,8 @@ vi.mock("@/hooks/editor-api", () => ({
 }));
 vi.mock("@/lib/link-activation", async (importActual) => ({
   ...(await importActual<typeof import("@/lib/link-activation")>()),
-  resolveVaultLink: async (raw: string) => ({ kind: "internal", path: `/v/${raw}` }),
+  resolveVaultLink: async (raw: string) =>
+    env.missing.has(raw) ? { kind: "unresolved" } : { kind: "internal", path: `/v/${raw}` },
   // the resolver and the opening are the shared module's own (tested there): record the call
   wikiLinkTarget: (raw: string, getSource: () => string | null) => ({
     kind: "custom",
@@ -165,6 +175,7 @@ vi.mock("../web/lib/excalidraw-lib", () => {
 import { editorNotePath } from "@/lib/editor-views";
 import { closeFullscreen } from "@/lib/fullscreen-overlay";
 import { prosemarkMarkdownSyntaxExtensions } from "@/lib/prosemark-core/main";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import { drawingEmbedDecorations } from "../web/embed-decorations";
 import { DrawingView } from "../web/components/drawing-view";
 import { useDiskStore } from "../web/disk-sync";
@@ -250,6 +261,9 @@ beforeEach(() => {
   env.opened.length = 0;
   env.urls.length = 0;
   env.canvases.length = 0;
+  env.missing.clear();
+  env.batches.clear();
+  useWorkspaceStore.setState({ root: "/v", workspaceEpoch: 1 });
   useDiskStore.setState({ views: {} });
 });
 afterEach(async () => {
@@ -260,6 +274,34 @@ afterEach(async () => {
   view?.destroy();
   parent?.remove();
   document.body.querySelectorAll(".writer-fullscreen").forEach((n) => n.remove());
+});
+
+describe("the picture", () => {
+  it("a drawing created after the note opened appears by itself", async () => {
+    env.missing.add("a.excalidraw");
+    await ready("![[a.excalidraw]]\n");
+    expect(view.dom.querySelector("[data-drawing-embed]")!.textContent).toBe(
+      "Drawing not found: a.excalidraw",
+    );
+    env.missing.clear();
+    await act(async () => {
+      for (const h of env.batches) {
+        h({ root: "/v", epoch: 1, paths: ["a.excalidraw"], full: false });
+      }
+    });
+    await settle();
+    expect(pictures()).toHaveLength(1);
+  });
+
+  it("follows the file", async () => {
+    await ready("![[a.excalidraw]]\n");
+    const src = () => pictures()[0]!.querySelector("img")!.src;
+    const before = src();
+    env.disk[A] = textOf([el("a"), el("b")]);
+    await act(async () => useDiskStore.getState().reload(A));
+    await settle();
+    expect(src()).not.toBe(before);
+  });
 });
 
 describe("opening", () => {

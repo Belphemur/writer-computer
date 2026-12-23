@@ -71,20 +71,22 @@ const CODE_FAMILY_ICON: Record<CodeIconFamily, typeof CodeIcon> = {
   sql: DatabaseIcon,
 };
 
-/** The glyph of a file row: a document, a stacked-database glyph for a Base, a chart, or a glyph by language family for a code file. */
-export function FileIcon({ name }: { name?: string }) {
-  const isBase = !!name && name.toLowerCase().endsWith(".base");
-  const icon = isBase
-    ? Database02Icon
-    : name && isRenderableImageName(name)
-      ? ImageIcon
-      : name && isDocumentName(name)
-        ? PdfIcon
-        : name && isChartPath(name)
-          ? ChartBarLineIcon
-          : name && isCodeName(name)
-            ? CODE_FAMILY_ICON[codeIconFamily(name)]
-            : File02Icon;
+const isBaseName = (name: string) => name.toLowerCase().endsWith(".base");
+
+/** The glyph of each sort of file, the first that takes the name; a note's page for the rest. */
+const FILE_ICONS: { takes: (name: string) => boolean; icon: (name: string) => typeof CodeIcon }[] =
+  [
+    { takes: isBaseName, icon: () => Database02Icon },
+    { takes: isRenderableImageName, icon: () => ImageIcon },
+    { takes: isDocumentName, icon: () => PdfIcon },
+    { takes: isChartPath, icon: () => ChartBarLineIcon },
+    { takes: isCodeName, icon: (name) => CODE_FAMILY_ICON[codeIconFamily(name)] },
+  ];
+
+/** The glyph of a file row (`FILE_ICONS`). */
+export function FileIcon({ name = "" }: { name?: string }) {
+  const isBase = isBaseName(name);
+  const icon = FILE_ICONS.find((f) => f.takes(name))?.icon(name) ?? File02Icon;
   return (
     <HugeiconsIcon
       icon={icon}

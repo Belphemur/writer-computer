@@ -6,7 +6,7 @@
 import type { EditorView } from "@codemirror/view";
 import { EditorView as CMEditorView } from "@codemirror/view";
 import type { Extension } from "@codemirror/state";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import {
   getActiveFilePath,
   navigateToFile,
@@ -276,6 +276,23 @@ export function linkHandlers(target: LinkTarget, options: LinkHandlerOptions = {
     onAuxClick: run,
     onMouseDown: (e: ReactMouseEvent) => {
       if (e.button === MIDDLE) e.preventDefault();
+    },
+  };
+}
+
+/** A picture in a note that is a link to its file (a drawing, a chart): the props of its element. A
+ *  plain click or Enter runs `open` (its full screen); every other gesture is the link's. */
+export function embedLinkProps(target: LinkTarget, open: () => void) {
+  return {
+    role: "link" as const,
+    tabIndex: 0,
+    ...linkHandlers(target, { onCurrent: open }),
+    onKeyDown: (e: ReactKeyboardEvent) => {
+      const intent = keyIntent(e);
+      if (!intent) return;
+      e.preventDefault();
+      if (intent === "current") open();
+      else activateLink(target, intent);
     },
   };
 }

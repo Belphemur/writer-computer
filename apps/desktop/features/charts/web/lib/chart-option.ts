@@ -3,7 +3,7 @@
 // the chart is always written, so a new option merged over the last one leaves nothing behind.
 import type { ChartReady, ChartType, DatumWire, DrawnRow, DrawnSeries } from "../ipc";
 import type { ChartOption, SeriesOption } from "./echarts-lib";
-import type { ChartTheme } from "./theme";
+import { seriesColor, type ChartTheme } from "./theme";
 
 /** Up to here every point shows its marker and every bar its edge. */
 const SPARSE_ROWS = 60;
@@ -50,10 +50,19 @@ export function plotOf(table: ChartReady): Plot {
   return { axis: "category", rows, series };
 }
 
-/** Nothing to draw: the source has no rows, or no drawn series has a value. */
+/** Nothing to draw: the source has no rows, or no drawn series has a value (for a pie, a value
+ *  above zero: the others have no slice, or one with no angle). */
 export function isEmptyChart(table: ChartReady): boolean {
   const { rows, series } = plotOf(table);
-  return !rows.some((r) => series.some((_, i) => r.values[i] != null));
+  const drawn = (v: number | null | undefined) => v != null && (table.look.type !== "pie" || v > 0);
+  return !rows.some((r) => series.some((_, i) => drawn(r.values[i])));
+}
+
+/** What a screen reader says of the canvas: the name, the form and the size. */
+export function chartLabel(name: string, table: ChartReady): string {
+  const { rows, series } = plotOf(table);
+  const size = `${series.length} series, ${rows.length} ${rows.length === 1 ? "row" : "rows"}`;
+  return `Chart ${name}, ${table.look.type}, ${size}`;
 }
 
 /** What this chart leaves out by its form, beside the warnings of the data. */
@@ -81,8 +90,63 @@ export function xLabel(x: DatumWire, isDate: boolean, formatDate: (iso: string) 
   return isDate && typeof x === "string" ? formatDate(x) : String(x ?? "");
 }
 
+/** Ends the name of a slice whose label an earlier slice has: ECharts knows a slice by its name
+ *  alone, in the legend too. Never shown (`sliceLabel`). */
+const REPEAT = "\0";
+
+export interface Slice {
+  /** Its row in the table: a pie leaves some out. */
+  row: number;
+  /** Unique in the pie. Only a repeated label gets a suffix, so a slice the legend switched off
+   *  stays off when the rows change. */
+  name: string;
+  label: string;
+  value: number;
+}
+
+/** The slices of a pie, one per row with a value that is not below zero. */
+export function pieSlices(table: ChartReady, formatDate: (iso: string) => string): Slice[] {
+  const seen = new Map<string, number>();
+  return table.rows.flatMap((r, row) => {
+    const value = r.values[0] ?? null;
+    if (value === null || value < 0) return [];
+    const label = xLabel(r.x, table.x.type === "date", formatDate);
+    const before = seen.get(label) ?? 0;
+    seen.set(label, before + 1);
+    return [{ row, name: before === 0 ? label : `${label}${REPEAT}${before}`, label, value }];
+  });
+}
+
+/** The label in a slice's name; any other name as it is. */
+const sliceLabel = (name: string) => name.split(REPEAT, 1)[0]!;
+
+/** The chart's box, in CSS pixels. */
+export interface Size {
+  width: number;
+  height: number;
+}
+
+/** The room the texts of the file and the source get in a box of `size`: ECharts cuts none of these
+ *  by itself. The one part of an option that depends on the size, so a resize merges only this. */
+export function fitOption(table: ChartReady, { width, height }: Size) {
+  const cut = (px: number) => ({ width: Math.max(0, px), overflow: "truncate" as const });
+  const name = (px: number) => ({ nameTruncate: { maxWidth: Math.max(0, px) } });
+  return {
+    title: { id: "title", textStyle: cut(width - 24) },
+    // half the row, so the legend always has room for one whole entry and its pager
+    legend: { id: "legend", textStyle: cut(Math.min(200, width / 2 - 12)) },
+    ...(table.look.type === "pie"
+      ? {}
+      : {
+          xAxis: { id: "x", ...name(width * 0.75) },
+          yAxis: sidesOf(plotOf(table)).map((side) => ({ id: `y-${side}`, ...name(height * 0.6) })),
+        }),
+  };
+}
+
 export interface OptionContext {
   theme: ChartTheme;
+  size: Size;
   /** Zoom, pan and tooltips; without them it is a picture. */
   interactive: boolean;
   formatDate: (iso: string) => string;
@@ -95,6 +159,7 @@ export function chartOption(table: ChartReady, context: OptionContext): ChartOpt
   const { theme, interactive } = context;
   const plot = plotOf(table);
   const pie = look.type === "pie";
+  const fit = fitOption(table, context.size);
   return {
     animation: false,
     useUTC: true,
@@ -102,15 +167,15 @@ export function chartOption(table: ChartReady, context: OptionContext): ChartOpt
     color: theme.palette,
     textStyle: { fontFamily: theme.font, color: theme.text },
     title: {
-      id: "title",
+      ...fit.title,
       show: !!look.title,
       text: look.title ?? "",
       left: 12,
       top: 8,
-      textStyle: { color: theme.text, fontSize: 14, fontWeight: 600 },
+      textStyle: { ...fit.title.textStyle, color: theme.text, fontSize: 14, fontWeight: 600 },
     },
     legend: {
-      id: "legend",
+      ...fit.legend,
       show: look.legend,
       type: "scroll",
       bottom: 8,
@@ -119,7 +184,8 @@ export function chartOption(table: ChartReady, context: OptionContext): ChartOpt
       icon: "roundRect",
       itemWidth: 10,
       itemHeight: 10,
-      textStyle: { color: theme.muted },
+      textStyle: { ...fit.legend.textStyle, color: theme.muted },
+      formatter: sliceLabel,
       inactiveColor: theme.faint,
       inactiveBorderColor: theme.faint,
       pageTextStyle: { color: theme.muted },
@@ -150,7 +216,7 @@ export function chartOption(table: ChartReady, context: OptionContext): ChartOpt
             outerBoundsMode: "same",
             outerBoundsContain: "all",
           },
-          ...axes(table, plot, context),
+          ...axes(table, plot, context, fit),
           dataZoom: interactive
             ? [
                 { id: "zoom-x", type: "inside", xAxisIndex: 0, filterMode: "none" },
@@ -176,11 +242,36 @@ function sidesOf(plot: Plot): DrawnSeries["axis"][] {
   return (["left", "right"] as const).filter((side) => plot.series.some((s) => s.axis === side));
 }
 
-function axes(table: ChartReady, plot: Plot, { theme, formatDate }: OptionContext) {
+/**
+ * The marks of a time axis. With a few rows they are the rows' own dates: ECharts would mark the
+ * first of each month or year, right beside a bar of the day before, which then reads as the next
+ * period. With many it chooses. Written either way (null: ECharts' own), so a merge leaves nothing.
+ */
+function timeMarks(rows: DrawnRow[], formatDate: (iso: string) => string) {
+  const few = rows.length <= SPARSE_ROWS;
+  const labels = new Map(rows.map((r) => [wallClock(r.x)!, xLabel(r.x, true, formatDate)]));
+  const customValues = few ? [...labels.keys()] : (null as unknown as undefined);
+  return {
+    label: {
+      customValues,
+      formatter: few ? (t: number) => labels.get(t) ?? "" : (null as unknown as undefined),
+    },
+    tick: { customValues },
+  };
+}
+
+function axes(
+  table: ChartReady,
+  plot: Plot,
+  { theme, formatDate }: OptionContext,
+  fit: ReturnType<typeof fitOption>,
+) {
   const { look, x } = table;
   const label = { color: theme.muted, hideOverlap: true };
   const line = { lineStyle: { color: theme.line } };
   const name = { nameTextStyle: { color: theme.muted }, nameLocation: "middle" as const };
+  const tick = { ...line, show: plot.axis !== "category" };
+  const marks = plot.axis === "time" ? timeMarks(plot.rows, formatDate) : null;
   const own = {
     category: {
       type: "category" as const,
@@ -193,23 +284,24 @@ function axes(table: ChartReady, plot: Plot, { theme, formatDate }: OptionContex
       type: "time" as const,
       // dates without a time never get hours between them
       minInterval: plot.rows.some((r) => String(r.x).includes("T")) ? 0 : DAY,
-      axisLabel: label,
+      axisLabel: { ...label, ...marks?.label },
+      axisTick: { ...tick, ...marks?.tick },
     },
     value: { type: "value" as const, scale: true, axisLabel: label },
   }[plot.axis];
   return {
     xAxis: {
-      id: "x",
+      ...fit.xAxis,
       name: look.xLabel ?? "",
       nameGap: 28,
       ...name,
       axisLine: line,
-      axisTick: { ...line, show: plot.axis !== "category" },
+      axisTick: tick,
       splitLine: { ...line, show: plot.axis === "value" },
       ...own,
     },
     yAxis: sidesOf(plot).map((side, i) => ({
-      id: `y-${side}`,
+      ...fit.yAxis?.[i],
       type: "value" as const,
       position: side,
       scale: look.type === "scatter",
@@ -304,20 +396,19 @@ function pieSeries(table: ChartReady, { theme, formatDate }: OptionContext): Ser
     top: table.look.title ? 32 : 0,
     bottom: table.look.legend ? 32 : 0,
     radius: "68%",
-    label: { color: theme.muted, overflow: "truncate" },
+    // the legend can leave only slices of zero: ECharts would draw them as equal parts
+    stillShowZeroSum: false,
+    label: {
+      color: theme.muted,
+      overflow: "truncate",
+      formatter: (p: { name: string }) => sliceLabel(p.name),
+    },
     labelLine: { lineStyle: { color: theme.line } },
     itemStyle: { borderColor: theme.background, borderWidth: 1 },
-    data: table.rows.flatMap((r, i) => {
-      const value = r.values[0] ?? null;
-      if (value === null || value < 0) return [];
-      return [
-        {
-          name: xLabel(r.x, table.x.type === "date", formatDate),
-          value,
-          // by place, so two slices with one name are told apart
-          itemStyle: { color: theme.palette[i % theme.palette.length] },
-        },
-      ];
-    }),
+    data: pieSlices(table, formatDate).map(({ row, name, value }) => ({
+      name,
+      value,
+      itemStyle: { color: seriesColor(theme.palette, row) },
+    })),
   };
 }

@@ -1,15 +1,14 @@
 import { useState, type ReactNode } from "react";
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
+import { INDEX_BUILDING_TEXT } from "@/lib/content-search";
 import { activateLink, linkHandlers, wikiLinkTarget, type LinkTarget } from "@/lib/link-activation";
 import { parseWikiLinkValue, wikiLinkInner } from "@/lib/wiki-links";
 import { getFileStem } from "@/lib/paths";
 import type { ChartReady, Problem } from "../ipc";
-import { formWarnings, isEmptyChart } from "../lib/chart-option";
+import { chartLabel, formWarnings, isEmptyChart } from "../lib/chart-option";
 import { useChart } from "../lib/use-chart";
+import { quietButton, Retry } from "./buttons";
 import { ChartCanvas } from "./chart-canvas";
-
-const quietButton =
-  "shrink-0 rounded-md px-2 py-0.5 hover:bg-[var(--item-hover-bg)] hover:text-[var(--text-primary)]";
 
 /** How many problems a picture lists: a click opens the rest. */
 const PICTURE_PROBLEMS = 4;
@@ -34,7 +33,7 @@ export function Chart({ path, isActive = true, picture = false, beforeOpen }: Ch
   if (state.status === "loading") return <Message>Loading chart</Message>;
   if (state.status === "building") {
     return (
-      <Message action={picture ? null : <Retry onClick={retry} />}>Indexing the vault</Message>
+      <Message action={picture ? null : <Retry onClick={retry} />}>{INDEX_BUILDING_TEXT}</Message>
     );
   }
   if (state.status === "error") {
@@ -64,7 +63,7 @@ function Drawn({
   ) : (
     <ChartCanvas
       table={table}
-      label={`Chart ${table.look.title || getFileStem(path)}`}
+      label={chartLabel(table.look.title || getFileStem(path), table)}
       interactive={!picture}
       onZoomed={(next) => setReset(() => next)}
     />
@@ -181,14 +180,6 @@ function Message({
       {children}
       {action}
     </div>
-  );
-}
-
-function Retry({ onClick }: { onClick: () => void }) {
-  return (
-    <button type="button" className={quietButton} onClick={onClick}>
-      Retry
-    </button>
   );
 }
 

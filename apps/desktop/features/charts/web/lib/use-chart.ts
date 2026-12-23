@@ -4,6 +4,7 @@ import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { isIndexBuildingError, type IndexChangedPayload } from "@/lib/content-search";
 import { debounce } from "@/lib/debounce";
 import { errorMessage } from "@/lib/error-message";
+import { jsonEqual } from "@/lib/json-equal";
 import { describeError, logger } from "@/lib/logger";
 import { relativeInVault } from "@/lib/paths";
 import { chartTable, type ChartTable } from "../ipc";
@@ -59,7 +60,9 @@ export function useChart(
     const land = (next: ChartState) => {
       if (request.current !== mine) return; // another path, or unmounted
       mine.busy = false;
-      setHeld({ path: mine.path, state: next });
+      const answer = { path: mine.path, state: next };
+      // most batches of a base change none of its rows: an equal answer keeps the one on screen
+      setHeld((last) => (jsonEqual(last, answer) ? last : answer));
       if (mine.again) {
         mine.again = false;
         ask();
@@ -93,7 +96,11 @@ export function useChart(
 
   useIndexChanged((batch) => {
     const root = getWorkspaceRoot();
-    if (!batchTouches(batch, root === null ? null : relativeInVault(path, root), state)) return;
+    // during a request the source on screen may be the one the chart is leaving
+    const matters =
+      request.current.busy ||
+      batchTouches(batch, root === null ? null : relativeInVault(path, root), state);
+    if (!matters) return;
     if (isActive) redraw();
     else stale.current = true;
   });

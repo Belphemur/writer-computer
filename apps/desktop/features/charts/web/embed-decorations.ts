@@ -31,8 +31,8 @@ class ChartEmbedWidget extends ReactBlockWidget {
     return this.target;
   }
 
-  protected content(host: HTMLElement): ReactElement {
-    return createElement(ChartEmbed, { target: this.target, notePath: this.notePath, host });
+  protected content(_host: HTMLElement, view: EditorView): ReactElement {
+    return createElement(ChartEmbed, { target: this.target, notePath: this.notePath, view });
   }
 }
 
