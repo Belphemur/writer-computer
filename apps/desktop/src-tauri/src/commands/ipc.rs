@@ -57,17 +57,35 @@ fn report_panic(feature: Option<&'static str>, fail: impl FnOnce(&'static str)) 
     }
 }
 
+// The four app-state reads of the IPC host, generic over the runtime so the test runtime can
+// exercise them.
+fn app_version_of<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
+    app.package_info().version.to_string()
+}
+
+fn data_dir_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    app.path().app_data_dir().ok()
+}
+
+fn secrets_of<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<&crate::plugin_secrets::PluginSecrets> {
+    app.try_state::<crate::plugin_secrets::PluginSecrets>()
+        .map(|s| s.inner())
+}
+
+fn points_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<features::points::Points> {
+    app.try_state::<std::sync::Arc<features::Features>>()
+        .map(|f| f.points.clone())
+}
+
 struct TauriIpcHost {
     app: AppHandle,
-    features: Option<crate::features::TauriHost<tauri::Wry>>,
 }
 
 impl TauriIpcHost {
     fn new(app: &AppHandle) -> Self {
-        Self {
-            features: crate::features::TauriHost::<tauri::Wry>::from_app(app),
-            app: app.clone(),
-        }
+        Self { app: app.clone() }
     }
 
     fn label_of(&self, root: &Path) -> Result<String, IpcError> {
@@ -82,10 +100,7 @@ impl TauriIpcHost {
 
 impl Host for TauriIpcHost {
     fn app_version(&self) -> String {
-        self.features
-            .as_ref()
-            .map(crate::features::Host::app_version)
-            .unwrap_or_else(|| self.app.package_info().version.to_string())
+        app_version_of(&self.app)
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {
@@ -97,32 +112,15 @@ impl Host for TauriIpcHost {
     }
 
     fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
-        self.features
-            .as_ref()
-            .and_then(|h| crate::features::Host::secrets(h))
-            .or_else(|| {
-                self.app
-                    .try_state::<crate::plugin_secrets::PluginSecrets>()
-                    .map(|s| s.inner())
-            })
+        secrets_of(&self.app)
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
-        self.features
-            .as_ref()
-            .and_then(crate::features::Host::app_data_dir)
-            .or_else(|| self.app.path().app_data_dir().ok())
+        data_dir_of(&self.app)
     }
 
     fn points(&self) -> Option<features::points::Points> {
-        self.features
-            .as_ref()
-            .and_then(crate::features::Host::points)
-            .or_else(|| {
-                self.app
-                    .try_state::<std::sync::Arc<features::Features>>()
-                    .map(|f| f.points.clone())
-            })
+        points_of(&self.app)
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
@@ -458,6 +456,28 @@ mod tests {
         assert!(failed.is_empty());
         report_panic(Some("git"), |id| failed.push(id));
         assert_eq!(failed, ["git"]);
+    }
+
+    /// The IPC host reads the app's state directly, so it answers the same whether features are
+    /// installed (and their runtime managed) or not; only `points` appears once installed.
+    #[test]
+    fn the_ipc_host_answers_the_same_with_and_without_features_installed() {
+        let app = tauri::test::mock_app();
+        let version = app_version_of(app.handle());
+        let data_dir = data_dir_of(app.handle());
+        let secrets_none = secrets_of(app.handle()).is_none();
+        assert!(points_of(app.handle()).is_none());
+
+        let features = Arc::new(crate::features::Features::new(
+            crate::features::Boot::none(),
+            vec![],
+            crate::features::HostKind::Desktop,
+        ));
+        app.manage(Arc::clone(&features));
+        assert_eq!(app_version_of(app.handle()), version);
+        assert_eq!(data_dir_of(app.handle()), data_dir);
+        assert_eq!(secrets_of(app.handle()).is_none(), secrets_none);
+        assert!(points_of(app.handle()).is_some());
     }
 
     fn call() -> InAppCall {

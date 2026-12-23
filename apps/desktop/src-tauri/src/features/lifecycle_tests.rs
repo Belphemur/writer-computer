@@ -720,6 +720,31 @@ fn an_absent_switch_uses_the_manifest_default_through_both_paths() {
         assert_eq!(super::is_enabled(&settings, &m), expected, "{}", m.id);
         assert_eq!(super::own_switch(&host, &m), expected, "{}", m.id);
     }
+    // the CLI reads the same rule from the global config file: absent uses the default, a written
+    // false turns the feature off, a written true turns it on
+    let cli_dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        super::cli_off(cli_dir.path(), "git"),
+        None,
+        "absent uses default on"
+    );
+    let mut config = Settings::new(cli_dir.path().to_path_buf()).unwrap();
+    config
+        .set_global("features.git.enabled", ConfigValue::Bool(false))
+        .unwrap();
+    assert_eq!(
+        super::cli_off(cli_dir.path(), "git"),
+        Some(super::Off::Itself),
+        "written false is off"
+    );
+    config
+        .set_global("features.git.enabled", ConfigValue::Bool(true))
+        .unwrap();
+    assert_eq!(
+        super::cli_off(cli_dir.path(), "git"),
+        None,
+        "written true is on"
+    );
 }
 
 /// `TestHost` follows the same settings layer contract as `TauriHost`: schema defaults through
@@ -729,6 +754,9 @@ fn an_absent_switch_uses_the_manifest_default_through_both_paths() {
 fn a_test_host_reads_defaults_and_globals_like_the_settings_layer() {
     let features = Arc::new(Features::new(Boot::none(), vec![], HostKind::Desktop));
     let host = TestHost::new(Arc::clone(&features));
+    // a window that is not open answers None, like `TauriHost::setting`
+    assert_eq!(host.setting("main", "agent.pane-width"), None);
+    host.set_window("main", PathBuf::from("/vault"));
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings::new(dir.path().to_path_buf()).unwrap();
     for key in [

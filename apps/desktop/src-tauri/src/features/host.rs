@@ -327,6 +327,9 @@ pub(crate) mod fake_host {
         }
 
         fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
+            if !self.inner.windows.lock().contains_key(label) {
+                return None;
+            }
             if let Some(value) = self
                 .inner
                 .window_settings

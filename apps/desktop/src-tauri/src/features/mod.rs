@@ -526,11 +526,13 @@ pub fn tauri_registry<R: Runtime>() -> Vec<&'static dyn TauriFeature<R>> {
 }
 
 /// The switch rule: `features.<id>.enabled` when it is a boolean, else the manifest default.
-/// One rule for the settings layer (`is_enabled`) and the live host (`own_switch`).
+/// One rule for the settings layer (`is_enabled`), the live host (`own_switch`) and the CLI.
+fn switch_bool(value: Option<bool>, manifest: &Manifest) -> bool {
+    value.unwrap_or(manifest.enabled_by_default)
+}
+
 fn switch_value(value: Option<&ConfigValue>, manifest: &Manifest) -> bool {
-    value
-        .and_then(|v| v.as_bool())
-        .unwrap_or(manifest.enabled_by_default)
+    switch_bool(value.and_then(|v| v.as_bool()), manifest)
 }
 
 /// Is the feature switched on? `features.<id>.enabled` at the global scope (a vault's config can
@@ -1013,15 +1015,25 @@ fn id_of(f: &dyn Feature) -> String {
 
 /// Adds the plugin of every feature that has commands (started or not: a command of a feature
 /// that is off answers `FeatureUnavailable`, and one switched on later needs no restart), then
-/// starts the enabled ones through [`start_feature`], the path every later toggle takes too.
-/// Called once from `setup`, after the settings layer exists (the webview already exists too, as
-/// for the updater plugin). A feature whose `start` or plugin fails is logged and skipped; the
-/// app and the other features keep starting. In safe mode (`boot`) no feature starts.
+/// starts the planned features through [`lifecycle::start_planned`] → `reconcile`, the same
+/// single path every later toggle takes too. Called once from `setup`, after the settings layer
+/// exists (the webview already exists too, as for the updater plugin). A feature whose `start` or
+/// plugin fails is logged and skipped; the app and the other features keep starting. In safe mode
+/// (`boot`) no feature starts.
 pub fn install<R: Runtime>(app: &AppHandle<R>, settings: &Settings, boot: Boot) {
-    let features = Arc::new(Features::new(boot, registry().to_vec(), HostKind::Desktop));
+    install_with(app, registry().to_vec(), settings, boot);
+}
+
+fn install_with<R: Runtime>(
+    app: &AppHandle<R>,
+    features: Vec<&'static dyn Feature>,
+    settings: &Settings,
+    boot: Boot,
+) {
+    let features = Arc::new(Features::new(boot, features, HostKind::Desktop));
     app.manage(Arc::clone(&features));
     let host = TauriHost::new(app.clone(), Arc::clone(&features));
-    let wanted: Vec<String> = registry().iter().map(|f| id_of(*f)).collect();
+    let wanted: Vec<String> = features.all().iter().map(|f| id_of(*f)).collect();
     let handlers: Vec<(&'static dyn TauriFeature<R>, String)> = tauri_registry::<R>()
         .into_iter()
         .map(|f| (f, id_of(f)))
@@ -1047,17 +1059,7 @@ fn install_booted<R: Runtime>(
     settings: &Settings,
     boot: Boot,
 ) {
-    let features = Arc::new(Features::new(boot, features, HostKind::Desktop));
-    app.manage(Arc::clone(&features));
-    let host = TauriHost::new(app.clone(), Arc::clone(&features));
-    let wanted: Vec<String> = features.all().iter().map(|f| id_of(*f)).collect();
-    let handlers: Vec<(&'static dyn TauriFeature<R>, String)> = tauri_registry::<R>()
-        .into_iter()
-        .map(|f| (f, id_of(f)))
-        .filter(|(_, id)| wanted.contains(id))
-        .collect();
-    add_plugins(app, &features, &host, handlers);
-    install_roots(&host, &features, settings);
+    install_with(app, features, settings, boot);
 }
 
 fn add_plugins<R: Runtime>(
@@ -1231,7 +1233,10 @@ fn fail_for_test_inner<R: Runtime>(app: &AppHandle<R>, id: &str, boundary: &str,
 pub fn cli_off(data_dir: &Path, id: &str) -> Option<Off> {
     let all = manifests_of(registry());
     let own = |m: &Manifest| {
-        crate::config::read_global_bool(data_dir, &m.enabled_key()).unwrap_or(m.enabled_by_default)
+        switch_bool(
+            crate::config::read_global_bool(data_dir, &m.enabled_key()),
+            m,
+        )
     };
     off_reason(all.iter().find(|m| m.id == id)?, &all, own)
 }
