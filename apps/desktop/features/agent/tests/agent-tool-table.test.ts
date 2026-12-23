@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import claude from "@shared/agent-tools/claude.json";
 import kinds from "@shared/agent-tools/kinds.json";
+import writerCommands from "@shared/agent-tools/writer-commands.json";
 import {
   editPreview,
   mcpPrefix,
@@ -117,6 +118,15 @@ describe("the Claude tool table", () => {
     expect(readsFile({ tool: `${p}read`, foreign: true })).toBe(false);
     expect(toolLabel(foreign, { query: "x" }, false)).not.toMatch(/^Searched/);
     expect(toolLabel({ tool: `${p}search` }, { query: "x" }, false)).toBe("Searched x");
+  });
+
+  it("accepts only the backend tables' Writer server prefixes", () => {
+    const claudePrefix = mcpPrefix(claude.mcp, "writer");
+    expect(writerCommands.mcpPrefixes).toContain(claudePrefix);
+    expect(writerCommandOf({ tool: `${claudePrefix}vault` })).toBe("vault");
+    expect(writerCommandOf({ tool: "writer_vault" })).toBe("vault");
+    expect(writerCommandOf({ tool: "mcp__note_writer__vault" })).toBeUndefined();
+    expect(writerCommandOf({ tool: "foo_writer_vault" })).toBeUndefined();
   });
 
   it("derives what the card says from roles and argument names, not from tool names", () => {

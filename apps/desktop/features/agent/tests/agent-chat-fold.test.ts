@@ -165,6 +165,17 @@ export function runSequence(input: SequenceInput): string {
   return buildNote(chat, note, input.now, chosenModel).markdown;
 }
 
+describe("chat fold event-sequence cut rules", () => {
+  it("cuts preview and title on a code-point boundary, never splitting an emoji", () => {
+    const input = JSON.parse(
+      readFileSync(join(SEQ_DIR, "preview-utf16-cut.json"), "utf8"),
+    ) as SequenceInput;
+    const parsed = parseChatNote(runSequence(input));
+    expect(parsed.meta.preview).toBe(`The plan${"😀".repeat(75)}…`);
+    expect(parsed.meta.title).toBe(`The plan${"😀".repeat(25)}…`);
+  });
+});
+
 describe("chat fold event-sequence goldens", () => {
   const files = existsSync(SEQ_DIR)
     ? readdirSync(SEQ_DIR)

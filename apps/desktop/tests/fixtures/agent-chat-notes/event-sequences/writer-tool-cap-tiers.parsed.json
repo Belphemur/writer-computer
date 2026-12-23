@@ -1,0 +1,70 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Run the commands.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906728123,
+    "updatedAt": 1794906728123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "costUsd": 0
+    },
+    "preview": "Run the commands."
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u1",
+      "at": 1794906725123,
+      "text": "Run the commands."
+    },
+    {
+      "role": "assistant",
+      "id": "m-u1-a",
+      "at": 1794906726123,
+      "text": "",
+      "reason": "completed",
+      "tools": [
+        {
+          "id": "t1",
+          "tool": "mcp__writer__create",
+          "input": {
+            "content": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc…",
+            "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn…",
+            "path": "d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/"
+          },
+          "outcome": "ok"
+        },
+        {
+          "id": "t2",
+          "tool": "mcp__writer__run_python",
+          "input": {
+            "k0": "vvvvvvvvvvvvvvvvvvv…",
+            "k1": "vvvvvvvvvvvvvvvvvvv…",
+            "k2": "vvvvvvvvvvvvvvvvvvv…",
+            "k3": "vvvvvvvvvvvvvvvvvvv…",
+            "k4": "vvvvvvvvvvvvvvvvvvv…",
+            "k5": "vvvvvvvvvvvvvvvvvvv…",
+            "k6": "vvvvvvvvvvvvvvvvvvv…",
+            "k7": "vvvvvvvvvvvvvvvvvvv…",
+            "k8": "vvvvvvvvvvvvvvvvvvv…",
+            "k9": "vvvvvvvvvvvvvvvvvvv…"
+          },
+          "outcome": "ok"
+        }
+      ]
+    }
+  ]
+}

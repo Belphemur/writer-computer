@@ -79,6 +79,25 @@ fn golden_notes_parse_to_the_shared_json() {
 }
 
 #[test]
+fn handoff_comment_null_fields_and_zero_owner_epoch_parse_like_the_ts_twin() {
+    let (_, body) = parse_note(&fixture("handoff-null-fields.md")).unwrap();
+    let c = body.handoff.expect("handoff comment");
+    assert_eq!(c.from, "dev-a");
+    assert_eq!(c.from_name, None);
+    assert_eq!(c.to, "dev-b");
+    assert_eq!(c.epoch, 2);
+    assert_eq!(c.reason, None);
+    assert_eq!(c.summary, "Goal: carry on.");
+    let line = c.comment_line();
+    assert!(!line.contains("\"fromName\":null"), "{line}");
+    assert!(!line.contains("\"reason\":null"), "{line}");
+
+    let (meta, _) = parse_note(&fixture("owner-epoch-zero.md")).unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("dev-a"));
+    assert_eq!(meta.owner_epoch, None, "epoch 0 is absent");
+}
+
+#[test]
 fn an_empty_writer_chat_model_clears_the_saved_model() {
     let (_d, root) = vault();
     let md = note(

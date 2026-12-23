@@ -15,6 +15,30 @@ use serde_json::{json, Map, Value};
 /// Where the generated table lives, from `src-tauri/`.
 pub const PATH: &str = "../shared/agent-tools/writer-commands.json";
 
+/// The note's tool-input budget: a call's input JSON longer than this is cut.
+pub const TOOL_INPUT_CHARS: usize = 500;
+/// The caps `capWriterArgs` tries in order on each text value of a Writer call's arguments.
+pub const WRITER_FIELD_CAPS: [usize; 3] = [200, 60, 20];
+
+/// The accepted prefixes of Writer's MCP server across the backend tables: each table's
+/// `mcp.serverPrefix` with `{server}` replaced by Writer's server name, sorted.
+fn mcp_prefixes() -> Vec<String> {
+    let tables = [
+        include_str!("../../../shared/agent-tools/claude.json"),
+        include_str!("../../../features/opencode/tools.json"),
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for raw in tables {
+        let v: Value = serde_json::from_str(raw).expect("a backend tool table is valid JSON");
+        if let Some(tpl) = v["mcp"]["serverPrefix"].as_str() {
+            out.push(tpl.replace("{server}", mcp::SERVER_NAME));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The keys the generic permission card takes a Writer tool's argument from, by its card kind
 /// ([`super::registry::RowFacts::card`]); a kind not listed uses the backend table's fallback keys.
 pub const CARD_ARGS: &[(Kind, &[&str])] = &[
@@ -35,6 +59,9 @@ pub fn table_of<'a>(commands: impl Iterator<Item = &'a CommandSpec>) -> Value {
     json!({
         "$comment": "Generated from the command registry (src-tauri/src/cli/registry.rs, CommandSpec::row and ParamSpec::show) by src-tauri/src/cli/writer_commands.rs: do not edit. WRITER_UPDATE_TOOLS=1 cargo test writer_commands rewrites it; a test fails while it is stale. Read by features/agent/web/lib/tool-kinds.ts: how a call of each Writer command reads in the agent pane, on every backend and route.",
         "server": mcp::SERVER_NAME,
+        "toolInputChars": TOOL_INPUT_CHARS,
+        "writerFieldCaps": WRITER_FIELD_CAPS,
+        "mcpPrefixes": mcp_prefixes(),
         "cardArgs": card_args(),
         "commands": out,
     })

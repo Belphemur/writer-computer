@@ -321,6 +321,30 @@ describe("chat note golden files", () => {
     });
   }
 
+  it("accepts null handoff fields as absent and omits them on write", () => {
+    const text = readFileSync(join(FIXTURES, "handoff-null-fields.md"), "utf8");
+    const parsed = parseChatNote(text);
+    expect(parsed.handoff).toEqual({
+      from: "dev-a",
+      to: "dev-b",
+      epoch: 2,
+      at: 1794906725123,
+      source: "agent",
+      summary: "Goal: carry on.",
+    });
+    expect(parsed.handoff).not.toHaveProperty("fromName");
+    expect(parsed.handoff).not.toHaveProperty("reason");
+    const again = serializeChatNote(parsed);
+    expect(again).not.toContain('"fromName":null');
+    expect(again).not.toContain('"reason":null');
+  });
+
+  it("ignores a zero owner epoch like the Rust store", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "owner-epoch-zero.md"), "utf8"));
+    expect(parsed.meta.owner).toBe("dev-a");
+    expect(parsed.meta.ownerEpoch).toBeUndefined();
+  });
+
   it("round-trips message text exactly (modulo edge blank lines)", () => {
     const parsed = parseChatNote(serializeChatNote(escapes()));
     expect(parsed.messages[0].text).toBe(escapes().messages[0].text);

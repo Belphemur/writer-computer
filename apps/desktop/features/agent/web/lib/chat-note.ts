@@ -10,6 +10,8 @@
 import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
 import {
+  MAX_TOOL_INPUT_CHARS,
+  WRITER_FIELD_CAPS,
   truncate,
   writerCommandOf,
   writerCommandSpec,
@@ -32,7 +34,6 @@ import type {
 } from "./events";
 
 export const ESCAPE = "\u200B";
-export const MAX_TOOL_INPUT_CHARS = 500;
 export const DEFAULT_REPLAY_TOKENS = 8000;
 
 export type ChatNoteUsage = { inputTokens: number; outputTokens: number; costUsd: number };
@@ -444,15 +445,14 @@ function commentJson(value: unknown): string {
 /** Cap the display name (an empty or oversized name is omitted; the seed falls back to the id). */
 function sanitizeHandoff(c: HandoffComment): HandoffComment {
   const out: HandoffComment = { ...c };
-  if (out.fromName !== undefined) {
-    if (
-      Array.from(out.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
-      out.fromName.trim() === ""
-    ) {
-      delete out.fromName;
-    }
+  if (out.fromName == null) delete out.fromName;
+  else if (
+    Array.from(out.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
+    out.fromName.trim() === ""
+  ) {
+    delete out.fromName;
   }
-  if (out.reason === undefined) delete out.reason;
+  if (out.reason == null) delete out.reason;
   return out;
 }
 
@@ -481,14 +481,10 @@ function isHandoffComment(v: unknown): v is HandoffComment {
     Number.isFinite(c.at) &&
     (c.source === "agent" || c.source === "replay") &&
     typeof c.summary === "string" &&
-    (c.fromName === undefined || typeof c.fromName === "string") &&
-    (c.reason === undefined || typeof c.reason === "string")
+    (c.fromName == null || typeof c.fromName === "string") &&
+    (c.reason == null || typeof c.reason === "string")
   );
 }
-
-/** The longest a text argument of a Writer call is kept in the note, by budget: a cut value ends
- *  with "…" (the cut mark). */
-const WRITER_FIELD_CAPS = [200, 60, 20];
 
 /** The show kinds a Writer row turns into a link: a cut value would link to another file. */
 const LINK_SHOWS: ReadonlySet<WriterShow> = new Set(["path", "note"]);
@@ -518,7 +514,7 @@ export function capWriterArgs(input: unknown, spec: WriterCommandSpec | undefine
 export function capToolInput(input: unknown): unknown {
   const json = JSON.stringify(input);
   if (json === undefined || json.length <= MAX_TOOL_INPUT_CHARS) return input;
-  return `${json.slice(0, MAX_TOOL_INPUT_CHARS - 1)}…`;
+  return `${takeUtf16(json, MAX_TOOL_INPUT_CHARS - 1)}…`;
 }
 
 function serializeMessage(m: ChatNoteMessage): string {
@@ -619,7 +615,10 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
     // the owner keys are omitted from the parsed JSON when absent, like the wire `Option`s
     ...optional({
       owner: str(fm["writer-chat-owner"]),
-      ownerEpoch: num(fm["writer-chat-owner-epoch"]),
+      ownerEpoch: (() => {
+        const epoch = num(fm["writer-chat-owner-epoch"]);
+        return epoch !== null && epoch >= 1 && epoch <= 0xffffffff ? epoch : null;
+      })(),
       ownerAt: num(fm["writer-chat-owner-at"]),
     }),
   } as ChatNoteMeta;
@@ -873,9 +872,22 @@ export function contextLine(refs: readonly ContextRef[]): string {
   return items.join(", ");
 }
 
+/** The longest prefix with at most `max` UTF-16 units, never splitting a code point (mirror of
+ *  Rust `take_utf16`). */
+export function takeUtf16(text: string, max: number): string {
+  let units = 0;
+  let out = "";
+  for (const ch of text) {
+    if (units + ch.length > max) break;
+    out += ch;
+    units += ch.length;
+  }
+  return out;
+}
+
 export function previewOf(text: string): string {
   const one = stripQuotes(text).replace(/\s+/g, " ").trim();
-  return one.length > 160 ? `${one.slice(0, 159)}…` : one;
+  return one.length > 160 ? `${takeUtf16(one, 159)}…` : one;
 }
 
 /** Who chose the title (twin of Rust `ChatMeta::title_source`): a rename always wins. */
@@ -886,7 +898,7 @@ export function titleSourceOf(meta: Pick<ChatNoteMeta, "titleRenamed" | "titleAu
 /** Default title: the first user message cut to 60 characters (spec section 9). */
 export function titleFromMessage(text: string): string {
   const one = previewOf(text);
-  return one.length > 60 ? `${one.slice(0, 59).trimEnd()}…` : one || "New chat";
+  return one.length > 60 ? `${takeUtf16(one, 59).trimEnd()}…` : one || "New chat";
 }
 
 export type AssistantFold = {

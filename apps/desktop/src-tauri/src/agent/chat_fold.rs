@@ -19,10 +19,6 @@ use std::sync::LazyLock;
 
 pub const DEFAULT_REPLAY_TOKENS: usize = chat_store::DEFAULT_REPLAY_TOKENS;
 const MAX_SUBAGENT_SUMMARY_CHARS: usize = 16 * 1024;
-const MAX_TOOL_INPUT_CHARS: usize = 500;
-
-/// The caps `capWriterArgs` tries in order on each text value of a Writer call's arguments.
-const WRITER_FIELD_CAPS: [usize; 3] = [200, 60, 20];
 
 /// The link show kinds: a value the row links is never cut (a cut one would link elsewhere).
 const LINK_SHOWS: [&str; 2] = ["path", "note"];
@@ -30,6 +26,12 @@ const LINK_SHOWS: [&str; 2] = ["path", "note"];
 #[derive(Debug, Deserialize)]
 struct WriterCommandsFile {
     commands: HashMap<String, WriterCommandEntry>,
+    #[serde(rename = "toolInputChars")]
+    tool_input_chars: usize,
+    #[serde(rename = "writerFieldCaps")]
+    writer_field_caps: Vec<usize>,
+    #[serde(rename = "mcpPrefixes")]
+    mcp_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +57,9 @@ struct WriterSpec {
 struct WriterCommands {
     by_name: HashMap<String, WriterSpec>,
     by_tool: HashMap<String, String>,
+    tool_input_chars: usize,
+    writer_field_caps: Vec<usize>,
+    mcp_prefixes: Vec<String>,
 }
 
 impl WriterCommands {
@@ -79,7 +84,13 @@ impl WriterCommands {
         }
         // a tool name must resolve to the command's spec even when that command is removed
         by_tool.retain(|_, command| by_name.contains_key(command));
-        Self { by_name, by_tool }
+        Self {
+            by_name,
+            by_tool,
+            tool_input_chars: file.tool_input_chars,
+            writer_field_caps: file.writer_field_caps,
+            mcp_prefixes: file.mcp_prefixes,
+        }
     }
 }
 
@@ -93,29 +104,18 @@ fn writer_command_spec(command: &str) -> Option<&'static WriterSpec> {
     writer_commands().by_name.get(command)
 }
 
-/// Is `prefix` the MCP server prefix of Writer's server? (Every backend's table prefix ends in
-/// `_` and names Writer's server `writer`.)
-fn is_writer_tool_prefix(prefix: &str) -> bool {
-    if !prefix.ends_with('_') {
-        return false;
-    }
-    let trimmed = prefix.trim_end_matches('_');
-    trimmed == "writer" || trimmed.ends_with("_writer")
-}
-
 /// `writerCommandOf`: the Writer command a call's `tool` names, `None` for any other tool or a
-/// call marked another server's (`foreign`). Reads `shared/agent-tools/writer-commands.json`.
+/// call marked another server's (`foreign`). The accepted server prefixes and tool names come
+/// from `shared/agent-tools/writer-commands.json` in their shared order, so no backend tool name
+/// is spelled here.
 fn writer_command_of(tool: &str, foreign: bool) -> Option<&'static str> {
     if foreign {
         return None;
     }
     let table = writer_commands();
-    table.by_tool.iter().find_map(|(name, command)| {
-        let prefix = tool.strip_suffix(name)?;
-        (prefix.ends_with('_')
-            && is_writer_tool_prefix(prefix)
-            && table.by_name.contains_key(command))
-        .then_some(command.as_str())
+    table.mcp_prefixes.iter().find_map(|prefix| {
+        let rest = tool.strip_prefix(prefix.as_str())?;
+        table.by_tool.get(rest).map(String::as_str)
     })
 }
 
@@ -162,22 +162,23 @@ fn cap_writer_args(input: &Value, spec: Option<&WriterSpec>) -> Value {
     let Some(rec) = input.as_object() else {
         return cap_tool_input(input);
     };
-    if json_utf16_len(input) <= MAX_TOOL_INPUT_CHARS {
+    let table = writer_commands();
+    if json_utf16_len(input) <= table.tool_input_chars {
         return input.clone();
     }
     let empty = HashSet::new();
     let links = spec.map(|s| &s.links).unwrap_or(&empty);
-    for max in WRITER_FIELD_CAPS {
+    for max in &table.writer_field_caps {
         let mut capped = serde_json::Map::new();
         for (k, v) in rec {
             let value = match v {
-                Value::String(s) if !links.contains(k) => Value::String(truncate_chars(s, max)),
+                Value::String(s) if !links.contains(k) => Value::String(truncate_chars(s, *max)),
                 _ => v.clone(),
             };
             capped.insert(k.clone(), value);
         }
         let value = Value::Object(capped);
-        if json_utf16_len(&value) <= MAX_TOOL_INPUT_CHARS {
+        if json_utf16_len(&value) <= table.tool_input_chars {
             return value;
         }
     }
@@ -828,16 +829,11 @@ pub fn context_line(refs: &[ContextRef]) -> String {
             )),
             ContextRef::Folder { path } => items.push(format!("{path}/")),
             ContextRef::BranchSummary { title, replay, .. } => {
-                let title: String = title
-                    .chars()
-                    .map(|c| {
-                        if matches!(c, ',' | '[' | ']' | '\n') {
-                            ' '
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
+                let title = title
+                    .split([',', '[', ']', '\n'])
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 items.push(format!(
                     "{} of {}",
                     if *replay { "replay" } else { "summary" },
@@ -1088,10 +1084,11 @@ pub fn calls_of_run(written: &[ChatNoteMessage], in_flight: &[Tool], call_id: &s
 
 fn cap_tool_input(input: &Value) -> Value {
     let json = serde_json::to_string(input).unwrap_or_default();
-    if utf16_len(&json) <= MAX_TOOL_INPUT_CHARS {
+    let max = writer_commands().tool_input_chars;
+    if utf16_len(&json) <= max {
         return input.clone();
     }
-    let body = take_utf16(&json, MAX_TOOL_INPUT_CHARS - 1);
+    let body = take_utf16(&json, max - 1);
     Value::String(format!("{body}…"))
 }
 
@@ -1187,7 +1184,11 @@ fn tools_of(events: &[AgentEvent], written: &[ChatNoteMessage]) -> AssistantFold
                 };
                 let writer = writer_command_of(&t.tool, t.foreign);
                 let spec = writer.and_then(writer_command_spec);
-                t.input = cap_writer_args(input, spec);
+                t.input = if writer.is_some() {
+                    cap_writer_args(input, spec)
+                } else {
+                    cap_tool_input(input)
+                };
                 if let Some(w) = writer_command {
                     t.push_order("writerCommand");
                     let writer_input = serde_json::to_value(&w.input).unwrap_or(Value::Null);

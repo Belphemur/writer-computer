@@ -299,6 +299,16 @@ fn event_sequence_goldens_match_the_shared_fixtures() {
     }
 }
 
+#[test]
+fn writer_command_prefixes_come_from_the_shared_table() {
+    assert_eq!(writer_command_of("mcp__writer__read", false), Some("read"));
+    assert_eq!(writer_command_of("writer_read", false), Some("read"));
+    assert_eq!(writer_command_of("mcp__note_writer__read", false), None);
+    assert_eq!(writer_command_of("foo_writer_read", false), None);
+    assert_eq!(writer_command_of("mcp__writer__read", true), None);
+    assert_eq!(writer_command_of("mcp__writer__no_such", false), None);
+}
+
 fn handoff() -> HandoffComment {
     HandoffComment {
         from: "dev-a".into(),
