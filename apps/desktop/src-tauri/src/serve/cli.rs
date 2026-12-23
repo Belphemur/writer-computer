@@ -262,6 +262,9 @@ fn run_host(options: &ServeOptions, vault: PathBuf) -> ExitCode {
         crate::features::lifecycle::exit_until(&host, until);
         return ExitCode::from(EXIT_FAIL);
     }
+    // The host got far enough: reset the startup counter (`features::recovery`), as the
+    // desktop's first finished page load does.
+    crate::features::mark_ready_host(&host);
 
     let mut reporter = HealthReporter::new(
         options.data_dir.clone(),

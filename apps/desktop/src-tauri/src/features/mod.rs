@@ -789,11 +789,19 @@ fn status_of(features: &Features) -> Status {
     status
 }
 
-/// The first window finished loading: this launch got far enough, the startup counter resets.
-/// Idempotent (it runs for every page load).
-pub fn mark_ready<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(features) = app.try_state::<Arc<Features>>() {
+/// The first finished start on any host: this launch got far enough, the startup counter resets.
+/// Idempotent (it runs for every desktop page load and once the headless host's vault is open).
+pub fn mark_ready_host(host: &dyn Host) {
+    if let Some(features) = host.features() {
         features.containment.mark_ready();
+    }
+}
+
+/// The first window finished loading: this launch got far enough, the startup counter resets.
+/// Idempotent (it runs for every page load). The desktop host delegates to [`mark_ready_host`].
+pub fn mark_ready<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(host) = TauriHost::from_app(app) {
+        mark_ready_host(&host);
     }
 }
 

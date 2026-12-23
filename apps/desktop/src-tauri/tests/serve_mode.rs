@@ -255,6 +255,58 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
     );
 }
 
+fn wait_health_open(fx: &Fixture, child: &mut Child) -> Value {
+    let health_path = fx.data.join("control").join("health.json");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("writer serve exited before opening health: {status:?}");
+        }
+        if let Ok(raw) = std::fs::read(&health_path) {
+            if let Ok(record) = serde_json::from_slice::<Value>(&raw) {
+                if record["pid"] == child.id() && record["vaultOpen"] == true {
+                    return record;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for this host's open health record");
+}
+
+#[test]
+fn writer_serve_resets_the_startup_counter_so_restarts_never_hit_safe_mode() {
+    let fx = fixture();
+    let data_str = fx.data.to_string_lossy().into_owned();
+    let vault_str = fx.vault.to_string_lossy().into_owned();
+    let startup_path = fx.data.join("features").join("startup.json");
+    for round in 0..3 {
+        let mut child = fx
+            .command(&["serve", "--vault", &vault_str, "--data-dir", &data_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_health_open(&fx, &mut child);
+        let startup: Value =
+            serde_json::from_slice(&std::fs::read(&startup_path).unwrap()).unwrap();
+        assert_eq!(
+            startup["failed"], 0,
+            "round {round}: the ready host reset the startup counter"
+        );
+        // SAFETY: `child.id()` is a live child process we spawned.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let status = wait_child(&mut child, Duration::from_secs(20));
+        assert!(status.success(), "round {round}: {status:?}");
+    }
+    let logs = log_text(&fx.data);
+    assert!(
+        !logs.contains("safe mode") && !logs.contains("did not finish starting"),
+        "three starts with a ready between never enter safe mode: {logs}"
+    );
+    assert!(fx.home_entries().is_empty());
+}
+
 #[test]
 fn writer_serve_stops_on_sigint() {
     let fx = fixture();

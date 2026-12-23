@@ -450,6 +450,27 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
 }
 
 #[test]
+fn ready_resets_the_startup_counter_on_a_headless_host_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings_with(dir.path(), &[]);
+    assert!(!boot(dir.path(), &mut settings).safe_mode);
+    let second = boot(dir.path(), &mut settings);
+    assert!(!second.safe_mode);
+    assert_eq!(Files::new(dir.path()).read_all().failed_startups, 2);
+
+    let features = Arc::new(Features::new(second, Vec::new(), HostKind::Host));
+    let host = crate::features::host::fake_host::TestHost::new(features);
+    mark_ready_host(&host);
+
+    let third = boot(dir.path(), &mut settings);
+    assert!(
+        !third.safe_mode,
+        "mark_ready_host reset the counter so the next launch is not safe mode"
+    );
+    assert_eq!(Files::new(dir.path()).read_all().failed_startups, 1);
+}
+
+#[test]
 fn two_failed_startups_start_safe_mode_and_ready_resets_the_counter() {
     let dir = tempfile::tempdir().unwrap();
     let files = Files::new(dir.path());
