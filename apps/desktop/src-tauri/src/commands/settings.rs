@@ -172,10 +172,18 @@ pub async fn get_setting(
     })
 }
 
-/// What a written or reset global key sets going, with no settings lock held: a feature's switch
-/// starts or stops it now, the vault install of Writer's skills syncs or cleans every open vault.
-fn after_global_write(app: &tauri::AppHandle, key: &str) {
+/// The part of a global write's reaction every runtime shares: every open window's global layer
+/// reloads the shared file, then a feature's switch starts or stops it now.
+fn finish_global_write<R: tauri::Runtime>(app: &tauri::AppHandle<R>, key: &str) {
+    app.state::<AppState>().reload_global_settings();
     crate::features::settings_written(app, key);
+}
+
+/// What a written or reset global key sets going, with no settings lock held: every open window's
+/// global layer reloads the shared file, then a feature's switch starts or stops it now and the
+/// vault install of Writer's skills syncs or cleans every open vault.
+fn after_global_write(app: &tauri::AppHandle, key: &str) {
+    finish_global_write(app, key);
     if key == crate::managed_skills::SETTING_KEY {
         crate::commands::skills::install_setting_written(app);
     }
@@ -337,5 +345,62 @@ mod tests {
                 .get("workspace.default-terminal"),
             Some(&ConfigValue::String("Ghostty".into()))
         );
+    }
+
+    /// A global write from a secondary window is live in `main`'s settings layer right away,
+    /// not on the next load: the global write path reloads every open window's layer before the
+    /// feature switch reaction reads `main`.
+    #[test]
+    fn a_global_write_from_a_secondary_window_is_seen_by_main_and_its_feature_switch() {
+        use crate::features::{Boot, Feature, Features, HostKind};
+        struct Switched;
+        impl Feature for Switched {
+            fn manifest_source(&self) -> &'static str {
+                r#"{"id":"settings-switched","name":"Switched","enabledByDefault":false}"#
+            }
+        }
+        static SWITCHED: Switched = Switched;
+        let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+        let config_dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new());
+        let features = Arc::new(Features::new(
+            Boot::none(),
+            vec![&SWITCHED],
+            HostKind::Desktop,
+        ));
+        app.manage(Arc::clone(&features));
+        let state = app.state::<AppState>();
+        for label in ["main", "w-1"] {
+            let window = state.get_or_create(label);
+            *window.settings.write() =
+                Some(Settings::new(config_dir.path().to_path_buf()).unwrap());
+        }
+        let w1 = state.get_or_create("w-1");
+        let key = "features.settings-switched.enabled";
+        with_global_settings_mut(state.inner(), &w1, |settings| {
+            settings
+                .set_global(key, ConfigValue::Bool(true))
+                .map_err(|e| AppError::Io(e.to_string()))
+        })
+        .unwrap();
+        assert!(!crate::features::is_started(
+            app.handle(),
+            "settings-switched"
+        ));
+        finish_global_write(app.handle(), key);
+        let main = state.get_or_create("main");
+        let enabled = main
+            .settings
+            .read()
+            .as_ref()
+            .unwrap()
+            .get_global_or_default(key)
+            .and_then(|v| v.as_bool());
+        assert_eq!(enabled, Some(true), "main's global layer is fresh");
+        assert!(crate::features::is_started(
+            app.handle(),
+            "settings-switched"
+        ));
     }
 }

@@ -409,6 +409,23 @@ impl AppState {
         self.windows.read().get(label).cloned()
     }
 
+    /// Reload every window's global settings layer from the shared config file: a global write
+    /// from one window must be visible to the other windows' layers (and to `TauriHost`'s global
+    /// reads) before the write's reaction runs. Windows without a settings layer are skipped; a
+    /// read error keeps the in-memory layer (`Settings::reload_global`).
+    pub fn reload_global_settings(&self) {
+        let _global_guard = self.global_settings_file_lock.lock();
+        for label in self.labels() {
+            let Some(state) = self.get(&label) else {
+                continue;
+            };
+            let mut guard = state.settings.write();
+            if let Some(settings) = guard.as_mut() {
+                let _ = settings.reload_global();
+            }
+        }
+    }
+
     /// Runs `f` with the window's switch lock held (one switch, close or teardown of a window at
     /// a time). `None` without running `f` when the window is gone, checked again after the
     /// lock was taken: a teardown that ran while this waited removed it, and a switch must not

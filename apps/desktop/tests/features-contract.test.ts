@@ -151,4 +151,39 @@ describe("host and hostOnly manifest flags (SPECs/server-mode-spec.md 2.2)", () 
     );
     expect(FEATURE_SETTINGS.agent.length).toBeGreaterThan(0);
   });
+
+  it("desktopManifests drops a desktop child of a hostOnly parent, like Rust runs_feature", () => {
+    // the same shapes as the Rust fixture pair (fixture.rs FixtureHostOnlyParent /
+    // FixtureDesktopChild, contract_tests.rs)
+    const parent: FeatureManifest = {
+      id: "fixture-host-only-parent",
+      name: "Fixture host only parent",
+      version: "0.0.0",
+      description: "Test-only host-only parent. Never shipped.",
+      enabledByDefault: true,
+      host: true,
+      hostOnly: true,
+    };
+    const child: FeatureManifest = {
+      id: "fixture-desktop-child",
+      name: "Fixture desktop child",
+      version: "0.0.0",
+      description: "Test-only desktop child of a host-only parent. Never shipped.",
+      enabledByDefault: true,
+      parent: "fixture-host-only-parent",
+    };
+    const plain: FeatureManifest = {
+      id: "fixture-desktop",
+      name: "Fixture desktop",
+      version: "0.0.0",
+      description: "Test-only desktop feature. Never shipped.",
+      enabledByDefault: true,
+    };
+    for (const input of [
+      [parent, child, plain],
+      [child, parent, plain],
+    ]) {
+      expect(desktopManifests(input).map((m) => m.id)).toEqual(["fixture-desktop"]);
+    }
+  });
 });

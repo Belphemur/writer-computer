@@ -23,11 +23,23 @@ export function isDesktopManifest(manifest: Pick<FeatureManifest, "hostOnly">): 
 }
 
 /** The manifests a desktop build sees: `hostOnly` features never load, list or contribute settings
- *  there even when their switch is on (SPECs/server-mode-spec.md 2.2). */
+ *  there even when their switch is on, and neither does a desktop-visible child of a `hostOnly`
+ *  parent (the Rust twin is `HostKind::runs_feature`). The parent chain is resolved to a fixed
+ *  point so a child listed before its parent is handled too (SPECs/server-mode-spec.md 2.2). */
 export function desktopManifests(
   manifests: readonly FeatureManifest[],
 ): readonly FeatureManifest[] {
-  return manifests.filter(isDesktopManifest);
+  let kept = manifests.filter(isDesktopManifest);
+  let changed = true;
+  while (changed) {
+    const keptIds = new Set(kept.map((m) => m.id));
+    const next = kept.filter(
+      (m) => !m.parent || !manifests.some((p) => p.id === m.parent) || keptIds.has(m.parent),
+    );
+    changed = next.length !== kept.length;
+    kept = next;
+  }
+  return kept;
 }
 
 /** The one desktop-visible manifest list: what the settings schema, the generated Settings pages

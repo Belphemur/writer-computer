@@ -97,8 +97,9 @@ pub trait Host: Send + Sync + Any {
     /// One globally-scoped setting (`scope: global`, the feature kill switches), the schema
     /// default when unset; `None` when the settings are not loaded or the key has no default.
     /// On the desktop it reads the `main` window's settings layer (it needs that window's state;
-    /// a write from another window lands in the shared config file but is live there only on
-    /// the next load); a headless host reads its own settings layer.
+    /// every global write reloads every open window's layer, so it stays current while `main` is
+    /// open; without `main` it returns `None` and callers use the manifest default); a headless
+    /// host reads its own settings layer.
     fn global_setting(&self, key: &str) -> Option<ConfigValue>;
     /// The workspace root of `label`, when it has one.
     fn workspace_root(&self, label: &str) -> Option<PathBuf>;

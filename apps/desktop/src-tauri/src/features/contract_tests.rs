@@ -613,6 +613,19 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
         .collect();
     assert!(child_plan.is_empty(), "{child_plan:?}");
 
+    // a desktop-visible child of a hostOnly parent is not run on the desktop either: the same
+    // fixture pair the TS `desktopManifests` test pins
+    let pair = [
+        fixture::FixtureHostOnlyParent.manifest().unwrap(),
+        fixture::FixtureDesktopChild.manifest().unwrap(),
+        fixture::FixtureHello.manifest().unwrap(),
+    ];
+    assert!(
+        !super::HostKind::Desktop.runs_feature(&pair[1], &pair),
+        "a desktop child of a hostOnly parent must not run on the desktop"
+    );
+    assert!(super::HostKind::Desktop.runs_feature(&pair[2], &pair));
+
     let shared = shared_schema();
     let defs: [&'static dyn Feature; 1] = [&fixture::FixtureHostOnly];
     let desktop_keys = schema_keys(&defs, false);

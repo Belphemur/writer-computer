@@ -164,6 +164,43 @@ impl Feature for FixtureHostChild {
     }
 }
 
+/// A `hostOnly` parent and a desktop-visible child of it: the child must not load on the desktop
+/// either (its parent never does), matching the TS `desktopManifests` filter.
+pub const HOST_ONLY_PARENT_MANIFEST: &str = r#"{
+  "id": "fixture-host-only-parent",
+  "name": "Fixture host only parent",
+  "version": "0.0.0",
+  "description": "Test-only host-only parent. Never shipped.",
+  "enabledByDefault": true,
+  "host": true,
+  "hostOnly": true
+}"#;
+
+pub struct FixtureHostOnlyParent;
+
+impl Feature for FixtureHostOnlyParent {
+    fn manifest_source(&self) -> &'static str {
+        HOST_ONLY_PARENT_MANIFEST
+    }
+}
+
+pub const DESKTOP_CHILD_OF_HOST_ONLY_MANIFEST: &str = r#"{
+  "id": "fixture-desktop-child",
+  "name": "Fixture desktop child",
+  "version": "0.0.0",
+  "description": "Test-only desktop child of a host-only parent. Never shipped.",
+  "enabledByDefault": true,
+  "parent": "fixture-host-only-parent"
+}"#;
+
+pub struct FixtureDesktopChild;
+
+impl Feature for FixtureDesktopChild {
+    fn manifest_source(&self) -> &'static str {
+        DESKTOP_CHILD_OF_HOST_ONLY_MANIFEST
+    }
+}
+
 pub fn registry() -> Vec<&'static dyn Feature> {
     vec![&FixtureHello, &FixtureOff]
 }
