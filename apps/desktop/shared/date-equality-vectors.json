@@ -1,0 +1,14 @@
+{
+  "comment": "When two Bases dates are equal, read by src-tauri/src/bases/datetime.rs (DateValue::same_as, the engine's rule) and features/obsidian-host/tests/obsidian-host-bases-values.test.ts (the plugin shim's DateValue.equals). Each side is a stored date string, the form a wire value takes too. Two times with an offset compare by instant; two dates alone, or two times without one, by the wall clock. The query wire never carries a time without an offset. No pair mixes the two forms.",
+  "vectors": [
+    { "a": "2026-10-25T02:30:00+02:00", "b": "2026-10-25T02:30:00+01:00", "equal": false },
+    { "a": "2026-10-25T02:30:00+02:00", "b": "2026-10-25T02:30:00+02:00", "equal": true },
+    { "a": "2026-10-25T02:30:00+02:00", "b": "2026-10-25T01:30:00+01:00", "equal": true },
+    { "a": "2026-10-25T00:30:00+00:00", "b": "2026-10-25T02:30:00+02:00", "equal": true },
+    { "a": "2026-11-01T01:30:00.500-04:00", "b": "2026-11-01T01:30:00.500-05:00", "equal": false },
+    { "a": "2026-10-25", "b": "2026-10-25", "equal": true },
+    { "a": "2026-10-25", "b": "2026-10-26", "equal": false },
+    { "a": "2026-10-25T02:30:00", "b": "2026-10-25T02:30:00", "equal": true },
+    { "a": "2026-10-25T02:30:00", "b": "2026-10-25T02:31:00", "equal": false }
+  ]
+}

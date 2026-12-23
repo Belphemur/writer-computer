@@ -928,6 +928,27 @@ mod tests {
         assert!(parse_date("2024-01-05x", 0).is_none());
     }
 
+    /// When two dates are equal, as `shared/date-equality-vectors.json` pins it (the plugin
+    /// shim's `DateValue.equals` reads the same).
+    #[test]
+    fn date_equality_matches_the_shared_vectors() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/date-equality-vectors.json"))
+                .unwrap();
+        let read = |v: &serde_json::Value| {
+            let p = place_date(v.as_str().unwrap(), Zone::Fixed(60)).unwrap();
+            crate::bases::value::DateValue {
+                ms: p.ms,
+                has_time: p.has_time,
+                utc_ms: p.utc_ms,
+            }
+        };
+        for v in doc["vectors"].as_array().unwrap() {
+            let (a, b) = (read(&v["a"]), read(&v["b"]));
+            assert_eq!(a.same_as(&b), v["equal"].as_bool().unwrap(), "{v}");
+        }
+    }
+
     /// The one grammar, as `shared/date-vectors.json` pins it (the TypeScript side reads the same).
     #[test]
     fn the_shared_date_vectors() {
