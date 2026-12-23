@@ -49,6 +49,7 @@ fn golden_notes_parse_to_the_shared_json() {
     for name in [
         "basic",
         "escape",
+        "indented-marker",
         "props",
         "changes",
         "images",

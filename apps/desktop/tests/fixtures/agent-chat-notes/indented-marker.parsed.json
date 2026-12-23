@@ -1,0 +1,34 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Plan the Q4 review",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": "Demo",
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 120,
+      "outputTokens": 45,
+      "costUsd": 0.0123
+    },
+    "preview": "Discussing the format:"
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-user-1",
+      "at": 1794906725123,
+      "text": "Discussing the format:\n  <!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\"} -->\n<!-- writer:handoff is escaped at column 0\nDone."
+    }
+  ]
+}

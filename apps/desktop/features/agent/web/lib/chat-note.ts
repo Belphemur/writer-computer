@@ -143,6 +143,7 @@ export type HandoffComment = {
   summary: string;
 };
 
+export const MAX_HANDOFF_DEVICE_ID_CHARS = handoffSpec.deviceIdChars;
 export const MAX_HANDOFF_FROM_NAME_CHARS = handoffSpec.fromNameChars;
 export const MAX_HANDOFF_REASON_CHARS = handoffSpec.reasonChars;
 const MAX_HANDOFF_SUMMARY_CHARS = handoffSpec.summaryChars;
@@ -452,14 +453,26 @@ function clampChars(s: string, max: number): string {
   return `${chars.slice(0, max - 1).join("")}…`;
 }
 
-/** Bound the untrusted fields: empty or oversized display name omitted (the seed falls back to
- *  the id); summary and reason cut at a character boundary with `…` when shortened. */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+const HAS_CONTROL_CHAR = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** A handoff device id (untrusted note text) on one line and within the shared cap: control
+ *  characters (newlines included) removed, the ends trimmed, and the length cut. */
+function cleanHandoffId(s: string): string {
+  return clampChars(s.replace(CONTROL_CHARS, "").trim(), MAX_HANDOFF_DEVICE_ID_CHARS);
+}
+
+/** Bound the untrusted fields: `from`/`to` are single-line device ids cut to the shared cap and
+ *  stripped of control characters; empty, control-carrying or oversized display name omitted (the
+ *  seed falls back to the id); summary and reason cut at a character boundary with `…` when
+ *  shortened. */
 function sanitizeHandoff(c: HandoffComment): HandoffComment {
-  const out: HandoffComment = { ...c };
+  const out: HandoffComment = { ...c, from: cleanHandoffId(c.from), to: cleanHandoffId(c.to) };
   if (out.fromName == null) delete out.fromName;
   else if (
     Array.from(out.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
-    out.fromName.trim() === ""
+    out.fromName.trim() === "" ||
+    HAS_CONTROL_CHAR.test(out.fromName)
   ) {
     delete out.fromName;
   }
@@ -808,9 +821,9 @@ export function parseBody(body: string): {
   let handoff: HandoffComment | undefined;
   const lines: string[] = [];
   for (const raw of body.replace(/\r\n/g, "\n").split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("<!-- writer:handoff")) {
-      const parsed = jsonOr<HandoffComment>(payload(line, "handoff"));
+    // the marker must sit at column 0: an indented line is ordinary message text
+    if (raw.startsWith("<!-- writer:handoff")) {
+      const parsed = jsonOr<HandoffComment>(payload(raw, "handoff"));
       if (parsed && isHandoffComment(parsed)) handoff = sanitizeHandoff(parsed);
       continue;
     }

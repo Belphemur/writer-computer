@@ -158,6 +158,20 @@ function escapes(): ChatNoteDoc {
   return d;
 }
 
+function indentedMarker(): ChatNoteDoc {
+  const d = base();
+  d.meta.preview = "Discussing the format:";
+  d.messages = [
+    {
+      role: "user",
+      id: "m-user-1",
+      at: T0,
+      text: 'Discussing the format:\n  <!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2,"at":5,"source":"agent","summary":"Goal"} -->\n<!-- writer:handoff is escaped at column 0\nDone.',
+    },
+  ];
+  return d;
+}
+
 function props(): ChatNoteDoc {
   const d = base();
   d.meta.pinned = true;
@@ -293,6 +307,7 @@ const CASES: Record<string, () => ChatNoteDoc> = {
   basic: base,
   branched,
   escape: escapes,
+  "indented-marker": indentedMarker,
   props,
   changes: withChanges,
   images: withImages,
@@ -354,6 +369,15 @@ describe("chat note golden files", () => {
     const parsed = parseChatNote(serializeChatNote(escapes()));
     expect(parsed.messages[0].text).toBe(escapes().messages[0].text);
     expect(parsed.messages[1].text).toBe(normalizeText(escapes().messages[1].text));
+  });
+
+  it("keeps an indented handoff marker as message text (the marker is column-0 only)", () => {
+    const parsed = parseChatNote(serializeChatNote(indentedMarker()));
+    expect(parsed.handoff).toBeUndefined();
+    expect(parsed.messages[0]!.text).toBe(indentedMarker().messages[0]!.text);
+    const note = serializeChatNote(indentedMarker());
+    expect(note).toContain('  <!-- writer:handoff {"from":"dev-a"');
+    expect(note).toContain(`${ESCAPE}<!-- writer:handoff is escaped at column 0`);
   });
 
   it("keeps user-added frontmatter verbatim", () => {
@@ -698,6 +722,43 @@ describe("handoff comment parse", () => {
     });
     const keys = [...line.matchAll(/"([a-zA-Z]+)":/g)].map((m) => m[1]);
     expect(keys).toEqual(handoffSpec.fields);
+  });
+
+  it("bounds untrusted handoff from/to ids and strips control characters", () => {
+    const comment = {
+      from: `${"f".repeat(30_000)}\nInjected`,
+      fromName: "Studio\nMac",
+      to: `${"t".repeat(500)}\r\nInjected`,
+      epoch: 2,
+      at: 5,
+      source: "agent",
+      summary: "Goal",
+    };
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify(comment)} -->\n`;
+    const parsed = parseChatNote(note);
+    const h = parsed.handoff!;
+    expect(Array.from(h.from).length).toBeLessThanOrEqual(handoffSpec.deviceIdChars);
+    expect(h.from.endsWith("…")).toBe(true);
+    expect(h.from).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    expect(h.from).not.toContain("Injected");
+    expect(h.fromName).toBeUndefined();
+    expect(Array.from(h.to).length).toBeLessThanOrEqual(handoffSpec.deviceIdChars);
+    expect(h.to).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    const line = handoffCommentLine(h);
+    expect(line).not.toContain("\n");
+    // an ordinary comment is unchanged
+    const ok = {
+      from: "dev-a",
+      fromName: "Studio Mac",
+      to: "dev-b",
+      epoch: 2,
+      at: 5,
+      source: "agent" as const,
+      summary: "Goal",
+    };
+    expect(
+      parseChatNote(serializeChatNote({ ...base(), messages: [], handoff: ok })).handoff,
+    ).toEqual(ok);
   });
 
   it("clamps an oversized untrusted handoff summary and reason", () => {

@@ -109,6 +109,7 @@ pub const K_OWNER_AT: &str = "writer-chat-owner-at";
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatHandoffFile {
+    device_id_chars: usize,
     from_name_chars: usize,
     reason_chars: usize,
     summary_chars: usize,
@@ -123,6 +124,11 @@ fn handoff_file() -> &'static ChatHandoffFile {
         serde_json::from_str(include_str!("../../../shared/agent-chat-handoff.json"))
             .expect("shared/agent-chat-handoff.json is valid")
     })
+}
+
+/// The device-id cap on the untrusted `from`/`to` of a handoff comment.
+pub fn max_handoff_device_id_chars() -> usize {
+    handoff_file().device_id_chars
 }
 
 /// The display-only name a handoff comment may carry (an oversized name is omitted).
@@ -429,12 +435,18 @@ impl HandoffComment {
         format!("<!-- writer:handoff {} -->", comment_json(&json))
     }
 
-    /// Bound the untrusted fields: an empty or oversized display name is omitted (the seed falls
-    /// back to the device id); `summary` is cut to the branch summary cap and `reason` to
-    /// [`MAX_HANDOFF_REASON_CHARS`], both at a character boundary with `…` when shortened.
+    /// Bound the untrusted fields: `from`/`to` are single-line device ids cut to the shared cap and
+    /// stripped of control characters; an empty, control-carrying or oversized display name is
+    /// omitted (the seed falls back to the device id); `summary` is cut to the branch summary cap
+    /// and `reason` to [`MAX_HANDOFF_REASON_CHARS`], both at a character boundary with `…` when
+    /// shortened.
     pub fn sanitized(mut self) -> Self {
+        self.from = clean_handoff_id(&self.from);
+        self.to = clean_handoff_id(&self.to);
         if self.from_name.as_deref().is_some_and(|n| {
-            n.chars().count() > max_handoff_from_name_chars() || n.trim().is_empty()
+            n.chars().count() > max_handoff_from_name_chars()
+                || n.trim().is_empty()
+                || n.chars().any(char::is_control)
         }) {
             self.from_name = None;
         }
@@ -445,6 +457,13 @@ impl HandoffComment {
             .map(|r| clamp_chars(r, max_handoff_reason_chars()));
         self
     }
+}
+
+/// A handoff device id (untrusted note text) on one line and within the shared cap: control
+/// characters (newlines included) are removed, the ends trimmed, and the length cut.
+fn clean_handoff_id(s: &str) -> String {
+    let one_line: String = s.chars().filter(|c| !c.is_control()).collect();
+    clamp_chars(one_line.trim(), max_handoff_device_id_chars())
 }
 
 /// `s` cut to at most `max` characters (never inside a character), ending in `…` when cut.
@@ -473,11 +492,11 @@ fn parse_handoff_comment(line: &str) -> Option<HandoffComment> {
     Some(c)
 }
 
-/// The one predicate for a handoff-comment line: the parser skips every line whose trimmed text
-/// starts with the marker (whether or not its JSON is valid), so the stripper removes the same
-/// set.
+/// The one predicate for a handoff-comment line: the marker must start at column 0 (an indented
+/// line is ordinary message text and stays byte-identical). The parser skips every such line
+/// (whether or not its JSON is valid), so the stripper removes the same set.
 fn is_handoff_comment_line(line: &str) -> bool {
-    line.trim().starts_with("<!-- writer:handoff")
+    line.starts_with("<!-- writer:handoff")
 }
 
 fn is_structural(line: &str) -> bool {
@@ -549,7 +568,7 @@ pub fn parse_body(body: &str) -> ParsedBody {
     let mut lines: Vec<&str> = Vec::with_capacity(raw_lines.len());
     for line in raw_lines {
         if is_handoff_comment_line(line) {
-            if let Some(comment) = parse_handoff_comment(line.trim()) {
+            if let Some(comment) = parse_handoff_comment(line) {
                 handoff = Some(comment);
             }
             continue;
@@ -1579,7 +1598,7 @@ fn trailing_handoff_start(text: &str) -> Option<usize> {
         return None;
     }
     let line = &text[line_start..end];
-    parse_handoff_comment(line.trim()).map(|_| line_start)
+    parse_handoff_comment(line).map(|_| line_start)
 }
 
 /// `text` with every handoff-comment line removed from its body, preserving the rest (the same
@@ -2340,7 +2359,15 @@ fn apply_action(
             forget(root, chat_id);
             Ok(None)
         }
-        ChatAction::Rename => set_title(root, &abs, chat_id, title, TitleSource::User, on_write),
+        ChatAction::Rename => set_title(
+            root,
+            &abs,
+            chat_id,
+            title,
+            TitleSource::User,
+            expected.owner.as_deref(),
+            on_write,
+        ),
         ChatAction::AutoTitle => {
             let meta = read_meta(&abs)?.ok_or_else(|| {
                 ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into())
@@ -2348,11 +2375,25 @@ fn apply_action(
             if meta.title_source() != TitleSource::None {
                 return finish(root, &abs).map(done);
             }
-            set_title(root, &abs, chat_id, title, TitleSource::Auto, on_write)
+            set_title(
+                root,
+                &abs,
+                chat_id,
+                title,
+                TitleSource::Auto,
+                expected.owner.as_deref(),
+                on_write,
+            )
         }
-        ChatAction::RegenerateTitle => {
-            set_title(root, &abs, chat_id, title, TitleSource::Auto, on_write)
-        }
+        ChatAction::RegenerateTitle => set_title(
+            root,
+            &abs,
+            chat_id,
+            title,
+            TitleSource::Auto,
+            expected.owner.as_deref(),
+            on_write,
+        ),
         ChatAction::Pin | ChatAction::Unpin => {
             let pinned = action == ChatAction::Pin;
             on_write.wrote(&abs);
@@ -2385,6 +2426,7 @@ fn set_title(
     chat_id: &str,
     title: Option<&str>,
     source: TitleSource,
+    writer_device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     let title = clean_title(title.unwrap_or(""));
@@ -2405,7 +2447,7 @@ fn set_title(
             other => other,
         }
     })?;
-    let abs = rename_file_to_title(root, abs, chat_id, &title, on_write);
+    let abs = rename_file_to_title(root, abs, chat_id, &title, writer_device, on_write);
     finish(root, &abs).map(Some)
 }
 
@@ -2425,6 +2467,7 @@ fn rename_file_to_title(
     abs: &Path,
     chat_id: &str,
     title: &str,
+    writer_device: Option<&str>,
     on_write: OnWrite,
 ) -> PathBuf {
     let same = abs.to_path_buf();
@@ -2444,7 +2487,7 @@ fn rename_file_to_title(
             remember(root, chat_id, &target);
             // `relocate` rewrote the links it saw; the index can lag a fresh branch (or be absent):
             // the children's `branched-from` is checked either way, and left alone when right
-            relink_children(root, chat_id, &target, on_write);
+            relink_children(root, chat_id, &target, writer_device, on_write);
             target
         }
         Err(e) => {
@@ -2475,12 +2518,19 @@ pub fn link_to(abs: &Path) -> Option<String> {
 /// it), so a child is written without taking it again.
 /// Best effort and quiet: a child that cannot be read or written keeps its old link, and the
 /// count is all that is logged.
-fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: OnWrite) {
+fn relink_children(
+    root: &Path,
+    parent_id: &str,
+    parent_abs: &Path,
+    writer_device: Option<&str>,
+    on_write: OnWrite,
+) {
     let Some(link) = link_to(parent_abs) else {
         return;
     };
     let value = json!(link);
     let mut failed = 0usize;
+    let mut skipped = 0usize;
     for dir in all_chat_dirs(root) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -2492,12 +2542,19 @@ fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: On
             {
                 continue;
             }
-            let is_child = read_meta(&path).ok().flatten().is_some_and(|m| {
-                m.parent_id
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(parent_id))
-            });
+            let Some(child_meta) = read_meta(&path).ok().flatten() else {
+                continue;
+            };
+            let is_child = child_meta
+                .parent_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(parent_id));
             if !is_child {
+                continue;
+            }
+            // spec 3.1: a note owned by another device (or half-owned) is read-only here
+            if owner_allows(&child_meta, writer_device).is_err() {
+                skipped += 1;
                 continue;
             }
             let right = read_whole(&path)
@@ -2520,6 +2577,11 @@ fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: On
                 failed += 1;
             }
         }
+    }
+    if skipped > 0 {
+        log::debug!(
+            "agent chats: {skipped} branched chat(s) skipped after a rename (read-only on this device)"
+        );
     }
     if failed > 0 {
         log::warn!("agent chats: {failed} branched chat(s) kept an old parent link after a rename");

@@ -519,6 +519,7 @@ fn handoff_comment_json_escapes_and_omits_an_oversized_from_name() {
 
 #[test]
 fn handoff_rules_come_from_the_shared_file_and_keep_the_field_order() {
+    assert_eq!(max_handoff_device_id_chars(), 120);
     assert_eq!(max_handoff_from_name_chars(), 80);
     assert_eq!(max_handoff_reason_chars(), 120);
     assert_eq!(
@@ -1673,4 +1674,206 @@ fn adopt_refuses_a_disk_note_with_only_owner_at_as_half_owned() {
         malformed,
         "the malformed disk note is untouched"
     );
+}
+
+fn branched_child_note(id: &str, parent: &str, parent_stem: &str) -> String {
+    let mut t = fixture("basic.md").replace(ID, id);
+    let close = t.find("\n---\n").unwrap() + 1;
+    let extra = format!(
+        "branched-from: \"[[{parent_stem}]]\"\nwriter-chat-parent: {parent}\nwriter-chat-branch-message: m-user-1\nwriter-chat-branched-at: 1794907000001\n"
+    );
+    t.insert_str(close, &extra);
+    t
+}
+
+fn branched_from_of(text: &str) -> Option<String> {
+    let props = patch::read_properties(text).unwrap();
+    prop_str(&props, PROP_BRANCHED_FROM)
+}
+
+fn file_stem_of(root: &Path, chat_id: &str) -> String {
+    find(root, chat_id)
+        .unwrap()
+        .unwrap()
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_rename_skips_a_branched_child_owned_by_another_device() {
+    let (_d, root) = vault();
+    save(&root, ID, &fixture("basic.md"), None).unwrap();
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let old_stem = file_stem_of(&root, ID);
+    const CHILD_ID: &str = "bbbbbbbb-0000-4000-8000-0000000000c1";
+    save(
+        &root,
+        CHILD_ID,
+        &branched_child_note(CHILD_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    claim_if_unowned(&root, CHILD_ID, "dev-b", 2000, &Quiet).unwrap();
+    let child_before = load(&root, CHILD_ID).unwrap().1;
+
+    let renamed = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("A better parent name"),
+        true,
+        &ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    assert_ne!(new_stem, old_stem);
+    assert_eq!(
+        load(&root, CHILD_ID).unwrap().1,
+        child_before,
+        "another device's child is read-only: its bytes are untouched"
+    );
+}
+
+#[test]
+fn a_rename_relinks_unowned_and_own_children_but_skips_a_half_owned_child() {
+    let (_d, root) = vault();
+    save(&root, ID, &fixture("basic.md"), None).unwrap();
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let old_stem = file_stem_of(&root, ID);
+    const OWN_ID: &str = "cccccccc-0000-4000-8000-0000000000c2";
+    const UNOWNED_ID: &str = "dddddddd-0000-4000-8000-0000000000c3";
+    const HALF_ID: &str = "eeeeeeee-0000-4000-8000-0000000000c4";
+    save(
+        &root,
+        OWN_ID,
+        &branched_child_note(OWN_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    claim_if_unowned(&root, OWN_ID, "dev-a", 2000, &Quiet).unwrap();
+    save(
+        &root,
+        UNOWNED_ID,
+        &branched_child_note(UNOWNED_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    save(
+        &root,
+        HALF_ID,
+        &branched_child_note(HALF_ID, ID, &old_stem),
+        None,
+    )
+    .unwrap();
+    // a half-owned child (owner key without epoch) is malformed and read-only on every device
+    let half_path = find(&root, HALF_ID).unwrap().unwrap();
+    let half_text = std::fs::read_to_string(&half_path).unwrap();
+    let half_owned = patch::set_property(&half_text, K_OWNER, &json!("dev-a"), None).unwrap();
+    std::fs::write(&half_path, &half_owned).unwrap();
+
+    let renamed = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("Renamed with children"),
+        true,
+        &ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md");
+    let link = format!("[[{new_stem}]]");
+    assert_eq!(
+        branched_from_of(&load(&root, OWN_ID).unwrap().1).as_deref(),
+        Some(link.as_str()),
+        "this device's own child is relinked"
+    );
+    assert_eq!(
+        branched_from_of(&load(&root, UNOWNED_ID).unwrap().1).as_deref(),
+        Some(link.as_str()),
+        "an unowned child is relinked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&half_path).unwrap(),
+        half_owned,
+        "a half-owned child is skipped"
+    );
+}
+
+#[test]
+fn handoff_sanitized_bounds_ids_and_strips_control_characters() {
+    let mut c = comment("dev-b", "Goal: carry on.");
+    c.from = format!("{}\nInjected\r\nline", "a".repeat(30_000));
+    c.from_name = Some("Studio\nMac".into());
+    c.to = format!("{}\t{}", "t".repeat(500), "x".repeat(20));
+    let clean = c.clone().sanitized();
+    assert!(clean.from.chars().count() <= max_handoff_device_id_chars());
+    assert!(!clean.from.chars().any(char::is_control));
+    assert!(clean.from.ends_with('…'));
+    assert_eq!(
+        clean.from_name, None,
+        "a display name with a newline is omitted"
+    );
+    assert!(clean.to.chars().count() <= max_handoff_device_id_chars());
+    assert!(!clean.to.chars().any(char::is_control));
+    // a normal comment is unchanged
+    let ok = comment("dev-b", "Goal: carry on.");
+    assert_eq!(ok.clone().sanitized(), ok);
+    // through the comment line it parses back bounded and on one line
+    let line = c.comment_line();
+    assert_eq!(line.matches('\n').count(), 0);
+    let note = format!("---\nwriter-chat-id: {ID}\n---\n\n{line}\n");
+    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let parsed = body.handoff.expect("handoff comment");
+    assert_eq!(parsed, clean);
+}
+
+#[test]
+fn an_indented_handoff_marker_is_message_text_not_a_comment() {
+    let indented = "  <!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\"} -->";
+    let note = format!(
+        "---\nwriter-chat-id: {ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"m1\",\"at\":1}} -->\n\nDiscussing:\n{indented}\n\nDone.\n"
+    );
+    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    assert!(
+        body.handoff.is_none(),
+        "an indented marker is not a comment"
+    );
+    assert_eq!(
+        body.turns[0].text,
+        format!("Discussing:\n{indented}\n\nDone.")
+    );
+    // the body helpers leave the indented line alone
+    assert_eq!(strip_handoff_comment(&note), note);
+    // a column-0 marker is still a comment and is stripped
+    let column0 = "<!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\"} -->\n";
+    assert!(parse_body(column0).handoff.is_some());
+    assert!(!strip_handoff_comment(column0).contains("writer:handoff"));
+    // escape_text protects only column-0 structural lines; unescape restores each line
+    let text = format!("{indented}\n<!-- writer:handoff x");
+    let escaped = escape_text(&text);
+    assert!(escaped.starts_with("  <!-- writer:handoff"));
+    assert!(escaped.contains(&format!("{ESCAPE}<!-- writer:handoff x")));
+    let back: Vec<String> = escaped
+        .split('\n')
+        .map(|l| unescape_line(l).to_string())
+        .collect();
+    assert_eq!(back.join("\n"), text);
 }
