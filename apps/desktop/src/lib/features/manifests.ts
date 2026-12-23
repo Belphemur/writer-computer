@@ -26,9 +26,9 @@ export function isDesktopManifest(manifest: Pick<FeatureManifest, "hostOnly">): 
  *  there even when their switch is on, and neither does a desktop-visible child of a `hostOnly`
  *  parent (the Rust twin is `HostKind::runs_feature`). The parent chain is resolved to a fixed
  *  point so a child listed before its parent is handled too (SPECs/server-mode-spec.md 2.2). */
-export function desktopManifests(
-  manifests: readonly FeatureManifest[],
-): readonly FeatureManifest[] {
+export function desktopManifests<T extends Pick<FeatureManifest, "id" | "hostOnly" | "parent">>(
+  manifests: readonly T[],
+): T[] {
   let kept = manifests.filter(isDesktopManifest);
   let changed = true;
   while (changed) {

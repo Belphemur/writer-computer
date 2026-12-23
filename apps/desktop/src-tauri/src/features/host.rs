@@ -28,11 +28,6 @@ pub enum HostKind {
 }
 
 impl HostKind {
-    /// Does this host's settings schema include the `hostOnly` feature fragments?
-    pub fn include_host_only(self) -> bool {
-        matches!(self, HostKind::Host)
-    }
-
     /// May `manifest` run on this host (SPECs/server-mode-spec.md 2.2)? The desktop skips a
     /// `hostOnly` feature even when its switch is on; the host runs only `host: true` features.
     /// A nested feature runs only where its parent runs (ADR 2026-12-02: a child is live only

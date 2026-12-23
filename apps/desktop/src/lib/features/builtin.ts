@@ -8,8 +8,8 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import { startFeatureHealthBridge } from "./health-bridge";
 import { createFeatureHost, featureHost } from "./registry";
 import {
+  desktopManifests,
   hasRustHalf,
-  isDesktopManifest,
   isFeatureEnabled,
   isOffWithParent,
   MANIFEST_BY_PATH,
@@ -43,10 +43,11 @@ export function syncBuiltinFeatures(
   hasWorkspace: () => boolean = () => false,
   isStarted: (id: string) => boolean = () => true,
 ): void {
+  const desktopIds = new Set(desktopManifests(features.map((f) => f.manifest)).map((m) => m.id));
   const registered = new Set(host.list());
   for (const { manifest, definition } of features) {
     const want =
-      isDesktopManifest(manifest) &&
+      desktopIds.has(manifest.id) &&
       isFeatureEnabled(manifest, settings) &&
       !isOffWithParent(manifest, isOff) &&
       (!hasRustHalf(manifest) || isStarted(manifest.id));

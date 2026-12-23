@@ -1331,15 +1331,18 @@ fn skills_of(features: &[&'static dyn Feature]) -> Vec<&'static BundledSkill> {
 /// Settings fragments (`settings.schema.json` of each feature), for `config::settings_schema`,
 /// which appends their entries to the core file. Every registered feature counts whatever its
 /// toggle: a setting must keep its default and its place in the UI while the feature is off.
-/// The settings fragments of `features`; the desktop view (`include_host_only` false) excludes
-/// every `hostOnly` feature's fragment from the one manifest flag (spec 2.2).
+/// The settings fragments of the features `host_kind` runs (spec 2.2), in the order of
+/// `features`: the one host-kind rule (`HostKind::runs_feature`), so a `hostOnly` feature and a
+/// child of a `hostOnly` parent stay out of the desktop view, and only host features enter the
+/// host view.
 pub fn settings_fragments_of(
     features: &[&'static dyn Feature],
-    include_host_only: bool,
+    host_kind: HostKind,
 ) -> Vec<&'static str> {
+    let all = manifests_of(features);
     features
         .iter()
-        .filter(|f| include_host_only || !f.manifest().is_ok_and(|m| m.host_only))
+        .filter(|f| f.manifest().is_ok_and(|m| host_kind.runs_feature(&m, &all)))
         .filter_map(|f| f.settings_source())
         .collect()
 }
@@ -1707,16 +1710,30 @@ mod tests {
 
     #[test]
     fn host_only_fragments_are_in_the_host_schema_and_out_of_the_desktop_view() {
-        let list: Vec<&'static dyn Feature> = vec![&fixture::FixtureHostOnly];
-        assert!(settings_fragments_of(&list, false).is_empty());
+        let list: Vec<&'static dyn Feature> = vec![
+            &fixture::FixtureHostOnlyParent,
+            &fixture::FixtureDesktopChild,
+            &fixture::FixtureHostOnly,
+            &fixture::FixtureHello,
+        ];
         assert_eq!(
-            settings_fragments_of(&list, true),
+            settings_fragments_of(&list, HostKind::Desktop),
+            [fixture::SETTINGS]
+        );
+        assert_eq!(
+            settings_fragments_of(&list, HostKind::Host),
             [fixture::HOST_ONLY_SETTINGS]
         );
-        let desktop = crate::config::schema_of(&list, false);
+        let desktop = crate::config::schema_of(&list, HostKind::Desktop);
+        assert!(desktop.iter().any(|d| d.key.starts_with("fixture-hello.")));
         assert!(!desktop.iter().any(|d| d.key == "fixture-host-only.mode"));
-        let host = crate::config::schema_of(&list, true);
+        assert!(!desktop
+            .iter()
+            .any(|d| d.key == "fixture-desktop-child.mode"));
+        let host = crate::config::schema_of(&list, HostKind::Host);
         assert!(host.iter().any(|d| d.key == "fixture-host-only.mode"));
+        assert!(!host.iter().any(|d| d.key.starts_with("fixture-hello.")));
+        assert!(!host.iter().any(|d| d.key == "fixture-desktop-child.mode"));
     }
 
     #[test]
@@ -1751,11 +1768,14 @@ mod tests {
 
     #[test]
     fn fragments_are_read_from_every_registered_feature_whatever_its_toggle() {
-        let all = settings_fragments_of(registry(), false);
+        let all = settings_fragments_of(registry(), HostKind::Desktop);
         assert!(all.iter().any(|f| f.contains("\"agent.binary-path\"")));
         // the core defaults include the agent's, so a disabled feature keeps its settings
         assert!(crate::config::default_settings().contains_key("agent.pane-width"));
-        assert_eq!(settings_fragments_of(&fixture::registry(), false).len(), 1);
+        assert_eq!(
+            settings_fragments_of(&fixture::registry(), HostKind::Desktop).len(),
+            1
+        );
     }
 
     #[test]

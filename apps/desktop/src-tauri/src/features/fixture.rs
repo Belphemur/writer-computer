@@ -193,11 +193,16 @@ pub const DESKTOP_CHILD_OF_HOST_ONLY_MANIFEST: &str = r#"{
   "parent": "fixture-host-only-parent"
 }"#;
 
+pub const DESKTOP_CHILD_SETTINGS: &str = r#"{"settings":[{"key":"fixture-desktop-child.mode","label":"Fixture desktop child mode","description":"Test-only child setting.","category":"Fixture","type":"string","scope":"global","default":"off"}]}"#;
+
 pub struct FixtureDesktopChild;
 
 impl Feature for FixtureDesktopChild {
     fn manifest_source(&self) -> &'static str {
         DESKTOP_CHILD_OF_HOST_ONLY_MANIFEST
+    }
+    fn settings_source(&self) -> Option<&'static str> {
+        Some(DESKTOP_CHILD_SETTINGS)
     }
 }
 

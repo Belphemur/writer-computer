@@ -409,39 +409,43 @@ fn check_namespaces(features: &[Namespaced]) -> Result<(), String> {
     Ok(())
 }
 
-/// The keys of the merged schema view for `features` (`config::schema_of`): the desktop view
-/// (`include_host_only` false) and the host view (true).
-fn schema_keys(features: &[&'static dyn Feature], include_host_only: bool) -> Vec<String> {
-    crate::config::schema_of(features, include_host_only)
+/// The keys of the merged schema view for `features` (`config::schema_of`), for one host kind.
+fn schema_keys(features: &[&'static dyn Feature], host_kind: super::HostKind) -> Vec<String> {
+    crate::config::schema_of(features, host_kind)
         .into_iter()
         .map(|d| d.key)
         .collect()
 }
 
-/// A feature's fragment must be merged once in its host's schema view: a `hostOnly` feature's
-/// keys live in the host view only (never the desktop view); any other feature's fragment is in
-/// the desktop view (and so in the host view, which is a superset). Returns the fragment's keys.
+/// A feature's fragment must be merged exactly in the schema views of the hosts that run it
+/// (`HostKind::runs_feature`): a `hostOnly` feature or a child of a `hostOnly` parent is in the
+/// host view only when the host runs it and never in the desktop view; a desktop feature's
+/// fragment is in the desktop view and not in the host view. Returns the fragment's keys.
 fn check_fragment_views(
     shared: &Value,
     m: &Manifest,
     own: &[Value],
     desktop_keys: &[String],
     host_keys: &[String],
+    all: &[Manifest],
 ) -> Result<Vec<String>, String> {
     let keys: Vec<String> = own
         .iter()
         .filter_map(|e| e["key"].as_str().map(String::from))
         .collect();
-    if m.host_only {
-        check_fragment_merged(shared, own, host_keys)?;
-        if let Some(leaked) = keys.iter().find(|k| desktop_keys.contains(k)) {
+    for (host_kind, view) in [
+        (super::HostKind::Desktop, ("desktop", desktop_keys)),
+        (super::HostKind::Host, ("host", host_keys)),
+    ] {
+        let (name, view) = view;
+        if host_kind.runs_feature(m, all) {
+            check_fragment_merged(shared, own, view)?;
+        } else if let Some(leaked) = keys.iter().find(|k| view.contains(k)) {
             return Err(format!(
-                "{}: hostOnly fragment key {leaked} leaked into the desktop schema",
+                "{}: fragment key {leaked} leaked into the {name} schema",
                 m.id
             ));
         }
-    } else {
-        check_fragment_merged(shared, own, desktop_keys)?;
     }
     Ok(keys)
 }
@@ -452,8 +456,9 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
     let tauri = tauri_registry::<Wry>();
     let features_dir = crate_dir().join("../features");
     let shared = shared_schema();
-    let desktop_keys = schema_keys(defs, false);
-    let host_keys = schema_keys(defs, true);
+    let all = super::manifests_of(defs);
+    let desktop_keys = schema_keys(defs, super::HostKind::Desktop);
+    let host_keys = schema_keys(defs, super::HostKind::Host);
     let mut ids = BTreeSet::new();
     let mut namespaces: Vec<Namespaced> = Vec::new();
     for def in defs {
@@ -496,7 +501,8 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
         let mut keys = Vec::new();
         if let Some(raw) = def.settings_source() {
             let own = fragment_entries(&m, raw).unwrap();
-            keys = check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys).unwrap();
+            keys =
+                check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys, &all).unwrap();
         }
         namespaces.push((
             m.id.clone(),
@@ -627,18 +633,19 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
     assert!(super::HostKind::Desktop.runs_feature(&pair[2], &pair));
 
     let shared = shared_schema();
-    let defs: [&'static dyn Feature; 1] = [&fixture::FixtureHostOnly];
-    let desktop_keys = schema_keys(&defs, false);
-    let host_keys = schema_keys(&defs, true);
+    let defs: Vec<&'static dyn Feature> = vec![&fixture::FixtureHostOnly];
+    let all = super::manifests_of(&defs);
+    let desktop_keys = schema_keys(&defs, super::HostKind::Desktop);
+    let host_keys = schema_keys(&defs, super::HostKind::Host);
     let m = defs[0].manifest().unwrap();
     super::check_host_flags(&m).unwrap();
     let own = fragment_entries(&m, fixture::HOST_ONLY_SETTINGS).unwrap();
-    let keys = check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys).unwrap();
+    let keys = check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys, &all).unwrap();
     assert_eq!(keys, ["fixture-host-only.mode"]);
     assert!(host_keys.contains(&keys[0]));
     assert!(!desktop_keys.contains(&keys[0]));
     // The same check refuses a hostOnly fragment that leaks into the desktop schema.
-    let err = check_fragment_views(&shared, &m, &own, &host_keys, &host_keys).unwrap_err();
+    let err = check_fragment_views(&shared, &m, &own, &host_keys, &host_keys, &all).unwrap_err();
     assert!(err.contains("leaked into the desktop schema"), "{err}");
 }
 
