@@ -51,12 +51,8 @@ pub fn now_ms() -> u64 {
 fn ensure_control_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = data_dir.join("control");
     std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Best effort on filesystems that refuse chmod; the file itself is created 0600.
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
+    // Best effort on filesystems that refuse chmod; the file itself is created 0600.
+    crate::plugins::make_private_dir(&dir);
     Ok(dir)
 }
 

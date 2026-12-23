@@ -30,7 +30,8 @@ Usage: writer serve --vault <path> --data-dir <dir> [--listen <addr:port>]
 Run Writer as a headless host serving one vault.
 
 Subcommands:
-  health            Exit 0 when the vault is open and the host's health record is fresh.
+  health            Exit 0 when the health record exists, the vault is open, the host
+                    process is alive and its last tick is fresh (at most 15 s old).
                     (The listener liveness probe lands with the control channel.)
   pair              Print the host id, certificate fingerprint and a one-time pairing code.
                     Not available yet: pairing lands with the control channel.
@@ -208,6 +209,9 @@ pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
 }
 
 fn serve(options: ServeOptions) -> ExitCode {
+    // The one place that marks this process as the pinned host: every identity entry then keeps
+    // `<data-dir>/device-id` across host-name changes (SPECs/server-mode-spec.md 2.1).
+    crate::device::set_host_mode(true);
     let vault = match options.vault.canonicalize() {
         Ok(root) if root.is_dir() => root,
         _ => {
@@ -222,6 +226,8 @@ fn serve(options: ServeOptions) -> ExitCode {
         );
         return ExitCode::from(EXIT_FAIL);
     }
+    // The data dir is the host's private state (SPECs/server-mode-spec.md 2.1); best effort.
+    crate::plugins::make_private_dir(&options.data_dir);
     let _ = crate::logging::init_host(&options.data_dir, crate::logging::APP_PREFIX, true);
     signals::install();
     log::info!(
@@ -249,7 +255,14 @@ fn run_host(options: &ServeOptions, vault: PathBuf) -> ExitCode {
     crate::device::apply_settings(&settings);
     crate::features::apply_settings_host(&settings);
     let boot = crate::features::boot(&options.data_dir, &mut settings);
-    let host = ServeHost::new(options.data_dir.clone(), vault.clone(), settings);
+    let host = match ServeHost::new(options.data_dir.clone(), vault.clone(), settings) {
+        Ok(host) => host,
+        Err(e) => {
+            log::error!(target: "serve", "the host could not be started: {e}");
+            eprintln!("writer serve: {e}");
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
     let features = Arc::new(Features::new(
         boot,
         crate::features::registry().to_vec(),

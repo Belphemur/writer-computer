@@ -480,17 +480,26 @@ fn install(dir: Option<&Path>, prefix: &str, panic_hook: bool) -> Option<PathBuf
         Ordering::Relaxed,
     );
     let level = resolve_level(env.as_deref(), None);
+    let explicit = dir.is_some();
     let Some(dir) = dir.map(Path::to_path_buf).or_else(log_dir) else {
         eprintln!("logging: no log directory for this OS; file logs are off");
         return None;
     };
-    let built = match std::fs::create_dir_all(&dir).and_then(|_| build(&dir, prefix, level)) {
+    let prepared = std::fs::create_dir_all(&dir).map(|_| {
+        if explicit {
+            crate::plugins::make_private_dir(&dir);
+        }
+    });
+    let built = match prepared.and_then(|_| build(&dir, prefix, level)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("logging: cannot write logs to {}: {e}", dir.display());
             return None;
         }
     };
+    if explicit {
+        harden_host_log_dir(&dir, prefix);
+    }
     if tracing::dispatcher::set_global_default(built.dispatch.clone()).is_err() {
         return None;
     }
@@ -573,6 +582,23 @@ pub fn log_exit(stage: &str, code: Option<i32>) {
 /// `writer` CLI: same directory and retention, `cli.<date>.log`. Call [`shutdown`] before exit.
 pub fn init_cli() {
     install(None, CLI_PREFIX, true);
+}
+
+/// The host's own log folder and files are private (SPECs/server-mode-spec.md 2.1): the folder
+/// is 0700 and its `prefix.*.log` files 0600 (best effort on filesystems that refuse chmod).
+fn harden_host_log_dir(dir: &Path, prefix: &str) {
+    crate::plugins::make_private_dir(dir);
+    let prefix = format!("{prefix}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".log") {
+            crate::plugins::make_private_file(&entry.path());
+        }
+    }
 }
 
 /// `writer serve`: the one pipeline writing `<data-dir>/logs/writer.<date>.log` (never the OS

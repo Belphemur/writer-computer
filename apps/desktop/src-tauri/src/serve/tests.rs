@@ -46,7 +46,7 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     )
     .unwrap();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings);
+    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
     assert_eq!(
         crate::device::existing_id(data.path()).as_deref(),
         Some(kept_id)
@@ -80,10 +80,8 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     assert!(IpcHost::open_vaults(&host).is_empty());
     assert!(FeatureHost::ensure_workspace_state(&host, SERVE_LABEL).is_some());
     assert!(FeatureHost::index_registry(&host).is_some());
-    assert_eq!(
-        FeatureHost::skills_bundle_home(&host),
-        Some(data.path().to_path_buf())
-    );
+    assert_eq!(FeatureHost::skills_bundle_home(&host), None);
+    assert!(!data.path().join("agent-skills").exists());
     assert!(FeatureHost::secrets(&host).is_none());
 
     // Opening the vault transitions the same host-owned state.
@@ -104,7 +102,7 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
 fn serve_host_wires_the_runtime_liveness_panic_and_window_refusals() {
     let (data, _vault, root) = host_dirs();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let host = ServeHost::new(data.path().to_path_buf(), root, settings);
+    let host = ServeHost::new(data.path().to_path_buf(), root, settings).unwrap();
     assert!(!IpcHost::feature_live(&host, "probe"));
     assert!(IpcHost::points(&host).is_none());
 
@@ -145,9 +143,17 @@ fn serve_host_with_a_secret_store_answers_it_on_both_ports() {
     let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
         crate::plugin_secrets::MemoryBackend::default(),
     ));
-    let host = ServeHost::with_secrets(data.path().to_path_buf(), root, settings, store);
+    let host = ServeHost::with_secrets(data.path().to_path_buf(), root, settings, store).unwrap();
     assert!(FeatureHost::secrets(&host).is_some());
     assert!(IpcHost::secrets(&host).is_some());
+}
+
+#[test]
+fn serve_host_refuses_a_data_dir_where_it_cannot_store_its_identity() {
+    let (data, _vault, root) = host_dirs();
+    std::fs::create_dir_all(data.path().join(crate::device::ID_FILE)).unwrap();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    assert!(ServeHost::new(data.path().to_path_buf(), root, settings).is_err());
 }
 
 #[test]
@@ -157,13 +163,18 @@ fn serve_never_names_a_tauri_type() {
         concat!("App", "Handle"),
         concat!("W", "ry"),
     ];
-    for (name, source) in [
-        ("mod.rs", include_str!("mod.rs")),
-        ("cli.rs", include_str!("cli.rs")),
-        ("health.rs", include_str!("health.rs")),
-        ("host.rs", include_str!("host.rs")),
-        ("tests.rs", include_str!("tests.rs")),
-    ] {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "the serve directory is scanned");
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(&path).unwrap();
         for word in forbidden {
             assert!(!source.contains(word), "src/serve/{name} names {word}");
         }

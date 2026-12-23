@@ -122,7 +122,7 @@ fn queue_open_event<R: tauri::Runtime>(
 /// Show a window and bring it forward. `set_focus` alone does nothing for a
 /// window the user hid with the last Cmd+W, so every "focus the existing
 /// window" path goes through here.
-fn reveal_window<R: tauri::Runtime>(window: &WebviewWindow<R>) {
+pub(crate) fn reveal_window<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     let _ = window.show();
     let _ = window.set_focus();
 }

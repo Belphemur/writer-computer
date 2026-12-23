@@ -214,6 +214,27 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
         .mode()
         & 0o777;
     assert_eq!(control_mode, 0o700, "control dir is 0700");
+    let data_mode = std::fs::metadata(&fx.data).unwrap().permissions().mode() & 0o777;
+    assert_eq!(data_mode, 0o700, "the host data dir is 0700");
+    let logs_dir = fx.data.join("logs");
+    let logs_mode = std::fs::metadata(&logs_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(logs_mode, 0o700, "the host logs dir is 0700");
+    let log_file = std::fs::read_dir(&logs_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("writer.") && n.ends_with(".log"))
+        })
+        .expect("the host log file");
+    let log_mode = std::fs::metadata(&log_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(log_mode, 0o600, "the host log file is 0600");
+    assert!(
+        !fx.data.join("agent-skills").exists(),
+        "phase 2 writes no skills bundle under the data dir"
+    );
 
     wait_for(Duration::from_secs(5), "the serve log line", || {
         log_text(&fx.data).contains("writer serve")
@@ -248,6 +269,7 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
 
     let logs = log_text(&fx.data);
     assert!(logs.contains("writer serve exited"), "{logs}");
+    assert!(!fx.data.join("agent-skills").exists());
     assert!(
         fx.home_entries().is_empty(),
         "nothing under HOME after the whole cycle: {:?}",
@@ -377,6 +399,80 @@ fn writer_serve_rejects_empty_flag_values() {
         .collect();
     after.sort();
     assert_eq!(before, after, "nothing was created under the cwd");
+}
+
+#[test]
+fn writer_serve_usage_and_bad_vault_exit_codes() {
+    let fx = fixture();
+    let bogus = fx.run(&["serve", "--bogus"]);
+    assert_eq!(bogus.status.code(), Some(2), "{bogus:?}");
+
+    let data_str = fx.data.to_string_lossy().into_owned();
+    let missing = fx.root.path().join("missing-vault");
+    let missing_str = missing.to_string_lossy().into_owned();
+    let out = fx.run(&["serve", "--vault", &missing_str, "--data-dir", &data_str]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--vault must be an existing directory"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !fx.data.exists(),
+        "the vault is validated before the data dir"
+    );
+    assert!(fx.home_entries().is_empty());
+}
+
+#[test]
+fn writer_serve_refuses_to_start_when_the_host_identity_cannot_be_stored() {
+    let fx = fixture();
+    // A directory where `<data-dir>/device-id` must be written: the identity cannot be stored
+    // even when the data dir itself is writable (works for root too, unlike a mode-only check).
+    std::fs::create_dir_all(fx.data.join("device-id")).unwrap();
+    let data_str = fx.data.to_string_lossy().into_owned();
+    let vault_str = fx.vault.to_string_lossy().into_owned();
+    let out = fx.run(&["serve", "--vault", &vault_str, "--data-dir", &data_str]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("host identity could not be stored"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&data_str),
+        "no path in the error line: {stderr}"
+    );
+    assert!(fx.home_entries().is_empty());
+}
+
+#[test]
+fn writer_serve_second_signal_exits_immediately() {
+    for attempt in 0..5 {
+        let fx = fixture();
+        let data_str = fx.data.to_string_lossy().into_owned();
+        let vault_str = fx.vault.to_string_lossy().into_owned();
+        let mut child = fx
+            .command(&["serve", "--vault", &vault_str, "--data-dir", &data_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_health_open(&fx, &mut child);
+        // SAFETY: `child.id()` is a live child process we spawned.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        std::thread::sleep(Duration::from_millis(2));
+        // SAFETY: same live child; a process that already exited answers ESRCH, ignored.
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let status = wait_child(&mut child, Duration::from_secs(20));
+        if status.code() == Some(128 + libc::SIGTERM) {
+            return;
+        }
+        assert!(status.success(), "attempt {attempt}: {status:?}");
+    }
+    panic!("the second signal never took the immediate _exit(128 + sig) path");
 }
 
 #[test]

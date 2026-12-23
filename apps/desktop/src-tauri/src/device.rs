@@ -23,6 +23,18 @@ const MAX_ID_CHARS: usize = 64;
 
 static CONFIGURED: RwLock<String> = RwLock::new(String::new());
 static SHARING: AtomicBool = AtomicBool::new(true);
+static HOST_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as the pinned headless host (set once by `writer serve`): every identity
+/// entry point then keeps the stored id across a host-name change (SPECs/server-mode-spec.md 2.1).
+pub fn set_host_mode(on: bool) {
+    HOST_MODE.store(on, Ordering::Relaxed);
+}
+
+/// Is this process the pinned headless host?
+pub fn host_mode() -> bool {
+    HOST_MODE.load(Ordering::Relaxed)
+}
 
 /// Feeds the configured name and the open-tabs gate from the settings (both global).
 pub fn apply_settings(settings: &Settings) {
@@ -165,6 +177,7 @@ pub fn identity_pinned_on(app_dir: &Path, host: &str) -> std::io::Result<Identit
 }
 
 fn identity_with(app_dir: &Path, host: &str, pinned: bool) -> std::io::Result<Identity> {
+    let pinned = pinned || host_mode();
     let old = read_id_file(app_dir);
     if let Some((identity, made_on)) = &old {
         if pinned || made_on == host {
@@ -256,6 +269,33 @@ mod tests {
         let fresh = TempDir::new().unwrap();
         let first = identity_pinned_on(fresh.path(), "host-a").unwrap();
         assert_eq!(identity_pinned_on(fresh.path(), "host-b").unwrap(), first);
+    }
+
+    #[test]
+    fn host_mode_pins_every_identity_entry_and_desktop_still_rotates() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_host_mode(false);
+            }
+        }
+        let _g = lock_globals();
+        let _reset = Reset;
+        let app = TempDir::new().unwrap();
+        let other_host = format!("other-host-{}", hostname().unwrap_or_default());
+        std::fs::write(
+            app.path().join(ID_FILE),
+            format!("host-id-1\n{other_host}\n"),
+        )
+        .unwrap();
+        set_host_mode(true);
+        assert!(host_mode());
+        assert_eq!(id(app.path()).unwrap(), "host-id-1");
+        assert_eq!(existing_id(app.path()).as_deref(), Some("host-id-1"));
+        set_host_mode(false);
+        let rotated = identity_on(app.path(), "a-different-host").unwrap();
+        assert_ne!(rotated.id, "host-id-1");
+        assert_eq!(rotated.previous.as_deref(), Some("host-id-1"));
     }
 
     #[test]

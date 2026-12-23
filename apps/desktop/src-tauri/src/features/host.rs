@@ -181,7 +181,8 @@ impl<R: Runtime> TauriHost<R> {
     }
 
     /// The host seam for the workspace services, available before (or without) the feature
-    /// composition root: `features()` answers `None` until one is installed.
+    /// composition root: `features()` is a snapshot taken here, so it answers `None` when no
+    /// runtime is installed yet and stays `None` if one is installed later.
     pub fn for_workspace(app: &AppHandle<R>) -> Self {
         Self {
             app: app.clone(),

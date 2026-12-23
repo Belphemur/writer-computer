@@ -163,8 +163,7 @@ impl<R: tauri::Runtime> Host for TauriIpcHost<R> {
                     Some(label) => {
                         if focus {
                             if let Some(window) = app.get_webview_window(&label) {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                                crate::reveal_window(&window);
                             }
                         }
                         Ok(())
@@ -479,7 +478,8 @@ mod control_registry_tests {
         let root = vault.path().canonicalize().unwrap();
         let settings =
             Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-        let serve = crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings);
+        let serve = crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings)
+            .unwrap();
         let serve_host: Arc<dyn crate::ipc::Host> = Arc::new(serve);
 
         let ctx = Ctx::for_control(
@@ -578,5 +578,29 @@ mod control_registry_tests {
             }),
         );
         assert_eq!(socket.args, raw);
+    }
+
+    #[test]
+    fn control_origin_cannot_address_a_chat() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let settings =
+            Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+        let serve = crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings)
+            .unwrap();
+        let host: Arc<dyn crate::ipc::Host> = Arc::new(serve);
+        let call = Call::from_ctx(
+            Ctx::for_control(host, Some(Vault { root, open: true }), &PROBE),
+            raw_probe(),
+            Origin::Control {
+                device_id: "desk-1".into(),
+            },
+        );
+        let err = match call.chat_routed() {
+            Ok(_) => panic!("a control call must not route to a chat"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, protocol::ErrorCode::NotFound);
     }
 }

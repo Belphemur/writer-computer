@@ -4,6 +4,7 @@
 //! commands. Built from the host's `--data-dir`, its vault and host-kind `Settings`.
 
 use crate::config::{ConfigValue, Settings};
+use crate::error::AppError;
 use crate::features::host::Host;
 use crate::features::runtime::Features;
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
@@ -52,7 +53,7 @@ impl ServeHost {
     /// Build the host from its data dir, its canonical vault and its host-kind settings. The
     /// settings layer is installed on the implicit [`crate::serve::SERVE_LABEL`] workspace state;
     /// the vault is opened later by [`crate::workspace::open_host`].
-    pub fn new(data_dir: PathBuf, vault: PathBuf, settings: Settings) -> Self {
+    pub fn new(data_dir: PathBuf, vault: PathBuf, settings: Settings) -> Result<Self, AppError> {
         Self::build(data_dir, vault, settings, None)
     }
 
@@ -62,7 +63,7 @@ impl ServeHost {
         vault: PathBuf,
         settings: Settings,
         secrets: PluginSecrets,
-    ) -> Self {
+    ) -> Result<Self, AppError> {
         Self::build(data_dir, vault, settings, Some(secrets))
     }
 
@@ -71,17 +72,21 @@ impl ServeHost {
         vault: PathBuf,
         settings: Settings,
         secrets: Option<PluginSecrets>,
-    ) -> Self {
+    ) -> Result<Self, AppError> {
         // The host identity is pinned: one process, one data dir, never copied between
         // machines; a container recreate or image upgrade must not rotate `<data-dir>/device-id`
-        // (SPECs/server-mode-spec.md 2.1).
-        if let Err(e) = crate::device::identity_pinned(&data_dir) {
-            log::warn!("host identity could not be stored ({})", e.kind());
-        }
+        // (SPECs/server-mode-spec.md 2.1). A host that cannot persist it refuses to start rather
+        // than rotate its id across restarts.
+        crate::device::identity_pinned(&data_dir).map_err(|e| {
+            AppError::Io(format!(
+                "the host identity could not be stored ({})",
+                e.kind()
+            ))
+        })?;
         let state = AppState::new();
         let window = state.get_or_create(crate::serve::SERVE_LABEL);
         *window.settings.write() = Some(settings);
-        Self {
+        Ok(Self {
             inner: Arc::new(ServeHostInner {
                 data_dir,
                 vault,
@@ -90,7 +95,7 @@ impl ServeHost {
                 features: RwLock::new(None),
                 secrets,
             }),
-        }
+        })
     }
 
     /// The composition root's runtime, once composed.
@@ -175,9 +180,10 @@ impl Host for ServeHost {
     }
 
     fn skills_bundle_home(&self) -> Option<PathBuf> {
-        // Phase placeholder: the bundle lives under the host data dir until the container layout
-        // pins the agent-readable `/data/agents/skills` path (SPECs/server-mode-spec.md 2.3).
-        Some(self.inner.data_dir.clone())
+        // None in phase 2: nothing is written until the container layout pins the agent-readable
+        // `/data/agents/skills` home outside the 0700 data dir (SPECs/server-mode-spec.md 2.3);
+        // `install_roots` skips the bundle thread while this is None.
+        None
     }
 
     fn clone_host(&self) -> Arc<dyn Host> {
