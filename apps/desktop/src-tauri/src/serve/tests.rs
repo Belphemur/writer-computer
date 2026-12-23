@@ -225,6 +225,22 @@ fn boundary_files() -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn serve_host_debug_never_prints_its_paths() {
+    let (data, _vault, root) = host_dirs();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let text = format!("{:?}", host);
+    let data_str = data.path().to_string_lossy();
+    let root_str = root.to_string_lossy();
+    assert!(!text.contains(data_str.as_ref()), "{text}");
+    assert!(!text.contains(root_str.as_ref()), "{text}");
+    assert!(
+        text.contains("<data>") && text.contains("<vault>"),
+        "{text}"
+    );
+}
+
+#[test]
 fn close_host_stops_the_index_and_clears_the_workspace_state() {
     let (data, _vault, root) = host_dirs();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();

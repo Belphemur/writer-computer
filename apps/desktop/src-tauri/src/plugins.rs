@@ -242,25 +242,28 @@ pub fn write_atomic_private(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> 
     write_atomic_with(dir, name, bytes, Some(mode))
 }
 
-/// Best-effort mode change: a filesystem may refuse chmod; the owner-only mode is the contract.
+/// Best-effort mode change: a filesystem may refuse chmod; the owner-only mode is the contract
+/// and callers report the failure (never silently ignore it).
 #[cfg(unix)]
-fn set_private_mode(path: &Path, mode: u32) {
+fn set_private_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_private_mode(_path: &Path, _mode: u32) {}
-
-/// Best effort: `dir` is owner-only (`0o700`), as the host data dir and its private folders are
-/// (SPECs/server-mode-spec.md 2.1).
-pub(crate) fn make_private_dir(dir: &Path) {
-    set_private_mode(dir, 0o700);
+fn set_private_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
-/// Best effort: `file` is owner-only (`0o600`), as the host's log files are.
-pub(crate) fn make_private_file(file: &Path) {
-    set_private_mode(file, 0o600);
+/// Makes `dir` owner-only (`0o700`) where the filesystem allows it, as the host data dir and
+/// its private folders are (SPECs/server-mode-spec.md 2.1). The error says why chmod was refused.
+pub(crate) fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    set_private_mode(dir, 0o700)
+}
+
+/// Makes `file` owner-only (`0o600`) where the filesystem allows it, as the host's log files are.
+pub(crate) fn make_private_file(file: &Path) -> std::io::Result<()> {
+    set_private_mode(file, 0o600)
 }
 
 fn write_atomic_with(

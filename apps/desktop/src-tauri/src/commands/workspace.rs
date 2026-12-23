@@ -510,7 +510,7 @@ fn prepare_workspace_state(
 ) -> Result<WorkspaceInfo, AppError> {
     let root = canonicalize_workspace_root(path)?;
     app.state::<AppState>()
-        .with_switch(label, |state| prepare_locked(app, label, &root, state))
+        .with_switch(label, |_state| prepare_locked(app, label, &root))
         .unwrap_or_else(|| Err(window_gone()))
 }
 
@@ -519,7 +519,6 @@ fn prepare_locked(
     app: &tauri::AppHandle,
     label: &str,
     root: &Path,
-    _state: &Arc<WorkspaceState>,
 ) -> Result<WorkspaceInfo, AppError> {
     let root = root.to_path_buf();
     let canonical_path = root.to_string_lossy().to_string();

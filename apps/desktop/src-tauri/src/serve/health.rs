@@ -46,7 +46,13 @@ fn ensure_control_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = data_dir.join("control");
     std::fs::create_dir_all(&dir)?;
     // Best effort on filesystems that refuse chmod; the file itself is created 0600.
-    crate::plugins::make_private_dir(&dir);
+    if let Err(e) = crate::plugins::make_private_dir(&dir) {
+        log::warn!(
+            target: "serve",
+            "the control directory could not be restricted to its owner ({})",
+            e.kind()
+        );
+    }
     Ok(dir)
 }
 

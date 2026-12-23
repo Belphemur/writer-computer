@@ -485,9 +485,15 @@ fn install(dir: Option<&Path>, prefix: &str, panic_hook: bool) -> Option<PathBuf
         eprintln!("logging: no log directory for this OS; file logs are off");
         return None;
     };
+    let mut warnings: Vec<String> = Vec::new();
     let prepared = std::fs::create_dir_all(&dir).map(|_| {
         if explicit {
-            crate::plugins::make_private_dir(&dir);
+            if let Err(e) = crate::plugins::make_private_dir(&dir) {
+                warnings.push(format!(
+                    "the host log directory could not be restricted to its owner ({})",
+                    e.kind()
+                ));
+            }
         }
     });
     let built = match prepared.and_then(|_| build(&dir, prefix, level)) {
@@ -498,10 +504,13 @@ fn install(dir: Option<&Path>, prefix: &str, panic_hook: bool) -> Option<PathBuf
         }
     };
     if explicit {
-        harden_host_log_dir(&dir, prefix);
+        warnings.extend(harden_host_log_dir(&dir, prefix));
     }
     if tracing::dispatcher::set_global_default(built.dispatch.clone()).is_err() {
         return None;
+    }
+    for warning in warnings {
+        tracing::warn!("{warning}");
     }
     // `log` macros (this crate, tauri, plugins) flow into the same subscriber.
     let _ = tracing_log::LogTracer::init();
@@ -589,20 +598,34 @@ pub fn init_cli() {
 }
 
 /// The host's own log folder and files are private (SPECs/server-mode-spec.md 2.1): the folder
-/// is 0700 and its `prefix.*.log` files 0600 (best effort on filesystems that refuse chmod).
-fn harden_host_log_dir(dir: &Path, prefix: &str) {
-    crate::plugins::make_private_dir(dir);
+/// is 0700 and its `prefix.*.log` files 0600. The directory mode is the permission boundary for
+/// a day file the rolling appender creates after the first rotation (it takes the process
+/// umask); a filesystem that refuses a chmod is returned as a warning, never ignored.
+fn harden_host_log_dir(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Err(e) = crate::plugins::make_private_dir(dir) {
+        warnings.push(format!(
+            "the host log directory could not be restricted to its owner ({})",
+            e.kind()
+        ));
+    }
     let prefix = format!("{prefix}.");
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return warnings;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(&prefix) && name.ends_with(".log") {
-            crate::plugins::make_private_file(&entry.path());
+            if let Err(e) = crate::plugins::make_private_file(&entry.path()) {
+                warnings.push(format!(
+                    "a host log file could not be restricted to its owner ({})",
+                    e.kind()
+                ));
+            }
         }
     }
+    warnings
 }
 
 /// `writer serve`: the one pipeline writing `<data-dir>/logs/writer.<date>.log` (never the OS
@@ -807,6 +830,38 @@ mod tests {
     fn keeps_harmless_text_and_url_path() {
         let out = red("fetched https://api.test/v1/models ok in 20ms");
         assert_eq!(out, "fetched https://api.test/v1/models ok in 20ms");
+    }
+
+    #[test]
+    fn harden_host_log_dir_sets_0600_and_reports_a_refused_chmod() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("writer.2026-12-23.log");
+        std::fs::write(&file, b"line\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let warnings = harden_host_log_dir(dir.path(), "writer");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+            // An entry whose chmod cannot run is reported, never silently skipped.
+            std::os::unix::fs::symlink(
+                dir.path().join("missing-target"),
+                dir.path().join("writer.2000-01-01.log"),
+            )
+            .unwrap();
+            let warnings = harden_host_log_dir(dir.path(), "writer");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("could not be restricted"),
+                "{warnings:?}"
+            );
+        }
     }
 
     #[test]

@@ -276,9 +276,17 @@ fn serve(mut options: ServeOptions) -> ExitCode {
     };
     options.vault = vault;
     options.data_dir = data_dir;
-    // The data dir is the host's private state (SPECs/server-mode-spec.md 2.1); best effort.
-    crate::plugins::make_private_dir(&options.data_dir);
+    // The data dir is the host's private state (SPECs/server-mode-spec.md 2.1); best effort,
+    // warned once the logger is installed.
+    let private = crate::plugins::make_private_dir(&options.data_dir);
     let _ = crate::logging::init_host(&options.data_dir, crate::logging::APP_PREFIX, true);
+    if let Err(e) = private {
+        log::warn!(
+            target: "serve",
+            "the host data directory could not be restricted to its owner ({})",
+            e.kind()
+        );
+    }
     signals::install();
     log::info!(
         target: "serve",
