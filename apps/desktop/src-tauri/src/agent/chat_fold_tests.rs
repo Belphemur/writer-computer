@@ -478,6 +478,8 @@ fn malformed_fields_match_the_ts_projection() {
         "malformed-headers",
         "malformed-trimmed-float",
         "malformed-numbers",
+        "header-variants",
+        "header-time-range",
         "tool-roundtrip",
         "reordered-changes",
     ] {
@@ -723,6 +725,42 @@ fn reordered_changes_and_nested_tools_normalize_and_huge_at_values_drop() {
     let last = numbers.messages.last().unwrap();
     assert_eq!(last.id, "m-huge-at");
     assert_eq!(last.at, 1_794_906_840_000);
+
+    // a header time after none, a tab or padded spaces parses identically to the TS twin
+    let variants_md = std::fs::read_to_string(dir.join("header-variants.md")).unwrap();
+    let (_, variants) = chat_store::parse_note(&variants_md).unwrap();
+    let variant_ids: Vec<&str> = variants.turns.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(variant_ids, vec!["m-nospace", "m-tab", "m-padded"]);
+    let expected_at = 1_794_906_720_000;
+    let variant_ats: Vec<i64> = variants.turns.iter().map(|t| t.at).collect();
+    assert_eq!(variant_ats, vec![expected_at; 3]);
+
+    // message at values outside the JS Date range fall back to the header time; year 1 pads
+    let range_md = std::fs::read_to_string(dir.join("header-time-range.md")).unwrap();
+    let (_, range) = chat_store::parse_note(&range_md).unwrap();
+    let range_ats: Vec<i64> = range.turns.iter().map(|t| t.at).collect();
+    assert_eq!(
+        range_ats,
+        vec![-62_135_596_800_000, 253_402_300_799_999, expected_at, 0]
+    );
+    let state = parse_note(&range_md).unwrap();
+    let range_doc = ChatNoteDoc {
+        meta: state.meta.clone(),
+        messages: state.messages.clone(),
+        trimmed: state.trimmed,
+        session_changes: state.session_changes.as_ref().map(session_changes_files),
+        extra_frontmatter: state.extra_frontmatter.clone(),
+        handoff: state.handoff.clone(),
+    };
+    let range_serialized = serialize_note(&range_doc);
+    assert!(
+        range_serialized.contains("## user · 0001-01-01 00:00"),
+        "{range_serialized}"
+    );
+    assert!(
+        range_serialized.contains("## assistant · 9999-12-31 23:59"),
+        "{range_serialized}"
+    );
 
     // nested writerCommand vault:null and reversed keys normalize canonically
     let tools_md = std::fs::read_to_string(dir.join("tool-roundtrip.md")).unwrap();

@@ -72,9 +72,9 @@ pub(crate) fn check_note_owner(
     chat_id: &str,
     device: Option<&str>,
 ) -> Result<(), AppError> {
-    if device.is_some_and(|d| d.trim().is_empty()) {
+    if device.is_some_and(|d| !chat_store::valid_owner_id(d)) {
         return Err(store_err(ChatStoreError::Invalid(
-            "the device id is empty".into(),
+            "the device id is not a valid one-line device id".into(),
         )));
     }
     let meta = match chat_store::load(root, chat_id) {
@@ -99,11 +99,12 @@ pub(crate) fn save_chat_in(
     device: Option<&str>,
     on_write: chat_store::OnWrite,
 ) -> Result<ChatSummary, AppError> {
-    // an empty/whitespace device id has no identity to write or claim under: refuse before any
-    // write (a new note must not be created unowned only for the claim to fail)
-    if device.is_some_and(|d| d.trim().is_empty()) {
+    // an empty, whitespace-carrying or malformed device id has no identity to write or claim
+    // under: refuse before any write (a new note must not be created unowned only for the claim
+    // to fail)
+    if device.is_some_and(|d| !chat_store::valid_owner_id(d)) {
         return Err(store_err(ChatStoreError::Invalid(
-            "the device id is empty".into(),
+            "the device id is not a valid one-line device id".into(),
         )));
     }
     check_note_owner(root, chat_id, device)?;

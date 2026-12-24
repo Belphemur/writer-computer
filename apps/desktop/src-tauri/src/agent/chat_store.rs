@@ -284,9 +284,10 @@ fn ownership_shape_ok(meta: &ChatMeta) -> bool {
 /// Whether `device` may write a note with `meta` (spec 3.1): a legacy note (no owner) is writable
 /// by any device; an owned note only by its owner. The one device-owner rule every write entry
 /// point calls.
-/// An empty or whitespace-only device id is no identity at all.
+/// A device id is no identity unless it is a clean one-line id (see [`valid_owner_id`]): an
+/// empty, whitespace-carrying or malformed id is refused wherever a device is supplied.
 fn blank_device_id(device: Option<&str>) -> bool {
-    device.is_some_and(|d| d.trim().is_empty())
+    device.is_some_and(|d| !valid_owner_id(d))
 }
 
 pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
@@ -449,7 +450,7 @@ pub struct HandoffComment {
     pub to: String,
     #[serde(deserialize_with = "deserialize_whole_u32")]
     pub epoch: u32,
-    #[serde(deserialize_with = "deserialize_whole_i64")]
+    #[serde(deserialize_with = "deserialize_date_ms")]
     pub at: i64,
     pub source: HandoffSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,9 +499,23 @@ fn clean_handoff_id(s: &str) -> String {
     clamp_chars(one_line.trim(), max_handoff_device_id_chars())
 }
 
+/// A real device id for an ownership write or check: non-empty, within the shared handoff cap,
+/// no whitespace or control characters, already clean, and the alphanumeric/hyphen shape
+/// [`crate::device::valid_id`] mints (the only ids Writer ever writes).
+pub(crate) fn valid_owner_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= max_handoff_device_id_chars()
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && id == clean_handoff_id(id)
+        && crate::device::valid_id(id)
+}
+
 /// The largest integer a JavaScript number represents exactly (both twins reject a JSON
 /// comment timestamp beyond it, e.g. a hand-edited `9007199254740993`).
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+/// The JS `Date` range in epoch milliseconds (`±8.64e15`): a timestamp outside it is not a
+/// serialisable header time (`new Date(ms)` is `NaN`), so both twins reject it as an `at`.
+const MAX_DATE_MS: i64 = 8_640_000_000_000_000;
 
 /// A JSON number read as a whole `u64`: an unsigned integer, or an integral float (the TS twin's
 /// `JSON.parse` cannot tell `2.0` from `2`, so both accept it). Strings, fractions and numbers
@@ -539,11 +554,15 @@ pub(crate) fn deserialize_whole_u32<'de, D: Deserializer<'de>>(
         .ok_or_else(|| serde::de::Error::custom("expected a non-negative 32-bit integer"))
 }
 
-pub(crate) fn deserialize_whole_i64<'de, D: Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<i64, D::Error> {
+/// A JSON timestamp in the JS `Date` range (`±8.64e15` ms), beyond the bare safe-integer range.
+fn whole_date_ms(v: &Value) -> Option<i64> {
+    whole_i64(v).filter(|n| n.abs() <= MAX_DATE_MS)
+}
+
+fn deserialize_date_ms<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
     let v = Value::deserialize(d)?;
-    whole_i64(&v).ok_or_else(|| serde::de::Error::custom("expected a whole 64-bit integer"))
+    whole_date_ms(&v)
+        .ok_or_else(|| serde::de::Error::custom("expected a timestamp in the JS Date range"))
 }
 
 /// One `FileChangeSummary` entry of a note's changes list: the shared fields and types (integral
@@ -701,7 +720,7 @@ pub fn parse_body(body: &str) -> ParsedBody {
     for line in &lines {
         if let Some(role) = header_role(line) {
             let when = line
-                .split_once("· ")
+                .split_once('·')
                 .map(|(_, t)| t.trim())
                 .unwrap_or_default();
             sections.push((role, when, Vec::new()));
@@ -746,7 +765,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
                 if let Some(s) = v.get("id").and_then(Value::as_str) {
                     id = s.to_string();
                 }
-                if let Some(n) = v.get("at").and_then(whole_i64) {
+                if let Some(n) = v.get("at").and_then(whole_date_ms) {
                     at = n;
                 }
                 if let Some(r) = v.get("reason").and_then(Value::as_str) {
@@ -1625,9 +1644,9 @@ pub fn claim_if_unowned(
     on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
-    if device_id.trim().is_empty() {
+    if !valid_owner_id(device_id) {
         return Err(ChatStoreError::Invalid(
-            "the claiming device id is empty".into(),
+            "the claiming device id is not a valid one-line device id".into(),
         ));
     }
     let _guard = write_lock().lock();
@@ -1667,21 +1686,16 @@ pub fn handoff(
     on_write: OnWrite,
 ) -> Result<(String, u32)> {
     check_id(chat_id)?;
-    // One rule at the write boundary: the target id must already be the cleaned handoff id
-    // (one line, trimmed, within the shared device-id cap). A whitespace/control-carrying or
-    // oversized id is refused, never silently cleaned, so `writer-chat-owner` and the comment's
-    // `to` always name the same real device id.
-    let target = clean_handoff_id(to_device_id);
-    if target.is_empty() {
-        return Err(ChatStoreError::Invalid(
-            "the handoff target device id is empty".into(),
-        ));
-    }
-    if target != to_device_id {
+    // One rule at the write boundary: the target id must be a real device id (one line, the
+    // device alphanumeric/hyphen shape, trimmed, within the shared cap). A whitespace-,
+    // control- or slash-carrying or oversized id is refused, never silently cleaned, so
+    // `writer-chat-owner` and the comment's `to` always name the same real device id.
+    if !valid_owner_id(to_device_id) {
         return Err(ChatStoreError::Invalid(
             "the handoff target device id is not a valid one-line device id".into(),
         ));
     }
+    let target = to_device_id.to_string();
     let _guard = write_lock().lock();
     let abs = require(root, chat_id)?;
     let text = read_whole(&abs)?;
@@ -1724,6 +1738,11 @@ pub fn adopt_owned_handoff(
     on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
+    if !valid_owner_id(device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the adopted chat note's device id is not a valid one-line device id".into(),
+        ));
+    }
     if markdown.len() > MAX_NOTE_BYTES {
         return Err(ChatStoreError::Invalid(format!(
             "the adopted chat note is larger than {MAX_NOTE_BYTES} bytes"

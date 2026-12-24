@@ -427,10 +427,20 @@ const isOurs = (key: string) => key.startsWith("writer-chat-");
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-/** `YYYY-MM-DD HH:mm`, UTC (deterministic across machines; the exact time is in `writer:msg`). */
+/** The JS `Date` range in epoch milliseconds (`±8.64e15`), the accepted range of an `at`. */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+function isDateMs(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && Math.abs(v) <= MAX_DATE_MS;
+}
+
+/** `YYYY-MM-DD HH:mm`, UTC (deterministic across machines; the exact time is in `writer:msg`).
+ *  Years are zero-padded to four digits and negative years keep the Rust `{y:04}` shape. */
 export function headerTime(ms: number): string {
   const d = new Date(ms);
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  const year = d.getUTCFullYear();
+  const y = year < 0 ? `-${String(-year).padStart(3, "0")}` : String(year).padStart(4, "0");
+  return `${y}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
 function parseHeaderTime(s: string): number {
@@ -514,8 +524,7 @@ function isHandoffComment(v: unknown): v is HandoffComment {
     Number.isInteger(c.epoch) &&
     c.epoch >= 0 &&
     c.epoch <= 0xffffffff &&
-    typeof c.at === "number" &&
-    Number.isSafeInteger(c.at) &&
+    isDateMs(c.at) &&
     (c.source === "agent" || c.source === "replay") &&
     typeof c.summary === "string" &&
     (c.fromName == null || typeof c.fromName === "string") &&
@@ -958,7 +967,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0 && payload(rest[0], "msg") !== null) {
     if (msg) {
       if (typeof msg.id === "string") id = msg.id;
-      if (typeof msg.at === "number" && Number.isSafeInteger(msg.at)) at = msg.at;
+      if (isDateMs(msg.at)) at = msg.at;
       if (typeof msg.reason === "string" && TURN_FINISH_REASONS.has(msg.reason))
         reason = msg.reason as TurnFinishReason;
       steer = msg.steer === true;

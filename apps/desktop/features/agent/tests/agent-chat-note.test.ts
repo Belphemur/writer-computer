@@ -788,6 +788,8 @@ describe("malformed note fields follow the shared strict rules", () => {
       "malformed-headers",
       "malformed-trimmed-float",
       "malformed-numbers",
+      "header-variants",
+      "header-time-range",
       "tool-roundtrip",
       "reordered-changes",
     ]) {
@@ -909,6 +911,32 @@ describe("malformed note fields follow the shared strict rules", () => {
     expect(last.at).toBe(1794906840000);
     expect(parsed.handoff?.summary).toBe("ok");
     expect(parsed.handoff?.at).toBe(5000);
+  });
+
+  it("reads header times after any gap character (none, tab, padded) like Rust", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "header-variants.md"), "utf8"));
+    expect(parsed.messages.map((m) => m.id)).toEqual(["m-nospace", "m-tab", "m-padded"]);
+    const expected = Date.UTC(2026, 10, 17, 9, 12);
+    expect(parsed.messages.map((m) => m.at)).toEqual([expected, expected, expected]);
+  });
+
+  it("accepts message at values only inside the JS Date range and pads years to four digits", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "header-time-range.md"), "utf8"));
+    expect(parsed.messages.map((m) => m.id)).toEqual([
+      "m-year-one",
+      "m-year-9999",
+      "m-huge",
+      "m-negative-huge",
+    ]);
+    expect(parsed.messages.map((m) => m.at)).toEqual([
+      -62135596800000,
+      253402300799999,
+      Date.UTC(2026, 10, 17, 9, 12),
+      0,
+    ]);
+    const serialized = serializeChatNote(parsed);
+    expect(serialized).toContain("## user · 0001-01-01 00:00");
+    expect(serialized).toContain("## assistant · 9999-12-31 23:59");
   });
 
   it("omits a whitespace-only message context on serialisation", () => {

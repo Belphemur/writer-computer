@@ -2448,3 +2448,81 @@ fn protected_folders_are_refused_for_chat_paths() {
         "{dirs:?}"
     );
 }
+
+#[test]
+fn ownership_writers_and_checks_require_a_real_device_id_shape() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let oversized = "d".repeat(max_handoff_device_id_chars() + 1);
+    let bad_ids = ["dev b", " dev-b ", "dev/b", "dev\tb", oversized.as_str()];
+    let legacy_text = load(&root, ID).unwrap().1;
+    for bad in bad_ids {
+        let err = claim_if_unowned(&root, ID, bad, 1000, &Quiet).unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "claim {bad:?}: {err:?}"
+        );
+        assert_eq!(
+            load(&root, ID).unwrap().1,
+            legacy_text,
+            "claim {bad:?} wrote nothing"
+        );
+    }
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let owned = load(&root, ID).unwrap().1;
+    let meta = meta_from_text(&owned).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    for bad in bad_ids {
+        let err = handoff(
+            &root,
+            ID,
+            &expected,
+            bad,
+            comment("dev-b", "Goal"),
+            5000,
+            &Quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "handoff {bad:?}: {err:?}"
+        );
+        assert_eq!(
+            load(&root, ID).unwrap().1,
+            owned,
+            "handoff {bad:?} wrote nothing"
+        );
+        let err = adopt_owned_handoff(&root, ID, bad, &owned, 1, &Quiet).unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "adopt {bad:?}: {err:?}"
+        );
+        assert!(
+            owner_allows(&meta, Some(bad)).is_err(),
+            "owner_allows {bad:?}"
+        );
+    }
+    assert!(owner_allows(&meta, Some("dev-a")).is_ok());
+    assert!(owner_allows(&meta, Some("dev-b")).is_err(), "foreign owner");
+    assert!(owner_allows(&meta, None).is_err());
+    // the valid device ids keep working through the whole handoff/adopt cycle
+    let (final_md, epoch) = handoff(
+        &root,
+        ID,
+        &expected,
+        "dev-b",
+        comment("dev-b", "Goal"),
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(epoch, 2);
+    assert_eq!(
+        meta_from_text(&final_md).unwrap().unwrap().owner.as_deref(),
+        Some("dev-b")
+    );
+    let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap();
+    assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
+    assert_eq!(max_handoff_device_id_chars(), 120);
+    assert!(valid_owner_id("dev-a") && valid_owner_id("dev-b"));
+}
