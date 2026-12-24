@@ -376,6 +376,25 @@ pub(super) struct Redirection {
     pub heredoc: Option<Heredoc>,
 }
 
+/// The operator after a command, up to the next one: the one reading of how two commands of a
+/// line are joined, taken by the scanner (so continuations, comments and here-documents between
+/// them are read as the shell reads them; no other code reads the text between commands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Joint {
+    /// The start or the end of the line.
+    Edge,
+    /// `&&`: the next runs only when this one succeeded.
+    And,
+    /// `||`.
+    Or,
+    /// `;` or a line break (a comment's end included).
+    Seq,
+    /// `|` or `|&`: the next reads this one's output.
+    Pipe,
+    /// `&`.
+    Background,
+}
+
 /// One command of a split line: its words, and the characters the scanner saw **unquoted** in it
 /// (`$` also inside double quotes), of `LIVE`: the ones a shell expands, reads a file for or
 /// treats as a comment. Prefix rules ignore them; the read-only classifier refuses on them.
@@ -396,6 +415,8 @@ pub(super) struct Segment {
     /// (`shell_writer::classify`): the words it shows must be the words that run. The other
     /// readers keep their own handling of these (the gate resolves `~/` through the home folder).
     pub rewritten: bool,
+    /// The operator that ends the command.
+    pub next: Joint,
 }
 
 /// The characters recorded in [`Segment::live`]: expansion (`$`), input redirection and comment
@@ -519,7 +540,9 @@ impl Scanner {
         }
     }
 
-    fn end_segment(&mut self) {
+    /// `next` is the operator that ends the command. A segment is pushed once, so of `|` and the
+    /// line break after it the first one counts.
+    fn end_segment(&mut self, next: Joint) {
         self.end_word();
         self.amp_redirect = false;
         if self.pending.take().is_some() {
@@ -539,6 +562,7 @@ impl Scanner {
                 word_live: std::mem::take(&mut self.word_live),
                 redirects: std::mem::take(&mut self.redirects),
                 rewritten: std::mem::take(&mut self.rewritten),
+                next,
             });
         }
     }
@@ -798,19 +822,19 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
         }
         match c {
             '\n' => {
-                s.end_segment();
+                s.end_segment(Joint::Seq);
                 if !s.awaiting.is_empty() {
                     s.read_bodies(&mut cur);
                 }
             }
-            ';' => s.end_segment(),
+            ';' => s.end_segment(Joint::Seq),
             c if is_blank(c) => s.end_word(),
             '&' => {
                 let continued = cur.skip_continuations();
                 match cur.peek() {
                     Some('&') => {
                         cur.next();
-                        s.end_segment();
+                        s.end_segment(Joint::And);
                     }
                     // `&>/dev/null`: the `&` belongs to the redirection
                     Some('>') => {
@@ -819,14 +843,20 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                         // `&\<newline>>` is `&>` to bash, `&` and then `>` to zsh, dash and ksh
                         s.refused |= continued;
                     }
-                    _ => s.end_segment(),
+                    _ => s.end_segment(Joint::Background),
                 }
             }
+            // a continuation inside `||` or `|&` leaves the operator whole
             '|' => {
+                cur.skip_continuations();
+                let next = match cur.peek() {
+                    Some('|') => Joint::Or,
+                    _ => Joint::Pipe,
+                };
                 if matches!(cur.peek(), Some('|') | Some('&')) {
                     cur.next();
                 }
-                s.end_segment();
+                s.end_segment(next);
             }
             '>' | '<' => s.redirect(c, &mut cur),
             '(' | ')' | '`' => return None,
@@ -835,7 +865,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 while let Some(n) = cur.next() {
                     if n == '\n' {
                         s.at = cur.at - 1;
-                        s.end_segment();
+                        s.end_segment(Joint::Seq);
                         if !s.awaiting.is_empty() {
                             s.read_bodies(&mut cur);
                         }
@@ -931,7 +961,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
         }
     }
     s.at = command.len();
-    s.end_segment();
+    s.end_segment(Joint::Edge);
     if s.refused || !s.awaiting.is_empty() {
         return None;
     }
@@ -946,6 +976,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 word_live: Vec::new(),
                 redirects: Vec::new(),
                 rewritten: s.rewritten,
+                next: Joint::Edge,
             }),
         }
     }
@@ -1240,6 +1271,44 @@ mod tests {
         // bash and zsh end this body at the joined `EOF` and run what follows; dash does not
         assert!(scan_gate("cat <<EOF\nEO\\\nF\nrm x\nEOF").is_none());
         assert!(scan_gate("cat <<EOF\na \\\nb\nEOF").is_some());
+    }
+
+    /// The operator after each command, as the shell reads it: a continuation, a comment, a line
+    /// break or a here-document's body between it and the next command changes nothing.
+    #[test]
+    fn the_scanner_records_how_commands_are_joined() {
+        use Joint::*;
+        let joints = |line: &str| -> Vec<Joint> {
+            scan_gate(line).unwrap().iter().map(|g| g.next).collect()
+        };
+        for (line, first) in [
+            ("a && b", And),
+            ("a || b", Or),
+            ("a ; b", Seq),
+            ("a\nb", Seq),
+            ("a # | c\nb", Seq),
+            ("a & b", Background),
+            ("a | b", Pipe),
+            ("a |& b", Pipe),
+            ("a |\nb", Pipe),
+            ("a | # c\nb", Pipe),
+            ("a |\\\nb", Pipe),
+            ("a | \\\nb", Pipe),
+            ("a \\\n| b", Pipe),
+            ("a |\\\n& b", Pipe),
+            ("a &\\\n& b", And),
+            ("a |\\\n\\\n| b", Or),
+            ("a \\\n&& b", And),
+        ] {
+            assert_eq!(joints(line), [first, Edge], "{line:?}");
+        }
+        assert_eq!(joints("a <<E |\nbody\nE\nb"), [Pipe, Edge]);
+        // inside quotes an operator is text, and so is a backslash-newline in single quotes
+        for line in ["a '|\\\n|' b", "a \"&\\\n&\" b", "a 'x\\\n' \"; y\""] {
+            assert_eq!(joints(line), [Edge], "{line:?}");
+        }
+        assert_eq!(scan_gate("a 'x\\\ny'").unwrap()[0].words[1], "x\\\ny");
+        assert_eq!(scan_gate("a \"x\\\ny\"").unwrap()[0].words[1], "xy");
     }
 
     /// The gate's reading shares the rule: one bare digit is the descriptor, another bare number

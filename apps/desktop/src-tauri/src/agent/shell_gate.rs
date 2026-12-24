@@ -52,7 +52,7 @@
 //! link made at run time) is the ADR's recorded limit.
 
 use super::bash_rules::{
-    glob, join_continued_lines, scan_gate, Segment, OPAQUE_WRAPPERS, PLAIN_WRAPPERS, SHELLS,
+    glob, join_continued_lines, scan_gate, Joint, Segment, OPAQUE_WRAPPERS, PLAIN_WRAPPERS, SHELLS,
 };
 use super::mcp_wiring::KEYCHAIN_CLI_DENIED;
 use super::shell_readonly;
@@ -756,6 +756,7 @@ fn names_gated(text: &str, ctx: &Cx) -> bool {
 }
 
 fn names_python(text: &str) -> bool {
+    let text = join_continued_lines(text);
     let tokens = text
         .split(|c: char| {
             c.is_whitespace() || "'\"`$(){}<>|&;=,:".contains(c) || c == '\\' || c == '!'
@@ -1166,6 +1167,7 @@ fn parse_js_literal(
 }
 
 fn names_skill(text: &str, ctx: &Cx) -> bool {
+    let text = &join_continued_lines(text);
     text.contains(".agents/skills") || text.contains(".claude/skills") || {
         let flat = unquote(text);
         ctx.skills
@@ -1299,12 +1301,11 @@ fn unexpand_tildes(segments: &mut [Segment], whole: &str) {
     }
 }
 
-/// The word `i` of `seg` as it is written in `whole`.
-pub(super) fn raw_word<'a>(seg: &Segment, i: usize, whole: &'a str) -> &'a str {
-    seg.spans
-        .get(i)
-        .and_then(|&(s, e)| whole.get(s..e))
-        .unwrap_or("")
+/// The word `i` of `seg` as it is written in `whole`, its line continuations removed (one inside
+/// single quotes too: no reader asks about the inside of a quoted word).
+pub(super) fn raw_word(seg: &Segment, i: usize, whole: &str) -> String {
+    let written = seg.spans.get(i).and_then(|&(s, e)| whole.get(s..e));
+    join_continued_lines(written.unwrap_or(""))
 }
 
 /// Can a word spelled through `HOME` be read as the real home on this line? The line never
@@ -1328,7 +1329,7 @@ fn home_pinned(command: &str, ctx: &GateCtx) -> bool {
         let launcher = seg
             .words
             .get(p)
-            .is_some_and(|w| is_writer_launcher(w, raw_word(seg, p, command), ctx, true));
+            .is_some_and(|w| is_writer_launcher(w, &raw_word(seg, p, command), ctx, true));
         let literal_cd = seg.words.first().is_some_and(|w| w == "cd")
             && seg.words.len() == 2
             && !seg.word_live[1];
@@ -1379,7 +1380,7 @@ fn live_word_in_data_dir(seg: &Segment, whole: &str, ctx: &Cx) -> Option<DataWor
         .zip(&seg.word_live)
         .enumerate()
         .filter(|&(i, (w, _))| {
-            !(i == launcher && is_writer_launcher(w, raw_word(seg, i, whole), ctx, ctx.pinned))
+            !(i == launcher && is_writer_launcher(w, &raw_word(seg, i, whole), ctx, ctx.pinned))
         })
         .map(|(_, (w, live))| (w, *live));
     let targets = seg.redirects.iter().map(|r| (&r.target, r.live));
@@ -1973,6 +1974,7 @@ fn segment_part(
             word_live: seg.word_live[p + 1..].to_vec(),
             redirects: Vec::new(),
             rewritten: seg.rewritten,
+            next: seg.next,
         };
         return match segment_part(&rest, whole, ctx, cwd, depth, feeds) {
             Part::Python { .. } | Part::Skill { .. } => Part::Deny(Unreadable::Compound.python()),
@@ -2063,7 +2065,7 @@ fn segment_part(
 fn is_writer(seg: &Segment, whole: &str, ctx: &Cx) -> bool {
     let p = program_index(seg);
     seg.words.get(p).is_some_and(|w| {
-        w == "writer" || is_writer_launcher(w, raw_word(seg, p, whole), ctx, ctx.pinned)
+        w == "writer" || is_writer_launcher(w, &raw_word(seg, p, whole), ctx, ctx.pinned)
     })
 }
 
@@ -2500,17 +2502,10 @@ fn segment_text<'a>(seg: &Segment, whole: &'a str) -> Option<&'a str> {
     whole.get(from..to)
 }
 
-/// What the line holds between two segments: the operator (`&&`, `|`, `;`), spaces, a comment, or
-/// the line break that ends a here-document's opening line.
-pub(super) fn between<'a>(prev: &Segment, next: &Segment, whole: &'a str) -> Option<&'a str> {
-    let (_, from) = segment_range(prev)?;
-    let (to, _) = segment_range(next)?;
-    whole.get(from..to)
-}
-
 /// Does the text name `program` as a word (a command the line may run inside an expansion)?
 fn names_program(text: &str, program: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;=,:\\!".contains(c))
+    join_continued_lines(text)
+        .split(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;=,:\\!".contains(c))
         .any(|t| !t.is_empty() && basename(t) == program)
 }
 
@@ -2561,8 +2556,10 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     if touches_secrets(command, ctx) {
         return Verdict::new(secrets(), "secrets", None);
     }
+    // for the questions asked of the text itself, not of the scanner's words
+    let joined = join_continued_lines(command);
     let Some(segments) = scan_gate(command) else {
-        return if data_dir_leaf(ctx).is_some_and(|l| fold(command).contains(&fold(l))) {
+        return if data_dir_leaf(ctx).is_some_and(|l| fold(&joined).contains(&fold(l))) {
             // a line the gate cannot read that names the data folder: not told from its token
             Verdict::new(Decision::deny(DATA_FOLDER_LIVE, None), "secrets", None)
         } else if names_gated(command, ctx) {
@@ -2609,7 +2606,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             .unwrap_or(false);
         if words_in_ipc
             || is_interactive_keychain(seg)
-            || (program_live && KEYCHAIN_WORDS.iter().any(|k| command.contains(k)))
+            || (program_live && KEYCHAIN_WORDS.iter().any(|k| joined.contains(k)))
         {
             return Verdict::new(secrets(), "secrets", name);
         }
@@ -2667,7 +2664,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             }
         }
         // standard input fed from a skill's file by the previous command of a pipe
-        let feeds = prev.filter(|p| piped(p, seg, command)).and_then(|p| {
+        let feeds = prev.filter(|p| p.next == Joint::Pipe).and_then(|p| {
             p.words
                 .iter()
                 .chain(p.redirects.iter().map(|r| &r.target))
@@ -2760,11 +2757,6 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     Verdict::new(Decision::Ask, "ask", program)
 }
 
-/// Is `next` the command a pipe from `prev` feeds (`prev | next`, `prev |& next`)?
-fn piped(prev: &Segment, next: &Segment, whole: &str) -> bool {
-    between(prev, next, whole).is_some_and(|t| matches!(t.trim(), "|" | "|&"))
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -2782,6 +2774,12 @@ mod tests {
             let chat: Vec<String> = chat.iter().map(|s| s.to_string()).collect();
             std::sync::Arc::new(move || chat.clone())
         })
+    }
+
+    #[test]
+    fn a_name_split_by_a_continuation_is_still_named() {
+        assert!(super::names_python("x $(pyt\\\nhon3 -c 1)"));
+        assert!(super::names_program("$(cu\\\nrl x)", "curl"));
     }
 
     /// The ask must be about the rewritten line's commands themselves: a resource that only

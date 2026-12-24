@@ -291,6 +291,51 @@
       }
     },
     {
+      "name": "skill: piped into python, one line",
+      "input": "cat .agents/skills/x/scripts/fetch.py | python3 -",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/fetch.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: piped into python, a continuation after the pipe",
+      "input": "cat .agents/skills/x/scripts/fetch.py |\\\npython3 -",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/fetch.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: piped into python, a continuation before the next command",
+      "input": "cat .agents/skills/x/scripts/fetch.py | \\\npython3 -",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/fetch.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: piped into python, a comment after the pipe",
+      "input": "cat .agents/skills/x/scripts/fetch.py | # run it\npython3 -",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/fetch.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: piped into python, a here-document before the next line",
+      "input": "cat .agents/skills/x/scripts/fetch.py - <<'EOF' |\nx\nEOF\npython3 -",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/fetch.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
       "name": "python: -c",
       "input": "python3 -c 'print(1)'",
       "expect": {

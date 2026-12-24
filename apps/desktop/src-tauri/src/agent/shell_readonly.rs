@@ -37,7 +37,7 @@
 //! vault that leads out is not seen here (text only); the card of the read tool
 //! has the same limit.
 
-use super::bash_rules::{is_assignment, scan, Segment};
+use super::bash_rules::{is_assignment, join_continued_lines, scan, Segment};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -158,6 +158,8 @@ pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
 /// approval in `auto`, a miss hands over the credential. A plain `ps` listing and `ps -ef`
 /// (all processes, not the environment) do not match.
 pub fn reads_process_environment(command: &str) -> bool {
+    // the text is searched as the shell reads it: `/envi\<newline>ron` is `/environ`
+    let command = &join_continued_lines(command);
     if command.contains("/environ") {
         return true;
     }
@@ -1594,6 +1596,17 @@ mod tests {
     /// A comment is never trusted: one reader's comment is another's quote (`it's`), and a `$`
     /// or a program after it would go unseen.
     /// Brace expansion builds words no reader sees: `{-o,b.md}` is two arguments.
+    #[test]
+    fn a_continuation_hides_no_environment_read() {
+        for c in [
+            "cat /proc/1/envi\\\nron",
+            "p\\\ns -E",
+            "echo \"$(p\\\ns -E)\"",
+        ] {
+            assert!(reads_process_environment(c), "{c:?}");
+        }
+    }
+
     #[test]
     fn an_unquoted_brace_asks() {
         for c in [
