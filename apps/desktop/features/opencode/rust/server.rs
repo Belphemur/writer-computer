@@ -415,6 +415,24 @@ pub enum VersionIssue {
     NewerMajor,
 }
 
+impl VersionIssue {
+    /// The refusal wording carried by the backend's `VersionPolicy` (one source for the desktop
+    /// status and the host's `host.info` rows).
+    pub fn wording(self) -> String {
+        match self {
+            VersionIssue::TooOld => format!("Not supported: update to {MIN_VERSION} or newer"),
+            VersionIssue::NewerMajor => "Not supported yet".to_string(),
+        }
+    }
+
+    /// Classify a `VersionPolicy` refusal wording back to the enum the web renders.
+    pub fn from_wording(wording: &str) -> Option<Self> {
+        [VersionIssue::TooOld, VersionIssue::NewerMajor]
+            .into_iter()
+            .find(|issue| issue.wording() == wording)
+    }
+}
+
 /// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are ignored.
 fn parse_version(v: &str) -> Option<([u64; 3], bool)> {
     let v = v.trim().trim_start_matches('v');

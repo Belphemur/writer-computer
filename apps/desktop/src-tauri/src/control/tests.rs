@@ -866,9 +866,9 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0]["backend"], "claude");
         assert_eq!(agents[1]["backend"], "opencode");
-        // no live opencode backend answers `agent.backends` on this test host: the version
-        // policy fields stay absent (the seam is pinned by the backend and serve tests)
-        assert!(agents[1]["minVersion"].is_null());
+        // the OpenCode version rule reaches host.info even though its feature is not started on
+        // this host: the minimum is always reported (supported/issue only once a version is found)
+        assert_eq!(agents[1]["minVersion"], "2.6.4");
         for a in agents {
             if a["installed"].as_bool() == Some(true) {
                 assert!(a["version"].is_string(), "{a}");
@@ -1642,6 +1642,85 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
         assert_ne!(json["deviceId"], json["hostId"]);
         assert_eq!(json["vault"], "vault");
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    });
+}
+
+/// The real `ServeHost` composition answers the OpenCode version rule in `host.info` without
+/// any injected `Points`, its feature started or a Tauri app: a fake `opencode` in the host bin
+/// dir is refused when too old or of a newer major and accepted at the contract's minimum.
+#[test]
+fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
+    use crate::spawn_identity::tests_support::{
+        host_identity_dirs, host_test_tempdir, identity_for_current_user,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let _g = crate::device::GlobalsGuard::new();
+    rt().block_on(async {
+        let tmp = host_test_tempdir();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        let spawn_identity = identity_for_current_user(&data_dir);
+        host_identity_dirs(&spawn_identity).unwrap();
+        let settings = crate::config::Settings::new_with_schema(
+            data_dir.clone(),
+            crate::features::HostKind::Host,
+        )
+        .unwrap();
+        let serve_host = crate::serve::ServeHost::with_spawn_identity_for_tests(
+            data_dir.clone(),
+            vault.clone(),
+            settings,
+            None,
+            Some(spawn_identity.clone()),
+        )
+        .unwrap();
+        let host = Arc::new(ControlHost::new(
+            Arc::new(serve_host),
+            data_dir.clone(),
+            vault.clone(),
+            Vec::new(),
+        ));
+        identity::load_or_create(&data_dir).unwrap();
+        let opencode = spawn_identity.bin_dir.join("opencode");
+        for (version, supported, issue) in [
+            (
+                "1.0.0",
+                false,
+                Some("Not supported: update to 2.6.4 or newer"),
+            ),
+            ("3.0.0", false, Some("Not supported yet")),
+            ("2.6.4", true, None),
+        ] {
+            std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+            std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let reply = dispatch_endpoint(
+                commands::find("host.info").unwrap(),
+                &host,
+                "desk-1",
+                empty_args(),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            let json = to_json(reply);
+            let row = json["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["backend"] == "opencode")
+                .expect("the opencode row");
+            assert_eq!(row["version"], version);
+            assert_eq!(row["minVersion"], "2.6.4");
+            assert_eq!(row["supported"], supported);
+            match issue {
+                Some(text) => assert_eq!(row["versionIssue"], text),
+                None => assert!(row["versionIssue"].is_null(), "{row}"),
+            }
+        }
     });
 }
 

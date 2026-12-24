@@ -546,12 +546,7 @@ pub fn version_policy_for(found: Option<&str>) -> VersionPolicy {
     let supported = found.map(version_ok);
     let version_issue = found
         .and_then(super::server::version_issue)
-        .map(|issue| match issue {
-            super::server::VersionIssue::TooOld => {
-                format!("Not supported: update to {min} or newer")
-            }
-            super::server::VersionIssue::NewerMajor => "Not supported yet".to_string(),
-        });
+        .map(super::server::VersionIssue::wording);
     VersionPolicy {
         supported,
         min_version: Some(min),
@@ -603,6 +598,7 @@ mod tests {
 
     #[test]
     fn version_policy_for_reports_the_rule_and_the_refusal_wording() {
+        use super::super::server::VersionIssue;
         let min = api::MIN_VERSION;
         let ok = version_policy_for(Some(min));
         assert_eq!(ok.supported, Some(true));
@@ -615,9 +611,22 @@ mod tests {
             old.version_issue.as_deref(),
             Some(format!("Not supported: update to {min} or newer").as_str())
         );
+        assert_eq!(
+            old.version_issue
+                .as_deref()
+                .and_then(VersionIssue::from_wording),
+            Some(VersionIssue::TooOld)
+        );
         let major = version_policy_for(Some("99.0.0"));
         assert_eq!(major.supported, Some(false));
         assert_eq!(major.version_issue.as_deref(), Some("Not supported yet"));
+        assert_eq!(
+            major
+                .version_issue
+                .as_deref()
+                .and_then(VersionIssue::from_wording),
+            Some(VersionIssue::NewerMajor)
+        );
         let unknown = version_policy_for(None);
         assert_eq!(unknown.supported, None);
         assert_eq!(unknown.min_version.as_deref(), Some(min));

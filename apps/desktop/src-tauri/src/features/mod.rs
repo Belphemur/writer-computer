@@ -465,6 +465,17 @@ pub trait Feature: Send + Sync {
     ) -> Option<guidance::Guidance> {
         None
     }
+    /// The version rule of one agent backend this feature owns, for a found version. Asked by
+    /// the headless host's `host.info` even when the feature itself is not started on that host
+    /// (and its `agent.backends` point therefore has no answer): `None` when this feature does
+    /// not own `backend`'s version rule.
+    fn agent_version_policy(
+        &self,
+        _backend: &str,
+        _version: Option<&str>,
+    ) -> Option<crate::agent::backend::VersionPolicy> {
+        None
+    }
 
     fn manifest(&self) -> Result<Manifest, serde_json::Error> {
         serde_json::from_str(self.manifest_source())

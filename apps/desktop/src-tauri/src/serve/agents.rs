@@ -222,19 +222,23 @@ pub struct HostAgent {
 }
 
 /// The backend's own version policy for a found version, asked through the `agent.backends`
-/// point (no feature module is named here). No contributor, or no points, means no policy.
+/// point first (no feature module is named here), then from the feature registry for a feature
+/// that owns the rule but is not started on this host (a host never starts the OpenCode feature,
+/// so its point has no contributor). No answer means no policy.
 fn backend_version_policy(
     points: Option<&crate::features::points::Points>,
     backend: &str,
     version: Option<&str>,
 ) -> VersionPolicy {
-    let Some(points) = points else {
-        return VersionPolicy::default();
-    };
-    let Some(backend) = points.ask(&BACKENDS, &backend.to_string()) else {
-        return VersionPolicy::default();
-    };
-    backend.ops().version_policy(version)
+    if let Some(points) = points {
+        if let Some(answer) = points.ask(&BACKENDS, &backend.to_string()) {
+            return answer.ops().version_policy(version);
+        }
+    }
+    crate::features::registry()
+        .iter()
+        .find_map(|feature| feature.agent_version_policy(backend, version))
+        .unwrap_or_default()
 }
 
 /// Build the agent status of every host backend for `host.info` (the identity is `None` on a

@@ -85,6 +85,16 @@ impl Feature for Opencode {
     fn on_exit(&self, host: &dyn Host) {
         crate::features::with_tauri_app!("on_exit", host, "opencode", app => on_exit_in(app))
     }
+
+    /// The OpenCode version rule reaches the headless host's `host.info` without the feature
+    /// starting there: the same [`driver::version_policy_for`] the desktop status uses.
+    fn agent_version_policy(
+        &self,
+        backend: &str,
+        version: Option<&str>,
+    ) -> Option<crate::agent::backend::VersionPolicy> {
+        (backend == driver::ID).then(|| driver::version_policy_for(version))
+    }
 }
 
 fn start_in<R: Runtime>(
