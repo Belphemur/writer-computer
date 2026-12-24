@@ -324,6 +324,16 @@ async fn handle_connection(
     {
         Err(_) => {
             log::debug!(target: "control", "connection closed: no Hello within the timeout");
+            send_error(
+                &mut stream,
+                0,
+                ControlError::new(
+                    ControlErrorCode::Timeout,
+                    "the hello was not received in time",
+                ),
+            )
+            .await;
+            let _ = stream.shutdown().await;
             return;
         }
         Ok(Err(error)) => {

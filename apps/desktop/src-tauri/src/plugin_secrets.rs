@@ -596,6 +596,19 @@ impl State {
         self.drop_skill_runs_declaring(id);
         self.secrets.remove(id).is_some()
     }
+
+    /// Is this state back to a fresh store: no secrets, grants, approvals, skill runs, shell
+    /// rules or folder choices, and the trust flag at its fresh-store value (`true`)?
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+            && self.access.is_empty()
+            && self.approvals.is_empty()
+            && self.agent_projects.is_empty()
+            && self.skill_runs.is_empty()
+            && self.shell_rules.is_empty()
+            && choices_empty(&self.folder_choices)
+            && self.skill_trust_seeded
+    }
 }
 
 fn plugin_visible(id: &str) -> bool {
@@ -778,10 +791,15 @@ impl PluginSecrets {
             .collect())
     }
 
-    /// Writes `next` as the whole document, then makes it the cache.
+    /// Writes `next` as the whole document, then makes it the cache. An empty state removes
+    /// the stored credential instead of leaving an empty document behind.
     fn commit(&self, guard: &mut Option<State>, next: State) -> Result<(), String> {
-        let raw = encode(&next)?;
-        self.backend.set(DOC_ACCOUNT, &raw)?;
+        if next.is_empty() {
+            self.backend.delete(DOC_ACCOUNT)?;
+        } else {
+            let raw = encode(&next)?;
+            self.backend.set(DOC_ACCOUNT, &raw)?;
+        }
         *guard = Some(next);
         Ok(())
     }
@@ -1253,6 +1271,35 @@ enum Who {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_the_last_secret_deletes_the_stored_document() {
+        let (s, f) = secrets();
+        s.feature_set("features.x.token", "v").unwrap();
+        assert!(f.get(DOC_ACCOUNT).unwrap().is_some());
+        s.feature_delete("features.x.token").unwrap();
+        assert_eq!(f.get(DOC_ACCOUNT).unwrap(), None);
+        assert!(f.inner.accounts().is_empty());
+        assert_eq!(s.feature_get("features.x.token").unwrap(), None);
+        assert!(s.list_ids().unwrap().is_empty());
+
+        // The file-backed host store loses the account too (its map no longer names it).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::serve::secrets::SECRETS_FILE);
+        let file_store = PluginSecrets::new(Box::new(crate::serve::secrets::FileBackend::new(
+            path.clone(),
+        )));
+        file_store.feature_set("features.x.token", "v").unwrap();
+        file_store.feature_delete("features.x.token").unwrap();
+        let reopened = PluginSecrets::new(Box::new(crate::serve::secrets::FileBackend::new(
+            path.clone(),
+        )));
+        assert_eq!(reopened.feature_get("features.x.token").unwrap(), None);
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains(DOC_ACCOUNT), "{raw}");
+        }
+    }
 
     #[test]
     fn the_e2e_check_refuses_only_the_release_identifier() {
@@ -1821,7 +1868,11 @@ mod tests {
         s.shell_rule_revoke("/v/P", "not there").unwrap();
         assert_eq!(s.shell_rules("/v/P").unwrap(), ["git status:*"]);
         s.shell_rule_revoke("/v/P", "git status:*").unwrap();
-        assert!(doc(&f).get("shell_rules").is_none());
+        assert_eq!(
+            f.get(DOC_ACCOUNT).unwrap(),
+            None,
+            "the empty store removes the whole document"
+        );
     }
 
     fn max_rule() -> usize {

@@ -35,8 +35,8 @@ struct ServeHostInner {
     indices: IndexRegistry,
     /// The composition root's runtime, set once the features are composed (§2.2).
     features: RwLock<Option<Arc<Features>>>,
-    /// The host secret store (a file-backed backend lands with the control channel); `None` in
-    /// this phase.
+    /// The host secret store: `run_host` passes the file-backed `FileBackend` through
+    /// [`ServeHost::with_secrets`]; `None` on a host built without one (tests).
     secrets: Option<PluginSecrets>,
 }
 
@@ -58,7 +58,8 @@ impl ServeHost {
         Self::build(data_dir, vault, settings, None)
     }
 
-    /// [`ServeHost::new`] with a secret store (tests and the future host secret backend).
+    /// [`ServeHost::new`] with a secret store: `run_host` passes the host's `FileBackend` here
+    /// (tests use it too).
     pub fn with_secrets(
         data_dir: PathBuf,
         vault: PathBuf,

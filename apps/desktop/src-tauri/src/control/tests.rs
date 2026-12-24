@@ -226,6 +226,68 @@ fn a_symlinked_identity_lock_is_refused_without_touching_the_target() {
 }
 
 #[test]
+fn control_frame_vectors_pin_the_shared_contract() {
+    let raw = include_str!("../../../shared/control-vectors.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let frames = doc["frames"].as_array().unwrap();
+    assert!(!frames.is_empty());
+    let mut names = std::collections::BTreeSet::new();
+    for case in frames {
+        let name = case["name"].as_str().unwrap();
+        assert!(names.insert(name.to_string()), "duplicate vector {name}");
+        let frame: ControlFrame =
+            serde_json::from_value(case["frame"].clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let bytes = rmp_serde::to_vec_named(&frame).unwrap();
+        let back: ControlFrame = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(back, frame, "{name}");
+        let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        let rmpv::Value::Map(entries) = &value else {
+            panic!("{name}: frame is not a map");
+        };
+        assert_eq!(entries[0].0.as_str(), Some("frame"), "{name}");
+        assert_eq!(entries[0].1.as_str(), Some(frame.tag()), "{name}");
+        let framed = protocol::encode_frame(&frame).unwrap();
+        assert_eq!(
+            protocol::decode_frame_bytes(&framed, MAX_CONTROL_FRAME_BYTES).unwrap(),
+            frame,
+            "{name}"
+        );
+    }
+    let find = |name: &str| -> ControlFrame {
+        let case = frames
+            .iter()
+            .find(|case| case["name"].as_str() == Some(name))
+            .unwrap();
+        serde_json::from_value(case["frame"].clone()).unwrap()
+    };
+    // Call id 1 and Ask id 1 both in flight: `Reply { id, to }` routes each to its own waiter.
+    match (
+        find("reply discriminator collision: call id 1"),
+        find("reply discriminator collision: ask id 1"),
+    ) {
+        (ControlFrame::Reply(call), ControlFrame::Reply(ask)) => {
+            assert_eq!((call.id, call.to), (1, super::protocol::ReplyTo::Call));
+            assert_eq!((ask.id, ask.to), (1, super::protocol::ReplyTo::Ask));
+            assert_ne!(call.to, ask.to);
+        }
+        _ => panic!("expected two Reply frames"),
+    }
+    match (find("hello with token"), find("hello with pair_code")) {
+        (ControlFrame::Hello(token), ControlFrame::Hello(code)) => {
+            assert!(matches!(
+                token.auth().unwrap(),
+                super::protocol::HelloAuth::Token(_)
+            ));
+            assert!(matches!(
+                code.auth().unwrap(),
+                super::protocol::HelloAuth::PairCode(_)
+            ));
+        }
+        _ => panic!("expected two Hello frames"),
+    }
+}
+
+#[test]
 fn identity_tls_and_pairing_debug_redact_secrets() {
     let sentinel = "sentinel-Zq93-secret";
     let identity = identity::ControlIdentity {
@@ -547,6 +609,7 @@ use std::time::Duration;
 struct TestHost {
     version: String,
     secrets: Option<PluginSecrets>,
+    live_features: Vec<String>,
 }
 
 impl IpcHost for TestHost {
@@ -558,8 +621,8 @@ impl IpcHost for TestHost {
         Vec::new()
     }
 
-    fn feature_live(&self, _id: &str) -> bool {
-        false
+    fn feature_live(&self, id: &str) -> bool {
+        self.live_features.iter().any(|feature| feature == id)
     }
 
     fn command_panicked(&self, _feature: Option<&'static str>) {}
@@ -622,6 +685,15 @@ async fn setup_with_declared(
     version: &str,
     declared_secrets: Vec<String>,
 ) -> Setup {
+    setup_with_live_features(limits, version, declared_secrets, Vec::new()).await
+}
+
+async fn setup_with_live_features(
+    limits: ServerLimits,
+    version: &str,
+    declared_secrets: Vec<String>,
+    live_features: Vec<String>,
+) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -637,6 +709,7 @@ async fn setup_with_declared(
         Arc::new(TestHost {
             version: version.to_string(),
             secrets: Some(store),
+            live_features,
         }),
         data_dir.clone(),
         vault.clone(),
@@ -1006,6 +1079,47 @@ fn auth_version_and_pin_failures_close_before_any_command() {
             panic!("expected an error reply");
         };
         assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_hello_timeout_gets_one_timeout_reply_and_the_stream_closes() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            hello_timeout: Duration::from_millis(300),
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        .expect("the timeout reply arrives")
+        .unwrap()
+        .unwrap();
+        let ControlFrame::Reply(Reply {
+            id,
+            outcome: Err(error),
+            ..
+        }) = reply
+        else {
+            panic!("expected an error reply");
+        };
+        assert_eq!(id, 0);
+        assert_eq!(error.code, ControlErrorCode::Timeout);
+        assert_eq!(error.message, "the hello was not received in time");
+        assert!(protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .is_none());
         setup.shutdown().await;
     });
 }
@@ -1404,6 +1518,57 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
         assert_ne!(json["deviceId"], json["hostId"]);
         assert_eq!(json["vault"], "vault");
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    });
+}
+
+#[test]
+fn host_info_features_list_only_registry_live_host_features() {
+    rt().block_on(async {
+        // code-files is a real host feature; agent is not a host feature and not-a-feature is
+        // unknown; python is a host manifest that is not live in this fixture.
+        let setup = setup_with_live_features(
+            ServerLimits::default(),
+            "9.9.9",
+            Vec::new(),
+            vec![
+                "code-files".to_string(),
+                "agent".to_string(),
+                "not-a-feature".to_string(),
+            ],
+        )
+        .await;
+        let reply = dispatch_endpoint(
+            commands::find("host.info").unwrap(),
+            &setup.host,
+            "desk-1",
+            empty_args(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let json = to_json(reply);
+        assert_eq!(json["features"], serde_json::json!(["code-files"]));
+        setup.shutdown().await;
+
+        // No live host feature: the list is empty.
+        let setup = setup_with_live_features(
+            ServerLimits::default(),
+            "9.9.9",
+            Vec::new(),
+            vec!["agent".to_string()],
+        )
+        .await;
+        let reply = dispatch_endpoint(
+            commands::find("host.info").unwrap(),
+            &setup.host,
+            "desk-1",
+            empty_args(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(reply)["features"], serde_json::json!([]));
+        setup.shutdown().await;
     });
 }
 

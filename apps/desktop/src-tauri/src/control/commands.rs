@@ -651,8 +651,7 @@ fn backend_key(backend: &str) -> Option<&'static str> {
 }
 
 fn credential_key(backend: &str, kind: &str) -> Option<&'static str> {
-    let key = backend_key(backend)?;
-    let (_, expected) = backend_credential(backend)?;
+    let (key, expected) = backend_credential(backend)?;
     (expected == kind).then_some(key)
 }
 
