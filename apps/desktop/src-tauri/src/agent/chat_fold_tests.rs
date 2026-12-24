@@ -459,6 +459,21 @@ fn image_embed_lines_follow_the_ts_rule_for_every_breaker_and_spaces() {
 }
 
 #[test]
+fn chat_frontmatter_refuses_duplicate_keys_and_multiple_documents() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes");
+    for name in ["frontmatter-duplicate-key.md", "frontmatter-multi-doc.md"] {
+        let md = std::fs::read_to_string(dir.join(name)).unwrap();
+        let err = chat_store::parse_note(&md).unwrap_err().to_string();
+        assert!(
+            err.contains("frontmatter")
+                && (err.contains("unique") || err.contains("multiple documents")),
+            "{name}: {err}"
+        );
+        assert!(parse_note(&md).is_err(), "{name}: the fold must reject it");
+    }
+}
+
+#[test]
 fn subagent_report_cap_comes_from_the_shared_file() {
     assert_eq!(max_subagent_summary_chars(), 16 * 1024);
     let report = "R".repeat(max_subagent_summary_chars() + 100);
@@ -487,6 +502,7 @@ fn malformed_fields_match_the_ts_projection() {
         "canonical-json",
         "frontmatter-crlf",
         "frontmatter-dots-then-fence",
+        "frontmatter-scalar-coercion",
         "whitespace-shared-set",
     ] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();

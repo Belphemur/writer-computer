@@ -426,10 +426,13 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
     let root = ctx.root()?.to_path_buf();
     let dry = args.flag("dry-run");
     let device = ctx.env.device_id();
+    // on the path as typed, like `move`: confining it resolves a link inside the vault, while the
+    // lexical spelling still decides whether the path is chat-shaped for the no-links fence
+    let typed = args.get("path").unwrap_or(&t.rel);
     let r = crate::relocate::retitle::plan(
         &root,
         ctx.index()?,
-        &t.rel,
+        typed,
         set,
         !args.flag("no-update-links"),
         device.as_deref(),

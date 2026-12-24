@@ -1102,10 +1102,11 @@ pub(crate) fn chat_frontmatter(text: &str) -> Option<ChatFrontmatter<'_>> {
     }
 }
 
-/// The properties of a chat note's frontmatter under the TS fence rule (empty when absent).
-fn chat_properties(text: &str) -> Result<Vec<NoteProperty>> {
+/// The properties of a chat note's frontmatter under the TS fence and YAML rules (empty when
+/// absent): strict scalars, duplicate keys and multiple documents refused like `yaml.parse`.
+pub(crate) fn chat_properties(text: &str) -> Result<Vec<NoteProperty>> {
     match chat_frontmatter(text) {
-        Some(c) => Ok(patch::properties_from_fm(c.fm.as_ref())?),
+        Some(c) => Ok(patch::chat_properties_from_fm(c.fm.as_ref())?),
         None => Ok(Vec::new()),
     }
 }
@@ -1159,7 +1160,7 @@ pub fn parse_note(text: &str) -> Result<(ChatMeta, ParsedBody)> {
             "a chat note needs frontmatter".into(),
         ));
     };
-    let props = patch::properties_from_fm(chat.fm.as_ref())?;
+    let props = patch::chat_properties_from_fm(chat.fm.as_ref())?;
     let meta = meta_from_props(&props)
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
     let body = &text[chat.body_start..];

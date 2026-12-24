@@ -3312,6 +3312,47 @@ fn the_query_language_is_documented_the_same_everywhere() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+#[test]
+fn title_refuses_an_own_chat_note_through_a_leaf_or_folder_alias() {
+    let t = T::new();
+    fs::write(t.data.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+    t.write(".writer/chats/own.md", own);
+    std::os::unix::fs::symlink(
+        t.vault.path().join(".writer/chats/own.md"),
+        t.vault.path().join("Leaf.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        t.vault.path().join(".writer/chats"),
+        t.vault.path().join("Alias"),
+    )
+    .unwrap();
+    for path in ["Leaf.md", "Alias/own.md"] {
+        let o = t.run(&["title", &format!("path={path}"), "set=Hijacked"]);
+        assert_ne!(o.code, EXIT_OK, "{path}: {}", o.stdout);
+        assert!(
+            o.stderr.contains("goes through a link"),
+            "{path}: {}",
+            o.stderr
+        );
+        assert_eq!(t.read(".writer/chats/own.md"), own, "{path}");
+        assert!(
+            !t.read(".writer/chats/own.md").contains("Hijacked"),
+            "{path}"
+        );
+    }
+    // a plain note and the typed real path still work, and `file=` (no typed path) still works
+    t.write("Plain.md", "---\ntitle: Old\n---\n# Heading\n");
+    t.ok(&["title", "path=Plain.md", "set=New"]);
+    assert!(t.read("Plain.md").contains("title: New"));
+    t.ok(&["title", "file=Plain", "set=ByFile"]);
+    assert!(t.read("Plain.md").contains("title: ByFile"));
+    t.ok(&["title", "path=.writer/chats/own.md", "set=Own title"]);
+    assert!(t.read(".writer/chats/own.md").contains("title: Own title"));
+}
+
 #[test]
 fn move_and_title_refuse_a_chat_note_through_a_folder_alias() {
     let t = T::new();

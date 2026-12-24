@@ -354,8 +354,21 @@ fn fold_unquoted_links(node: YNode) -> YNode {
 }
 
 pub fn parse_frontmatter(text: &str) -> FrontmatterData {
+    parse_frontmatter_with(text, yaml::parse)
+}
+
+/// The chat note's frontmatter parse: the TS twin's strict `yaml.parse` semantics (YAML 1.2 core
+/// scalars, duplicate keys and multiple documents refused).
+pub fn parse_frontmatter_chat(text: &str) -> FrontmatterData {
+    parse_frontmatter_with(text, yaml::parse_chat)
+}
+
+fn parse_frontmatter_with(
+    text: &str,
+    parse: fn(&str) -> Result<Option<YNode>, String>,
+) -> FrontmatterData {
     let mut data = FrontmatterData::default();
-    let node = match yaml::parse(text) {
+    let node = match parse(text) {
         Ok(None) => YNode::Map(Vec::new()),
         Ok(Some(n)) => n,
         Err(e) => {

@@ -427,6 +427,12 @@ describe("chat note golden files", () => {
         /a chat note needs frontmatter/,
       );
     }
+    // the YAML parser's strict rules: duplicate keys and multiple documents throw
+    for (const name of ["frontmatter-duplicate-key.md", "frontmatter-multi-doc.md"]) {
+      expect(() => parseChatNote(readFileSync(join(FIXTURES, name), "utf8")), name).toThrow(
+        /frontmatter is not valid YAML/,
+      );
+    }
   });
 });
 
@@ -837,6 +843,7 @@ describe("malformed note fields follow the shared strict rules", () => {
       "canonical-json",
       "frontmatter-crlf",
       "frontmatter-dots-then-fence",
+      "frontmatter-scalar-coercion",
       "whitespace-shared-set",
     ]) {
       const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");

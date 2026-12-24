@@ -2476,8 +2476,8 @@ fn parse_session_changes(text: &str) -> Option<Vec<FileChangeSummary>> {
 /// Parse a chat note into the fold's state (the Rust twin of `parseChatNote`).
 pub fn parse_note(text: &str) -> Result<NoteState, String> {
     let (meta, body) = chat_store::parse_note(text).map_err(|e| e.to_string())?;
-    let model_default = chat_store::chat_frontmatter(text)
-        .and_then(|c| crate::index::patch::properties_from_fm(c.fm.as_ref()).ok())
+    let model_default = chat_store::chat_properties(text)
+        .ok()
         .and_then(|props| {
             props
                 .into_iter()

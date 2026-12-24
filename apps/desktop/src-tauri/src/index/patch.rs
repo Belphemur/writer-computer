@@ -111,7 +111,17 @@ pub struct NoteProperty {
 /// `read_properties` slices the block with the index fence rule and calls this; the chat store
 /// passes its own TS-rule slice so both note kinds share the one YAML parse.
 pub fn properties_from_fm(fm: &str) -> Result<Vec<NoteProperty>, PatchError> {
-    let data = frontmatter::parse_frontmatter(fm);
+    properties_from_data(frontmatter::parse_frontmatter(fm))
+}
+
+/// The chat store's properties: parsed with the TS twin's strict `yaml.parse` semantics.
+pub fn chat_properties_from_fm(fm: &str) -> Result<Vec<NoteProperty>, PatchError> {
+    properties_from_data(frontmatter::parse_frontmatter_chat(fm))
+}
+
+fn properties_from_data(
+    data: frontmatter::FrontmatterData,
+) -> Result<Vec<NoteProperty>, PatchError> {
     if let Some(e) = data.error {
         return Err(PatchError::Unparsable(e));
     }
