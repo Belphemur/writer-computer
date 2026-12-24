@@ -470,28 +470,26 @@ pub fn opencode_min_version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn_identity::tests_support::{
+        host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
+    };
     use std::os::unix::fs::PermissionsExt;
 
     fn host_identity_in(dir: &std::path::Path) -> SpawnIdentity {
         let data = dir.join("writer");
         std::fs::create_dir_all(&data).unwrap();
         let id = SpawnIdentity::for_host_data_dir(&data);
-        for d in [
-            &id.home,
-            &id.claude_dir,
-            &id.opencode_dir,
-            &id.tmp_dir,
-            &id.bin_dir,
-            &id.skills_dir,
-        ] {
-            std::fs::create_dir_all(d).unwrap();
-        }
+        host_identity_dirs(&id).unwrap();
         id
     }
 
     #[test]
     fn claude_install_finds_the_host_program_and_runs_as_the_agent_uid() {
-        let tmp = tempfile::tempdir().unwrap();
+        if !skip_unless_host_ids("claude_install_finds_the_host_program_and_runs_as_the_agent_uid")
+        {
+            return;
+        }
+        let tmp = host_test_tempdir();
         let id = host_identity_in(tmp.path());
         let log = tmp.path().join("install.log");
         let program = id.bin_dir.join("claude");
@@ -512,7 +510,10 @@ mod tests {
 
     #[test]
     fn opencode_auth_import_feeds_the_export_on_stdin_only() {
-        let tmp = tempfile::tempdir().unwrap();
+        if !skip_unless_host_ids("opencode_auth_import_feeds_the_export_on_stdin_only") {
+            return;
+        }
+        let tmp = host_test_tempdir();
         let id = host_identity_in(tmp.path());
         let log = tmp.path().join("import.log");
         let program = id.bin_dir.join("opencode");
@@ -541,11 +542,14 @@ mod tests {
     }
     #[test]
     fn fresh_install_lands_in_the_host_bin_dir() {
+        if !skip_unless_host_ids("fresh_install_lands_in_the_host_bin_dir") {
+            return;
+        }
         for (backend, vendor, target_env, version) in [
             ("claude", "claude", "CLAUDE_INSTALL_DIR", "2.1.325"),
             ("opencode", "opencode", "OPENCODE_INSTALL_DIR", "2.6.4"),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = host_test_tempdir();
             let id = host_identity_in(tmp.path());
             let env_log = tmp.path().join(format!("{backend}.env"));
             let fake_curl = id.bin_dir.join("curl");
@@ -581,7 +585,10 @@ mod tests {
 
     #[test]
     fn installer_child_env_never_carries_the_host_claude_token() {
-        let tmp = tempfile::tempdir().unwrap();
+        if !skip_unless_host_ids("installer_child_env_never_carries_the_host_claude_token") {
+            return;
+        }
+        let tmp = host_test_tempdir();
         let id = host_identity_in(tmp.path());
         let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::plugin_secrets::MemoryBackend::default(),
@@ -662,7 +669,10 @@ printf 'exit 0\n'
 
     #[test]
     fn opencode_probes_and_detect_never_receive_the_claude_token() {
-        let tmp = tempfile::tempdir().unwrap();
+        if !skip_unless_host_ids("opencode_probes_and_detect_never_receive_the_claude_token") {
+            return;
+        }
+        let tmp = host_test_tempdir();
         let id = host_identity_in(tmp.path());
         let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::plugin_secrets::MemoryBackend::default(),
@@ -712,7 +722,7 @@ printf 'exit 0\n'
             "OpenCode's version probe never receives the Claude token"
         );
         // detect_one on its own (a fresh identity so the probe cache is cold) also injects nothing
-        let tmp2 = tempfile::tempdir().unwrap();
+        let tmp2 = host_test_tempdir();
         let id2 = host_identity_in(tmp2.path());
         let log2 = tmp2.path().join("opencode.env");
         let opencode2 = id2.bin_dir.join("opencode");
@@ -742,11 +752,14 @@ printf 'exit 0\n'
 
     #[test]
     fn installer_failing_download_is_reported() {
+        if !skip_unless_host_ids("installer_failing_download_is_reported") {
+            return;
+        }
         for (backend, target_env) in [
             ("claude", "CLAUDE_INSTALL_DIR"),
             ("opencode", "OPENCODE_INSTALL_DIR"),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = host_test_tempdir();
             let id = host_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             std::fs::write(&fake_curl, "#!/bin/sh\nexit 22\n").unwrap();
@@ -759,11 +772,14 @@ printf 'exit 0\n'
 
     #[test]
     fn installer_exiting_zero_without_a_binary_is_a_clear_error() {
+        if !skip_unless_host_ids("installer_exiting_zero_without_a_binary_is_a_clear_error") {
+            return;
+        }
         for (backend, target_env) in [
             ("claude", "CLAUDE_INSTALL_DIR"),
             ("opencode", "OPENCODE_INSTALL_DIR"),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = host_test_tempdir();
             let id = host_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             std::fs::write(

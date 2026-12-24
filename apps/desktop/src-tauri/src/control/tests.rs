@@ -709,7 +709,7 @@ async fn setup_with_live_features(
     declared_secrets: Vec<String>,
     live_features: Vec<String>,
 ) -> Setup {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::spawn_identity::tests_support::host_test_tempdir();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let identity = {
@@ -1470,12 +1470,15 @@ fn control_descriptors_cover_their_handlers_internal_bounds() {
 fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
     use crate::spawn_identity::SpawnIdentity;
     use std::os::unix::fs::PermissionsExt;
+    if !crate::spawn_identity::tests_support::skip_unless_host_ids(
+        "credentials_put_waits_for_a_slow_auth_import_within_its_deadline",
+    ) {
+        return;
+    }
     rt().block_on(async {
         let setup = setup().await;
         let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
-        for d in [&identity.home, &identity.claude_dir, &identity.opencode_dir, &identity.tmp_dir, &identity.bin_dir, &identity.skills_dir] {
-            std::fs::create_dir_all(d).unwrap();
-        }
+        crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         let opencode = identity.bin_dir.join("opencode");
         std::fs::write(
             &opencode,
@@ -2619,10 +2622,15 @@ fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
 #[test]
 fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
     use std::os::unix::fs::PermissionsExt;
+    if !crate::spawn_identity::tests_support::skip_unless_host_ids(
+        "host_info_reports_installed_agent_versions_from_fixture_binaries",
+    ) {
+        return;
+    }
     rt().block_on(async {
         let setup = setup().await;
         let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir);
-        std::fs::create_dir_all(&identity.bin_dir).unwrap();
+        crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         let claude = identity.bin_dir.join("claude");
         std::fs::write(
             &claude,
@@ -2742,19 +2750,15 @@ fn credentials_put_validates_values_before_storing() {
 fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
     use crate::spawn_identity::SpawnIdentity;
     use std::os::unix::fs::PermissionsExt;
+    if !crate::spawn_identity::tests_support::skip_unless_host_ids(
+        "opencode_import_failures_are_errors_and_status_stays_unconfigured",
+    ) {
+        return;
+    }
     rt().block_on(async {
         let setup = setup().await;
         let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
-        for d in [
-            &identity.home,
-            &identity.claude_dir,
-            &identity.opencode_dir,
-            &identity.tmp_dir,
-            &identity.bin_dir,
-            &identity.skills_dir,
-        ] {
-            std::fs::create_dir_all(d).unwrap();
-        }
+        crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         let flag = setup.data_dir.join("import-fails");
         std::fs::write(&flag, b"fail").unwrap();
         let opencode = identity.bin_dir.join("opencode");

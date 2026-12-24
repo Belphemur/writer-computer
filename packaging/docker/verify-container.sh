@@ -27,6 +27,17 @@ status_values() {
   printf '%s\n' "$1" | awk -v k="$2:" '$1 == k { for (i = 2; i <= NF; i++) printf "%s%s", (i > 2 ? " " : ""), $i; exit }'
 }
 
+# First line only, CR stripped: device-id is `<id>\n<host>\n<previous>\n` (device.rs) and only
+# the first line is the device id.
+first_line() {
+  sed -n '1{s/\r$//;p;}'
+}
+
+# A lowercase hyphenated uuid (what `device::identity` writes).
+is_uuid() {
+  printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+}
+
 # The host process runs as writer-host (uid 1001) in writer-agent (gid 1000) with exactly
 # CAP_SETUID+CAP_SETGID (bits 7 and 8 -> 0xc0) in every capability set.
 assert_host_status() {
@@ -146,6 +157,15 @@ $good_opencode"
   fi
   if (assert_agent_reports "$(printf '%s\n' "$good_opencode")") 2>/dev/null; then
     fail "self-check: a log without a Claude token probe passed"
+  fi
+  uuid_fixture='3f9c2b6e-7a41-4d8e-9a10-5b6c7d8e9f01'
+  got=$(printf '%s\n%s\n%s\n' "$uuid_fixture" writer-server '' | first_line)
+  [ "$got" = "$uuid_fixture" ] || fail "self-check: first_line returned '$got'"
+  is_uuid "$got" || fail "self-check: first_line did not yield a uuid"
+  got_cr=$(printf '%s\r\n%s\r\n' "$uuid_fixture" writer-server | first_line)
+  [ "$got_cr" = "$uuid_fixture" ] || fail "self-check: first_line kept a CR: '$got_cr'"
+  if is_uuid "$got"writer-server 2>/dev/null; then
+    fail "self-check: a concatenated device-id passed the uuid check"
   fi
   echo "OK: verify-container self-check"
   exit 0
@@ -672,15 +692,16 @@ probe_log=$(host_exec cat /data/vault/agent-probe.log)
 assert_agent_reports "$probe_log"
 
 # 10. Identity is stable across a container recreate with the same volumes and hostname.
-device_id=$(host_exec cat /data/writer/device-id | tr -d '\r\n')
+device_id=$(host_exec cat /data/writer/device-id | first_line)
 [ -n "$device_id" ] || fail "the host wrote no device-id"
+is_uuid "$device_id" || fail "the device-id first line is not a uuid: '$device_id'"
 if [ -n "$(host_exec sh -c 'find /home -mindepth 1 | head -1')" ]; then
   fail "the host wrote under /home"
 fi
 docker rm -f "$container" >/dev/null
 start_container two
 wait_healthy
-device_id2=$(host_exec cat /data/writer/device-id | tr -d '\r\n')
+device_id2=$(host_exec cat /data/writer/device-id | first_line)
 [ "$device_id2" = "$device_id" ] ||
   fail "device-id changed across recreate: '$device_id' -> '$device_id2'"
 mapped=$(docker port "$container" 8443/tcp | head -1)

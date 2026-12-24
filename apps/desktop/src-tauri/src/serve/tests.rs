@@ -704,9 +704,17 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     use crate::control::commands::{CredentialsPutArgs, CredentialsPutCmd};
     use crate::control::protocol::SecretWire;
     use crate::ipc::registry::{Call, Origin, Rpc};
+    use crate::spawn_identity::tests_support::{
+        host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
+    };
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = tempfile::tempdir().unwrap();
+    if !skip_unless_host_ids(
+        "host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe",
+    ) {
+        return;
+    }
+    let tmp = host_test_tempdir();
     let data = tmp.path().join("writer");
     std::fs::create_dir_all(&data).unwrap();
     let vault = tempfile::tempdir().unwrap();
@@ -717,16 +725,7 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     ));
     let host = ServeHost::with_secrets(data.clone(), root.clone(), settings, store).unwrap();
     let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
-    for d in [
-        &identity.home,
-        &identity.claude_dir,
-        &identity.opencode_dir,
-        &identity.tmp_dir,
-        &identity.bin_dir,
-        &identity.skills_dir,
-    ] {
-        std::fs::create_dir_all(d).unwrap();
-    }
+    host_identity_dirs(&identity).unwrap();
     let sentinel = "sk-ant-sentinel-claude-oauth-p5-Zq93";
     let fake = identity.bin_dir.join("claude");
     std::fs::write(
@@ -795,21 +794,20 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
 /// has it; the desktop spawner does not see the host dirs and `&[]` stays empty.
 #[test]
 fn host_backend_ops_discover_with_the_host_identity_and_pass_injected_credentials() {
+    use crate::spawn_identity::tests_support::{
+        host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
+    };
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
+    if !skip_unless_host_ids(
+        "host_backend_ops_discover_with_the_host_identity_and_pass_injected_credentials",
+    ) {
+        return;
+    }
+    let tmp = host_test_tempdir();
     let data = tmp.path().join("writer");
     std::fs::create_dir_all(&data).unwrap();
     let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
-    for d in [
-        &identity.home,
-        &identity.claude_dir,
-        &identity.opencode_dir,
-        &identity.tmp_dir,
-        &identity.bin_dir,
-        &identity.skills_dir,
-    ] {
-        std::fs::create_dir_all(d).unwrap();
-    }
+    host_identity_dirs(&identity).unwrap();
     let sentinel = "sentinel-p5-h2-oauth";
     let token_log = tmp.path().join("token.log");
     let answer = tmp.path().join("answer.json");
@@ -910,35 +908,21 @@ fn host_spawner_and_scopes_carry_the_identity_while_desktop_does_not() {
 /// cleared: Claude's stdio `ProcManager`, the scope `Spawner::process` (OpenCode's server),
 /// `process_run` / the Python sandbox, a probe capture, and the `agents.install`/`auth import`
 /// runners.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
+    use crate::spawn_identity::tests_support::{
+        host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
+    };
     use std::os::unix::fs::PermissionsExt;
-    // Only a uid 1000 process (or root) can become 1000 in a unit test without the image's caps.
-    // Other users (GitHub's uid 1001 runner) skip explicitly; the seam wiring runs everywhere in
-    // `host_spawner_and_scopes_carry_the_identity_while_desktop_does_not`.
-    let euid = unsafe { libc::geteuid() };
-    let egid = unsafe { libc::getegid() };
-    if !(euid == 0 || (euid == 1000 && egid == 1000)) {
-        eprintln!(
-            "SKIP host_spawn_seams_run_as_writer_agent_with_cleared_capabilities: needs root or \n            uid/gid 1000 to transition (running as uid {euid} gid {egid})"
-        );
+    if !skip_unless_host_ids("host_spawn_seams_run_as_writer_agent_with_cleared_capabilities") {
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = host_test_tempdir();
     let data = tmp.path().join("writer");
     std::fs::create_dir_all(&data).unwrap();
     let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
-    for d in [
-        &identity.home,
-        &identity.claude_dir,
-        &identity.opencode_dir,
-        &identity.tmp_dir,
-        &identity.bin_dir,
-        &identity.skills_dir,
-    ] {
-        std::fs::create_dir_all(d).unwrap();
-    }
+    host_identity_dirs(&identity).unwrap();
     let probe = tmp.path().join("probe.sh");
     std::fs::write(
         &probe,

@@ -80,9 +80,11 @@ impl SpawnIdentity {
     }
 
     /// Apply the identity to a child `Command` before it is spawned. On the desktop no identity
-    /// is attached to a command, so this is only called on the host (or by host tests).
+    /// is attached to a command, so this is only called on the host (or by host tests). The
+    /// uid/gid/capability transition exists only on Linux; on other OSes this is a no-op (the
+    /// host identity resolver never selects container mode there).
     pub fn apply(&self, cmd: &mut Command) {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::io;
             use std::os::unix::process::CommandExt;
@@ -109,7 +111,7 @@ impl SpawnIdentity {
                 });
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = cmd;
         }
@@ -121,7 +123,7 @@ fn path(p: &Path) -> String {
 }
 
 /// Clear the child's ambient, inheritable, permitted and effective capability sets before exec.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn clear_capabilities() -> std::io::Result<()> {
     use std::io;
     #[repr(C)]
@@ -170,16 +172,151 @@ fn clear_capabilities() -> std::io::Result<()> {
 
 /// The capability sets every agent child must have cleared. Shared by the spawn-identity tests so
 /// each named set is compared by its exact 16-hex value, never by a substring of the whole file.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) const CLEARED_CAPABILITY_SETS: [&str; 4] = ["CapEff", "CapPrm", "CapInh", "CapAmb"];
 
 /// The value of one `Cap*:` line from a `/proc/self/status` dump, `None` when the line is absent.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn capability_value(proc_status: &str, cap: &str) -> Option<String> {
     proc_status.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         (name.trim() == cap).then(|| value.trim().to_string())
     })
+}
+
+/// Helpers shared by the tests that spawn an identity-applying child: one reachability decision
+/// (with its pure table so a uid-1001 CI runner is covered without being uid 1001) and one
+/// visibly-skipping guard, plus traversable temp folders for a root-run suite (its children are
+/// uid 1000).
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub(crate) const CAP_SETGID_BIT: u64 = 1 << 6;
+    pub(crate) const CAP_SETUID_BIT: u64 = 1 << 7;
+
+    /// Can this process make the uid/gid-1000 transition (or is it already at the target ids)?
+    /// Root can; uid/gid 1000 skips the transition and only clears capabilities; the image's
+    /// writer-host (uid 1001, gid 1000) can only with CAP_SETUID+CAP_SETGID in its effective set.
+    pub(crate) fn host_ids_reachable_for(euid: u32, egid: u32, effective_caps: u64) -> bool {
+        euid == 0
+            || (euid == 1000 && egid == 1000)
+            || (euid == 1001
+                && egid == 1000
+                && effective_caps & (CAP_SETUID_BIT | CAP_SETGID_BIT)
+                    == (CAP_SETUID_BIT | CAP_SETGID_BIT))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_effective_caps() -> u64 {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        status
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name.trim() == "CapEff")
+                    .then(|| u64::from_str_radix(value.trim(), 16).ok())
+                    .flatten()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Whether this process can spawn an identity-applying child in a unit test.
+    pub(crate) fn host_ids_reachable() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let euid = unsafe { libc::geteuid() };
+            let egid = unsafe { libc::getegid() };
+            host_ids_reachable_for(euid, egid, current_effective_caps())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Guard for every test that spawns an identity-applying child: returns `true` when the test
+    /// may run, else prints a visible SKIP line (never a silent pass).
+    pub(crate) fn skip_unless_host_ids(test: &str) -> bool {
+        if host_ids_reachable() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let euid = unsafe { libc::geteuid() };
+            let egid = unsafe { libc::getegid() };
+            eprintln!(
+                "SKIP {test}: needs root, uid/gid 1000, or writer-host uid 1001 gid 1000 \
+                 with CAP_SETUID+CAP_SETGID to transition (running as uid {euid} gid {egid})"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("SKIP {test}: the host spawn identity is Linux-only");
+        }
+        false
+    }
+
+    /// A temp root traversable and writable by an identity-applying test child (uid 1000) when
+    /// the suite runs as root (a 0700 root-owned tempdir would hide every fixture).
+    pub(crate) fn host_test_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777));
+        }
+        dir
+    }
+
+    /// Create the host identity's standard agent directories, traversable by the test child when
+    /// the test runs as root.
+    pub(crate) fn host_identity_dirs(identity: &SpawnIdentity) -> std::io::Result<()> {
+        for d in [
+            &identity.home,
+            &identity.claude_dir,
+            &identity.opencode_dir,
+            &identity.tmp_dir,
+            &identity.bin_dir,
+            &identity.skills_dir,
+        ] {
+            std::fs::create_dir_all(d)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o777))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_ids_reachable_decision_covers_runner_uids_and_caps() {
+        assert!(host_ids_reachable_for(0, 0, 0));
+        assert!(host_ids_reachable_for(0, 127, 0));
+        assert!(host_ids_reachable_for(1000, 1000, 0));
+        assert!(!host_ids_reachable_for(1000, 127, 0));
+        assert!(host_ids_reachable_for(
+            1001,
+            1000,
+            CAP_SETUID_BIT | CAP_SETGID_BIT
+        ));
+        assert!(!host_ids_reachable_for(1001, 1000, CAP_SETUID_BIT));
+        assert!(!host_ids_reachable_for(1001, 1000, CAP_SETGID_BIT));
+        assert!(!host_ids_reachable_for(1001, 1000, 0));
+        assert!(!host_ids_reachable_for(
+            1001,
+            127,
+            CAP_SETUID_BIT | CAP_SETGID_BIT
+        ));
+        assert!(!host_ids_reachable_for(
+            1002,
+            1000,
+            CAP_SETUID_BIT | CAP_SETGID_BIT
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -225,23 +362,28 @@ mod tests {
         assert_eq!(capability_value(status, "CapBnd"), None);
     }
 
-    #[cfg(unix)]
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn apply_is_a_no_op_off_linux() {
+        let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("printf ok");
+        id.apply(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"ok");
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn apply_sets_the_uid_gid_and_clears_every_capability_set() {
         use std::os::unix::fs::PermissionsExt;
-        let euid = unsafe { libc::geteuid() };
-        let egid = unsafe { libc::getegid() };
-        // The real transition needs either root (can setuid/setgid to 1000:1000) or a process
-        // already at uid/gid 1000 (the seam clears its capability sets). Any other uid cannot
-        // transition without the image's capabilities: skip explicitly, never silently pass.
-        if !(euid == 0 || (euid == 1000 && egid == 1000)) {
-            eprintln!(
-                "SKIP apply_sets_the_uid_gid_and_clears_every_capability_set: needs root or uid/gid \
-                 1000 to transition (running as uid {euid} gid {egid})"
-            );
+        if !tests_support::skip_unless_host_ids(
+            "apply_sets_the_uid_gid_and_clears_every_capability_set",
+        ) {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tests_support::host_test_tempdir();
         let script = dir.path().join("probe.sh");
         std::fs::write(
             &script,
