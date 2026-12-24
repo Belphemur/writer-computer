@@ -18,8 +18,21 @@ vi.mock("@/hooks/editor-api", async (importOriginal) => {
   };
 });
 
+const refusal = vi.hoisted(() => ({ calls: [] as string[] }));
+vi.mock("@features/agent/web/stores/agent-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@features/agent/web/stores/agent-store")>();
+  return {
+    ...actual,
+    applyOwnershipRefusal: (chatId: string) => {
+      refusal.calls.push(chatId);
+      actual.applyOwnershipRefusal(chatId);
+    },
+  };
+});
+
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { pickDropdownValue } from "@tests/helpers/dropdown";
+import { CHAT_OWNERSHIP_REFUSED } from "@features/agent/web/stores/agent-store";
 import { HistoryList } from "@features/agent/web/components/history-list";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { serializeChatNote, emptyMeta } from "@features/agent/web/lib/chat-note";
@@ -247,6 +260,43 @@ describe("HistoryList", () => {
     await act(async () => button(bar, "Move 1 to Trash").click());
     await flush();
     expect(calls).toEqual(["delete:delta"]);
+    expect(container.textContent).toContain("Moved 1 old chat to the Trash.");
+  });
+
+  it("counts only the chats it moved when an ownership refusal skips one", async () => {
+    refusal.calls.length = 0;
+    chats = [
+      mk("old1", { updatedAt: NOW - 120 * DAY }),
+      mk("old2", { updatedAt: NOW - 120 * DAY, owner: "dev-b", ownerEpoch: 1 }),
+    ];
+    vi.mocked(client.action).mockImplementation(async (chatId, action) => {
+      calls.push(`${action}:${chatId}`);
+      if (chatId === "old2") throw new Error(CHAT_OWNERSHIP_REFUSED);
+      chats = chats.filter((c) => c.chatId !== chatId);
+      return null;
+    });
+    await mount({ keepDays: 90 });
+    const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+    await act(async () => button(bar, "Clean up").click());
+    await act(async () => button(bar, "Move 2 to Trash").click());
+    await flush();
+    expect(refusal.calls).toEqual(["old2"]);
+    expect(container.textContent).toContain(
+      "Moved 1 old chat to the Trash; 1 kept (owned elsewhere).",
+    );
+  });
+
+  it("reports every moved chat when a multi-chat clean-up succeeds", async () => {
+    chats = [
+      mk("old1", { updatedAt: NOW - 120 * DAY }),
+      mk("old2", { updatedAt: NOW - 120 * DAY }),
+    ];
+    await mount({ keepDays: 90 });
+    const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+    await act(async () => button(bar, "Clean up").click());
+    await act(async () => button(bar, "Move 2 to Trash").click());
+    await flush();
+    expect(container.textContent).toContain("Moved 2 old chats to the Trash.");
   });
 
   it("surfaces a load error", async () => {

@@ -468,14 +468,18 @@ export function HistoryList({
 
   async function cleanUp() {
     let failure: string | null = null;
+    let moved = 0;
+    let skipped = 0;
     for (const c of stale) {
       try {
         await client.action(c.chatId, "delete", undefined, c.owner ?? null, c.ownerEpoch ?? null);
+        moved++;
       } catch (e) {
         const message = describe(e);
         // an ownership refusal takes that open chat's pane read-only too (spec 3.1)
         if (isOwnershipRefusal(message)) {
           applyOwnershipRefusal(c.chatId);
+          skipped++;
           continue;
         }
         failure = message;
@@ -484,7 +488,8 @@ export function HistoryList({
       }
     }
     if (failure === null) {
-      setNotice(`Moved ${stale.length} old chat${stale.length === 1 ? "" : "s"} to the Trash.`);
+      const kept = skipped > 0 ? `; ${skipped} kept (owned elsewhere)` : "";
+      setNotice(`Moved ${moved} old chat${moved === 1 ? "" : "s"} to the Trash${kept}.`);
       setCleaning(false);
     }
     await reload();

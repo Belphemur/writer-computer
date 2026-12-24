@@ -137,13 +137,14 @@ pub enum MoveScope {
 /// Which referrers the link pass may edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkEdits<'a> {
-    /// Every non-chat referrer with a link to what moves. A chat-note referrer is edited only when
-    /// the acting `device` owns it (or it is a legacy/unowned note): `None` cannot prove ownership
-    /// of an owned chat note, so a foreign device's note is never rewritten.
+    /// Every referrer (and a moved chat-note target) with a link to what moves. A chat-note
+    /// referrer is edited only when the acting `device` owns it (or it is a legacy/unowned note):
+    /// `None` cannot prove ownership of an owned chat note, so a foreign device's note is never
+    /// rewritten or moved.
     All(Option<&'a str>),
-    /// Skip chat notes entirely (a caller that leaves their links to another pass, and tests of
-    /// that policy). Production callers use [`LinkEdits::All`] with the acting device so own and
-    /// legacy chat notes follow while a foreign device's note is never rewritten.
+    /// Skip chat-shaped referrers entirely: the test-only skip-all policy. Production callers use
+    /// [`LinkEdits::All`] with the acting device so own and legacy chat notes follow while a
+    /// foreign device's note is gated; `relink_children` stays the child-property safety net.
     ExceptChatNotes,
 }
 
@@ -798,8 +799,11 @@ pub fn move_path(
     move_path_filtered(root, index, scope, from, to, LinkEdits::All(None))
 }
 
-/// [`move_path`] with the link pass admitting `edits` (the chat rename skips chat-note
-/// referrers: their links are the ownership-aware `relink_children`'s).
+/// [`move_path`] with the link pass admitting `edits`: `LinkEdits::All(device)` gates chat-note
+/// referrers by ownership (the chat rename passes the acting device, so own and legacy notes
+/// follow while foreign ones are skipped), and `LinkEdits::ExceptChatNotes` is the test-only
+/// skip-all policy. The chat store's ownership-aware `relink_children` remains the child-property
+/// safety net either way.
 pub fn move_path_filtered(
     root: &Path,
     index: Option<&Index>,

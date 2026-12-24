@@ -1039,6 +1039,79 @@ describe("autosave from the store", () => {
     }
   });
 
+  it("a partial history clean-up reports the moved count and the kept ownership refusal", async () => {
+    const staleA: ChatSummary = {
+      ...SUMMARY,
+      chatId: "stale-a",
+      path: "Projects/Demo/.chats/stale-a.md",
+      updatedAt: 1_000,
+    };
+    const staleB: ChatSummary = {
+      ...SUMMARY,
+      chatId: "stale-b",
+      path: "Projects/Demo/.chats/stale-b.md",
+      updatedAt: 2_000,
+    };
+    const action = vi.fn(async (chatId: string) => {
+      if (chatId === staleB.chatId) throw new Error(CHAT_OWNERSHIP_REFUSED);
+      return null;
+    });
+    const { client } = fakeHistory({
+      list: vi.fn(async () => [staleA, staleB]),
+      action,
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    useAgentStore.setState({
+      chats: {
+        [staleA.chatId]: createChat(staleA.chatId, { projectPath: "Projects/Demo" }),
+        [staleB.chatId]: createChat(staleB.chatId, { projectPath: "Projects/Demo" }),
+      },
+      order: [staleA.chatId, staleB.chatId],
+      activeChatId: staleA.chatId,
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const button = (scope: ParentNode, text: string) =>
+      [...scope.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(text),
+      )!;
+    try {
+      await act(async () => {
+        root.render(
+          <HistoryList
+            onOpen={() => {}}
+            client={client}
+            keepDays={30}
+            now={() => Date.UTC(2026, 11, 17)}
+          />,
+        );
+      });
+      await act(async () => {});
+      const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+      expect(bar.textContent).toContain("2 chats not touched for 30 days");
+      await act(async () => button(bar, "Clean up").click());
+      await act(async () => button(bar, "Move 2 to Trash").click());
+      await act(async () => {});
+      expect(action).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain(
+        "Moved 1 old chat to the Trash; 1 kept (owned elsewhere).",
+      );
+      expect(get().chats[staleB.chatId]!.ownershipRefused).toBe(true);
+      expect(get().chats[staleB.chatId]!.state).toBe("ended");
+      expect(get().chats[staleB.chatId]!.localNotice).toContain("another device");
+      expect(get().chats[staleA.chatId]!.ownershipRefused).toBeUndefined();
+      expect(close).toHaveBeenCalledWith({ chatId: staleB.chatId });
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
   it("a non-refusal history title error still only shows the row message", async () => {
     const { client } = fakeHistory({
       regenerateTitle: vi.fn(async () => {
