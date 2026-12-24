@@ -175,14 +175,14 @@ pub fn handoff_seed_text(comment: &HandoffComment) -> String {
     let from = c
         .from_name
         .as_deref()
-        .filter(|n| !n.trim().is_empty())
+        .filter(|n| !super::chat_fold::trim_note_ws(n).is_empty())
         .unwrap_or(c.from.as_str());
     let prefix = format!("[Handed off from {from}] ");
     let closing = format!(" {}", chat_store::replay_intro_last_sentence());
     let reserved = prefix.chars().count() + closing.chars().count();
     let room = MAX_SEED_CHARS.saturating_sub(reserved);
     let summary = chat_store::clamp_chars(
-        c.summary.trim_end(),
+        super::chat_fold::trim_note_ws_end(&c.summary),
         chat_store::max_handoff_summary_chars().min(room),
     );
     format!("{prefix}{summary}{closing}")

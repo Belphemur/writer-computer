@@ -969,7 +969,7 @@ pub(crate) fn trim_note_ws(s: &str) -> &str {
     s.trim_matches(note_ws)
 }
 
-fn preview_of(text: &str) -> String {
+pub(crate) fn preview_of(text: &str) -> String {
     let one = super::title::without_quotes(text)
         .split(note_ws)
         .filter(|s| !s.is_empty())
@@ -1035,7 +1035,7 @@ pub fn context_line(refs: &[ContextRef]) -> String {
                 items.push(format!(
                     "{} of {}",
                     if *replay { "replay" } else { "summary" },
-                    title.trim()
+                    trim_note_ws(&title)
                 ));
             }
             ContextRef::Tag { tag } => items.push(if tag.starts_with('#') {
@@ -1733,26 +1733,55 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// The largest integer a JavaScript number represents exactly (`Number.MAX_SAFE_INTEGER`).
+const JS_MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
+
+/// A raw JSON integer beyond the JS safe range is the IEEE-754 double `JSON.parse` rounds it to
+/// (`9007199254740993` -> `9007199254740992`), never kept exact.
+fn js_rounded_int(n: i128) -> Value {
+    js_rounded_number(n as f64)
+}
+
+/// A finite JS number as the `serde_json::Value` a reader of its ECMAScript spelling yields
+/// (so a rounded double that spells as a plain in-range integer is an integer Value, and one
+/// that spells past the integer range stays a float, matching the golden JSON parse).
+fn js_rounded_number(f: f64) -> Value {
+    match serde_json::from_str::<Value>(&format_js_number(f)) {
+        Ok(v @ Value::Number(_)) => v,
+        _ => Value::Number(serde_json::Number::from_f64(f).unwrap()),
+    }
+}
+
 fn de_js_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     Value::deserialize(d).map(js_value)
 }
 
 /// A raw JSON value in JS number semantics: an integral finite number becomes an integer
-/// (`JSON.parse("1.0")` is `1` in JS), non-integral stays f64, and object keys are sorted by
-/// Unicode code point like the canonical writer. The TS twin canonicalizes the same way.
+/// (`JSON.parse("1.0")` is `1` in JS), integers beyond the JS safe range become the rounded
+/// double, non-integral stays f64, and object keys are sorted by Unicode code point like the
+/// canonical writer. The TS twin canonicalizes the same way.
 fn js_value(v: Value) -> Value {
     match v {
         Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i128::from(i).abs() > JS_MAX_SAFE_INTEGER {
+                    return js_rounded_int(i128::from(i));
+                }
+                return Value::Number(n);
+            }
+            if let Some(u) = n.as_u64() {
+                if i128::from(u) > JS_MAX_SAFE_INTEGER {
+                    return js_rounded_int(i128::from(u));
+                }
+                return Value::Number(n);
+            }
             if let Some(f) = n.as_f64() {
-                if n.as_i64().is_none() && n.as_u64().is_none() && f.is_finite() {
+                if f.is_finite() {
                     if f == 0.0 {
                         return Value::Number(serde_json::Number::from(0i64));
                     }
-                    if f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9223372036854775808.0 {
-                        return Value::Number(serde_json::Number::from(f as i64));
-                    }
-                    if f.fract() == 0.0 && f > 0.0 && f < 18446744073709551616.0 {
-                        return Value::Number(serde_json::Number::from(f as u64));
+                    if f.fract() == 0.0 {
+                        return js_rounded_number(f);
                     }
                 }
                 Value::Number(n)
@@ -1843,6 +1872,26 @@ pub(crate) fn format_js_number(x: f64) -> String {
     out
 }
 
+/// One JSON number in JavaScript spelling: a finite number through [`format_js_number`], a
+/// non-finite one as `null` (JS `JSON.stringify` and `canonicalJsonStringify` both write `null`).
+fn js_number_value(f: f64) -> String {
+    if f.is_finite() {
+        format_js_number(f)
+    } else {
+        "null".into()
+    }
+}
+
+/// One JSON integer in JS spelling: an integer beyond `Number.MAX_SAFE_INTEGER` is the double
+/// `JSON.parse` rounds it to.
+fn write_js_int(out: &mut String, n: i128) {
+    if !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&n) {
+        out.push_str(&js_number_value(n as f64));
+    } else {
+        out.push_str(&n.to_string());
+    }
+}
+
 /// One raw-JSON value: compact, JS number spelling, and non-finite numbers as `null`. With
 /// `sort_keys`, object keys are sorted by Unicode code point (serde_json's map order): the twin
 /// of TS `canonicalJsonStringify`. Without it, object keys keep their insertion order: the twin
@@ -1854,15 +1903,11 @@ fn write_js_json_impl(v: &Value, out: &mut String, sort_keys: bool) {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                out.push_str(&i.to_string());
+                write_js_int(out, i128::from(i));
             } else if let Some(u) = n.as_u64() {
-                out.push_str(&u.to_string());
+                write_js_int(out, i128::from(u));
             } else if let Some(f) = n.as_f64() {
-                if f.is_finite() {
-                    out.push_str(&format_js_number(f));
-                } else {
-                    out.push_str("null");
-                }
+                out.push_str(&js_number_value(f));
             } else {
                 out.push_str("null");
             }
@@ -2006,7 +2051,7 @@ fn fm_lines(meta: &NoteMeta) -> Vec<String> {
         out.push("writer-chat-usage:".into());
         out.push(format!("  inputTokens: {}", u.input_tokens));
         out.push(format!("  outputTokens: {}", u.output_tokens));
-        out.push(format!("  costUsd: {}", format_js_number(u.cost_usd)));
+        out.push(format!("  costUsd: {}", js_number_value(u.cost_usd)));
     }
     push_fm_str(&mut out, "writer-chat-preview", meta.preview.as_deref());
     push_fm_str(&mut out, "writer-chat-owner", meta.owner.as_deref());
@@ -2404,7 +2449,7 @@ fn key_before_colon(line: &str, key_end: usize) -> Option<&str> {
     }
 }
 
-fn trim_note_ws_end(s: &str) -> &str {
+pub(crate) fn trim_note_ws_end(s: &str) -> &str {
     s.trim_end_matches(note_ws)
 }
 
@@ -2450,8 +2495,8 @@ fn parse_session_changes(text: &str) -> Option<Vec<FileChangeSummary>> {
             break;
         }
         if let Some(rest) = line.strip_prefix("<!-- writer:session-changes ") {
-            if let Some(payload) = rest.trim_end().strip_suffix("-->") {
-                if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
+            if let Some(payload) = trim_note_ws_end(rest).strip_suffix("-->") {
+                if let Ok(v) = serde_json::from_str::<Value>(trim_note_ws(payload)) {
                     if let Some(files) = v.get("files").and_then(Value::as_array) {
                         found = Some(
                             files

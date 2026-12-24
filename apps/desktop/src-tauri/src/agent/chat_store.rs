@@ -534,7 +534,9 @@ fn clean_handoff_id(s: &str) -> String {
 pub(crate) fn valid_owner_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= max_handoff_device_id_chars()
-        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !id
+            .chars()
+            .any(|c| super::chat_fold::note_ws(c) || c.is_control())
         && id == clean_handoff_id(id)
         && crate::device::valid_id(id)
 }
@@ -712,7 +714,9 @@ fn header_role(line: &str) -> Option<Role> {
 fn comment_payload<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let rest = line.strip_prefix("<!-- writer:")?.strip_prefix(name)?;
     let rest = rest.strip_prefix(' ')?;
-    rest.trim_end().strip_suffix("-->").map(str::trim)
+    super::chat_fold::trim_note_ws(rest)
+        .strip_suffix("-->")
+        .map(super::chat_fold::trim_note_ws)
 }
 
 fn trim_blank_edges<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
@@ -1015,7 +1019,7 @@ fn prop<'a>(props: &'a [NoteProperty], name: &str) -> Option<&'a Value> {
 fn prop_str(props: &[NoteProperty], name: &str) -> Option<String> {
     let v = prop(props, name)?;
     match v {
-        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::String(s) if !super::chat_fold::trim_note_ws(s).is_empty() => Some(s.clone()),
         // a number coerces only when it is a whole JS-safe integer, matching the TS twin
         Value::Number(_) => whole_i64(v).map(|n| n.to_string()),
         _ => None,
@@ -1163,7 +1167,8 @@ pub fn parse_note(text: &str) -> Result<(ChatMeta, ParsedBody)> {
 
 fn clean_title(s: &str) -> String {
     let one: String = s
-        .split_whitespace()
+        .split(super::chat_fold::note_ws)
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
@@ -1968,7 +1973,7 @@ const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
 /// Only body lines count: frontmatter is never scanned for handoff comments.
 fn trailing_handoff_start(text: &str) -> Option<usize> {
     let body_start = chat_frontmatter(text).map_or(0, |c| c.body_start);
-    let end = text.trim_end().len();
+    let end = super::chat_fold::trim_note_ws_end(text).len();
     if end <= body_start {
         return None;
     }
@@ -1994,7 +1999,7 @@ pub fn strip_handoff_comment(text: &str) -> String {
     let trailing = body
         .lines()
         .rev()
-        .find(|l| !l.trim().is_empty())
+        .find(|l| !super::chat_fold::trim_note_ws(l).is_empty())
         .is_some_and(is_handoff_comment_line);
     let kept: String = body
         .split_inclusive('\n')
@@ -2026,7 +2031,7 @@ pub fn with_handoff_comment(text: &str, comment: &HandoffComment) -> String {
     let body = base[body_start..].trim_end_matches('\n');
     let mut out = String::new();
     out.push_str(head);
-    if body.trim().is_empty() {
+    if super::chat_fold::trim_note_ws(body).is_empty() {
         out.push('\n');
     } else {
         out.push_str(body);
@@ -2047,7 +2052,7 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
     }
     if let Some(start) = trailing_handoff_start(text) {
         let tail = &text[start..];
-        if tail.trim_end().len() > max {
+        if super::chat_fold::trim_note_ws_end(tail).len() > max {
             return Err(ChatStoreError::Invalid(
                 "the chat note's handoff comment is too large for its size limit".into(),
             ));

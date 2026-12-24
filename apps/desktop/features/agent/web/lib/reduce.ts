@@ -21,6 +21,7 @@ import type {
 import { contextTokensOf } from "./context-usage";
 import { foldSessionChanges } from "./session-changes";
 import { keptReport, splitRuns } from "./subagents";
+import { trimNoteWs } from "./chat-note";
 import { writerCommandOf } from "./tool-kinds";
 import type {
   Block,
@@ -990,8 +991,8 @@ export function reduceEvents(
 // User actions (not events)
 
 export function titleFromText(text: string): string {
-  const line = text.trim().split("\n")[0] ?? "";
-  const clean = line.replace(/\s+/g, " ");
+  const line = trimNoteWs(text).split("\n")[0] ?? "";
+  const clean = line.replace(/[\s\u0085]+/g, " ");
   return clean.length > 40 ? `${clean.slice(0, 39)}…` : clean || "New chat";
 }
 

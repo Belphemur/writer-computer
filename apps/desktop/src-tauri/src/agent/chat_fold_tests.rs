@@ -487,6 +487,7 @@ fn malformed_fields_match_the_ts_projection() {
         "canonical-json",
         "frontmatter-crlf",
         "frontmatter-dots-then-fence",
+        "whitespace-shared-set",
     ] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(
@@ -970,4 +971,98 @@ fn js_json_plain_keeps_order_and_the_tool_input_caps_measure_the_js_spelling() {
     assert_eq!(obj["name"].as_str().unwrap().chars().count(), 60);
     assert_eq!(obj["path"].as_str().unwrap().chars().count(), 336);
     assert_eq!(super::json_utf16_len(&capped), 500);
+}
+
+#[test]
+fn shared_note_whitespace_set_blank_checks_and_trims_match_ts() {
+    let id = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+    for title in ["\"\u{FEFF}\"", "\"\u{0085}\""] {
+        let md = format!("---\nwriter-chat-id: {id}\nwriter-chat-title: {title}\n---\n");
+        let (meta, _) = chat_store::parse_note(&md).unwrap();
+        assert_eq!(meta.title, "New chat", "{title}");
+    }
+    let kept = format!("---\nwriter-chat-id: {id}\nwriter-chat-title: \"Title\u{0085}\"\n---\n");
+    let (meta, _) = chat_store::parse_note(&kept).unwrap();
+    assert_eq!(meta.title, "Title\u{0085}");
+    let nel = format!(
+    "---\nwriter-chat-id: {id}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg \u{0085}{{\"id\":\"m1\",\"at\":1}} -->\n\nHi.\n"
+);
+    let (_, body) = chat_store::parse_note(&nel).unwrap();
+    assert_eq!(body.turns[0].id, "m1");
+    let feff = format!(
+    "---\nwriter-chat-id: {id}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg \u{FEFF}{{\"id\":\"m2\",\"at\":1}} -->\n\nHi.\n"
+);
+    let (_, body) = chat_store::parse_note(&feff).unwrap();
+    assert_eq!(body.turns[0].id, "m2");
+    // the context line trims the shared set from a branch-summary title
+    let refs = vec![ContextRef::BranchSummary {
+        chat_id: "11111111-1111-4111-8111-111111111111".into(),
+        title: "\u{0085}\u{FEFF}Title\u{0085}".into(),
+        text: "Summary.".into(),
+        replay: false,
+    }];
+    assert_eq!(context_line(&refs), "summary of Title");
+    // the seed fields trim the shared set too
+    let comment = HandoffComment {
+        from: "dev-a".into(),
+        from_name: Some("\u{FEFF}".into()),
+        to: "dev-b".into(),
+        epoch: 2,
+        at: 5,
+        source: HandoffSource::Agent,
+        reason: None,
+        summary: "Goal.\u{FEFF}".into(),
+    };
+    let seed = crate::agent::ports::handoff_seed_text(&comment);
+    assert!(
+        seed.starts_with("[Handed off from dev-a] Goal. It is context"),
+        "{seed}"
+    );
+}
+
+#[test]
+fn js_integer_literals_beyond_safe_range_round_to_the_double() {
+    let value: Value = serde_json::from_str(
+    r#"{"big":9007199254740993,"max":18446744073709551615,"min":-9223372036854775808,"ok":9007199254740991}"#,
+)
+.unwrap();
+    let expected = r#"{"big":9007199254740992,"max":18446744073709552000,"min":-9223372036854776000,"ok":9007199254740991}"#;
+    assert_eq!(super::js_json_plain(&value), expected);
+    assert_eq!(super::js_json(&value), expected);
+    assert_eq!(super::js_json(&js_value(value.clone())), expected);
+    for (raw, want) in [
+        ("9007199254740993", "9007199254740992"),
+        ("-9007199254740993", "-9007199254740992"),
+        ("9007199254740991", "9007199254740991"),
+        ("9007199254740992", "9007199254740992"),
+    ] {
+        let v: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(super::js_json(&v), want, "{raw}");
+        assert_eq!(super::js_json(&js_value(v)), want, "{raw}");
+    }
+}
+
+#[test]
+fn serialize_note_writes_a_non_finite_usage_cost_as_null() {
+    let mut state = new_note_state(DEFAULT_CHAT_ID, None, 0, "claude");
+    state.meta.usage = Some(NoteUsage {
+        input_tokens: 1,
+        output_tokens: 2,
+        cost_usd: f64::INFINITY,
+    });
+    let doc = ChatNoteDoc {
+        meta: state.meta,
+        messages: Vec::new(),
+        trimmed: 0,
+        session_changes: None,
+        extra_frontmatter: String::new(),
+        handoff: None,
+    };
+    let md = serialize_note(&doc);
+    assert!(md.contains("  costUsd: null\n"), "{md}");
+    let null_cost = format!(
+    "---\nwriter-chat-id: {DEFAULT_CHAT_ID}\nwriter-chat-usage:\n  inputTokens: 1\n  outputTokens: 2\n  costUsd: null\n---\n"
+);
+    let (meta, _) = chat_store::parse_note(&null_cost).unwrap();
+    assert!(meta.usage.is_none());
 }

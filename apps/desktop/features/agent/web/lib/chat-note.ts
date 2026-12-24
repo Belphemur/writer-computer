@@ -344,7 +344,7 @@ const NOTE_WS_BLANK = /^[\s\u0085]*$/;
 const NOTE_WS_COLLAPSE = /[\s\u0085]+/g;
 const NOTE_WS_EDGES = /^[\s\u0085]+|[\s\u0085]+$/g;
 
-function trimNoteWs(s: string): string {
+export function trimNoteWs(s: string): string {
   return s.replace(NOTE_WS_EDGES, "");
 }
 
@@ -427,7 +427,10 @@ function fmLines(meta: ChatNoteMeta): string[] {
 function splitBlocks(fm: string): { key: string; raw: string }[] {
   const blocks: { key: string; raw: string }[] = [];
   for (const line of fm.split("\n")) {
-    const m = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#:-][^:]*?)\s*:(?:\s|$)/.exec(line);
+    const m =
+      /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s\u0085#:-][^:]*?)[\s\u0085]*:(?:[\s\u0085]|$)/.exec(
+        line,
+      );
     if (m) blocks.push({ key: m[1].replace(/^["']|["']$/g, ""), raw: line });
     else if (blocks.length > 0) blocks[blocks.length - 1].raw += `\n${line}`;
   }
@@ -522,7 +525,7 @@ const HAS_CONTROL_CHAR = /[\u0000-\u001f\u007f-\u009f]/;
 /** A handoff device id (untrusted note text) on one line and within the shared cap: control
  *  characters (newlines included) removed, the ends trimmed, and the length cut. */
 function cleanHandoffId(s: string): string {
-  return clampChars(s.replace(CONTROL_CHARS, "").trim(), MAX_HANDOFF_DEVICE_ID_CHARS);
+  return clampChars(trimNoteWs(s.replace(CONTROL_CHARS, "")), MAX_HANDOFF_DEVICE_ID_CHARS);
 }
 
 /** Bound the untrusted fields: `from`/`to` are single-line device ids cut to the shared cap and
@@ -535,7 +538,7 @@ function sanitizeHandoff(c: HandoffComment): HandoffComment {
   const fromName =
     c.fromName == null ||
     Array.from(c.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
-    c.fromName.trim() === "" ||
+    trimNoteWs(c.fromName) === "" ||
     HAS_CONTROL_CHAR.test(c.fromName)
       ? undefined
       : c.fromName;
@@ -677,7 +680,7 @@ export function serializeChatNote(doc: ChatNoteDoc): string {
 const FM_RE = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
 
 function str(v: unknown): string | null {
-  if (typeof v === "string") return v.trim() === "" ? null : v;
+  if (typeof v === "string") return trimNoteWs(v) === "" ? null : v;
   if (typeof v === "number") return Number.isSafeInteger(v) ? String(v) : null;
   return null;
 }
@@ -777,8 +780,8 @@ function optional<T extends Record<string, string | number | null>>(entries: T) 
 function payload(line: string, name: string): string | null {
   const prefix = `<!-- writer:${name} `;
   if (!line.startsWith(prefix)) return null;
-  const rest = line.trimEnd();
-  return rest.endsWith("-->") ? rest.slice(prefix.length, -3).trim() : null;
+  const rest = trimNoteWs(line);
+  return rest.endsWith("-->") ? trimNoteWs(rest.slice(prefix.length, -3)) : null;
 }
 
 function jsonOr<T>(s: string | null): T | null {
@@ -1228,7 +1231,7 @@ export function contextLine(refs: readonly ContextRef[]): string {
         break;
       case "branch-summary": // named, never quoted here (the quote is the message's `summaries`)
         items.push(
-          `${r.replay ? "replay" : "summary"} of ${r.title.replace(/[,[\]\n]+/g, " ").trim()}`,
+          `${r.replay ? "replay" : "summary"} of ${trimNoteWs(r.title.replace(/[,[\]\n]+/g, " "))}`,
         );
         break;
       case "tag":

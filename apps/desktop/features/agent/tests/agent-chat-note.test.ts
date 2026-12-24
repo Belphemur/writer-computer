@@ -834,6 +834,7 @@ describe("malformed note fields follow the shared strict rules", () => {
       "canonical-json",
       "frontmatter-crlf",
       "frontmatter-dots-then-fence",
+      "whitespace-shared-set",
     ]) {
       const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
       const parsed = parseChatNote(text);
@@ -1022,6 +1023,35 @@ describe("malformed note fields follow the shared strict rules", () => {
     doc.messages[0]!.text = "hi";
     doc.messages[0]!.context = "a\uFEFFb";
     expect(serializeChatNote(doc)).toContain("> context: a b");
+  });
+
+  it("uses the shared note whitespace set for blank metadata and trims note payloads", () => {
+    const id = `---\nwriter-chat-id: ${ID}\n`;
+    for (const title of ['"\uFEFF"', '"\u0085"']) {
+      const parsed = parseChatNote(`${id}writer-chat-title: ${title}\n---\n`);
+      expect(parsed.meta.title, title).toBe("New chat");
+    }
+    // content with a trailing NEL/FEFF stays content (only the blank check trims)
+    const kept = parseChatNote(`${id}writer-chat-title: "Title\u0085"\n---\n`);
+    expect(kept.meta.title).toBe("Title\u0085");
+    const nel = parseChatNote(
+      `${id}---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg \u0085{"id":"m1","at":1} -->\n\nHi.\n`,
+    );
+    expect(nel.messages[0]!.id).toBe("m1");
+    const feff = parseChatNote(
+      `${id}---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg \uFEFF{"id":"m2","at":1} -->\n\nHi.\n`,
+    );
+    expect(feff.messages[0]!.id).toBe("m2");
+  });
+
+  it("serialises a non-finite usage cost as null and parses costUsd: null as no usage", () => {
+    const doc = base();
+    doc.meta.usage = { inputTokens: 1, outputTokens: 2, costUsd: Number.POSITIVE_INFINITY };
+    expect(serializeChatNote(doc)).toContain("  costUsd: null\n");
+    const nullCost = parseChatNote(
+      `---\nwriter-chat-id: ${ID}\nwriter-chat-usage:\n  inputTokens: 1\n  outputTokens: 2\n  costUsd: null\n---\n`,
+    );
+    expect(nullCost.meta.usage).toBeNull();
   });
 
   it("drops unknown handoff comment keys like the Rust struct", () => {
