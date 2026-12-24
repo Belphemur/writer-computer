@@ -19,6 +19,17 @@ use std::time::Duration;
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long `opencode auth import` may take.
 pub const AUTH_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The `credentials.put` control deadline: the handler may run `opencode auth import`
+/// (`AUTH_IMPORT_TIMEOUT`) plus the secret store write and its margin.
+pub const CREDENTIALS_PUT_TIMEOUT: Duration = Duration::from_secs(40);
+/// The `host.info` control deadline: `statuses` runs Claude's sign-in and version probes plus
+/// OpenCode's version probe sequentially, each bounded by `binary::PROBE_TIMEOUT` (3 x 5 s), plus
+/// process-start and identity-read margin.
+pub const STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(25);
+/// The `agents.install`/`agents.update` control deadline: the 10-minute installer
+/// (`INSTALL_TIMEOUT`), the post-install probes (3 x `binary::PROBE_TIMEOUT` = 15 s) and a
+/// possible OpenCode auth import (`AUTH_IMPORT_TIMEOUT` = 30 s), plus margin.
+pub const INSTALL_CALL_TIMEOUT: Duration = Duration::from_secs(700);
 
 /// The agent backend ids the host supports.
 pub const BACKEND_CLAUDE: &str = "claude";
@@ -259,14 +270,15 @@ pub fn install_or_update(
     }
     let spec = install_command(identity, backend, update)?;
     let spawner = host_spawner(identity);
-    let injected = injectable(secrets);
     let mut cmd = std::process::Command::new(&spec.program);
     crate::host_env::apply(&mut cmd);
+    // the vendor installer needs no login credential: never hand it the stored token (the
+    // post-install probes and auth import read `secrets` themselves)
     cmd.args(&spec.args)
         .env_clear()
         .envs(env::child_env_with(
             Some(identity),
-            &injected,
+            &[],
             &crate::plugin_env::login_path(),
             None,
         ))
@@ -468,6 +480,56 @@ mod tests {
                 "{backend}"
             );
         }
+    }
+
+    #[test]
+    fn installer_child_env_never_carries_the_host_claude_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
+        let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
+            crate::plugin_secrets::MemoryBackend::default(),
+        ));
+        store
+            .feature_set(CREDENTIAL_CLAUDE_KEY, "sentinel-installer-token")
+            .unwrap();
+        let env_log = tmp.path().join("installer.env");
+        let probe_log = tmp.path().join("probe.env");
+        let fake_curl = id.bin_dir.join("curl");
+        std::fs::write(
+            &fake_curl,
+            format!(
+                r#"#!/bin/sh
+printf 'token=%s\n' "${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}" > '{log}'
+cat > '{bin}/claude' <<'CLAUDE'
+#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  printf '%s' "${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}" > '{probe}'
+  echo '{{"loggedIn":true,"authMethod":"apiKey"}}'
+  exit 0
+fi
+echo '2.1.325 (Claude Code)'
+CLAUDE
+chmod 0755 '{bin}/claude'
+printf 'exit 0\n'
+"#,
+                log = env_log.display(),
+                probe = probe_log.display(),
+                bin = id.bin_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_or_update(&id, Some(&store), "claude", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&env_log).unwrap().trim(),
+            "token=absent",
+            "the vendor installer never sees the stored token"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&probe_log).unwrap(),
+            "sentinel-installer-token",
+            "the post-install probe still receives the injected token"
+        );
     }
 
     #[test]

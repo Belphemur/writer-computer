@@ -1069,6 +1069,57 @@ fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
     );
 }
 
+/// §5.3/§5.4: the host spawn identity is attached only to features whose children are agent CLIs
+/// or sandboxes (`agent`, `opencode`, `skills`, `python`), never to host-owned `git`.
+#[test]
+fn host_spawn_identity_is_attached_only_to_agent_child_features() {
+    struct IdProbe {
+        manifest: &'static str,
+        seen: Arc<Mutex<Option<bool>>>,
+    }
+    impl Feature for IdProbe {
+        fn manifest_source(&self) -> &'static str {
+            self.manifest
+        }
+        fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+            *self.seen.lock() = Some(scope.spawner().identity().is_some());
+            Ok(())
+        }
+    }
+    let mut probes = Vec::new();
+    for id in ["git", "agent", "opencode", "skills", "python"] {
+        let manifest: &'static str = Box::leak(
+            format!(r#"{{"id":"{id}","name":"{id}","host":true,"enabledByDefault":true}}"#)
+                .into_boxed_str(),
+        );
+        let seen = Arc::new(Mutex::new(None));
+        let feature: &'static dyn Feature = Box::leak(Box::new(IdProbe {
+            manifest,
+            seen: Arc::clone(&seen),
+        }));
+        probes.push((id, feature, seen));
+    }
+    let list: Vec<&'static dyn Feature> = probes.iter().map(|(_, f, _)| *f).collect();
+    let features = Arc::new(Features::new(Boot::none(), list, HostKind::Host));
+    let host = TestHost::new(Arc::clone(&features)).with_spawn_identity(
+        crate::spawn_identity::SpawnIdentity::for_host_data_dir(Path::new("/data/writer")),
+    );
+    for (id, feature, seen) in &probes {
+        lifecycle::start_feature(&features, &host, *feature).unwrap();
+        let expected = lifecycle::spawns_agent_children(id);
+        assert_eq!(
+            expected,
+            matches!(*id, "agent" | "opencode" | "skills" | "python"),
+            "{id}"
+        );
+        assert_eq!((*seen.lock()).expect("started"), expected, "{id}");
+    }
+    assert!(!lifecycle::spawns_agent_children("git"));
+    for id in ["agent", "opencode", "skills", "python"] {
+        assert!(lifecycle::spawns_agent_children(id), "{id}");
+    }
+}
+
 /// Points driven on a Tauri-free `TestHost`: a feature extends a point and another provides an
 /// answer; `emit`/`ask` reach them while they are live and stop once the feature stops.
 #[test]

@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { confirmAction } from "@/lib/tauri";
 import { describeError } from "@/lib/logger";
 import * as ipc from "../ipc";
+import { agentSummary, gatewaySummary } from "../lib/host-summary";
 import { ServerSetupDialog } from "./setup-dialog";
 
 const CARD =
@@ -32,6 +33,7 @@ export function ServerSection() {
   const [logs, setLogs] = useState<ipc.HostLogLine[]>([]);
   const [containerLogs, setContainerLogs] = useState<string>("");
   const [logsError, setLogsError] = useState<string | null>(null);
+  const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = async () => {
@@ -67,11 +69,13 @@ export function ServerSection() {
   }, []);
 
   const showLogs = async (host: ipc.HostRecord) => {
+    if (logsBusyFor !== null) return;
     if (logsFor === host.id) {
       setLogsFor(null);
       return;
     }
     setLogsFor(host.id);
+    setLogsBusyFor(host.id);
     setLogs([]);
     setContainerLogs("");
     setLogsError(null);
@@ -86,6 +90,8 @@ export function ServerSection() {
       setContainerLogs(container);
     } catch (e) {
       setLogsError(message(e));
+    } finally {
+      setLogsBusyFor(null);
     }
   };
 
@@ -146,6 +152,15 @@ export function ServerSection() {
                   <div className="min-w-0">
                     <div className="font-medium text-[var(--text-primary)]">{h.name}</div>
                     <div className={MUTED}>{h.address}</div>
+                    {check?.status === "connected" && (
+                      <div
+                        className="text-[12px] text-[var(--text-muted)]"
+                        data-server-summary={h.id}
+                      >
+                        {check.vault ? `Vault ${check.vault} · ` : ""}
+                        {agentSummary(check.agents)} · {gatewaySummary(check.gateway)}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-3">
                     <span className={MUTED} data-server-status={h.id}>
@@ -155,10 +170,15 @@ export function ServerSection() {
                     <button
                       type="button"
                       className={LINK}
+                      disabled={logsBusyFor !== null}
                       data-server-logs={h.id}
                       onClick={() => void showLogs(h)}
                     >
-                      {logsFor === h.id ? "Hide logs" : "Show logs"}
+                      {logsBusyFor === h.id
+                        ? "Loading…"
+                        : logsFor === h.id
+                          ? "Hide logs"
+                          : "Show logs"}
                     </button>
                     <button
                       type="button"
@@ -167,11 +187,12 @@ export function ServerSection() {
                       data-server-stop={h.id}
                       onClick={() => void stop(h)}
                     >
-                      Stop
+                      {busy === `stop:${h.id}` ? "Stopping…" : "Stop"}
                     </button>
                     <RemoveHost
                       host={h}
                       busy={busy !== null}
+                      removing={busy === `remove:${h.id}`}
                       onRemove={(deleteVolumes) => void remove(h, deleteVolumes)}
                     />
                   </div>
@@ -181,7 +202,11 @@ export function ServerSection() {
                     className="border-t border-[var(--line-subtler)] px-4 py-2"
                     data-server-log-panel={h.id}
                   >
-                    {logsError ? (
+                    {logsBusyFor === h.id ? (
+                      <p className={MUTED} data-server-log-loading={h.id}>
+                        Loading logs…
+                      </p>
+                    ) : logsError ? (
                       <p role="alert" className="text-[13px]">
                         {logsError}
                       </p>
@@ -239,10 +264,12 @@ export function ServerSection() {
 function RemoveHost({
   host,
   busy,
+  removing,
   onRemove,
 }: {
   host: ipc.HostRecord;
   busy: boolean;
+  removing: boolean;
   onRemove: (deleteVolumes: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -275,14 +302,11 @@ function RemoveHost({
         className={LINK}
         disabled={busy}
         data-server-remove={host.id}
-        onClick={() => {
-          setOpen(false);
-          onRemove(deleteVolumes);
-        }}
+        onClick={() => onRemove(deleteVolumes)}
       >
-        Remove
+        {removing ? "Removing…" : "Remove"}
       </button>
-      <button type="button" className={LINK} onClick={() => setOpen(false)}>
+      <button type="button" className={LINK} disabled={busy} onClick={() => setOpen(false)}>
         Cancel
       </button>
     </span>

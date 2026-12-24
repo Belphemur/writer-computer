@@ -1432,6 +1432,74 @@ fn leak_endpoint<T: Rpc>(rpc: T, timeout: Duration) -> &'static dyn Endpoint {
 }
 
 #[test]
+fn control_descriptors_cover_their_handlers_internal_bounds() {
+    let timeout = |name: &str| commands::find(name).unwrap().descriptor().timeout;
+    let probe = crate::agent::binary::PROBE_TIMEOUT;
+    let import = crate::serve::agents::AUTH_IMPORT_TIMEOUT;
+    let install = crate::serve::agents::INSTALL_TIMEOUT;
+    assert!(
+        timeout("credentials.put") >= import + Duration::from_secs(5),
+        "credentials.put deadline must cover the auth import"
+    );
+    assert!(
+        timeout("host.info") >= probe * 3 + Duration::from_secs(5),
+        "host.info deadline must cover the sequential probes"
+    );
+    for name in ["agents.install", "agents.update"] {
+        assert!(
+            timeout(name) >= install + probe * 3 + import + Duration::from_secs(5),
+            "{name} deadline must cover install + probes + auth import"
+        );
+    }
+    assert!(timeout("credentials.put") > commands::DEFAULT_CALL_TIMEOUT);
+    assert!(timeout("host.info") >= commands::DEFAULT_CALL_TIMEOUT);
+}
+
+/// A slow `opencode auth import` (past the old 10 s default deadline, under the handler's own
+/// 30 s bound and its 40 s descriptor) finishes with a normal reply, never a mid-work timeout.
+#[test]
+fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
+    use crate::spawn_identity::SpawnIdentity;
+    use std::os::unix::fs::PermissionsExt;
+    rt().block_on(async {
+        let setup = setup().await;
+        let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
+        for d in [&identity.home, &identity.claude_dir, &identity.opencode_dir, &identity.tmp_dir, &identity.bin_dir, &identity.skills_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let opencode = identity.bin_dir.join("opencode");
+        std::fs::write(
+            &opencode,
+            "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then sleep 11; cat >/dev/null; exit 0; fi\necho '2.6.4'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let endpoint = commands::find("credentials.put").unwrap();
+        let args = map_args(vec![
+            ("backend", rmpv::Value::String("opencode".into())),
+            ("kind", rmpv::Value::String("auth-export".into())),
+            ("value", rmpv::Value::String("{\"providers\":{}}".into())),
+        ]);
+        let began = std::time::Instant::now();
+        let _reply = dispatch_endpoint(
+            endpoint,
+            &setup.host,
+            "desk-42",
+            args,
+            endpoint.descriptor().timeout,
+        )
+        .await
+        .expect("the handler finishes inside its descriptor deadline");
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(10),
+            "the fake import really slept past the old 10 s default: {elapsed:?}"
+        );
+        setup.shutdown().await;
+    });
+}
+
+#[test]
 fn control_calls_use_origin_control_nil_args_and_contain_panics_and_timeouts() {
     rt().block_on(async {
         let setup = setup().await;

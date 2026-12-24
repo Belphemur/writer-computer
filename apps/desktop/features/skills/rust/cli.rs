@@ -105,6 +105,7 @@ const RUN_PARAMS: &[ParamSpec] = &[
 fn python_live(env: &Env) -> bool {
     crate::cli::registry::list_fact("skills.python-live", || {
         env.data_dir().is_ok_and(|dir| {
+            let spawner = env.spawner();
             let offered = super::write::python_offered(&dir, |s| {
                 let find = crate::cli::mcp::mcp_finder(env);
                 let m = crate::pysandbox::Machine {
@@ -112,7 +113,7 @@ fn python_live(env: &Env) -> bool {
                     find: &find,
                     env: &[],
                     data_dir: &dir,
-                    spawner: None,
+                    spawner: Some(&spawner),
                 };
                 crate::pysandbox::skill_code_runs(&m, || crate::pysandbox::sandbox_found(&find))
             });

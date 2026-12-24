@@ -117,6 +117,9 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The release ref (vX.Y.Z-rc.N / vX.Y.Z): the default server image tag carries the
+          # prerelease suffix of the tag the image job pushes.
+          WRITER_BUILD_VERSION: ${{ github.ref_name }}
           # linuxdeploy's bundled strip cannot read binaries of current distributions.
           NO_STRIP: true
           APPIMAGE_EXTRACT_AND_RUN: 1

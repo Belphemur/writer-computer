@@ -706,16 +706,17 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     use crate::ipc::registry::{Call, Origin, Rpc};
     use std::os::unix::fs::PermissionsExt;
 
-    let (data, _vault, root) = host_dirs();
-    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("writer");
+    std::fs::create_dir_all(&data).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let settings = Settings::new_with_schema(data.clone(), HostKind::Host).unwrap();
     let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
-        crate::serve::secrets::FileBackend::new(
-            data.path().join(crate::serve::secrets::SECRETS_FILE),
-        ),
+        crate::serve::secrets::FileBackend::new(data.join(crate::serve::secrets::SECRETS_FILE)),
     ));
-    let host =
-        ServeHost::with_secrets(data.path().to_path_buf(), root.clone(), settings, store).unwrap();
-    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+    let host = ServeHost::with_secrets(data.clone(), root.clone(), settings, store).unwrap();
+    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
     for d in [
         &identity.home,
         &identity.claude_dir,
@@ -740,7 +741,7 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     // credentials.put through the control command Rpc on this ServeHost.
     let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
         std::sync::Arc::new(host.clone()),
-        data.path().to_path_buf(),
+        data.clone(),
         root.clone(),
         Vec::new(),
     ));
@@ -887,6 +888,24 @@ cat "{answer}"
     assert!(std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_err());
 }
 
+/// Always runnable: the host spawner and scopes carry the identity; the desktop carry none.
+#[test]
+fn host_spawner_and_scopes_carry_the_identity_while_desktop_does_not() {
+    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(std::path::Path::new(
+        "/data/writer",
+    ));
+    let host = crate::serve::agents::host_spawner(&identity);
+    assert_eq!(host.identity().as_deref(), Some(&identity));
+    assert!(crate::features::scope::Spawner::detached()
+        .identity()
+        .is_none());
+    let scope = crate::features::scope::FeatureScope::new("probe", None)
+        .with_spawn_identity(Some(std::sync::Arc::new(identity.clone())));
+    assert_eq!(scope.spawner().identity().as_deref(), Some(&identity));
+    let plain = crate::features::scope::FeatureScope::new("probe", None);
+    assert!(plain.spawner().identity().is_none());
+}
+
 /// §5.3/§5.4 host identity: every spawn seam runs as uid/gid 1000 with every capability set
 /// cleared: Claude's stdio `ProcManager`, the scope `Spawner::process` (OpenCode's server),
 /// `process_run` / the Python sandbox, a probe capture, and the `agents.install`/`auth import`
@@ -896,8 +915,14 @@ cat "{answer}"
 fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     use std::os::unix::fs::PermissionsExt;
     // Only a uid 1000 process (or root) can become 1000 in a unit test without the image's caps.
+    // Other users (GitHub's uid 1001 runner) skip explicitly; the seam wiring runs everywhere in
+    // `host_spawner_and_scopes_carry_the_identity_while_desktop_does_not`.
     let euid = unsafe { libc::geteuid() };
-    if euid != 0 && euid != 1000 {
+    let egid = unsafe { libc::getegid() };
+    if !(euid == 0 || (euid == 1000 && egid == 1000)) {
+        eprintln!(
+            "SKIP host_spawn_seams_run_as_writer_agent_with_cleared_capabilities: needs root or \n            uid/gid 1000 to transition (running as uid {euid} gid {egid})"
+        );
         return;
     }
     let tmp = tempfile::tempdir().unwrap();

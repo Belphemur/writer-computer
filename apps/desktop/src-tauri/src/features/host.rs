@@ -311,6 +311,8 @@ pub(crate) mod fake_host {
         /// desktop's managed `AppState`/`IndexRegistry`).
         state: AppState,
         indices: IndexRegistry,
+        /// The host spawn identity the test attaches (`None` unless a test sets one).
+        spawn_identity: Mutex<Option<crate::spawn_identity::SpawnIdentity>>,
     }
 
     /// A Tauri-free host for lifecycle and containment tests: no app handle, no processes.
@@ -337,8 +339,14 @@ pub(crate) mod fake_host {
                     events: Mutex::new(Vec::new()),
                     state: AppState::new(),
                     indices: IndexRegistry::default(),
+                    spawn_identity: Mutex::new(None),
                 }),
             }
+        }
+
+        pub fn with_spawn_identity(self, identity: crate::spawn_identity::SpawnIdentity) -> Self {
+            *self.inner.spawn_identity.lock() = Some(identity);
+            self
         }
 
         pub fn with_data_dir(self, dir: PathBuf) -> Self {
@@ -443,6 +451,10 @@ pub(crate) mod fake_host {
                 Some(reported) => reported,
                 None => Some(Arc::clone(&self.inner.features)),
             }
+        }
+
+        fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+            self.inner.spawn_identity.lock().clone()
         }
 
         fn clone_host(&self) -> Arc<dyn Host> {

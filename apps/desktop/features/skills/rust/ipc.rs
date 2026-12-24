@@ -507,6 +507,7 @@ async fn asked_of(
 /// python feature live: `Host::feature_live`, `features::is_live`, not failed; its scope
 /// started, which owns the run). Blocking: the engine may probe the machine.
 fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
+    let python_spawner = host.python_spawner();
     let offered = host.data_dir().is_some_and(|dir| {
         write::python_offered(&dir, |_| {
             // the engine holds its sandbox: what it runs with is what is asked
@@ -516,13 +517,13 @@ fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
                     find: &*e.find,
                     env: &e.env,
                     data_dir: &e.data_dir,
-                    spawner: None,
+                    spawner: python_spawner.as_ref(),
                 };
                 crate::pysandbox::skill_code_runs(&m, || true)
             })
         })
     });
-    let running = host.feature_live("python") && host.python_spawner().is_some();
+    let running = host.feature_live("python") && python_spawner.is_some();
     write::python_route(offered, running)
 }
 
@@ -2249,6 +2250,19 @@ pub(crate) mod tests {
             let py = d2.path().join("engine/tools/bin/python3");
             std::fs::write(&py, "#!/bin/sh\nexit 1\n").unwrap();
             assert_eq!(python_route(&*h2), write::PythonRoute::Edits);
+        }
+
+        /// The machine test probes the interpreter on the host's `python_spawner` (Machine
+        /// `spawner` is set), not a detached spawner: stopping the Python scope makes the probe
+        /// fail and the route fall back to edits.
+        #[test]
+        fn python_route_probes_on_the_host_python_spawner() {
+            let (_d1, active, _) = script_host(true);
+            assert_eq!(python_route(&*active), write::PythonRoute::Code);
+            let (_d2, stopped, _) = script_host(true);
+            let scope = stopped.scope.clone().expect("python scope");
+            scope.shutdown(std::time::Duration::from_secs(1));
+            assert_eq!(python_route(&*stopped), write::PythonRoute::Edits);
         }
 
         #[test]

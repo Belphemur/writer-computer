@@ -5,6 +5,7 @@ use crate::features::ipc_tests::{request, test_context, with_main_window};
 use crate::features::{install_features, Manifest};
 use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
 use serde_json::json;
+use std::path::Path;
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime};
 use tauri::Manager;
 
@@ -115,4 +116,142 @@ fn control_address_parse_handles_hosts_default_port_and_ipv6() {
         9000
     );
     assert!(control::parse_addr("").is_err());
+}
+
+#[test]
+fn server_image_tag_follows_the_release_ref_including_prerelease() {
+    assert_eq!(
+        commands::server_image_for("v0.16.0-rc.1"),
+        "ghcr.io/belphemur/writer-server:0.16.0-rc.1"
+    );
+    assert_eq!(
+        commands::server_image_for("v0.16.0"),
+        "ghcr.io/belphemur/writer-server:0.16.0"
+    );
+    assert_eq!(
+        commands::server_image_for("0.16.0"),
+        "ghcr.io/belphemur/writer-server:0.16.0"
+    );
+}
+
+#[test]
+fn host_address_defaults_locally_and_is_required_for_a_remote_context() {
+    assert_eq!(
+        commands::resolve_host_address(None, None, 8443).unwrap(),
+        "127.0.0.1:8443"
+    );
+    assert_eq!(
+        commands::resolve_host_address(Some("default"), None, 9000).unwrap(),
+        "127.0.0.1:9000"
+    );
+    let err = commands::resolve_host_address(Some("ssh://builder"), None, 8443).unwrap_err();
+    assert!(err.contains("host address is required"), "{err}");
+    assert_eq!(
+        commands::resolve_host_address(Some("ssh://builder"), Some("192.168.1.10:9000"), 8443)
+            .unwrap(),
+        "192.168.1.10:9000"
+    );
+    assert!(
+        commands::resolve_host_address(Some("ssh://builder"), Some("not an address"), 8443)
+            .is_err()
+    );
+}
+
+struct DockerOverrideGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl DockerOverrideGuard {
+    fn new(script: &Path) -> Self {
+        let lock = super::commands::DOCKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::commands::set_docker_program_for_tests(Some(script.to_path_buf()));
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for DockerOverrideGuard {
+    fn drop(&mut self) {
+        super::commands::set_docker_program_for_tests(None);
+    }
+}
+
+fn temp_hosts() -> (tempfile::TempDir, PluginSecrets) {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+    (dir, secrets)
+}
+
+fn record_with(id: &str, container: Option<&str>, data_volume: Option<&str>) -> store::HostRecord {
+    store::HostRecord {
+        id: id.into(),
+        name: "Studio".into(),
+        address: "127.0.0.1:8443".into(),
+        host_id: format!("h-{id}"),
+        device_id: format!("d-{id}"),
+        version: None,
+        last_seen: None,
+        context: None,
+        container: container.map(str::to_string),
+        data_volume: data_volume.map(str::to_string),
+    }
+}
+
+#[test]
+fn stop_failure_keeps_the_host_record_and_surfaces_the_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 7\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let (data, secrets) = temp_hosts();
+    let rec = record_with("host-1", Some("writer-server"), None);
+    store::store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
+    store::upsert(data.path(), rec).unwrap();
+    let err = commands::stop_host_in(data.path(), &secrets, "host-1").unwrap_err();
+    assert!(err.to_string().contains("could not be stopped"), "{err}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("stop writer-server"), "{logged}");
+    // the record and its secret are kept on failure
+    assert_eq!(store::load(data.path()).unwrap().len(), 1);
+    assert!(store::host_secret(&secrets, "h-host-1").is_ok());
+}
+
+#[test]
+fn remove_without_docker_metadata_never_invokes_docker() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let (data, secrets) = temp_hosts();
+    let rec = record_with("host-2", None, None);
+    store::store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
+    store::upsert(data.path(), rec).unwrap();
+    commands::remove_host_in(data.path(), &secrets, "host-2", true).unwrap();
+    assert!(
+        !log.exists(),
+        "docker was never invoked for an unmanaged host"
+    );
+    assert!(store::load(data.path()).unwrap().is_empty());
+    assert!(store::host_secret(&secrets, "h-host-2").is_err());
 }

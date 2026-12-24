@@ -30,7 +30,7 @@ pub const VERIFIED_VERSION: &str = "2.1.325";
 /// start that waits on the server is "the server did not start" (the hooks kept, the shell route),
 /// and a start answered without the server's handshake leaves no handshake (the shell route).
 pub const HOOK_VERIFIED_VERSION: &str = "2.1.335";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]

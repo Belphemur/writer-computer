@@ -1,0 +1,29 @@
+// Terse one-line host summaries shared by the setup Done step and the Settings > Server row
+// (SPECs/server-mode-spec.md §5.2): vault, agents and gateway state.
+import type { HostAgent } from "../ipc";
+
+export const BACKEND_LABELS: Record<string, string> = {
+  claude: "Claude Code",
+  opencode: "OpenCode",
+};
+
+const label = (backend: string) => BACKEND_LABELS[backend] ?? backend;
+
+/** `Claude Code 2.1.325 · OpenCode not installed` (or `No agents` when none are reported). */
+export function agentSummary(agents: readonly HostAgent[] | undefined): string {
+  if (!agents || agents.length === 0) return "No agents";
+  return agents
+    .map((a) => {
+      if (!a.installed) return `${label(a.backend)} not installed`;
+      const version = a.version ? ` ${a.version}` : "";
+      const issue = a.versionIssue ? ` (${a.versionIssue})` : "";
+      return `${label(a.backend)}${version}${issue}`;
+    })
+    .join(" · ");
+}
+
+/** `Gateway: not configured` for off/absent, else `Gateway: <state>`. */
+export function gatewaySummary(gateway: { state?: string | null } | undefined): string {
+  const state = gateway?.state?.trim();
+  return !state || state === "off" ? "Gateway: not configured" : `Gateway: ${state}`;
+}

@@ -7,6 +7,7 @@ import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdow
 import { logger, describeError } from "@/lib/logger";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
+import { BACKEND_LABELS, agentSummary, gatewaySummary } from "../lib/host-summary";
 
 const STEPS = ["Docker target", "Start and pair", "Agents", "Logins", "Done"] as const;
 const INPUT =
@@ -17,8 +18,8 @@ const MUTED = "text-[13px] text-[var(--text-muted)]";
 
 type Backend = "claude" | "opencode";
 const BACKENDS: { id: Backend; label: string }[] = [
-  { id: "claude", label: "Claude Code" },
-  { id: "opencode", label: "OpenCode" },
+  { id: "claude", label: BACKEND_LABELS.claude },
+  { id: "opencode", label: BACKEND_LABELS.opencode },
 ];
 
 const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");
@@ -39,10 +40,12 @@ export function ServerSetupDialog({
   const [vaultVolume, setVaultVolume] = useState("writer-vault");
   const [port, setPort] = useState("8443");
   const [bind, setBind] = useState("127.0.0.1");
+  const [hostAddress, setHostAddress] = useState("127.0.0.1:8443");
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [logs, setLogs] = useState<string | null>(null);
+  const [logsBusy, setLogsBusy] = useState(false);
   const [host, setHost] = useState<ipc.HostRecord | null>(null);
   const [info, setInfo] = useState<ipc.HostInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
@@ -79,25 +82,34 @@ export function ServerSetupDialog({
         setConfigured((c) => ({ ...c, [b.id]: ok }));
       }
     } catch (e) {
+      setInfo(null);
       setInfoError(message(e));
     }
   };
 
   const start = async () => {
     if (startBusy) return;
+    const portNumber = Number(port) || 8443;
+    const trimmedContext = context.trim();
+    const remoteContext = trimmedContext !== "" && trimmedContext !== "default";
+    const address = hostAddress.trim() || (remoteContext ? "" : `127.0.0.1:${portNumber}`);
+    if (!address) {
+      setStartError("Host address is required for a remote Docker context");
+      return;
+    }
     setStartBusy(true);
     setStartError(null);
     setLogs(null);
     try {
       const record = await ipc.startAndPair({
         name: name.trim() || "Writer server",
-        context: context.trim() || null,
+        context: trimmedContext || null,
         vaultPath: vaultPath.trim() || null,
         vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
         dataVolume: null,
-        port: Number(port) || 8443,
+        port: portNumber,
         bind: bind.trim() || "127.0.0.1",
-        address: null,
+        address,
         image: image.trim() || null,
       });
       setHost(record);
@@ -112,15 +124,25 @@ export function ServerSetupDialog({
   };
 
   const showLogs = async () => {
+    if (logsBusy) return;
     if (logs !== null) {
       setLogs(null);
       return;
     }
+    setLogsBusy(true);
     try {
       setLogs(await ipc.containerLogs("writer-server", context.trim() || null, 80));
     } catch (e) {
       setLogs(message(e));
+    } finally {
+      setLogsBusy(false);
     }
+  };
+
+  const changePort = (value: string) => {
+    const previousDefault = `127.0.0.1:${port}`;
+    setHostAddress((a) => (a === previousDefault ? `127.0.0.1:${value || "8443"}` : a));
+    setPort(value);
   };
 
   const install = async (backend: Backend, update: boolean) => {
@@ -242,7 +264,7 @@ export function ServerSetupDialog({
                   <input
                     className={INPUT}
                     value={port}
-                    onChange={(e) => setPort(e.target.value)}
+                    onChange={(e) => changePort(e.target.value)}
                     data-test="server-port"
                   />
                 </label>
@@ -256,6 +278,16 @@ export function ServerSetupDialog({
                   />
                 </label>
               </div>
+              <label className="block space-y-1">
+                <span className={MUTED}>Host address</span>
+                <input
+                  className={INPUT}
+                  value={hostAddress}
+                  placeholder={`127.0.0.1:${port || "8443"}`}
+                  onChange={(e) => setHostAddress(e.target.value)}
+                  data-test="server-host-address"
+                />
+              </label>
               <label className="block space-y-1">
                 <span className={MUTED}>Image (blank: this Writer release)</span>
                 <input
@@ -297,13 +329,24 @@ export function ServerSetupDialog({
             startError && (
               <p role="alert" className="flex items-baseline gap-2 text-[13px]">
                 <span>{startError}</span>
-                <button type="button" className="underline" onClick={() => void showLogs()}>
-                  {logs === null ? "Show logs" : "Hide logs"}
+                <button
+                  type="button"
+                  className="underline"
+                  disabled={logsBusy}
+                  data-test="server-show-logs"
+                  onClick={() => void showLogs()}
+                >
+                  {logsBusy ? "Loading…" : logs === null ? "Show logs" : "Hide logs"}
                 </button>
               </p>
             )
           )}
-          {logs !== null && (
+          {logsBusy && (
+            <p className={MUTED} data-test="server-logs-loading">
+              Loading logs…
+            </p>
+          )}
+          {logs !== null && !logsBusy && (
             <pre
               data-test="server-container-logs"
               className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] p-2 text-[11px] text-[var(--text-muted)]"
@@ -371,7 +414,13 @@ export function ServerSetupDialog({
                   data-test={`server-agent-install-${b.id}`}
                   onClick={() => void install(b.id, Boolean(a?.installed))}
                 >
-                  {!a?.installed ? "Install" : "Update"}
+                  {agentBusy === b.id
+                    ? a?.installed
+                      ? "Updating…"
+                      : "Installing…"
+                    : !a?.installed
+                      ? "Install"
+                      : "Update"}
                 </button>
               </div>
             );
@@ -440,11 +489,27 @@ export function ServerSetupDialog({
 
       {step === 4 && host && (
         <div className="space-y-3" data-test="server-step-done">
-          <p className="text-[13px] text-[var(--text-primary)]">{host.name} · Connected</p>
-          {info && (
-            <p className={MUTED}>
-              Vault {info.vault} · Writer {info.version}
+          <p className="text-[13px] text-[var(--text-primary)]">
+            {host.name} · {infoError ? "Not connected" : info ? "Connected" : "Connecting…"}
+          </p>
+          {infoError ? (
+            <p role="alert" className="text-[13px]" data-test="server-done-error">
+              {infoError}
             </p>
+          ) : (
+            info && (
+              <>
+                <p className={MUTED}>
+                  Vault {info.vault} · Writer {info.version}
+                </p>
+                <p className={MUTED} data-test="server-done-agents">
+                  {agentSummary(info.agents)}
+                </p>
+                <p className={MUTED} data-test="server-done-gateway">
+                  {gatewaySummary(info.gateway)}
+                </p>
+              </>
+            )
           )}
           <div className="flex items-center justify-end gap-2">
             <button

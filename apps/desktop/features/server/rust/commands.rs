@@ -4,7 +4,7 @@
 //! install/update and login forwarding. All disk/process/network work runs on `commands::blocking`;
 //! nothing logs a token, credential or pin.
 
-use super::control::{self, HostInfo, LONG, SHORT};
+use super::control::{self, GatewayStatus, HostAgent, HostInfo, LONG, SHORT};
 use super::store::{self, HostRecord};
 use crate::commands::blocking;
 use crate::error::AppError;
@@ -56,6 +56,10 @@ pub struct HostCheck {
     pub host_name: Option<String>,
     pub vault: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub agents: Vec<HostAgent>,
+    #[serde(default)]
+    pub gateway: GatewayStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -262,6 +266,8 @@ pub async fn server_test_connection<R: Runtime>(
                     host_name: Some(info.host_name),
                     vault: Some(info.vault),
                     error: None,
+                    agents: info.agents,
+                    gateway: info.gateway,
                 })
             }
             Err(error) => {
@@ -280,6 +286,8 @@ pub async fn server_test_connection<R: Runtime>(
                     host_name: None,
                     vault: None,
                     error: Some(error),
+                    agents: Vec::new(),
+                    gateway: GatewayStatus::default(),
                 })
             }
         }
@@ -657,12 +665,73 @@ pub async fn server_forward_login<R: Runtime>(
 
 // ----- Docker target (the docker CLI through process_run, no Docker client crate) -----
 
+#[cfg(test)]
+pub(crate) static DOCKER_PROGRAM_OVERRIDE: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static DOCKER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn set_docker_program_for_tests(path: Option<PathBuf>) {
+    *DOCKER_PROGRAM_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = path;
+}
+
 fn docker_program() -> Result<PathBuf, AppError> {
+    #[cfg(test)]
+    if let Some(path) = DOCKER_PROGRAM_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(path);
+    }
     let found = crate::plugin_env::which("docker")
         .ok()
         .flatten()
         .ok_or_else(|| AppError::Refused("Docker not found".into()))?;
     Ok(found)
+}
+
+/// The default server image for a version string: the release ref with any leading `v` stripped
+/// (`v0.16.0-rc.1` -> `0.16.0-rc.1`), matching the tag the release image job pushes.
+pub fn server_image_for(version: &str) -> String {
+    let version = version.trim().trim_start_matches('v');
+    format!("ghcr.io/belphemur/writer-server:{version}")
+}
+
+/// The version of this build: `WRITER_BUILD_VERSION` set by the release workflow (the tag ref),
+/// else the Cargo package version (base `X.Y.Z`).
+fn build_version() -> &'static str {
+    option_env!("WRITER_BUILD_VERSION")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// A Docker context that runs on this machine (`None`/`default`/local). Any other context may be
+/// remote, so the host address cannot default to loopback.
+fn is_local_context(context: Option<&str>) -> bool {
+    context.is_none_or(|c| c.trim().is_empty() || c.trim() == "default")
+}
+
+/// The host address to pair with: an explicit address (validated) or the local loopback default
+/// for a local context; a remote context requires an explicit address.
+pub fn resolve_host_address(
+    context: Option<&str>,
+    address: Option<&str>,
+    port: u16,
+) -> Result<String, String> {
+    let trimmed = address.map(str::trim).filter(|a| !a.is_empty());
+    let resolved = match trimmed {
+        Some(a) => a.to_string(),
+        None if is_local_context(context) => format!("127.0.0.1:{port}"),
+        None => return Err("the host address is required for a remote Docker context".into()),
+    };
+    control::parse_addr(&resolved)?;
+    Ok(resolved)
 }
 
 fn docker_run(
@@ -801,20 +870,17 @@ pub async fn server_start_and_pair<R: Runtime>(
         } else {
             input.bind.trim().to_string()
         };
+        let context = input
+            .context
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let address = resolve_host_address(context.as_deref(), input.address.as_deref(), port)
+            .map_err(AppError::Refused)?;
         let image = input
             .image
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "ghcr.io/belphemur/writer-server:{}",
-                    env!("CARGO_PKG_VERSION")
-                )
-            });
-        let address = input
-            .address
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("127.0.0.1:{port}"));
-        let context = input.context.filter(|s| !s.trim().is_empty());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| server_image_for(build_version()));
         // image check / pull on Start
         let inspect = docker_run(
             context.as_deref(),
@@ -918,6 +984,27 @@ pub async fn server_start_and_pair<R: Runtime>(
     .await
 }
 
+pub(crate) fn stop_host_in(
+    data: &Path,
+    _secrets: &PluginSecrets,
+    id: &str,
+) -> Result<(), AppError> {
+    let host = store::find(data, id)
+        .map_err(io_err)?
+        .ok_or_else(|| AppError::NotFound("host".into()))?;
+    if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
+        let out = docker_run(
+            host.context.as_deref(),
+            &["stop".into(), container.to_string()],
+            Duration::from_secs(60),
+        )?;
+        if !out.ok() {
+            return Err(AppError::Refused("the server could not be stopped".into()));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn server_stop_host<R: Runtime>(
     id: String,
@@ -925,18 +1012,51 @@ pub async fn server_stop_host<R: Runtime>(
 ) -> Result<(), AppError> {
     blocking(move || {
         let data = app_data(&app)?;
-        let host = store::find(&data, &id)
-            .map_err(io_err)?
-            .ok_or_else(|| AppError::NotFound("host".into()))?;
-        let container = host.container.unwrap_or_else(|| "writer-server".into());
-        let _ = docker_run(
-            host.context.as_deref(),
-            &["stop".into(), container],
-            Duration::from_secs(60),
-        )?;
-        Ok(())
+        let secrets = secrets_of(&app)?;
+        stop_host_in(&data, &secrets, &id)
     })
     .await
+}
+
+pub(crate) fn remove_host_in(
+    data: &Path,
+    secrets: &PluginSecrets,
+    id: &str,
+    delete_volumes: bool,
+) -> Result<(), AppError> {
+    let host = store::find(data, id).map_err(io_err)?;
+    if let Some(host) = &host {
+        // Docker is touched only when this record carries the Docker metadata it names: a
+        // manually added host must never run `docker rm` against a default container name.
+        if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
+            let out = docker_run(
+                host.context.as_deref(),
+                &["rm".into(), "-f".into(), container.to_string()],
+                Duration::from_secs(60),
+            )?;
+            if !out.ok() {
+                return Err(AppError::Refused(
+                    "the server container could not be removed".into(),
+                ));
+            }
+        }
+        if delete_volumes {
+            if let Some(volume) = host.data_volume.as_deref().filter(|v| !v.trim().is_empty()) {
+                let out = docker_run(
+                    host.context.as_deref(),
+                    &["volume".into(), "rm".into(), volume.to_string()],
+                    Duration::from_secs(30),
+                )?;
+                if !out.ok() {
+                    return Err(AppError::Refused(
+                        "the server data volume could not be removed".into(),
+                    ));
+                }
+            }
+        }
+        store::remove_host_secret(secrets, &host.host_id).map_err(io_err)?;
+    }
+    store::remove(data, id).map_err(io_err)
 }
 
 #[tauri::command]
@@ -947,31 +1067,8 @@ pub async fn server_remove_host<R: Runtime>(
 ) -> Result<(), AppError> {
     blocking(move || {
         let data = app_data(&app)?;
-        let host = store::find(&data, &id).map_err(io_err)?;
-        if let Some(host) = &host {
-            let container = host
-                .container
-                .clone()
-                .unwrap_or_else(|| "writer-server".into());
-            let _ = docker_run(
-                host.context.as_deref(),
-                &["rm".into(), "-f".into(), container],
-                Duration::from_secs(60),
-            );
-            if delete_volumes {
-                let volume = host
-                    .data_volume
-                    .clone()
-                    .unwrap_or_else(|| "writer-data".into());
-                let _ = docker_run(
-                    host.context.as_deref(),
-                    &["volume".into(), "rm".into(), volume],
-                    Duration::from_secs(30),
-                );
-            }
-            let _ = store::remove_host_secret(&*secrets_of(&app)?, &host.host_id);
-        }
-        store::remove(&data, &id).map_err(io_err)
+        let secrets = secrets_of(&app)?;
+        remove_host_in(&data, &secrets, &id, delete_volumes)
     })
     .await
 }

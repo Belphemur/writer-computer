@@ -109,6 +109,8 @@ export type HostCheck = {
 	hostName?: string | null,
 	vault?: string | null,
 	error?: string | null,
+	agents?: HostAgent[],
+	gateway?: GatewayStatus,
 };
 
 /**  The host's `host.info` answer (the control reply shape). */

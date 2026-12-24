@@ -295,7 +295,15 @@ impl Rpc for HostInfoCmd {
     }
 }
 
-static HOST_INFO: Adapted<HostInfoCmd> = Adapted::new(HostInfoCmd, DEFAULT_DESCRIPTOR);
+static HOST_INFO: Adapted<HostInfoCmd> = Adapted::new(
+    HostInfoCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: crate::serve::agents::STATUS_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
 
 // ----- vault.info -----
 
@@ -719,8 +727,15 @@ impl Rpc for CredentialsPutCmd {
     }
 }
 
-static CREDENTIALS_PUT: Adapted<CredentialsPutCmd> =
-    Adapted::new(CredentialsPutCmd, DEFAULT_DESCRIPTOR);
+static CREDENTIALS_PUT: Adapted<CredentialsPutCmd> = Adapted::new(
+    CredentialsPutCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: crate::serve::agents::CREDENTIALS_PUT_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -834,7 +849,7 @@ static AGENTS_INSTALL: Adapted<AgentsInstallCmd> = Adapted::new(
     },
     CommandDescriptor {
         vault: VaultRule::Optional,
-        timeout: crate::serve::agents::INSTALL_TIMEOUT,
+        timeout: crate::serve::agents::INSTALL_CALL_TIMEOUT,
         feature: None,
         tools: &[],
     },
@@ -847,7 +862,7 @@ static AGENTS_UPDATE: Adapted<AgentsInstallCmd> = Adapted::new(
     },
     CommandDescriptor {
         vault: VaultRule::Optional,
-        timeout: crate::serve::agents::INSTALL_TIMEOUT,
+        timeout: crate::serve::agents::INSTALL_CALL_TIMEOUT,
         feature: None,
         tools: &[],
     },
