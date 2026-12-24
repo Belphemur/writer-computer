@@ -109,7 +109,7 @@ export function relativeVaultPath(fromDir: string, toFile: string): string {
 /** `![](destination)` with the characters a markdown destination cannot hold percent-encoded. */
 export function markdownImage(destination: string): string {
   const encoded = destination.replace(
-    /[\s()<>]/g,
+    /[\s\u0085()<>]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
   );
   return `![](${encoded})`;

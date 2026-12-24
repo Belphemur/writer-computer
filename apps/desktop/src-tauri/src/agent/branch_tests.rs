@@ -408,3 +408,36 @@ fn the_replay_of_a_branched_chat_keeps_every_turn_even_around_a_notes_heading() 
         assert!(s.text.contains(want), "{want} lost from {}", s.text);
     }
 }
+
+fn turn(role: chat_store::Role, text: &str) -> Turn {
+    Turn {
+        role,
+        id: "m1".into(),
+        at: 0,
+        reason: None,
+        text: text.into(),
+        context: None,
+        images: None,
+        steer: false,
+        unsent: false,
+        tools: None,
+        changes: None,
+        selections: Vec::new(),
+        summaries: Vec::new(),
+    }
+}
+
+#[test]
+fn note_whitespace_set_covers_prompt_and_handoff_text() {
+    let notes = Notes::default();
+    let feff_only = vec![turn(chat_store::Role::User, "\u{FEFF}")];
+    assert!(build_prompt("Title", &feff_only, &notes).is_none());
+    let mixed = vec![
+        turn(chat_store::Role::User, "Hello\u{FEFF}world"),
+        turn(chat_store::Role::Assistant, "Reply\u{FEFF}"),
+    ];
+    let p = build_prompt("Title", &mixed, &notes).unwrap();
+    assert!(p.contains("Assistant: Reply\n"), "{p}");
+    assert!(!p.contains("Reply\u{FEFF}"), "{p}");
+    assert_eq!(handoff_summary("Goal.\u{FEFF}", &notes), "Goal.");
+}

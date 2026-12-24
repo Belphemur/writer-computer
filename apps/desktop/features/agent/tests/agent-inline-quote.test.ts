@@ -170,8 +170,12 @@ describe("shared vectors with title.rs", () => {
     readFileSync(new URL("../../../shared/inline-quote-vectors.json", import.meta.url), "utf8"),
   ) as { cases: { name: string; text: string; stripped: string }[] };
   it("strip the same text as the Rust title code", () => {
-    for (const c of cases)
-      expect(stripQuotes(c.text).replace(/\s+/g, " ").trim(), c.name).toBe(c.stripped);
+    for (const c of cases) {
+      const norm = stripQuotes(c.text)
+        .replace(/[\s\u0085]+/g, " ")
+        .replace(/^[\s\u0085]+|[\s\u0085]+$/g, "");
+      expect(norm, c.name).toBe(c.stripped);
+    }
   });
 });
 

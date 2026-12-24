@@ -1269,7 +1269,10 @@ fn confine_chat_abs(root: &Path, abs: &Path) -> Result<PathBuf> {
 /// The chats folder for a project (vault-relative folder, confined and existing) or for the
 /// vault root. `root` must be canonical. The folder itself is not created here.
 pub fn chats_dir(root: &Path, project_path: Option<&str>) -> Result<PathBuf> {
-    match project_path.map(str::trim).filter(|p| !p.is_empty()) {
+    match project_path
+        .map(super::chat_fold::trim_note_ws)
+        .filter(|p| !p.is_empty())
+    {
         None => confine_chat(root, VAULT_CHATS_DIR),
         Some(p) => {
             if Path::new(p).is_absolute() {

@@ -20,7 +20,7 @@ export type Trigger = {
 };
 
 const OPENERS = new Set(["(", "[", "{", '"', "'", "`", "<"]);
-const isSpace = (c: string) => /\s/.test(c);
+const isSpace = (c: string) => /[\s\u0085]/.test(c);
 /** Markdown emphasis marks (`**@Plan.md**`, `~~@Plan.md~~`): an `@` right after a run of them that
  *  itself starts at a token boundary still starts a mention. */
 const MARKS = new Set(["*", "~"]);

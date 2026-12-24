@@ -2596,7 +2596,7 @@ fn encode_uri_component(segment: &str) -> String {
 fn markdown_image(destination: &str) -> String {
     let mut encoded = String::with_capacity(destination.len());
     for c in destination.chars() {
-        if c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>') {
+        if note_ws(c) || matches!(c, '(' | ')' | '<' | '>') {
             encoded.push_str(&format!("%{:02X}", c as u32));
         } else {
             encoded.push(c);

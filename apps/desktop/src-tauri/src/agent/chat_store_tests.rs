@@ -188,6 +188,20 @@ fn save_creates_in_the_project_and_loads_back() {
 }
 
 #[test]
+fn chats_dir_trims_the_shared_note_whitespace_set_from_the_project_path() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join("Projects/Demo/.chats")).unwrap();
+    assert_eq!(
+        chats_dir(&root, Some("\u{FEFF}Projects/Demo")).unwrap(),
+        chats_dir(&root, Some("Projects/Demo")).unwrap()
+    );
+    assert_eq!(
+        chats_dir(&root, Some("\u{0085}")).unwrap(),
+        chats_dir(&root, None).unwrap()
+    );
+}
+
+#[test]
 fn chats_without_a_project_live_under_dot_writer() {
     let (_d, root) = vault();
     let s = save(&root, ID, &note(ID, None, "Loose", 5), None).unwrap();

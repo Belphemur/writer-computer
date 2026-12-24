@@ -490,9 +490,11 @@ export function HistoryList({
     if (failure === null) {
       const kept = skipped > 0 ? `; ${skipped} kept (owned elsewhere)` : "";
       setNotice(`Moved ${moved} old chat${moved === 1 ? "" : "s"} to the Trash${kept}.`);
-      setCleaning(false);
     }
+    setCleaning(false);
     await reload();
+    // a successful reload clears the error; the failed move's message must stay visible
+    if (failure !== null) setError(failure);
   }
 
   return (

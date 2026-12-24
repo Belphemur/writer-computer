@@ -286,6 +286,31 @@ describe("HistoryList", () => {
     );
   });
 
+  it("resets the clean-up bar after a non-ownership failure", async () => {
+    chats = [
+      mk("old1", { updatedAt: NOW - 120 * DAY }),
+      mk("old2", { updatedAt: NOW - 120 * DAY }),
+    ];
+    client = {
+      ...client,
+      action: vi.fn(async (chatId: string, action: string) => {
+        calls.push(`${action}:${chatId}`);
+        if (chatId === "old2") throw new Error("disk full");
+        chats = chats.filter((c) => c.chatId !== chatId);
+        return null;
+      }),
+    } as unknown as ChatHistoryClient;
+    await mount({ keepDays: 90 });
+    const bar = () => container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+    await act(async () => button(bar(), "Clean up").click());
+    await act(async () => button(bar(), "Move 2 to Trash").click());
+    await flush();
+    expect(container.textContent).toContain("disk full");
+    expect(bar().textContent).toContain("Clean up");
+    expect(bar().textContent).not.toContain("Move 2 to Trash");
+    expect(container.textContent).not.toContain("Moved");
+  });
+
   it("reports every moved chat when a multi-chat clean-up succeeds", async () => {
     chats = [
       mk("old1", { updatedAt: NOW - 120 * DAY }),

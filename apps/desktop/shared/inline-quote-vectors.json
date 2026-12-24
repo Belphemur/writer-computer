@@ -140,6 +140,21 @@
       "name": "a quoted mention with trailing punctuation is not a mention token",
       "text": "> [from @\"a\",, lines 1-2]\n> x\nok",
       "stripped": "> [from @\"a\",, lines 1-2] > x ok"
+    },
+    {
+      "name": "a path split at a U+FEFF is not one mention token",
+      "text": "> [from @a\uFEFFb.md, lines 1-1]\n> x\nkept",
+      "stripped": "> [from @a b.md, lines 1-1] > x kept"
+    },
+    {
+      "name": "a path split at a U+0085 is not one mention token",
+      "text": "> [from @a\u0085b.md, lines 1-1]\n> x\nkept",
+      "stripped": "> [from @a b.md, lines 1-1] > x kept"
+    },
+    {
+      "name": "a quoted path keeps a U+FEFF inside the quote",
+      "text": "> [from @\"a\uFEFFb.md\", lines 1-1]\n> x\ncomment",
+      "stripped": "comment"
     }
   ]
 }

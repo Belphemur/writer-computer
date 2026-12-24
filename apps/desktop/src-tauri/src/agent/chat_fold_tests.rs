@@ -456,6 +456,9 @@ fn image_embed_lines_follow_the_ts_rule_for_every_breaker_and_spaces() {
         embed_line("notes/a(1).png [x]"),
         "![](notes/a%281%29.png%20%5Bx%5D)"
     );
+    // the shared note whitespace set (U+FEFF and U+0085) is percent-encoded like JS
+    assert_eq!(super::markdown_image("a\u{FEFF}b"), "![](a%FEFFb)");
+    assert_eq!(super::markdown_image("a\u{0085}b"), "![](a%85b)");
 }
 
 #[test]

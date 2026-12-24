@@ -126,7 +126,10 @@ pub fn reason(e: &BranchError) -> &'static str {
 /// The request: the capped transcript up to the branch point, Writer's list of the chat's notes,
 /// the instruction. `None` when no message has text.
 pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String> {
-    if !turns.iter().any(|t| !t.text.trim().is_empty()) {
+    if !turns
+        .iter()
+        .any(|t| !super::chat_fold::trim_note_ws(&t.text).is_empty())
+    {
         return None;
     }
     let transcript = chat_store::replay_of(turns, MAX_INPUT_TOKENS, "").text;
@@ -134,7 +137,7 @@ pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String
         "Conversation to summarize (\"{}\", {} messages):\n{}\n",
         title.replace('"', "'"),
         turns.len(),
-        transcript.trim_end()
+        super::chat_fold::trim_note_ws_end(&transcript)
     );
     if !notes.is_empty() {
         p.push_str("\nNotes of the conversation (Writer's own list; it is appended to your summary under \"## Notes\", so do not write that section. Where you name a note, cite it with exactly these [[links]] and invent no other links):\n");
@@ -147,7 +150,7 @@ pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String
 
 /// A reply that reads as a summary: long enough and cut to the cap.
 fn usable(text: &str) -> Option<String> {
-    let t = text.trim();
+    let t = super::chat_fold::trim_note_ws(text);
     if t.chars().count() < MIN_SUMMARY_CHARS {
         return None;
     }
@@ -159,7 +162,7 @@ fn usable(text: &str) -> Option<String> {
 /// line boundary so a heading or bullet is never cut in half).
 // used by phase 4 host handoff (the host handoff writer calls it; TODOS.md server mode)
 pub fn handoff_summary(text: &str, notes: &Notes) -> String {
-    let base = text.trim_end();
+    let base = super::chat_fold::trim_note_ws_end(text);
     let section = notes.section();
     let base_n = base.chars().count();
     let max = max_summary_chars();
@@ -189,7 +192,10 @@ fn candidates(
     chat_model: Option<&str>,
 ) -> Vec<Option<String>> {
     let mut all = asker.candidates(setting, chat_model);
-    if let Some(m) = chat_model.map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(m) = chat_model
+        .map(super::chat_fold::trim_note_ws)
+        .filter(|m| !m.is_empty())
+    {
         if let Some(i) = all.iter().position(|c| c.as_deref() == Some(m)) {
             let own = all.remove(i);
             all.insert(0, own);

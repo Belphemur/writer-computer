@@ -85,7 +85,7 @@ impl From<Role> for TitleRole {
 pub fn messages_from_note(markdown: &str) -> Vec<TitleMessage> {
     chat_store::turns_of(markdown)
         .into_iter()
-        .filter(|t| !t.text.trim().is_empty())
+        .filter(|t| !super::chat_fold::trim_note_ws(&t.text).is_empty())
         .map(|t| TitleMessage {
             role: t.role.into(),
             text: t.text,
@@ -302,7 +302,7 @@ pub fn title_chat(
 pub fn model_candidates(setting: Option<&str>, chat_model: Option<&str>) -> Vec<Option<String>> {
     let cheap = tier_model(CHEAP_TIER, setting);
     let chat = chat_model
-        .map(str::trim)
+        .map(super::chat_fold::trim_note_ws)
         .filter(|m| !m.is_empty())
         .map(str::to_string);
     let mut out = vec![cheap.clone()];
@@ -329,7 +329,7 @@ fn mention_token_path(token: &str) -> Option<String> {
         }
     }
     if rest.is_empty()
-        || rest.contains(char::is_whitespace)
+        || rest.contains(super::chat_fold::note_ws)
         || rest.contains('@')
         || rest.ends_with(|c| ".,;:!?)]}'\"`>*~".contains(c))
     {
@@ -396,12 +396,16 @@ pub(crate) fn without_quotes(text: &str) -> String {
 }
 
 fn snippet(text: &str) -> String {
-    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = text
+        .split(super::chat_fold::note_ws)
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if one.chars().count() <= MAX_SNIPPET_CHARS {
         return one;
     }
     let cut: String = one.chars().take(MAX_SNIPPET_CHARS).collect();
-    format!("{}…", cut.trim_end())
+    format!("{}…", super::chat_fold::trim_note_ws_end(&cut))
 }
 
 /// What the prompt holds beyond the start of the chat. `Default` is the automatic title.
@@ -661,7 +665,12 @@ mod tests {
             .join("../shared/inline-quote-vectors.json");
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm = |s: &str| {
+            s.split(super::super::chat_fold::note_ws)
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         for c in v["cases"].as_array().unwrap() {
             assert_eq!(
                 norm(&without_quotes(c["text"].as_str().unwrap())),
@@ -922,6 +931,19 @@ mod tests {
         assert!(!m[1].text.contains("writer:tools") && !m[1].text.contains("ls -la"));
         assert!(!m[0].text.contains("context:"));
         assert!(messages_from_note("no frontmatter, no sections").is_empty());
+    }
+
+    #[test]
+    fn note_whitespace_set_covers_title_inputs_and_snippets() {
+        assert_eq!(super::snippet("a\u{FEFF}b"), "a b");
+        assert_eq!(super::snippet("a\u{0085}b"), "a b");
+        let md = "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\n---\n\n\
+                  ## user · 2026-11-17 09:12\n\n\u{FEFF}\n\n\
+                  ## assistant · 2026-11-17 09:13\n\nreply\n";
+        let msgs = messages_from_note(md);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, TitleRole::Assistant);
+        assert_eq!(msgs[0].text, "reply");
     }
 
     #[test]
