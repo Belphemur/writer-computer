@@ -4,14 +4,18 @@
 //! `blocking`.
 
 use crate::agent::events::NewProjectRequest;
-use crate::agent::project::{self, MakeOptions, ProjectDetail, ProjectError, ProjectUpdate};
+use crate::agent::project::{
+    self, MakeOptions, ProjectDetail, ProjectError, ProjectUpdate, WriteReport, AGENTS_FILE,
+    PROJECT_FILE,
+};
 use crate::agent::project_context::{self, Manifest};
 use crate::commands::blocking;
 use crate::commands::index::window_index;
+use crate::commands::vault_edit::WindowCreates;
 use crate::error::AppError;
 use crate::state::AppState;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{Manager, Runtime};
 
 fn map_err(e: ProjectError) -> AppError {
@@ -30,6 +34,19 @@ fn root_of<R: Runtime>(
     let state = app.state::<AppState>().get_or_create(webview.label());
     let (root, _) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
     Ok(root)
+}
+
+/// The project of a report, the files made for it being the window's own new ones.
+fn made<R: Runtime>(window: &WindowCreates<R>, root: &Path, report: WriteReport) -> ProjectDetail {
+    let folder = root.join(&report.project.info.path);
+    let files = [
+        (report.created_project_md, PROJECT_FILE),
+        (report.created_agents_md, AGENTS_FILE),
+    ];
+    for (_, file) in files.into_iter().filter(|(created, _)| *created) {
+        window.made(&folder.join(file), None);
+    }
+    report.project
 }
 
 #[tauri::command]
@@ -71,9 +88,10 @@ pub async fn agent_create_project<R: Runtime>(
         inclusions,
         instructions,
     };
+    let window = WindowCreates::of(&app, webview.label());
     blocking(move || {
         project::create(&root, &request, project::now_ms())
-            .map(|r| r.project)
+            .map(|r| made(&window, &root, r))
             .map_err(map_err)
     })
     .await
@@ -90,6 +108,7 @@ pub async fn agent_make_project<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ProjectDetail, AppError> {
     let root = root_of(&app, &webview)?;
+    let window = WindowCreates::of(&app, webview.label());
     blocking(move || {
         let opts = MakeOptions {
             create_agents_md,
@@ -98,7 +117,7 @@ pub async fn agent_make_project<R: Runtime>(
             inclusions: inclusions.unwrap_or_default(),
         };
         project::make_with(&root, &path, &opts, project::now_ms())
-            .map(|r| r.project)
+            .map(|r| made(&window, &root, r))
             .map_err(map_err)
     })
     .await
@@ -236,4 +255,30 @@ pub async fn agent_project_manifest<R: Runtime>(
         Ok(ManifestPreview { manifest, text })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::async_runtime::block_on;
+
+    #[test]
+    fn the_files_of_a_new_project_are_the_windows_own_writes() {
+        let f = crate::commands::vault_edit::tests::fixture();
+        let app = || f.app.handle().clone();
+        let text = String::new;
+        let name = "Demo".to_string();
+        let new = agent_create_project(name, None, text(), vec![], text(), f.webview(), app());
+        block_on(new).unwrap();
+        f.own_and_told(&["Projects/Demo/project.md", "Projects/Demo/AGENTS.md"]);
+        let make = || {
+            let folder = "Notes".to_string();
+            agent_make_project(folder, false, None, None, None, f.webview(), app())
+        };
+        block_on(make()).unwrap();
+        f.own_and_told(&["Notes/project.md"]);
+        // a project already: nothing is made
+        block_on(make()).unwrap();
+        f.own_and_told(&[]);
+    }
 }

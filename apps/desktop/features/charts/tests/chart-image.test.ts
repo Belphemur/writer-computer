@@ -223,14 +223,7 @@ describe("the legend of an image", () => {
 });
 
 describe("New chart", () => {
-  const refreshed: string[] = [];
-  beforeEach(() => {
-    refreshed.length = 0;
-    useWorkspaceStore.setState({
-      root: "/v",
-      refreshDirectory: async (dir: string) => void refreshed.push(dir),
-    } as never);
-  });
+  beforeEach(() => useWorkspaceStore.setState({ root: "/v" } as never));
 
   /** "New Chart" in the sidebar's menu of `folder`. */
   const inFolder = async (folder: string) => {
@@ -239,11 +232,10 @@ describe("New chart", () => {
     await vi.waitFor(() => expect(env.opened).toHaveLength(1));
   };
 
-  it("asks Rust for a chart in the folder, lists it and opens it", async () => {
+  it("asks Rust for a chart in the folder and opens it", async () => {
     env.answer = "Notes/Chart 2.chart";
     await inFolder("/v/Notes");
     expect(env.calls).toEqual([["plugin:charts|chart_new", { folder: "Notes/" }]]);
-    expect(refreshed).toEqual(["/v/Notes"]);
     expect(env.opened).toEqual(["/v/Notes/Chart 2.chart"]);
   });
 

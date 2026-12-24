@@ -1,6 +1,7 @@
 // The "New …" commands of the features whose files have a tab of their own (a drawing, a chart): next
 // to the open note (palette) or in the folder that was right-clicked (sidebar), opened in its tab.
-// Rust picks the name and writes the file, never over another (`vault_edit::create_new_file`).
+// Rust picks the name, writes the file, never over another, and has the sidebar list it
+// (`vault_edit::create_new_file`: `fs:directory-changed`).
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { openPath } from "@/lib/link-activation";
@@ -17,7 +18,7 @@ export function newFileFolder(): string | null {
 }
 
 /** Makes a new file in `folder` (absolute) with the feature's command `create`, which takes a folder
- *  and answers a path (both vault-relative), lists it in the sidebar and opens it. `noun` is what the
+ *  and answers a path (both vault-relative), and opens it. `noun` is what the
  *  user is told could not be created, or, when the file is there, opened. */
 export async function createNewFile(
   folder: string,
@@ -40,7 +41,6 @@ export async function createNewFile(
     return failed("created");
   }
   try {
-    await useWorkspaceStore.getState().refreshDirectory(folder);
     await openPath(path, "current");
   } catch {
     failed("opened");

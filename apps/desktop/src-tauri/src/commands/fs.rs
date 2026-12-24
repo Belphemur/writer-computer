@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, Runtime};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DirEntry {
@@ -48,6 +48,7 @@ pub struct WriteResult {
 }
 
 use super::blocking;
+use super::vault_edit::WindowCreates;
 
 /// The note's display-title override: a non-empty top-level frontmatter `title:` read from the
 /// first few KB. `None` means the note shows its file name; a heading is never a title.
@@ -425,9 +426,9 @@ pub async fn read_directory(
 /// roots (workspace root, or the one standalone file). Every command that
 /// takes a raw path from the webview goes through this, so script running in
 /// the webview — including plugin code — cannot reach other files.
-fn authorized_state(
-    app: &tauri::AppHandle,
-    webview: &tauri::Webview,
+fn authorized_state<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    webview: &tauri::Webview<R>,
     paths: &[&str],
 ) -> Result<Arc<WorkspaceState>, AppError> {
     let state = app.state::<AppState>().get_or_create(webview.label());
@@ -830,10 +831,10 @@ fn create_file_with(root: Option<&Path>, path: &str, text: &str) -> Result<FileC
 }
 
 #[tauri::command]
-pub async fn create_file(
+pub async fn create_file<R: Runtime>(
     path: String,
-    webview: tauri::Webview,
-    app: tauri::AppHandle,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
 ) -> Result<FileContent, AppError> {
     let state = authorized_state(&app, &webview, &[&path])?;
     let root = state
@@ -841,7 +842,13 @@ pub async fn create_file(
         .read()
         .as_deref()
         .and_then(|r| r.canonicalize().ok());
-    blocking(move || create_file_in(root.as_deref(), &path)).await
+    let window = WindowCreates::of(&app, webview.label());
+    blocking(move || {
+        let made = create_file_in(root.as_deref(), &path)?;
+        window.made(Path::new(&made.path), None);
+        Ok(made)
+    })
+    .await
 }
 
 /// `content` in a new file beside `source`: `note copy.md`, or the first of `note copy 2.md`,
@@ -868,11 +875,11 @@ fn duplicate_file_in(
 /// "Duplicate": `content` (what the user sees of the file at `path`, saved or not) as a new file
 /// beside it, never over another. Answers the new file's path.
 #[tauri::command]
-pub async fn duplicate_file(
+pub async fn duplicate_file<R: Runtime>(
     path: String,
     content: String,
-    webview: tauri::Webview,
-    app: tauri::AppHandle,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
 ) -> Result<String, AppError> {
     // the folder too: the copy goes there, and a single-file window reaches only its own file
     let folder = Path::new(&path)
@@ -885,12 +892,10 @@ pub async fn duplicate_file(
         .read()
         .as_deref()
         .and_then(|r| r.canonicalize().ok());
+    let window = WindowCreates::of(&app, webview.label());
     blocking(move || {
         let made = duplicate_file_in(root.as_deref(), Path::new(&path), &content)?;
-        // the name is known only once the file is there; the watcher waits longer than this
-        let at = Path::new(&made.path);
-        crate::watcher::record_write(&state, at);
-        state.update_index_modified_at(at, made.modified_at);
+        window.made(Path::new(&made.path), None);
         Ok(made.path)
     })
     .await
@@ -1055,16 +1060,23 @@ fn create_sidebar_entry_for_snapshot(
 }
 
 #[tauri::command]
-pub async fn create_sidebar_entry(
+pub async fn create_sidebar_entry<R: Runtime>(
     parent_path: String,
     kind: SidebarEntryKind,
-    webview: tauri::Webview,
-    app: tauri::AppHandle,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
 ) -> Result<DirEntry, AppError> {
     let state = app.state::<AppState>().get_or_create(webview.label());
     let (root, epoch) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
+    let window = WindowCreates::of(&app, webview.label());
     blocking(move || {
-        create_sidebar_entry_for_snapshot(&state, Path::new(&parent_path), &root, epoch, kind)
+        let parent = Path::new(&parent_path);
+        let entry = create_sidebar_entry_for_snapshot(&state, parent, &root, epoch, kind)?;
+        // the watcher tells of a new folder
+        if !entry.is_dir {
+            window.made(Path::new(&entry.path), None);
+        }
+        Ok(entry)
     })
     .await
 }

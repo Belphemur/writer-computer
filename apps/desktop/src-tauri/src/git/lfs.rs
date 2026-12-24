@@ -324,7 +324,8 @@ pub fn create_note(
     target: &Path,
     p: &Pointer,
 ) -> io::Result<bool> {
-    crate::vault_ops::exempting(root, rel, note_text(rel, common, p).as_deref(), || {
+    let text = note_text(rel, common, p);
+    crate::vault_ops::exempting_create(root, rel, target, text.as_deref(), || {
         place_object(common, target, p, |tmp| {
             crate::vault_ops::commit_new(tmp, target)
         })?
@@ -612,6 +613,9 @@ mod tests {
             crate::index::exempt::testing::recorded(&db),
             vec!["big.md".to_string()]
         );
+        // a create that finds its name taken leaves the entry of the write that took it
+        assert!(!create_note(&root, "big.md", &root, &root.join("big.md"), &p).unwrap());
+        assert_eq!(crate::index::exempt::testing::recorded(&db).len(), 1);
         // not a note: no entry
         std::fs::write(root.join("big.bin"), b"0123456789").unwrap();
         let q = store_file(&root, &root.join("big.bin")).unwrap();

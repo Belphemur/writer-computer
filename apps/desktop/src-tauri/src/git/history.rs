@@ -430,6 +430,10 @@ pub fn restore(repo: &Repo, root: &Path, path: &str, rev: &str, device: &str) ->
     }
     let put = |rel: &str, replace: bool| -> Result<Option<Confined>> {
         let failed = |e: vault_ops::VaultOpError| Error::Git(e.to_string());
+        // before the confinement, which refuses a name held by a link that leads out of the vault
+        if !replace && vault_ops::taken(&root.join(rel)) {
+            return Ok(None);
+        }
         let at = vault_ops::confine(root, rel).map_err(failed)?;
         let written = match &pointer {
             Some(p) => {

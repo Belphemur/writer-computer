@@ -1681,6 +1681,56 @@ fn a_restore_never_replaces_a_file_another_program_makes_meanwhile() {
     assert!(!root.join("nowhere.md").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_restore_goes_past_a_name_held_by_a_link_out_of_the_vault() {
+    let dir = history_vault();
+    let root = &dir.path().canonicalize().unwrap();
+    let gone = deleted_note(root, "Idea.md", "the idea\n");
+    write(root, "Idea.md", "something else\n");
+    let outside = tempfile::tempdir().unwrap();
+    let theirs = outside.path().join("theirs.md");
+    std::fs::write(&theirs, "theirs").unwrap();
+    std::os::unix::fs::symlink(&theirs, root.join("Idea (restored).md")).unwrap();
+    let repo = Repo::open(root).unwrap().unwrap();
+    let done = history::restore(&repo, root, "Idea.md", &gone, "Studio").unwrap();
+    assert_eq!(done.path, "Idea (restored 2).md");
+    assert_eq!(std::fs::read_to_string(theirs).unwrap(), "theirs");
+}
+
+#[test]
+fn restoring_twice_beside_a_taken_path_keeps_the_exemption_of_both() {
+    let dir = vault();
+    let root = &dir.path().canonicalize().unwrap();
+    write(root, ".writer/config", "workspace.note-timestamps = true\n");
+    crate::note_stamp::forget_switch(root);
+    let data = tempfile::tempdir().unwrap();
+    let db = crate::index::exempt::testing::recording_db(data.path());
+    let restored = ["Plan (restored).md", "Plan (restored 2).md"];
+    for name in restored {
+        let gone = deleted_note(root, "Plan.md", "the plan\n");
+        write(root, "Plan.md", "something else\n");
+        let repo = Repo::open(root).unwrap().unwrap();
+        let done = history::restore(&repo, root, "Plan.md", &gone, "Studio").unwrap();
+        assert_eq!(done.path, name);
+    }
+    let mut recorded = crate::index::exempt::testing::recorded(&db);
+    crate::index::exempt::use_test_db(None);
+    recorded.sort_by_key(|name| name.len());
+    assert_eq!(recorded, restored);
+}
+
+/// Saves the note `rel`, deletes it, and answers the deletion's version.
+fn deleted_note(root: &Path, rel: &str, text: &str) -> String {
+    write(root, rel, text);
+    save(root, &[add(rel)]);
+    std::fs::remove_file(root.join(rel)).unwrap();
+    save(root, &[del(rel)]);
+    let repo = Repo::open(root).unwrap().unwrap();
+    let versions = history::versions(&repo, rel, 5).unwrap();
+    versions[0].version.id.clone()
+}
+
 fn agent_turn(repo: &Repo, chat: &str, turn: &str, title: &str) -> String {
     let changes = repo.changes().unwrap();
     let models = vec!["claude-opus-5-5".to_string()];

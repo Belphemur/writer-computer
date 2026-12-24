@@ -282,6 +282,8 @@ Git: gix for everything but push and LFS, and Clone from Git ([ADR gix](docs/dec
 - [ ] Telemetry review follow-ups: promote `track(&str)` to an `Event` enum with a unit test that parses the event table out of `docs/telemetry.md`; factor the enable and once-per-session state machine off the `OnceLock` static so `apply_settings` and the consent-time `app_opened` path get unit coverage; a keyed e2e build so `telemetry-consent.spec.js` runs in CI.
 - [ ] Low (review of charts phase 4, 2026-12-23): `chart:preview` and `excalidraw:preview` print a path in the OS temp folder. Return the image itself to a chat, as an MCP image block (`cli/mcp.rs` already supports them), in line with the reasoning of the [ADR on chat temp storage](docs/decisions/2026-12-18-give-the-agent-its-chats-temp-storage-through-writers-own-tools-never-as-a-path.md): tools, never a path.
 - [ ] Low (review of charts phase 4, 2026-12-23): the 64 MB cap of an image from the window (`ipc/render.rs` `MAX_IMAGE_CHARS`) is checked only after Tauri has parsed the whole answer. Bound it before (in the window, or as raw bytes).
+- [ ] Obsidian host creates (`Vault.create`, `createBinary`, `createFileForView`, `copyFile` with EXCL) check and then replace: add a create-only operation to `VaultIo` over `vault_ops::create_bytes`.
+- [ ] Moves (`relocate`, sidebar rename and move, chat rename, `skills_store` move) look and then rename: one rename that never replaces (`renamex_np` / `renameat2`), inside `relocate`'s staging and rollback.
 
 ## Backlog
 

@@ -468,6 +468,11 @@ pub fn write_bytes_if_unchanged(
         .map_err(from_app)
 }
 
+/// Does anything hold the name `at`? A link counts wherever it leads, also to nothing.
+pub fn taken(at: &Path) -> bool {
+    std::fs::symlink_metadata(at).is_ok()
+}
+
 /// Creates a file that must not exist from bytes in memory (its folder is made when missing); a note
 /// goes through [`create_note`], which ends here. A temporary file is linked to `abs`, which fails
 /// when anything is there, so the file appears whole and one another program made meanwhile is never
@@ -482,7 +487,7 @@ pub fn create_bytes(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
 pub fn create_bytes_in_place(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
     // the usual refusal costs no temporary file (a name that is numbered until one is free); the
     // link below decides
-    if std::fs::symlink_metadata(abs).is_ok() {
+    if taken(abs) {
         return Ok(false);
     }
     let tmp = temp_beside(abs)?;
@@ -493,7 +498,7 @@ pub fn create_bytes_in_place(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpEr
 /// [`create_bytes_in_place`] with the content of the file `from`, copied as a stream: a large file is
 /// never held in memory.
 pub fn create_copy_in_place(abs: &Path, from: &Path) -> Result<bool, VaultOpError> {
-    if std::fs::symlink_metadata(abs).is_ok() {
+    if taken(abs) {
         return Ok(false);
     }
     let tmp = temp_beside(abs)?;
@@ -525,7 +530,9 @@ fn write_new(path: &Path, from: &mut dyn std::io::Read) -> std::io::Result<()> {
 }
 
 /// Commits the complete temporary file `tmp` as the new file `abs`, never over anything (`false`
-/// when something is there), and removes `tmp` whatever happened. The one commit of every create.
+/// when something is there), and removes `tmp` whatever happened. The one commit of every create here and of a
+/// restored large file (`git::lfs`); attachments and the memory import, which copy a file from
+/// outside, keep their own exclusive create.
 pub(crate) fn commit_new(tmp: &Path, abs: &Path) -> std::io::Result<bool> {
     use std::io::ErrorKind;
     #[cfg(test)]
@@ -566,7 +573,8 @@ impl Numbering {
 }
 
 /// Offers `create` the names of a new entry of `base` in order (`numbering`) until one is made
-/// (`Some`). `None` is a name that was taken: only the create itself can tell, never a look before.
+/// (`Some`). `None` is a name that was taken: the create itself tells (a rename, which would replace,
+/// can only look right before). Any other failure is an error, or this never ends.
 pub fn first_free<T, E>(
     base: &str,
     numbering: Numbering,
@@ -597,6 +605,10 @@ pub fn create_numbered(
             "" => format!("{name}{suffix}"),
             folder => format!("{folder}/{name}{suffix}"),
         };
+        // before the confinement, which refuses a name held by a link that leads out of the vault
+        if taken(&root.join(&rel)) {
+            return Ok(None);
+        }
         let abs = confine(root, &rel)?.abs;
         Ok(create_bytes_in_place(&abs, bytes)?.then_some(Confined { abs, rel }))
     })
@@ -993,7 +1005,7 @@ pub fn create_bytes_mechanical(
     abs: &Path,
     bytes: &[u8],
 ) -> Result<bool, VaultOpError> {
-    exempting(root, rel, std::str::from_utf8(bytes).ok(), || {
+    exempting_create(root, rel, abs, std::str::from_utf8(bytes).ok(), || {
         create_bytes(abs, bytes)
     })
 }
@@ -1007,6 +1019,33 @@ pub(crate) fn exempting<E>(
     write: impl FnOnce() -> Result<bool, E>,
 ) -> Result<bool, E> {
     let _held = hold_note_writes(root);
+    exempting_held(root, rel, text, write)
+}
+
+/// [`exempting`] for a `create` of the file `abs`, which must not exist: `false` when something is
+/// there, told before anything is recorded. The file there can be another mechanical write's with
+/// the same text, whose exemption is the same entry and must stay.
+pub(crate) fn exempting_create<E>(
+    root: &Path,
+    rel: &str,
+    abs: &Path,
+    text: Option<&str>,
+    create: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    let _held = hold_note_writes(root);
+    if taken(abs) {
+        return Ok(false);
+    }
+    exempting_held(root, rel, text, create)
+}
+
+/// [`exempting`] for a caller that holds the note-write lock.
+fn exempting_held<E>(
+    root: &Path,
+    rel: &str,
+    text: Option<&str>,
+    write: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
     if let Some(text) = text {
         exempt_note(root, rel, text);
     }
@@ -1496,6 +1535,16 @@ mod tests {
         assert_eq!(made.rel, "Notes/Sketch 3.pic");
         let kept = ["Sketch 2.pic", "Notes/Sketch 2.pic", "Notes/Sketch 3.pic"].map(read);
         assert_eq!(kept, ["mine", "theirs", "new"]);
+        #[cfg(unix)]
+        {
+            // a link that leads out of the vault holds its name
+            let outside = tempfile::tempdir().unwrap();
+            let theirs = outside.path().join("theirs");
+            std::fs::write(&theirs, "theirs").unwrap();
+            std::os::unix::fs::symlink(&theirs, root.join("Sketch 4.pic")).unwrap();
+            assert_eq!(new("").unwrap().rel, "Sketch 5.pic");
+            assert_eq!(std::fs::read(theirs).unwrap(), b"theirs");
+        }
         for gone in ["Nowhere", "../out", ".obsidian"] {
             assert!(new(gone).is_err(), "{gone}");
         }

@@ -1138,19 +1138,6 @@ pub fn archive_destination(root: &Path, rel: &str, archive_folder: &str) -> Res<
     archive_plan(&c.rel, archive_folder)
 }
 
-/// `name`, else `name 2`, `name 3`, ... : the first that does not exist in `parent` (a dangling
-/// symlink counts as taken).
-fn free_name(parent: &Path, name: &str) -> String {
-    let taken = |n: &str| parent.join(n).symlink_metadata().is_ok();
-    if !taken(name) {
-        return name.to_string();
-    }
-    (2..)
-        .map(|i| format!("{name} {i}"))
-        .find(|n| !taken(n))
-        .expect("an unbounded range always yields a free name")
-}
-
 /// `Projects/X` -> (`Projects`, `X`); a top-level folder has the empty parent.
 fn split_folder(rel: &str) -> (String, String) {
     match rel.rsplit_once('/') {
@@ -1187,17 +1174,21 @@ fn move_project(
     let moved = std::fs::create_dir_all(&parent_abs)
         .map_err(ProjectError::from)
         .and_then(|()| {
-            let name = free_name(&parent_abs, name);
-            let to = parent_abs.join(&name);
-            crate::relocate::move_path(
-                root,
-                index,
-                crate::relocate::MoveScope::Strict,
-                &from.abs.to_string_lossy(),
-                &to.to_string_lossy(),
-            )
-            .map(|_| name)
-            .map_err(ProjectError::from)
+            // the first of `name`, `name 2`, `name 3`… that nothing holds
+            vault_ops::first_free(name, vault_ops::Numbering::FromTwo, |name| {
+                let to = parent_abs.join(name);
+                if vault_ops::taken(&to) {
+                    return Ok(None);
+                }
+                crate::relocate::move_path(
+                    root,
+                    index,
+                    crate::relocate::MoveScope::Strict,
+                    &from.abs.to_string_lossy(),
+                    &to.to_string_lossy(),
+                )?;
+                Ok(Some(name.to_string()))
+            })
         });
     match moved {
         Ok(name) if dest_parent.is_empty() => Ok(name),

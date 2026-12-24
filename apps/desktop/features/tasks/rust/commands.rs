@@ -8,7 +8,7 @@
 
 use crate::commands::blocking;
 use crate::commands::index::window_index;
-use crate::commands::vault_edit::{edit_vault_file, op_err};
+use crate::commands::vault_edit::{create_vault_file, edit_vault_file};
 use crate::error::AppError;
 use crate::state::WorkspaceState;
 use crate::tasks::block::{self, Unmapped};
@@ -289,14 +289,10 @@ pub async fn tasks_convert_block<R: Runtime>(
             embed: None,
         });
     };
+    // indexed, so the embed `![[...]]` resolves at once
     let (_, index) = window_index(&app, &webview)?;
-    let rel = blocking(move || {
-        let made = create_base(index.root(), &path, &base).map_err(op_err)?;
-        // the embed `![[...]]` resolves at once; a failed refresh is the watcher's to repair
-        let _ = index.index_paths_blocking(vec![made.abs]);
-        Ok(made.rel)
-    })
-    .await?;
+    let create = move |root: &Path| create_base(root, &path, &base);
+    let rel = create_vault_file(&webview, &app, Some(index), create).await?;
     let file = rel.rsplit('/').next().unwrap_or(&rel);
     let embed = format!("![[{file}]]");
     Ok(Converted {

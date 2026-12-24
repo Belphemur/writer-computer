@@ -30,6 +30,19 @@ pub struct IndexRegistry {
     enum_sync: Mutex<std::collections::HashSet<String>>,
 }
 
+/// Makes `index` the one of the window `label` for the vault it has open, so a test's command never
+/// opens one in the real app data folder.
+#[cfg(test)]
+pub(crate) fn use_test_index<R: Runtime>(app: &tauri::AppHandle<R>, label: &str, index: Index) {
+    app.manage(IndexRegistry::default());
+    let state = app.state::<AppState>().get_or_create(label);
+    let (root, epoch) = state.workspace_snapshot().unwrap();
+    let index = Arc::new(index);
+    let entry = Entry { root, epoch, index };
+    let registry = app.state::<IndexRegistry>();
+    registry.entries.lock().insert(label.to_string(), entry);
+}
+
 /// How long index changes settle before enum lists are brought up to date (a burst of saves is
 /// one pass).
 const ENUM_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);

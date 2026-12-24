@@ -21,22 +21,17 @@ vi.mock("@/components/editor-area/editor-notice-store", () => ({
 import { createNewFile } from "@/lib/new-file";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 
-const refreshed: string[] = [];
 beforeEach(() => {
-  refreshed.length = env.opened.length = env.notices.length = 0;
+  env.opened.length = env.notices.length = 0;
   env.openFails = false;
-  useWorkspaceStore.setState({
-    root: "/v",
-    refreshDirectory: async (dir: string) => void refreshed.push(dir),
-  } as never);
+  useWorkspaceStore.setState({ root: "/v" } as never);
 });
 
-it("asks for a vault-relative folder, lists the file and opens it", async () => {
+it("asks for a vault-relative folder and opens the file", async () => {
   const create = vi.fn(async (folder: string) => `${folder}Thing 2.x`);
   await createNewFile("/v/Notes", "thing", create);
   await createNewFile("/v", "thing", create);
   expect(create.mock.calls).toEqual([["Notes/"], [""]]);
-  expect(refreshed).toEqual(["/v/Notes", "/v"]);
   expect(env.opened).toEqual(["/v/Notes/Thing 2.x", "/v/Thing 2.x"]);
   expect(env.notices).toEqual([]);
 });
@@ -47,7 +42,7 @@ it("a file that could not be made is told, and nothing opens", async () => {
   await createNewFile("/elsewhere", "thing", create);
   expect(create).toHaveBeenCalledTimes(1);
   expect(env.notices).toEqual(Array(2).fill("The thing could not be created"));
-  expect([refreshed, env.opened]).toEqual([[], []]);
+  expect(env.opened).toEqual([]);
 });
 
 it("a file that was made and did not open is not said to be missing", async () => {

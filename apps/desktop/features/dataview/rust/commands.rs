@@ -6,6 +6,7 @@
 
 use crate::commands::blocking;
 use crate::commands::index::{ensure_ready, window_index};
+use crate::commands::vault_edit::create_vault_file;
 use crate::dql;
 use crate::error::AppError;
 use crate::vault_ops::{self, Confined, VaultOpError};
@@ -98,8 +99,9 @@ pub async fn dql_convert<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<String, AppError> {
-    blocking(move || {
-        let (_, index) = window_index(&app, &webview)?;
+    let (handle, window) = (app.clone(), webview.clone());
+    let (index, base) = blocking(move || {
+        let (_, index) = window_index(&handle, &window)?;
         ensure_ready(&index)?;
         let lowered = dql::lower(&text).map_err(|e| AppError::Refused(e.to_string()))?;
         let base = lowered.base_text().map_err(|u| {
@@ -108,26 +110,18 @@ pub async fn dql_convert<R: Runtime>(
                 u[0].clause, u[0].reason
             ))
         })?;
-        let made = create_base(index.root(), &note_path, &base).map_err(op_err)?;
-        // the embed `![[...]]` resolves at once; a failed refresh is the watcher's to repair
-        let _ = index.index_paths_blocking(vec![made.abs]);
-        Ok(made.rel)
+        Ok((index, base))
     })
-    .await
+    .await?;
+    // indexed, so the embed `![[...]]` resolves at once
+    let create = move |root: &Path| create_base(root, &note_path, &base);
+    create_vault_file(&webview, &app, Some(index), create).await
 }
 
 /// The converted query as a new file beside its note, never over another.
 fn create_base(root: &Path, note_path: &str, base: &str) -> Result<Confined, VaultOpError> {
     let note = vault_ops::confine_markdown(root, note_path)?;
     vault_ops::create_beside(root, &note, "Dataview query", ".base", base.as_bytes())
-}
-
-fn op_err(e: VaultOpError) -> AppError {
-    match e {
-        VaultOpError::NotFound(m) => AppError::NotFound(m),
-        VaultOpError::Invalid(m) => AppError::InvalidPath(m),
-        other => AppError::Io(other.to_string()),
-    }
 }
 
 #[cfg(test)]
