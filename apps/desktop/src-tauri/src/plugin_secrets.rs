@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 pub const FEATURE_PREFIX: &str = "features.";
 pub(crate) const DOC_ACCOUNT: &str = "secrets:v2";
 const DOC_VERSION: u32 = 2;
-const MAX_SECRET_BYTES: usize = 2048;
+pub(crate) const MAX_SECRET_BYTES: usize = 2048;
 const MAX_SECRETS: usize = 256;
 #[cfg(windows)]
 const MAX_DOC_BYTES: usize = 1280;

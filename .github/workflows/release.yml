@@ -205,12 +205,45 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Build and push the version-pinned image
+      - name: Build the version-pinned image
         # Only the version tag (the ref suffix verbatim: v0.9.0-rc.1 -> 0.9.0-rc.1, v0.9.0 ->
         # 0.9.0); never `latest` here, because a tag push has not been published yet.
         run: |
           version="${GITHUB_REF_NAME#v}"
           image="ghcr.io/belphemur/writer-server"
           docker build -t "${image}:${version}" -f packaging/docker/Dockerfile packaging/docker
+      - name: Verify the image's runtime libraries and writer serve health
+        # The apt list in the Dockerfile is checked against the binary's real ldd output, and
+        # the image must start `writer serve` and pass its health check before it is pushed.
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/belphemur/writer-server"
+          missing=$(docker run --rm --entrypoint ldd "${image}:${version}" /usr/local/bin/writer-desktop | grep 'not found' || true)
+          if [ -n "$missing" ]; then
+            echo "::error::the server image is missing runtime libraries: $missing"
+            exit 1
+          fi
+          docker run -d --name writer-image-check --hostname writer-server -p 127.0.0.1::8443 "${image}:${version}"
+          cleanup() { docker rm -f writer-image-check >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          healthy=0
+          for _ in $(seq 1 60); do
+            if docker exec --user writer-host:writer-agent writer-image-check \
+                writer serve health --data-dir /data/writer >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$healthy" != 1 ]; then
+            echo "::error::writer serve did not become healthy in the built image"
+            docker logs writer-image-check || true
+            exit 1
+          fi
+          echo "Image runtime libraries and writer serve health verified"
+      - name: Push the version-pinned image
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/belphemur/writer-server"
           docker push "${image}:${version}"
           echo "Pushed ${image}:${version}" | tee -a "$GITHUB_STEP_SUMMARY"

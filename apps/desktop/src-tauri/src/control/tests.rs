@@ -846,7 +846,16 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(agents[0]["backend"], "claude");
         assert_eq!(agents[1]["backend"], "opencode");
         assert!(agents[1]["minVersion"].is_string());
-        assert!(agents.iter().all(|a| a.get("version").is_some()));
+        for a in agents {
+            if a["installed"].as_bool() == Some(true) {
+                assert!(a["version"].is_string(), "{a}");
+            } else {
+                assert!(
+                    a.get("version").is_none(),
+                    "version omitted when not installed: {a}"
+                );
+            }
+        }
         assert_eq!(info["gateway"]["state"], "off");
         assert_eq!(info["pairedDevices"], 1);
 
@@ -1761,7 +1770,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                 .unwrap(),
         );
         assert_eq!(status, serde_json::json!({"configured": false}));
-        let token_sentinel = "sentinel-claude-oauth-Zq93";
+        let token_sentinel = "sk-ant-sentinel-claude-oauth-Zq93";
         client
             .call(
                 "credentials.put",
@@ -2601,5 +2610,114 @@ fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
             );
             server.abort();
         }
+    });
+}
+
+/// `host.info` reports the detected versions for fixture binaries in the host bin dir (not a
+/// vacuous field check: missing binaries omit `version`).
+#[test]
+fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
+    use std::os::unix::fs::PermissionsExt;
+    rt().block_on(async {
+        let setup = setup().await;
+        let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir);
+        std::fs::create_dir_all(&identity.bin_dir).unwrap();
+        let claude = identity.bin_dir.join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.325 (Claude Code)'; exit 0; fi\necho '{\"loggedIn\":false,\"authMethod\":\"none\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opencode = identity.bin_dir.join("opencode");
+        std::fs::write(&opencode, "#!/bin/sh\necho '2.6.4'\n").unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reply = dispatch_endpoint(
+            commands::find("host.info").unwrap(),
+            &setup.host,
+            "desk-42",
+            empty_args(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let info = to_json(reply);
+        let agents = info["agents"].as_array().unwrap();
+        let claude = agents.iter().find(|a| a["backend"] == "claude").unwrap();
+        assert_eq!(claude["installed"], true);
+        assert_eq!(claude["version"], "2.1.325");
+        let opencode = agents.iter().find(|a| a["backend"] == "opencode").unwrap();
+        assert_eq!(opencode["installed"], true);
+        assert_eq!(opencode["version"], "2.6.4");
+        setup.shutdown().await;
+    });
+}
+
+/// Malformed credential values are rejected before storing; valid ones reach `credentials.status`.
+#[test]
+fn credentials_put_validates_values_before_storing() {
+    use crate::ipc::Host as IpcHost;
+    rt().block_on(async {
+        let setup = setup().await;
+        let put = |backend: &str, kind: &str, value: &str| {
+            let args = map_args(vec![
+                ("backend", rmpv::Value::String(backend.into())),
+                ("kind", rmpv::Value::String(kind.into())),
+                ("value", rmpv::Value::String(value.into())),
+            ]);
+            dispatch_endpoint(
+                commands::find("credentials.put").unwrap(),
+                &setup.host,
+                "desk-42",
+                args,
+                Duration::from_secs(5),
+            )
+        };
+        let invalid = [
+            ("opencode", "auth-export", "not json"),
+            ("opencode", "auth-export", "[]"),
+            ("opencode", "auth-export", "\"x\""),
+            ("claude", "oauth-token", "stray output line"),
+            ("claude", "oauth-token", "sk-ant-"),
+            ("claude", "oauth-token", "sk-ant-has space"),
+        ];
+        for (backend, kind, value) in invalid {
+            let err = put(backend, kind, value).await.unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgs,
+                "{backend}/{kind}/{value:?}"
+            );
+        }
+        let secrets = IpcHost::secrets(setup.host.as_ref()).unwrap();
+        assert!(secrets
+            .feature_get(commands::CREDENTIAL_OPENCODE_KEY)
+            .unwrap()
+            .is_none());
+        assert!(secrets
+            .feature_get(commands::CREDENTIAL_CLAUDE_KEY)
+            .unwrap()
+            .is_none());
+        put("opencode", "auth-export", "{\"providers\":{}}")
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets
+                .feature_get(commands::CREDENTIAL_OPENCODE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("{\"providers\":{}}")
+        );
+        put("claude", "oauth-token", "sk-ant-oat01-abc")
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets
+                .feature_get(commands::CREDENTIAL_CLAUDE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("sk-ant-oat01-abc")
+        );
+        setup.shutdown().await;
     });
 }

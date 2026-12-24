@@ -1,7 +1,8 @@
 //! `<app data>/servers.json` and the keychain-backed host tokens (`SPECs/server-mode-spec.md`
 //! §4.1, §5.2, §7): metadata only in the file (0600, atomic), tokens and certificate pins in the
 //! OS keychain under the declared secret `features.server.host-tokens` as a JSON map
-//! `hostId -> { token, pin }` (bounded 16 hosts). Nothing here logs a token or pin.
+//! `hostId -> { token, pin }` (at most 10 hosts, and the whole value fits the keychain's 2048-byte
+//! per-secret cap). Nothing here logs a token or pin.
 
 use crate::plugin_secrets::PluginSecrets;
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ pub const HOST_TOKENS_KEY: &str = "features.server.host-tokens";
 /// The declared keychain secrets holding Writer's forwarded login copies.
 pub const CLAUDE_TOKEN_KEY: &str = "features.server.claude-token";
 pub const OPENCODE_AUTH_KEY: &str = "features.server.opencode-auth";
-pub const MAX_HOSTS: usize = 16;
+pub const MAX_HOSTS: usize = 10;
 
 /// One configured host record (metadata only, never the device token or the pin).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
@@ -118,22 +119,36 @@ pub fn find(data_dir: &Path, id: &str) -> Result<Option<HostRecord>, String> {
     Ok(load(data_dir)?.into_iter().find(|h| h.id == id))
 }
 
-/// The stored `{ token, pin }` map. A missing secret or a malformed document is an empty map
-/// (tokens are stored only by a successful pairing).
-pub fn load_secrets(secrets: &PluginSecrets) -> HostSecrets {
-    secrets
+/// The stored `{ token, pin }` map. A missing secret is an empty map; a malformed document is an
+/// explicit error (never silently replaced by an empty map on the next write).
+pub fn load_secrets(secrets: &PluginSecrets) -> Result<HostSecrets, String> {
+    let Some(raw) = secrets
         .feature_get(HOST_TOKENS_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<HostSecrets>(&raw).ok())
-        .unwrap_or_default()
+        .map_err(|_| "the stored host tokens could not be read".to_string())?
+    else {
+        return Ok(HostSecrets::new());
+    };
+    serde_json::from_str::<HostSecrets>(&raw)
+        .map_err(|_| "the stored host tokens are unreadable".to_string())
 }
 
 pub fn host_secret(secrets: &PluginSecrets, host_id: &str) -> Result<HostSecret, String> {
-    load_secrets(secrets)
+    load_secrets(secrets)?
         .get(host_id)
         .cloned()
         .ok_or_else(|| "this host has no stored device token".to_string())
+}
+
+fn encode_secrets(map: &HostSecrets) -> Result<String, String> {
+    let raw = serde_json::to_string(map)
+        .map_err(|_| "the host token could not be encoded".to_string())?;
+    if raw.len() > crate::plugin_secrets::MAX_SECRET_BYTES {
+        return Err(format!(
+            "the host tokens would exceed the keychain's {} byte secret limit; remove a host first",
+            crate::plugin_secrets::MAX_SECRET_BYTES
+        ));
+    }
+    Ok(raw)
 }
 
 pub fn store_host_secret(
@@ -142,7 +157,7 @@ pub fn store_host_secret(
     token: &str,
     pin: &str,
 ) -> Result<(), String> {
-    let mut map = load_secrets(secrets);
+    let mut map = load_secrets(secrets)?;
     if !map.contains_key(host_id) && map.len() >= MAX_HOSTS {
         return Err(format!("at most {MAX_HOSTS} host tokens are kept"));
     }
@@ -153,15 +168,14 @@ pub fn store_host_secret(
             pin: pin.to_string(),
         },
     );
-    let raw = serde_json::to_string(&map)
-        .map_err(|_| "the host token could not be encoded".to_string())?;
+    let raw = encode_secrets(&map)?;
     secrets
         .feature_set(HOST_TOKENS_KEY, &raw)
         .map_err(|_| "the host token could not be stored in the keychain".to_string())
 }
 
 pub fn remove_host_secret(secrets: &PluginSecrets, host_id: &str) -> Result<(), String> {
-    let mut map = load_secrets(secrets);
+    let mut map = load_secrets(secrets)?;
     if map.remove(host_id).is_none() {
         return Ok(());
     }
@@ -170,8 +184,7 @@ pub fn remove_host_secret(secrets: &PluginSecrets, host_id: &str) -> Result<(), 
             .feature_delete(HOST_TOKENS_KEY)
             .map_err(|_| "the host token could not be removed from the keychain".to_string())
     } else {
-        let raw = serde_json::to_string(&map)
-            .map_err(|_| "the host token could not be encoded".to_string())?;
+        let raw = encode_secrets(&map)?;
         secrets
             .feature_set(HOST_TOKENS_KEY, &raw)
             .map_err(|_| "the host token could not be stored in the keychain".to_string())
@@ -231,5 +244,42 @@ mod tests {
         assert!(raw.contains("host-1"));
         remove_host_secret(&secrets, "host-1").unwrap();
         assert!(secrets.feature_get(HOST_TOKENS_KEY).unwrap().is_none());
+    }
+    #[test]
+    fn real_sized_host_tokens_fit_ten_hosts_and_malformed_is_an_error() {
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        for i in 0..10u32 {
+            let host_id = format!("{i:032x}");
+            store_host_secret(&secrets, &host_id, &"a".repeat(64), &"b".repeat(64))
+                .unwrap_or_else(|e| panic!("host {i}: {e}"));
+        }
+        let err = store_host_secret(&secrets, &"f".repeat(32), &"a".repeat(64), &"b".repeat(64))
+            .unwrap_err();
+        assert!(err.contains("at most 10 host tokens"), "{err}");
+        // a value beyond the per-secret byte cap is refused before touching the store
+        let small = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        for i in 0..4u32 {
+            store_host_secret(
+                &small,
+                &format!("{i:032x}"),
+                &"a".repeat(256),
+                &"b".repeat(128),
+            )
+            .unwrap();
+        }
+        let err = store_host_secret(&small, &"f".repeat(32), &"a".repeat(256), &"b".repeat(128))
+            .unwrap_err();
+        assert!(err.contains("2048"), "{err}");
+        assert_eq!(load_secrets(&small).unwrap().len(), 4);
+        // a malformed stored map is an explicit error, never read as empty and overwritten
+        let broken = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        broken.feature_set(HOST_TOKENS_KEY, "{not json").unwrap();
+        assert!(load_secrets(&broken).is_err());
+        assert!(host_secret(&broken, "h1").is_err());
+        assert!(store_host_secret(&broken, "h1", "tok", "pin").is_err());
+        assert_eq!(
+            broken.feature_get(HOST_TOKENS_KEY).unwrap().as_deref(),
+            Some("{not json")
+        );
     }
 }

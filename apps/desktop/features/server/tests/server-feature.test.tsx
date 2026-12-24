@@ -188,6 +188,7 @@ describe("server feature", () => {
     act(() => install.click());
     await flush();
     expect(ipc.agentsInstall).toHaveBeenCalledWith("h1", "claude", false);
+    expect(container.textContent).not.toContain("Matrix gateway comes with the gateway setup.");
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
     );

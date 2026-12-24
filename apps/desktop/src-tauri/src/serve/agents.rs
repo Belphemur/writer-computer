@@ -91,6 +91,31 @@ fn program_for(backend: &str) -> Option<&'static Program> {
     }
 }
 
+/// Validate a forwarded credential value for its kind before storing or forwarding it: a Claude
+/// OAuth token must have the `sk-ant-…` shape and an OpenCode auth export must be a JSON object.
+pub fn validate_credential(kind: &str, value: &str) -> Result<(), String> {
+    match kind {
+        "oauth-token" => {
+            let token = value.trim();
+            if !token.starts_with("sk-ant-")
+                || token.len() <= "sk-ant-".len()
+                || token.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("the Claude token is not in the sk-ant-… format".into());
+            }
+        }
+        "auth-export" => {
+            let parsed: serde_json::Value = serde_json::from_str(value)
+                .map_err(|_| "the OpenCode auth export is not valid JSON".to_string())?;
+            if !parsed.is_object() {
+                return Err("the OpenCode auth export must be a JSON object".into());
+            }
+        }
+        _ => return Err("unknown credential".into()),
+    }
+    Ok(())
+}
+
 /// Find a backend program with the host's directories (`/data/agents/bin` + home).
 pub fn find_program(identity: &SpawnIdentity, backend: &str) -> Option<PathBuf> {
     let program = program_for(backend)?;
@@ -121,6 +146,7 @@ pub fn detect_one(
 pub struct HostAgentStatus {
     pub backend: String,
     pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub min_version: Option<String>,
     pub ok: Option<bool>,
@@ -215,10 +241,10 @@ pub fn install_command(
             // official install script, fetched with curl and run by bash; the install target is
             // the host-visible /data/agents/bin (never the 0700 agent HOME)
             Ok(HostCommand {
-                program: PathBuf::from("sh"),
+                program: PathBuf::from("bash"),
                 args: vec![
                     "-c".into(),
-                    "curl -fsSL https://claude.ai/install.sh | bash".into(),
+                    "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash".into(),
                 ],
                 stdin: None,
                 env: vec![(
@@ -241,10 +267,10 @@ pub fn install_command(
             }
             // official install script, output target /data/agents/bin
             Ok(HostCommand {
-                program: PathBuf::from("sh"),
+                program: PathBuf::from("bash"),
                 args: vec![
                     "-c".into(),
-                    "curl -fsSL https://opencode.ai/install | bash".into(),
+                    "set -o pipefail; curl -fsSL https://opencode.ai/install | bash".into(),
                 ],
                 stdin: None,
                 env: vec![(
@@ -530,6 +556,42 @@ printf 'exit 0\n'
             "sentinel-installer-token",
             "the post-install probe still receives the injected token"
         );
+    }
+
+    #[test]
+    fn credential_values_are_validated_for_their_kind() {
+        assert!(validate_credential("oauth-token", "sk-ant-oat01-abc123").is_ok());
+        for bad in [
+            "",
+            "token",
+            "sk-ant-",
+            "sk-ant-has space",
+            "Bearer sk-ant-x",
+        ] {
+            assert!(validate_credential("oauth-token", bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_credential("auth-export", "{\"providers\":{}}").is_ok());
+        for bad in ["", "not json", "[]", "\"string\"", "null", "42"] {
+            assert!(validate_credential("auth-export", bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_credential("other", "x").is_err());
+    }
+
+    #[test]
+    fn installer_failing_download_is_reported() {
+        for (backend, target_env) in [
+            ("claude", "CLAUDE_INSTALL_DIR"),
+            ("opencode", "OPENCODE_INSTALL_DIR"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
+            let fake_curl = id.bin_dir.join("curl");
+            std::fs::write(&fake_curl, "#!/bin/sh\nexit 22\n").unwrap();
+            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = install_or_update(&id, None, backend, false).unwrap_err();
+            assert_eq!(err, "the installer failed", "{backend} ({target_env})");
+            assert_eq!(find_program(&id, backend), None, "{backend}");
+        }
     }
 
     #[test]

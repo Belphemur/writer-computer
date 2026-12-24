@@ -425,8 +425,7 @@ export function ServerSetupDialog({
               </div>
             );
           })}
-          <div className="flex items-center justify-between gap-2">
-            <span className={MUTED}>{"Matrix gateway comes with the gateway setup."}</span>
+          <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               className={BUTTON}

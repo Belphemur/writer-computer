@@ -255,3 +255,246 @@ fn remove_without_docker_metadata_never_invokes_docker() {
     assert!(store::load(data.path()).unwrap().is_empty());
     assert!(store::host_secret(&secrets, "h-host-2").is_err());
 }
+
+#[test]
+fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
+    let run = commands::docker_run_args(
+        "writer-server",
+        "writer-data",
+        "/srv/vault",
+        "127.0.0.1",
+        8443,
+        "img:1",
+    );
+    for expected in [
+        "run",
+        "-d",
+        "--name",
+        "writer-server",
+        "--restart",
+        "unless-stopped",
+        "--hostname",
+        "writer-server",
+        "-p",
+        "127.0.0.1:8443:8443",
+        "-v",
+        "writer-data:/data",
+        "-v",
+        "/srv/vault:/data/vault",
+        "img:1",
+    ] {
+        assert!(
+            run.iter().any(|a| a == expected),
+            "{expected} missing in {run:?}"
+        );
+    }
+    assert_eq!(
+        commands::docker_pair_args("writer-server"),
+        [
+            "exec",
+            "--user",
+            "writer-host:writer-agent",
+            "writer-server",
+            "writer",
+            "serve",
+            "pair",
+            "--data-dir",
+            "/data/writer"
+        ]
+    );
+    assert_eq!(
+        commands::docker_health_args("writer-server"),
+        [
+            "exec",
+            "--user",
+            "writer-host:writer-agent",
+            "writer-server",
+            "writer",
+            "serve",
+            "health",
+            "--data-dir",
+            "/data/writer"
+        ]
+    );
+    assert_eq!(commands::docker_stop_args("c1"), ["stop", "c1"]);
+    assert_eq!(commands::docker_remove_args("c1"), ["rm", "-f", "c1"]);
+    assert_eq!(
+        commands::docker_volume_rm_args("v1"),
+        ["volume", "rm", "v1"]
+    );
+}
+
+#[test]
+fn pair_output_and_login_parsing_reject_stray_text() {
+    assert_eq!(
+        commands::parse_pair_output("abc def ghi\n").unwrap(),
+        ("abc".into(), "def".into(), "ghi".into())
+    );
+    assert!(commands::parse_pair_output("").is_err());
+    assert!(commands::parse_pair_output("abc def").is_err());
+    assert_eq!(
+        commands::claude_token_from_stdout(
+            "Open browser...\nYour token: sk-ant-oat01-abc123, keep it safe\n"
+        ),
+        Some("sk-ant-oat01-abc123".into())
+    );
+    assert_eq!(
+        commands::claude_token_from_stdout("error: please log in first\n"),
+        None
+    );
+    assert!(crate::serve::agents::validate_credential("auth-export", "{\"providers\":{}}").is_ok());
+    assert!(crate::serve::agents::validate_credential("auth-export", "[]").is_err());
+}
+
+#[test]
+fn server_commands_reject_invalid_host_and_docker_arguments() {
+    let app = app();
+    let invalid_host = |host: serde_json::Value| {
+        call(
+            &app,
+            "server_host_add",
+            json!({"host": host, "token": "tok", "pin": "pin"}),
+        )
+    };
+    assert!(invalid_host(json!({"id": "", "name": "S", "address": "127.0.0.1:8443", "hostId": "h1", "deviceId": "d1"})).is_err());
+    assert!(invalid_host(json!({"id": "h-1", "name": "", "address": "127.0.0.1:8443", "hostId": "h1", "deviceId": "d1"})).is_err());
+    assert!(invalid_host(json!({"id": "h-1", "name": "S", "address": "not an address", "hostId": "h1", "deviceId": "d1"})).is_err());
+    assert!(invalid_host(json!({"id": "h-1", "name": "S", "address": "127.0.0.1:8443", "hostId": "-bad", "deviceId": "d1"})).is_err());
+    assert!(call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {"id": "h-1", "name": "S", "address": "127.0.0.1:8443", "hostId": "h1", "deviceId": "d1"},
+            "token": "t".repeat(300),
+            "pin": "p"
+        })
+    )
+    .is_err());
+    // unknown patch fields are refused, invalid values too
+    assert!(call(
+        &app,
+        "server_host_update",
+        json!({"id": "host-1", "patch": {"name": "X", "bogus": 1}})
+    )
+    .is_err());
+    assert!(call(
+        &app,
+        "server_host_update",
+        json!({"id": "host-1", "patch": {"address": "not an address"}})
+    )
+    .is_err());
+    // a leading-dash container is refused before any docker call
+    assert!(call(
+        &app,
+        "server_container_logs",
+        json!({"container": "-x", "context": null, "lines": 10})
+    )
+    .is_err());
+    // Start validates every Docker argument before touching docker
+    let valid = |patch: serde_json::Value| {
+        let mut input = json!({
+            "name": "Studio",
+            "context": null,
+            "vaultPath": null,
+            "vaultVolume": "writer-vault",
+            "dataVolume": "writer-data",
+            "port": 8443,
+            "bind": "127.0.0.1",
+            "address": "127.0.0.1:8443",
+            "image": "test:1"
+        });
+        for (k, v) in patch.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        call(&app, "server_start_and_pair", json!({"input": input}))
+    };
+    assert!(valid(json!({"port": 0})).is_err());
+    assert!(valid(json!({"bind": "not-an-ip"})).is_err());
+    assert!(valid(json!({"image": "-bad"})).is_err());
+    assert!(valid(json!({"context": "-ctx"})).is_err());
+    assert!(valid(json!({"vaultPath": "relative/path"})).is_err());
+    assert!(valid(json!({"dataVolume": "-bad"})).is_err());
+    assert!(valid(json!({"address": "bad address"})).is_err());
+    assert!(valid(json!({"context": "ssh://builder", "address": null})).is_err());
+}
+
+#[test]
+fn start_and_pair_waits_for_health_and_cleans_up_a_failed_pair() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let counter = dir.path().join("health.count");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "run" ]; then exit 0; fi
+if [ "$1" = "inspect" ]; then echo true; exit 0; fi
+case "$*" in
+  *"serve health"*)
+    n=$(cat '{counter}' 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > '{counter}'
+    if [ "$n" -lt 3 ]; then exit 1; fi
+    exit 0;;
+  *"serve pair"*)
+    echo "0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef PAIRCODE12345678"
+    exit 0;;
+esac
+if [ "$1 $2" = "rm -f" ]; then exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            counter = counter.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let app = app();
+    let err = call(
+        &app,
+        "server_start_and_pair",
+        json!({
+            "input": {
+                "name": "Studio",
+                "context": null,
+                "vaultPath": null,
+                "vaultVolume": "writer-vault",
+                "dataVolume": "writer-data",
+                "port": 18443,
+                "bind": "127.0.0.1",
+                "address": "127.0.0.1:9",
+                "image": "test:1"
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(!err.is_empty());
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let health_calls = logged
+        .lines()
+        .filter(|l| l.contains("exec --user writer-host:writer-agent writer-server writer serve health --data-dir /data/writer"))
+        .count();
+    assert!(health_calls >= 3, "health was polled until ready: {logged}");
+    assert!(
+        logged.contains("exec --user writer-host:writer-agent writer-server writer serve pair --data-dir /data/writer"),
+        "{logged}"
+    );
+    assert!(
+        logged.contains("rm -f writer-server"),
+        "container cleaned up: {logged}"
+    );
+    let listed = call(&app, "server_hosts_list", json!({})).unwrap();
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["hostId"] == "0123456789abcdef0123456789abcdef"),
+        "no host record on failed pairing"
+    );
+}

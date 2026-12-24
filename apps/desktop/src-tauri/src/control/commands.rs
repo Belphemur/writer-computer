@@ -701,6 +701,11 @@ impl Rpc for CredentialsPutCmd {
             let Some(key) = credential_key(&args.backend, &args.kind) else {
                 return Err(IpcError::invalid_args("unknown credential"));
             };
+            if let Err(e) =
+                crate::serve::agents::validate_credential(&args.kind, args.value.expose())
+            {
+                return Err(IpcError::invalid_args(e));
+            }
             let data_dir = call_data_dir(&ctx)?;
             let host = ctx.host.clone();
             let value = args.value;

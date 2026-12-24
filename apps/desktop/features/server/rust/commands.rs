@@ -38,8 +38,124 @@ fn io_err(e: String) -> AppError {
     AppError::Io(e)
 }
 
+fn text_field(value: &str, max: usize, what: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > max || trimmed.chars().any(char::is_control) {
+        return Err(format!("{what} is empty or too long"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_key_field(value: &str, what: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("{what} is invalid"));
+    }
+    Ok(())
+}
+
+fn validate_container_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    let mut chars = trimmed.chars();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err("the container name is invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_volume_name(name: &str) -> Result<(), String> {
+    validate_container_name(name).map_err(|_| "the volume name is invalid".into())
+}
+
+fn validate_context(context: &str) -> Result<(), String> {
+    let trimmed = context.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("the Docker context is invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_image(image: &str) -> Result<(), String> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("the image name is invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_host_record(record: &HostRecord) -> Result<(), String> {
+    validate_key_field(&record.id, "host id")?;
+    validate_key_field(&record.host_id, "host identity")?;
+    validate_key_field(&record.device_id, "device id")?;
+    text_field(&record.name, 128, "host name")?;
+    control::parse_addr(&record.address).map_err(|_| "the host address is invalid".to_string())?;
+    if let Some(version) = &record.version {
+        text_field(version, 64, "version")?;
+    }
+    if let Some(last_seen) = record.last_seen {
+        if !last_seen.is_finite() || last_seen < 0.0 {
+            return Err("last seen is invalid".into());
+        }
+    }
+    if let Some(context) = &record.context {
+        validate_context(context)?;
+    }
+    if let Some(container) = &record.container {
+        validate_container_name(container)?;
+    }
+    if let Some(volume) = &record.data_volume {
+        validate_volume_name(volume)?;
+    }
+    Ok(())
+}
+
+fn validate_host_patch(id: &str, patch: &HostPatch) -> Result<(), String> {
+    validate_key_field(id, "host id")?;
+    if let Some(name) = &patch.name {
+        text_field(name, 128, "host name")?;
+    }
+    if let Some(address) = &patch.address {
+        control::parse_addr(address).map_err(|_| "the host address is invalid".to_string())?;
+    }
+    if let Some(version) = &patch.version {
+        text_field(version, 64, "version")?;
+    }
+    if let Some(last_seen) = patch.last_seen {
+        if !last_seen.is_finite() || last_seen < 0.0 {
+            return Err("last seen is invalid".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_secret_text(value: &str, max: usize, what: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > max || trimmed.chars().any(char::is_control) {
+        return Err(format!("the {what} is invalid"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostPatch {
     pub name: Option<String>,
     pub address: Option<String>,
@@ -164,11 +280,37 @@ pub async fn server_host_add<R: Runtime>(
 ) -> Result<HostRecord, AppError> {
     blocking(move || {
         let data = app_data(&app)?;
-        if let (Some(token), Some(pin)) = (token.as_deref(), pin.as_deref()) {
-            store::store_host_secret(&*secrets_of(&app)?, &host.host_id, token, pin)
-                .map_err(io_err)?;
+        validate_host_record(&host).map_err(AppError::Refused)?;
+        let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let pin = pin.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        let (token, pin) = match (token, pin) {
+            (Some(token), Some(pin)) => {
+                validate_secret_text(token, 256, "token").map_err(AppError::Refused)?;
+                validate_secret_text(pin, 128, "pin").map_err(AppError::Refused)?;
+                (Some(token), Some(pin))
+            }
+            (None, None) => (None, None),
+            _ => {
+                return Err(AppError::Refused(
+                    "the token and pin must be given together".into(),
+                ))
+            }
+        };
+        let existed = store::find(&data, &host.id).map_err(io_err)?.is_some();
+        // upsert (and its host-count check) runs before the keychain write; a failed secret
+        // store rolls back a newly added record so no orphan stays behind
+        let record = store::upsert(&data, host).map_err(io_err)?;
+        if let (Some(token), Some(pin)) = (token, pin) {
+            if let Err(e) =
+                store::store_host_secret(&*secrets_of(&app)?, &record.host_id, token, pin)
+            {
+                if !existed {
+                    let _ = store::remove(&data, &record.id);
+                }
+                return Err(io_err(e));
+            }
         }
-        store::upsert(&data, host).map_err(io_err)
+        Ok(record)
     })
     .await
 }
@@ -180,6 +322,7 @@ pub async fn server_host_update<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<HostRecord, AppError> {
     blocking(move || {
+        validate_host_patch(&id, &patch).map_err(AppError::Refused)?;
         let data = app_data(&app)?;
         let mut hosts = store::load(&data).map_err(io_err)?;
         let host = hosts
@@ -187,10 +330,10 @@ pub async fn server_host_update<R: Runtime>(
             .find(|h| h.id == id)
             .ok_or_else(|| AppError::NotFound("host".into()))?;
         if let Some(name) = patch.name {
-            host.name = name;
+            host.name = name.trim().to_string();
         }
         if let Some(address) = patch.address {
-            host.address = address;
+            host.address = address.trim().to_string();
         }
         if let Some(version) = patch.version {
             host.version = Some(version);
@@ -362,8 +505,24 @@ pub async fn server_pair<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<HostRecord, AppError> {
     blocking(move || {
-        pair_and_store(&app, name, address, pin, host_id, code, None, None, None)
-            .map_err(AppError::Refused)
+        let name = text_field(&name, 128, "host name").map_err(AppError::Refused)?;
+        control::parse_addr(&address)
+            .map_err(|_| AppError::Refused("the host address is invalid".into()))?;
+        validate_secret_text(&pin, 128, "pin").map_err(AppError::Refused)?;
+        validate_key_field(&host_id, "host identity").map_err(AppError::Refused)?;
+        validate_secret_text(&code, 64, "pairing code").map_err(AppError::Refused)?;
+        pair_and_store(
+            &app,
+            name,
+            address.trim().to_string(),
+            pin.trim().to_string(),
+            host_id,
+            code,
+            None,
+            None,
+            None,
+        )
+        .map_err(AppError::Refused)
     })
     .await
 }
@@ -399,6 +558,15 @@ pub async fn server_container_logs(
     lines: Option<u32>,
 ) -> Result<String, AppError> {
     blocking(move || {
+        validate_container_name(&container).map_err(AppError::Refused)?;
+        if let Some(ctx) = context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            validate_context(ctx).map_err(AppError::Refused)?;
+        }
+        if let Some(n) = lines {
+            if n == 0 || n > 10_000 {
+                return Err(AppError::Refused("the log line count is invalid".into()));
+            }
+        }
         let mut args: Vec<String> = vec!["logs".into()];
         if let Some(n) = lines {
             args.push("--tail".into());
@@ -522,6 +690,14 @@ pub async fn server_credentials_status<R: Runtime>(
     .await
 }
 
+fn credential_secret_key(backend: &str) -> Option<(&'static str, &'static str)> {
+    match backend {
+        "claude" => Some((store::CLAUDE_TOKEN_KEY, "oauth-token")),
+        "opencode" => Some((store::OPENCODE_AUTH_KEY, "auth-export")),
+        _ => None,
+    }
+}
+
 fn put_credential<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
@@ -530,6 +706,13 @@ fn put_credential<R: Runtime>(
     value: &str,
     secret_key: &str,
 ) -> Result<(), String> {
+    let Some((_, expected_kind)) = credential_secret_key(backend) else {
+        return Err("unknown backend".into());
+    };
+    if kind != expected_kind {
+        return Err("unknown credential".into());
+    }
+    crate::serve::agents::validate_credential(kind, value)?;
     let (host, token, pin, device_id, device_name) =
         stored_connection(app, id).map_err(|e| e.to_string())?;
     let _: serde_json::Value = control::call(
@@ -560,10 +743,8 @@ pub async fn server_credentials_put<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        let secret_key = match backend.as_str() {
-            "claude" => store::CLAUDE_TOKEN_KEY,
-            "opencode" => store::OPENCODE_AUTH_KEY,
-            _ => return Err(AppError::Refused("unknown backend".into())),
+        let Some((secret_key, _)) = credential_secret_key(&backend) else {
+            return Err(AppError::Refused("unknown backend".into()));
         };
         put_credential(&app, &id, &backend, &kind, &value, secret_key).map_err(AppError::Refused)
     })
@@ -602,19 +783,17 @@ fn capture_program(program: &Path, args: &[&str], timeout: Duration) -> Result<S
     Ok(out.output.stdout)
 }
 
-fn claude_token_from_stdout(stdout: &str) -> Option<String> {
+pub(crate) fn claude_token_from_stdout(stdout: &str) -> Option<String> {
     for line in stdout.lines() {
         let line = line.trim();
         if let Some(word) = line.split_whitespace().find(|w| w.starts_with("sk-ant-")) {
-            return Some(word.trim_end_matches(',').to_string());
+            let token = word.trim_end_matches([',', ';', '.']);
+            if crate::serve::agents::validate_credential("oauth-token", token).is_ok() {
+                return Some(token.to_string());
+            }
         }
     }
-    stdout
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(str::to_string)
+    None
 }
 
 /// Run the desktop's local login/export CLI and forward its output to the host's credential
@@ -649,13 +828,10 @@ pub async fn server_forward_login<R: Runtime>(
         let stdout = capture_program(&program, &args, timeout).map_err(AppError::Refused)?;
         let value = if backend == "claude" {
             claude_token_from_stdout(&stdout)
-                .filter(|t| !t.is_empty())
-                .ok_or_else(|| AppError::Refused("no login token was produced".into()))?
+                .ok_or_else(|| AppError::Refused("no sk-ant- login token was produced".into()))?
         } else {
             let json = stdout.trim().to_string();
-            serde_json::from_str::<serde_json::Value>(&json).map_err(|_| {
-                AppError::Refused("opencode auth export did not return JSON".into())
-            })?;
+            crate::serve::agents::validate_credential(kind, &json).map_err(AppError::Refused)?;
             json
         };
         put_credential(&app, &id, &backend, kind, &value, secret_key).map_err(AppError::Refused)
@@ -677,6 +853,81 @@ pub(crate) fn set_docker_program_for_tests(path: Option<PathBuf>) {
     *DOCKER_PROGRAM_OVERRIDE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// The `docker run` argv for one server container: named `writer-server`, restart unless stopped,
+/// pinned hostname, the published control port, the data volume and the vault bind.
+pub(crate) fn docker_run_args(
+    container: &str,
+    data_volume: &str,
+    vault_source: &str,
+    bind: &str,
+    port: u16,
+    image: &str,
+) -> Vec<String> {
+    let published = if bind.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{bind}]:{port}:8443")
+    } else {
+        format!("{bind}:{port}:8443")
+    };
+    [
+        "run",
+        "-d",
+        "--name",
+        container,
+        "--restart",
+        "unless-stopped",
+        "--hostname",
+        "writer-server",
+        "-p",
+        &published,
+        "-v",
+        &format!("{data_volume}:/data"),
+        "-v",
+        &format!("{vault_source}:/data/vault"),
+        image,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// A `docker exec` argv naming `--user writer-host:writer-agent` (a bare exec would run as root).
+pub(crate) fn docker_exec_args(container: &str, command: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "exec".to_string(),
+        "--user".to_string(),
+        "writer-host:writer-agent".to_string(),
+        container.to_string(),
+    ];
+    args.extend(command.iter().map(|s| s.to_string()));
+    args
+}
+
+pub(crate) fn docker_pair_args(container: &str) -> Vec<String> {
+    docker_exec_args(
+        container,
+        &["writer", "serve", "pair", "--data-dir", "/data/writer"],
+    )
+}
+
+pub(crate) fn docker_health_args(container: &str) -> Vec<String> {
+    docker_exec_args(
+        container,
+        &["writer", "serve", "health", "--data-dir", "/data/writer"],
+    )
+}
+
+pub(crate) fn docker_stop_args(container: &str) -> Vec<String> {
+    vec!["stop".into(), container.into()]
+}
+
+pub(crate) fn docker_remove_args(container: &str) -> Vec<String> {
+    vec!["rm".into(), "-f".into(), container.into()]
+}
+
+pub(crate) fn docker_volume_rm_args(volume: &str) -> Vec<String> {
+    vec!["volume".into(), "rm".into(), volume.into()]
 }
 
 fn docker_program() -> Result<PathBuf, AppError> {
@@ -828,7 +1079,7 @@ pub async fn server_docker_info() -> Result<DockerInfo, AppError> {
     .await
 }
 
-fn parse_pair_output(stdout: &str) -> Result<(String, String, String), String> {
+pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String), String> {
     let line = stdout
         .lines()
         .map(str::trim)
@@ -851,29 +1102,56 @@ pub async fn server_start_and_pair<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<HostRecord, AppError> {
     blocking(move || {
-        let _ = docker_program()?;
-        let container = "writer-server".to_string();
+        let name = text_field(&input.name, 128, "host name").map_err(AppError::Refused)?;
+        let context = input
+            .context
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ctx) = context.as_deref() {
+            validate_context(ctx).map_err(AppError::Refused)?;
+        }
         let data_volume = input
             .data_volume
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "writer-data".into());
-        let vault_source = match input.vault_path.filter(|s| !s.trim().is_empty()) {
-            Some(path) => path,
-            None => input
-                .vault_volume
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "writer-vault".into()),
+        validate_volume_name(&data_volume).map_err(AppError::Refused)?;
+        let vault_path = input
+            .vault_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let vault_source = match vault_path {
+            Some(path) => {
+                if !path.starts_with('/') || path.len() > 1024 || path.chars().any(char::is_control)
+                {
+                    return Err(AppError::Refused("the vault path is invalid".into()));
+                }
+                path
+            }
+            None => {
+                let volume = input
+                    .vault_volume
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "writer-vault".into());
+                validate_volume_name(&volume).map_err(AppError::Refused)?;
+                volume
+            }
         };
-        let port = if input.port == 0 { 8443 } else { input.port };
+        if input.port == 0 {
+            return Err(AppError::Refused(
+                "the port must be between 1 and 65535".into(),
+            ));
+        }
+        let port = input.port;
         let bind = if input.bind.trim().is_empty() {
             "127.0.0.1".to_string()
         } else {
             input.bind.trim().to_string()
         };
-        let context = input
-            .context
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        if bind.parse::<std::net::IpAddr>().is_err() {
+            return Err(AppError::Refused("the bind address is invalid".into()));
+        }
         let address = resolve_host_address(context.as_deref(), input.address.as_deref(), port)
             .map_err(AppError::Refused)?;
         let image = input
@@ -881,6 +1159,9 @@ pub async fn server_start_and_pair<R: Runtime>(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| server_image_for(build_version()));
+        validate_image(&image).map_err(AppError::Refused)?;
+        let _ = docker_program()?;
+        let container = "writer-server".to_string();
         // image check / pull on Start
         let inspect = docker_run(
             context.as_deref(),
@@ -899,30 +1180,24 @@ pub async fn server_start_and_pair<R: Runtime>(
                 ));
             }
         }
-        let run_args = vec![
-            "run".into(),
-            "-d".into(),
-            "--name".into(),
-            container.clone(),
-            "--restart".into(),
-            "unless-stopped".into(),
-            "--hostname".into(),
-            "writer-server".into(),
-            "-p".into(),
-            format!("{bind}:{port}:8443"),
-            "-v".into(),
-            format!("{data_volume}:/data"),
-            "-v".into(),
-            format!("{vault_source}:/data/vault"),
-            image.clone(),
-        ];
+        let run_args =
+            docker_run_args(&container, &data_volume, &vault_source, &bind, port, &image);
         let started = docker_run(context.as_deref(), &run_args, Duration::from_secs(60))?;
         if !started.ok() {
             return Err(AppError::Refused(
                 "the server container could not start".into(),
             ));
         }
-        // wait until it reports running (bounded)
+        let cleanup = |context: Option<&str>| {
+            if let Err(e) = docker_run(
+                context,
+                &docker_remove_args(&container),
+                Duration::from_secs(30),
+            ) {
+                log::warn!(target: "server", "cleaning up the failed server container failed: {e}");
+            }
+        };
+        // wait until it reports running and answers the in-container health check (bounded)
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut running = false;
         while Instant::now() < deadline {
@@ -943,43 +1218,64 @@ pub async fn server_start_and_pair<R: Runtime>(
             std::thread::sleep(Duration::from_millis(250));
         }
         if !running {
+            cleanup(context.as_deref());
             return Err(AppError::Refused(
                 "the server container did not start".into(),
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut healthy = false;
+        while Instant::now() < deadline {
+            let out = docker_run(
+                context.as_deref(),
+                &docker_health_args(&container),
+                Duration::from_secs(10),
+            )?;
+            if out.ok() {
+                healthy = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !healthy {
+            cleanup(context.as_deref());
+            return Err(AppError::Refused(
+                "the server did not become healthy".into(),
             ));
         }
         // Every docker exec names --user writer-host:writer-agent (a bare exec would be root).
         let pair_out = docker_run(
             context.as_deref(),
-            &[
-                "exec".into(),
-                "--user".into(),
-                "writer-host:writer-agent".into(),
-                container.clone(),
-                "writer".into(),
-                "serve".into(),
-                "pair".into(),
-                "--data-dir".into(),
-                "/data/writer".into(),
-            ],
+            &docker_pair_args(&container),
             Duration::from_secs(30),
         )?;
         if !pair_out.ok() {
+            cleanup(context.as_deref());
             return Err(AppError::Refused("pairing the server failed".into()));
         }
-        let (host_id, pin, code) =
-            parse_pair_output(&pair_out.stdout).map_err(AppError::Refused)?;
-        pair_and_store(
+        let Some((host_id, pin, code)) = parse_pair_output(&pair_out.stdout).ok() else {
+            cleanup(context.as_deref());
+            return Err(AppError::Refused(
+                "the pairing output was not understood".into(),
+            ));
+        };
+        match pair_and_store(
             &app,
-            input.name,
+            name,
             address,
             pin,
             host_id,
             code,
-            context,
-            Some(container),
+            context.clone(),
+            Some(container.clone()),
             Some(data_volume),
-        )
-        .map_err(AppError::Refused)
+        ) {
+            Ok(record) => Ok(record),
+            Err(e) => {
+                cleanup(context.as_deref());
+                Err(AppError::Refused(e))
+            }
+        }
     })
     .await
 }
@@ -995,7 +1291,7 @@ pub(crate) fn stop_host_in(
     if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
         let out = docker_run(
             host.context.as_deref(),
-            &["stop".into(), container.to_string()],
+            &docker_stop_args(container),
             Duration::from_secs(60),
         )?;
         if !out.ok() {
@@ -1031,7 +1327,7 @@ pub(crate) fn remove_host_in(
         if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
             let out = docker_run(
                 host.context.as_deref(),
-                &["rm".into(), "-f".into(), container.to_string()],
+                &docker_remove_args(container),
                 Duration::from_secs(60),
             )?;
             if !out.ok() {
@@ -1044,7 +1340,7 @@ pub(crate) fn remove_host_in(
             if let Some(volume) = host.data_volume.as_deref().filter(|v| !v.trim().is_empty()) {
                 let out = docker_run(
                     host.context.as_deref(),
-                    &["volume".into(), "rm".into(), volume.to_string()],
+                    &docker_volume_rm_args(volume),
                     Duration::from_secs(30),
                 )?;
                 if !out.ok() {

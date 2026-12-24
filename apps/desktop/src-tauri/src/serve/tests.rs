@@ -727,7 +727,7 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     ] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let sentinel = "sentinel-claude-oauth-p5-Zq93";
+    let sentinel = "sk-ant-sentinel-claude-oauth-p5-Zq93";
     let fake = identity.bin_dir.join("claude");
     std::fs::write(
         &fake,
