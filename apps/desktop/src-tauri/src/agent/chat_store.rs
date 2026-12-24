@@ -1196,13 +1196,20 @@ pub fn is_chat_note_path(rel: &str) -> bool {
 }
 
 /// A chat-shaped path: a chat note ([`is_chat_note_path`]) or any path inside the vault's
-/// `.writer/chats` folder or a project's `.chats` folder. Decided on the lexical path before
-/// links are resolved; no-links checks and the chat-note ownership fence use it.
+/// `.writer/chats` folder or a project's `.chats` folder (ASCII case-folded, like
+/// [`is_chat_note_path`]). Callers decide on both the lexical path and the resolved one
+/// (`confine`'s `rel`), never the lexical spelling alone; no-links checks and the chat-note
+/// ownership fence use it.
 pub fn is_chat_shaped_path(rel: &str) -> bool {
     is_chat_note_path(rel)
-        || rel == VAULT_CHATS_DIR
-        || rel.starts_with(&format!("{VAULT_CHATS_DIR}/"))
-        || rel.split('/').any(|part| part == PROJECT_CHATS_DIR)
+        || rel.eq_ignore_ascii_case(VAULT_CHATS_DIR)
+        || rel
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(PROJECT_CHATS_DIR))
+        || {
+            let lower = rel.to_ascii_lowercase();
+            lower.starts_with(&format!("{VAULT_CHATS_DIR}/"))
+        }
 }
 
 /// Every chats folder in the vault: the vault's own plus each `<folder>/.chats`. Hidden folders

@@ -277,3 +277,43 @@ fn a_non_chat_note_behind_a_symlinked_folder_still_retitles_as_before() {
     apply(&r.plan).unwrap();
     assert!(read(&root, "Real/Plain.md").contains("title: New"));
 }
+
+#[cfg(unix)]
+#[test]
+fn retitling_a_foreign_chat_note_through_an_alias_is_refused_and_writes_nothing() {
+    let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+    let (_v, _d, root, index) = vault(&[(".writer/chats/foreign.md", foreign)]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("Alias")).unwrap();
+    std::os::unix::fs::symlink(root.join(".writer/chats/foreign.md"), root.join("Leaf.md"))
+        .unwrap();
+    for p in ["Alias/foreign.md", "Leaf.md"] {
+        let err = plan(&root, &index, p, Some("Hijacked"), true, Some("dev-a")).unwrap_err();
+        assert!(
+            matches!(err, VaultOpError::Refused(ref m) if m == crate::agent::chat_store::ownership_refused_message()),
+            "{p}: {err:?}"
+        );
+    }
+    assert_eq!(read(&root, ".writer/chats/foreign.md"), foreign);
+}
+
+#[cfg(unix)]
+#[test]
+fn retitling_an_own_chat_note_through_a_leaf_alias_is_refused_for_the_link() {
+    let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+    let (_v, _d, root, index) = vault(&[(".writer/chats/own.md", own)]);
+    std::os::unix::fs::symlink(root.join(".writer/chats/own.md"), root.join("Alias.md")).unwrap();
+    let err = plan(
+        &root,
+        &index,
+        "Alias.md",
+        Some("Hijacked"),
+        true,
+        Some("dev-a"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+        "{err:?}"
+    );
+    assert_eq!(read(&root, ".writer/chats/own.md"), own);
+}

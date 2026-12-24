@@ -1002,3 +1002,107 @@ fn moving_a_project_folder_through_a_symlink_is_refused() {
     assert!(root.join("Projects/Demo").is_symlink());
     assert!(!root.join("Archive/Projects/Demo").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn moving_a_foreign_owned_chat_note_reached_through_a_folder_alias_is_refused() {
+    let foreign = ".writer/chats/x.md";
+    let (_v, _d, root, index) = vault(&[("Old.md", "o\n"), (foreign, FOREIGN_CHAT)]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("Link")).unwrap();
+    let message = crate::agent::chat_store::ownership_refused_message();
+    let err =
+        plan_for_device(&root, &index, "Link/x.md", "moved.md", true, Some("dev-a")).unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Refused(ref m) if m == message),
+        "{err:?}"
+    );
+    let err = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        "Link/x.md",
+        "moved.md",
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Refused(ref m) if m == message),
+        "{err:?}"
+    );
+    assert!(root.join(foreign).is_file() && !root.join("moved.md").exists());
+    assert_eq!(
+        fs::read_to_string(root.join(foreign)).unwrap(),
+        FOREIGN_CHAT
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_an_own_or_legacy_chat_note_through_a_folder_alias_is_refused_for_the_link() {
+    let own = ".writer/chats/own.md";
+    let legacy = ".writer/chats/legacy.md";
+    let (_v, _d, root, index) = vault(&[(own, OWN_CHAT), (legacy, LEGACY_CHAT)]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("Link")).unwrap();
+    for from in ["Link/own.md", "Link/legacy.md"] {
+        let err = move_path_filtered(
+            &root,
+            Some(&index),
+            MoveScope::Strict,
+            from,
+            "moved.md",
+            LinkEdits::All(Some("dev-a")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+            "{from}: {err:?}"
+        );
+    }
+    assert!(root.join(own).is_file() && root.join(legacy).is_file());
+    assert!(!root.join("moved.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_note_to_a_chat_destination_through_a_folder_alias_is_refused() {
+    let (_v, _d, root, index) = vault(&[("Plain.md", "plain\n")]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("Link")).unwrap();
+    fs::create_dir_all(root.join(".writer/chats")).unwrap();
+    let err = plan_for_device(
+        &root,
+        &index,
+        "Plain.md",
+        "Link/out.md",
+        true,
+        Some("dev-a"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+        "{err:?}"
+    );
+    assert!(root.join("Plain.md").is_file());
+    assert!(!root.join(".writer/chats/out.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_folder_alias_to_a_chats_folder_is_refused() {
+    let (_v, _d, root, index) = vault(&[(".writer/chats/x.md", OWN_CHAT), ("Plain.md", "plain\n")]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("ChatsAlias")).unwrap();
+    let err = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        "ChatsAlias",
+        "MovedChats",
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+        "{err:?}"
+    );
+    assert!(root.join(".writer/chats/x.md").is_file());
+    assert!(!root.join("MovedChats").exists());
+}

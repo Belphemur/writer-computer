@@ -73,8 +73,8 @@ pub fn plan(
     device: Option<&str>,
 ) -> Result<Retitle, VaultOpError> {
     let lexical = vault_ops::lexical_rel(root, file)?;
-    let chat_shaped = crate::agent::chat_store::is_chat_shaped_path(&lexical);
-    if chat_shaped {
+    let lexical_shaped = crate::agent::chat_store::is_chat_shaped_path(&lexical);
+    if lexical_shaped {
         if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
             return Err(VaultOpError::Invalid(format!(
                 "{file} goes through the link {}, which Writer does not write through",
@@ -89,13 +89,23 @@ pub fn plan(
             src.rel
         )));
     }
+    // the resolved spelling can be chat-shaped through a folder or leaf alias that is not
+    let resolved_shaped = crate::agent::chat_store::is_chat_shaped_path(&src.rel);
     let new = normalize_title(new)?;
     let text = vault_ops::read_text(&src.abs)?;
-    let is_chat = crate::agent::chat_store::is_chat_note_path(&lexical);
+    let is_chat = crate::agent::chat_store::is_chat_note_path(&lexical)
+        || crate::agent::chat_store::is_chat_note_path(&src.rel);
     if is_chat && !super::chat_note_allows(&text, device) {
         return Err(VaultOpError::Refused(
             crate::agent::chat_store::ownership_refused_message().to_string(),
         ));
+    }
+    if (lexical_shaped || resolved_shaped)
+        && crate::fs_entry::symlink_in_path(root, Path::new(&lexical)).is_some()
+    {
+        return Err(VaultOpError::Invalid(format!(
+            "{file} goes through a link, which Writer does not write through"
+        )));
     }
     let old = read_title(&text);
     let mut plan = Plan {

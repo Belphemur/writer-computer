@@ -1100,7 +1100,10 @@ pub(crate) fn relocate_in_filtered(
 ) -> Result<RelocateResult, AppError> {
     for p in [old_path, new_path] {
         let lexical = crate::vault_ops::lexical_rel(root, p).map_err(vault_err)?;
-        if crate::agent::chat_store::is_chat_shaped_path(&lexical) {
+        let resolved = crate::vault_ops::confine_unprotected(root, p).map_err(vault_err)?;
+        if crate::agent::chat_store::is_chat_shaped_path(&lexical)
+            || crate::agent::chat_store::is_chat_shaped_path(&resolved.rel)
+        {
             if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
                 return Err(vault_err(crate::vault_ops::VaultOpError::Invalid(format!(
                     "{p} goes through the link {}, which Writer does not write through",

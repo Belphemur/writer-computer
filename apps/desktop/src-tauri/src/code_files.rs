@@ -483,9 +483,15 @@ pub fn is_chat_note_shape(rel: &str) -> bool {
     let Some((dir, name)) = rel.rsplit_once('/') else {
         return false;
     };
+    // the folder name is folded ASCII-case-insensitively on every platform (fail-closed, like
+    // `.obsidian`/`.git`): on a case-insensitive file system `.WRITER/CHATS/x.md` is the same note
     name.len() > ".md".len()
         && name.ends_with(".md")
-        && (dir == VAULT_CHATS_DIR || dir.rsplit('/').next() == Some(PROJECT_CHATS_DIR))
+        && (dir.eq_ignore_ascii_case(VAULT_CHATS_DIR)
+            || dir
+                .rsplit('/')
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(PROJECT_CHATS_DIR)))
 }
 
 /// Is `target` (a link target as written, vault-relative) a file of a chats folder's `assets/`

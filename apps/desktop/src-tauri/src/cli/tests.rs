@@ -3310,3 +3310,35 @@ fn the_query_language_is_documented_the_same_everywhere() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn move_and_title_refuse_a_chat_note_through_a_folder_alias() {
+    let t = T::new();
+    fs::write(t.data.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+    t.write(".writer/chats/foreign.md", foreign);
+    std::os::unix::fs::symlink(
+        t.vault.path().join(".writer/chats"),
+        t.vault.path().join("Alias"),
+    )
+    .unwrap();
+    let o = t.run(&["move", "path=Alias/foreign.md", "to=moved.md"]);
+    assert_ne!(o.code, EXIT_OK, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains(crate::agent::chat_store::ownership_refused_message()),
+        "{}",
+        o.stderr
+    );
+    let o = t.run(&["title", "path=Alias/foreign.md", "set=Hijacked"]);
+    assert_ne!(o.code, EXIT_OK, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains(crate::agent::chat_store::ownership_refused_message()),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(t.read(".writer/chats/foreign.md"), foreign);
+    assert!(!t.exists("moved.md"));
+}
