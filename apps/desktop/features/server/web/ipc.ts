@@ -16,7 +16,7 @@ export type ServerDevice = wire.ServerDevice;
 export type DockerInfo = wire.DockerInfo;
 export type DockerContext = wire.DockerContext;
 export type StartServerInput = wire.StartServerInput;
-export type AgentInstallResult = wire.AgentInstallResult;
+export type AgentsInstallReply = wire.AgentsInstallReply;
 
 export const hostsList = () => commands.serverHostsList();
 export const hostAdd = (

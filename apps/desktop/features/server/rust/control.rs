@@ -24,9 +24,11 @@ pub const CREDENTIALS_PUT: Duration = crate::serve::agents::CREDENTIALS_PUT_TIME
 /// auth import).
 pub const INSTALL: Duration = crate::serve::agents::INSTALL_CALL_TIMEOUT;
 
-// The host's `host.info` answer is the one shared reply shape from the host control table (no
-// second hand-kept copy: a rename cannot drift between host and desktop).
-pub use crate::control::commands::{GatewayStatus, HostInfo};
+// The host's control replies are the one shared shapes from the host control table (no second
+// hand-kept copy: a rename cannot drift between host and desktop).
+pub use crate::control::commands::{
+    AgentsInstallReply, CredentialsStatusReply, GatewayStatus, HostInfo,
+};
 pub use crate::serve::agents::HostAgent;
 
 /// Parse `host:port` (a bare host gets the default control port).

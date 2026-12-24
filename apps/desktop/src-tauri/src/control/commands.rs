@@ -760,7 +760,8 @@ pub struct CredentialsStatusArgs {
     pub backend: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// The one `credentials.status` reply shape shared by the host and the desktop `server` feature.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialsStatusReply {
     pub configured: bool,
@@ -815,7 +816,10 @@ pub struct AgentsInstallArgs {
     pub backend: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// The one `agents.install`/`agents.update` reply shape shared by the host and the desktop
+/// `server` feature.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentsInstallReply {
     pub version: String,
 }

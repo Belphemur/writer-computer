@@ -6,7 +6,7 @@
 //! token to the caller's callback (the host `credentials.put` + keychain path) and emits
 //! `server:login-finished`. No token ever reaches an event, a log or the error text.
 
-use crate::features::scope::{CancelToken, Spawner, ScopedChild};
+use crate::features::scope::{CancelToken, ScopedChild, Spawner};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -32,6 +32,10 @@ const MAX_HELD_BYTES: usize = 16 * 1024;
 const TOKEN_PREFIX: &str = "sk-ant-";
 const REDACTED: &str = "[redacted]";
 
+/// Where a captured login token goes (the desktop's `put_credential`: host `credentials.put` plus
+/// the keychain copy).
+pub(crate) type TokenHandler = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginOutput {
@@ -55,7 +59,7 @@ pub(crate) struct LoginLaunch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub timeout: Duration,
-    pub on_token: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
+    pub on_token: TokenHandler,
 }
 
 struct LoginSession {
@@ -359,9 +363,7 @@ fn scan_redact(text: &str) -> (String, Option<String>) {
     while let Some(pos) = rest.find(TOKEN_PREFIX) {
         out.push_str(&rest[..pos]);
         let from = &rest[pos..];
-        let end = from
-            .find(char::is_whitespace)
-            .unwrap_or(from.len());
+        let end = from.find(char::is_whitespace).unwrap_or(from.len());
         let word = &from[..end];
         if token.is_none() {
             let candidate = word.trim_end_matches([',', ';', '.', '"', '\'', ')', ']']);
@@ -437,10 +439,7 @@ fn run_login<R: Runtime>(
     }
     drop(tx);
 
-    let mut scanners = [
-        LoginStreamScanner::default(),
-        LoginStreamScanner::default(),
-    ];
+    let mut scanners = [LoginStreamScanner::default(), LoginStreamScanner::default()];
     let mut budget = OutputBudget::default();
     let deadline = Instant::now() + launch.timeout;
     let mut exit_code: Option<Option<i32>> = None;

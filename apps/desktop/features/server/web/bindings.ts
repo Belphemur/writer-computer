@@ -21,7 +21,7 @@ export const commands = {
 	serverContainerLogs: (container: string, context: string | null, lines: number | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:server|server_container_logs", { container, context, lines }, options),
 	serverDevicesList: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<ServerDevice[]>("plugin:server|server_devices_list", { id }, options),
 	serverDevicesRevoke: (id: string, deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_devices_revoke", { id, deviceId }, options),
-	serverAgentsInstall: (id: string, backend: string, update: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AgentInstallResult>("plugin:server|server_agents_install", { id, backend, update }, options),
+	serverAgentsInstall: (id: string, backend: string, update: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AgentsInstallReply>("plugin:server|server_agents_install", { id, backend, update }, options),
 	serverCredentialsStatus: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_credentials_status", { id, backend }, options),
 	serverCredentialsPut: (id: string, backend: string, kind: string, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_put", { id, backend, kind, value }, options),
 	/**
@@ -82,7 +82,11 @@ export const tauriEvents = {
 };
 
 /* Types */
-export type AgentInstallResult = {
+/**
+ *  The one `agents.install`/`agents.update` reply shape shared by the host and the desktop
+ *  `server` feature.
+ */
+export type AgentsInstallReply = {
 	version: string,
 };
 

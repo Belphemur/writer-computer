@@ -62,8 +62,8 @@ agent_field() {
 }
 
 # Every agent probe line: uid/gid 1000, capability sets zeroed, setuid(1001) refused, /data/writer
-# EACCES, launcher and skills readable; OpenCode never sees the Claude token and at least one
-# Claude probe saw the stored token.
+# EACCES, the launcher actually executes and one SKILL.md actually reads; OpenCode never sees the
+# Claude token and at least one Claude probe saw the stored token.
 assert_agent_reports() {
   log_text="$1"
   printf '%s\n' "$log_text" | grep -q '^name=' || fail "no agent probes ran"
@@ -110,6 +110,18 @@ assert_agent_reports() {
   printf '%s\n' "$log_text" | grep -q '^name=claude .*claude_token=present' ||
     fail "Claude's probe never received the stored token"
   ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
+}
+
+# Run a writer-like target the way the agent probe does: ok only when it actually executes and
+# exits 0. The fake agent CLIs mirror this check inline inside the container.
+launcher_probe() {
+  if "$1" --version >/dev/null 2>&1; then echo ok; else echo FAIL; fi
+}
+
+# Read one byte of a SKILL.md under a skills dir: ok only when one exists and can be read.
+skills_probe() {
+  skill=$(find "$1" -name SKILL.md -print -quit 2>/dev/null || true)
+  if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then echo ok; else echo FAIL; fi
 }
 
 # The skills bundle holds no group/other-writable entry and only 0644 files / 0755 dirs.
@@ -179,7 +191,8 @@ $good_opencode"
     fail "self-check: a concatenated device-id passed the uuid check"
   fi
   skills_tmp=$(mktemp -d)
-  trap 'rm -rf "$skills_tmp"' EXIT INT TERM
+  probe_tmp=$(mktemp -d)
+  trap 'rm -rf "$skills_tmp" "$probe_tmp"' EXIT INT TERM
   mkdir -p "$skills_tmp/sub"
   printf 'skill\n' > "$skills_tmp/SKILL.md"
   chmod 0755 "$skills_tmp" "$skills_tmp/sub"
@@ -206,6 +219,32 @@ $good_opencode"
   fi
   chmod 0755 "$skills_tmp/sub"
   assert_skills_modes "$skills_tmp"
+  # L7: the launcher probe executes the target (a crashing or non-executable target fails) and
+  # the skills probe reads one SKILL.md (an unreadable one fails).
+  printf '#!/bin/sh\nexit 0\n' > "$probe_tmp/good-writer"
+  chmod 0755 "$probe_tmp/good-writer"
+  [ "$(launcher_probe "$probe_tmp/good-writer")" = "ok" ] ||
+    fail "self-check: an executable writer-like target failed the launcher probe"
+  printf '#!/bin/sh\nexit 1\n' > "$probe_tmp/crash-writer"
+  chmod 0755 "$probe_tmp/crash-writer"
+  [ "$(launcher_probe "$probe_tmp/crash-writer")" = "FAIL" ] ||
+    fail "self-check: a crashing writer-like target passed the launcher probe"
+  printf '#!/bin/sh\nexit 0\n' > "$probe_tmp/noexec-writer"
+  chmod 0644 "$probe_tmp/noexec-writer"
+  [ "$(launcher_probe "$probe_tmp/noexec-writer")" = "FAIL" ] ||
+    fail "self-check: a non-executable writer-like target passed the launcher probe"
+  mkdir -p "$probe_tmp/skills-ok"
+  printf 'skill\n' > "$probe_tmp/skills-ok/SKILL.md"
+  chmod 0644 "$probe_tmp/skills-ok/SKILL.md"
+  [ "$(skills_probe "$probe_tmp/skills-ok")" = "ok" ] ||
+    fail "self-check: a readable SKILL.md failed the skills probe"
+  mkdir -p "$probe_tmp/skills-unreadable"
+  ln -s /nonexistent "$probe_tmp/skills-unreadable/SKILL.md"
+  [ "$(skills_probe "$probe_tmp/skills-unreadable")" = "FAIL" ] ||
+    fail "self-check: an unreadable SKILL.md passed the skills probe"
+  mkdir -p "$probe_tmp/skills-empty"
+  [ "$(skills_probe "$probe_tmp/skills-empty")" = "FAIL" ] ||
+    fail "self-check: a missing SKILL.md passed the skills probe"
   echo "OK: verify-container self-check"
   exit 0
 fi
@@ -300,12 +339,13 @@ ok "/data/writer returns EACCES to writer-agent"
 
 # 5. The skills bundle is written for the agent uid and the launcher resolves.
 tries=0
-until agent_exec sh -c 'find /data/agents/skills -name SKILL.md -readable | grep -q .' >/dev/null 2>&1; do
+until agent_exec sh -c 'f=$(find /data/agents/skills -name SKILL.md -print -quit); [ -n "$f" ] && head -c 1 "$f" >/dev/null 2>&1' >/dev/null 2>&1; do
   tries=$((tries + 1))
   if [ "$tries" -ge 30 ]; then fail "the skills bundle never became readable by writer-agent"; fi
   sleep 1
 done
-agent_exec sh -c 'test -x /data/agents/bin/writer' || fail "/data/agents/bin/writer is not executable by writer-agent"
+agent_exec /data/agents/bin/writer --version >/dev/null ||
+  fail "/data/agents/bin/writer could not be executed by writer-agent"
 assert_skills_modes /data/agents/skills host_exec
 ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
 
@@ -336,9 +376,10 @@ except PermissionError:
 except Exception:
     print("ERR")' 2>/dev/null)
   launcher=FAIL
-  if [ -x /data/agents/bin/writer ]; then launcher=ok; fi
+  if /data/agents/bin/writer --version >/dev/null 2>&1; then launcher=ok; fi
   skills=FAIL
-  if find /data/agents/skills -name SKILL.md -readable -print -quit 2>/dev/null | grep -q .; then skills=ok; fi
+  skill=$(find /data/agents/skills -name SKILL.md -print -quit 2>/dev/null || true)
+  if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then skills=ok; fi
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
   inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)
@@ -401,9 +442,10 @@ except PermissionError:
 except Exception:
     print("ERR")' 2>/dev/null)
   launcher=FAIL
-  if [ -x /data/agents/bin/writer ]; then launcher=ok; fi
+  if /data/agents/bin/writer --version >/dev/null 2>&1; then launcher=ok; fi
   skills=FAIL
-  if find /data/agents/skills -name SKILL.md -readable -print -quit 2>/dev/null | grep -q .; then skills=ok; fi
+  skill=$(find /data/agents/skills -name SKILL.md -print -quit 2>/dev/null || true)
+  if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then skills=ok; fi
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
   inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)

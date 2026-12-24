@@ -5,7 +5,8 @@
 //! nothing logs a token, credential or pin.
 
 use super::control::{
-    self, GatewayStatus, HostAgent, HostInfo, CREDENTIALS_PUT, HOST_INFO, INSTALL, SHORT,
+    self, AgentsInstallReply, CredentialsStatusReply, GatewayStatus, HostAgent, HostInfo,
+    CREDENTIALS_PUT, HOST_INFO, INSTALL, SHORT,
 };
 use super::store::{self, HostRecord};
 use crate::commands::blocking;
@@ -253,11 +254,6 @@ pub struct StartServerInput {
     pub image: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-pub struct AgentInstallResult {
-    pub version: String,
-}
-
 #[derive(Serialize)]
 struct BackendArgs {
     backend: String,
@@ -281,11 +277,6 @@ struct LogsTailArgs {
 #[serde(rename_all = "camelCase")]
 struct DeviceArgs {
     device_id: String,
-}
-
-#[derive(Deserialize)]
-struct CredentialsStatusReply {
-    configured: bool,
 }
 
 #[tauri::command]
@@ -717,7 +708,7 @@ pub async fn server_agents_install<R: Runtime>(
     backend: String,
     update: bool,
     app: tauri::AppHandle<R>,
-) -> Result<AgentInstallResult, AppError> {
+) -> Result<AgentsInstallReply, AppError> {
     blocking(move || {
         let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
         let cmd = if update {
@@ -725,7 +716,7 @@ pub async fn server_agents_install<R: Runtime>(
         } else {
             "agents.install"
         };
-        control::call::<AgentInstallResult, BackendArgs>(
+        control::call::<AgentsInstallReply, BackendArgs>(
             &host.address,
             &pin,
             &token,
@@ -902,9 +893,8 @@ pub async fn server_forward_login<R: Runtime>(
         }
         let program = local_program("opencode")
             .ok_or_else(|| AppError::Refused("OpenCode is not installed".into()))?;
-        let stdout =
-            capture_program(&program, &["auth", "export"], Duration::from_secs(30))
-                .map_err(AppError::Refused)?;
+        let stdout = capture_program(&program, &["auth", "export"], Duration::from_secs(30))
+            .map_err(AppError::Refused)?;
         let value = crate::serve::agents::normalize_credential("auth-export", stdout.trim())
             .map_err(AppError::Refused)?;
         put_credential(
@@ -948,18 +938,16 @@ pub async fn server_login_start<R: Runtime>(
             .ok_or_else(|| AppError::Refused("Claude Code is not installed".into()))?;
         let host_id = id;
         let app_for_token = app.clone();
-        let on_token: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync> = Arc::new(
-            move |token: &str| {
-                put_credential(
-                    &app_for_token,
-                    &host_id,
-                    "claude",
-                    "oauth-token",
-                    token,
-                    store::CLAUDE_TOKEN_KEY,
-                )
-            },
-        );
+        let on_token: super::login::TokenHandler = Arc::new(move |token: &str| {
+            put_credential(
+                &app_for_token,
+                &host_id,
+                "claude",
+                "oauth-token",
+                token,
+                store::CLAUDE_TOKEN_KEY,
+            )
+        });
         registry
             .start(
                 app.clone(),

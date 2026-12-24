@@ -1589,6 +1589,21 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
     assert_eq!(json["gateway"]["state"], "off");
     assert_eq!(json["vault"], "vault");
     assert_eq!(json["version"], "0.16.0");
+
+    // L6: the two other control replies are the host's own types (re-exported through control.rs)
+    let status = control::CredentialsStatusReply { configured: true };
+    let bytes = rmp_serde::to_vec_named(&status).unwrap();
+    let parsed: control::CredentialsStatusReply = rmp_serde::from_slice(&bytes).unwrap();
+    assert!(parsed.configured);
+    assert_eq!(serde_json::to_value(&parsed).unwrap()["configured"], true);
+
+    let installed = control::AgentsInstallReply {
+        version: "2.1.325".into(),
+    };
+    let bytes = rmp_serde::to_vec_named(&installed).unwrap();
+    let parsed: control::AgentsInstallReply = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(parsed.version, "2.1.325");
+    assert_eq!(serde_json::to_value(&parsed).unwrap()["version"], "2.1.325");
 }
 
 #[test]
@@ -1635,7 +1650,10 @@ fn login_stream_scanner_redacts_and_captures_a_split_token() {
     emitted.push_str(&scanner.feed("Visit https://example.test/device\nYour code: "));
     assert!(emitted.contains("Visit https://example.test/device"));
     emitted.push_str(&scanner.feed("sk-ant-"));
-    assert!(!emitted.contains("sk-ant-"), "partial token prefix held: {emitted}");
+    assert!(
+        !emitted.contains("sk-ant-"),
+        "partial token prefix held: {emitted}"
+    );
     assert_eq!(scanner.token(), None);
     emitted.push_str(&scanner.feed("oat01-split-secret-token, then more\n"));
     emitted.push_str(&scanner.feed("second sk-ant-oat01-other-token here\n"));
@@ -1819,19 +1837,17 @@ fn claude_login_stop_kills_the_child_at_once() {
         .trim()
         .parse()
         .unwrap();
-    call(
-        &app,
-        "server_login_stop",
-        json!({"loginId": login_id}),
-    )
-    .unwrap();
+    call(&app, "server_login_stop", json!({"loginId": login_id})).unwrap();
     assert!(
         wait_for(std::time::Duration::from_secs(5), || {
             !finished.lock().unwrap().is_empty()
         }),
         "the stopped login reported its finish"
     );
-    assert_eq!(finished.lock().unwrap()[0]["error"], "the login was stopped");
+    assert_eq!(
+        finished.lock().unwrap()[0]["error"],
+        "the login was stopped"
+    );
     assert!(
         wait_for(std::time::Duration::from_secs(2), || {
             // SAFETY: signal 0 only probes whether the pid still exists.

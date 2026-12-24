@@ -495,16 +495,15 @@ mod tests {
         assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok");
     }
 
-    #[cfg(unix)]
     #[test]
     fn remove_host_and_secret_keeps_the_secret_when_the_record_save_fails() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
         let rec = record("host-1");
         store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
-        // 12 records make the rewrite after removal exceed MAX_HOSTS, so the servers.json write
-        // fails while the existing file still loads (a 0555 folder does not fail: write_file
-        // re-applies 0700 to its own folder before writing).
+        // 12 records make the rewrite after removal exceed MAX_HOSTS (a data check, not a
+        // directory permission: it fails identically as root), so the servers.json write fails
+        // while the existing file still loads.
         let mut hosts = vec![rec];
         for i in 2..=12 {
             let mut other = record(&format!("host-{i}"));
@@ -517,12 +516,6 @@ mod tests {
         };
         std::fs::write(path(dir.path()), serde_json::to_vec(&file).unwrap()).unwrap();
         let result = remove_host_and_secret(dir.path(), &secrets, "host-1");
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!(
-                "SKIP remove_host_and_secret_keeps_the_secret_when_the_record_save_fails: root bypasses directory permissions"
-            );
-            return;
-        }
         assert!(
             result.is_err(),
             "a failed servers.json write must report an error"
