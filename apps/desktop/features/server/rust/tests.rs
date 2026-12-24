@@ -1093,6 +1093,175 @@ exit 0
     join.join().unwrap();
 }
 
+fn fake_docker_in(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn start_input(address: &str) -> serde_json::Value {
+    json!({
+        "input": {
+            "name": "Studio",
+            "context": null,
+            "vaultPath": null,
+            "vaultVolume": "writer-vault",
+            "dataVolume": "writer-data",
+            "port": 18447,
+            "bind": "127.0.0.1",
+            "address": address,
+            "image": "test:1"
+        }
+    })
+}
+
+/// H1 (a): a pre-existing container named writer-server is a clean refusal: the probe reports it,
+/// `docker run` is never attempted, and neither logs nor `rm -f` touch the existing container.
+#[test]
+fn start_refuses_a_preexisting_container_of_the_same_name_without_touching_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let ran = dir.path().join("ran");
+    let logs = dir.path().join("logs");
+    let removed = dir.path().join("removed");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "ps" ]; then echo 'live-container-id'; exit 0; fi
+if [ "$1" = "run" ]; then touch '{ran}'; echo 'docker: Error response from daemon: Conflict. The container name "/writer-server" is already in use' >&2; exit 125; fi
+if [ "$1" = "logs" ]; then touch '{logs}'; echo 'live host logs'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            ran = ran.display(),
+            logs = logs.display(),
+            removed = removed.display(),
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let _ = store::set_failed_logs(&data, None);
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(
+        err.contains("a container named writer-server already exists"),
+        "{err}"
+    );
+    assert!(err.contains("stop/remove it first"), "{err}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("ps -a -q -f name=^/writer-server$"),
+        "{logged}"
+    );
+    assert!(
+        !logged.contains(" run "),
+        "no docker run after the probe: {logged}"
+    );
+    assert!(logged.lines().all(|l| !l.starts_with("logs")), "{logged}");
+    assert!(!logged.contains("rm -f"), "{logged}");
+    assert!(!ran.exists() && !logs.exists() && !removed.exists());
+    assert!(store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .is_none());
+}
+
+/// H1 (b): the probe said absent but `docker run` reports a name conflict (a race): still a clean
+/// refusal, never logs or removes the container the other process created.
+#[test]
+fn start_refuses_a_name_conflict_reported_by_docker_run_without_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let logs = dir.path().join("logs");
+    let removed = dir.path().join("removed");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+if [ "$1" = "run" ]; then echo 'docker: Error response from daemon: Conflict. The container name "/writer-server" is already in use' >&2; exit 125; fi
+if [ "$1" = "logs" ]; then touch '{logs}'; echo 'other container logs'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            logs = logs.display(),
+            removed = removed.display(),
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let _ = store::set_failed_logs(&data, None);
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(
+        err.contains("a container named writer-server already exists"),
+        "{err}"
+    );
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !logged.contains("logs"),
+        "no logs read from the raced container: {logged}"
+    );
+    assert!(!logged.contains("rm -f"), "{logged}");
+    assert!(!logs.exists() && !removed.exists());
+    assert!(store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .is_none());
+}
+
+/// H1 (d): when the probe itself cannot reach Docker, the probe's error is returned and nothing
+/// destructive runs.
+#[test]
+fn start_returns_the_probe_error_without_destructive_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let ran = dir.path().join("ran");
+    let removed = dir.path().join("removed");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "ps" ]; then sleep 5; exit 0; fi
+if [ "$1" = "run" ]; then touch '{ran}'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            ran = ran.display(),
+            removed = removed.display(),
+        ),
+    );
+    let _guard =
+        DockerOverrideGuard::with_timeout_cap(&docker, std::time::Duration::from_millis(150));
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let _ = store::set_failed_logs(&data, None);
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("did not answer in time"), "{err}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(!logged.contains(" run "), "{logged}");
+    assert!(!logged.contains("logs"), "{logged}");
+    assert!(!logged.contains("rm -f"), "{logged}");
+    assert!(!ran.exists() && !removed.exists());
+    assert!(store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .is_none());
+}
+
 #[test]
 fn a_docker_run_timeout_still_captures_logs_and_removes_the_container() {
     use std::os::unix::fs::PermissionsExt;

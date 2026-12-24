@@ -1025,6 +1025,43 @@ pub(crate) fn docker_volume_rm_args(volume: &str) -> Vec<String> {
     vec!["volume".into(), "rm".into(), volume.into()]
 }
 
+/// The exact-name probe argv: `docker ps -a -q -f name=^/<container>$` prints the id of a
+/// container of that name in any state and nothing when none exists.
+pub(crate) fn docker_probe_args(container: &str) -> Vec<String> {
+    vec![
+        "ps".into(),
+        "-a".into(),
+        "-q".into(),
+        "-f".into(),
+        format!("name=^/{container}$"),
+    ]
+}
+
+/// A name conflict is a clean refusal, never a reason to touch the existing container.
+pub(crate) fn docker_name_conflict(container: &str) -> String {
+    format!("a container named {container} already exists — stop/remove it first")
+}
+
+/// Whether `docker run` failed because a container of that name already exists (a race after a
+/// probe that said absent, or Docker's own conflict when the probe could not see it).
+pub(crate) fn output_is_name_conflict(out: &crate::process_run::Output) -> bool {
+    let text = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
+    text.contains("already in use")
+        && (text.contains("conflict") || text.contains("container name"))
+}
+
+fn container_exists(context: Option<&str>, container: &str) -> Result<bool, AppError> {
+    let out = docker_run(
+        context,
+        &docker_probe_args(container),
+        Duration::from_secs(15),
+    )?;
+    if !out.ok() {
+        return Err(AppError::Refused("Docker did not answer".into()));
+    }
+    Ok(!out.stdout.trim().is_empty())
+}
+
 /// One idempotent Docker step: exit 0, or a non-zero exit whose stderr is Docker's own
 /// "already gone" message for the object kind (`No such container`/`No such volume`). A missing
 /// container or volume is success so a retried Remove reaches `remove_host_and_secret`; any real
@@ -1317,6 +1354,12 @@ pub async fn server_start_and_pair<R: Runtime>(
         validate_image(&image).map_err(AppError::Refused)?;
         let _ = docker_program()?;
         let container = "writer-server".to_string();
+        // A pre-existing container of that name is the user's (a running host, a stale record or
+        // an unrelated container): refuse cleanly and never log or remove it.
+        let existed_before = container_exists(context.as_deref(), &container)?;
+        if existed_before {
+            return Err(AppError::Refused(docker_name_conflict(&container)));
+        }
         // image check / pull on Start
         let inspect = docker_run(
             context.as_deref(),
@@ -1342,12 +1385,21 @@ pub async fn server_start_and_pair<R: Runtime>(
         let started = match docker_run(context.as_deref(), &run_args, Duration::from_secs(60)) {
             Ok(out) => out,
             Err(e) => {
-                cleanup_failed_start(&data, context.as_deref(), &container);
+                if !existed_before {
+                    cleanup_failed_start(&data, context.as_deref(), &container);
+                }
                 return Err(e);
             }
         };
         if !started.ok() {
-            cleanup_failed_start(&data, context.as_deref(), &container);
+            // A race can create the name between the probe and `docker run`: Docker's own name
+            // conflict is still a refusal, never a reason to remove that other container.
+            if output_is_name_conflict(&started) {
+                return Err(AppError::Refused(docker_name_conflict(&container)));
+            }
+            if !existed_before {
+                cleanup_failed_start(&data, context.as_deref(), &container);
+            }
             return Err(AppError::Refused(
                 "the server container could not start".into(),
             ));

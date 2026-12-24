@@ -12,12 +12,15 @@ set -eu
 umask 0002
 
 install -d -o root -g root -m 0755 /data
-# Host private state (0700 writer-host) and the vault shared with writer-agent (0770 dir, tree
-# group-writable: a bind-mounted vault or files created with a stricter umask become editable by
-# the agent uid).
+# Host private state (0700 writer-host) and the vault directory shared with writer-agent (0770).
+# /data/writer is the container's own state, so it is recursively owned by writer-host. The vault
+# is the user's bind-mounted folder: its files keep their host owner, only their group becomes
+# writer-agent (`chgrp -R`) and the tree is group-writable (`chmod -R g+rwX`), so the host user
+# keeps ownership and both writer-host and writer-agent (gid 1000) can edit and create notes.
 install -d -o writer-host -g writer-agent -m 0700 /data/writer
 install -d -o writer-host -g writer-agent -m 0770 /data/vault
-chown -R writer-host:writer-agent /data/writer /data/vault
+chown -R writer-host:writer-agent /data/writer
+chgrp -R writer-agent /data/vault
 chmod 0700 /data/writer
 chmod 0770 /data/vault
 chmod -R g+rwX /data/vault
