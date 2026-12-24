@@ -2094,7 +2094,8 @@ fn bound_core(text: &str, max: usize) -> Result<String> {
     };
     let before = &text[body_start..first];
     let already = parse_body(before).trimmed;
-    // a hand-edited `writer:trimmed` count is kept at u32::MAX, never wrapped
+    // the parsed count is clamped to a valid u32 (out-of-range/negative -> 0) and the
+    // dropped-count addition saturates at u32::MAX, never wraps
     let total_dropped =
         |dropped_now: usize| already.saturating_add(u32::try_from(dropped_now).unwrap_or(u32::MAX));
     // the chat's changed-notes list (paths and counts) sits before the first message too

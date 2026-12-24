@@ -53,6 +53,7 @@ import {
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   CHAT_OWNERSHIP_REFUSED,
+  CHAT_OWNERSHIP_REFUSED_NOTICE,
   configureAgentRuntimeForTests,
   configureRefIoForTests,
   configureChatPersistenceForTests,
@@ -929,8 +930,36 @@ describe("autosave from the store", () => {
     expect(get().chats[id]!.ownershipRefused).toBe(true);
     expect(get().chats[id]!.state).toBe("ended");
     expect(isComposerDisabled(get().chats[id]!)).toBe(true);
-    expect(get().chats[id]!.localNotice).toContain(CHAT_OWNERSHIP_REFUSED);
+    expect(get().chats[id]!.localNotice).toBe(CHAT_OWNERSHIP_REFUSED_NOTICE);
+    expect(get().chats[id]!.localNotice).not.toContain("Could not regenerate the title");
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it("a normal /regenerate-title still shows its result notice", async () => {
+    const { client } = fakeHistory({
+      regenerateTitle: vi.fn(
+        async () =>
+          ({
+            status: "done",
+            summary: { ...SUMMARY, title: "New title", titleSource: "auto" },
+          }) as unknown as RegenerateOutcome,
+      ),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    const id = SUMMARY.chatId;
+    const doc = NOTE_DOC();
+    useAgentStore.setState({
+      chats: { [id]: chatFromNote(doc, SUMMARY) },
+      order: [id],
+      activeChatId: id,
+      notes: { [id]: noteStateFromDoc(doc) },
+    });
+    await get().sendMessage("/regenerate-title");
+    expect(get().chats[id]!.ownershipRefused).toBeUndefined();
+    expect(get().chats[id]!.localNotice).toBe("Title regenerated: New title");
+    expect(get().chats[id]!.title).toBe("New title");
   });
 
   it("an ownership refusal returned as a /regenerate-title refusal outcome takes the open chat read-only", async () => {
@@ -959,7 +988,7 @@ describe("autosave from the store", () => {
     expect(get().chats[id]!.ownershipRefused).toBe(true);
     expect(get().chats[id]!.state).toBe("ended");
     expect(isComposerDisabled(get().chats[id]!)).toBe(true);
-    expect(get().chats[id]!.localNotice).toContain(CHAT_OWNERSHIP_REFUSED);
+    expect(get().chats[id]!.localNotice).toBe(CHAT_OWNERSHIP_REFUSED_NOTICE);
   });
 
   it("a non-ownership refusal from /regenerate-title only shows the notice", async () => {

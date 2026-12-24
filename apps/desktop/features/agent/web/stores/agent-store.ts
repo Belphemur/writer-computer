@@ -1923,8 +1923,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
           regenerateTitle: regenerateChatTitle,
           reloadSession: reloadChatSession,
         });
-        // `null`: the command's own event shows the notice
-        if (notice !== null) {
+        // `null`: the command's own event shows the notice. A refusal applied while the command
+        // ran (an ownership refusal) already set the shared read-only notice: it stands.
+        if (notice !== null && !get().chats[chatId]?.ownershipRefused) {
           set((s) =>
             s.chats[chatId] ? withChat(s, chatId, { ...s.chats[chatId]!, localNotice: notice }) : s,
           );
