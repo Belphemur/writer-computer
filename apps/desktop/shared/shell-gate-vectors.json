@@ -284,6 +284,13 @@
       }
     },
     {
+      "name": "find: bash joins a split &> into one command, so its words reach find",
+      "input": "find . &\\\n>/dev/null echo -delete",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
       "name": "python: -c",
       "input": "python3 -c 'print(1)'",
       "expect": {

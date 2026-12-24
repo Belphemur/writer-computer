@@ -3527,27 +3527,39 @@ impl Session {
         }
     }
 
-    /// The one report of a written line the CLI never acknowledged. A reported line leaves
-    /// `inflight` too, so no replay sends what the pane was told is not delivered (`HandOff`).
-    fn report_unechoed(&self, g: &mut Inner, line: &Unechoed) {
+    /// Gives up on a written line the CLI never acknowledged: it leaves `inflight`, so no replay
+    /// sends what the pane is told is not delivered (`HandOff`). The id the pane knows it by.
+    fn withdraw(g: &mut Inner, line: &Unechoed) -> String {
         if let Some(i) = g.inflight.iter().rposition(|o| *o == line.out) {
             g.inflight.remove(i);
         }
-        self.log.push(AgentEvent::SteerUndelivered {
-            message_id: line.uuid.clone(),
-        });
+        line.uuid.clone()
+    }
+
+    /// The report of one withdrawn line with no command to answer.
+    fn report_unechoed(&self, g: &mut Inner, line: &Unechoed) {
+        self.report_dropped(vec![Self::withdraw(g, line)]);
+    }
+
+    /// Withdraws every written line not acknowledged, each taken out of the CLI's queue too (best
+    /// effort, no answer awaited). The caller answers or reports the ids.
+    fn take_unechoed(&self, g: &mut Inner) -> Vec<String> {
+        std::mem::take(&mut g.unechoed)
+            .into_iter()
+            .map(|u| {
+                if g.ready {
+                    self.transport.discard(&u.uuid);
+                }
+                Self::withdraw(g, &u)
+            })
+            .collect()
     }
 
     /// Forget every written message (the user's stop, a failed turn): each one, steer or queued
-    /// line, is taken out of the CLI's queue (best effort, no answer awaited) and reported
-    /// (`steer-undelivered`), so the pane marks its card or chip.
+    /// line, is withdrawn and reported (`steer-undelivered`), so the pane marks its card or chip.
     fn forget_unechoed(&self, g: &mut Inner) {
-        for u in std::mem::take(&mut g.unechoed) {
-            if g.ready {
-                self.transport.discard(&u.uuid);
-            }
-            self.report_unechoed(g, &u);
-        }
+        let ids = self.take_unechoed(g);
+        self.report_dropped(ids);
     }
 
     /// Starts the receipt watchdog of every written message that has none yet.
@@ -4953,7 +4965,9 @@ impl Session {
         if !g.terminal && self.is_busy(&g) {
             return false;
         }
-        self.close_locked(g);
+        // no command to answer: the pane hears of a line never acknowledged
+        let answer = self.close_locked(g);
+        self.report_dropped(answer.dropped);
         true
     }
 
@@ -5014,11 +5028,23 @@ impl Session {
             return HandOff::default();
         }
         g.terminal = true;
+        // Nobody hears the process once the chat is closed, so the answer also names what was
+        // written and not taken, out of the state its exit reads (each id is told once): the
+        // lines not acknowledged and, before `init` of the chat's own process, everything in
+        // flight (a shared server may take a prompt whose session was never announced).
+        let written = self.take_unechoed(&mut g);
+        let mut dropped: Vec<String> = Vec::new();
+        if !g.init_seen && self.transport.holds_own_process() {
+            let untaken = std::mem::take(&mut g.inflight);
+            dropped.extend(untaken.into_iter().filter_map(|o| o.message_id));
+        }
+        dropped.extend(written);
         let emptied = self.drop_queue(&mut g);
         self.finish_later(emptied.owed);
+        dropped.extend(emptied.ids);
         let answer = HandOff {
             stopped: false,
-            dropped: emptied.ids,
+            dropped,
         };
         self.stop_runs();
         if let Some(gen) = g.live_gen {

@@ -982,8 +982,9 @@ export type FolderInspection = {
 /**
  *  What the backend took and what it dropped: the answer of `send`, `steer`, `queue`, `cancel` and
  *  `close`. A message Writer handed to the backend, or still holds to hand over, is taken; `dropped`
- *  names the ones Writer held and will never write, so the pane marks exactly those "not sent". A
- *  drop that happens with no command to answer is told as `steer-undelivered`.
+ *  names the ones Writer held and will never write (`close` also the written ones the backend never
+ *  acknowledged), so the pane marks exactly those "not sent". A drop that happens with no command to
+ *  answer is told as `steer-undelivered`.
  */
 export type HandOff = {
 	/**  `cancel` only: it found a turn to stop (the pane hears it with events). */

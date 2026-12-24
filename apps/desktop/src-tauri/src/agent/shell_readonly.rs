@@ -776,6 +776,10 @@ mod tests {
             "ls 1>&-",
             "ls {fd}>f",
             "ls {fd}>/dev/null",
+            // bash reads `&\<newline>>` as `&>`, one command that gets the words after it
+            "rg x &\\\n>/dev/null echo --pre=sh n.md",
+            "find . &\\\n>/dev/null echo -delete",
+            "uniq in &\\\n>/dev/null cat",
             // every unquoted `<` asks, descriptor or not
             "cat a.md <&0",
         ] {

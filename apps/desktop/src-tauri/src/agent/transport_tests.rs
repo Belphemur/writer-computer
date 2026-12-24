@@ -2320,6 +2320,59 @@ fn stop_and_close_answer_the_ids_they_dropped() {
     }
 }
 
+/// A close answers what was written and not taken: a steer before its echo, and the first message
+/// of the chat's own process before `init`. The exit that follows tells nothing again.
+#[test]
+fn a_close_answers_the_written_messages_nobody_took_once() {
+    for (init_seen, own_process) in [(false, true), (true, true), (false, false)] {
+        let case = format!("init_seen: {init_seen}, own_process: {own_process}");
+        let w = Window::new(2.0);
+        let id = "44444444-4444-4444-8444-444444444401";
+        let (a, fa) = open_fake(
+            &w.sessions,
+            super::backend::claude_shared(),
+            id,
+            &w.root,
+            id,
+            Arc::new(|_| {}),
+            own_process,
+        );
+        a.ensure_process().unwrap();
+        a.send(message("first")).unwrap();
+        wait_for("written", || sent(&fa).len() == 1);
+        let seen = |want: fn(&AgentEvent) -> bool| a.snapshot(0).1.iter().any(|e| want(&e.event));
+        if init_seen {
+            fa.events(vec![started()]);
+            wait_for("init", || {
+                seen(|e| matches!(e, AgentEvent::SessionStarted { .. }))
+            });
+        }
+        let line = Outgoing {
+            message_id: Some(QUEUED.into()),
+            ..Outgoing::text("turn left")
+        };
+        a.steer(line, QUEUED).unwrap();
+        let want: &[&str] = if !init_seen && own_process {
+            &["first", QUEUED]
+        } else {
+            &[QUEUED]
+        };
+        assert_eq!(a.close().dropped, want, "{case}");
+        assert!(
+            fa.calls()
+                .iter()
+                .any(|c| matches!(c, Call::Discard(id) if id == QUEUED)),
+            "taken out of the CLI's queue"
+        );
+        die(&a, &fa);
+        assert!(
+            seen(|e| matches!(e, AgentEvent::SessionEnded { .. })),
+            "the exit was settled"
+        );
+        assert!(undelivered(&a).is_empty(), "told once, by the answer");
+    }
+}
+
 /// A start that fails drops the message in the answer of its own send.
 #[test]
 fn a_send_whose_start_fails_says_it_dropped_the_message() {

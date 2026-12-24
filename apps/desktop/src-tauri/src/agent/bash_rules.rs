@@ -805,18 +805,23 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
             }
             ';' => s.end_segment(),
             c if is_blank(c) => s.end_word(),
-            '&' => match cur.peek() {
-                Some('&') => {
-                    cur.next();
-                    s.end_segment();
+            '&' => {
+                let continued = cur.skip_continuations();
+                match cur.peek() {
+                    Some('&') => {
+                        cur.next();
+                        s.end_segment();
+                    }
+                    // `&>/dev/null`: the `&` belongs to the redirection
+                    Some('>') => {
+                        s.end_word();
+                        s.amp_redirect = true;
+                        // `&\<newline>>` is `&>` to bash, `&` and then `>` to zsh, dash and ksh
+                        s.refused |= continued;
+                    }
+                    _ => s.end_segment(),
                 }
-                // `&>/dev/null`: the `&` belongs to the redirection
-                Some('>') => {
-                    s.end_word();
-                    s.amp_redirect = true;
-                }
-                _ => s.end_segment(),
-            },
+            }
             '|' => {
                 if matches!(cur.peek(), Some('|') | Some('&')) {
                     cur.next();
@@ -1196,6 +1201,42 @@ mod tests {
         assert!(scan("uniq a &>/dev/null cat").is_none());
         assert!(scan("make &>/dev/null rm x").is_none());
         assert!(scan("ls &>/dev/null; pwd").is_some());
+        // a continuation between two operator characters: refused where a shell would read
+        // another command (`&>`), or the second character is refused on its own
+        for command in [
+            "ls &\\\n>/dev/null",
+            "ls &\\\n\\\n>/dev/null",
+            "ls &>\\\n>/dev/null",
+            "ls >\\\n>/dev/null",
+            "ls >\\\n|/dev/null",
+            "ls >\\\n&2",
+            "ls <\\\n<EOF\nEOF",
+            "ls <\\\n&0",
+            "ls <\\\n>/dev/null",
+            "ls <\\\n(x)",
+            "cat <<\\\n<x",
+            "cat <<\\\n-EOF\nEOF",
+            "cat <<E\\\nOF\nEOF",
+        ] {
+            assert!(scan(command).is_none(), "{command:?}");
+            assert_eq!(scan_gate(command), None, "{command:?}");
+        }
+        assert!(!covered_by(
+            &saved(&["ls:*", "echo:*"]),
+            "ls &\\\n>/dev/null echo x",
+            Path::new("/v")
+        ));
+        // the same commands either way, or a continuation after the whole operator
+        for command in [
+            "a &\\\n& b",
+            "a |\\\n| b",
+            "a |\\\n& b",
+            "a &&\\\nb",
+            "a |\\\nb",
+            "a &\\\nb",
+        ] {
+            assert_eq!(words(command), [strs(&["a"]), strs(&["b"])], "{command:?}");
+        }
         // bash and zsh end this body at the joined `EOF` and run what follows; dash does not
         assert!(scan_gate("cat <<EOF\nEO\\\nF\nrm x\nEOF").is_none());
         assert!(scan_gate("cat <<EOF\na \\\nb\nEOF").is_some());
