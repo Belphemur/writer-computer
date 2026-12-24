@@ -859,18 +859,37 @@ fn selection_quote(v: &Value) -> Option<SelectionQuote> {
     })
 }
 
-/// `2026-11-17 09:12` (UTC) to epoch milliseconds.
+/// The `YYYY-MM-DD HH:mm` prefix of a header time to epoch milliseconds (UTC), exactly the TS
+/// twin's `/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/` + `Date.UTC`: exact widths, ASCII digits,
+/// years 0..=99 mapped to 1900..=1999, and month/day/hour/minute roll-over. `None` when the
+/// prefix does not match; checked arithmetic so hand-edited text can never overflow.
 fn parse_header_time(s: &str) -> Option<i64> {
-    let (date, time) = s.split_once(' ')?;
-    let mut d = date.split('-');
-    let (y, m, day): (i64, i64, i64) = (
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-    );
-    let mut t = time.split(':');
-    let (hh, mm): (i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?);
-    Some((days_from_civil(y, m, day) * 86_400 + hh * 3600 + mm * 60) * 1000)
+    let b = s.as_bytes();
+    if b.len() < 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' {
+        return None;
+    }
+    let digits = |start: usize, end: usize| -> Option<i64> {
+        let part = s.get(start..end)?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i64>().ok()
+    };
+    let y = digits(0, 4)?;
+    let m = digits(5, 7)?;
+    let d = digits(8, 10)?;
+    let hh = digits(11, 13)?;
+    let mm = digits(14, 16)?;
+    let y = if y < 100 { y + 1900 } else { y };
+    let months = y.checked_mul(12)?.checked_add(m - 1)?;
+    let year = months.div_euclid(12);
+    let month0 = months.rem_euclid(12);
+    let days = days_from_civil(year, month0 + 1, 1).checked_add(d - 1)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hh.checked_mul(3_600)?)?
+        .checked_add(mm.checked_mul(60)?)?;
+    secs.checked_mul(1000)
 }
 
 // Howard Hinnant's civil-date algorithms (public domain); no chrono dependency.
@@ -935,18 +954,17 @@ fn prop<'a>(props: &'a [NoteProperty], name: &str) -> Option<&'a Value> {
 }
 
 fn prop_str(props: &[NoteProperty], name: &str) -> Option<String> {
-    match prop(props, name)? {
+    let v = prop(props, name)?;
+    match v {
         Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
+        // a number coerces only when it is a whole JS-safe integer, matching the TS twin
+        Value::Number(_) => whole_i64(v).map(|n| n.to_string()),
         _ => None,
     }
 }
 
 fn prop_i64(props: &[NoteProperty], name: &str) -> Option<i64> {
-    match prop(props, name)? {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        _ => None,
-    }
+    prop(props, name).and_then(whole_i64)
 }
 
 fn prop_bool(props: &[NoteProperty], name: &str) -> bool {
@@ -979,7 +997,9 @@ pub fn meta_from_text(text: &str) -> Result<Option<ChatMeta>> {
         model: prop_str(&props, K_MODEL),
         created_at: prop_i64(&props, K_CREATED).unwrap_or(0),
         updated_at: prop_i64(&props, K_UPDATED).unwrap_or(0),
-        turns: prop_i64(&props, K_TURNS).unwrap_or(0).max(0) as u32,
+        turns: prop_i64(&props, K_TURNS)
+            .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
+            .unwrap_or(0),
         pinned: prop_bool(&props, K_PINNED),
         archived_at: prop_i64(&props, K_ARCHIVED_AT),
         usage,
@@ -1897,6 +1917,9 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
     };
     let before = &text[body_start..first];
     let already = parse_body(before).trimmed;
+    // a hand-edited `writer:trimmed` count is kept at u32::MAX, never wrapped
+    let total_dropped =
+        |dropped_now: usize| already.saturating_add(u32::try_from(dropped_now).unwrap_or(u32::MAX));
     // the chat's changed-notes list (paths and counts) sits before the first message too
     let session = before
         .lines()
@@ -1917,13 +1940,13 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
         let mut size = text.len() - starts[keep_from];
         while keep_from > 0 {
             let candidate = size + (starts[keep_from] - starts[keep_from - 1]);
-            if prefix_len((keep_from - 1) as u32 + already) + candidate > max {
+            if prefix_len(total_dropped(keep_from - 1)) + candidate > max {
                 break;
             }
             keep_from -= 1;
             size = candidate;
         }
-        let dropped = keep_from as u32 + already;
+        let dropped = total_dropped(keep_from);
         let mut out = String::with_capacity(prefix_len(dropped) + size);
         out.push_str(head);
         if !head.ends_with('\n') {
@@ -1953,7 +1976,7 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
         keep_from -= 1;
         size = candidate;
     }
-    let dropped = keep_from as u32 + already;
+    let dropped = total_dropped(keep_from);
     let mut out = String::with_capacity(size + reserve);
     out.push_str(head);
     if !head.ends_with('\n') {

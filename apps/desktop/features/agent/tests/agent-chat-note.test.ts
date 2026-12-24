@@ -784,6 +784,8 @@ describe("malformed note fields follow the shared strict rules", () => {
   it("drops bad selections, summaries, reasons, tools; keeps indented/oversized quotes as text; matches the golden", () => {
     for (const name of [
       "malformed-fields",
+      "malformed-meta",
+      "malformed-headers",
       "malformed-trimmed-float",
       "malformed-numbers",
       "tool-roundtrip",
@@ -868,6 +870,36 @@ describe("malformed note fields follow the shared strict rules", () => {
     expect(serialized).toContain(
       '"ask":{"status":"answered","answers":[{"question":"Proceed?","answers":["yes"]}]}',
     );
+  });
+
+  it("parses malformed metadata and headers with the shared strict rules", () => {
+    const meta = parseChatNote(readFileSync(join(FIXTURES, "malformed-meta.md"), "utf8")).meta;
+    expect(meta.sessionId).toBe("12");
+    expect(meta.createdAt).toBe(0);
+    expect(meta.updatedAt).toBe(-5);
+    expect(meta.turns).toBe(4294967295);
+    expect(meta.archivedAt).toBeNull();
+    expect(meta.branchMessage).toBe("7");
+    expect(meta.owner).toBe("dev-a");
+    expect(meta.ownerAt).toBe(2);
+    expect(meta.parentId).toBeUndefined();
+    expect(meta.branchedAt).toBeUndefined();
+    expect(meta.ownerEpoch).toBeUndefined();
+    // negative and fractional whole fields fall back identically on both twins
+    const edge = parseChatNote(
+      "---\nwriter-chat-id: x\nwriter-chat-turns: -3\nwriter-chat-created: 1.5\n---\n",
+    );
+    expect(edge.meta.turns).toBe(0);
+    expect(edge.meta.createdAt).toBe(0);
+    const headers = parseChatNote(readFileSync(join(FIXTURES, "malformed-headers.md"), "utf8"));
+    expect(headers.messages.map((m) => m.at)).toEqual([
+      0,
+      Date.UTC(2027, 0, 1, 0, 0),
+      0,
+      Date.UTC(1905, 1, 3, 4, 5),
+      Date.UTC(2026, 0, 99, 99, 99),
+      Date.UTC(2026, 10, 17, 9, 12),
+    ]);
   });
 
   it("drops an out-of-safe-range at on writer:msg and on the handoff comment", () => {

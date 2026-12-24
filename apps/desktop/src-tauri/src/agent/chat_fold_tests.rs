@@ -474,6 +474,8 @@ fn malformed_fields_match_the_ts_projection() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes");
     for name in [
         "malformed-fields",
+        "malformed-meta",
+        "malformed-headers",
         "malformed-trimmed-float",
         "malformed-numbers",
         "tool-roundtrip",
@@ -521,6 +523,32 @@ fn malformed_fields_match_the_ts_projection() {
             "{name}: serialized round trip"
         );
     }
+
+    // malformed metadata and header times are parsed by the same rules as the TS twin
+    let meta_md = std::fs::read_to_string(dir.join("malformed-meta.md")).unwrap();
+    let (meta, _) = chat_store::parse_note(&meta_md).unwrap();
+    assert_eq!(meta.session_id.as_deref(), Some("12"));
+    assert_eq!(meta.created_at, 0);
+    assert_eq!(meta.updated_at, -5);
+    assert_eq!(meta.turns, u32::MAX);
+    assert_eq!(meta.archived_at, None);
+    assert_eq!(meta.branch_message.as_deref(), Some("7"));
+    assert_eq!(meta.owner.as_deref(), Some("dev-a"));
+    assert_eq!(meta.owner_at, Some(2));
+    assert_eq!(meta.parent_id, None);
+    assert_eq!(meta.branched_at, None);
+    assert_eq!(meta.owner_epoch, None);
+    let (edge, _) = chat_store::parse_note(
+        "---\nwriter-chat-id: x\nwriter-chat-turns: -3\nwriter-chat-created: 1.5\n---\n",
+    )
+    .unwrap();
+    assert_eq!(edge.turns, 0);
+    assert_eq!(edge.created_at, 0);
+    let headers_md = std::fs::read_to_string(dir.join("malformed-headers.md")).unwrap();
+    let (_, headers) = chat_store::parse_note(&headers_md).unwrap();
+    let ats: Vec<i64> = headers.turns.iter().map(|t| t.at).collect();
+    assert_eq!(ats[0], 0, "a non-padded header is rejected like TS");
+    assert_eq!(ats[2], 0, "a huge year is rejected like TS");
 
     // fold state: same strict field rules as the TS twin
     let md = std::fs::read_to_string(dir.join("malformed-fields.md")).unwrap();

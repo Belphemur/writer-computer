@@ -471,6 +471,41 @@ fn notes_are_bounded_oldest_first() {
 }
 
 #[test]
+fn bound_note_saturates_a_hand_edited_trimmed_count() {
+    let mut t = note(ID, Some("Projects/Demo"), "Big", 1);
+    let first = t.find("\n## user").unwrap();
+    t.insert_str(
+        first,
+        "\n<!-- writer:trimmed {\"messages\":4294967295} -->\n",
+    );
+    for i in 0..5 {
+        t.push_str(&format!(
+            "\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"u{i}\",\"at\":{i}}} -->\n\n{}\n",
+            "x".repeat(2000)
+        ));
+    }
+    let b = bound_note(&t, 20_000).unwrap();
+    assert!(b.len() <= 20_000);
+    assert!(
+        b.contains("writer:trimmed {\"messages\":4294967295}"),
+        "the count stays at u32::MAX"
+    );
+    assert_eq!(parse_note(&b).unwrap().1.trimmed, u32::MAX);
+
+    // the tight branch (the front-matter reserve leaves no room for the marker's 80-byte
+    // padding) saturates the same way
+    let head = &t[..crate::index::frontmatter::split(&t).body_start];
+    let tight = format!(
+        "{head}\n<!-- writer:trimmed {{\"messages\":4294967295}} -->\n\n## user · 2026-11-17 09:12\n"
+    );
+    let max = head.len() + 79;
+    let b = bound_note(&tight, max).unwrap();
+    assert!(b.len() <= max);
+    assert!(b.contains("writer:trimmed {\"messages\":4294967295}"));
+    assert_eq!(parse_note(&b).unwrap().1.trimmed, u32::MAX);
+}
+
+#[test]
 fn a_single_oversized_message_is_cut_not_dropped() {
     let mut t = note(ID, None, "One", 1);
     t.push_str(&format!(

@@ -608,13 +608,19 @@ const FM_RE = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
 
 function str(v: unknown): string | null {
   if (typeof v === "string") return v.trim() === "" ? null : v;
-  if (typeof v === "number") return String(v);
+  if (typeof v === "number") return Number.isSafeInteger(v) ? String(v) : null;
   return null;
 }
 
-function num(v: unknown): number | null {
-  if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v);
-  return null;
+/** A whole number in the JS-safe range (the Rust `whole_i64` rule): fractional or out-of-safe-range
+ *  values are absent, on both twins. */
+function wholeInt(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
+}
+
+/** A canonical 8-4-4-4-12 uuid (the Rust `is_valid_chat_id` rule). */
+function isValidChatId(id: string): boolean {
+  return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id);
 }
 
 /** A whole non-negative JSON number in the JS-safe range (token counts in usage records). */
@@ -660,26 +666,32 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
     cliVersion: str(fm["writer-chat-cli-version"]),
     model: str(rawModel),
     ...(modelDefault ? { modelDefault: true as const } : {}),
-    createdAt: num(fm["writer-chat-created"]) ?? 0,
-    updatedAt: num(fm["writer-chat-updated"]) ?? 0,
-    turns: Math.max(0, num(fm["writer-chat-turns"]) ?? 0),
+    createdAt: wholeInt(fm["writer-chat-created"]) ?? 0,
+    updatedAt: wholeInt(fm["writer-chat-updated"]) ?? 0,
+    turns: (() => {
+      const t = wholeInt(fm["writer-chat-turns"]);
+      return t === null ? 0 : Math.min(0xffffffff, Math.max(0, t));
+    })(),
     pinned: bool(fm["writer-chat-pinned"]),
-    archivedAt: num(fm["writer-chat-archived-at"]),
+    archivedAt: wholeInt(fm["writer-chat-archived-at"]),
     usage,
     preview: str(fm["writer-chat-preview"]),
     ...optional({
-      parentId: str(fm["writer-chat-parent"]),
+      parentId: (() => {
+        const parent = str(fm["writer-chat-parent"]);
+        return parent !== null && isValidChatId(parent) ? parent : null;
+      })(),
       branchMessage: str(fm["writer-chat-branch-message"]),
-      branchedAt: num(fm["writer-chat-branched-at"]),
+      branchedAt: wholeInt(fm["writer-chat-branched-at"]),
     }),
     // the owner keys are omitted from the parsed JSON when absent, like the wire `Option`s
     ...optional({
       owner: str(fm["writer-chat-owner"]),
       ownerEpoch: (() => {
-        const epoch = num(fm["writer-chat-owner-epoch"]);
+        const epoch = wholeInt(fm["writer-chat-owner-epoch"]);
         return epoch !== null && epoch >= 1 && epoch <= 0xffffffff ? epoch : null;
       })(),
-      ownerAt: num(fm["writer-chat-owner-at"]),
+      ownerAt: wholeInt(fm["writer-chat-owner-at"]),
     }),
   } as ChatNoteMeta;
 }
