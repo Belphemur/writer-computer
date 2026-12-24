@@ -363,3 +363,12 @@ describe("base-yaml: addFormula", () => {
     expect(() => addFormula("formulas: nope\n", "ok", "1")).toThrow(/mapping/);
   });
 });
+
+describe("a byte order mark", () => {
+  it("is no part of the first key: a view edit finds `views` and keeps the rest", () => {
+    const text = "\uFEFFviews:\n  - type: table\n    name: T\n";
+    expect(setLimit(text, 0, 5).replace("\uFEFF", "")).toBe(
+      "views:\n  - type: table\n    name: T\n    limit: 5\n",
+    );
+  });
+});

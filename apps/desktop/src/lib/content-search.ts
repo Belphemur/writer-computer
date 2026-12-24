@@ -2,6 +2,7 @@
 // palette's "Search in notes" mode renders with. Tests mock `@tauri-apps/api/*`.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import building from "@shared/index-building.json";
 
 /**
  * One matching line: `line` is 1-based on disk when `inFile`, else a line of the file's extracted
@@ -95,8 +96,13 @@ export function searchKinds(): Promise<SearchKind[]> {
   return invoke("search_kinds");
 }
 
+/** `index://changed`: a batch of the workspace `root` at `epoch` (`isWorkspaceEventCurrent`). */
 export interface IndexChangedPayload {
+  root: string;
+  epoch: number;
+  /** "Everything may have changed"; `paths` is then empty. */
   full: boolean;
+  /** Vault-relative paths written or removed. */
   paths: string[];
 }
 
@@ -104,10 +110,13 @@ export function onIndexChanged(handler: (event: IndexChangedPayload) => void): P
   return listen<IndexChangedPayload>("index://changed", (event) => handler(event.payload));
 }
 
-/** The backend refuses to search a cold index (see `index_search`). */
+/** The backend answers no index command from a cold index: the first scan is still running. */
 export function isIndexBuildingError(error: unknown): boolean {
-  return String(error).includes("still being built");
+  return String(error).includes(building.message);
 }
+
+/** How a surface that waits for that scan says so. */
+export const INDEX_BUILDING_TEXT = "Indexing the vault";
 
 export interface TextPart {
   text: string;

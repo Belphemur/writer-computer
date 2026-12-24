@@ -1,0 +1,6 @@
+{
+  "identifier": "feature-charts",
+  "description": "Grants the charts feature's commands to every Writer window.",
+  "windows": ["main", "w-*"],
+  "permissions": ["charts:default"]
+}

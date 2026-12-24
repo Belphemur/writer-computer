@@ -6,14 +6,12 @@
 use super::*;
 use crate::cli::{execute, Env, EXIT_FAIL, EXIT_NOT_RUNNING, EXIT_OK, EXIT_USAGE};
 use crate::features::Manifest;
-use crate::ipc::registry::Vault;
-use crate::ipc::{ErrorCode, Host, IpcError};
+use crate::ipc::{render_testkit, ErrorCode, IpcError};
 use elements::{read_spec, validate_scene};
 use excalidraw_md as md;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tempfile::TempDir;
 
 const MANIFEST: &str = include_str!("../feature.json");
@@ -111,10 +109,7 @@ fn the_manifest_names_exactly_what_the_feature_contributes() {
     assert_eq!(strings(&raw["rust"]["skills"]), skills);
     let m: Manifest = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(m.id, "excalidraw");
-    assert!(
-        m.rust.commands.is_empty(),
-        "no Tauri command: no plugin and no capability file"
-    );
+    assert_eq!(m.rust.commands, ["drawing_new"]);
 }
 
 fn skill_dir() -> PathBuf {
@@ -169,6 +164,21 @@ fn spec_blocks(text: &str) -> Vec<(&'static str, String)> {
         out.push((command, body.join("\n")));
     }
     out
+}
+
+#[test]
+fn the_skill_says_what_a_preview_answers_when_the_app_cannot_draw() {
+    let skill = SKILLS[0].files[0].content;
+    // what it says when the app cannot draw: the CLI's words and its exit codes
+    let closed = format!(
+        "(exit {EXIT_NOT_RUNNING}, `{}`, otherwise)",
+        crate::cli::NOT_RUNNING
+    );
+    let elsewhere = format!(
+        "(exit {EXIT_FAIL}, `{}`, otherwise)",
+        crate::ipc::server::VAULT_NOT_OPEN
+    );
+    assert!(skill.contains(&closed) && skill.contains(&elsewhere));
 }
 
 #[test]
@@ -292,6 +302,33 @@ fn create_keeps_ids_binds_arrows_and_reads_back() {
         .contains("already exists"));
     v.ok(&["excalidraw:create", "path=Diagrams/Arch", "overwrite"]);
     assert!(md::elements(&v.scene("Diagrams/Arch.excalidraw")).is_empty());
+}
+
+/// Another program saves the drawing right before a command commits: its bytes stay.
+#[test]
+fn a_drawing_saved_by_another_program_during_a_command_is_never_replaced() {
+    let v = Vaults::new();
+    let run = |rel: &str, line: &[&str]| {
+        let path = v.vault.path().canonicalize().unwrap().join(rel);
+        let err = crate::cli::testkit::while_another_program_saves(path, "theirs", || v.fail(line));
+        assert_eq!(std::fs::read_to_string(v.path(rel)).unwrap(), "theirs");
+        err
+    };
+    let spec = spec_arg(&two_boxes());
+    let err = run("New.excalidraw", &["excalidraw:create", "path=New", &spec]);
+    assert!(err.contains("New.excalidraw already exists"), "{err}");
+    for command in ["excalidraw:add", "excalidraw:update"] {
+        v.ok(&["excalidraw:create", "path=Old", "overwrite", &spec]);
+        let change = match command {
+            "excalidraw:add" => spec_arg(&json!({"nodes": [{"id": "n9", "text": "Nine"}]})),
+            _ => spec_arg(&json!({"nodes": [{"id": "api", "text": "Renamed"}]})),
+        };
+        let err = run("Old.excalidraw", &[command, "path=Old.excalidraw", &change]);
+        assert!(
+            err.contains("Old.excalidraw changed on disk while the command ran; run it again"),
+            "{command}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -608,50 +645,6 @@ fn export_without_the_app_says_so_and_a_switched_off_feature_runs_nothing() {
 
 // ---------- the socket commands ----------
 
-struct FakeWindow {
-    root: PathBuf,
-    answer: Value,
-    asked: std::sync::Mutex<Vec<Value>>,
-}
-
-impl Host for FakeWindow {
-    fn app_version(&self) -> String {
-        "test".into()
-    }
-    fn open_vaults(&self) -> Vec<PathBuf> {
-        vec![self.root.clone()]
-    }
-    fn feature_live(&self, _: &str) -> bool {
-        true
-    }
-    fn command_panicked(&self, _: Option<&'static str>) {}
-    fn open_vault_window<'a>(
-        &'a self,
-        _: &'a Path,
-        _: bool,
-    ) -> crate::ipc::BoxFuture<'a, Result<(), IpcError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn ask_window<'a>(
-        &'a self,
-        _: &'a Path,
-        topic: &'a str,
-        payload: Value,
-    ) -> crate::ipc::BoxFuture<'a, Result<Value, IpcError>> {
-        assert_eq!(topic, "excalidraw:render");
-        assert!(payload["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("D.excalidraw.md"));
-        self.asked.lock().unwrap().push(payload);
-        let answer = self.answer.clone();
-        Box::pin(async move { Ok(answer) })
-    }
-}
-
-/// A one-pixel PNG, base64.
-const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-
 /// Run the command `name` against a fake window answering `answer`. Returns the result, the
 /// vault (kept alive) and what the window was asked.
 fn run_ipc(
@@ -660,40 +653,28 @@ fn run_ipc(
     args: Value,
 ) -> (Result<Value, IpcError>, TempDir, Vec<Value>) {
     let dir = TempDir::new().unwrap();
-    let root = dir.path().canonicalize().unwrap();
     std::fs::write(
-        root.join("D.excalidraw.md"),
+        dir.path().join("D.excalidraw.md"),
         md::new_drawing_text(md::Format::Md, &md::empty_scene()),
     )
     .unwrap();
-    std::fs::write(root.join("Note.md"), "x").unwrap();
-    let window = Arc::new(FakeWindow {
+    std::fs::write(dir.path().join("Note.md"), "x").unwrap();
+    let (out, asked) = render_testkit::run(
+        ipc::COMMANDS,
+        name,
+        "excalidraw:render",
+        dir.path(),
         answer,
-        root: root.clone(),
-        asked: Default::default(),
-    });
-    let host: Arc<dyn Host> = window.clone();
-    let command = ipc::COMMANDS.iter().find(|c| c.name() == name).unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let out = rt.block_on(crate::ipc::registry::call_endpoint_json(
-        command.endpoint,
-        host,
-        Some(Vault {
-            root: root.clone(),
-            open: true,
-        }),
-        crate::ipc::peer::testkit::agent_peer().into(),
         args,
-    ));
-    let asked = window.asked.lock().unwrap().clone();
+    );
+    if let Some(a) = asked.first() {
+        assert!(a["path"].as_str().unwrap().ends_with("D.excalidraw.md"));
+    }
     (out, dir, asked)
 }
 
 fn png_answer() -> Value {
-    json!({"format": "png", "data": PNG_B64})
+    render_testkit::png_answer()
 }
 
 #[test]
@@ -794,6 +775,27 @@ fn export_writes_beside_the_drawing_in_the_vault_as_svg_or_png() {
 }
 
 #[test]
+fn an_exported_drawing_replaces_its_last_image() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("D.excalidraw"), "{}").unwrap();
+    for svg in ["<svg>one</svg>", "<svg>two</svg>"] {
+        let (out, _) = render_testkit::run(
+            ipc::COMMANDS,
+            "excalidraw:export",
+            "excalidraw:render",
+            dir.path(),
+            json!({ "data": svg }),
+            json!({"path": "D.excalidraw"}),
+        );
+        assert_eq!(out.unwrap(), json!({"path": "D.svg"}));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("D.svg")).unwrap(),
+            svg
+        );
+    }
+}
+
+#[test]
 fn the_socket_commands_confine_the_path_and_refuse_bad_arguments() {
     for name in ["excalidraw:export", "excalidraw:preview"] {
         for bad in [
@@ -831,38 +833,58 @@ fn an_answer_that_is_not_the_image_it_claims_is_not_believed() {
     }
 }
 
-// ---------- the previews folder ----------
+// ---------- the Tauri command ----------
 
-#[test]
-fn previews_are_private_and_old_ones_are_swept() {
-    use std::time::{Duration, SystemTime};
-    let base = TempDir::new().unwrap();
-    let now = SystemTime::now();
-    let first = previews::save(base.path(), "My note/odd name", "png", b"a", now).unwrap();
-    let name = first.file_name().unwrap().to_string_lossy().into_owned();
-    assert!(
-        name.starts_with("My-note-odd-name-") && name.ends_with(".png"),
-        "{name}"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(first.parent().unwrap()), 0o700);
-        assert_eq!(mode(&first), 0o600);
+mod ipc_command {
+    use super::*;
+    use crate::features::ipc_tests::request;
+    use crate::features::lifecycle_tests::{app_keeping, open_vault, write_switch};
+    use tauri::test::{get_ipc_response, MockRuntime};
+    use tauri::{App, Manager, WebviewWindowBuilder};
+
+    fn new(app: &App<MockRuntime>, label: &str, folder: &str) -> Result<String, String> {
+        let w = app.get_webview_window(label).unwrap_or_else(|| {
+            WebviewWindowBuilder::new(app, label, Default::default())
+                .build()
+                .unwrap()
+        });
+        let args = json!({ "folder": folder });
+        get_ipc_response(&w, request("plugin:excalidraw|drawing_new", args))
+            .map(|b| b.deserialize().unwrap())
+            .map_err(|e| e.to_string())
     }
-    // a later preview, past the keep time, sweeps the first
-    let later = now + previews::KEEP + Duration::from_secs(60);
-    // the file's mtime is real "now", so age it by asking from the future
-    let second = previews::save(base.path(), "x", "png", b"b", later).unwrap();
-    assert!(!first.exists() && second.exists());
-    // a symlink in the place of the folder is refused
-    #[cfg(unix)]
-    {
-        let other = TempDir::new().unwrap();
-        let b2 = TempDir::new().unwrap();
-        std::os::unix::fs::symlink(other.path(), b2.path().join(previews::FOLDER)).unwrap();
-        assert!(previews::save(b2.path(), "x", "png", b"c", now).is_err());
+
+    #[test]
+    fn a_new_drawing_is_an_empty_native_one_under_the_first_free_name() {
+        let (app, _dir) = app_keeping(vec![&Excalidraw]);
+        let v = Vaults::new();
+        let state = open_vault(&app, v.vault.path());
+        std::fs::create_dir(v.path("Plans")).unwrap();
+        assert_eq!(new(&app, "main", "").unwrap(), "Drawing.excalidraw");
+        assert_eq!(new(&app, "main", "").unwrap(), "Drawing 2.excalidraw");
+        let rel = new(&app, "main", "Plans/").unwrap();
+        assert_eq!(rel, "Plans/Drawing.excalidraw");
+        assert_eq!(v.scene(&rel), md::empty_scene());
+        // Writer's own write: the watcher does not report it as a change from outside
+        let written = v.vault.path().canonicalize().unwrap().join(&rel);
+        assert!(crate::watcher::is_self_write(&state, &written));
+        assert!(new(&app, "main", "Gone").unwrap_err().contains("Gone"));
+        assert!(!v.path("Gone").exists());
+    }
+
+    #[test]
+    fn it_is_allowed_from_main_and_workspace_windows_and_only_while_the_feature_is_on() {
+        let (app, _dir) = app_keeping(vec![&Excalidraw]);
+        for label in ["main", "w-1"] {
+            let err = new(&app, label, "").unwrap_err();
+            assert!(err.contains("No workspace is open"), "{label}: {err}");
+        }
+        assert!(new(&app, "stranger", "")
+            .unwrap_err()
+            .contains("not allowed"));
+        write_switch(app.handle(), "excalidraw", false);
+        let err = new(&app, "main", "").unwrap_err();
+        assert!(err.contains("Feature unavailable: excalidraw"), "{err}");
     }
 }
 

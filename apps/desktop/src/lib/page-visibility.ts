@@ -38,20 +38,28 @@ export function isPaneShown(el: Element): boolean {
   return !slot || slot.getAttribute(PAGE_ACTIVE_ATTR) !== "false";
 }
 
+/** Calls `onChange` each time the page that holds `el` is shown or hidden; returns the end of it.
+ *  The one observer of the slot's marker. `el` must be in its slot already. */
+export function watchPaneShown(el: Element, onChange: (shown: boolean) => void): () => void {
+  const slot = pageSlotOf(el);
+  if (!slot) return () => {};
+  let was = isPaneShown(el);
+  const mo = new MutationObserver(() => {
+    const shown = isPaneShown(el);
+    if (shown === was) return;
+    was = shown;
+    onChange(shown);
+  });
+  mo.observe(slot, { attributes: true, attributeFilter: [PAGE_ACTIVE_ATTR] });
+  return () => mo.disconnect();
+}
+
 /** Focus the editor when its page is revealed (tab switch): watches its slot's marker. The one
  *  extension for the note editor and the code editor. */
 export function focusOnReveal(isDisposed: () => boolean): Extension {
-  return ViewPlugin.define((view) => {
-    const slot = pageSlotOf(view.dom);
-    if (!slot) return { destroy() {} };
-    let wasShown = isPaneShown(view.dom);
-    const mo = new MutationObserver(() => {
-      if (isDisposed()) return;
-      const shown = isPaneShown(view.dom);
-      if (!wasShown && shown) view.focus();
-      wasShown = shown;
-    });
-    mo.observe(slot, { attributes: true, attributeFilter: [PAGE_ACTIVE_ATTR] });
-    return { destroy: () => mo.disconnect() };
-  });
+  return ViewPlugin.define((view) => ({
+    destroy: watchPaneShown(view.dom, (shown) => {
+      if (shown && !isDisposed()) view.focus();
+    }),
+  }));
 }

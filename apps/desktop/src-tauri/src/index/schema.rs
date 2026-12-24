@@ -1,4 +1,4 @@
-//! Schema v10 (`stamp_exempt`, the writes the stamper must not take for an outside edit, and
+//! Schema v11 (`blocks`, the tables a block id names; `stamp_exempt`, the writes the stamper must not take for an outside edit, and
 //! `files.stamp_at`, the raw `updated_at` property; `edges`, the note-graph table; `inline_fields`; `list_items` and the extended
 //! `tasks`; `files.kind` and `file_text`, the file-kind registry; `files.created_at`,
 //! `files.updated_at` and `files.stamp_hash`, the note timestamps), open-or-rebuild.
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// The core schema's version. The version stored in `meta` and compared on open is
 /// [`schema_version`]: this plus the suffix for the DDL features contribute.
-pub const SCHEMA_VERSION: &str = "10";
+pub const SCHEMA_VERSION: &str = "11";
 
 /// Core version plus `features::index_schema_suffix` (empty while no feature adds DDL), so a
 /// feature adding or changing a table rebuilds the rebuildable cache from its own folder.
@@ -130,6 +130,16 @@ CREATE TABLE tasks(
 );
 CREATE INDEX tasks_file ON tasks(file_id);
 CREATE INDEX tasks_due ON tasks(due) WHERE due IS NOT NULL;
+-- Block ids (`^id`) and the block each names (SPECs/charts-spec.md, Block ids on tables): `kind`
+-- is `table` (the only kind read so far; `md_table::named_tables`), lines are 1-based file lines,
+-- `start_line..=end_line` the block and `id_line` the line holding the id. An id may repeat in a
+-- note; the first by `id_line` is the one a link names. Matched without regard to case.
+CREATE TABLE blocks(
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  block_id TEXT NOT NULL, kind TEXT NOT NULL,
+  start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, id_line INTEGER NOT NULL
+);
+CREATE INDEX blocks_file ON blocks(file_id, block_id COLLATE NOCASE);
 CREATE TABLE headings(
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   level INTEGER NOT NULL, text TEXT NOT NULL, line INTEGER NOT NULL

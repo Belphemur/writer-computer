@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
+import vectors from "@shared/md-table-vectors.json";
 import {
   HEADER_ROW,
   cellAtOffset,
@@ -249,5 +250,25 @@ describe("delimited data", () => {
     expect(fmt(t)).toBe(["| n    | v   |", "| ---- | --- |", "| x\\|y | 1   |"].join("\n"));
     expect(tableFromDelimited("just text")).toBeNull();
     expect(fmt(tableFromGrid([["a"]]))).toBe(["| a   |", "| --- |"].join("\n"));
+  });
+});
+
+// The vectors the Rust reader (`src-tauri/src/md_table.rs`) passes too: what the editor draws as a
+// cell is what a chart reads.
+describe("shared table vectors (md-table-vectors.json)", () => {
+  test.each(vectors.rows.map((c) => [c.name, c] as const))("row: %s", (_name, c) => {
+    expect(scanRow(c.row).map((cell) => cell.text)).toEqual(c.cells);
+  });
+  test.each(vectors.tables.map((c) => [c.name, c] as const))("table: %s", (_name, c) => {
+    const t = parseTable(c.lines);
+    if (c.expect === null) {
+      expect(t).toBeNull();
+      return;
+    }
+    expect(t).not.toBeNull();
+    expect({ header: t!.header, align: t!.align, rows: t!.rows }).toEqual(c.expect);
+  });
+  test.each(vectors.plain.map((c) => [c.source, c] as const))("plain: %s", (_source, c) => {
+    expect(plainCellText(c.source)).toBe(c.text);
   });
 });

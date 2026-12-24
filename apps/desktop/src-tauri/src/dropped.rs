@@ -181,33 +181,26 @@ pub fn copy_tree(root: &Path, dest_dir: &str, source: &Path) -> Result<TreeCopy,
         let _ = fs::remove_dir_all(&staging);
         return Err("the folder could not be copied".into());
     }
-    for n in 0..10_000u32 {
-        let candidate = if n == 0 {
-            name.clone()
-        } else {
-            format!("{name} {n}")
-        };
-        let target = parent.join(&candidate);
-        if target.exists() {
-            continue;
+    // `proj`, `proj 1`, `proj 2`…: the first that nothing holds
+    let placed = vault_ops::first_free(&name, vault_ops::Numbering::FromOne, |name| {
+        let target = parent.join(name);
+        if vault_ops::taken(&target) {
+            return Ok(None);
         }
-        if fs::rename(&staging, &target).is_err() {
-            let _ = fs::remove_dir_all(&staging);
-            return Err("the folder could not be copied".into());
-        }
-        let rel = if dest_dir.is_empty() {
-            candidate
-        } else {
-            format!("{}/{candidate}", dest_dir.trim_matches('/'))
-        };
-        return Ok(TreeCopy {
-            rel,
-            files: plan.files.len(),
-            skipped: plan.skipped,
-        });
-    }
-    let _ = fs::remove_dir_all(&staging);
-    Err("too many folders with that name".into())
+        fs::rename(&staging, &target).map(|()| Some(name.to_string()))
+    });
+    let Ok(placed) = placed else {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("the folder could not be copied".into());
+    };
+    Ok(TreeCopy {
+        rel: match dest_dir.trim_matches('/') {
+            "" => placed,
+            dir => format!("{dir}/{placed}"),
+        },
+        files: plan.files.len(),
+        skipped: plan.skipped,
+    })
 }
 
 /// What dropping one path on a vault folder did.
@@ -405,6 +398,13 @@ mod tests {
         // a clash gets a suffix, the root works, nothing is left staged
         assert_eq!(copy_tree(&root, "docs", &src).unwrap().rel, "docs/proj 1");
         assert_eq!(copy_tree(&root, "", &src).unwrap().rel, "proj");
+        #[cfg(unix)]
+        {
+            // a link to nothing holds its name
+            std::os::unix::fs::symlink(root.join("gone"), root.join("proj 1")).unwrap();
+            assert_eq!(copy_tree(&root, "", &src).unwrap().rel, "proj 2");
+            assert!(root.join("proj 1").is_symlink());
+        }
         let staged = fs::read_dir(root.join("docs"))
             .unwrap()
             .filter(|e| {

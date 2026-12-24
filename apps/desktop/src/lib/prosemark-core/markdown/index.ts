@@ -7,6 +7,7 @@ import { nestedLinkAsPlainText } from "./nestedLinkAsPlainText";
 import { mathMarkdownSyntaxExtension } from "./mathMarkdown";
 import { spaceDestinationLinksMarkdownSyntaxExtension } from "./spaceDestinationLinks";
 import { setextDashUnderlineExtension } from "./setextDashUnderline";
+import { blockIdAfterTableExtension } from "./blockIdAfterTable";
 
 export { markdownTags } from "./tags";
 export {
@@ -22,6 +23,7 @@ export { emojiMarkdownSyntaxExtension, dashMarkdownSyntaxExtension } from "../fo
 export { mathDelimiterTag, mathFormulaTag, mathMarkdownSyntaxExtension } from "./mathMarkdown";
 export { spaceDestinationLinksMarkdownSyntaxExtension } from "./spaceDestinationLinks";
 export { setextDashUnderlineExtension } from "./setextDashUnderline";
+export { blockIdAfterTableExtension } from "./blockIdAfterTable";
 
 export const prosemarkMarkdownSyntaxExtensions = [
   additionalMarkdownSyntaxTags,
@@ -34,4 +36,5 @@ export const prosemarkMarkdownSyntaxExtensions = [
   mathMarkdownSyntaxExtension,
   footnoteMarkdownSyntaxExtension,
   setextDashUnderlineExtension,
+  blockIdAfterTableExtension,
 ];

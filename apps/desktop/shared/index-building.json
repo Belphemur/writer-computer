@@ -1,0 +1,4 @@
+{
+  "comment": "What every index command answers while the vault's first scan runs. Rust says it (commands/index.rs INDEX_BUILDING_MESSAGE, pinned by a test), the web knows the state by it (lib/content-search.ts isIndexBuildingError).",
+  "message": "the vault index is still being built; try again when it is ready"
+}

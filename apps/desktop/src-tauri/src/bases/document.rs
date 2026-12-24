@@ -16,10 +16,12 @@
 //! part of the model; callers that must keep them (the editor) patch text and
 //! only re-serialize on an explicit config change.
 
+use crate::index::frontmatter::strip_bom;
+use crate::index::yaml::{self, YNode};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::Value as Json;
 use std::fmt;
-use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
+use yaml_rust2::{Yaml, YamlLoader};
 
 /// A YAML-ish tree that keeps mapping order (serde_json's map does not unless
 /// its `preserve_order` feature is on, and we must not change features of
@@ -57,21 +59,19 @@ impl Node {
         }
     }
 
-    fn to_yaml(&self) -> Yaml {
+    /// The tree the one YAML emitter takes (`index::yaml::emit`).
+    fn to_ynode(&self) -> YNode {
         match self {
-            Node::Null => Yaml::Null,
-            Node::Bool(b) => Yaml::Boolean(*b),
-            Node::Int(i) => Yaml::Integer(*i),
-            Node::Real(f) => Yaml::Real(format!("{f}")),
-            Node::Str(s) => Yaml::String(s.clone()),
-            Node::Seq(v) => Yaml::Array(v.iter().map(Node::to_yaml).collect()),
-            Node::Map(m) => {
-                let mut h = yaml_rust2::yaml::Hash::new();
-                for (k, v) in m {
-                    h.insert(Yaml::String(k.clone()), v.to_yaml());
-                }
-                Yaml::Hash(h)
-            }
+            Node::Null => YNode::Null,
+            Node::Bool(b) => YNode::Bool(*b),
+            Node::Int(i) => YNode::Int(*i),
+            Node::Real(f) => YNode::Float(*f),
+            Node::Str(s) => YNode::Str {
+                s: s.clone(),
+                quoted: true,
+            },
+            Node::Seq(v) => YNode::Seq(v.iter().map(Node::to_ynode).collect()),
+            Node::Map(m) => YNode::Map(m.iter().map(|(k, v)| (k.clone(), v.to_ynode())).collect()),
         }
     }
 
@@ -689,6 +689,8 @@ impl Document {
     }
 
     pub fn parse(src: &str) -> Result<Document, DocumentError> {
+        // a byte order mark is no part of the first key
+        let src = strip_bom(src);
         let docs = YamlLoader::load_from_str(src).map_err(|e| DocumentError::Yaml {
             message: e.info().to_string(),
             line: e.marker().line(),
@@ -877,17 +879,7 @@ impl Document {
 
     /// Serialize back to YAML text (comments are not preserved).
     pub fn to_yaml(&self) -> String {
-        let y = self.to_node().to_yaml();
-        let mut out = String::new();
-        {
-            let mut e = YamlEmitter::new(&mut out);
-            // writing to a String cannot fail
-            let _ = e.dump(&y);
-        }
-        match out.strip_prefix("---\n") {
-            Some(s) => format!("{s}\n"),
-            None => format!("{out}\n"),
-        }
+        yaml::emit(&self.to_node().to_ynode())
     }
 }
 

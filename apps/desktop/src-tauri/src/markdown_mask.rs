@@ -67,15 +67,89 @@ pub fn obsidian_syntax(chars: &[char]) -> Vec<Range<usize>> {
     merged
 }
 
+/// Whether `c` may be part of a block id: Obsidian allows the letters A-Z and a-z, the digits 0-9
+/// and dashes (help.obsidian.md, "Link to a block in a note").
+pub fn is_block_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-'
+}
+
+/// Whether `id` (without its caret) is a block id: one or more [`is_block_id_char`]s.
+pub fn is_block_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(is_block_id_char)
+}
+
+/// The id of a line that holds only a block id (`^sales-q3`, surrounding blanks allowed), the way
+/// Obsidian names a structured block (a list, a quote, a table) on the line after it. `None` for
+/// any other line. Pinned with the web's `standaloneBlockId` by `shared/block-id-vectors.json`.
+pub fn standalone_block_id(line: &str) -> Option<&str> {
+    let id = line.trim().strip_prefix('^')?;
+    is_block_id(id).then_some(id)
+}
+
+/// The id that ends a line (` ^abc`, or a line that is only `^abc`): the name of a paragraph, a list
+/// item or a task. `None` for any other line. Whether the line is Markdown at all is
+/// [`line_classes`]' answer. The web's twin is `trailingBlockId`, pinned by
+/// `shared/block-id-vectors.json`.
+pub fn trailing_block_id(line: &str) -> Option<&str> {
+    let at = line.rfind('^')?;
+    let glued = line[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace());
+    (!glued).then(|| standalone_block_id(&line[at..])).flatten()
+}
+
+/// What a line of a note is to the one scanner ([`line_classes`]): enough for a reader of blocks
+/// (the tables a block id names, `md_table::named_tables`) to know where a block ends without a
+/// second copy of the Markdown rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineClass {
+    Blank,
+    /// A line of a fenced code block, its fences included.
+    Fence,
+    /// Front matter, indented code, a math block, a multi-line `<!-- -->` or `%%` comment, an HTML
+    /// block: text that is not Markdown.
+    Opaque,
+    /// An ATX heading.
+    Heading,
+    /// A line of a quote or a callout.
+    Quote,
+    /// A list item; `interrupts` when it may end a paragraph (CommonMark: a bullet with text, or an
+    /// ordered item numbered 1 with text), else a lazy line of the paragraph above.
+    ListItem {
+        interrupts: bool,
+    },
+    /// A thematic break.
+    Rule,
+    /// Any other line: paragraph text, a table row, a link definition, a setext underline.
+    Text,
+}
+
+/// The class of each line of `text` (split at `\n`, so `text.split('\n')` lines up with it).
+pub fn line_classes(text: &str) -> Vec<LineClass> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = scan(&chars).classes;
+    out.resize(text.split('\n').count(), LineClass::Blank);
+    out
+}
+
 /// What one pass over the note finds.
 struct Scan {
     blocks: Vec<Block>,
     syntax: Vec<Range<usize>>,
+    /// One per line of the note ([`line_classes`]).
+    classes: Vec<LineClass>,
 }
 
 fn scan(chars: &[char]) -> Scan {
     let mut syntax: Vec<Range<usize>> = Vec::new();
     let lines = split_lines(chars);
+    let mut classes = vec![LineClass::Blank; lines.len()];
+    fn mark(classes: &mut [LineClass], r: Range<usize>, class: LineClass) {
+        for c in &mut classes[r] {
+            *c = class;
+        }
+    }
     let mut masked = vec![false; chars.len()];
     let mut out: Vec<Block> = Vec::new();
     let mut open: Option<(usize, usize)> = None; // (first line, last line) of the open block
@@ -89,6 +163,7 @@ fn scan(chars: &[char]) -> Scan {
         {
             mask_range(&mut masked, lines[0].start..lines[close].end);
             syntax.push(lines[0].start..lines[close].end);
+            mark(&mut classes, 0..close + 1, LineClass::Opaque);
             i = close + 1;
         }
     }
@@ -123,6 +198,7 @@ fn scan(chars: &[char]) -> Scan {
                 .find(|&k| fence_closes(&line_text(chars, &lines[k]), fence_char, n));
             let last = close.unwrap_or(lines.len() - 1);
             mask_range(&mut masked, line.start..lines[last].end);
+            mark(&mut classes, i..last + 1, LineClass::Fence);
             i = last + 1;
             prev_blank = false;
             continue;
@@ -139,6 +215,7 @@ fn scan(chars: &[char]) -> Scan {
                     .unwrap_or(lines.len() - 1)
             };
             mask_range(&mut masked, line.start..lines[last].end);
+            mark(&mut classes, i..last + 1, LineClass::Opaque);
             i = last + 1;
             prev_blank = false;
             continue;
@@ -147,6 +224,7 @@ fn scan(chars: &[char]) -> Scan {
         if let Some(last) = comment_end(chars, &lines, i, trim) {
             flush(&mut open, &mut out, &mut masked, &mut syntax);
             mask_range(&mut masked, line.start..lines[last].end);
+            mark(&mut classes, i..last + 1, LineClass::Opaque);
             if trim.starts_with("%%") {
                 syntax.push(line.start..lines[last].end);
             }
@@ -162,6 +240,7 @@ fn scan(chars: &[char]) -> Scan {
                 last += 1;
             }
             mask_range(&mut masked, line.start..lines[last].end);
+            mark(&mut classes, i..last + 1, LineClass::Opaque);
             i = last + 1;
             prev_blank = false;
             continue;
@@ -187,12 +266,25 @@ fn scan(chars: &[char]) -> Scan {
                 }
             }
             mask_range(&mut masked, line.start..lines[last].end);
+            mark(&mut classes, i..last + 1, LineClass::Opaque);
             i = last + 1;
             prev_blank = false;
             continue;
         }
         // Everything below is text: classify the line, then extend or start a block.
         let kind = classify(&text, indent);
+        classes[i] = match kind {
+            LineKind::Rule => LineClass::Rule,
+            LineKind::Heading(_) => LineClass::Heading,
+            LineKind::Quote(_) | LineKind::QuoteStart(_) => LineClass::Quote,
+            LineKind::ListItem(w) => LineClass::ListItem {
+                interrupts: list_interrupts(&text, w),
+            },
+            LineKind::SetextUnderline
+            | LineKind::LinkDefinition
+            | LineKind::TableRow
+            | LineKind::Text => LineClass::Text,
+        };
         match kind {
             LineKind::Rule | LineKind::SetextUnderline => {
                 // a thematic break or the underline of a heading; the text above stays a block
@@ -288,6 +380,7 @@ fn scan(chars: &[char]) -> Scan {
     Scan {
         blocks: out,
         syntax,
+        classes,
     }
 }
 
@@ -540,6 +633,18 @@ fn classify(line: &str, indent: usize) -> LineKind {
         return LineKind::TableRow;
     }
     LineKind::Text
+}
+
+/// Whether a list item line of marker width `w` may interrupt a paragraph: it has text after its
+/// marker, and an ordered one is numbered 1 (CommonMark).
+fn list_interrupts(line: &str, w: usize) -> bool {
+    let t = line.trim_start();
+    let has_text = line.chars().skip(w).any(|c| !c.is_whitespace());
+    let ordered = t.starts_with(|c: char| c.is_ascii_digit());
+    has_text
+        && (!ordered
+            || t.trim_start_matches('0').starts_with("1.")
+            || t.trim_start_matches('0').starts_with("1)"))
 }
 
 /// Width (from line start) of a list marker and the whitespace after it, plus a task box.
@@ -825,13 +930,13 @@ fn inline_pass(
             }
             '^' => {
                 // a block id at the end of a line: ` ^abc123`
-                if prev.is_none_or(|p| p == ' ') {
-                    let le = line_end(i);
-                    let id = &chars[i + 1..le];
-                    if !id.is_empty() && id.iter().all(|c| c.is_ascii_alphanumeric() || *c == '-') {
-                        mask_range(masked, i..le);
-                        syntax.push(i..le);
-                        i = le;
+                if prev.is_none_or(char::is_whitespace) {
+                    let rest: String = chars[i..line_end(i)].iter().collect();
+                    if let Some(id) = standalone_block_id(&rest) {
+                        let e = i + 1 + id.len();
+                        mask_range(masked, i..e);
+                        syntax.push(i..e);
+                        i = e;
                         continue;
                     }
                 }
@@ -1091,5 +1196,32 @@ mod tests {
     fn obsidian_syntax_skips_code_and_merges_neighbours() {
         assert_eq!(syntax("`[[x]]` and\n\n```\n[[y]]\n```\n"), "");
         assert_eq!(syntax("[[a]][[b]]"), "[[a]][[b]]");
+    }
+
+    #[test]
+    fn line_classes_tell_blocks_apart() {
+        use LineClass::*;
+        let text = "---\nx: 1\n---\n# H\n> q\n- a\n2. b\n1. c\n-\n***\ntext\n\n```\ncode\n```\n";
+        assert_eq!(
+            line_classes(text),
+            [
+                Opaque,
+                Opaque,
+                Opaque,
+                Heading,
+                Quote,
+                ListItem { interrupts: true },
+                ListItem { interrupts: false },
+                ListItem { interrupts: true },
+                Text,
+                Rule,
+                Text,
+                Blank,
+                Fence,
+                Fence,
+                Fence,
+                Blank,
+            ]
+        );
     }
 }

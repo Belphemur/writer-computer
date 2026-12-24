@@ -16,6 +16,7 @@ const host = vi.hoisted(() => ({
   resolved: "/v/Papers/paper.pdf" as string | null,
   opened: [] as (string | [string, string])[],
   calls: [] as [string, unknown][],
+  batches: new Set<(batch: unknown) => void>(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args: unknown) => {
@@ -26,7 +27,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
   convertFileSrc: (p: string) => `asset://${p}`,
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (event: string, handler: (e: { payload: unknown }) => void) => {
+    const h = (payload: unknown) => handler({ payload });
+    if (event === "index://changed") host.batches.add(h);
+    return () => host.batches.delete(h);
+  }),
+}));
 vi.mock("@/hooks/editor-api", async (orig) => ({
   ...(await orig<object>()),
   getActiveFilePath: () => "/v/Notes/plan.md",
@@ -37,6 +44,7 @@ vi.mock("@/hooks/editor-api", async (orig) => ({
 vi.mock("@/hooks/workspace-api", async (orig) => ({
   ...(await orig<object>()),
   getWorkspaceRoot: () => "/v",
+  getWorkspaceEventIdentity: () => ({ root: "/v", epoch: 1 }),
 }));
 vi.mock("../web/lib/pdf-lib", () => ({ openDocument: vi.fn(async () => host.doc) }));
 
@@ -215,5 +223,18 @@ describe("the embed", () => {
     await mount();
     expect(box().textContent).toBe("PDF not found: paper.pdf");
     expect(host.calls.some(([c]) => c === "read_document")).toBe(false);
+  });
+
+  it("a PDF added after the note opened appears by itself, at its page", async () => {
+    host.resolved = null;
+    await mount(3);
+    host.resolved = "/v/Papers/paper.pdf";
+    await act(async () => {
+      for (const h of host.batches) {
+        h({ root: "/v", epoch: 1, paths: ["Papers/paper.pdf"], full: false });
+      }
+    });
+    await flush(200);
+    expect(label()).toBe("3 / 10");
   });
 });

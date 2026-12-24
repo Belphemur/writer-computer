@@ -20,7 +20,7 @@ import { ExpressionInput } from "./expression-input";
 import type { MenuContext } from "./menu-context";
 import { PropertySelect, useVaultProperties } from "./property-select";
 import { FIELD, SMALL_BUTTON, ToolbarMenu } from "./toolbar-menu";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 import { Dropdown } from "@/components/dropdown/dropdown";
 
 const OPERATOR_OPTIONS = FILTER_OPERATORS.map((o) => ({ value: o.id, label: o.label }));

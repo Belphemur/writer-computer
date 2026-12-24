@@ -111,6 +111,16 @@ mod tests {
     }
 
     #[test]
+    fn a_converted_block_is_the_windows_own_new_file() {
+        crate::features::lifecycle_tests::convert_makes_an_own_file(
+            &Tasks,
+            "plugin:tasks|tasks_convert_block",
+            json!({"path": "Notes/Plan.md", "source": "not done", "write": true}),
+            "Notes/Plan tasks.base",
+        );
+    }
+
+    #[test]
     fn the_cli_commands_are_tagged_with_the_feature() {
         let cmds = Feature::<MockRuntime>::cli_commands(&Tasks);
         assert_eq!(cmds.len(), 3);

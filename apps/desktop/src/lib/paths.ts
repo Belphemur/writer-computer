@@ -199,6 +199,12 @@ export function isBasePath(path: string): boolean {
   return path.toLowerCase().endsWith(".base");
 }
 
+/** Is this a chart (`.chart`)? Core claims the path for the `chart` page kind; what a chart shows is
+ *  the `charts` feature's. */
+export function isChartPath(path: string): boolean {
+  return path.toLowerCase().endsWith(".chart");
+}
+
 /** Is this an Excalidraw drawing (`.excalidraw.md` or `.excalidraw`)? Core claims the path for the
  *  `drawing` page kind; what a drawing shows is the `excalidraw` feature's. */
 export function isDrawingPath(path: string): boolean {

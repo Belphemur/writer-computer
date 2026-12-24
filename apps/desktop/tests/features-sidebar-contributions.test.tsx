@@ -80,6 +80,7 @@ beforeEach(() => {
   // must not see.
   useSettingsStore.setState({
     settings: {
+      "features.charts.enabled": false,
       "features.graph.enabled": false,
       "features.tasks.enabled": false,
       "features.agent.enabled": false,

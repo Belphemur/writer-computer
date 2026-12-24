@@ -68,6 +68,12 @@ describe("filesystem IPC wrappers", () => {
     });
   });
 
+  test("duplicateFile calls correct command", async () => {
+    mockedInvoke.mockResolvedValue("/a copy.md");
+    expect(await ipc.duplicateFile("/a.md", "text")).toBe("/a copy.md");
+    expect(mockedInvoke).toHaveBeenCalledWith("duplicate_file", { path: "/a.md", content: "text" });
+  });
+
   test("createDirectory calls correct command", async () => {
     mockedInvoke.mockResolvedValue({ name: "dir", path: "/dir", is_dir: true });
     await ipc.createDirectory("/dir");

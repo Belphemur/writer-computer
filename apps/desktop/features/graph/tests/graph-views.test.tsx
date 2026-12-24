@@ -31,9 +31,9 @@ const ipc = vi.hoisted(() => ({
   graphConfigWrite: vi.fn(async () => {}),
   noteFrontmatter: vi.fn(async () => ({})),
   vaultPropertyNames: vi.fn(async () => ["status"]),
-  onIndexChanged: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
+vi.mock("@/lib/content-search", { spy: true });
 // The mocked canvas reports its first frame only when a test says so (`probe.frame()`).
 const probe = vi.hoisted(() => ({
   webgl: true,
@@ -98,6 +98,7 @@ import { DEFAULT_CONFIG } from "../web/config";
 import { openGlobalGraph } from "../web/actions";
 import { NodeCard } from "../web/node-card";
 import graph from "../web";
+import { onIndexChanged, type IndexChangedPayload } from "@/lib/content-search";
 import { GraphView } from "../web/graph-view";
 import { NodeList } from "../web/node-list";
 import { applySpec, buildSpec, createModel } from "../web/model";
@@ -124,7 +125,7 @@ beforeEach(() => {
   probe.throwOnRender = null;
   ipc.graphSlice.mockResolvedValue(smallSlice());
   ipc.graphStats.mockResolvedValue({ notes: 25000, edges: 1, unresolved: 0, components: 1 });
-  ipc.onIndexChanged.mockResolvedValue(() => {});
+  vi.mocked(onIndexChanged).mockResolvedValue(() => {});
   useGraphConfig.getState().reset();
   el = document.createElement("div");
   document.body.append(el);
@@ -426,6 +427,17 @@ describe("node info card", () => {
   });
 });
 
+/** Sends a batch of the open workspace to what is mounted after this. */
+function indexChanges() {
+  let send: (batch: IndexChangedPayload) => void = () => {};
+  vi.mocked(onIndexChanged).mockImplementation(async (h) => {
+    send = h;
+    return () => {};
+  });
+  return (batch: Pick<IndexChangedPayload, "full" | "paths">) =>
+    send({ root: "/vault", epoch: 1, ...batch });
+}
+
 describe("live updates", () => {
   it("refetches only for batches that concern the slice", () => {
     expect(batchAffects({ full: true, paths: [] }, new Set(), true)).toBe(true);
@@ -435,11 +447,7 @@ describe("live updates", () => {
   });
 
   it("an index change refetches once after the debounce", async () => {
-    let fire: (b: { full: boolean; paths: string[] }) => void = () => {};
-    ipc.onIndexChanged.mockImplementation(async (h) => {
-      fire = h;
-      return () => {};
-    });
+    const fire = indexChanges();
     act(() => root.render(<GraphView location={{ kind: "graph" }} isActive tabId="t1" />));
     await flush();
     await flush();
@@ -517,11 +525,7 @@ describe("graph progress", () => {
   });
 
   it("a background refetch after an index change shows no indicator", async () => {
-    let fire: (b: { full: boolean; paths: string[] }) => void = () => {};
-    ipc.onIndexChanged.mockImplementation(async (h) => {
-      fire = h;
-      return () => {};
-    });
+    const fire = indexChanges();
     render();
     await flush();
     await flush();

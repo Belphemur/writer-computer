@@ -155,15 +155,6 @@ export interface NotePropertyRemoveArgs {
   name: string;
 }
 
-/** `index://changed` payload. */
-export interface IndexChangedEvent {
-  epoch: number;
-  root: string;
-  /** Vault-relative paths written or removed. Empty with `full` set. */
-  paths: string[];
-  full: boolean;
-}
-
 /** One vault property from the index (`index_properties`). */
 export interface VaultProperty {
   key: string;

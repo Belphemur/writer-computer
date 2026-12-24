@@ -32,7 +32,9 @@ import {
   splitByRanges,
   type ContentSearchHit,
   type ContentSearchPage,
+  type IndexChangedPayload,
 } from "../src/lib/content-search";
+import building from "@shared/index-building.json";
 import { searchHitOpenerContributions } from "../src/lib/features/search-hit-openers";
 import { useUIStore } from "../src/stores/ui-store";
 import { useWorkspaceStore } from "../src/stores/workspace-store";
@@ -87,9 +89,7 @@ describe("splitByRanges", () => {
   });
 
   it("recognises the backend's building error", () => {
-    expect(isIndexBuildingError("IO error: the vault index is still being built; try again")).toBe(
-      true,
-    );
+    expect(isIndexBuildingError(`IO error: ${building.message}`)).toBe(true);
     expect(isIndexBuildingError(new Error("boom"))).toBe(false);
   });
 });
@@ -114,7 +114,7 @@ describe("hit places", () => {
 describe("ContentSearchPalette", () => {
   let host: HTMLDivElement;
   let root: Root;
-  let changed: ((e: { payload: { full: boolean; paths: string[] } }) => void) | null;
+  let changed: ((e: { payload: IndexChangedPayload }) => void) | null;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -135,7 +135,7 @@ describe("ContentSearchPalette", () => {
       disconnect() {}
     };
     Element.prototype.scrollIntoView = () => {};
-    useWorkspaceStore.setState({ root: "/ws" });
+    useWorkspaceStore.setState({ root: "/ws", workspaceEpoch: 1 });
     useUIStore.setState({
       isCommandPaletteOpen: true,
       commandPaletteIntent: "search-notes",
@@ -334,7 +334,7 @@ describe("ContentSearchPalette", () => {
     await settle();
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("disk exploded");
 
-    mockedInvoke.mockRejectedValueOnce("IO error: the vault index is still being built; try again");
+    mockedInvoke.mockRejectedValueOnce(`IO error: ${building.message}`);
     await type("zzzzz");
     await settle();
     expect(text()).toContain("Index is being built…");
@@ -342,19 +342,19 @@ describe("ContentSearchPalette", () => {
 
   it("retries a search that hit a cold index when the full index change arrives", async () => {
     mockedInvoke
-      .mockRejectedValueOnce("IO error: the vault index is still being built; try again")
+      .mockRejectedValueOnce(`IO error: ${building.message}`)
       .mockResolvedValueOnce(page(hit("Ready.md", 1, "now it works", [[0, 3]])));
     await mount();
     await type("works");
     await settle();
     expect(text()).toContain("Index is being built…");
     await act(async () => {
-      changed?.({ payload: { full: false, paths: ["a.md"] } });
+      changed?.({ payload: { root: "/ws", epoch: 1, full: false, paths: ["a.md"] } });
     });
     await settle();
     expect(mockedInvoke).toHaveBeenCalledTimes(1); // partial batches do not retry
     await act(async () => {
-      changed?.({ payload: { full: true, paths: [] } });
+      changed?.({ payload: { root: "/ws", epoch: 1, full: true, paths: [] } });
     });
     await settle();
     expect(mockedInvoke).toHaveBeenCalledTimes(2);

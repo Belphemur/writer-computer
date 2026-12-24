@@ -5,7 +5,7 @@ import { getFileName } from "@/lib/paths";
 import type { MenuContext } from "./menu-context";
 import { copyResultsAsMarkdown, exportResultsAsCsv } from "./results-actions";
 import { FIELD, SMALL_BUTTON, ToolbarMenu } from "./toolbar-menu";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 
 function LimitField({ ctx }: { ctx: MenuContext }) {
   const current = ctx.view.limit === null ? "" : String(ctx.view.limit);

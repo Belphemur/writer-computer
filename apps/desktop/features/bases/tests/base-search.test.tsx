@@ -10,6 +10,7 @@ vi.mock("../web/lib/row-index", async (orig) => {
   const real = await orig<typeof import("../web/lib/row-index")>();
   return { ...real, indexRows: vi.fn(real.indexRows) };
 });
+vi.mock("@/lib/content-search", { spy: true });
 vi.mock("../web/ipc", () => ({
   baseList: vi.fn(),
   baseRead: vi.fn(),
@@ -18,7 +19,6 @@ vi.mock("../web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
@@ -31,7 +31,8 @@ import * as rowIndex from "../web/lib/row-index";
 import { filterResult, summariesMasked } from "../web/lib/row-search";
 import { activeSearch } from "../web/lib/search-controller";
 import * as ipc from "../web/ipc";
-import type { BaseQueryResult, IndexChangedEvent, Row } from "../web/lib/types";
+import { onIndexChanged, type IndexChangedPayload } from "@/lib/content-search";
+import type { BaseQueryResult, Row } from "../web/lib/types";
 import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import {
@@ -171,7 +172,7 @@ const count = () => host.querySelector("[data-base-count]")?.textContent;
 beforeEach(() => {
   vi.clearAllMocks();
   stubLayout();
-  vi.mocked(ipc.onIndexChanged).mockResolvedValue(() => {});
+  vi.mocked(onIndexChanged).mockResolvedValue(() => {});
   vi.mocked(ipc.indexProperties).mockResolvedValue([]);
   vi.mocked(ipc.noteProperties).mockResolvedValue({
     properties: {},
@@ -249,8 +250,8 @@ describe("search box behaviour", () => {
   });
 
   it("keeps the filter across a real requery and never writes anything", async () => {
-    let onIndex: ((e: IndexChangedEvent) => void) | null = null;
-    vi.mocked(ipc.onIndexChanged).mockImplementation(async (h) => {
+    let onIndex: ((e: IndexChangedPayload) => void) | null = null;
+    vi.mocked(onIndexChanged).mockImplementation(async (h) => {
       onIndex = h;
       return () => {};
     });

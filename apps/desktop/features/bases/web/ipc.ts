@@ -8,7 +8,6 @@
 // property pickers) and the `.base` write (`write_file`, the app's one file write path).
 // `tests/bases-ipc.test.ts` pins every wrapper to the bindings and the manifest.
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import * as tauri from "@/lib/tauri";
 import { commands } from "./bindings";
 
@@ -39,7 +38,6 @@ import type {
   BaseQueryTextArgs,
   BaseReadResult,
   Cell,
-  IndexChangedEvent,
   NoteProperties,
   NotePropertyRemoveArgs,
   NotePropertySetArgs,
@@ -81,11 +79,6 @@ export async function notePropertySet(args: NotePropertySetArgs): Promise<void> 
 
 export async function notePropertyRemove(args: NotePropertyRemoveArgs): Promise<void> {
   await commands.notePropertyRemove(args.path, args.name);
-}
-
-/** Subscribe to the vault index's change batches. Resolves to the unsubscribe function. */
-export function onIndexChanged(handler: (event: IndexChangedEvent) => void): Promise<UnlistenFn> {
-  return listen<IndexChangedEvent>("index://changed", (event) => handler(event.payload));
 }
 
 /** Evaluate one expression with `thisPath` as the current row and `this`. */

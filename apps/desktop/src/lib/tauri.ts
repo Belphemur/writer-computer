@@ -63,6 +63,11 @@ export function createFile(path: string): Promise<FileContent> {
   return invoke("create_file", { path });
 }
 
+/** `content` as a new file beside `path` (`note copy.md`, numbered when taken); its path. */
+export function duplicateFile(path: string, content: string): Promise<string> {
+  return invoke("duplicate_file", { path, content });
+}
+
 export function createDirectory(path: string): Promise<DirEntry> {
   return invoke("create_directory", { path });
 }
