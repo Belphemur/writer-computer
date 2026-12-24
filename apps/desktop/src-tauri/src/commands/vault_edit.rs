@@ -57,7 +57,8 @@ impl<R: Runtime> WindowCreates<R> {
     }
 
     /// The file `at` was just made (absolute, as the sidebar spells it): marks it as Writer's own
-    /// write (the watcher waits longer than this), reads it into `index` when the caller needs its
+    /// write (in time when the file came through a temporary name, whose own event opens the
+    /// watcher's debounce; a file made directly under its final name can be seen first), reads it into `index` when the caller needs its
     /// name to resolve at once, and tells the window. Blocking.
     pub(crate) fn made(&self, at: &Path, index: Option<&Index>) {
         let abs = at.canonicalize().unwrap_or_else(|_| at.to_path_buf());
