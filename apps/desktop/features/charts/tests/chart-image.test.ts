@@ -178,33 +178,71 @@ describe("the legend of an image", () => {
           ],
         );
 
+  /** Every name has its entry, whose text begins with `start`: inside the image, over no other, and
+   *  under the plot. */
+  async function expectWholeLegend(
+    type: ChartType,
+    names: string[],
+    start: (i: number) => string,
+  ): Promise<void> {
+    env.answer = chartOf(type, names);
+    const { data } = await render("svg");
+    expect(texts(data).filter((t) => /^\d+\/\d+$/.test(t ?? ""))).toEqual([]);
+    const boxes = legendBoxes(data);
+    expect(boxes).toHaveLength(names.length);
+    for (const [i, b] of boxes.entries()) {
+      expect(b.x).toBeGreaterThanOrEqual(12);
+      expect(b.right).toBeLessThanOrEqual(IMAGE_SIZE.width - 12);
+      expect(b.bottom).toBeLessThanOrEqual(IMAGE_SIZE.height - 8);
+      const next = boxes[i + 1];
+      if (next) expect(next.x >= b.right || next.y >= b.bottom).toBe(true);
+    }
+    for (let i = 0; i < names.length; i++)
+      expect(texts(data).some((t) => t?.startsWith(start(i)))).toBe(true);
+    if (type === "bar") {
+      // the names of the x axis are the lowest thing of the plot
+      const axis = [...parse(data).querySelectorAll("text")].find((t) => t.textContent === "Jan")!;
+      const y = Number(/[ ,]([-\d.]+)\)/.exec(axis.getAttribute("transform")!)![1]);
+      expect(y + 12).toBeLessThanOrEqual(Math.min(...boxes.map((b) => b.y)));
+    }
+  }
+
   for (const type of ["bar", "pie"] as ChartType[])
     for (const n of [1, 10, 20, 50])
       for (const [length, name] of Object.entries({ short, long }))
-        it(`${type}: ${n} ${length} names are all there, inside the image and apart`, async () => {
-          env.answer = chartOf(type, many(n, name));
-          const { data } = await render("svg");
-          expect(texts(data).filter((t) => /^\d+\/\d+$/.test(t ?? ""))).toEqual([]);
-          const boxes = legendBoxes(data);
-          expect(boxes).toHaveLength(n);
-          for (const [i, b] of boxes.entries()) {
-            expect(b.x).toBeGreaterThanOrEqual(12);
-            expect(b.right).toBeLessThanOrEqual(IMAGE_SIZE.width - 12);
-            expect(b.bottom).toBeLessThanOrEqual(IMAGE_SIZE.height - 8);
-            const next = boxes[i + 1];
-            if (next) expect(next.x >= b.right || next.y >= b.bottom).toBe(true);
-          }
-          for (let i = 0; i < n; i++) {
-            const start = length === "short" ? short(i) : `${i} a name`;
-            expect(texts(data).some((t) => t?.startsWith(start))).toBe(true);
-          }
-          if (type === "bar") {
-            // the names of the x axis are the lowest thing of the plot
-            const axis = [...parse(data).querySelectorAll("text")].find(
-              (t) => t.textContent === "Jan",
-            )!;
-            const y = Number(/[ ,]([-\d.]+)\)/.exec(axis.getAttribute("transform")!)![1]);
-            expect(y + 12).toBeLessThanOrEqual(Math.min(...boxes.map((b) => b.y)));
+        it(`${type}: ${n} ${length} names are all there, inside the image and apart`, () =>
+          expectWholeLegend(
+            type,
+            many(n, name),
+            length === "short" ? short : (i) => `${i} a name`,
+          ));
+
+  // what a machine measures depends on its fonts: one with no CJK glyph gives a line (the width of
+  // `国`, by the renderer's rule) lower than the icon, and a wide font fewer names to a row
+  for (const [font, factor] of [
+    ["low", { line: 0.6, text: 1 }],
+    ["wide", { line: 1, text: 1.5 }],
+  ] as const)
+    for (const type of ["bar", "pie"] as ChartType[])
+      for (const name of [short, long])
+        it(`${type}: 50 names like "${name(1).slice(0, 8)}" in a ${font} font are too`, async () => {
+          const context = Object.getPrototypeOf(document.createElement("canvas").getContext("2d"));
+          const real = context.measureText as (text: string) => TextMetrics;
+          const measure = vi.spyOn(context, "measureText").mockImplementation(function (
+            this: unknown,
+            text: unknown,
+          ) {
+            const { width } = real.call(this, text as string);
+            return { width: width * (text === "国" ? factor.line : factor.text) };
+          });
+          // a name of its own: the renderer keeps what it measured of a font
+          document.body.style.fontFamily = `"${font} ${type} ${name.name}"`;
+          try {
+            await expectWholeLegend(type, many(50, name), name === short ? short : (i) => `${i} a`);
+            expect(measure).toHaveBeenCalled();
+          } finally {
+            measure.mockRestore();
+            document.body.style.fontFamily = "";
           }
         });
 

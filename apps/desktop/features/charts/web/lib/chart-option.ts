@@ -162,7 +162,17 @@ export interface OptionContext {
 
 /** The legend's sizes, in pixels. Written out though some are ECharts' own: an image counts its rows
  *  with them. */
-const LEGEND = { font: 12, icon: 10, gap: 10, padding: 5, side: 12, bottom: 8 };
+const LEGEND = {
+  font: 12,
+  icon: 10,
+  /** What the outline of an icon adds to its size, half on each side: ECharts draws one of 2 when
+   *  the series has a border, and counts it in the entry's box. */
+  outline: 2,
+  gap: 10,
+  padding: 5,
+  side: 12,
+  bottom: 8,
+};
 /** The part of an image its legend may take. 50 series, the most a chart draws, need less. */
 const LEGEND_SHARE = 0.6;
 
@@ -188,13 +198,13 @@ function wrappedLegend(
   let fits = 0;
   for (const name of shown) {
     const text = size(name);
-    // the icon, its distance to the text (5), and a pixel for rounding
-    const entry = LEGEND.icon + 5 + Math.min(textWidth, Math.ceil(text.width)) + 1;
+    // the icon with the left half of its outline, its distance to the text (5), and the text
+    const entry = LEGEND.outline / 2 + LEGEND.icon + 5 + Math.min(textWidth, Math.ceil(text.width));
     if (x > 0 && x + entry > across) {
       above = rows + gap;
       x = row = 0;
     }
-    row = Math.max(row, Math.ceil(text.height), LEGEND.icon);
+    row = Math.max(row, Math.ceil(text.height), LEGEND.icon + LEGEND.outline);
     if (above + row > room) break;
     rows = above + row;
     x += entry + gap;

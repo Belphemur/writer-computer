@@ -174,15 +174,16 @@ fn already_exists(rel: &str) -> IpcError {
     )
 }
 
-/// Where the image `rel` of the vault goes. A link that leads out of the vault, or nowhere, is
-/// refused.
+/// Where the image `rel` of the vault goes. A link at that name is refused, wherever it leads: a
+/// note is saved through its link, but an image written over the file behind one would replace
+/// something that is not that image.
 fn target_of(root: &Path, rel: &str) -> Result<PathBuf, IpcError> {
     let abs = vault_ops::confine(root, rel)?.abs;
-    // a link that resolved is not in `abs` any more
-    if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+    // asked of the name as given: `abs` is what the link leads to
+    if std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(IpcError::new(
             ErrorCode::InvalidPath,
-            format!("{rel} is a link that leads nowhere"),
+            format!("{rel} is a link, which an image is never written through"),
         ));
     }
     Ok(abs)
@@ -439,6 +440,37 @@ mod tests {
                 assert!(out.is_err(), "{case}");
                 let now = std::fs::read_to_string(&theirs).ok();
                 assert_eq!(now.as_deref(), there.then_some("theirs"), "{case}");
+            }
+        }
+    }
+
+    /// The link stays in the vault, where its confinement has nothing against it: the file behind it
+    /// is not the image, `overwrite` or not.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_is_never_written_over_the_file_behind_a_link_in_the_vault() {
+        for (name, args) in writing() {
+            for before in [true, false] {
+                let (v, _) = vault();
+                let note = v.path().join("Note.md");
+                std::fs::write(&note, "mine").unwrap();
+                let (to, link) = (note.clone(), v.path().join("Pics/A.svg"));
+                let plant = move || std::os::unix::fs::symlink(&to, &link).unwrap();
+                let out = if before {
+                    plant();
+                    draw(&v, name, args.clone(), || {})
+                } else {
+                    draw(&v, name, args.clone(), plant)
+                };
+                let case = format!("{name} {args} before={before}");
+                let err = out.expect_err(&case);
+                assert_eq!(
+                    err.message, "Pics/A.svg is a link, which an image is never written through",
+                    "{case}"
+                );
+                assert_eq!(std::fs::read_to_string(&note).unwrap(), "mine", "{case}");
+                let leaf = std::fs::symlink_metadata(v.path().join("Pics/A.svg")).unwrap();
+                assert!(leaf.file_type().is_symlink(), "{case}");
             }
         }
     }

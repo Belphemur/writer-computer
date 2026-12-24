@@ -75,7 +75,8 @@ fn too_many(spec: &ChartSpec, points: &str) -> Problem {
 /// than a few dozen names is not read; it also bounds the drawn table (rows times series).
 pub const MAX_SERIES: usize = 50;
 
-/// Every key of the spec that names a column the source does not have, or one of the wrong type. A
+/// Every key of the spec that names a column the source does not have, or one of the wrong type,
+/// but for the series that are not drawn (a pie's after its first: a warning says so). A
 /// column with no value at all has no wrong type: a source with no rows (yet) is a chart with no
 /// data, not a broken one.
 pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
@@ -107,7 +108,7 @@ pub fn check_columns(spec: &ChartSpec, table: &Table) -> Vec<Problem> {
             Some(_) => {}
         }
     }
-    for s in &spec.y {
+    for s in spec.drawn() {
         let key = format!("y[{}].field", s.at);
         match column(&s.field) {
             None => out.push(Problem::new(key, missing(&s.field))),
@@ -594,6 +595,13 @@ mod tests {
             ));
             let xs: Vec<String> = draw(&s, &t).rows.iter().map(|r| r.x.text()).collect();
             assert_eq!(xs, want, "{sort}");
+            // so a limit keeps the rows with a value
+            let s = ChartSpec {
+                limit: Some(2),
+                ..s
+            };
+            let xs: Vec<String> = draw(&s, &t).rows.iter().map(|r| r.x.text()).collect();
+            assert_eq!(xs, want[..2], "{sort} limited");
         }
     }
 
@@ -623,6 +631,24 @@ mod tests {
     fn a_pie_draws_its_first_series() {
         let s = spec("type: pie\nx: region\ny:\n  - field: revenue\n    aggregate: sum\n  - field: cost\n    aggregate: sum\n");
         assert_eq!(draw(&s, &sales()).header(), ["region", "revenue"]);
+    }
+
+    /// The series a pie leaves out break nothing: neither their column nor their missing aggregate.
+    #[test]
+    fn a_pie_is_not_held_to_the_series_it_leaves_out() {
+        let first = "type: pie\nx: region\ny:\n  - field: revenue\n    aggregate: sum\n";
+        let alone = draw(&spec(first), &sales());
+        for rest in [
+            "  - field: nope\n",
+            "  - field: month\n",
+            "  - field: cost\n",
+        ] {
+            let s = spec(&format!("{first}{rest}"));
+            assert_eq!(check_columns(&s, &sales()), [], "{rest}");
+            assert_eq!(draw(&s, &sales()).rows, alone.rows, "{rest}");
+        }
+        let bar = format!("{first}  - field: nope\n    aggregate: sum\n").replace("pie", "bar");
+        assert_eq!(check_columns(&spec(&bar), &sales()).len(), 1);
     }
 
     #[test]

@@ -167,9 +167,10 @@ impl ChartSpec {
             || self.columns.iter().any(|(c, _)| c == name)
     }
 
-    /// Do the series combine rows (they all have an aggregate)?
+    /// Do the drawn series combine rows (they all have an aggregate)?
     pub fn aggregates(&self) -> bool {
-        self.y.iter().all(|s| s.aggregate.is_some()) && !self.y.is_empty()
+        let drawn = self.drawn();
+        drawn.iter().all(|s| s.aggregate.is_some()) && !drawn.is_empty()
     }
 }
 
@@ -614,8 +615,9 @@ impl Check {
 
     /// The rules between keys.
     fn rules(&mut self, spec: &ChartSpec) {
-        let some = spec.y.iter().filter(|s| s.aggregate.is_some()).count();
-        if some > 0 && some < spec.y.len() {
+        let drawn = spec.drawn();
+        let some = drawn.iter().filter(|s| s.aggregate.is_some()).count();
+        if some > 0 && some < drawn.len() {
             self.problem(
                 "y",
                 "some series have an aggregate and some do not; give every series one, or none",
