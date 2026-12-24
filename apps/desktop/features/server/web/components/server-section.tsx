@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { confirmAction } from "@/lib/tauri";
 import { describeError } from "@/lib/logger";
 import * as ipc from "../ipc";
+import { ServerSetupDialog } from "./setup-dialog";
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
@@ -26,8 +27,10 @@ export function ServerSection() {
   const [hosts, setHosts] = useState<ipc.HostRecord[] | null>(null);
   const [checks, setChecks] = useState<Record<string, ipc.HostCheck>>({});
   const [error, setError] = useState<string | null>(null);
+  const [setup, setSetup] = useState(false);
   const [logsFor, setLogsFor] = useState<string | null>(null);
   const [logs, setLogs] = useState<ipc.HostLogLine[]>([]);
+  const [containerLogs, setContainerLogs] = useState<string>("");
   const [logsError, setLogsError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -70,9 +73,17 @@ export function ServerSection() {
     }
     setLogsFor(host.id);
     setLogs([]);
+    setContainerLogs("");
     setLogsError(null);
     try {
-      setLogs(await ipc.logsTail(host.id, "serve", 100));
+      const [tail, container] = await Promise.all([
+        ipc.logsTail(host.id, "serve", 100),
+        ipc
+          .containerLogs(host.container ?? "writer-server", host.context ?? null, 100)
+          .catch(() => ""),
+      ]);
+      setLogs(tail);
+      setContainerLogs(container);
     } catch (e) {
       setLogsError(message(e));
     }
@@ -174,16 +185,31 @@ export function ServerSection() {
                       <p role="alert" className="text-[13px]">
                         {logsError}
                       </p>
-                    ) : logs.length === 0 ? (
-                      <p className={MUTED}>No log lines.</p>
                     ) : (
-                      <ul className="max-h-48 space-y-1 overflow-auto font-mono text-[11px] text-[var(--text-muted)]">
-                        {logs.map((l, n) => (
-                          <li key={n}>
-                            {l.ts} {l.level} {l.target}: {l.message}
-                          </li>
-                        ))}
-                      </ul>
+                      <div className="space-y-2">
+                        {logs.length === 0 ? (
+                          <p className={MUTED}>No host log lines.</p>
+                        ) : (
+                          <ul
+                            className="max-h-48 space-y-1 overflow-auto font-mono text-[11px] text-[var(--text-muted)]"
+                            data-server-log-lines={h.id}
+                          >
+                            {logs.map((l, n) => (
+                              <li key={n}>
+                                {l.ts} {l.level} {l.target}: {l.message}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {containerLogs && (
+                          <pre
+                            className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] p-2 font-mono text-[11px] text-[var(--text-muted)]"
+                            data-server-container-log={h.id}
+                          >
+                            {containerLogs}
+                          </pre>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
@@ -193,10 +219,19 @@ export function ServerSection() {
         </div>
       )}
       <div className="flex items-center justify-end px-1">
-        <button type="button" className={BUTTON} data-server-setup>
+        <button type="button" className={BUTTON} data-server-setup onClick={() => setSetup(true)}>
           Set up server
         </button>
       </div>
+      {setup && (
+        <ServerSetupDialog
+          onClose={() => setSetup(false)}
+          onDone={() => {
+            setSetup(false);
+            void load();
+          }}
+        />
+      )}
     </div>
   );
 }

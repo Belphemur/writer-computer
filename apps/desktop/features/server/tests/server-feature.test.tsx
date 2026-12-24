@@ -40,6 +40,7 @@ import schema from "@shared/settings.schema.json";
 import manifest from "../feature.json";
 import server from "../web";
 import { ServerSection } from "../web/components/server-section";
+import { ServerSetupDialog } from "../web/components/setup-dialog";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const host = createFeatureHost({ onError: () => {} });
@@ -125,6 +126,100 @@ describe("server feature", () => {
     expect(container.textContent).toContain("Studio");
     expect(container.textContent).toContain("127.0.0.1:8443");
     expect(container.textContent).toContain("Connected");
-    expect(container.querySelector("[data-server-setup]")).not.toBeNull();
+    const setup = container.querySelector<HTMLButtonElement>("[data-server-setup]")!;
+    act(() => setup.click());
+    await flush();
+    expect(container.textContent).toContain("Set up server");
+    expect(container.querySelector("[data-test=server-step-docker]")).not.toBeNull();
+    await flush();
+    expect(container.textContent).toContain("Docker not found");
+    ipc.logsTail.mockResolvedValue([
+      { ts: "2026-01-01T00:00:00Z", level: "info", target: "serve", message: "started" },
+    ]);
+    ipc.containerLogs.mockResolvedValue("container line");
+    const logs = container.querySelector<HTMLButtonElement>("[data-server-logs=h1]")!;
+    act(() => logs.click());
+    await flush();
+    expect(container.textContent).toContain("started");
+    expect(container.textContent).toContain("container line");
+    expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", null, 100);
+  });
+
+  it("runs Start and pair -> Agents install -> Logins forward -> Done", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [{ name: "default", current: true }],
+    });
+    ipc.startAndPair.mockResolvedValue({
+      id: "h1",
+      name: "Writer server",
+      address: "127.0.0.1:8443",
+      hostId: "host-1",
+      deviceId: "dev-1",
+      version: "0.16.0",
+    });
+    ipc.hostInfo.mockResolvedValue({
+      version: "0.16.0",
+      hostId: "host-1",
+      hostName: "writer-server",
+      deviceId: "dev-1",
+      vault: "vault",
+      agents: [{ backend: "claude", installed: false }],
+    });
+    ipc.agentsInstall.mockResolvedValue({ version: "2.1.325" });
+    ipc.credentialsStatus.mockResolvedValueOnce(false).mockResolvedValue(true);
+    ipc.forwardLogin.mockResolvedValue(null);
+    let done = 0;
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => done++} />);
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
+    const start = container.querySelector<HTMLButtonElement>("[data-test=server-start]")!;
+    act(() => start.click());
+    await flush();
+    expect(ipc.startAndPair).toHaveBeenCalledTimes(1);
+    const startArg = ipc.startAndPair.mock.calls[0]![0] as Record<string, unknown>;
+    expect(startArg.port).toBe(8443);
+    expect(startArg.bind).toBe("127.0.0.1");
+    const install = container.querySelector<HTMLButtonElement>(
+      "[data-test=server-agent-install-claude]",
+    )!;
+    act(() => install.click());
+    await flush();
+    expect(ipc.agentsInstall).toHaveBeenCalledWith("h1", "claude", false);
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
+    );
+    const forward = container.querySelector<HTMLButtonElement>(
+      "[data-test=server-login-forward-claude]",
+    )!;
+    act(() => forward.click());
+    await flush();
+    expect(ipc.forwardLogin).toHaveBeenCalledWith("h1", "claude");
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
+    );
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-done]")!.click());
+    expect(done).toBe(1);
+  });
+
+  it("a repeated Start click while pending does nothing", async () => {
+    let resolveStart: (v: unknown) => void = () => {};
+    ipc.dockerInfo.mockResolvedValue({ found: true, contexts: [] });
+    ipc.startAndPair.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    const next = container.querySelector<HTMLButtonElement>("[data-test=server-next]")!;
+    act(() => next.click());
+    const start = container.querySelector<HTMLButtonElement>("[data-test=server-start]")!;
+    act(() => start.click());
+    act(() => start.click());
+    expect(ipc.startAndPair).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[data-test=server-starting]")).not.toBeNull();
+    act(() => resolveStart({ id: "h1", name: "S", address: "a", hostId: "h", deviceId: "d" }));
   });
 });
