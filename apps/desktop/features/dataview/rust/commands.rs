@@ -119,8 +119,7 @@ pub async fn dql_convert<R: Runtime>(
 /// The converted query as a new file beside its note, never over another.
 fn create_base(root: &Path, note_path: &str, base: &str) -> Result<Confined, VaultOpError> {
     let note = vault_ops::confine_markdown(root, note_path)?;
-    let folder = note.rel.rsplit_once('/').map_or("", |(folder, _)| folder);
-    vault_ops::create_numbered(root, folder, "Dataview query", ".base", base.as_bytes())
+    vault_ops::create_beside(root, &note, "Dataview query", ".base", base.as_bytes())
 }
 
 fn op_err(e: VaultOpError) -> AppError {

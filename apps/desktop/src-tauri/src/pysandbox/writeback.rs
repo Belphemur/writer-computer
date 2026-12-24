@@ -1565,12 +1565,15 @@ fn write_one(
     // and the temp file; closing it needs an openat/dirfd write, which is beyond a copy-back.
     // The two windows are now the same as every vault write's.
     // A deletion removes the link itself, never its target.
-    let done = match &r.bytes {
-        None => vault_ops::remove_file(&r.abs),
-        Some(b) => vault_ops::write_bytes_creating_no_follow(&r.abs, b),
+    let done = match (&r.bytes, r.kind) {
+        (None, _) => vault_ops::remove_file(&r.abs).map(|()| true),
+        // a file another program made since the check stays
+        (Some(b), Kind::Created) => vault_ops::create_bytes(&r.abs, b),
+        (Some(b), _) => vault_ops::write_bytes_creating_no_follow(&r.abs, b).map(|()| true),
     };
     match done {
-        Ok(()) => Outcome::Written,
+        Ok(true) => Outcome::Written,
+        Ok(false) => Outcome::Conflict,
         Err(_) => Outcome::Refused("could not be written".into()),
     }
 }
@@ -1863,6 +1866,21 @@ mod tests {
         );
         assert!(path_refusal(&v.root, "Store/skills/other/references/t.md", &open, own).is_some());
         assert!(path_refusal(&v.root, "Store/notes.md", &[], None).is_none());
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_one_made_right_before_its_write() {
+        let v = vault();
+        let g = [dir("Reports")];
+        let before = stage_all(&v, &g);
+        fs::write(v.staged.join("Reports/new.md"), "script").unwrap();
+        let at = v.root.canonicalize().unwrap().join("Reports/new.md");
+        let r = crate::cli::testkit::while_another_program_saves(at.clone(), "theirs", || {
+            run(&v, &g, &before)
+        });
+        assert_eq!(fs::read_to_string(at).unwrap(), "theirs");
+        assert_eq!(r.conflicts, vec!["Reports/new.md".to_string()], "{r:?}");
+        assert!(r.written.is_empty());
     }
 
     #[test]

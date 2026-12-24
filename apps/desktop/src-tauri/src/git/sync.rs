@@ -285,6 +285,37 @@ fn now_seconds() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Keeps this device's version of `path` beside it, under the first conflict name that nothing has
+/// in the head or on the disk: `create` never replaces a file, and a name it finds taken
+/// (`false`) gives the next one. Answers the copy's path.
+fn keep_copy(
+    repo: &Repo,
+    root: &Path,
+    path: &str,
+    device: &str,
+    create: impl Fn(&Confined) -> Result<bool, vault_ops::VaultOpError>,
+) -> Result<String, Error> {
+    let (head, stamp) = (repo.head_id_string(), stamp(now_seconds()));
+    let mut on_disk = BTreeSet::new();
+    loop {
+        let taken = |name: &str| {
+            on_disk.contains(name)
+                || repo
+                    .entry_at(head.as_deref(), name)
+                    .ok()
+                    .flatten()
+                    .is_some()
+        };
+        let copy = conflict_copy_name(path, device, &stamp, &taken);
+        if let Some(at) = place(root, &copy) {
+            if create(&at).map_err(vault_error)? {
+                return Ok(copy);
+            }
+        }
+        on_disk.insert(copy);
+    }
+}
+
 /// Brings the working tree to the new head for the files in `changes`: a file the disk still holds
 /// at its old version is written (or removed); one the user edited meanwhile is merged with the
 /// new version; an overlap or a file in `skip` stays as the user has it. A path the confinement
@@ -352,21 +383,14 @@ fn follow_worktree(
                     put(&bytes, report)?;
                 }
                 Merged::BinaryCopy => {
-                    let taken = |name: &str| {
-                        place(root, name).is_none_or(|c| c.abs.exists())
-                            || repo
-                                .entry_at(repo.head_id_string().as_deref(), name)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                    };
-                    let copy = conflict_copy_name(&ch.path, device, &stamp(now_seconds()), &taken);
-                    if let (Some(mine), Some(copy_at)) = (&disk, place(root, &copy)) {
-                        put_file(root, &copy_at, mine, Mode::Blob)?;
+                    if let Some(mine) = &disk {
+                        let copy = keep_copy(repo, root, &ch.path, device, |at| {
+                            vault_ops::create_bytes_mechanical(root, &at.rel, &at.abs, mine)
+                        })?;
                         report.written.push(copy.clone());
+                        report.copies.push((ch.path.clone(), copy));
                     }
                     put(&after, report)?;
-                    report.copies.push((ch.path.clone(), copy));
                 }
                 Merged::Conflict(c) => {
                     report
@@ -443,20 +467,11 @@ fn follow_lfs(
         note_restored(&mut report.restored, &ch.path);
         Ok(())
     } else {
-        let taken = |name: &str| {
-            place(root, name).is_none_or(|c| c.abs.exists())
-                || repo
-                    .entry_at(repo.head_id_string().as_deref(), name)
-                    .ok()
-                    .flatten()
-                    .is_some()
-        };
-        let copy = conflict_copy_name(&ch.path, device, &stamp(now_seconds()), &taken);
-        if let Some(copy_at) = place(root, &copy) {
-            // a new file under a name nothing has: copied as a stream, never read whole
-            std::fs::copy(abs, &copy_at.abs)?;
-            report.written.push(copy.clone());
-        }
+        // copied as a stream, never read whole
+        let copy = keep_copy(repo, root, &ch.path, device, |at| {
+            vault_ops::create_copy_in_place(&at.abs, abs)
+        })?;
+        report.written.push(copy.clone());
         put(report)?;
         report.copies.push((ch.path.clone(), copy));
         Ok(())

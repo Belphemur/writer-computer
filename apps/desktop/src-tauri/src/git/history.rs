@@ -12,7 +12,7 @@ use super::lfs;
 use super::message::{Change, Message, Scope};
 use super::repo::{Deleted, Error, Repo, Result, Version, VersionKind};
 use crate::text_diff::{self, TextDiff};
-use crate::vault_ops;
+use crate::vault_ops::{self, Confined};
 use base64::Engine as _;
 use serde::Serialize;
 use std::path::Path;
@@ -361,32 +361,16 @@ fn when(seconds: i64) -> String {
     super::repo::format_local(seconds)
 }
 
-/// A name beside `rel` that no file has: `Plan (restored).md`, `Plan (restored 2).md`.
-fn free_name(root: &Path, rel: &str) -> String {
-    let (dir, file) = rel.rsplit_once('/').map_or(("", rel), |(d, f)| (d, f));
-    let (stem, ext) = file.rsplit_once('.').map_or((file, ""), |(s, e)| (s, e));
-    let ext = if ext.is_empty() {
-        String::new()
-    } else {
-        format!(".{ext}")
-    };
-    for n in 1.. {
-        let tag = if n == 1 {
-            "restored".to_string()
-        } else {
-            format!("restored {n}")
-        };
-        let name = format!("{stem} ({tag}){ext}");
-        let candidate = if dir.is_empty() {
-            name
-        } else {
-            format!("{dir}/{name}")
-        };
-        if !root.join(&candidate).exists() {
-            return candidate;
-        }
+/// `Plan.md` to `Plan (<tag>).md`, beside it.
+fn tagged(rel: &str, tag: &str) -> String {
+    let (dir, file) = rel
+        .rsplit_once('/')
+        .map_or((String::new(), rel), |(d, f)| (format!("{d}/"), f));
+    match file.rsplit_once('.') {
+        Some((stem, ext)) if !ext.is_empty() => format!("{dir}{stem} ({tag}).{ext}"),
+        Some((stem, _)) => format!("{dir}{stem} ({tag})"),
+        None => format!("{dir}{file} ({tag})"),
     }
-    unreachable!()
 }
 
 /// What a restore did.
@@ -423,12 +407,14 @@ pub fn restore(repo: &Repo, root: &Path, path: &str, rev: &str, device: &str) ->
             return Err(Error::Git("This large file is not downloaded here".into()));
         }
     }
-    // a path a different file took since the deletion is never overwritten
-    let taken = root.join(path).exists()
+    // only the file whose history this is may be replaced: never one that took its path since the
+    // deletion, now or while this runs
+    let exists = root.join(path).exists();
+    let replace = exists
         && repo
             .file_versions(path, 1)?
             .first()
-            .is_some_and(|latest| latest.kind == VersionKind::Delete);
+            .is_none_or(|latest| latest.kind != VersionKind::Delete);
     // keep what is not in history yet
     let pending: Vec<Change> = repo
         .changes()?
@@ -442,32 +428,50 @@ pub fn restore(repo: &Repo, root: &Path, path: &str, rev: &str, device: &str) ->
         });
         repo.commit(&pending, &msg)?;
     }
-    let target = if taken {
-        free_name(root, path)
-    } else {
-        path.to_string()
-    };
-    let confined = vault_ops::confine(root, &target).map_err(|e| Error::Git(e.to_string()))?;
-    if let Some(dir) = confined.abs.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    match &pointer {
-        Some(p) => {
-            // a large file that would then not be versioned is refused, not silently left out
-            if !repo.can_version(&confined.rel, p.size) {
-                return Err(Error::Git(
-                    "Turn on large files (LFS) to restore this file".into(),
-                ));
+    let put = |rel: &str, replace: bool| -> Result<Option<Confined>> {
+        let failed = |e: vault_ops::VaultOpError| Error::Git(e.to_string());
+        let at = vault_ops::confine(root, rel).map_err(failed)?;
+        let written = match &pointer {
+            Some(p) => {
+                // a large file that would then not be versioned is refused, not silently left out
+                if !repo.can_version(&at.rel, p.size) {
+                    return Err(Error::Git(
+                        "Turn on large files (LFS) to restore this file".into(),
+                    ));
+                }
+                let write = if replace {
+                    lfs::materialize_note
+                } else {
+                    lfs::create_note
+                };
+                write(root, &at.rel, repo.common_dir(), &at.abs, p)?
             }
-            lfs::materialize_note(root, &confined.rel, repo.common_dir(), &confined.abs, p)?;
-        }
-        None => {
-            let bytes = repo.blob(&wanted_id)?;
             // a restore is not an edit of the note: its exemption is recorded first
-            vault_ops::write_bytes_mechanical(root, &confined.rel, &confined.abs, &bytes, false)
-                .map_err(|e| Error::Git(e.to_string()))?;
-        }
-    }
+            None => {
+                let bytes = repo.blob(&wanted_id)?;
+                if replace {
+                    vault_ops::write_bytes_mechanical(root, &at.rel, &at.abs, &bytes, true)
+                        .map(|()| true)
+                } else {
+                    vault_ops::create_bytes_mechanical(root, &at.rel, &at.abs, &bytes)
+                }
+                .map_err(failed)?
+            }
+        };
+        Ok(written.then_some(at))
+    };
+    let at_its_path = if exists && !replace {
+        None
+    } else {
+        put(path, replace)?
+    };
+    let confined = match at_its_path {
+        Some(at) => at,
+        // `Plan (restored).md`, `Plan (restored 2).md`
+        None => vault_ops::first_free("restored", vault_ops::Numbering::FromTwo, |tag| {
+            put(&tagged(path, tag), false)
+        })?,
+    };
     let title = confined
         .rel
         .rsplit('/')

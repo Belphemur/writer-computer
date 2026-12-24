@@ -18,7 +18,7 @@ use crate::tasks::grammar::{parse_task, Field};
 use crate::tasks::ops::{self, Change};
 use crate::tasks::page::{Section, SECTIONS};
 use crate::tasks::settings::{Overrides, TaskSettings};
-use crate::vault_ops::{self, VaultOpError};
+use crate::vault_ops::{self, Confined, VaultOpError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::Runtime;
@@ -251,27 +251,21 @@ pub struct Converted {
     pub embed: Option<String>,
 }
 
-/// A free `<note> tasks.base` next to `note` (a ` 2`, ` 3`... suffix when taken).
-fn free_base_name(root: &Path, note_rel: &str) -> Result<String, VaultOpError> {
-    let c = vault_ops::confine_markdown(root, note_rel)?;
-    let rel = Path::new(&c.rel);
-    let stem = rel
+/// The converted block as a new file beside its note (`<note> tasks.base`, numbered when taken),
+/// never over another.
+fn create_base(root: &Path, note_path: &str, base: &str) -> Result<Confined, VaultOpError> {
+    let note = vault_ops::confine_markdown(root, note_path)?;
+    let stem = Path::new(&note.rel)
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| VaultOpError::Invalid("the note has no name".into()))?;
-    let dir = rel.parent().filter(|p| !p.as_os_str().is_empty());
-    for n in 1..1000 {
-        let name = if n == 1 {
-            format!("{stem} tasks.base")
-        } else {
-            format!("{stem} tasks {n}.base")
-        };
-        let cand = dir.map_or_else(|| name.clone(), |d| format!("{}/{name}", d.display()));
-        if !root.join(&cand).exists() {
-            return Ok(cand);
-        }
-    }
-    Err(VaultOpError::Invalid("no free name for the base".into()))
+    vault_ops::create_beside(
+        root,
+        &note,
+        &format!("{stem} tasks"),
+        ".base",
+        base.as_bytes(),
+    )
 }
 
 /// Lower a ```` ```tasks ```` block to a base. Without `write` this is a dry run (the base text
@@ -296,21 +290,53 @@ pub async fn tasks_convert_block<R: Runtime>(
         });
     };
     let (_, index) = window_index(&app, &webview)?;
-    let root = index.root().to_path_buf();
-    let rel = blocking(move || free_base_name(&root, &path).map_err(op_err)).await?;
-    let file = Path::new(&rel)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    edit_vault_file(rel.clone(), false, webview, app, move |_, c| {
-        vault_ops::write_text(&c.abs, &base)?;
-        Ok((true, ()))
+    let rel = blocking(move || {
+        let made = create_base(index.root(), &path, &base).map_err(op_err)?;
+        // the embed `![[...]]` resolves at once; a failed refresh is the watcher's to repair
+        let _ = index.index_paths_blocking(vec![made.abs]);
+        Ok(made.rel)
     })
     .await?;
+    let file = rel.rsplit('/').next().unwrap_or(&rel);
+    let embed = format!("![[{file}]]");
     Ok(Converted {
         base: conv.base,
         unmapped: conv.unmapped,
         written: Some(rel),
-        embed: Some(format!("![[{file}]]")),
+        embed: Some(embed),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_converted_block_is_a_new_base_named_after_its_note_and_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("Notes")).unwrap();
+        std::fs::write(root.join("Notes/Plan.md"), "").unwrap();
+        std::fs::write(root.join("Top.md"), "").unwrap();
+        let convert = |note: &str| create_base(&root, note, "rows: tasks\n").unwrap();
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(convert("Top.md").rel, "Top tasks.base");
+        // another program makes the file between the look and the write
+        let made = crate::cli::testkit::while_another_program_saves(
+            root.join("Notes/Plan tasks.base"),
+            "theirs",
+            || convert("Notes/Plan.md"),
+        );
+        assert_eq!(read("Notes/Plan tasks.base"), "theirs");
+        assert_eq!(made.rel, "Notes/Plan tasks 2.base");
+        assert_eq!(read(&made.rel), "rows: tasks\n");
+        #[cfg(unix)]
+        {
+            // a link to nothing holds its name
+            let link = root.join("Top tasks 2.base");
+            std::os::unix::fs::symlink(root.join("gone.base"), &link).unwrap();
+            assert_eq!(convert("Top.md").rel, "Top tasks 3.base");
+            assert!(link.is_symlink() && !root.join("gone.base").exists());
+        }
+    }
 }

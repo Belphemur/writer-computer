@@ -799,9 +799,13 @@ pub async fn read_file_entries(
 /// A new file at `path`, which must not exist, in the vault at `root`: a note is created stamped in
 /// a vault that keeps the two keys (`vault_ops::create_note`).
 pub fn create_file_in(root: Option<&Path>, path: &str) -> Result<FileContent, AppError> {
+    create_file_with(root, path, "# ")
+}
+
+/// [`create_file_in`] with the text of the file.
+fn create_file_with(root: Option<&Path>, path: &str, text: &str) -> Result<FileContent, AppError> {
     use crate::vault_ops;
     let file_path = PathBuf::from(path);
-    let text = "# ";
     // the path as the vault knows it (a folder reached through a link inside it)
     let resolved = vault_ops::resolve_lenient(&file_path).unwrap_or(file_path.clone());
     let in_vault = root.and_then(|r| Some((r, crate::vault_events::rel_of(r, &resolved)?)));
@@ -838,6 +842,58 @@ pub async fn create_file(
         .as_deref()
         .and_then(|r| r.canonicalize().ok());
     blocking(move || create_file_in(root.as_deref(), &path)).await
+}
+
+/// `content` in a new file beside `source`: `note copy.md`, or the first of `note copy 2.md`,
+/// `note copy 3.md`… that is free.
+fn duplicate_file_in(
+    root: Option<&Path>,
+    source: &Path,
+    content: &str,
+) -> Result<FileContent, AppError> {
+    let part = |p: Option<&std::ffi::OsStr>| p.map(|p| p.to_string_lossy().into_owned());
+    let stem = part(source.file_stem())
+        .ok_or_else(|| AppError::InvalidPath(source.to_string_lossy().into_owned()))?;
+    let suffix = part(source.extension()).map_or(String::new(), |ext| format!(".{ext}"));
+    let base = format!("{stem} copy");
+    crate::vault_ops::first_free(&base, crate::vault_ops::Numbering::FromTwo, |name| {
+        let target = source.with_file_name(format!("{name}{suffix}"));
+        match create_file_with(root, &target.to_string_lossy(), content) {
+            Err(AppError::AlreadyExists(_)) => Ok(None),
+            made => made.map(Some),
+        }
+    })
+}
+
+/// "Duplicate": `content` (what the user sees of the file at `path`, saved or not) as a new file
+/// beside it, never over another. Answers the new file's path.
+#[tauri::command]
+pub async fn duplicate_file(
+    path: String,
+    content: String,
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+) -> Result<String, AppError> {
+    // the folder too: the copy goes there, and a single-file window reaches only its own file
+    let folder = Path::new(&path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let state = authorized_state(&app, &webview, &[&path, &folder])?;
+    let root = state
+        .workspace_root
+        .read()
+        .as_deref()
+        .and_then(|r| r.canonicalize().ok());
+    blocking(move || {
+        let made = duplicate_file_in(root.as_deref(), Path::new(&path), &content)?;
+        // the name is known only once the file is there; the watcher waits longer than this
+        let at = Path::new(&made.path);
+        crate::watcher::record_write(&state, at);
+        state.update_index_modified_at(at, made.modified_at);
+        Ok(made.path)
+    })
+    .await
 }
 
 pub fn create_directory_impl(path: &str) -> Result<DirEntry, AppError> {
@@ -2184,6 +2240,35 @@ mod tests {
         assert!(!left
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .any(|n| n.starts_with(".~")));
+    }
+
+    #[test]
+    fn a_duplicate_takes_the_next_free_name_and_never_replaces_a_file() {
+        use crate::cli::testkit::while_another_program_saves;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        crate::vault_ops::keep_off_for_test(&root);
+        let copy = |name: &str| {
+            let made = duplicate_file_in(Some(&root), &root.join(name), "text").unwrap();
+            assert_eq!(fs::read_to_string(&made.path).unwrap(), "text");
+            made.path
+        };
+        let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+        assert_eq!(copy("Plan.md"), at("Plan copy.md"));
+        assert_eq!(copy("v1.2 notes.txt"), at("v1.2 notes copy.txt"));
+        assert_eq!(copy("Makefile"), at("Makefile copy"));
+        let raced = root.join("Plan copy 2.md");
+        let made = while_another_program_saves(raced.clone(), "theirs", || copy("Plan.md"));
+        assert_eq!(made, at("Plan copy 3.md"));
+        assert_eq!(fs::read_to_string(raced).unwrap(), "theirs");
+        #[cfg(unix)]
+        {
+            // a link to nothing holds its name
+            let link = root.join("Plan copy 4.md");
+            std::os::unix::fs::symlink(root.join("gone.md"), &link).unwrap();
+            assert_eq!(copy("Plan.md"), at("Plan copy 5.md"));
+            assert!(link.is_symlink() && !root.join("gone.md").exists());
+        }
     }
 
     #[test]

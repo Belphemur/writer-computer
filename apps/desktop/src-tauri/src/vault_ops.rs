@@ -480,41 +480,68 @@ pub fn create_bytes(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
 
 /// [`create_bytes`] into a folder that must be there: one that is gone is told, never made again.
 pub fn create_bytes_in_place(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
-    use std::io::{ErrorKind, Write};
     // the usual refusal costs no temporary file (a name that is numbered until one is free); the
     // link below decides
     if std::fs::symlink_metadata(abs).is_ok() {
         return Ok(false);
     }
-    let dir = existing_parent(abs)?;
-    let write_new = |path: &Path| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        let written = f.write_all(bytes);
-        if written.is_err() {
-            let _ = std::fs::remove_file(path);
-        }
-        written?;
-        f.sync_all().ok();
-        Ok(())
-    };
-    let tmp = dir.join(format!(".~{}", uuid::Uuid::new_v4()));
-    write_new(&tmp)?;
+    let tmp = temp_beside(abs)?;
+    write_new(&tmp, &mut &*bytes)?;
+    Ok(commit_new(&tmp, abs)?)
+}
+
+/// [`create_bytes_in_place`] with the content of the file `from`, copied as a stream: a large file is
+/// never held in memory.
+pub fn create_copy_in_place(abs: &Path, from: &Path) -> Result<bool, VaultOpError> {
+    if std::fs::symlink_metadata(abs).is_ok() {
+        return Ok(false);
+    }
+    let tmp = temp_beside(abs)?;
+    if let Err(e) = std::fs::copy(from, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(commit_new(&tmp, abs)?)
+}
+
+/// A temporary path in the folder of `abs`, which must be there.
+fn temp_beside(abs: &Path) -> Result<PathBuf, VaultOpError> {
+    Ok(existing_parent(abs)?.join(format!(".~{}", uuid::Uuid::new_v4())))
+}
+
+/// Writes a file that must not exist, removed again when it could not be written whole.
+fn write_new(path: &Path, from: &mut dyn std::io::Read) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let written = std::io::copy(from, &mut f);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written?;
+    f.sync_all().ok();
+    Ok(())
+}
+
+/// Commits the complete temporary file `tmp` as the new file `abs`, never over anything (`false`
+/// when something is there), and removes `tmp` whatever happened. The one commit of every create.
+pub(crate) fn commit_new(tmp: &Path, abs: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
     #[cfg(test)]
     crate::commands::fs::run_before_rename(abs);
-    let linked = link(&tmp, abs);
-    let _ = std::fs::remove_file(&tmp);
-    let made = match linked {
+    let made = match link(tmp, abs) {
         // no hard links on this file system: an exclusive create
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => write_new(abs),
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            std::fs::File::open(tmp).and_then(|mut from| write_new(abs, &mut from))
+        }
         other => other,
     };
+    let _ = std::fs::remove_file(tmp);
     match made {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -573,6 +600,18 @@ pub fn create_numbered(
         let abs = confine(root, &rel)?.abs;
         Ok(create_bytes_in_place(&abs, bytes)?.then_some(Confined { abs, rel }))
     })
+}
+
+/// [`create_numbered`] in the folder of a note: what "Convert to Base" makes of a block of `note`.
+pub fn create_beside(
+    root: &Path,
+    note: &Confined,
+    base: &str,
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<Confined, VaultOpError> {
+    let folder = note.rel.rsplit_once('/').map_or("", |(folder, _)| folder);
+    create_numbered(root, folder, base, suffix, bytes)
 }
 
 fn link(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -935,21 +974,47 @@ pub fn write_bytes_mechanical(
     bytes: &[u8],
     creating: bool,
 ) -> Result<(), VaultOpError> {
+    exempting(root, rel, std::str::from_utf8(bytes).ok(), || {
+        if creating {
+            write_bytes_creating(abs, bytes)?;
+        } else {
+            write_bytes(abs, bytes)?;
+        }
+        Ok(true)
+    })
+    .map(|_| ())
+}
+
+/// [`write_bytes_mechanical`] for a file that must not exist, committed by [`create_bytes`]: `false`
+/// when something is there, and that file stays.
+pub fn create_bytes_mechanical(
+    root: &Path,
+    rel: &str,
+    abs: &Path,
+    bytes: &[u8],
+) -> Result<bool, VaultOpError> {
+    exempting(root, rel, std::str::from_utf8(bytes).ok(), || {
+        create_bytes(abs, bytes)
+    })
+}
+
+/// Runs a mechanical `write` of `text` (`None`: not text) to the file at `rel` under the note-write
+/// lock, its exemption recorded first and taken back when nothing was written (`false`, an error).
+pub(crate) fn exempting<E>(
+    root: &Path,
+    rel: &str,
+    text: Option<&str>,
+    write: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
     let _held = hold_note_writes(root);
-    if let Ok(text) = std::str::from_utf8(bytes) {
+    if let Some(text) = text {
         exempt_note(root, rel, text);
     }
-    let written = if creating {
-        write_bytes_creating(abs, bytes)
-    } else {
-        write_bytes(abs, bytes)
-    };
-    if written.is_err() {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            forget_exemption(root, rel, text);
-        }
+    let done = write();
+    if let (Some(text), Ok(false) | Err(_)) = (text, &done) {
+        forget_exemption(root, rel, text);
     }
-    written
+    done
 }
 
 /// What an [`Origin::Edit`] write of `bytes` to the file at `rel` leaves on disk, for a caller that
@@ -2667,6 +2732,10 @@ mod tests {
             ("git/mod.rs", (1, "device-local git files under .writer/git")),
             ("git/repo.rs", (1, "`.gitattributes`, never a note")),
             (
+                "git/sync.rs",
+                (1, "the conflict copy of a large file, never read whole"),
+            ),
+            (
                 "relocate/mod.rs",
                 (
                     2,
@@ -2675,7 +2744,10 @@ mod tests {
             ),
             (
                 "pysandbox/writeback.rs",
-                (1, "a script's change, stamped through `edit_bytes`"),
+                (
+                    2,
+                    "a script's change and its new file, stamped through `edit_bytes`",
+                ),
             ),
             ("pysandbox/run.rs", (3, "the sandbox's own scratch folder")),
             ("pysandbox/stage.rs", (3, "copies into the sandbox's scratch folder")),
@@ -2696,11 +2768,11 @@ mod tests {
         let allowed_features: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
             (
                 "features/dataview/rust/commands.rs",
-                (1, "`create_numbered`: a new `.base` file, not a note"),
+                (1, "`create_beside`: a new `.base` file, not a note"),
             ),
             (
                 "features/tasks/rust/commands.rs",
-                (1, "a `.base` file, not a note"),
+                (1, "`create_beside`: a new `.base` file, not a note"),
             ),
             (
                 "features/charts/rust/cli.rs",
@@ -2780,13 +2852,15 @@ mod tests {
                 .filter(|l| !l.starts_with("//") && !l.starts_with("pub fn "))
                 // the sanctioned route of a write that is not an edit of a note (a sync, a merge
                 // result, a restore): it records the note's exemption first
-                .filter(|l| !l.contains("write_bytes_mechanical("))
+                .filter(|l| !l.contains("_bytes_mechanical("))
                 .filter(|l| {
                     [
                         "vault_ops::write_text(",
                         "vault_ops::write_bytes",
                         "vault_ops::create_bytes",
                         "vault_ops::create_numbered(",
+                        "vault_ops::create_beside(",
+                        "vault_ops::create_copy_in_place(",
                         "fs::write(",
                         "write_file_impl(",
                     ]
