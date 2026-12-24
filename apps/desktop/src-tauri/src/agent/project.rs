@@ -294,6 +294,13 @@ fn reject_hidden(rel: &str) -> Res<()> {
 }
 
 fn confine_dir(root: &Path, rel: &str) -> Res<vault_ops::Confined> {
+    let lexical = vault_ops::lexical_rel(root, rel)?;
+    if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
+        return Err(ProjectError::Invalid(format!(
+            "{rel} goes through the link {}, which Writer does not write through",
+            link.display()
+        )));
+    }
     let c = vault_ops::confine(root, rel)?;
     reject_hidden(&c.rel)?;
     Ok(c)
@@ -2364,5 +2371,59 @@ custom: value\n---\nfree notes\n";
         assert!(create_new_file(&root, &f, "one").unwrap());
         assert!(!create_new_file(&root, &f, "two").unwrap());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "one");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archiving_a_project_through_a_symlinked_folder_is_refused_and_changes_nothing() {
+        let (_d, root) = vault();
+        create(&root, &req("Demo"), NOW).unwrap();
+        std::fs::create_dir_all(root.join("Real")).unwrap();
+        std::fs::rename(root.join("Projects/Demo"), root.join("Real/Demo")).unwrap();
+        std::os::unix::fs::symlink(root.join("Real/Demo"), root.join("Projects/Demo")).unwrap();
+        let project_md = std::fs::read_to_string(root.join("Real/Demo/project.md")).unwrap();
+        assert!(matches!(
+            archive_destination(&root, "Projects/Demo", ARCH),
+            Err(ProjectError::Invalid(_))
+        ));
+        let err = archive(
+            &root,
+            None,
+            "Projects/Demo",
+            true,
+            ARCH,
+            NOW + 1,
+            Some("dev-a"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Invalid(ref m) if m.contains("link")),
+            "{err}"
+        );
+        assert!(root.join("Real/Demo").is_dir());
+        assert!(root
+            .join("Projects/Demo")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!root.join("Archive/Projects/Demo").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("Real/Demo/project.md")).unwrap(),
+            project_md
+        );
+        // a normal (non-symlinked) project folder still archives
+        create(&root, &req("Other"), NOW).unwrap();
+        let p = archive(
+            &root,
+            None,
+            "Projects/Other",
+            true,
+            ARCH,
+            NOW + 2,
+            Some("dev-a"),
+        )
+        .unwrap();
+        assert_eq!(p.info.path, "Archive/Projects/Other");
     }
 }

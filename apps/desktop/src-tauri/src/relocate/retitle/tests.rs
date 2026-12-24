@@ -239,3 +239,41 @@ fn retitling_a_foreign_owned_chat_note_is_refused_and_writes_nothing() {
     apply(&r.plan).unwrap();
     assert!(read(&root, legacy_path).contains("title: Legacy title"));
 }
+
+#[cfg(unix)]
+#[test]
+fn retitling_a_chat_note_through_a_symlink_is_refused_before_links_are_resolved() {
+    let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+    let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+    let (_v, _d, root, index) =
+        vault(&[("RealChats/foreign.md", foreign), ("RealChats/own.md", own)]);
+    std::fs::create_dir_all(root.join("Project")).unwrap();
+    std::os::unix::fs::symlink(root.join("RealChats"), root.join("Project/.chats")).unwrap();
+    for p in ["Project/.chats/foreign.md", "Project/.chats/own.md"] {
+        let err = plan(&root, &index, p, Some("Hijacked"), true, Some("dev-a")).unwrap_err();
+        assert!(
+            matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+            "{p}: {err:?}"
+        );
+    }
+    assert_eq!(read(&root, "RealChats/foreign.md"), foreign);
+    assert_eq!(read(&root, "RealChats/own.md"), own);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_chat_note_behind_a_symlinked_folder_still_retitles_as_before() {
+    let (_v, _d, root, index) = vault(&[("Real/Plain.md", "---\ntitle: Old\n---\n\nBody.\n")]);
+    std::os::unix::fs::symlink(root.join("Real"), root.join("LinkDir")).unwrap();
+    let r = plan(
+        &root,
+        &index,
+        "LinkDir/Plain.md",
+        Some("New"),
+        true,
+        Some("dev-a"),
+    )
+    .unwrap();
+    apply(&r.plan).unwrap();
+    assert!(read(&root, "Real/Plain.md").contains("title: New"));
+}

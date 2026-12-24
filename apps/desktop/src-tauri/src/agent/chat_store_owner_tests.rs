@@ -1938,8 +1938,8 @@ fn an_indented_handoff_marker_is_message_text_not_a_comment() {
     assert_eq!(back.join("\n"), text);
 }
 
-/// The app's indexed chat rename: `commands::fs::relocate_in_filtered` skipping chat-note
-/// referrers (the store's ownership-aware child relink owns their links).
+/// The app's indexed chat rename: `commands::fs::relocate_in_filtered` with the acting device's
+/// ownership-aware link policy (`LinkEdits::All(device)`).
 struct FilteredRelocating<'a> {
     root: &'a Path,
     index: &'a crate::index::Index,
@@ -1947,13 +1947,19 @@ struct FilteredRelocating<'a> {
 
 impl Writes for FilteredRelocating<'_> {
     fn wrote(&self, _: &Path) {}
-    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    fn rename(
+        &self,
+        _: &Path,
+        from: &Path,
+        to: &Path,
+        device: Option<&str>,
+    ) -> std::io::Result<bool> {
         crate::commands::fs::relocate_in_filtered(
             self.root,
             Some(self.index),
             from.to_str().unwrap(),
             to.to_str().unwrap(),
-            crate::relocate::LinkEdits::ExceptChatNotes,
+            crate::relocate::LinkEdits::All(device),
         )
         .map(|r| r.links_updated)
         .map_err(std::io::Error::other)

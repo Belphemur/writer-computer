@@ -260,8 +260,10 @@ fn relocate(
     };
     let dry = args.flag("dry-run");
     // the same first checks as every move (a symbolic link is refused), then plan, show, apply
-    // (on the path as typed: confining it resolves a link inside the vault to its target)
-    crate::relocate::prepare(&root, args.get("path").unwrap_or(&from.rel))?;
+    // (on the path as typed: confining it resolves a link inside the vault to its target, while
+    // the lexical spelling still decides whether the path is chat-shaped for the no-links fence)
+    let typed_from = args.get("path").unwrap_or(&from.rel);
+    crate::relocate::prepare(&root, typed_from)?;
     let device = ctx
         .env
         .app_data_dir
@@ -270,7 +272,7 @@ fn relocate(
     let plan = crate::relocate::plan_for_device(
         &root,
         ctx.index()?,
-        &from.rel,
+        typed_from,
         new_rel,
         update,
         device.as_deref(),

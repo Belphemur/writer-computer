@@ -218,6 +218,7 @@ fn plan_with(
         MoveScope::Authorized => vault_ops::confine_unprotected(root, p),
     };
     let src = confine_any(from)?;
+    let lexical_from = vault_ops::lexical_rel(root, from)?;
     let is_dir = src.abs.is_dir();
     if !is_dir && !src.abs.is_file() {
         return Err(VaultOpError::NotFound(format!(
@@ -225,8 +226,51 @@ fn plan_with(
             src.rel
         )));
     }
+    // Chat-shape is decided on the lexical path before links are resolved: a chat-shaped path
+    // that goes through a symlink is refused (never followed), and a moved chat-note file itself
+    // must be writable by the acting device (refused with the shared ownership message).
+    let lexical_chat_note = crate::agent::chat_store::is_chat_note_path(&lexical_from);
+    if crate::agent::chat_store::is_chat_shaped_path(&lexical_from) {
+        if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical_from)) {
+            return Err(VaultOpError::Invalid(format!(
+                "{from} goes through the link {}, which Writer does not write through",
+                link.display()
+            )));
+        }
+    }
+    // A project folder is never moved through a symlink either (the same no-links rule as
+    // `chat_store::chats_dir`): its lexical path, not the resolved target, is what the user sees.
+    if is_dir
+        && src.abs.join(crate::agent::project::PROJECT_FILE).is_file()
+        && crate::fs_entry::symlink_in_path(root, Path::new(&lexical_from)).is_some()
+    {
+        return Err(VaultOpError::Invalid(format!(
+            "{from} goes through a link, which Writer does not move a project through"
+        )));
+    }
+    if !is_dir && lexical_chat_note {
+        let text = vault_ops::read_text(&src.abs)?;
+        let device = match edits {
+            LinkEdits::All(device) => device,
+            LinkEdits::ExceptChatNotes => None,
+        };
+        if !chat_note_allows(&text, device) {
+            return Err(VaultOpError::Refused(
+                crate::agent::chat_store::ownership_refused_message().to_string(),
+            ));
+        }
+    }
     let (to_rel, to_abs) = {
         let c = confine_any(to)?;
+        let lexical_to = vault_ops::lexical_rel(root, to)?;
+        if crate::agent::chat_store::is_chat_shaped_path(&lexical_to) {
+            if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical_to)) {
+                return Err(VaultOpError::Invalid(format!(
+                    "{to} goes through the link {}, which Writer does not write through",
+                    link.display()
+                )));
+            }
+        }
         let wanted = to.trim().trim_start_matches('/');
         if c.rel != wanted && c.rel.eq_ignore_ascii_case(wanted) {
             // keep the spelling asked for on a case-insensitive file system
@@ -339,13 +383,21 @@ fn plan_with(
     let moves = plan.moved.clone();
     for s in sources {
         let is_chat = crate::agent::chat_store::is_chat_note_path(&s);
-        if is_chat && matches!(edits, LinkEdits::ExceptChatNotes) {
+        let chat_shaped = crate::agent::chat_store::is_chat_shaped_path(&s);
+        if chat_shaped && matches!(edits, LinkEdits::ExceptChatNotes) {
             continue;
         }
         let Some((_, links)) = kinds::link_kind_of(&s) else {
             continue;
         };
-        let abs = vault_ops::confine(root, &s)?.abs;
+        let abs = if chat_shaped {
+            match vault_ops::confine_with(root, &s, &[]) {
+                Ok(c) => c.abs,
+                Err(_) => continue,
+            }
+        } else {
+            vault_ops::confine(root, &s)?.abs
+        };
         let text = match vault_ops::read_text(&abs) {
             Ok(t) => t,
             Err(_) => {

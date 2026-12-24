@@ -1169,11 +1169,21 @@ fn project_of_dir(root: &Path, dir: &Path) -> Option<String> {
     rel_string(root, dir.parent()?)
 }
 
-/// Whether the vault-relative path (forward slashes) is a chat note: the one rule is
+/// Whether the vault-relative path is a chat note: the one rule is
 /// `code_files::is_chat_note_shape`. The rule other features ask through
 /// [`super::api::is_chat_note`] (the Git history commits chat notes apart from the user's).
 pub fn is_chat_note_path(rel: &str) -> bool {
     crate::code_files::is_chat_note_shape(rel)
+}
+
+/// A chat-shaped path: a chat note ([`is_chat_note_path`]) or any path inside the vault's
+/// `.writer/chats` folder or a project's `.chats` folder. Decided on the lexical path before
+/// links are resolved; no-links checks and the chat-note ownership fence use it.
+pub fn is_chat_shaped_path(rel: &str) -> bool {
+    is_chat_note_path(rel)
+        || rel == VAULT_CHATS_DIR
+        || rel.starts_with(&format!("{VAULT_CHATS_DIR}/"))
+        || rel.split('/').any(|part| part == PROJECT_CHATS_DIR)
 }
 
 /// Every chats folder in the vault: the vault's own plus each `<folder>/.chats`. Hidden folders
@@ -2093,16 +2103,24 @@ pub trait Writes {
     fn window(&self) -> &str {
         ""
     }
-    /// Rename a chat's file. Returns whether the links to it were rewritten (the mover had a
-    /// ready index); when not, the store re-links the chat's children itself. The default is the
-    /// app's one move (`relocate::move_path`) with no index.
-    fn rename(&self, root: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
-        crate::relocate::move_path(
+    /// Rename a chat's file as `device` (the acting device id). Returns whether the links to it
+    /// were rewritten (the mover had a ready index); when not, the store re-links the chat's
+    /// children itself. The default is the app's one move (`relocate::move_path_filtered`) with
+    /// no index, gated on `device` for the chat-note target and its referrers.
+    fn rename(
+        &self,
+        root: &Path,
+        from: &Path,
+        to: &Path,
+        device: Option<&str>,
+    ) -> std::io::Result<bool> {
+        crate::relocate::move_path_filtered(
             root,
             None,
             crate::relocate::MoveScope::Authorized,
             &from.to_string_lossy(),
             &to.to_string_lossy(),
+            crate::relocate::LinkEdits::All(device),
         )
         .map(|m| m.links_updated)
         .map_err(std::io::Error::other)
@@ -2735,7 +2753,7 @@ fn rename_file_to_title(
         return same;
     }
     on_write.wrote(&target);
-    match on_write.rename(root, abs, &target) {
+    match on_write.rename(root, abs, &target, writer_device) {
         Ok(_) => {
             remember(root, chat_id, &target);
             // `relocate` rewrote the links it saw; the index can lag a fresh branch (or be absent):

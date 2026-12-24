@@ -72,6 +72,16 @@ pub fn plan(
     update_links: bool,
     device: Option<&str>,
 ) -> Result<Retitle, VaultOpError> {
+    let lexical = vault_ops::lexical_rel(root, file)?;
+    let chat_shaped = crate::agent::chat_store::is_chat_shaped_path(&lexical);
+    if chat_shaped {
+        if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
+            return Err(VaultOpError::Invalid(format!(
+                "{file} goes through the link {}, which Writer does not write through",
+                link.display()
+            )));
+        }
+    }
     let src = vault_ops::confine_markdown(root, file)?;
     if !src.abs.is_file() {
         return Err(VaultOpError::NotFound(format!(
@@ -81,9 +91,8 @@ pub fn plan(
     }
     let new = normalize_title(new)?;
     let text = vault_ops::read_text(&src.abs)?;
-    if crate::agent::chat_store::is_chat_note_path(&src.rel)
-        && !super::chat_note_allows(&text, device)
-    {
+    let is_chat = crate::agent::chat_store::is_chat_note_path(&lexical);
+    if is_chat && !super::chat_note_allows(&text, device) {
         return Err(VaultOpError::Refused(
             crate::agent::chat_store::ownership_refused_message().to_string(),
         ));
@@ -133,10 +142,19 @@ pub fn plan(
         }
         let is_self = s == src.rel;
         let is_chat = crate::agent::chat_store::is_chat_note_path(&s);
+        let chat_shaped = crate::agent::chat_store::is_chat_shaped_path(&s);
         let before = if is_self {
             text.clone()
         } else {
-            match vault_ops::read_text(&vault_ops::confine(root, &s)?.abs) {
+            let abs = if chat_shaped {
+                match vault_ops::confine_with(root, &s, &[]) {
+                    Ok(c) => c.abs,
+                    Err(_) => continue,
+                }
+            } else {
+                vault_ops::confine(root, &s)?.abs
+            };
+            match vault_ops::read_text(&abs) {
                 Ok(t) => t,
                 Err(_) => {
                     plan.unreadable.push(s);

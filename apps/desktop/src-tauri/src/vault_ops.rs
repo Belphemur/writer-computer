@@ -218,6 +218,41 @@ fn confine_by(root: &Path, input: &str, rules: &Rules<'_>) -> Result<Confined, V
     })
 }
 
+/// The lexical (before any symlink resolution) vault-relative form of `input`: `/`-separated
+/// plain components, refusing `..`, absolute paths outside `root` and the vault root itself.
+/// `root` must be canonical for absolute inputs using its real spelling.
+pub fn lexical_rel(root: &Path, input: &str) -> Result<String, VaultOpError> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(VaultOpError::Invalid("empty path".into()));
+    }
+    let p = Path::new(input);
+    let owned: PathBuf;
+    let rel: &Path = if p.is_absolute() {
+        if let Ok(r) = p.strip_prefix(root) {
+            owned = r.to_path_buf();
+        } else {
+            let canon = root
+                .canonicalize()
+                .map_err(|e| VaultOpError::Io(e.to_string()))?;
+            owned = p
+                .strip_prefix(&canon)
+                .map_err(|_| VaultOpError::Invalid(format!("{input} is outside the vault")))?
+                .to_path_buf();
+        }
+        &owned
+    } else {
+        p
+    };
+    let parts = plain_parts(input, rel)?;
+    if parts.is_empty() {
+        return Err(VaultOpError::Invalid(format!(
+            "{input} is the vault root, not a file"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
 fn protected(input: &str, name: &str) -> VaultOpError {
     VaultOpError::Invalid(format!(
         "{input} is inside {name}, which Writer never reads or writes"

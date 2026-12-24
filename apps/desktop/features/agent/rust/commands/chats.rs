@@ -154,7 +154,13 @@ impl chat_store::Writes for ThroughIndex<'_> {
         (self.mark)(path);
     }
 
-    fn rename(&self, root: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    fn rename(
+        &self,
+        root: &Path,
+        from: &Path,
+        to: &Path,
+        device: Option<&str>,
+    ) -> std::io::Result<bool> {
         let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
             return Err(std::io::Error::other("path is not valid UTF-8"));
         };
@@ -163,7 +169,7 @@ impl chat_store::Writes for ThroughIndex<'_> {
             self.index,
             from,
             to,
-            crate::relocate::LinkEdits::All(self.device),
+            crate::relocate::LinkEdits::All(device.or(self.device)),
         )
         .map_err(std::io::Error::other)?;
         if !result.links_updated {
@@ -204,7 +210,13 @@ impl<R: Runtime> chat_store::Writes for WindowWrites<R> {
         self.webview.label()
     }
 
-    fn rename(&self, root: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    fn rename(
+        &self,
+        root: &Path,
+        from: &Path,
+        to: &Path,
+        device: Option<&str>,
+    ) -> std::io::Result<bool> {
         let index = crate::commands::index::window_index(&self.app, &self.webview)
             .ok()
             .map(|(_, index)| index);
@@ -214,7 +226,7 @@ impl<R: Runtime> chat_store::Writes for WindowWrites<R> {
             mark: &mark,
             device: self.device.as_deref(),
         }
-        .rename(root, from, to)
+        .rename(root, from, to, device)
     }
 }
 

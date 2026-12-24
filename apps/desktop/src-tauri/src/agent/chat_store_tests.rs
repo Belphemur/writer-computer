@@ -1026,7 +1026,7 @@ struct Relocating<'a> {
 
 impl Writes for Relocating<'_> {
     fn wrote(&self, _: &Path) {}
-    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    fn rename(&self, _: &Path, from: &Path, to: &Path, _: Option<&str>) -> std::io::Result<bool> {
         crate::relocate::move_path_filtered(
             self.root,
             Some(self.index),
@@ -1265,7 +1265,7 @@ struct MovedThenFailed;
 
 impl Writes for MovedThenFailed {
     fn wrote(&self, _: &Path) {}
-    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    fn rename(&self, _: &Path, from: &Path, to: &Path, _: Option<&str>) -> std::io::Result<bool> {
         std::fs::rename(from, to)?;
         Err(std::io::Error::other("rollback failed"))
     }

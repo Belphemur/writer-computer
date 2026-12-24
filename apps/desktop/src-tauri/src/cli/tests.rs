@@ -483,6 +483,50 @@ fn move_of_a_chat_note_relinks_only_a_child_owned_by_this_device() {
 }
 
 #[test]
+fn move_refuses_a_foreign_owned_chat_note_and_changes_nothing() {
+    let t = T::new();
+    fs::write(t.data.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    let from = ".writer/chats/2026-01-01-foreign-11111111.md";
+    let to = ".writer/chats/2026-01-02-moved-11111111.md";
+    let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+    t.write(from, foreign);
+    let o = t.run(&["move", &format!("path={from}"), &format!("to={to}")]);
+    assert_ne!(o.code, EXIT_OK, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains(crate::agent::chat_store::ownership_refused_message()),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(t.read(from), foreign);
+    assert!(!t.exists(to));
+}
+
+#[cfg(unix)]
+#[test]
+fn move_refuses_a_chat_shaped_symlink_and_changes_nothing() {
+    let t = T::new();
+    t.write(
+        "RealChats/note.md",
+        "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\n---\n\nBody.\n",
+    );
+    fs::create_dir_all(t.vault.path().join("Project")).unwrap();
+    std::os::unix::fs::symlink(
+        t.vault.path().join("RealChats"),
+        t.vault.path().join("Project/.chats"),
+    )
+    .unwrap();
+    let o = t.run(&[
+        "move",
+        "path=Project/.chats/note.md",
+        "to=.writer/chats/out.md",
+    ]);
+    assert_ne!(o.code, EXIT_OK, "{}", o.stdout);
+    assert!(o.stderr.to_lowercase().contains("link"), "{}", o.stderr);
+    assert!(t.exists("RealChats/note.md") && !t.exists(".writer/chats/out.md"));
+}
+
+#[test]
 fn delete_permanent_and_missing() {
     let t = T::new();
     assert_eq!(
