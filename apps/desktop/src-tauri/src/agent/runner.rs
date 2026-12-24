@@ -2647,9 +2647,7 @@ impl Session {
             };
             // every other unacknowledged line is lost with the process: the pane hears it
             for u in unacked.iter().filter(|u| !replay.contains(&u.out)) {
-                self.log.push(AgentEvent::SteerUndelivered {
-                    message_id: u.uuid.clone(),
-                });
+                self.report_unechoed(&mut g, u);
             }
             g.restart_after_turn = false;
             let reloaded = g.reload_pending.take();
@@ -3508,6 +3506,17 @@ impl Session {
         }
     }
 
+    /// The one report of a written line the CLI never acknowledged. A reported line leaves
+    /// `inflight` too, so no replay sends what the pane was told is not delivered (`HandOff`).
+    fn report_unechoed(&self, g: &mut Inner, line: &Unechoed) {
+        if let Some(i) = g.inflight.iter().rposition(|o| *o == line.out) {
+            g.inflight.remove(i);
+        }
+        self.log.push(AgentEvent::SteerUndelivered {
+            message_id: line.uuid.clone(),
+        });
+    }
+
     /// Forget every written message (the user's stop, a failed turn). A queued line is also taken
     /// out of the CLI's queue (best effort, no answer awaited) and its chip told it is gone
     /// (`steer-undelivered`); a steer has no chip.
@@ -3519,8 +3528,7 @@ impl Session {
             if g.ready {
                 self.transport.discard(&u.uuid);
             }
-            self.log
-                .push(AgentEvent::SteerUndelivered { message_id: u.uuid });
+            self.report_unechoed(g, &u);
         }
     }
 
@@ -3569,9 +3577,7 @@ impl Session {
             // it must not run later, behind the chip that is about to send it again
             self.transport.discard(&late.uuid);
         }
-        self.log.push(AgentEvent::SteerUndelivered {
-            message_id: uuid.to_string(),
-        });
+        self.report_unechoed(&mut g, &late);
         self.release_hold(&mut g);
     }
 

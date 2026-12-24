@@ -2496,6 +2496,41 @@ fn a_steer_lost_with_its_process_is_reported() {
     assert_eq!(sent(&fa), ["first", "turn left"], "not replayed");
 }
 
+/// A line reported undelivered before `init` is out of the replay: the process dying afterwards
+/// sends the turn's message again, not the reported one (`HandOff`: never both). Both ways a line
+/// is reported while the process lives: the receipt watchdog (a steer) and Stop (a queued line).
+#[test]
+fn a_line_reported_undelivered_before_init_is_never_replayed() {
+    for stop in [false, true] {
+        let w = Window::with_timing(2.0, |t| {
+            if stop {
+                t.cancel_grace = Duration::from_secs(60);
+            }
+        });
+        let (a, fa) = w.idle_chat(1);
+        a.send(message("first")).unwrap();
+        wait_for("written", || sent(&fa).len() == 1);
+        let line = Outgoing {
+            message_id: Some(QUEUED.into()),
+            ..Outgoing::text("turn left")
+        };
+        if stop {
+            a.queue_line(line, QUEUED).unwrap();
+            a.cancel();
+        } else {
+            a.steer(line, QUEUED).unwrap();
+        }
+        wait_for("the report", || undelivered(&a) == [QUEUED]);
+        die(&a, &fa);
+        wait_for("the replay", || sent(&fa).len() == 3);
+        // a replayed line waits behind the turn's message: finish that turn to see it go
+        fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(sent(&fa), ["first", "turn left", "first"], "stop={stop}");
+        assert_eq!(undelivered(&a), [QUEUED], "stop={stop}");
+    }
+}
+
 /// While a new session waits for the history it must carry (`reseeding`), a second exit and a
 /// Stop both leave one account of the message: sent again once, or dropped and answered.
 #[test]

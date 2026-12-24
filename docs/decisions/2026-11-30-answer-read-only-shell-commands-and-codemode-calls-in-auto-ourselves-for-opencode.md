@@ -128,7 +128,7 @@ The list named each program's writing or running arguments, so a flag nobody had
 - After `--` a word is judged as a flag, except where the rule says `endOfOptions` (grep, `rg`, `printf`). For `maxOperands` rules (`uniq`, `xxd`) every word after the first operand is an operand, dash or not: BSD programs read it as the output file. A `--` that may be the value of the flag before it ends nothing.
 - A word starting with `@` asks only for a program that reads response files (`responseFiles`: `strings`; the macOS manual pages of the other listed programs name none).
 - A word holding a text of `askIfContains` asks: `%G` (git's signature placeholders start the configured `gpg.program`), `signature` in `for-each-ref`, `branch` and `tag`, and `:/`, `:..`, `:(` (any long-form pathspec magic), `:!/`, `:^/` in any git word (a pathspec or `rev:path` that starts above the folder).
-- Flags that follow links are left out (`find -L`, `rg -L`, `du -L`, `ls -L`, `ls -H`, `stat -L`, `git cat-file --follow-symlinks`, with their long forms); `grep -R` and `file -L` stay.
+- Flags that follow links are left out (`find -L`, `find -H`, `find -follow`, `find -xtype`, `rg -L`, `du -L`, `du -H`, `ls -L`, `ls -H`, `stat -L`, `tree -l`, `diff -r` (it follows the links it meets), `git cat-file --follow-symlinks`, with their long forms); `grep -R` and `file -L` stay.
 - A safe flag missing from the list costs a card; adding it is one word of JSON.
 - The scanner reads words as a POSIX shell does: a backslash-newline is deleted (also inside double quotes), only space, tab and newline separate words, words after the target of `&>` refuse the line (dash and ksh read `&` then `>`), and so does a here-document delimiter that only bash and zsh would see across two lines.
 

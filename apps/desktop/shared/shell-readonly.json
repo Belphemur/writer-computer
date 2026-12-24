@@ -130,8 +130,8 @@
     },
     "diff": {
       "use": ["help"],
-      "flags": "--normal --old-line-format --new-line-format --unchanged-line-format --brief --report-identical-files --context --unified --ed --rcs --side-by-side --width --left-column --suppress-common-lines --show-c-function --show-function-line --label --expand-tabs --initial-tab --tabsize --suppress-blank-empty --recursive --no-dereference --new-file --unidirectional-new-file --ignore-file-name-case --no-ignore-file-name-case --exclude --starting-file --ignore-case --ignore-tab-expansion --ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --text --strip-trailing-cr --ifdef --minimal --speed-large-files --color",
-      "short": "qsceuynptTrNPiEZbwBaduf",
+      "flags": "--normal --old-line-format --new-line-format --unchanged-line-format --brief --report-identical-files --context --unified --ed --rcs --side-by-side --width --left-column --suppress-common-lines --show-c-function --show-function-line --label --expand-tabs --initial-tab --tabsize --suppress-blank-empty --no-dereference --new-file --unidirectional-new-file --ignore-file-name-case --no-ignore-file-name-case --exclude --starting-file --ignore-case --ignore-tab-expansion --ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --text --strip-trailing-cr --ifdef --minimal --speed-large-files --color",
+      "short": "qsceuynptTNPiEZbwBaduf",
       "valued": "CUWFLxSDI"
     },
     "sort": {
@@ -160,7 +160,7 @@
       "endOfOptions": true
     },
     "find": {
-      "flags": "-name -iname -path -ipath -wholename -iwholename -lname -ilname -regex -iregex -regextype -type -xtype -maxdepth -mindepth -depth -d -mtime -mmin -ctime -cmin -atime -amin -newer -newermt -anewer -cnewer -size -empty -perm -user -group -uid -gid -nouser -nogroup -links -inum -samefile -readable -writable -executable -daystart -xdev -mount -prune -quit -print -print0 -printf -ls -not -a -o -and -or -true -false -E -H -P -x -s",
+      "flags": "-name -iname -path -ipath -wholename -iwholename -lname -ilname -regex -iregex -regextype -type -maxdepth -mindepth -depth -d -mtime -mmin -ctime -cmin -atime -amin -newer -newermt -anewer -cnewer -size -empty -perm -user -group -uid -gid -nouser -nogroup -links -inum -samefile -readable -writable -executable -daystart -xdev -mount -prune -quit -print -print0 -printf -ls -not -a -o -and -or -true -false -E -P -x -s",
       "countSuffix": "bcwkMGTPsmhd",
       "takesNext": "-perm"
     },
@@ -217,7 +217,7 @@
     "du": {
       "use": ["help"],
       "flags": "--all --apparent-size --block-size --bytes --total --max-depth --human-readable --inodes --count-links --no-dereference --one-file-system --separate-dirs --si --summarize --threshold --time --time-style --exclude --null",
-      "short": "0AHPSabcghklmnrsx",
+      "short": "0APSabcghklmnrsx",
       "valued": "dBtI"
     },
     "df": {

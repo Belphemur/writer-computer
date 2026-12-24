@@ -845,10 +845,30 @@ mod tests {
             "stat -L a",
             "stat --dereference a",
             "git cat-file --follow-symlinks --batch",
+            "du -H .",
+            "du -shH .",
+            "du -L .",
+            "find -H . -name x",
+            "find -L . -name x",
+            "find . -follow",
+            "find . -xtype f",
+            "rg -L x",
+            "rg --follow x",
+            "tree -l",
+            "diff -r a b",
+            "diff -ur a b",
+            "diff --recursive a b",
         ] {
             no(c);
         }
-        for c in ["ls -lR .", "stat -x a", "file -L a", "grep -R x ."] {
+        for c in [
+            "ls -lR .",
+            "stat -x a",
+            "file -L a",
+            "file --dereference a",
+            "grep -R x .",
+            "grep --dereference-recursive x .",
+        ] {
             yes(c);
         }
     }
