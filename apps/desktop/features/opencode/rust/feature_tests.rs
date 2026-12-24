@@ -1463,8 +1463,9 @@ fn a_version_of_another_major_is_found_but_not_supported() {
         p
     };
     let spawner = Spawner::detached();
-    let detect =
-        |version: &str| super::driver::detect(&spawner, Some(script(version).to_str().unwrap()));
+    let detect = |version: &str| {
+        super::driver::detect(&spawner, Some(script(version).to_str().unwrap()), &[])
+    };
     let new = detect("3.0.0");
     assert!(new.found);
     assert_eq!(new.version.as_deref(), Some("3.0.0"));
@@ -1490,7 +1491,7 @@ fn a_version_of_another_major_is_found_but_not_supported() {
     );
     assert_eq!(pre.supported, Some(false));
     // not found: nothing to say about a version
-    let missing = super::driver::detect(&spawner, Some("/nonexistent/opencode"));
+    let missing = super::driver::detect(&spawner, Some("/nonexistent/opencode"), &[]);
     assert!(!missing.found);
     assert_eq!(missing.supported, None);
 }

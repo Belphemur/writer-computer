@@ -25,8 +25,8 @@ fn with_ctx<R: Runtime, T>(
     f: impl FnOnce(&HelperCtx<'_>) -> T,
 ) -> Option<T> {
     let override_path = config::global_string(app, label, backend.ops().binary_setting());
-    let program = backend.ops().find(override_path.as_deref())?;
     let spawner = sessions.spawner();
+    let program = backend.ops().find(&spawner, override_path.as_deref())?;
     let injected = sessions.ports().credentials().injected_env();
     Some(f(&HelperCtx {
         spawner: &spawner,

@@ -168,6 +168,20 @@ fn clear_capabilities() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The capability sets every agent child must have cleared. Shared by the spawn-identity tests so
+/// each named set is compared by its exact 16-hex value, never by a substring of the whole file.
+#[cfg(test)]
+pub(crate) const CLEARED_CAPABILITY_SETS: [&str; 4] = ["CapEff", "CapPrm", "CapInh", "CapAmb"];
+
+/// The value of one `Cap*:` line from a `/proc/self/status` dump, `None` when the line is absent.
+#[cfg(test)]
+pub(crate) fn capability_value(proc_status: &str, cap: &str) -> Option<String> {
+    proc_status.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == cap).then(|| value.trim().to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,10 +211,36 @@ mod tests {
         assert_eq!(id.skills_dir, tmp.path().join("agents/skills"));
     }
 
+    #[test]
+    fn capability_value_compares_the_named_line_only() {
+        let status = "Name:\tprobe\nCapInh:\t0000000000000000\nCapPrm:\t00000000000000c0\nCapEff:\t00000000000000c0\nCapAmb:\t0000000000000000\n";
+        assert_eq!(
+            capability_value(status, "CapInh").as_deref(),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            capability_value(status, "CapPrm").as_deref(),
+            Some("00000000000000c0")
+        );
+        assert_eq!(capability_value(status, "CapBnd"), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn apply_sets_the_uid_gid_and_clears_every_capability_set() {
         use std::os::unix::fs::PermissionsExt;
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        // The real transition needs either root (can setuid/setgid to 1000:1000) or a process
+        // already at uid/gid 1000 (the seam clears its capability sets). Any other uid cannot
+        // transition without the image's capabilities: skip explicitly, never silently pass.
+        if !(euid == 0 || (euid == 1000 && egid == 1000)) {
+            eprintln!(
+                "SKIP apply_sets_the_uid_gid_and_clears_every_capability_set: needs root or uid/gid \
+                 1000 to transition (running as uid {euid} gid {egid})"
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("probe.sh");
         std::fs::write(
@@ -209,8 +249,6 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Running as the same uid/gid as the identity (tests are uid 1000) still clears caps and
-        // leaves the process running as 1000:1000.
         let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
         let mut cmd = Command::new(&script);
         id.apply(&mut cmd);
@@ -218,12 +256,11 @@ mod tests {
         assert!(out.status.success(), "{:?}", out);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("uid=1000 gid=1000"), "{text}");
-        for cap in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
-            assert!(
-                text.lines()
-                    .any(|l| l.starts_with(cap) && l.ends_with('\t')
-                        || l.contains("0000000000000000")),
-                "{cap} not zero: {text}"
+        for cap in CLEARED_CAPABILITY_SETS {
+            assert_eq!(
+                capability_value(&text, cap).as_deref(),
+                Some("0000000000000000"),
+                "{cap} not cleared: {text}"
             );
         }
     }

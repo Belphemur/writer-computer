@@ -705,9 +705,11 @@ impl AgentSessions {
         let req = &p.request;
         let mut settings = req.settings.clone();
         let override_path = settings.binary_path.clone();
-        let mut info = backend
-            .ops()
-            .detect(&self.shared.spawn, override_path.as_deref());
+        let injected = self.shared.ports.credentials().injected_env();
+        let mut info =
+            backend
+                .ops()
+                .detect(&self.shared.spawn, override_path.as_deref(), &injected);
         // a probe that read no version (a slow start) is not "too old": the last version this same
         // program file gave stands (`route_memory::known_version`, decided 2026-12-15)
         if let Some(app_data) = p.cli_dir.as_deref().and_then(route_memory::dir_of) {

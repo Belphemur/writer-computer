@@ -124,7 +124,11 @@ impl<R: Runtime> Servers<R> {
 
     /// The program: the user's own path, else the usual search. Blocking (login shell).
     pub fn find(&self, label: &str) -> Option<PathBuf> {
-        binary::find_program(&PROGRAM, self.setting(label, BINARY_SETTING).as_deref())
+        binary::find_with(
+            &self.spawner,
+            &PROGRAM,
+            self.setting(label, BINARY_SETTING).as_deref(),
+        )
     }
 
     /// How many servers run.

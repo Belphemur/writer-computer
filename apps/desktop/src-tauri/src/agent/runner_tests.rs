@@ -5388,15 +5388,16 @@ impl super::backend::BackendOps for ListingOps {
     fn binary_setting(&self) -> &'static str {
         "agent.listing.binary-path"
     }
-    fn find(&self, o: Option<&str>) -> Option<PathBuf> {
-        super::binary::find(o)
+    fn find(&self, s: &crate::features::scope::Spawner, o: Option<&str>) -> Option<PathBuf> {
+        super::binary::find_with(s, &super::binary::CLAUDE, o)
     }
     fn detect(
         &self,
         s: &crate::features::scope::Spawner,
         o: Option<&str>,
+        injected: &[(String, String)],
     ) -> super::binary::AgentBinaryInfo {
-        super::binary::detect(s, o, &[])
+        super::binary::detect(s, o, injected)
     }
     fn skills_installed(&self, _: &Path) -> bool {
         false
@@ -5658,13 +5659,14 @@ impl super::backend::BackendOps for FakeBackendOps {
     fn binary_setting(&self) -> &'static str {
         "agent.fake.binary-path"
     }
-    fn find(&self, _: Option<&str>) -> Option<PathBuf> {
+    fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
         None
     }
     fn detect(
         &self,
         _: &crate::features::scope::Spawner,
         _: Option<&str>,
+        _: &[(String, String)],
     ) -> super::binary::AgentBinaryInfo {
         super::binary::AgentBinaryInfo {
             found: false,

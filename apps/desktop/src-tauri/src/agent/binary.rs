@@ -487,31 +487,48 @@ fn locate_here(
     )
 }
 
-/// [`locate_here`] with the host home and extra candidate directories (`/data/agents/bin`).
-pub fn locate_host(
+/// [`locate_here`] with the host home and extra candidate directories (`/data/agents/bin`). The
+/// host has no login shell to ask and never searches the desktop account's home; the process PATH
+/// is filtered of any directory under the desktop home.
+fn locate_host(
     program: &Program,
     override_path: Option<&str>,
     home: &Path,
     extra_dirs: &[PathBuf],
 ) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
-    let app = crate::plugin_env::app_path();
-    let login = if override_path.is_some_and(|o| !o.trim().is_empty()) {
-        String::new()
-    } else {
-        plugin_env::login_path()
-    };
-    locate_program_with_dirs(program, override_path, &app, &login, Some(home), extra_dirs)
+    let desktop_home = plugin_env::home_dir();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&crate::plugin_env::app_path())
+        .filter(|d| desktop_home.as_deref().is_none_or(|h| !d.starts_with(h)))
+        .collect();
+    let app = std::env::join_paths(dirs)
+        .ok()
+        .and_then(|p| p.into_string().ok())
+        .unwrap_or_default();
+    locate_program_with_dirs(program, override_path, &app, "", Some(home), extra_dirs)
 }
 
-/// The `claude` program alone, without the version and sign-in probes (a one-shot helper call
-/// that must not wait for them). Blocking (login shell).
-pub fn find(override_path: Option<&str>) -> Option<PathBuf> {
-    find_program(&CLAUDE, override_path)
+/// Program discovery for a spawn: when the spawner carries a host identity, the host's home and
+/// extra dirs (`/data/agents/bin`); on the desktop, the user's home and search dirs.
+pub fn locate_with(
+    spawner: &Spawner,
+    program: &Program,
+    override_path: Option<&str>,
+) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
+    match spawner.identity() {
+        Some(identity) => locate_host(program, override_path, &identity.home, &identity.extra_path),
+        None => locate_here(program, override_path),
+    }
 }
 
-/// [`find`] for any backend's program.
-pub fn find_program(program: &Program, override_path: Option<&str>) -> Option<PathBuf> {
-    locate_here(program, override_path).0.map(|(path, _)| path)
+/// [`locate_with`]'s path alone, without any probe. Blocking (login shell on the desktop).
+pub fn find_with(
+    spawner: &Spawner,
+    program: &Program,
+    override_path: Option<&str>,
+) -> Option<PathBuf> {
+    locate_with(spawner, program, override_path)
+        .0
+        .map(|(path, _)| path)
 }
 
 /// The `agent_detect_binary` result. Blocking (login shell, version probe).
@@ -532,22 +549,7 @@ pub fn detect_program(
     probe_sign_in: bool,
     injected: &[(String, String)],
 ) -> AgentBinaryInfo {
-    let (found, searched) = locate_here(program, override_path);
-    detect_located(spawner, program, found, searched, probe_sign_in, injected)
-}
-
-/// [`detect_program`] for the host: program discovery with the host home and `/data/agents/bin`.
-#[allow(clippy::too_many_arguments)]
-pub fn detect_program_host(
-    spawner: &Spawner,
-    program: &Program,
-    override_path: Option<&str>,
-    probe_sign_in: bool,
-    injected: &[(String, String)],
-    home: &Path,
-    extra_dirs: &[PathBuf],
-) -> AgentBinaryInfo {
-    let (found, searched) = locate_host(program, override_path, home, extra_dirs);
+    let (found, searched) = locate_with(spawner, program, override_path);
     detect_located(spawner, program, found, searched, probe_sign_in, injected)
 }
 

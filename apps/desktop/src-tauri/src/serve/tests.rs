@@ -789,6 +789,104 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     assert!(std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_err());
 }
 
+/// §5.3/§5.4: backend discovery (`find`/`detect`) uses the host program dirs (`/data/agents/bin`
+/// equivalent) and probes/models receive the host credential injection when the `CredentialsPort`
+/// has it; the desktop spawner does not see the host dirs and `&[]` stays empty.
+#[test]
+fn host_backend_ops_discover_with_the_host_identity_and_pass_injected_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("writer");
+    std::fs::create_dir_all(&data).unwrap();
+    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
+    for d in [
+        &identity.home,
+        &identity.claude_dir,
+        &identity.opencode_dir,
+        &identity.tmp_dir,
+        &identity.bin_dir,
+        &identity.skills_dir,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let sentinel = "sentinel-p5-h2-oauth";
+    let token_log = tmp.path().join("token.log");
+    let answer = tmp.path().join("answer.json");
+    std::fs::write(
+        &answer,
+        serde_json::json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"models","response":{
+                "models":[{"value":"opus","displayName":"Opus 5.5"}]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let fake = identity.bin_dir.join("claude");
+    std::fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo '2.1.325 (Claude Code)'; exit 0; fi
+if [ "$1" = "auth" ]; then
+  if [ "$CLAUDE_CODE_OAUTH_TOKEN" = "{sentinel}" ]; then
+    echo '{{"loggedIn":true,"authMethod":"apiKey"}}'
+  else
+    echo '{{"loggedIn":false,"authMethod":"none"}}'
+  fi
+  exit 0
+fi
+printf '%s' "${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}" > "{log}"
+read line
+cat "{answer}"
+"#,
+            log = token_log.display(),
+            answer = answer.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
+        crate::serve::secrets::FileBackend::new(tmp.path().join("secrets.json")),
+    ));
+    store
+        .feature_set(crate::control::commands::CREDENTIAL_CLAUDE_KEY, sentinel)
+        .unwrap();
+    let port = crate::serve::agents::HostCredentials::new(Some(std::sync::Arc::new(store)));
+    let injected = crate::agent::ports::CredentialsPort::injected_env(&port);
+    assert_eq!(
+        injected,
+        vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
+    );
+
+    let host = crate::serve::agents::host_spawner(&identity);
+    let desktop = crate::features::scope::Spawner::detached();
+    let ops = crate::agent::backend::claude().ops();
+    // discovery: the host identity finds the fake in identity.bin_dir; the desktop spawner does
+    // not look in the temp host bin dir
+    assert_eq!(ops.find(&host, None), Some(fake.clone()));
+    assert_ne!(ops.find(&desktop, None), Some(fake.clone()));
+    let info = ops.detect(&host, None, &injected);
+    assert!(info.found);
+    assert_eq!(info.path.as_deref(), Some(fake.to_string_lossy().as_ref()));
+    assert_eq!(info.version.as_deref(), Some("2.1.325"));
+    assert_eq!(
+        info.authenticated,
+        Some(true),
+        "the injected token reached the probe"
+    );
+    // no injection: the same host program sees no credential
+    let none = ops.detect(&host, None, &[]);
+    assert_eq!(none.authenticated, Some(false));
+    // models probe: the injected token reaches the child
+    let models = ops.models(&host, &fake, &injected).unwrap();
+    assert_eq!(models[0].id, "opus");
+    assert_eq!(std::fs::read_to_string(&token_log).unwrap(), sentinel);
+    let _ = std::fs::remove_file(&token_log);
+    let _ = ops.models(&host, &fake, &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(&token_log).unwrap(), "absent");
+    assert!(std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_err());
+}
+
 /// §5.3/§5.4 host identity: every spawn seam runs as uid/gid 1000 with every capability set
 /// cleared: Claude's stdio `ProcManager`, the scope `Spawner::process` (OpenCode's server),
 /// `process_run` / the Python sandbox, a probe capture, and the `agents.install`/`auth import`
@@ -825,13 +923,12 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let check = |text: &str, seam: &str| {
         assert!(text.contains("uid=1000 gid=1000"), "{seam}: {text}");
-        for cap in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
-            let line = text
-                .lines()
-                .find(|l| l.starts_with(cap))
-                .unwrap_or_else(|| panic!("{seam}: missing {cap}: {text}"));
-            let value = line.split(':').nth(1).unwrap().trim();
-            assert_eq!(value, "0000000000000000", "{seam}: {cap}: {text}");
+        for cap in crate::spawn_identity::CLEARED_CAPABILITY_SETS {
+            assert_eq!(
+                crate::spawn_identity::capability_value(text, cap).as_deref(),
+                Some("0000000000000000"),
+                "{seam}: {cap}: {text}"
+            );
         }
     };
 

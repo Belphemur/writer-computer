@@ -106,12 +106,17 @@ impl<R: Runtime> BackendOps for Driver<R> {
         super::servers::BINARY_SETTING
     }
 
-    fn find(&self, override_path: Option<&str>) -> Option<PathBuf> {
-        binary::find_program(&PROGRAM, override_path)
+    fn find(&self, spawner: &Spawner, override_path: Option<&str>) -> Option<PathBuf> {
+        binary::find_with(spawner, &PROGRAM, override_path)
     }
 
-    fn detect(&self, spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
-        detect(spawner, override_path)
+    fn detect(
+        &self,
+        spawner: &Spawner,
+        override_path: Option<&str>,
+        injected: &[(String, String)],
+    ) -> AgentBinaryInfo {
+        detect(spawner, override_path, injected)
     }
 
     /// The managed skills are installed in `.claude/skills` and `.agents/skills` alike; Writer's
@@ -531,8 +536,12 @@ async fn generate(
 
 /// The program as found and probed, with the version rule filled in: the one detection, for a
 /// chat's start and for Settings.
-pub fn detect(spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
-    let mut info = binary::detect_program(spawner, &PROGRAM, override_path, false, &[]);
+pub fn detect(
+    spawner: &Spawner,
+    override_path: Option<&str>,
+    injected: &[(String, String)],
+) -> AgentBinaryInfo {
+    let mut info = binary::detect_program(spawner, &PROGRAM, override_path, false, injected);
     info.supported = info.version.as_deref().map(version_ok);
     info.min_version = Some(api::MIN_VERSION.to_string());
     info

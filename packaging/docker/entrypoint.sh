@@ -6,14 +6,21 @@
 #     sets, so the host can setuid/setgid its agent children (uid/gid 1000) and nothing else.
 # Every child clears its own capability sets before exec (the host spawn identity seam).
 set -eu
+# Host-created notes and folders under /data/vault stay group-writable (SPECs/server-mode-spec.md
+# §5.1): the host and writer-agent share the writer-agent group, and an agent CLI running as
+# writer-agent edits both existing and new notes.
+umask 0002
 
 install -d -o root -g root -m 0755 /data
-# Host private state (0700 writer-host) and the vault shared with writer-agent (0770).
+# Host private state (0700 writer-host) and the vault shared with writer-agent (0770 dir, tree
+# group-writable: a bind-mounted vault or files created with a stricter umask become editable by
+# the agent uid).
 install -d -o writer-host -g writer-agent -m 0700 /data/writer
 install -d -o writer-host -g writer-agent -m 0770 /data/vault
 chown -R writer-host:writer-agent /data/writer /data/vault
 chmod 0700 /data/writer
 chmod 0770 /data/vault
+chmod -R g+rwX /data/vault
 
 # Agent-readable artifacts, outside the 0700 data dir. /data/agents itself is traversable by both
 # identities; the agent-owned dirs are 0700 writer-agent, bin is 0775 group writer-agent, and

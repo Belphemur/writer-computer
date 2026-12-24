@@ -71,16 +71,19 @@ fn injectable(secrets: Option<&PluginSecrets>) -> Vec<(String, String)> {
     claude_injected_env(secrets)
 }
 
+/// The program descriptor of one host backend.
+fn program_for(backend: &str) -> Option<&'static Program> {
+    match backend {
+        BACKEND_CLAUDE => Some(&CLAUDE),
+        BACKEND_OPENCODE => Some(&OPENCODE),
+        _ => None,
+    }
+}
+
 /// Find a backend program with the host's directories (`/data/agents/bin` + home).
 pub fn find_program(identity: &SpawnIdentity, backend: &str) -> Option<PathBuf> {
-    let program = match backend {
-        BACKEND_CLAUDE => &CLAUDE,
-        BACKEND_OPENCODE => &OPENCODE,
-        _ => return None,
-    };
-    binary::locate_host(program, None, &identity.home, &identity.extra_path)
-        .0
-        .map(|(p, _)| p)
+    let program = program_for(backend)?;
+    binary::find_with(&host_spawner(identity), program, None)
 }
 
 /// Detect one backend with the host's directories and the stored credential injection.
@@ -89,29 +92,16 @@ pub fn detect_one(
     secrets: Option<&PluginSecrets>,
     backend: &str,
 ) -> Option<AgentBinaryInfo> {
+    let program = program_for(backend)?;
     let injected = injectable(secrets);
     let spawner = host_spawner(identity);
-    match backend {
-        BACKEND_CLAUDE => Some(binary::detect_program_host(
-            &spawner,
-            &CLAUDE,
-            None,
-            true,
-            &injected,
-            &identity.home,
-            &identity.extra_path,
-        )),
-        BACKEND_OPENCODE => Some(binary::detect_program_host(
-            &spawner,
-            &OPENCODE,
-            None,
-            false,
-            &injected,
-            &identity.home,
-            &identity.extra_path,
-        )),
-        _ => None,
-    }
+    Some(binary::detect_program(
+        &spawner,
+        program,
+        None,
+        backend == BACKEND_CLAUDE,
+        &injected,
+    ))
 }
 
 /// The `host.info` agent status rows (installed, version, minimum, ok?, supported/version issue).
@@ -185,6 +175,8 @@ pub struct HostCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub stdin: Option<String>,
+    /// Extra environment variables for the installer (the vendor script's install target).
+    pub env: Vec<(String, String)>,
 }
 
 /// The install/update command of a backend as `writer-agent`.
@@ -193,7 +185,11 @@ pub fn install_command(
     backend: &str,
     update: bool,
 ) -> Result<HostCommand, String> {
-    let existing = find_program(identity, backend);
+    let program = program_for(backend).ok_or("unknown backend")?;
+    // a host install always lands in identity.bin_dir: only a binary already there counts as
+    // installed for the in-place updater
+    let in_bin = identity.bin_dir.join(program.name);
+    let existing = in_bin.is_file().then_some(in_bin);
     match backend {
         BACKEND_CLAUDE => {
             if let Some(program) = existing {
@@ -202,9 +198,11 @@ pub fn install_command(
                     program,
                     args: vec!["install".into()],
                     stdin: None,
+                    env: Vec::new(),
                 });
             }
-            // official install script, fetched with curl and run by sh; output under /data/agents
+            // official install script, fetched with curl and run by bash; the install target is
+            // the host-visible /data/agents/bin (never the 0700 agent HOME)
             Ok(HostCommand {
                 program: PathBuf::from("sh"),
                 args: vec![
@@ -212,6 +210,10 @@ pub fn install_command(
                     "curl -fsSL https://claude.ai/install.sh | bash".into(),
                 ],
                 stdin: None,
+                env: vec![(
+                    "CLAUDE_INSTALL_DIR".to_string(),
+                    identity.bin_dir.to_string_lossy().into_owned(),
+                )],
             })
         }
         BACKEND_OPENCODE => {
@@ -220,6 +222,7 @@ pub fn install_command(
                     program,
                     args: vec!["upgrade".into()],
                     stdin: None,
+                    env: Vec::new(),
                 });
             }
             if update {
@@ -233,6 +236,10 @@ pub fn install_command(
                     "curl -fsSL https://opencode.ai/install | bash".into(),
                 ],
                 stdin: None,
+                env: vec![(
+                    "OPENCODE_INSTALL_DIR".to_string(),
+                    identity.bin_dir.to_string_lossy().into_owned(),
+                )],
             })
         }
         _ => Err("unknown backend".into()),
@@ -247,7 +254,7 @@ pub fn install_or_update(
     backend: &str,
     update: bool,
 ) -> Result<String, String> {
-    if backend != BACKEND_CLAUDE && backend != BACKEND_OPENCODE {
+    if program_for(backend).is_none() {
         return Err("unknown backend".into());
     }
     let spec = install_command(identity, backend, update)?;
@@ -263,6 +270,7 @@ pub fn install_or_update(
             &crate::plugin_env::login_path(),
             None,
         ))
+        .envs(spec.env.iter().cloned())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -289,6 +297,15 @@ pub fn install_or_update(
             out.output.code.map_or("none".to_string(), |c| c.to_string())
         );
         return Err("the installer failed".into());
+    }
+    let installed = identity
+        .bin_dir
+        .join(program_for(backend).expect("backend checked above").name);
+    if !installed.is_file() {
+        log::warn!(target: "serve", "agent install finished without the binary in the agents bin folder");
+        return Err(
+            "the installer finished without placing the program in the agents bin folder".into(),
+        );
     }
     let info = detect_one(identity, secrets, backend);
     let version = info
@@ -412,5 +429,70 @@ mod tests {
             export,
             "{\"providers\":{\"x\":{\"token\":\"sentinel-not-logged\"}}}"
         );
+    }
+    #[test]
+    fn fresh_install_lands_in_the_host_bin_dir() {
+        for (backend, vendor, target_env, version) in [
+            ("claude", "claude", "CLAUDE_INSTALL_DIR", "2.1.325"),
+            ("opencode", "opencode", "OPENCODE_INSTALL_DIR", "2.6.4"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
+            let env_log = tmp.path().join(format!("{backend}.env"));
+            let fake_curl = id.bin_dir.join("curl");
+            // the fake `curl` prints an installer script that records the target env and writes
+            // the fake vendor binary into that directory (no network)
+            std::fs::write(
+                &fake_curl,
+                format!(
+                    "#!/bin/sh\nprintf '%s=%s\\n' {target_env} \"${{{target_env}}}\" > '{log}'\ncat <<'INSTALL'\n#!/bin/bash\nprintf 'installer=%s\\n' \"${{{target_env}}}\" >> '{log}'\nprintf '#!/bin/sh\\necho \"{version}\\n\"' > \"${{{target_env}}}/{vendor}\"\nchmod 0755 \"${{{target_env}}}/{vendor}\"\nINSTALL\n",
+                    log = env_log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let got = install_or_update(&id, None, backend, false).unwrap();
+            assert_eq!(got, version, "{backend}");
+            assert_eq!(
+                find_program(&id, backend),
+                Some(id.bin_dir.join(vendor)),
+                "{backend}: the binary landed in identity.bin_dir"
+            );
+            let env = std::fs::read_to_string(&env_log).unwrap();
+            assert_eq!(
+                env.trim(),
+                format!(
+                    "{target_env}={bin}\ninstaller={bin}",
+                    bin = id.bin_dir.display()
+                ),
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn installer_exiting_zero_without_a_binary_is_a_clear_error() {
+        for (backend, target_env) in [
+            ("claude", "CLAUDE_INSTALL_DIR"),
+            ("opencode", "OPENCODE_INSTALL_DIR"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
+            let fake_curl = id.bin_dir.join("curl");
+            std::fs::write(
+                &fake_curl,
+                format!(
+                    "#!/bin/sh\nprintf '%s=%s\\n' {target_env} \"${{{target_env}}}\"\ncat <<'INSTALL'\n#!/bin/bash\nexit 0\nINSTALL\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = install_or_update(&id, None, backend, false).unwrap_err();
+            assert_eq!(
+                err, "the installer finished without placing the program in the agents bin folder",
+                "{backend}"
+            );
+            assert_eq!(find_program(&id, backend), None, "{backend}");
+        }
     }
 }

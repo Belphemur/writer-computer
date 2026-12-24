@@ -119,8 +119,17 @@ pub async fn agent_detect_binary<R: Runtime>(
 ) -> Result<AgentBinaryInfo, AppError> {
     let override_path = binary_override
         .or_else(|| crate::config::global_string(&app, webview.label(), "agent.binary-path"));
-    let spawner = super::super::sessions(&app)?.spawner();
-    blocking(move || Ok(binary::detect(&spawner, override_path.as_deref(), &[]))).await
+    let sessions = super::super::sessions(&app)?;
+    let spawner = sessions.spawner();
+    let injected = sessions.ports().credentials().injected_env();
+    blocking(move || {
+        Ok(binary::detect(
+            &spawner,
+            override_path.as_deref(),
+            &injected,
+        ))
+    })
+    .await
 }
 
 /// `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
@@ -153,19 +162,22 @@ pub async fn agent_list_models<R: Runtime>(
             override_path.as_deref().unwrap_or(""),
             kept,
             || {
+                let spawner = sessions.spawner();
+                let injected = sessions.ports().credentials().injected_env();
                 let program = backend
                     .ops()
-                    .find(override_path.as_deref())
+                    .find(&spawner, override_path.as_deref())
                     .ok_or_else(|| {
                         log::warn!(target: "agent", "agent: model list failed: the program was not found");
                         AppError::Refused("the program was not found".into())
                     })?;
                 let models = model_cache::ask_and_keep(
                     backend.ops(),
-                    &sessions.spawner(),
+                    &spawner,
                     &program,
                     data_dir.as_deref(),
                     backend.id,
+                    &injected,
                 )
                 .map_err(|failure| {
                     log::warn!(target: "agent", "agent: model list failed: {}", failure.describe());

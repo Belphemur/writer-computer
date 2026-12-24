@@ -1239,13 +1239,13 @@ fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
             }
         })
         .collect();
-    // a relative form, once the shell has moved somewhere the gate cannot follow
-    if let Some(leaf) = data_dir_leaf(ctx) {
-        forms.push(if ctx.protected_data_dir {
-            leaf.to_string()
-        } else {
-            format!("{leaf}/ipc")
-        });
+    // a relative form, once the shell has moved somewhere the gate cannot follow. Desktop only:
+    // on the host the data dir's leaf is the plain word `writer` (the CLI on PATH), so relative
+    // paths into the data dir are caught by `word_in_protected_data` instead.
+    if !ctx.protected_data_dir {
+        if let Some(leaf) = data_dir_leaf(ctx) {
+            forms.push(format!("{leaf}/ipc"));
+        }
     }
     let flat = fold(&flat);
     forms.iter().any(|f| mentions_path(&flat, &fold(f)))
@@ -2760,7 +2760,11 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
         let moved = is_cd(seg).then(|| after_cd(seg, at.as_deref(), ctx));
         if !replaced {
             // a command the gate did not replace has to be read-only, or the line asks
-            let readonly = if let Some(to) = &moved {
+            let readonly = if ctx.protected_data_dir && is_writer(seg, command, ctx) {
+                // on the host a plain `writer ...` call is the CLI on PATH, the documented shell
+                // route, not an access to the data dir (the CLI checks its own arguments)
+                true
+            } else if let Some(to) = &moved {
                 // a `cd` reads nothing itself, but what follows runs where it went
                 cd_stays_inside(seg, to.as_deref(), &ctx.root)
             } else {
@@ -2816,16 +2820,22 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             program,
         );
     }
+    // on the host the plain `writer` CLI on PATH is the documented shell route, allowed as a
+    // command of its own (the CLI checks its arguments; data-dir accesses were already denied)
+    let host_writer_cli = ctx.protected_data_dir
+        && rest != Rest::Ask
+        && segments.iter().any(|s| is_writer(s, command, ctx));
     if !asks
-        && shell_readonly::is_read_only_with_home(
-            command,
-            Some(&ctx.root),
-            if ctx.protected_data_dir {
-                ctx.home.as_deref()
-            } else {
-                None
-            },
-        )
+        && (host_writer_cli
+            || shell_readonly::is_read_only_with_home(
+                command,
+                Some(&ctx.root),
+                if ctx.protected_data_dir {
+                    ctx.home.as_deref()
+                } else {
+                    None
+                },
+            ))
     {
         return Verdict::new(Decision::Allow, "readonly", program);
     }

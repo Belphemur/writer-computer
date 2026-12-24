@@ -628,10 +628,10 @@ pub async fn agent_regenerate_title<R: Runtime>(
         };
         let override_path =
             crate::config::global_string(&app, &label, backend.ops().binary_setting());
-        let Some(program) = backend.ops().find(override_path.as_deref()) else {
+        let spawner = sessions.spawner();
+        let Some(program) = backend.ops().find(&spawner, override_path.as_deref()) else {
             return refused(RegenerateRefusal::NoBinary);
         };
-        let spawner = sessions.spawner();
         let injected = sessions.ports().credentials().injected_env();
         let Some(asker) = backend.ops().titler(&HelperCtx {
             spawner: &spawner,
@@ -713,7 +713,7 @@ pub async fn agent_branch_summary<R: Runtime>(
         let program = backend.as_ref().and_then(|b| {
             let override_path =
                 crate::config::global_string(&app, &label, b.ops().binary_setting());
-            b.ops().find(override_path.as_deref())
+            b.ops().find(&spawner, override_path.as_deref())
         });
         let injected = sessions.ports().credentials().injected_env();
         let asker = match (&backend, &program) {
@@ -1011,10 +1011,10 @@ mod tests {
         fn binary_setting(&self) -> &'static str {
             "agent.fake.binary-path"
         }
-        fn find(&self, _: Option<&str>) -> Option<PathBuf> {
+        fn find(&self, _: &Spawner, _: Option<&str>) -> Option<PathBuf> {
             None
         }
-        fn detect(&self, _: &Spawner, _: Option<&str>) -> AgentBinaryInfo {
+        fn detect(&self, _: &Spawner, _: Option<&str>, _: &[(String, String)]) -> AgentBinaryInfo {
             unreachable!("not used by a chat action")
         }
         fn skills_installed(&self, _: &Path) -> bool {

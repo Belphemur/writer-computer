@@ -100,11 +100,18 @@ pub trait BackendOps: Send + Sync {
     /// The setting that holds the user's own path to the program (`agent.binary-path`).
     fn binary_setting(&self) -> &'static str;
 
-    /// The program alone, without any probe. Blocking (login shell).
-    fn find(&self, override_path: Option<&str>) -> Option<PathBuf>;
+    /// The program alone, without any probe. Blocking (login shell). `spawner` supplies the host
+    /// program directories (`/data/agents/bin`) when it carries a spawn identity.
+    fn find(&self, spawner: &Spawner, override_path: Option<&str>) -> Option<PathBuf>;
 
-    /// Where the program is and what it says about itself. Blocking.
-    fn detect(&self, spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo;
+    /// Where the program is and what it says about itself (`injected` feeds the probes' child
+    /// environment, as at spawn). Blocking.
+    fn detect(
+        &self,
+        spawner: &Spawner,
+        override_path: Option<&str>,
+        injected: &[(String, String)],
+    ) -> AgentBinaryInfo;
 
     /// The managed `writer` skills are installed where this backend reads them, so a prompt may
     /// name the `writer` command.
@@ -154,6 +161,7 @@ pub trait BackendOps: Send + Sync {
         &self,
         _spawner: &Spawner,
         _program: &Path,
+        _injected: &[(String, String)],
     ) -> Result<Vec<AgentModel>, ModelsFailure> {
         Err(ModelsFailure::NotListed)
     }
@@ -231,12 +239,17 @@ impl BackendOps for ClaudeOps {
         "agent.binary-path"
     }
 
-    fn find(&self, override_path: Option<&str>) -> Option<PathBuf> {
-        binary::find(override_path)
+    fn find(&self, spawner: &Spawner, override_path: Option<&str>) -> Option<PathBuf> {
+        binary::find_with(spawner, &binary::CLAUDE, override_path)
     }
 
-    fn detect(&self, spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
-        binary::detect(spawner, override_path, &[])
+    fn detect(
+        &self,
+        spawner: &Spawner,
+        override_path: Option<&str>,
+        injected: &[(String, String)],
+    ) -> AgentBinaryInfo {
+        binary::detect(spawner, override_path, injected)
     }
 
     fn skills_installed(&self, root: &Path) -> bool {
@@ -284,7 +297,12 @@ impl BackendOps for ClaudeOps {
 
     /// The `initialize` answer of a one-shot process in the temp folder (no chat, no turn, no
     /// project or user setting files): its `models`.
-    fn models(&self, spawner: &Spawner, program: &Path) -> Result<Vec<AgentModel>, ModelsFailure> {
+    fn models(
+        &self,
+        spawner: &Spawner,
+        program: &Path,
+        injected: &[(String, String)],
+    ) -> Result<Vec<AgentModel>, ModelsFailure> {
         // the answer is the first line: a program that answers and then does not end still gave
         // the list (its exit status says nothing)
         let stdout = binary::run_capture_partial(
@@ -295,7 +313,7 @@ impl BackendOps for ClaudeOps {
             Some(&encode_models_request()),
             MODELS_TIMEOUT,
             MODELS_MAX_BYTES,
-            &[],
+            injected,
         )
         .ok_or(ModelsFailure::Failed)?;
         parse_models(&stdout)
@@ -467,7 +485,9 @@ mod tests {
             {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2"}
         ]);
         let program = fake_models_program(dir.path(), &answer_line(rows), false);
-        let models = ClaudeOps.models(&Spawner::detached(), &program).unwrap();
+        let models = ClaudeOps
+            .models(&Spawner::detached(), &program, &[])
+            .unwrap();
         let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["default", "fable"]);
         assert!(!format!("{models:?}").contains("secret"));
@@ -488,7 +508,7 @@ mod tests {
         .to_string();
         let program = fake_models_program(dir.path(), &none, false);
         assert_eq!(
-            ClaudeOps.models(&Spawner::detached(), &program),
+            ClaudeOps.models(&Spawner::detached(), &program, &[]),
             Err(ModelsFailure::NotListed)
         );
     }
@@ -501,7 +521,7 @@ mod tests {
         let program = fake_models_program(dir.path(), "", true);
         let began = std::time::Instant::now();
         assert_eq!(
-            ClaudeOps.models(&Spawner::detached(), &program),
+            ClaudeOps.models(&Spawner::detached(), &program, &[]),
             Err(ModelsFailure::Failed)
         );
         assert!(began.elapsed() < std::time::Duration::from_secs(10));
@@ -522,7 +542,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         let program = fake_models_program(dir.path(), &answer_line(rows), true);
-        let models = ClaudeOps.models(&Spawner::detached(), &program).unwrap();
+        let models = ClaudeOps
+            .models(&Spawner::detached(), &program, &[])
+            .unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "opus");
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
@@ -552,7 +574,9 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let began = std::time::Instant::now();
-        let models = ClaudeOps.models(&Spawner::detached(), &program).unwrap();
+        let models = ClaudeOps
+            .models(&Spawner::detached(), &program, &[])
+            .unwrap();
         assert_eq!(models.len(), 1);
         assert!(
             began.elapsed() < std::time::Duration::from_secs(4),
@@ -595,6 +619,7 @@ mod tests {
             &program,
             Some(data.path()),
             "claude",
+            &[],
         )
         .unwrap();
         assert_eq!(got.len(), 1);
@@ -611,6 +636,7 @@ mod tests {
             Path::new("/no/such/claude"),
             Some(data.path()),
             "claude",
+            &[],
         );
         assert_eq!(failed, Err(ModelsFailure::Failed));
         assert_eq!(
@@ -621,7 +647,7 @@ mod tests {
 
     #[test]
     fn a_program_that_cannot_start_fails_quietly() {
-        let got = ClaudeOps.models(&Spawner::detached(), Path::new("/no/such/claude"));
+        let got = ClaudeOps.models(&Spawner::detached(), Path::new("/no/such/claude"), &[]);
         assert_eq!(got, Err(ModelsFailure::Failed));
     }
 
@@ -633,10 +659,15 @@ mod tests {
             fn binary_setting(&self) -> &'static str {
                 "x"
             }
-            fn find(&self, _: Option<&str>) -> Option<PathBuf> {
+            fn find(&self, _: &Spawner, _: Option<&str>) -> Option<PathBuf> {
                 None
             }
-            fn detect(&self, _: &Spawner, _: Option<&str>) -> AgentBinaryInfo {
+            fn detect(
+                &self,
+                _: &Spawner,
+                _: Option<&str>,
+                _: &[(String, String)],
+            ) -> AgentBinaryInfo {
                 unreachable!()
             }
             fn skills_installed(&self, _: &Path) -> bool {
@@ -663,7 +694,7 @@ mod tests {
             }
         }
         assert_eq!(
-            Bare.models(&Spawner::detached(), Path::new("/x")),
+            Bare.models(&Spawner::detached(), Path::new("/x"), &[]),
             Err(ModelsFailure::NotListed)
         );
     }

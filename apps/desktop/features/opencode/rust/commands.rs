@@ -69,7 +69,7 @@ pub async fn opencode_status<R: Runtime>(
             .map(|o| o.trim().to_string())
             .filter(|o| !o.is_empty())
             .or_else(|| servers.setting(&label, super::servers::BINARY_SETTING));
-        let info = super::driver::detect(servers.spawner(), override_path.as_deref());
+        let info = super::driver::detect(servers.spawner(), override_path.as_deref(), &[]);
         let version_issue = info
             .version
             .as_deref()
