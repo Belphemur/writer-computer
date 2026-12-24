@@ -1,0 +1,878 @@
+//! The control channel's wire format (`SPECs/server-mode-spec.md` §4.2): a `u32` little-endian
+//! byte length followed by one named-MessagePack map (`{"frame": "<name>", ...fields}`), at most
+//! [`super::MAX_CONTROL_FRAME_BYTES`]. The length prefix, MessagePack codec and error codes reuse
+//! the socket's (`ipc::protocol`): one codec, two caps.
+//!
+//! Every payload struct refuses unknown fields (`deny_unknown_fields`), and the frame tag is
+//! parsed explicitly before the payload is decoded, so an unknown `frame` name or an unexpected
+//! field is refused with `bad_request` instead of being ignored.
+//!
+//! Error codes reuse [`ErrorCode`]'s snake_case strings plus one control-only `conflict`
+//! (ownership/epoch or state conflict); [`ErrorCode`] itself is not extended (its strings are
+//! pinned by the socket's vectors).
+
+use super::{MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION};
+use crate::ipc::protocol::{self as ipc_protocol, ErrorCode, IpcError, FRAME_HEADER_BYTES};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// The control error codes: the socket's codes plus `conflict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlErrorCode {
+    BadRequest,
+    Unauthorized,
+    UnsupportedVersion,
+    UnknownCommand,
+    FeatureOff,
+    VaultNotOpen,
+    InvalidArgs,
+    InvalidPath,
+    NotFound,
+    Timeout,
+    TooLarge,
+    Unavailable,
+    Internal,
+    /// Control-only: ownership/epoch or state conflict.
+    Conflict,
+}
+
+impl ControlErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::Unauthorized => "unauthorized",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::UnknownCommand => "unknown_command",
+            Self::FeatureOff => "feature_off",
+            Self::VaultNotOpen => "vault_not_open",
+            Self::InvalidArgs => "invalid_args",
+            Self::InvalidPath => "invalid_path",
+            Self::NotFound => "not_found",
+            Self::Timeout => "timeout",
+            Self::TooLarge => "too_large",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+impl From<ErrorCode> for ControlErrorCode {
+    fn from(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::BadRequest => Self::BadRequest,
+            ErrorCode::Unauthorized => Self::Unauthorized,
+            ErrorCode::UnsupportedVersion => Self::UnsupportedVersion,
+            ErrorCode::UnknownCommand => Self::UnknownCommand,
+            ErrorCode::FeatureOff => Self::FeatureOff,
+            ErrorCode::VaultNotOpen => Self::VaultNotOpen,
+            ErrorCode::InvalidArgs => Self::InvalidArgs,
+            ErrorCode::InvalidPath => Self::InvalidPath,
+            ErrorCode::NotFound => Self::NotFound,
+            ErrorCode::Timeout => Self::Timeout,
+            ErrorCode::TooLarge => Self::TooLarge,
+            ErrorCode::Unavailable => Self::Unavailable,
+            ErrorCode::Internal => Self::Internal,
+        }
+    }
+}
+
+/// A refusal or failure on the control channel: a code and a short message. The message never
+/// carries tokens, pairing codes, note text or absolute paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlError {
+    pub code: ControlErrorCode,
+    pub message: String,
+}
+
+impl ControlError {
+    pub fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(ControlErrorCode::BadRequest, message)
+    }
+
+    pub fn invalid_args(message: impl Into<String>) -> Self {
+        Self::new(ControlErrorCode::InvalidArgs, message)
+    }
+
+    pub fn unauthorized() -> Self {
+        Self::new(ControlErrorCode::Unauthorized, "unauthorized")
+    }
+
+    pub fn unsupported_version() -> Self {
+        Self::new(
+            ControlErrorCode::UnsupportedVersion,
+            "the control protocol version is not supported",
+        )
+    }
+
+    pub fn unknown_command() -> Self {
+        Self::new(ControlErrorCode::UnknownCommand, "unknown command")
+    }
+
+    pub fn too_large() -> Self {
+        Self::new(ControlErrorCode::TooLarge, "the frame is too large")
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ControlErrorCode::Unavailable, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ControlErrorCode::Internal, message)
+    }
+}
+
+impl From<IpcError> for ControlError {
+    fn from(error: IpcError) -> Self {
+        Self {
+            code: error.code.into(),
+            message: error.message,
+        }
+    }
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+/// A secret value on the control wire (`credentials.put`, `secrets.put`): serialises as the bare
+/// string, deserialises from it, prints `<redacted>` in `Debug`; no `Display`, no `Clone`
+/// (SPECs/server-mode-spec.md §4.2). Distinct from `features::secrets::SecretValue`, which is
+/// neither `Serialize` nor `Deserialize`.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretWire(String);
+
+impl SecretWire {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value, for the one place that stores it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretWire(<redacted>)")
+    }
+}
+
+/// How a connection authenticates in its `Hello`: exactly one of a paired device token or a
+/// one-time pairing code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloAuth<'a> {
+    Token(&'a str),
+    PairCode(&'a str),
+}
+
+/// The first frame a connection must send (`SPECs/server-mode-spec.md` §4.1–4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub v: u32,
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_code: Option<String>,
+}
+
+impl Hello {
+    pub fn with_token(
+        device_id: impl Into<String>,
+        device_name: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            token: Some(token.into()),
+            pair_code: None,
+        }
+    }
+
+    pub fn with_pair_code(
+        device_id: impl Into<String>,
+        device_name: impl Into<String>,
+        code: impl Into<String>,
+    ) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            token: None,
+            pair_code: Some(code.into()),
+        }
+    }
+
+    /// The one credential set: both set, neither set or an empty value is refused as `bad_request`.
+    pub fn auth(&self) -> Result<HelloAuth<'_>, ControlError> {
+        const BOTH: &str = "a Hello carries exactly one of token or pair_code";
+        match (
+            self.token.as_deref().filter(|s| !s.is_empty()),
+            self.pair_code.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(token), None) => Ok(HelloAuth::Token(token)),
+            (None, Some(code)) => Ok(HelloAuth::PairCode(code)),
+            (Some(_), Some(_)) | (None, None) => Err(ControlError::bad_request(BOTH)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Welcome {
+    pub v: u32,
+    pub host_id: String,
+    pub host_name: String,
+    pub host_version: String,
+    /// The host's `deviceId` (`device.rs`'s uuid, §4.1), distinct from `host_id`.
+    pub device_id: String,
+    pub paired: bool,
+}
+
+/// The answer to a pairing `Hello`: the device token (returned once) and the host's `deviceId`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairIssued {
+    pub token: String,
+    pub device_id: String,
+}
+
+/// Which request a `Reply` answers. Both sides allocate `u64` ids independently, so `to` is the
+/// discriminator: a desktop `Call` id 1 and a host `Ask` id 1 in flight never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyTo {
+    Call,
+    Ask,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub id: u64,
+    pub cmd: String,
+    #[serde(default = "empty_args")]
+    pub args: rmpv::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub id: u64,
+    pub to: ReplyTo,
+    pub outcome: Result<rmpv::Value, ControlError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    pub id: u64,
+    pub cmd: String,
+    #[serde(default = "empty_args")]
+    pub args: rmpv::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subscribe {
+    pub id: u64,
+    pub topic: String,
+    #[serde(default = "empty_args")]
+    pub args: rmpv::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subscribed {
+    pub id: u64,
+    pub snapshot: rmpv::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub id: u64,
+    pub seq: u64,
+    pub event: rmpv::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unsubscribe {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ping {
+    pub nonce: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pong {
+    pub nonce: u64,
+}
+
+fn empty_args() -> rmpv::Value {
+    rmpv::Value::Map(Vec::new())
+}
+
+/// One control frame, encoded as a named map with the `"frame"` tag first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlFrame {
+    Hello(Hello),
+    Welcome(Welcome),
+    PairIssued(PairIssued),
+    Call(Call),
+    Reply(Reply),
+    Ask(Ask),
+    Subscribe(Subscribe),
+    Subscribed(Subscribed),
+    Event(Event),
+    Unsubscribe(Unsubscribe),
+    Ping(Ping),
+    Pong(Pong),
+}
+
+impl ControlFrame {
+    /// The wire `frame` tag (`snake_case`).
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Hello(_) => "hello",
+            Self::Welcome(_) => "welcome",
+            Self::PairIssued(_) => "pair_issued",
+            Self::Call(_) => "call",
+            Self::Reply(_) => "reply",
+            Self::Ask(_) => "ask",
+            Self::Subscribe(_) => "subscribe",
+            Self::Subscribed(_) => "subscribed",
+            Self::Event(_) => "event",
+            Self::Unsubscribe(_) => "unsubscribe",
+            Self::Ping(_) => "ping",
+            Self::Pong(_) => "pong",
+        }
+    }
+
+    fn to_value(&self) -> Result<rmpv::Value, String> {
+        let (tag, body) = match self {
+            Self::Hello(v) => ("hello", body_value(v)?),
+            Self::Welcome(v) => ("welcome", body_value(v)?),
+            Self::PairIssued(v) => ("pair_issued", body_value(v)?),
+            Self::Call(v) => ("call", body_value(v)?),
+            Self::Reply(v) => ("reply", body_value(v)?),
+            Self::Ask(v) => ("ask", body_value(v)?),
+            Self::Subscribe(v) => ("subscribe", body_value(v)?),
+            Self::Subscribed(v) => ("subscribed", body_value(v)?),
+            Self::Event(v) => ("event", body_value(v)?),
+            Self::Unsubscribe(v) => ("unsubscribe", body_value(v)?),
+            Self::Ping(v) => ("ping", body_value(v)?),
+            Self::Pong(v) => ("pong", body_value(v)?),
+        };
+        let rmpv::Value::Map(mut entries) = body else {
+            return Err("a control frame payload must be a named map".to_string());
+        };
+        entries.insert(
+            0,
+            (
+                rmpv::Value::String("frame".into()),
+                rmpv::Value::String(tag.into()),
+            ),
+        );
+        Ok(rmpv::Value::Map(entries))
+    }
+
+    /// Decode one frame value. The `frame` tag is read and removed before the payload struct is
+    /// decoded with `deny_unknown_fields`, so an unknown frame or an extra field is refused.
+    pub fn from_value(value: rmpv::Value) -> Result<Self, String> {
+        let rmpv::Value::Map(mut entries) = value else {
+            return Err("expected a named map".to_string());
+        };
+        let mut tag: Option<String> = None;
+        let mut rest = Vec::with_capacity(entries.len());
+        for (key, value) in entries.drain(..) {
+            let key = key
+                .as_str()
+                .ok_or_else(|| "frame field names must be strings".to_string())?;
+            if key == "frame" {
+                if tag.is_some() {
+                    return Err("duplicate frame tag".to_string());
+                }
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| "the frame tag must be a string".to_string())?;
+                tag = Some(name.to_string());
+            } else {
+                rest.push((rmpv::Value::String(key.into()), value));
+            }
+        }
+        let tag = tag.ok_or_else(|| "missing frame tag".to_string())?;
+        let body = rmpv::Value::Map(rest);
+        let frame = match tag.as_str() {
+            "hello" => Self::Hello(decode_body(body)?),
+            "welcome" => Self::Welcome(decode_body(body)?),
+            "pair_issued" => Self::PairIssued(decode_body(body)?),
+            "call" => Self::Call(decode_body(body)?),
+            "reply" => Self::Reply(decode_body(body)?),
+            "ask" => Self::Ask(decode_body(body)?),
+            "subscribe" => Self::Subscribe(decode_body(body)?),
+            "subscribed" => Self::Subscribed(decode_body(body)?),
+            "event" => Self::Event(decode_body(body)?),
+            "unsubscribe" => Self::Unsubscribe(decode_body(body)?),
+            "ping" => Self::Ping(decode_body(body)?),
+            "pong" => Self::Pong(decode_body(body)?),
+            other => return Err(format!("unknown frame: {other}")),
+        };
+        Ok(frame)
+    }
+}
+
+fn body_value<T: Serialize>(body: &T) -> Result<rmpv::Value, String> {
+    let bytes = rmp_serde::to_vec_named(body).map_err(|e| e.to_string())?;
+    let mut cursor = std::io::Cursor::new(bytes);
+    rmpv::decode::read_value(&mut cursor).map_err(|_| "could not encode the frame".to_string())
+}
+
+fn decode_body<T: serde::de::DeserializeOwned>(body: rmpv::Value) -> Result<T, String> {
+    let bytes = rmp_serde::to_vec_named(&body).map_err(|e| e.to_string())?;
+    rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+impl Serialize for ControlFrame {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_value()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ControlFrame {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = rmpv::Value::deserialize(deserializer)?;
+        ControlFrame::from_value(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// One frame's bytes with its length prefix (no allocation cap: [`write_frame`] enforces the cap
+/// through [`protocol::encode_frame_with`]).
+pub fn encode_frame(frame: &ControlFrame) -> Result<Vec<u8>, ControlError> {
+    encode_frame_with(frame, MAX_CONTROL_FRAME_BYTES)
+}
+
+pub fn encode_frame_with(frame: &ControlFrame, max: usize) -> Result<Vec<u8>, ControlError> {
+    ipc_protocol::encode_frame_with(frame, max, "the frame is too large")
+        .map_err(ControlError::from)
+}
+
+/// Decode a whole frame (length prefix + payload) from bytes, refusing an over-cap declared length
+/// before allocating.
+pub fn decode_frame_bytes(frame: &[u8], max: usize) -> Result<ControlFrame, ControlError> {
+    if frame.len() < FRAME_HEADER_BYTES {
+        return Err(ControlError::bad_request("malformed frame"));
+    }
+    let header: [u8; FRAME_HEADER_BYTES] = frame[..FRAME_HEADER_BYTES].try_into().expect("4 bytes");
+    let len = ipc_protocol::declared_len_with(header, max, "the frame is too large")?;
+    let payload = &frame[FRAME_HEADER_BYTES..];
+    if payload.len() != len {
+        return Err(ControlError::bad_request("malformed frame"));
+    }
+    decode_payload(payload)
+}
+
+fn decode_payload(payload: &[u8]) -> Result<ControlFrame, ControlError> {
+    if payload.is_empty() {
+        return Err(ControlError::bad_request("empty frame"));
+    }
+    let value = ipc_protocol::decode_value(payload)
+        .map_err(|_| ControlError::bad_request("malformed frame"))?;
+    ControlFrame::from_value(value).map_err(ControlError::bad_request)
+}
+
+/// Read one frame from an async reader; `Ok(None)` is a clean EOF between frames. A declared
+/// length over `max` is refused before the payload buffer is allocated, and a zero-length frame,
+/// a truncated frame or trailing garbage is a `bad_request`.
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Option<ControlFrame>, ControlError> {
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    let mut filled = 0;
+    while filled < FRAME_HEADER_BYTES {
+        let n = reader
+            .read(&mut header[filled..])
+            .await
+            .map_err(|_| ControlError::bad_request("malformed frame"))?;
+        if n == 0 {
+            return if filled == 0 {
+                Ok(None)
+            } else {
+                Err(ControlError::bad_request("malformed frame"))
+            };
+        }
+        filled += n;
+    }
+    let len = ipc_protocol::declared_len_with(header, max, "the frame is too large")?;
+    if len == 0 {
+        return Err(ControlError::bad_request("empty frame"));
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|_| ControlError::bad_request("the frame is not a full frame"))?;
+    decode_payload(&payload).map(Some)
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &ControlFrame,
+) -> Result<(), ControlError> {
+    write_frame_with(writer, frame, MAX_CONTROL_FRAME_BYTES).await
+}
+
+pub async fn write_frame_with<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &ControlFrame,
+    max: usize,
+) -> Result<(), ControlError> {
+    let bytes = encode_frame_with(frame, max)?;
+    writer
+        .write_all(&bytes)
+        .await
+        .map_err(|_| ControlError::unavailable("the connection closed"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|_| ControlError::unavailable("the connection closed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::protocol::ErrorCode;
+
+    #[test]
+    fn every_ipc_error_code_maps_one_to_one_onto_a_control_code() {
+        let all = [
+            ErrorCode::BadRequest,
+            ErrorCode::Unauthorized,
+            ErrorCode::UnsupportedVersion,
+            ErrorCode::UnknownCommand,
+            ErrorCode::FeatureOff,
+            ErrorCode::VaultNotOpen,
+            ErrorCode::InvalidArgs,
+            ErrorCode::InvalidPath,
+            ErrorCode::NotFound,
+            ErrorCode::Timeout,
+            ErrorCode::TooLarge,
+            ErrorCode::Unavailable,
+            ErrorCode::Internal,
+        ];
+        for code in all {
+            let mapped: ControlErrorCode = code.into();
+            assert_eq!(mapped.as_str(), code.as_str());
+            let json = serde_json::to_string(&mapped).unwrap();
+            assert_eq!(json, format!("\"{}\"", code.as_str()));
+        }
+        assert_eq!(ControlErrorCode::Conflict.as_str(), "conflict");
+        assert_eq!(
+            serde_json::to_string(&ControlErrorCode::Conflict).unwrap(),
+            "\"conflict\""
+        );
+        let shared = ControlError::from(IpcError::new(ErrorCode::NotFound, "not there"));
+        assert_eq!(shared.code, ControlErrorCode::NotFound);
+        assert_eq!(shared.message, "not there");
+    }
+
+    #[test]
+    fn hello_carries_exactly_one_credential() {
+        let token = Hello::with_token("d1", "Desk", "tok");
+        assert_eq!(token.auth().unwrap(), HelloAuth::Token("tok"));
+        let code = Hello::with_pair_code("d2", "Desk", "ABCD-EFGH");
+        assert_eq!(code.auth().unwrap(), HelloAuth::PairCode("ABCD-EFGH"));
+        let mut both = token.clone();
+        both.pair_code = Some("x".into());
+        assert_eq!(both.auth().unwrap_err().code, ControlErrorCode::BadRequest);
+        let none = Hello {
+            v: 1,
+            device_id: "d".into(),
+            device_name: "n".into(),
+            token: None,
+            pair_code: None,
+        };
+        assert_eq!(none.auth().unwrap_err().code, ControlErrorCode::BadRequest);
+        let empty = Hello {
+            v: 1,
+            device_id: "d".into(),
+            device_name: "n".into(),
+            token: Some(String::new()),
+            pair_code: None,
+        };
+        assert_eq!(empty.auth().unwrap_err().code, ControlErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn frames_round_trip_through_named_maps() {
+        let frames = vec![
+            ControlFrame::Hello(Hello::with_token("d", "Desk", "tok")),
+            ControlFrame::Welcome(Welcome {
+                v: 1,
+                host_id: "h".into(),
+                host_name: "Host".into(),
+                host_version: "0.16.0".into(),
+                device_id: "host-device".into(),
+                paired: true,
+            }),
+            ControlFrame::PairIssued(PairIssued {
+                token: "t".into(),
+                device_id: "host-device".into(),
+            }),
+            ControlFrame::Call(Call {
+                id: 7,
+                cmd: "host.info".into(),
+                args: rmpv::Value::Map(vec![]),
+            }),
+            ControlFrame::Reply(Reply {
+                id: 7,
+                to: ReplyTo::Call,
+                outcome: Ok(rmpv::Value::String("ok".into())),
+            }),
+            ControlFrame::Reply(Reply {
+                id: 1,
+                to: ReplyTo::Ask,
+                outcome: Err(ControlError::new(ControlErrorCode::Conflict, "epoch")),
+            }),
+            ControlFrame::Ask(Ask {
+                id: 1,
+                cmd: "ownership.request".into(),
+                args: rmpv::Value::Map(vec![]),
+            }),
+            ControlFrame::Subscribe(Subscribe {
+                id: 9,
+                topic: "follow".into(),
+                args: rmpv::Value::Map(vec![]),
+            }),
+            ControlFrame::Subscribed(Subscribed {
+                id: 9,
+                snapshot: rmpv::Value::Nil,
+            }),
+            ControlFrame::Event(Event {
+                id: 9,
+                seq: 3,
+                event: rmpv::Value::Map(vec![]),
+            }),
+            ControlFrame::Unsubscribe(Unsubscribe { id: 9 }),
+            ControlFrame::Ping(Ping { nonce: 42 }),
+            ControlFrame::Pong(Pong { nonce: 42 }),
+        ];
+        for frame in frames {
+            let bytes = rmp_serde::to_vec_named(&frame).unwrap();
+            let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+            let rmpv::Value::Map(entries) = &value else {
+                panic!("frame is not a map");
+            };
+            assert_eq!(entries[0].0.as_str(), Some("frame"));
+            assert_eq!(entries[0].1.as_str(), Some(frame.tag()));
+            let back: ControlFrame = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(back, frame);
+            assert!(encode_frame(&frame).unwrap().len() > 4);
+            let framed = encode_frame(&frame).unwrap();
+            let decoded = decode_frame_bytes(&framed, MAX_CONTROL_FRAME_BYTES).unwrap();
+            assert_eq!(decoded, frame);
+        }
+    }
+
+    #[test]
+    fn frames_refuse_unknown_fields_tags_and_wrong_shapes() {
+        let hello = Hello::with_token("d", "Desk", "tok");
+        let value = ControlFrame::Hello(hello).to_value().unwrap();
+        let rmpv::Value::Map(mut entries) = value else {
+            unreachable!()
+        };
+        entries.push((
+            rmpv::Value::String("extra".into()),
+            rmpv::Value::Boolean(true),
+        ));
+        let err = ControlFrame::from_value(rmpv::Value::Map(entries)).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        let unknown = rmpv::Value::Map(vec![(
+            rmpv::Value::String("frame".into()),
+            rmpv::Value::String("bogus".into()),
+        )]);
+        assert!(ControlFrame::from_value(unknown)
+            .unwrap_err()
+            .contains("unknown frame"));
+        let missing = rmpv::Value::Map(vec![(
+            rmpv::Value::String("id".into()),
+            rmpv::Value::Integer(1.into()),
+        )]);
+        assert!(ControlFrame::from_value(missing)
+            .unwrap_err()
+            .contains("missing frame"));
+        // positional arrays are refused, not accepted as structs
+        assert!(ControlFrame::from_value(rmpv::Value::Array(vec![])).is_err());
+        // a Call with an extra field
+        let call = ControlFrame::Call(Call {
+            id: 1,
+            cmd: "host.info".into(),
+            args: rmpv::Value::Nil,
+        });
+        let rmpv::Value::Map(mut entries) = call.to_value().unwrap() else {
+            unreachable!()
+        };
+        entries.push((rmpv::Value::String("nope".into()), rmpv::Value::Nil));
+        assert!(ControlFrame::from_value(rmpv::Value::Map(entries)).is_err());
+    }
+
+    #[test]
+    fn reply_outcome_encodes_ok_and_err_as_named_maps() {
+        let frame = ControlFrame::Call(Call {
+            id: 1,
+            cmd: "c".into(),
+            args: rmpv::Value::Map(vec![]),
+        });
+        let bytes = rmp_serde::to_vec_named(&frame).unwrap();
+        assert!(!bytes.is_empty());
+        let reply = ControlFrame::Reply(Reply {
+            id: 1,
+            to: ReplyTo::Call,
+            outcome: Err(ControlError::unknown_command()),
+        });
+        let value = reply.to_value().unwrap();
+        let rmpv::Value::Map(entries) = value else {
+            unreachable!()
+        };
+        let outcome = entries
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("outcome"))
+            .map(|(_, v)| v)
+            .unwrap();
+        let rmpv::Value::Map(map) = outcome else {
+            panic!("outcome is not a map: {outcome:?}");
+        };
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[0].0.as_str(), Some("Err"));
+        let back: ControlFrame =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&reply).unwrap()).unwrap();
+        assert_eq!(back, reply);
+    }
+
+    #[test]
+    fn read_frame_check_cases() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // clean EOF
+            let mut empty: &[u8] = &[];
+            assert!(read_frame(&mut empty, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap()
+                .is_none());
+            // oversize declared length refused before allocation (header only)
+            let mut big = Vec::new();
+            big.extend_from_slice(&((MAX_CONTROL_FRAME_BYTES + 1) as u32).to_le_bytes());
+            let err = read_frame(&mut &big[..], MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ControlErrorCode::TooLarge);
+            assert_eq!(err.message, "the frame is too large");
+            // zero-length frame
+            let mut zero = vec![0u8; 4];
+            zero.extend_from_slice(b"");
+            let err = read_frame(&mut &zero[..], MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ControlErrorCode::BadRequest);
+            // truncated header and truncated payload
+            let mut partial = vec![1u8, 0];
+            assert!(read_frame(&mut &partial[..], 1024).await.is_err());
+            partial.extend_from_slice(&[0, 0]);
+            assert!(read_frame(&mut &partial[..], 1024).await.is_err());
+            let frame = ControlFrame::Ping(Ping { nonce: 5 });
+            let bytes = encode_frame(&frame).unwrap();
+            let cut = bytes[..bytes.len() - 1].to_vec();
+            let err = read_frame(&mut &cut[..], 1024).await.unwrap_err();
+            assert_eq!(err.code, ControlErrorCode::BadRequest);
+            // trailing garbage inside the payload
+            let mut trailing = bytes.clone();
+            trailing.push(0x00);
+            let len = (trailing.len() - 4) as u32;
+            trailing[..4].copy_from_slice(&len.to_le_bytes());
+            let err = read_frame(&mut &trailing[..], 1024).await.unwrap_err();
+            assert_eq!(err.code, ControlErrorCode::BadRequest);
+            // good frame
+            let got = read_frame(&mut &bytes[..], 1024).await.unwrap().unwrap();
+            assert_eq!(got, frame);
+        });
+    }
+
+    #[test]
+    fn async_framing_round_trips_over_a_duplex_and_enforces_its_cap() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut a, mut b) = tokio::io::duplex(4096);
+            let frames = [
+                ControlFrame::Ping(Ping { nonce: 1 }),
+                ControlFrame::Call(Call {
+                    id: 2,
+                    cmd: "x".into(),
+                    args: rmpv::Value::String("y".into()),
+                }),
+            ];
+            let to_write = frames.clone();
+            let writer = tokio::spawn(async move {
+                for frame in &to_write {
+                    write_frame(&mut a, frame).await.unwrap();
+                }
+            });
+            for expected in &frames {
+                let got = read_frame(&mut b, MAX_CONTROL_FRAME_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&got, expected);
+            }
+            writer.await.unwrap();
+            // writing over a tiny cap is refused with too_large
+            let (mut a, _b) = tokio::io::duplex(64);
+            let err = write_frame_with(&mut a, &frames[0], 2).await.unwrap_err();
+            assert_eq!(err.code, ControlErrorCode::TooLarge);
+            assert_eq!(err.message, "the frame is too large");
+        });
+    }
+
+    #[test]
+    fn secret_wire_hides_its_value() {
+        let secret = SecretWire::new("sentinel-Zq93");
+        assert!(format!("{secret:?}").contains("<redacted>"));
+        assert!(!format!("{secret:?}").contains("sentinel"));
+        let json = serde_json::to_string(&secret).unwrap();
+        assert_eq!(json, "\"sentinel-Zq93\"");
+        let back: SecretWire = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.expose(), "sentinel-Zq93");
+    }
+}

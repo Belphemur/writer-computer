@@ -14,6 +14,7 @@ pub mod code_files;
 mod code_files_tests;
 mod commands;
 mod config;
+pub mod control;
 pub mod device;
 pub mod device_tabs;
 #[cfg(target_os = "macos")]

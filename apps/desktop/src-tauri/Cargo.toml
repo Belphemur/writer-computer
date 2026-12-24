@@ -32,7 +32,7 @@ fontdb = "0.24"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 uuid = { version = "1", features = ["v4"] }
-tokio = { version = "1", features = ["fs", "sync", "net", "time", "rt", "macros"] }
+tokio = { version = "1", features = ["fs", "sync", "net", "time", "rt", "macros", "io-util"] }
 parking_lot = "0.13"
 keyring = "4"
 thiserror = "2"
@@ -54,6 +54,10 @@ yaml-rust2 = "0.13"
 # ECMAScript `Number::toString` spelling for raw JSON numbers (`format_js_number`).
 ryu-js = "1.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# Control channel TLS over tokio (already in the lock via reqwest; direct edge only).
+tokio-rustls = "0.26"
+# Host self-signed TLS identity (ADR 2026-12-22): exact pin on purpose.
+rcgen = "=0.14.12"
 # Bases regexp literals (`/abc/i`); was dev-only.
 regex-lite = "0.1"
 # Local diagnostic logs (ADR 2026-11-16): one subscriber, JSON lines, daily files, 3-file cap,
