@@ -121,7 +121,10 @@ pub async fn agent_detect_binary<R: Runtime>(
         .or_else(|| crate::config::global_string(&app, webview.label(), "agent.binary-path"));
     let sessions = super::super::sessions(&app)?;
     let spawner = sessions.spawner();
-    let injected = sessions.ports().credentials().injected_env();
+    let injected = sessions
+        .ports()
+        .credentials()
+        .injected_env_for(crate::agent::api::BACKEND_CLAUDE);
     blocking(move || {
         Ok(binary::detect(
             &spawner,
@@ -163,7 +166,10 @@ pub async fn agent_list_models<R: Runtime>(
             kept,
             || {
                 let spawner = sessions.spawner();
-                let injected = sessions.ports().credentials().injected_env();
+                let injected = sessions
+                    .ports()
+                    .credentials()
+                    .injected_env_for(backend.id);
                 let program = backend
                     .ops()
                     .find(&spawner, override_path.as_deref())

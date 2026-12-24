@@ -498,3 +498,152 @@ exit 0
         "no host record on failed pairing"
     );
 }
+
+struct DelayedHost {
+    delay: std::time::Duration,
+}
+
+impl crate::ipc::host::Host for DelayedHost {
+    fn app_version(&self) -> String {
+        std::thread::sleep(self.delay);
+        "9.9.9".into()
+    }
+    fn open_vaults(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+    fn feature_live(&self, _: &str) -> bool {
+        false
+    }
+    fn command_panicked(&self, _: Option<&'static str>) {}
+    fn open_vault_window<'a>(
+        &'a self,
+        _: &'a Path,
+        _: bool,
+    ) -> crate::ipc::host::BoxFuture<'a, Result<(), crate::ipc::protocol::IpcError>> {
+        Box::pin(async {
+            Err(crate::ipc::protocol::IpcError::new(
+                crate::ipc::ErrorCode::Unavailable,
+                "test host",
+            ))
+        })
+    }
+    fn ask_window<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a str,
+        _: serde_json::Value,
+    ) -> crate::ipc::host::BoxFuture<'a, Result<serde_json::Value, crate::ipc::protocol::IpcError>>
+    {
+        Box::pin(async {
+            Err(crate::ipc::protocol::IpcError::new(
+                crate::ipc::ErrorCode::Unavailable,
+                "test host",
+            ))
+        })
+    }
+    fn secrets(&self) -> Option<&PluginSecrets> {
+        None
+    }
+}
+
+#[test]
+fn desktop_control_budgets_match_the_host_command_descriptors() {
+    let budgets = [
+        ("host.info", control::HOST_INFO),
+        ("credentials.put", control::CREDENTIALS_PUT),
+        ("agents.install", control::INSTALL),
+        ("agents.update", control::INSTALL),
+        ("logs.tail", control::SHORT),
+        ("devices.list", control::SHORT),
+        ("devices.revoke", control::SHORT),
+        ("credentials.status", control::SHORT),
+    ];
+    for (cmd, budget) in budgets {
+        let host = crate::control::commands::find(cmd)
+            .unwrap_or_else(|| panic!("host has no {cmd}"))
+            .descriptor()
+            .timeout;
+        assert_eq!(
+            budget, host,
+            "{cmd}: the desktop deadline equals the host descriptor"
+        );
+    }
+    // The failure bounds from the review: an 11 s auth import, a cold 25 s host.info and a
+    // 600 s installer + probes + import.
+    assert!(control::HOST_INFO >= std::time::Duration::from_secs(25));
+    assert!(control::CREDENTIALS_PUT >= std::time::Duration::from_secs(11));
+    assert!(control::INSTALL >= std::time::Duration::from_secs(605));
+}
+
+#[test]
+fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let identity = {
+        let _g = crate::device::lock_globals();
+        crate::device::identity_pinned(&data).unwrap();
+        crate::control::identity::load_or_create(&data).unwrap()
+    };
+    let inner: std::sync::Arc<dyn crate::ipc::host::Host> = std::sync::Arc::new(DelayedHost {
+        delay: std::time::Duration::from_millis(80),
+    });
+    let host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
+        inner,
+        data.clone(),
+        vault,
+        Vec::new(),
+    ));
+    let server = crate::control::server::ControlServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        host,
+        crate::control::server::ServerLimits::default(),
+        &identity,
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(server.run(async move {
+            let _ = rx.await;
+        }))
+        .unwrap();
+    });
+    let token = crate::control::devices::new_token();
+    crate::control::devices::add(&data, "desk-1", "Desk", &token, 1).unwrap();
+    // a delayed reply fits the budget the desktop passes for host.info
+    let info = control::call::<control::HostInfo, ()>(
+        &addr.to_string(),
+        &identity.pin,
+        &token,
+        "desk-1",
+        "Desk",
+        control::HOST_INFO,
+        "host.info",
+        None,
+    )
+    .unwrap();
+    assert_eq!(info.version, "9.9.9");
+    // the same call under a budget shorter than the reply's wait times out: the passed duration
+    // is the one overall deadline
+    let err = control::call::<control::HostInfo, ()>(
+        &addr.to_string(),
+        &identity.pin,
+        &token,
+        "desk-1",
+        "Desk",
+        std::time::Duration::from_millis(20),
+        "host.info",
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("did not answer in time"), "{err}");
+    let _ = tx.send(());
+    join.join().unwrap();
+}

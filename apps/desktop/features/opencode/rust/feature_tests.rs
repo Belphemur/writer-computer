@@ -1463,9 +1463,8 @@ fn a_version_of_another_major_is_found_but_not_supported() {
         p
     };
     let spawner = Spawner::detached();
-    let detect = |version: &str| {
-        super::driver::detect(&spawner, Some(script(version).to_str().unwrap()), &[])
-    };
+    let detect =
+        |version: &str| super::driver::detect(&spawner, Some(script(version).to_str().unwrap()));
     let new = detect("3.0.0");
     assert!(new.found);
     assert_eq!(new.version.as_deref(), Some("3.0.0"));
@@ -1490,8 +1489,42 @@ fn a_version_of_another_major_is_found_but_not_supported() {
         Some(format!("{}-beta.1", super::opencode_api::MIN_VERSION).as_str())
     );
     assert_eq!(pre.supported, Some(false));
+    // detected through the Driver seam: a caller passing another backend's injected vars never
+    // reaches OpenCode's `--version` probe
+    {
+        let log = dir.path().join("opencode.env");
+        let script_path = dir.path().join("env-probe");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{}'\necho {}\n",
+                log.display(),
+                super::opencode_api::MIN_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Rig { servers, data, .. } = rig();
+        let backend = super::driver::backend(Arc::new(servers));
+        let info = crate::agent::backend::BackendOps::detect(
+            backend.ops(),
+            &Spawner::detached(),
+            Some(script_path.to_str().unwrap()),
+            &[(
+                "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                "sentinel-other-backend".to_string(),
+            )],
+        );
+        assert!(info.found);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "absent",
+            "OpenCode's detect ignores another backend's injected env"
+        );
+        drop(data);
+    }
     // not found: nothing to say about a version
-    let missing = super::driver::detect(&spawner, Some("/nonexistent/opencode"), &[]);
+    let missing = super::driver::detect(&spawner, Some("/nonexistent/opencode"));
     assert!(!missing.found);
     assert_eq!(missing.supported, None);
 }

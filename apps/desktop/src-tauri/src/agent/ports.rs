@@ -101,10 +101,13 @@ pub struct ChatSessionInfo {
 
 /// Credentials a host injects into agent child environments at spawn (SPECs/server-mode-spec.md
 /// §5.4): the host reads the stored login (`CLAUDE_CODE_OAUTH_TOKEN`) from its secret store and
-/// returns it here; the desktop's default is empty. Nothing is ever put in the process env.
+/// returns it for the backend it belongs to; the desktop's default is empty. Nothing is ever put
+/// in the process env, and a backend's probes, detect and launch only ever ask for their own
+/// backend id so another backend's credential can never reach them.
 pub trait CredentialsPort: Send + Sync {
-    /// The extra environment variables for an agent child (empty on the desktop).
-    fn injected_env(&self) -> Vec<(String, String)>;
+    /// The extra environment variables for a child of `backend` (empty on the desktop and for a
+    /// backend with no injected credential, e.g. OpenCode).
+    fn injected_env_for(&self, backend: &str) -> Vec<(String, String)>;
 }
 
 /// The desktop default: no injected credentials.
@@ -112,7 +115,7 @@ pub trait CredentialsPort: Send + Sync {
 pub struct NoCredentials;
 
 impl CredentialsPort for NoCredentials {
-    fn injected_env(&self) -> Vec<(String, String)> {
+    fn injected_env_for(&self, _backend: &str) -> Vec<(String, String)> {
         Vec::new()
     }
 }

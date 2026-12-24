@@ -13,10 +13,16 @@ use std::time::Duration;
 
 /// The control port used when an address has none.
 pub const DEFAULT_PORT: u16 = 8443;
-/// Short calls (status, info, devices, logs).
-pub const SHORT: Duration = Duration::from_secs(10);
-/// Long calls (agent install/update).
-pub const LONG: Duration = Duration::from_secs(600);
+/// Commands whose host descriptor keeps the default deadline (`vault.info`, `logs.tail`,
+/// `devices.*`, `credentials.status`).
+pub const SHORT: Duration = crate::control::commands::DEFAULT_CALL_TIMEOUT;
+/// `host.info`: the host descriptor's own deadline (three sequential 5 s probes plus margin).
+pub const HOST_INFO: Duration = crate::serve::agents::STATUS_CALL_TIMEOUT;
+/// `credentials.put`: the host descriptor's own deadline (auth import plus the store write).
+pub const CREDENTIALS_PUT: Duration = crate::serve::agents::CREDENTIALS_PUT_TIMEOUT;
+/// `agents.install` / `agents.update`: the host descriptor's own deadline (installer, probes and
+/// auth import).
+pub const INSTALL: Duration = crate::serve::agents::INSTALL_CALL_TIMEOUT;
 
 /// The host's `host.info` answer (the control reply shape).
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]

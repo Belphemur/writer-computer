@@ -705,7 +705,7 @@ impl AgentSessions {
         let req = &p.request;
         let mut settings = req.settings.clone();
         let override_path = settings.binary_path.clone();
-        let injected = self.shared.ports.credentials().injected_env();
+        let injected = self.shared.ports.credentials().injected_env_for(backend.id);
         let mut info =
             backend
                 .ops()
@@ -963,7 +963,7 @@ impl AgentSessions {
                 settings,
                 restart_on_config_change: backend.roles().restart_on_config_change(),
                 hook_answer_wait: self.shared.timing.hook_answer_wait,
-                injected_env: self.shared.ports.credentials().injected_env(),
+                injected_env: self.shared.ports.credentials().injected_env_for(backend.id),
             },
             missing,
         ))
@@ -1764,6 +1764,151 @@ mod tests {
             tail.iter().map(|e| e.seq).collect::<Vec<_>>(),
             (2006..=2010).collect::<Vec<u64>>()
         );
+    }
+
+    struct BackendScopedCredentials;
+
+    impl crate::agent::ports::CredentialsPort for BackendScopedCredentials {
+        fn injected_env_for(&self, backend: &str) -> Vec<(String, String)> {
+            if backend == crate::agent::api::BACKEND_CLAUDE {
+                vec![(
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                    "sentinel-claude-only".to_string(),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    struct RecordingOps {
+        seen: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+    }
+
+    impl crate::agent::backend::BackendOps for RecordingOps {
+        fn binary_setting(&self) -> &'static str {
+            "agent.recording.binary-path"
+        }
+        fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
+            None
+        }
+        fn detect(
+            &self,
+            _: &crate::features::scope::Spawner,
+            _: Option<&str>,
+            injected: &[(String, String)],
+        ) -> crate::agent::binary::AgentBinaryInfo {
+            self.seen.lock().push(injected.to_vec());
+            crate::agent::binary::AgentBinaryInfo {
+                found: false,
+                path: None,
+                version: None,
+                source: None,
+                searched: vec![],
+                authenticated: None,
+                account: None,
+                supported: None,
+                min_version: None,
+            }
+        }
+        fn skills_installed(&self, _: &Path) -> bool {
+            false
+        }
+        fn session_id_ok(&self, _: &str) -> bool {
+            false
+        }
+        fn mcp_switches(&self) -> Option<crate::agent::mcp_menu::SwitchSpec> {
+            None
+        }
+        fn mcp_list(
+            &self,
+            _: &crate::agent::backend::HelperCtx<'_>,
+            _: &dyn crate::agent::config_sync::McpProbe,
+        ) -> Result<Vec<crate::agent::events::McpServerStatus>, String> {
+            Ok(Vec::new())
+        }
+        fn connect(
+            &self,
+            _: crate::agent::transport::TransportInit,
+        ) -> Result<Arc<dyn crate::agent::transport::Transport>, String> {
+            Err("the recording backend does not connect".into())
+        }
+        fn titler<'a>(
+            &self,
+            _: &crate::agent::backend::HelperCtx<'a>,
+        ) -> Option<Box<dyn crate::agent::title::TitleAsker + 'a>> {
+            None
+        }
+    }
+
+    #[test]
+    fn config_for_asks_credentials_for_the_chats_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sessions = AgentSessions::with_timing(Timing::default());
+        sessions
+            .ports()
+            .set_credentials(Arc::new(BackendScopedCredentials));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let params = |chat_id: &str| StartParams {
+            label: "main".into(),
+            root: root.clone(),
+            request: StartSessionRequest {
+                chat_id: chat_id.into(),
+                project_path: None,
+                resume_session_id: None,
+                settings: AgentSettings {
+                    binary_path: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: AgentPermissionMode::Manual,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                    orchestrate: false,
+                    show_thinking: false,
+                    auto_reload: false,
+                    memory: AgentMemory::Default,
+                    tier_models: Default::default(),
+                },
+                append_system_prompt: None,
+                backend: None,
+            },
+            inject_agents_md: InjectAgentsMd::Auto,
+            cli_dir: None,
+            skills_bundle: None,
+            user_skills: None,
+            denied_skills: Vec::new(),
+            sources: None,
+            sink: Arc::new(|_| {}),
+        };
+        let claude = crate::agent::backend::claude();
+        let (claude_config, _) = sessions
+            .config_for(
+                claude,
+                &params("5328964b-5fe4-4e06-8843-5cf92bdc9e7c"),
+                &root,
+            )
+            .unwrap();
+        assert_eq!(claude_config.injected_env.len(), 1);
+        let ops = RecordingOps {
+            seen: Arc::clone(&seen),
+        };
+        let opencode = Backend::new(
+            "opencode",
+            &crate::agent::claude_adapter::ClaudeAdapter,
+            Arc::new(ops),
+        );
+        let (opencode_config, _) = sessions
+            .config_for(
+                &opencode,
+                &params("6328964b-5fe4-4e06-8843-5cf92bdc9e7c"),
+                &root,
+            )
+            .unwrap();
+        assert!(opencode_config.injected_env.is_empty());
+        let calls = seen.lock();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].is_empty(), "OpenCode's detect got {:?}", calls[0]);
     }
 
     #[test]

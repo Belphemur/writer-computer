@@ -53,8 +53,14 @@ impl HostCredentials {
     }
 }
 
-/// The injected vars for a Claude child from the host secret store. Never log or print values.
-pub fn claude_injected_env(secrets: Option<&PluginSecrets>) -> Vec<(String, String)> {
+/// The injected vars for one backend child from the host secret store: only Claude receives
+/// `CLAUDE_CODE_OAUTH_TOKEN`; OpenCode's login is imported into its own data dir (the export
+/// travels on stdin), so OpenCode's probes, detect and children get nothing. Never log or print
+/// values.
+pub fn injected_env_for(secrets: Option<&PluginSecrets>, backend: &str) -> Vec<(String, String)> {
+    if backend != BACKEND_CLAUDE {
+        return Vec::new();
+    }
     let Some(secrets) = secrets else {
         return Vec::new();
     };
@@ -67,8 +73,8 @@ pub fn claude_injected_env(secrets: Option<&PluginSecrets>) -> Vec<(String, Stri
 }
 
 impl CredentialsPort for HostCredentials {
-    fn injected_env(&self) -> Vec<(String, String)> {
-        claude_injected_env(self.secrets.as_deref())
+    fn injected_env_for(&self, backend: &str) -> Vec<(String, String)> {
+        injected_env_for(self.secrets.as_deref(), backend)
     }
 }
 
@@ -76,10 +82,6 @@ impl CredentialsPort for HostCredentials {
 /// import`, probes): the detached spawner carrying the host spawn identity.
 pub fn host_spawner(identity: &SpawnIdentity) -> Spawner {
     Spawner::for_host(Arc::new(identity.clone()))
-}
-
-fn injectable(secrets: Option<&PluginSecrets>) -> Vec<(String, String)> {
-    claude_injected_env(secrets)
 }
 
 /// The program descriptor of one host backend.
@@ -129,7 +131,7 @@ pub fn detect_one(
     backend: &str,
 ) -> Option<AgentBinaryInfo> {
     let program = program_for(backend)?;
-    let injected = injectable(secrets);
+    let injected = injected_env_for(secrets, backend);
     let spawner = host_spawner(identity);
     Some(binary::detect_program(
         &spawner,
@@ -575,6 +577,86 @@ printf 'exit 0\n'
             assert!(validate_credential("auth-export", bad).is_err(), "{bad:?}");
         }
         assert!(validate_credential("other", "x").is_err());
+    }
+
+    #[test]
+    fn opencode_probes_and_detect_never_receive_the_claude_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
+        let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
+            crate::plugin_secrets::MemoryBackend::default(),
+        ));
+        let sentinel = "sk-ant-sentinel-opencode-probe";
+        store.feature_set(CREDENTIAL_CLAUDE_KEY, sentinel).unwrap();
+        let claude_log = tmp.path().join("claude.env");
+        let opencode_log = tmp.path().join("opencode.env");
+        let claude = id.bin_dir.join("claude");
+        std::fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n  printf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\n  if [ \"$CLAUDE_CODE_OAUTH_TOKEN\" = \"{sentinel}\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"apiKey\"}}'; else echo '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'; fi\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
+                log = claude_log.display(),
+                sentinel = sentinel,
+            ),
+        )
+        .unwrap();
+        let opencode = id.bin_dir.join("opencode");
+        std::fs::write(
+            &opencode,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '2.6.4'\n",
+                log = opencode_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rows = statuses(&id, Some(&store));
+        let claude_row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
+        assert_eq!(
+            claude_row.ok,
+            Some(true),
+            "Claude's auth probe keeps the token"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&claude_log).unwrap(),
+            sentinel,
+            "the sentinel reached Claude's probe"
+        );
+        let opencode_row = rows.iter().find(|r| r.backend == BACKEND_OPENCODE).unwrap();
+        assert!(opencode_row.installed);
+        assert_eq!(
+            std::fs::read_to_string(&opencode_log).unwrap(),
+            "absent",
+            "OpenCode's version probe never receives the Claude token"
+        );
+        // detect_one on its own (a fresh identity so the probe cache is cold) also injects nothing
+        let tmp2 = tempfile::tempdir().unwrap();
+        let id2 = host_identity_in(tmp2.path());
+        let log2 = tmp2.path().join("opencode.env");
+        let opencode2 = id2.bin_dir.join("opencode");
+        std::fs::write(
+            &opencode2,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '2.6.4'\n",
+                log = log2.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opencode2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let detected = detect_one(&id2, Some(&store), BACKEND_OPENCODE).unwrap();
+        assert!(detected.found);
+        assert_eq!(
+            std::fs::read_to_string(&log2).unwrap(),
+            "absent",
+            "detect_one for OpenCode injects nothing"
+        );
+        let port = HostCredentials::new(Some(std::sync::Arc::new(store)));
+        assert!(port.injected_env_for(BACKEND_OPENCODE).is_empty());
+        assert_eq!(
+            port.injected_env_for(BACKEND_CLAUDE),
+            vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
+        );
     }
 
     #[test]

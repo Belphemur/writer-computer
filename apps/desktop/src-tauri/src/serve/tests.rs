@@ -769,7 +769,7 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     .unwrap();
 
     // The host port reads the stored token; the probe child sees it in its explicit env.
-    let injected = host.credentials_port().injected_env();
+    let injected = host.credentials_port().injected_env_for("claude");
     assert_eq!(
         injected,
         vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
@@ -853,7 +853,7 @@ cat "{answer}"
         .feature_set(crate::control::commands::CREDENTIAL_CLAUDE_KEY, sentinel)
         .unwrap();
     let port = crate::serve::agents::HostCredentials::new(Some(std::sync::Arc::new(store)));
-    let injected = crate::agent::ports::CredentialsPort::injected_env(&port);
+    let injected = crate::agent::ports::CredentialsPort::injected_env_for(&port, "claude");
     assert_eq!(
         injected,
         vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]

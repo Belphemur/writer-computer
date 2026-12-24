@@ -4,7 +4,9 @@
 //! install/update and login forwarding. All disk/process/network work runs on `commands::blocking`;
 //! nothing logs a token, credential or pin.
 
-use super::control::{self, GatewayStatus, HostAgent, HostInfo, LONG, SHORT};
+use super::control::{
+    self, GatewayStatus, HostAgent, HostInfo, CREDENTIALS_PUT, HOST_INFO, INSTALL, SHORT,
+};
 use super::store::{self, HostRecord};
 use crate::commands::blocking;
 use crate::error::AppError;
@@ -390,7 +392,7 @@ pub async fn server_test_connection<R: Runtime>(
             &token,
             &device_id,
             &device_name,
-            SHORT,
+            HOST_INFO,
             "host.info",
             None,
         ) {
@@ -451,7 +453,7 @@ pub async fn server_info<R: Runtime>(
             &token,
             &device_id,
             &device_name,
-            SHORT,
+            HOST_INFO,
             "host.info",
             None,
         )
@@ -473,7 +475,7 @@ fn pair_and_store<R: Runtime>(
     data_volume: Option<String>,
 ) -> Result<HostRecord, String> {
     let (device_id, device_name) = device_identity(app).map_err(|e| e.to_string())?;
-    let paired = control::pair(&address, &pin, &device_id, &device_name, &code, SHORT)?;
+    let paired = control::pair(&address, &pin, &device_id, &device_name, &code, HOST_INFO)?;
     if paired.host_id != expected_host_id {
         return Err("the host identity did not match the pairing output".into());
     }
@@ -657,7 +659,7 @@ pub async fn server_agents_install<R: Runtime>(
             &token,
             &device_id,
             &device_name,
-            LONG,
+            INSTALL,
             cmd,
             Some(&BackendArgs { backend }),
         )
@@ -721,7 +723,7 @@ fn put_credential<R: Runtime>(
         &token,
         &device_id,
         &device_name,
-        SHORT,
+        CREDENTIALS_PUT,
         "credentials.put",
         Some(&CredentialsPutArgs {
             backend: backend.to_string(),

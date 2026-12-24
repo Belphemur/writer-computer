@@ -525,7 +525,10 @@ pub async fn agent_auto_title<R: Runtime>(
             return Ok(None);
         };
         let spawner = sessions.spawner();
-        let injected = sessions.ports().credentials().injected_env();
+        let injected = sessions
+            .ports()
+            .credentials()
+            .injected_env_for(session.backend().id);
         let Some(asker) = session.backend().ops().titler(&HelperCtx {
             spawner: &spawner,
             program: &program,
@@ -632,7 +635,7 @@ pub async fn agent_regenerate_title<R: Runtime>(
         let Some(program) = backend.ops().find(&spawner, override_path.as_deref()) else {
             return refused(RegenerateRefusal::NoBinary);
         };
-        let injected = sessions.ports().credentials().injected_env();
+        let injected = sessions.ports().credentials().injected_env_for(backend.id);
         let Some(asker) = backend.ops().titler(&HelperCtx {
             spawner: &spawner,
             program: &program,
@@ -715,7 +718,10 @@ pub async fn agent_branch_summary<R: Runtime>(
                 crate::config::global_string(&app, &label, b.ops().binary_setting());
             b.ops().find(&spawner, override_path.as_deref())
         });
-        let injected = sessions.ports().credentials().injected_env();
+        let injected = backend
+            .as_ref()
+            .map(|b| sessions.ports().credentials().injected_env_for(b.id))
+            .unwrap_or_default();
         let asker = match (&backend, &program) {
             // the pane cancelled the agent's call (it cannot be stopped: its late result is
             // dropped there) and asks for the replay alone, which asks nobody

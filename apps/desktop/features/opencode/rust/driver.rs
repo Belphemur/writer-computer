@@ -114,9 +114,9 @@ impl<R: Runtime> BackendOps for Driver<R> {
         &self,
         spawner: &Spawner,
         override_path: Option<&str>,
-        injected: &[(String, String)],
+        _injected: &[(String, String)],
     ) -> AgentBinaryInfo {
-        detect(spawner, override_path, injected)
+        detect(spawner, override_path)
     }
 
     /// The managed skills are installed in `.claude/skills` and `.agents/skills` alike; Writer's
@@ -535,13 +535,10 @@ async fn generate(
 }
 
 /// The program as found and probed, with the version rule filled in: the one detection, for a
-/// chat's start and for Settings.
-pub fn detect(
-    spawner: &Spawner,
-    override_path: Option<&str>,
-    injected: &[(String, String)],
-) -> AgentBinaryInfo {
-    let mut info = binary::detect_program(spawner, &PROGRAM, override_path, false, injected);
+/// chat's start and for Settings. OpenCode needs no injected credential (its login lives in its
+/// own data dir); its `--version` probe never receives another backend's environment.
+pub fn detect(spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
+    let mut info = binary::detect_program(spawner, &PROGRAM, override_path, false, &[]);
     info.supported = info.version.as_deref().map(version_ok);
     info.min_version = Some(api::MIN_VERSION.to_string());
     info
