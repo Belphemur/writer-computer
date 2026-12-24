@@ -113,6 +113,17 @@ pub fn has_device(data_dir: &Path, device_id: &str) -> Result<bool, String> {
     Ok(doc.devices.iter().any(|r| r.device_id == device_id))
 }
 
+/// Whether `device_id` is still paired with exactly `token_hash` (the live-session check): a
+/// revoke, or a revoke and re-pair with a fresh token, both fail. A missing file is no devices;
+/// a malformed or symlinked file is an error.
+pub fn device_matches(data_dir: &Path, device_id: &str, token_hash: &str) -> Result<bool, String> {
+    let _guard = DEVICES_LOCK.lock();
+    let doc = load_doc(data_dir)?;
+    Ok(doc.devices.iter().any(|r| {
+        r.device_id == device_id && crate::ipc::protocol::token_matches(&r.token_hash, token_hash)
+    }))
+}
+
 /// Store a newly paired desktop (or replace the record of an already-paired device id with its
 /// fresh token and name). Capped at [`MAX_DEVICES`]; refuses to grow past the cap.
 pub fn add(
@@ -199,6 +210,10 @@ mod tests {
         );
         assert!(has_device(dir.path(), "d1").unwrap());
         assert!(!has_device(dir.path(), "nope").unwrap());
+        let hash = token_hash(&token);
+        assert!(device_matches(dir.path(), "d1", &hash).unwrap());
+        assert!(!device_matches(dir.path(), "d1", &token_hash("other")).unwrap());
+        assert!(!device_matches(dir.path(), "nope", &hash).unwrap());
         assert!(authenticate(dir.path(), "wrong").unwrap().is_none());
         assert!(authenticate(dir.path(), &token_hash(&token))
             .unwrap()
@@ -208,6 +223,11 @@ mod tests {
         add(dir.path(), "d1", "Desk 2", &token2, 200).unwrap();
         assert_eq!(list(dir.path()).unwrap().len(), 1);
         assert!(authenticate(dir.path(), &token).unwrap().is_none());
+        assert!(
+            !device_matches(dir.path(), "d1", &hash).unwrap(),
+            "re-pairing with a fresh token invalidates the old session hash"
+        );
+        assert!(device_matches(dir.path(), "d1", &token_hash(&token2)).unwrap());
         assert_eq!(
             authenticate(dir.path(), &token2).unwrap().unwrap().name,
             "Desk 2"
@@ -225,6 +245,7 @@ mod tests {
         std::fs::write(devices_path(dir.path()), b"{bad").unwrap();
         assert!(list(dir.path()).is_err());
         assert!(authenticate(dir.path(), "x").is_err());
+        assert!(device_matches(dir.path(), "d", "hash").is_err());
         assert!(add(dir.path(), "d", "n", "tok", 1).is_err());
         assert_eq!(std::fs::read(devices_path(dir.path())).unwrap(), b"{bad");
         std::fs::remove_file(devices_path(dir.path())).unwrap();

@@ -186,6 +186,12 @@ impl ControlClient {
                     ControlFrame::Ping(Ping { nonce }) => {
                         self.write(ControlFrame::Pong(Pong { nonce })).await?;
                     }
+                    // id 0 is reserved (ids start at 1): a session-level refusal.
+                    ControlFrame::Reply(Reply {
+                        id: 0,
+                        to: ReplyTo::Call,
+                        outcome: Err(error),
+                    }) => return Err(error),
                     ControlFrame::Reply(_)
                     | ControlFrame::Subscribed(_)
                     | ControlFrame::Event(_) => {}
@@ -232,6 +238,12 @@ impl ControlClient {
                     ControlFrame::Ping(Ping { nonce }) => {
                         self.write(ControlFrame::Pong(Pong { nonce })).await?;
                     }
+                    // id 0 is reserved (ids start at 1): a session-level refusal.
+                    ControlFrame::Reply(Reply {
+                        id: 0,
+                        to: ReplyTo::Call,
+                        outcome: Err(error),
+                    }) => return Err(error),
                     ControlFrame::Reply(_)
                     | ControlFrame::Subscribed(_)
                     | ControlFrame::Event(_) => {}
@@ -285,6 +297,12 @@ impl ControlClient {
                     ControlFrame::Ping(Ping { nonce }) => {
                         self.write(ControlFrame::Pong(Pong { nonce })).await?;
                     }
+                    // id 0 is reserved (ids start at 1): a session-level refusal.
+                    ControlFrame::Reply(Reply {
+                        id: 0,
+                        to: ReplyTo::Call,
+                        outcome: Err(error),
+                    }) => return Err(error),
                     ControlFrame::Reply(_)
                     | ControlFrame::Subscribed(_)
                     | ControlFrame::Event(_) => {}

@@ -148,6 +148,13 @@ struct HostPublic {
     device_id: String,
 }
 
+/// What an authenticated session is bound to: the device id plus the stored token hash it
+/// authenticated with (so a revoke, or a revoke and re-pair with a fresh token, ends it).
+struct SessionAuth {
+    device_id: String,
+    token_hash: String,
+}
+
 /// The bound control listener: a standard listener plus its TLS config and host facts, ready to
 /// [`ControlServer::run`] on a tokio runtime.
 pub struct ControlServer {
@@ -276,6 +283,18 @@ async fn send_error(
     let _ = super::protocol::write_frame(stream, &reply).await;
 }
 
+/// Count one failed authentication/pairing attempt before writing the refusal, so the
+/// per-peer 5-failure bound is exact before the client can see the refusal and reconnect.
+async fn refuse(
+    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    throttle: &Arc<Mutex<Throttle>>,
+    peer_ip: IpAddr,
+    error: ControlError,
+) {
+    throttle.lock().record_failure(peer_ip, Instant::now());
+    send_error(stream, 0, error).await;
+}
+
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     acceptor: TlsAcceptor,
@@ -325,18 +344,17 @@ async fn handle_connection(
         let _ = stream.shutdown().await;
         return;
     }
-    let device_id =
-        match authenticate(&hello, &host, &public, &mut stream, peer_ip, &throttle).await {
-            Some(device_id) => {
-                throttle.lock().record_success(peer_ip);
-                device_id
-            }
-            None => {
-                let _ = stream.shutdown().await;
-                return;
-            }
-        };
-    session(stream, host, limits, device_id).await;
+    let auth = match authenticate(&hello, &host, &public, &mut stream, peer_ip, &throttle).await {
+        Some(auth) => {
+            throttle.lock().record_success(peer_ip);
+            auth
+        }
+        None => {
+            let _ = stream.shutdown().await;
+            return;
+        }
+    };
+    session(stream, host, limits, auth).await;
 }
 
 /// Why a pairing attempt did not create a device: an auth failure (generic `unauthorized`, logged
@@ -349,9 +367,9 @@ enum PairFailure {
 }
 
 /// Run the `Hello` authentication: send `Welcome` (token) or `PairIssued` (pairing code) and
-/// return the authenticated device id; on failure send the one generic `unauthorized` refusal
-/// (auth/pairing failures and store read failures during auth; the cap and device-store write
-/// failures after a valid code stay distinct) and return `None`.
+/// return the authenticated session binding; on failure send the one generic `unauthorized`
+/// refusal (auth/pairing failures and store read failures during auth; the cap and device-store
+/// write failures after a valid code stay distinct) and return `None`.
 async fn authenticate(
     hello: &super::protocol::Hello,
     host: &Arc<ControlHost>,
@@ -359,7 +377,7 @@ async fn authenticate(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     peer_ip: IpAddr,
     throttle: &Arc<Mutex<Throttle>>,
-) -> Option<String> {
+) -> Option<SessionAuth> {
     let data_dir = host.data_dir_path().to_path_buf();
     match hello.auth() {
         Err(error) => {
@@ -375,14 +393,12 @@ async fn authenticate(
             let record = match found {
                 Ok(Ok(Some(record))) if record.device_id == hello.device_id => record,
                 Ok(Ok(Some(_))) | Ok(Ok(None)) => {
-                    send_error(stream, 0, ControlError::unauthorized()).await;
-                    throttle.lock().record_failure(peer_ip, Instant::now());
+                    refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
                     return None;
                 }
                 _ => {
                     log::warn!(target: "control", "the device store could not be read during authentication");
-                    send_error(stream, 0, ControlError::unauthorized()).await;
-                    throttle.lock().record_failure(peer_ip, Instant::now());
+                    refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
                     return None;
                 }
             };
@@ -400,13 +416,15 @@ async fn authenticate(
             {
                 return None;
             }
-            Some(record.device_id)
+            Some(SessionAuth {
+                device_id: record.device_id,
+                token_hash: record.token_hash,
+            })
         }
         Ok(super::protocol::HelloAuth::PairCode(code)) => {
             if !crate::device::valid_id(&hello.device_id) {
                 log::debug!(target: "control", "pairing refused: invalid device id");
-                send_error(stream, 0, ControlError::unauthorized()).await;
-                throttle.lock().record_failure(peer_ip, Instant::now());
+                refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
                 return None;
             }
             let code = code.to_string();
@@ -421,6 +439,7 @@ async fn authenticate(
                 }
             };
             let token = devices::new_token();
+            let token_hash = devices::token_hash(&token);
             let dir = data_dir;
             let add_id = device_id.clone();
             let add_name = name;
@@ -456,8 +475,7 @@ async fn authenticate(
                 Ok(Ok(())) => {}
                 Ok(Err(PairFailure::Auth(why))) => {
                     log::debug!(target: "control", "pairing refused: {why}");
-                    send_error(stream, 0, ControlError::unauthorized()).await;
-                    throttle.lock().record_failure(peer_ip, Instant::now());
+                    refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
                     return None;
                 }
                 Ok(Err(PairFailure::Cap)) => {
@@ -501,7 +519,10 @@ async fn authenticate(
             if super::protocol::write_frame(stream, &issued).await.is_err() {
                 return None;
             }
-            Some(device_id)
+            Some(SessionAuth {
+                device_id,
+                token_hash,
+            })
         }
     }
 }
@@ -510,7 +531,7 @@ async fn session(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     host: Arc<ControlHost>,
     limits: ServerLimits,
-    device_id: String,
+    auth: SessionAuth,
 ) {
     loop {
         let read = tokio::time::timeout(
@@ -530,6 +551,36 @@ async fn session(
             Ok(Ok(None)) => break,
             Ok(Ok(Some(frame))) => frame,
         };
+        // A revoked device ends on its next frame (any frame: Ping, Call, Subscribe or a stray
+        // answer); the session is bound to the token hash it authenticated with, so a re-pair of
+        // the same device id with a fresh token does not revive it.
+        let dir = host.data_dir_path().to_path_buf();
+        let device = auth.device_id.clone();
+        let token_hash = auth.token_hash.clone();
+        let paired = tokio::task::spawn_blocking(move || {
+            devices::device_matches(&dir, &device, &token_hash)
+        })
+        .await;
+        match paired {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                send_error(&mut stream, 0, ControlError::unauthorized()).await;
+                let _ = stream.shutdown().await;
+                break;
+            }
+            _ => {
+                log::error!(target: "control", "the device store could not be read");
+                send_error(
+                    &mut stream,
+                    0,
+                    ControlError::internal("the device store is unavailable"),
+                )
+                .await;
+                let _ = stream.shutdown().await;
+                break;
+            }
+        }
+        let tag = frame.tag();
         match frame {
             ControlFrame::Ping(Ping { nonce }) => {
                 if super::protocol::write_frame(&mut stream, &ControlFrame::Pong(Pong { nonce }))
@@ -540,30 +591,7 @@ async fn session(
                 }
             }
             ControlFrame::Call(Call { id, cmd, args }) => {
-                let dir = host.data_dir_path().to_path_buf();
-                let device = device_id.clone();
-                let paired =
-                    tokio::task::spawn_blocking(move || devices::has_device(&dir, &device)).await;
-                match paired {
-                    Ok(Ok(true)) => {}
-                    Ok(Ok(false)) => {
-                        send_error(&mut stream, id, ControlError::unauthorized()).await;
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                    _ => {
-                        log::error!(target: "control", "the device store could not be read");
-                        send_error(
-                            &mut stream,
-                            id,
-                            ControlError::internal("the device store is unavailable"),
-                        )
-                        .await;
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                }
-                let outcome = dispatch_call(&host, &device_id, &cmd, args).await;
+                let outcome = dispatch_call(&host, &auth.device_id, &cmd, args).await;
                 let reply = ControlFrame::Reply(Reply {
                     id,
                     to: ReplyTo::Call,
@@ -594,14 +622,17 @@ async fn session(
                     break;
                 }
             }
-            ControlFrame::Unsubscribe(_) => {
-                // No subscriptions are open in this phase: an unsubscribe is a harmless no-op.
+            ControlFrame::Unsubscribe(_)
+            | ControlFrame::Reply(_)
+            | ControlFrame::Pong(_)
+            | ControlFrame::Event(_)
+            | ControlFrame::Subscribed(_) => {
+                // Stray/answer frames from the client are harmless no-ops (symmetric with the
+                // client): no subscriptions are open in this phase and the host asked nothing.
+                log::debug!(target: "control", "ignored stray frame {tag}");
             }
-            ControlFrame::Reply(_) => {
-                // The host asked nothing in this phase; ignore the stray answer.
-            }
-            other => {
-                log::debug!(target: "control", "unexpected frame {}", other.tag());
+            _ => {
+                log::debug!(target: "control", "unexpected frame {tag}");
                 send_error(
                     &mut stream,
                     0,

@@ -15,6 +15,7 @@ use super::sha256_hex;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const PAIRING_FILE: &str = "pairing.json";
 /// How long a pairing code stays valid: 10 minutes.
@@ -121,6 +122,7 @@ fn random_code_canonical() -> String {
 pub fn issue(data_dir: &Path, now_ms: u64) -> Result<IssuedPairing, String> {
     let _guard = PAIRING_LOCK.lock();
     let dir = ensure_control_dir(data_dir)?;
+    sweep_stale_claimed(&dir);
     let path = matching_path(&dir)?;
     let canonical = random_code_canonical();
     let hash = sha256_hex(canonical.as_bytes());
@@ -132,6 +134,46 @@ pub fn issue(data_dir: &Path, now_ms: u64) -> Result<IssuedPairing, String> {
         code: group_code(&canonical),
         expires_at,
     })
+}
+
+const CLAIMED_PREFIX: &str = "pairing.json.claimed.";
+
+/// Remove `pairing.json.claimed.*` files older than [`PAIRING_TTL_MS`]: any in-flight claim is
+/// seconds old, while a claimed file older than the pairing TTL can no longer be a live claim
+/// (a crash between `claim` and `commit`/`restore` left it behind). Best-effort, plain files
+/// only, bounded to the control directory.
+fn sweep_stale_claimed(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(CLAIMED_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > Duration::from_millis(PAIRING_TTL_MS));
+        if stale {
+            match std::fs::remove_file(&path) {
+                Ok(()) => log::debug!(target: "control", "removed a stale claimed pairing file"),
+                Err(_) => {
+                    log::debug!(target: "control", "a stale claimed pairing file could not be removed")
+                }
+            }
+        }
+    }
 }
 
 /// The pairing file's path, refusing any non-plain existing entry (symlink, directory).
@@ -230,6 +272,7 @@ pub fn claim(data_dir: &Path, code: &str, now_ms: u64) -> Result<Claim, String> 
     let control = super::identity::control_dir(data_dir);
     crate::plugins::require_plain_dir(&control)
         .map_err(|_| "the control directory is not a plain directory".to_string())?;
+    sweep_stale_claimed(&control);
     let active = pairing_path(data_dir);
     match crate::plugins::plain_file_present(&active) {
         Ok(true) => {}
@@ -508,6 +551,45 @@ mod tests {
         assert!(claimed_files(&dir.path().join("control")).is_empty());
         assert!(verify_and_consume(dir.path(), &issued.code, issued.expires_at - 1).is_ok());
         assert!(claimed_files(&dir.path().join("control")).is_empty());
+    }
+
+    #[test]
+    fn stale_claimed_pairing_files_are_swept_and_fresh_ones_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now();
+        issue(dir.path(), now).unwrap();
+        let control = dir.path().join("control");
+        let stale = control.join("pairing.json.claimed.stale");
+        let fresh = control.join("pairing.json.claimed.fresh");
+        std::fs::write(&stale, b"{}").unwrap();
+        std::fs::write(&fresh, b"{}").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        // issue sweeps stale claimed files and keeps fresh claims
+        let second = issue(dir.path(), now + 1).unwrap();
+        assert!(!stale.exists(), "a stale claimed file is removed on issue");
+        assert!(fresh.exists(), "a fresh claim is left alone");
+        assert!(pairing_path(dir.path()).exists());
+
+        // claim sweeps stale claimed files too (a host that never re-issues still cleans up)
+        let stale2 = control.join("pairing.json.claimed.stale2");
+        std::fs::write(&stale2, b"{}").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale2)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let claim = claim(dir.path(), &second.code, now + 2).unwrap();
+        assert!(!stale2.exists(), "a stale claimed file is removed on claim");
+        assert!(fresh.exists(), "a fresh claim is still left alone");
+        claim.restore().unwrap();
+        assert!(verify_and_consume(dir.path(), &second.code, now + 3).is_ok());
     }
 
     #[test]

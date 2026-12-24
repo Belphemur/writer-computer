@@ -1959,6 +1959,225 @@ fn revoking_a_device_ends_its_live_session_and_other_paired_devices_keep_working
 }
 
 #[test]
+fn a_revoked_device_that_only_pings_is_refused_on_the_next_ping() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-ping", "Ping", &token, 1).unwrap();
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Hello(Hello::with_token("desk-ping", "Ping", &token)),
+        )
+        .await
+        .unwrap();
+        let first = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, ControlFrame::Welcome(_)));
+        // Ping keeps the session alive before revocation.
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Ping(super::protocol::Ping { nonce: 1 }),
+        )
+        .await
+        .unwrap();
+        let pong = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong, ControlFrame::Pong(Pong { nonce: 1 }));
+        devices::revoke(&setup.data_dir, "desk-ping").unwrap();
+        // The next Ping alone ends the revoked session with one unauthorized reply and close.
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Ping(super::protocol::Ping { nonce: 2 }),
+        )
+        .await
+        .unwrap();
+        let reply = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let ControlFrame::Reply(Reply {
+            id,
+            outcome: Err(error),
+            ..
+        }) = reply
+        else {
+            panic!("expected an error reply");
+        };
+        assert_eq!(id, 0);
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert_eq!(error.message, "unauthorized");
+        assert!(protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .is_none());
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn revoking_and_repairing_the_same_device_id_does_not_revive_the_old_session() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let first = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued {
+            client: mut old,
+            issued: old_issued,
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-same", "Desk 1", &first.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
+        old.ping().await.unwrap();
+        devices::revoke(&setup.data_dir, "desk-same").unwrap();
+        let second = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued {
+            client: mut fresh,
+            issued: fresh_issued,
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-same", "Desk 2", &second.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
+        assert_ne!(old_issued.token, fresh_issued.token);
+        // The old session authenticated with the old token hash: it is refused and closed.
+        let error = old.call_empty("host.info").await.unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert_eq!(error.message, "unauthorized");
+        assert!(old.ping().await.is_err());
+        // The re-paired session works normally.
+        assert_eq!(
+            to_json(fresh.call_empty("host.info").await.unwrap())["deviceId"],
+            crate::device::existing_id(&setup.data_dir).unwrap()
+        );
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn the_fifth_failed_auth_is_counted_before_the_refusal_is_read() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        for _ in 0..4 {
+            let error = ControlClient::connect(
+                setup.addr,
+                &setup.identity.pin,
+                &setup.identity.host_id,
+                Hello::with_token("desk-1", "Desk", "wrong-token"),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        }
+        // Send the 5th bad Hello and never read its refusal: the peer is blocked anyway.
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Hello(Hello::with_token("desk-1", "Desk", "wrong-token")),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        drop(stream);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn post_auth_stray_pong_and_answer_frames_are_ignored() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Hello(Hello::with_token("desk-1", "Desk", &token)),
+        )
+        .await
+        .unwrap();
+        let first = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, ControlFrame::Welcome(_)));
+        for stray in [
+            ControlFrame::Pong(Pong { nonce: 1 }),
+            ControlFrame::Event(super::protocol::Event {
+                id: 1,
+                seq: 1,
+                event: rmpv::Value::Nil,
+            }),
+            ControlFrame::Subscribed(super::protocol::Subscribed {
+                id: 1,
+                snapshot: rmpv::Value::Nil,
+            }),
+            ControlFrame::Unsubscribe(super::protocol::Unsubscribe { id: 1 }),
+        ] {
+            protocol::write_frame(&mut stream, &stray).await.unwrap();
+        }
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Ping(super::protocol::Ping { nonce: 9 }),
+        )
+        .await
+        .unwrap();
+        let pong = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong, ControlFrame::Pong(Pong { nonce: 9 }));
+        setup.shutdown().await;
+    });
+}
+
+#[test]
 fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
     rt().block_on(async {
         for method in ["call", "ping", "subscribe"] {
