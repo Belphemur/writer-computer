@@ -128,7 +128,16 @@ pub const HOST_ONLY_MANIFEST: &str = r#"{
   "description": "Test-only host-only feature. Never shipped.",
   "enabledByDefault": true,
   "host": true,
-  "hostOnly": true
+  "hostOnly": true,
+  "contributes": {
+    "secrets": [
+      {
+        "key": "features.fixture-host-only.token",
+        "label": "Fixture host token",
+        "description": "Test-only secret declared by the fixture host-only feature."
+      }
+    ]
+  }
 }"#;
 
 pub const HOST_ONLY_SETTINGS: &str = r#"{"settings":[{"key":"fixture-host-only.mode","label":"Fixture host-only mode","description":"Test-only host-only setting.","category":"Fixture","type":"string","scope":"global","default":"off"}]}"#;

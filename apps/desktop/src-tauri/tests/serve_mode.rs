@@ -186,7 +186,7 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
             "--data-dir",
             &data_str,
             "--listen",
-            "127.0.0.1:18443",
+            "127.0.0.1:0",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -212,7 +212,13 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
     assert_eq!(record["pid"], child.id());
     assert_eq!(record["vault"], canonical_vault_str);
     assert_eq!(record["vaultOpen"], true);
-    assert_eq!(record["addr"], "127.0.0.1:18443");
+    let bound: std::net::SocketAddr = record["addr"]
+        .as_str()
+        .expect("the health record carries the bound address")
+        .parse()
+        .expect("the health record address parses");
+    assert_eq!(bound.ip().to_string(), "127.0.0.1");
+    assert_ne!(bound.port(), 0);
     assert!(record["lastTickMs"].as_u64().unwrap() > 0);
     assert!(record["startedAt"].as_u64().unwrap() > 0);
     let mode = std::fs::metadata(&health_path)
@@ -599,7 +605,7 @@ fn writer_serve_stops_on_sigint() {
             "--data-dir",
             &data_str,
             "--listen",
-            "127.0.0.1:18444",
+            "127.0.0.1:0",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

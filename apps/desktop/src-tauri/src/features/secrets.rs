@@ -125,6 +125,50 @@ pub(crate) fn delete_in(
     store.feature_delete(key).map_err(io)
 }
 
+/// Every secret key declared by the manifests passing `keep`, in declaration order without
+/// duplicates: the one walk of `contributes.secrets` shared by the Feature secrets view and the
+/// host's control secret allowlist.
+fn keys_declared_by(
+    manifests: &[Manifest],
+    mut keep: impl FnMut(&Manifest) -> bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for manifest in manifests.iter().filter(|m| keep(m)) {
+        for secret in &manifest.contributes.secrets {
+            if !out.contains(&secret.key) {
+                out.push(secret.key.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The secret keys of feature `id` declared in `manifests`.
+pub(crate) fn declared_keys(manifests: &[Manifest], id: &str) -> Vec<String> {
+    keys_declared_by(manifests, |m| m.id == id)
+}
+
+/// The secret keys declared by the host features in `manifests` that are live right now
+/// (`host: true` and `is_live_host`): the control `secrets.*` allowlist. Takes the manifests
+/// explicitly so a fixture manifest can exercise the walk.
+pub(crate) fn declared_live_host_keys(
+    host: &dyn crate::features::host::Host,
+    manifests: &[Manifest],
+) -> Vec<String> {
+    keys_declared_by(manifests, |m| {
+        m.host && crate::features::is_live_host(host, &m.id)
+    })
+}
+
+/// [`declared_live_host_keys`] over the shipped feature registry and its manifests.
+pub(crate) fn declared_host_keys(host: &dyn crate::features::host::Host) -> Vec<String> {
+    let manifests: Vec<Manifest> = crate::features::registry()
+        .iter()
+        .filter_map(|feature| feature.manifest().ok())
+        .collect();
+    declared_live_host_keys(host, &manifests)
+}
+
 /// The declared keys of feature `id` that hold a value. Names only: what the Features section
 /// shows as "set" / "not set".
 pub(crate) fn keys_set_in(
@@ -132,11 +176,7 @@ pub(crate) fn keys_set_in(
     manifests: &[Manifest],
     id: &str,
 ) -> Result<Vec<String>, AppError> {
-    let keys: Vec<String> = manifests
-        .iter()
-        .filter(|m| m.id == id)
-        .flat_map(|m| m.contributes.secrets.iter().map(|s| s.key.clone()))
-        .collect();
+    let keys = declared_keys(manifests, id);
     store.feature_keys_set(&keys).map_err(io)
 }
 
@@ -307,5 +347,38 @@ mod tests {
         assert!(all.iter().any(|m| m.id == "agent"));
         let (s, _) = store();
         assert!(get_in(&s, all, "agent", "features.agent.token").is_err());
+    }
+
+    #[test]
+    fn the_host_secret_allowlist_walk_returns_declared_keys_of_live_host_features() {
+        use crate::features::fixture;
+        use crate::features::host::fake_host::TestHost;
+        use crate::features::lifecycle;
+        use crate::features::runtime::{Boot, Features};
+        use crate::features::{Feature as _, HostKind};
+        use std::sync::Arc;
+
+        let features = Arc::new(Features::new(
+            Boot::none(),
+            vec![&fixture::FixtureHostOnly],
+            HostKind::Host,
+        ));
+        let host = TestHost::new(Arc::clone(&features));
+        let live = fixture::FixtureHostOnly.manifest().unwrap();
+        let non_host: Manifest = serde_json::from_str(
+            r#"{"id":"fixture-secrets","name":"Fixture secrets","contributes":{"secrets":[{"key":"features.fixture-secrets.api-token","label":"Token"}]}}"#,
+        )
+        .unwrap();
+        let manifests = [live, non_host];
+        assert!(
+            declared_live_host_keys(&host, &manifests).is_empty(),
+            "a declared secret is not allowed until its host feature is live"
+        );
+        lifecycle::start_feature(&features, &host, &fixture::FixtureHostOnly).unwrap();
+        assert_eq!(
+            declared_live_host_keys(&host, &manifests),
+            ["features.fixture-host-only.token"]
+        );
+        assert!(declared_host_keys(&host).is_empty());
     }
 }

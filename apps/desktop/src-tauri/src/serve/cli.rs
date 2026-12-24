@@ -220,24 +220,10 @@ pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
 }
 
 /// The secret names (`features.<id>.<key>`) declared by the built-in features that are live on
-/// this host (`SPECS/server-mode-spec.md` §4.3): the allowlist of the control `secrets.*`
-/// commands. Read from the one feature registry and manifest, never a hard-coded list.
+/// this host (`SPECs/server-mode-spec.md` §4.3): the allowlist of the control `secrets.*`
+/// commands. Delegates to the one manifest walk in `features::secrets`.
 pub(crate) fn declared_host_secrets(host: &dyn crate::features::host::Host) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for feature in crate::features::registry() {
-        let Ok(manifest) = feature.manifest() else {
-            continue;
-        };
-        if !manifest.host || !crate::features::is_live_host(host, &manifest.id) {
-            continue;
-        }
-        for secret in &manifest.contributes.secrets {
-            if !out.contains(&secret.key) {
-                out.push(secret.key.clone());
-            }
-        }
-    }
-    out
+    crate::features::secrets::declared_host_keys(host)
 }
 
 /// `writer serve pair --data-dir <dir>`: ensure the data dir, load or generate the host's control
@@ -373,6 +359,15 @@ fn serve(mut options: ServeOptions) -> ExitCode {
     code
 }
 
+/// Tear down a host whose start failed after the vault opened: close it within the shared close
+/// budget and exit 1 (the one failure path for bind, runtime and thread start failures).
+fn fail_started_host(host: &crate::serve::ServeHost, vault: &Path) -> ExitCode {
+    let until = Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(host, SERVE_LABEL, vault, crate::close::Limit::until(until));
+    crate::features::lifecycle::exit_until(host, until);
+    ExitCode::from(EXIT_FAIL)
+}
+
 fn run_host(options: &ServeOptions) -> ExitCode {
     let vault = &options.vault;
     let mut settings = match Settings::new_with_schema(options.data_dir.clone(), HostKind::Host) {
@@ -451,15 +446,22 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         Err(why) => {
             log::error!(target: "serve", "{why}");
             eprintln!("writer serve: {why}");
-            let until = Instant::now() + crate::close::CLOSE_TOTAL;
-            crate::workspace::close_host(
-                &host,
-                SERVE_LABEL,
-                vault,
-                crate::close::Limit::until(until),
+            return fail_started_host(&host, vault);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            log::error!(
+                target: "control",
+                "the control runtime did not start ({})",
+                e.kind()
             );
-            crate::features::lifecycle::exit_until(&host, until);
-            return ExitCode::from(EXIT_FAIL);
+            eprintln!("writer serve: the control listener could not start");
+            return fail_started_host(&host, vault);
         }
     };
     let listen_addr = server.local_addr();
@@ -468,21 +470,7 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     let control_thread = match std::thread::Builder::new()
         .name("control".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    log::error!(
-                        target: "control",
-                        "the control runtime did not start ({})",
-                        e.kind()
-                    );
-                    return;
-                }
-            };
-            rt.block_on(async move {
+            runtime.block_on(async move {
                 let wait = async move {
                     while !control_stop.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -492,21 +480,13 @@ fn run_host(options: &ServeOptions) -> ExitCode {
                     log::error!(target: "control", "{why}");
                 }
             });
-            rt.shutdown_background();
+            runtime.shutdown_background();
         }) {
         Ok(handle) => handle,
         Err(e) => {
             log::error!(target: "serve", "the control thread did not start ({})", e.kind());
             eprintln!("writer serve: the control listener could not start");
-            let until = Instant::now() + crate::close::CLOSE_TOTAL;
-            crate::workspace::close_host(
-                &host,
-                SERVE_LABEL,
-                vault,
-                crate::close::Limit::until(until),
-            );
-            crate::features::lifecycle::exit_until(&host, until);
-            return ExitCode::from(EXIT_FAIL);
+            return fail_started_host(&host, vault);
         }
     };
     let mut control_thread = Some(control_thread);

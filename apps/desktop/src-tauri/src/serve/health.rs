@@ -420,11 +420,15 @@ mod tests {
         drop(listener);
         let err = check_data_dir(dir.path()).unwrap_err();
         assert!(err.contains("not accepting"), "{err}");
-        // the legacy 8443 default is not listened on by this test: health fails closed
-        record.addr = "127.0.0.1:8443".into();
+        // a closed listener on a reserved ephemeral port fails health closed
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = free.local_addr().unwrap();
+        drop(free);
+        record.addr = closed_addr.to_string();
         record.last_tick_ms = now;
         write_record(dir.path(), &record).unwrap();
-        assert!(check_data_dir(dir.path()).is_err());
+        let err = check_data_dir(dir.path()).unwrap_err();
+        assert!(err.contains("not accepting"), "{err}");
         // a wildcard bind is probed through loopback
         let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let wildcard_addr = wildcard.local_addr().unwrap();

@@ -636,20 +636,24 @@ pub const CREDENTIAL_CLAUDE_KEY: &str = "features.credentials.claude.oauth-token
 /// The host secret-store account of the OpenCode auth export (JSON from `opencode auth export`).
 pub const CREDENTIAL_OPENCODE_KEY: &str = "features.credentials.opencode.auth-export";
 
-fn backend_key(backend: &str) -> Option<&'static str> {
+/// The one mapping of a credential backend: its fixed host secret-store account and the one
+/// accepted `kind`.
+fn backend_credential(backend: &str) -> Option<(&'static str, &'static str)> {
     match backend {
-        "claude" => Some(CREDENTIAL_CLAUDE_KEY),
-        "opencode" => Some(CREDENTIAL_OPENCODE_KEY),
+        "claude" => Some((CREDENTIAL_CLAUDE_KEY, "oauth-token")),
+        "opencode" => Some((CREDENTIAL_OPENCODE_KEY, "auth-export")),
         _ => None,
     }
 }
 
+fn backend_key(backend: &str) -> Option<&'static str> {
+    backend_credential(backend).map(|(key, _)| key)
+}
+
 fn credential_key(backend: &str, kind: &str) -> Option<&'static str> {
-    match (backend, kind) {
-        ("claude", "oauth-token") => Some(CREDENTIAL_CLAUDE_KEY),
-        ("opencode", "auth-export") => Some(CREDENTIAL_OPENCODE_KEY),
-        _ => None,
-    }
+    let key = backend_key(backend)?;
+    let (_, expected) = backend_credential(backend)?;
+    (expected == kind).then_some(key)
 }
 
 #[derive(Serialize, Deserialize)]

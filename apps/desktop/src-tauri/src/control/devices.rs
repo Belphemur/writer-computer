@@ -1,7 +1,8 @@
 //! Paired desktops (`SPECs/server-mode-spec.md` §4.1): `<data-dir>/control/devices.json` (0600,
 //! atomic, no symlink) holds `{ "devices": [ { "deviceId", "name", "tokenHash", "createdAt" } ] }`.
-//! Only the lowercase hex SHA-256 of each 32-byte device token is stored; the plaintext token is
-//! returned once in `PairIssued` and never written on the host.
+//! Only the lowercase hex SHA-256 of each 64-character hex device token (32 bytes from two
+//! UUIDv4 draws, 244 random bits) is stored; the plaintext token is returned once in `PairIssued`
+//! and never written on the host.
 
 use super::identity::ensure_control_dir;
 use super::sha256_hex;
@@ -43,8 +44,9 @@ pub fn token_hash(token: &str) -> String {
     sha256_hex(token.as_bytes())
 }
 
-/// A fresh device token: 32 random bytes as 64 lowercase hex characters (two UUIDv4 values supply
-/// 32 bytes from the OS RNG; the six fixed UUID version/variant bits leave 250 random bits).
+/// A fresh device token: 32 bytes hex-encoded as 64 lowercase hex characters (two UUIDv4 values
+/// supply 256 OS-RNG bits; their twelve fixed version/variant bits leave 244 random bits, ample
+/// for a bearer token).
 pub fn new_token() -> String {
     let mut out = String::with_capacity(64);
     for _ in 0..2 {
@@ -162,7 +164,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_are_32_bytes_hex_and_only_hashes_are_stored() {
+    fn tokens_are_32_bytes_hex_with_244_random_bits_and_only_hashes_are_stored() {
         let token = new_token();
         assert_eq!(token.len(), 64);
         assert!(token
