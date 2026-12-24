@@ -1,0 +1,91 @@
+// The server IPC: every wrapper of `ipc.ts` goes through the generated bindings, and
+// `describeFeatureIpc` pins the route, every command, the camelCase argument names and the value
+// each argument carries.
+// @vitest-environment jsdom
+import { describeFeatureIpc } from "@tests/helpers/feature-ipc";
+import manifest from "../feature.json";
+import * as ipc from "../web/ipc";
+
+const host = {
+  id: "h1",
+  name: "Studio",
+  address: "127.0.0.1:8443",
+  hostId: "host-1",
+  deviceId: "dev-1",
+  version: "0.16.0",
+  lastSeen: 1,
+};
+const patch = { name: "Renamed" };
+const input = {
+  name: "Studio",
+  context: "desktop-linux",
+  vaultPath: "/srv/vault",
+  vaultVolume: null,
+  dataVolume: "writer-data",
+  port: 8443,
+  bind: "127.0.0.1",
+  address: null,
+  image: "img:1",
+};
+
+describeFeatureIpc({
+  id: manifest.id,
+  commands: manifest.rust.commands,
+  calls: {
+    server_hosts_list: { call: () => ipc.hostsList(), args: {} },
+    server_host_add: {
+      call: () => ipc.hostAdd(host, "tok1", "pin1"),
+      args: { host, token: "tok1", pin: "pin1" },
+    },
+    server_host_update: { call: () => ipc.hostUpdate("h1", patch), args: { id: "h1", patch } },
+    server_host_remove: { call: () => ipc.hostRemove("h1"), args: { id: "h1" } },
+    server_test_connection: { call: () => ipc.testConnection("h1"), args: { id: "h1" } },
+    server_info: { call: () => ipc.hostInfo("h1"), args: { id: "h1" } },
+    server_pair: {
+      call: () => ipc.pair("Studio", "127.0.0.1:8443", "pin1", "host-1", "CODE"),
+      args: {
+        name: "Studio",
+        address: "127.0.0.1:8443",
+        pin: "pin1",
+        hostId: "host-1",
+        code: "CODE",
+      },
+    },
+    server_logs_tail: {
+      call: () => ipc.logsTail("h1", "serve", 10),
+      args: { id: "h1", target: "serve", limit: 10 },
+    },
+    server_container_logs: {
+      call: () => ipc.containerLogs("writer-server", "ctx", 20),
+      args: { container: "writer-server", context: "ctx", lines: 20 },
+    },
+    server_devices_list: { call: () => ipc.devicesList("h1"), args: { id: "h1" } },
+    server_devices_revoke: {
+      call: () => ipc.devicesRevoke("h1", "dev-2"),
+      args: { id: "h1", deviceId: "dev-2" },
+    },
+    server_agents_install: {
+      call: () => ipc.agentsInstall("h1", "claude", true),
+      args: { id: "h1", backend: "claude", update: true },
+    },
+    server_credentials_status: {
+      call: () => ipc.credentialsStatus("h1", "opencode"),
+      args: { id: "h1", backend: "opencode" },
+    },
+    server_credentials_put: {
+      call: () => ipc.credentialsPut("h1", "claude", "oauth-token", "secret1"),
+      args: { id: "h1", backend: "claude", kind: "oauth-token", value: "secret1" },
+    },
+    server_forward_login: {
+      call: () => ipc.forwardLogin("h1", "opencode"),
+      args: { id: "h1", backend: "opencode" },
+    },
+    server_docker_info: { call: () => ipc.dockerInfo(), args: {} },
+    server_start_and_pair: { call: () => ipc.startAndPair(input), args: { input } },
+    server_stop_host: { call: () => ipc.stopHost("h1"), args: { id: "h1" } },
+    server_remove_host: {
+      call: () => ipc.removeHost("h1", true),
+      args: { id: "h1", deleteVolumes: true },
+    },
+  },
+});

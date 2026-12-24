@@ -1,0 +1,194 @@
+//! The on-demand control connection for setup/status calls (`SPECs/server-mode-spec.md` §4.1,
+//! §5.2): each call opens a TLS connection pinned to the stored certificate fingerprint,
+//! authenticates with the host token (or pairs once with a code), runs one typed control call and
+//! closes. The persistent connection belongs to phase 8.
+
+use crate::control::client::{Connected, ControlClient};
+use crate::control::protocol::{ControlError, Hello};
+use crate::ipc::protocol::{from_value, to_wire};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::time::Duration;
+
+/// The control port used when an address has none.
+pub const DEFAULT_PORT: u16 = 8443;
+/// Short calls (status, info, devices, logs).
+pub const SHORT: Duration = Duration::from_secs(10);
+/// Long calls (agent install/update).
+pub const LONG: Duration = Duration::from_secs(600);
+
+/// The host's `host.info` answer (the control reply shape).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostInfo {
+    pub version: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub device_id: String,
+    pub vault: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub agents: Vec<HostAgent>,
+    #[serde(default)]
+    pub gateway: GatewayStatus,
+    #[serde(default)]
+    pub paired_devices: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostAgent {
+    pub backend: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub supported: Option<bool>,
+    #[serde(default)]
+    pub version_issue: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayStatus {
+    #[serde(default)]
+    pub state: String,
+}
+
+/// Parse `host:port` (a bare host gets the default control port).
+pub fn parse_addr(address: &str) -> Result<SocketAddr, String> {
+    let trimmed = address
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    if trimmed.is_empty() {
+        return Err("the host address is empty".into());
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let with_port = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        trimmed.to_string()
+    } else if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{DEFAULT_PORT}")
+        }
+    } else {
+        format!("{trimmed}:{DEFAULT_PORT}")
+    };
+    with_port
+        .to_socket_addrs()
+        .map_err(|_| "the host address could not be resolved".to_string())?
+        .next()
+        .ok_or_else(|| "the host address could not be resolved".to_string())
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "the control client runtime did not start".to_string())
+}
+
+fn error_text(error: ControlError) -> String {
+    error.message
+}
+
+/// Run one call on an authenticated connection.
+#[allow(clippy::too_many_arguments)]
+pub fn call<T, A>(
+    address: &str,
+    pin: &str,
+    token: &str,
+    device_id: &str,
+    device_name: &str,
+    timeout: Duration,
+    cmd: &str,
+    args: Option<&A>,
+) -> Result<T, String>
+where
+    T: DeserializeOwned,
+    A: Serialize,
+{
+    let addr = parse_addr(address)?;
+    let rt = runtime()?;
+    rt.block_on(async move {
+        let hello = Hello {
+            v: crate::control::PROTOCOL_VERSION,
+            device_id: device_id.to_string(),
+            device_name: device_name.to_string(),
+            token: Some(token.to_string()),
+            pair_code: None,
+        };
+        let connected = ControlClient::connect(addr, pin, "writer-host", hello, timeout)
+            .await
+            .map_err(error_text)?;
+        let Connected::Welcome { mut client, .. } = connected else {
+            return Err("the host did not accept the device token".to_string());
+        };
+        let reply = match args {
+            Some(args) => {
+                let value = to_wire(args)
+                    .map_err(|e| format!("the request could not be encoded: {}", e.message))?;
+                client.call(cmd, value).await.map_err(error_text)?
+            }
+            None => client.call_empty(cmd).await.map_err(error_text)?,
+        };
+        from_value(reply).map_err(|_| "the host's answer could not be read".to_string())
+    })
+}
+
+/// The result of pairing with a one-time code.
+pub struct Paired {
+    pub token: String,
+    pub host_device_id: String,
+    pub host_id: String,
+    pub host_version: String,
+}
+
+/// Send `Hello { pair_code }`, receive `PairIssued`, then call `host.info` on the same (now
+/// authenticated) connection.
+pub fn pair(
+    address: &str,
+    pin: &str,
+    device_id: &str,
+    device_name: &str,
+    code: &str,
+    timeout: Duration,
+) -> Result<Paired, String> {
+    let addr = parse_addr(address)?;
+    let rt = runtime()?;
+    rt.block_on(async move {
+        let hello = Hello {
+            v: crate::control::PROTOCOL_VERSION,
+            device_id: device_id.to_string(),
+            device_name: device_name.to_string(),
+            token: None,
+            pair_code: Some(code.to_string()),
+        };
+        let connected = ControlClient::connect(addr, pin, "writer-host", hello, timeout)
+            .await
+            .map_err(error_text)?;
+        let Connected::PairIssued { mut client, issued } = connected else {
+            return Err("the host did not answer the pairing code".to_string());
+        };
+        let info_value = client.call_empty("host.info").await.map_err(error_text)?;
+        let info: HostInfo = from_value(info_value)
+            .map_err(|_| "the host's answer could not be read".to_string())?;
+        let token = issued.token;
+        Ok(Paired {
+            token,
+            host_device_id: issued.device_id,
+            host_id: info.host_id.clone(),
+            host_version: info.version,
+        })
+    })
+}

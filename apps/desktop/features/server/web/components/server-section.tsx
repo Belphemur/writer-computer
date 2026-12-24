@@ -1,0 +1,255 @@
+// Settings > Server (SPECs/server-mode-spec.md §5.2): one row per configured host (name, address,
+// status Connected/Offline/Not paired, version) and "Set up server". Row actions: Show logs, Stop
+// server, Remove host (volumes kept unless "Delete volumes" is ticked).
+import { useEffect, useState } from "react";
+import { confirmAction } from "@/lib/tauri";
+import { describeError } from "@/lib/logger";
+import * as ipc from "../ipc";
+
+const CARD =
+  "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
+const ROW = "flex items-center justify-between gap-4 px-4 py-3 text-[13px]";
+const MUTED = "text-[var(--text-muted)]";
+const BUTTON =
+  "rounded-lg border border-[var(--border-color)] px-3 py-1 text-[13px] text-[var(--text-primary)] disabled:opacity-50";
+const LINK = "text-[13px] text-[var(--text-muted)] underline hover:text-[var(--text-primary)]";
+
+const STATUS_LABEL: Record<string, string> = {
+  connected: "Connected",
+  offline: "Offline",
+  "not-paired": "Not paired",
+};
+
+const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");
+
+export function ServerSection() {
+  const [hosts, setHosts] = useState<ipc.HostRecord[] | null>(null);
+  const [checks, setChecks] = useState<Record<string, ipc.HostCheck>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [logsFor, setLogsFor] = useState<string | null>(null);
+  const [logs, setLogs] = useState<ipc.HostLogLine[]>([]);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const listed = await ipc.hostsList();
+      setHosts(listed);
+      setError(null);
+      for (const h of listed) {
+        void ipc
+          .testConnection(h.id)
+          .then((c) => setChecks((prev) => ({ ...prev, [h.id]: c })))
+          .catch((e) =>
+            setChecks((prev) => ({
+              ...prev,
+              [h.id]: {
+                status: "offline",
+                version: null,
+                hostName: null,
+                vault: null,
+                error: message(e),
+              },
+            })),
+          );
+      }
+    } catch (e) {
+      setError(message(e));
+      setHosts([]);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const showLogs = async (host: ipc.HostRecord) => {
+    if (logsFor === host.id) {
+      setLogsFor(null);
+      return;
+    }
+    setLogsFor(host.id);
+    setLogs([]);
+    setLogsError(null);
+    try {
+      setLogs(await ipc.logsTail(host.id, "serve", 100));
+    } catch (e) {
+      setLogsError(message(e));
+    }
+  };
+
+  const stop = async (host: ipc.HostRecord) => {
+    if (busy) return;
+    setBusy(`stop:${host.id}`);
+    try {
+      await ipc.stopHost(host.id);
+      await load();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const remove = async (host: ipc.HostRecord, deleteVolumes: boolean) => {
+    if (busy) return;
+    const yes = await confirmAction(
+      deleteVolumes
+        ? `Remove ${host.name} and its volumes?`
+        : `Remove ${host.name}? Its volumes are kept.`,
+      "Remove host",
+      `remove-server-host:${host.id}`,
+    );
+    if (yes !== true) return;
+    setBusy(`remove:${host.id}`);
+    try {
+      await ipc.removeHost(host.id, deleteVolumes);
+      await load();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="space-y-4" data-server-settings>
+      {error && (
+        <p role="alert" className="px-1 text-[13px]">
+          {error}
+        </p>
+      )}
+      {hosts === null ? (
+        <p className={`px-1 ${MUTED}`}>Loading…</p>
+      ) : hosts.length === 0 ? (
+        <p className={`px-1 ${MUTED}`}>No server configured.</p>
+      ) : (
+        <div className={CARD}>
+          {hosts.map((h, i) => {
+            const check = checks[h.id];
+            const status = check ? (STATUS_LABEL[check.status] ?? "Offline") : "Checking…";
+            const version = check?.version ?? h.version;
+            return (
+              <div key={h.id} data-server-row={h.id}>
+                <div className={`${ROW} ${i === 0 ? "" : "border-t border-[var(--line-subtler)]"}`}>
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--text-primary)]">{h.name}</div>
+                    <div className={MUTED}>{h.address}</div>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className={MUTED} data-server-status={h.id}>
+                      {status}
+                    </span>
+                    {version && <span className={MUTED}>v{version}</span>}
+                    <button
+                      type="button"
+                      className={LINK}
+                      data-server-logs={h.id}
+                      onClick={() => void showLogs(h)}
+                    >
+                      {logsFor === h.id ? "Hide logs" : "Show logs"}
+                    </button>
+                    <button
+                      type="button"
+                      className={LINK}
+                      disabled={busy !== null}
+                      data-server-stop={h.id}
+                      onClick={() => void stop(h)}
+                    >
+                      Stop
+                    </button>
+                    <RemoveHost
+                      host={h}
+                      busy={busy !== null}
+                      onRemove={(deleteVolumes) => void remove(h, deleteVolumes)}
+                    />
+                  </div>
+                </div>
+                {logsFor === h.id && (
+                  <div
+                    className="border-t border-[var(--line-subtler)] px-4 py-2"
+                    data-server-log-panel={h.id}
+                  >
+                    {logsError ? (
+                      <p role="alert" className="text-[13px]">
+                        {logsError}
+                      </p>
+                    ) : logs.length === 0 ? (
+                      <p className={MUTED}>No log lines.</p>
+                    ) : (
+                      <ul className="max-h-48 space-y-1 overflow-auto font-mono text-[11px] text-[var(--text-muted)]">
+                        {logs.map((l, n) => (
+                          <li key={n}>
+                            {l.ts} {l.level} {l.target}: {l.message}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <div className="flex items-center justify-end px-1">
+        <button type="button" className={BUTTON} data-server-setup>
+          Set up server
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RemoveHost({
+  host,
+  busy,
+  onRemove,
+}: {
+  host: ipc.HostRecord;
+  busy: boolean;
+  onRemove: (deleteVolumes: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [deleteVolumes, setDeleteVolumes] = useState(false);
+  if (!open) {
+    return (
+      <button
+        type="button"
+        className={LINK}
+        disabled={busy}
+        data-server-remove-menu={host.id}
+        onClick={() => setOpen(true)}
+      >
+        Remove
+      </button>
+    );
+  }
+  return (
+    <span className="flex items-center gap-2" data-server-remove-panel={host.id}>
+      <label className="flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
+        <input
+          type="checkbox"
+          checked={deleteVolumes}
+          onChange={(e) => setDeleteVolumes(e.target.checked)}
+        />
+        Delete volumes
+      </label>
+      <button
+        type="button"
+        className={LINK}
+        disabled={busy}
+        data-server-remove={host.id}
+        onClick={() => {
+          setOpen(false);
+          onRemove(deleteVolumes);
+        }}
+      >
+        Remove
+      </button>
+      <button type="button" className={LINK} onClick={() => setOpen(false)}>
+        Cancel
+      </button>
+    </span>
+  );
+}

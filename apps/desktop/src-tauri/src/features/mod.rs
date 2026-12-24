@@ -212,6 +212,8 @@ pub(crate) mod opencode;
 pub(crate) mod pdf;
 #[path = "../../../features/python/rust/mod.rs"]
 mod python;
+#[path = "../../../features/server/rust/mod.rs"]
+mod server;
 #[path = "../../../features/skills/rust/mod.rs"]
 mod skills;
 #[path = "../../../features/spellcheck/rust/mod.rs"]
@@ -495,6 +497,7 @@ static REGISTRY: &[&'static dyn Feature] = &[
     &opencode::Opencode,
     &pdf::Pdf,
     &python::Python,
+    &server::Server,
     &skills::Skills,
     &spellcheck::Spellcheck,
     &tasks::Tasks,
@@ -536,6 +539,7 @@ pub fn tauri_registry<R: Runtime>() -> Vec<&'static dyn TauriFeature<R>> {
         &icons::Icons,
         &lint::Lint,
         &opencode::Opencode,
+        &server::Server,
         &skills::Skills,
         &spellcheck::Spellcheck,
         &tasks::Tasks,
@@ -1825,6 +1829,7 @@ mod tests {
                 "opencode",
                 "pdf",
                 "python",
+                "server",
                 "skills",
                 "spellcheck",
                 "tasks"
@@ -1882,8 +1887,8 @@ mod tests {
         let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
             plan(registry(), &reloaded, HostKind::Desktop).len(),
-            18,
-            "the agent, bases, charts, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, skills, spellcheck and tasks still start"
+            19,
+            "the agent, bases, charts, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, server, skills, spellcheck and tasks still start"
         );
         // an unrelated write keeps the line instead of tripping over it
         s.set_global(

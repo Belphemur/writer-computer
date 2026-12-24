@@ -731,6 +731,15 @@
       "scope": "global"
     },
     {
+      "key": "features.server.enabled",
+      "label": "Server",
+      "description": "Turns the Server feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": true,
+      "scope": "global"
+    },
+    {
       "key": "features.tables.enabled",
       "label": "Tables",
       "description": "Turns the Tables feature on or off.",

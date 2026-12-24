@@ -1,0 +1,55 @@
+{
+  "id": "server",
+  "name": "Server",
+  "version": "1.0.0",
+  "description": "Run Writer on your own machine as a server: the host list, the Docker setup wizard, agent install and login forwarding, and the control connection to paired hosts.",
+  "enabledByDefault": true,
+  "activation": ["onStartup"],
+  "memory": {
+    "level": "low",
+    "note": "Settings > Server shows the host list in servers.json; each setup or status action opens one control connection on demand and closes it. No background work while the page is closed."
+  },
+  "rust": {
+    "commands": [
+      "server_hosts_list",
+      "server_host_add",
+      "server_host_update",
+      "server_host_remove",
+      "server_test_connection",
+      "server_info",
+      "server_pair",
+      "server_logs_tail",
+      "server_container_logs",
+      "server_devices_list",
+      "server_devices_revoke",
+      "server_agents_install",
+      "server_credentials_status",
+      "server_credentials_put",
+      "server_forward_login",
+      "server_docker_info",
+      "server_start_and_pair",
+      "server_stop_host",
+      "server_remove_host"
+    ],
+    "events": []
+  },
+  "contributes": {
+    "secrets": [
+      {
+        "key": "features.server.host-tokens",
+        "label": "Server host tokens",
+        "description": "Per-host device tokens and pinned certificate fingerprints for the paired servers."
+      },
+      {
+        "key": "features.server.claude-token",
+        "label": "Claude Code token",
+        "description": "Writer's forwarded copy of the Claude Code login sent to your server."
+      },
+      {
+        "key": "features.server.opencode-auth",
+        "label": "OpenCode login",
+        "description": "Writer's forwarded copy of the OpenCode auth export sent to your server."
+      }
+    ]
+  }
+}
