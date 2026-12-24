@@ -1913,29 +1913,27 @@ fn closing_a_chat_does_not_wait_for_a_turn_that_never_finishes() {
     });
 }
 
-/// A Stop during one message's hook and a new message before it returns: the announced turn is
-/// handed to the new message's turn, which finishes it once, when it ends.
+/// A Stop during one message's hook and a new message before it returns: the new one waits for the
+/// hook, then takes over the announced turn, which finishes once, when it ends.
 #[test]
 fn a_stop_then_a_new_message_during_a_hook_leaves_the_finish_to_the_new_turn() {
     let w = Window::new(2.0);
     let (a, fa) = w.idle_chat(1);
-    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
     let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
     let sender = Arc::clone(&a);
     let sending = std::thread::spawn(move || sender.send(Outgoing::text("A")));
     entered.recv().unwrap();
     a.cancel();
     a.send(Outgoing::text("C")).unwrap();
-    wait_for("C was written", || sent(&fa) == ["C".to_string()]);
+    assert!(sent(&fa).is_empty(), "written during the hook");
     release.send(()).unwrap();
     sending.join().unwrap().unwrap();
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(started.load(Ordering::SeqCst), 1);
-    assert_eq!(finished.load(Ordering::SeqCst), 0, "C's turn is running");
+    wait_for("C was written", || sent(&fa) == ["C".to_string()]);
+    assert_eq!(*seen.lock(), vec![("started", 1)], "C's turn is running");
     fa.events(vec![finished_event(TurnFinishReason::Completed)]);
-    wait_for("C's turn finished once", || {
-        finished.load(Ordering::SeqCst) == 1
-    });
+    wait_for("C's turn finished", || seen.lock().len() >= 2);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
     assert_eq!(sent(&fa), ["C".to_string()], "A was never written");
 }
 
@@ -2032,42 +2030,29 @@ fn a_stop_for_a_chat_without_a_session_finds_nothing_to_stop() {
     assert!(w.sessions.cancel("other", &a.chat_id).is_err());
 }
 
-/// Stop, then a new message whose spawn is still running when A's hook returns and then fails:
-/// the turn A announced is finished once, not left to git as running.
+/// Stop during the hook, then a new message whose start fails once A's hook returns: it is
+/// reported, and the turn A announced is finished once, not left to Git as running.
 #[test]
 fn a_stop_then_a_message_whose_spawn_fails_still_finishes_the_announced_turn() {
     let w = Window::new(2.0);
     let (a, fa) = w.chat(1);
-    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
     let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
     let sender = Arc::clone(&a);
-    let sending = std::thread::spawn(move || sender.send(Outgoing::text("A")));
+    let sending = std::thread::spawn(move || sender.send(message("A")));
     entered.recv().unwrap();
     a.cancel();
-    // C's start is held, then fails; A's hook returns while it is held
-    let (start_entered_tx, start_entered) = channel::<()>();
-    let (start_release, start_release_rx) = channel::<()>();
-    *fa.hold_start.lock() = Some((start_entered_tx, start_release_rx));
+    a.send(message("C")).unwrap();
     *fa.fail_start.lock() = Some(SpawnError::Failed {
         kind: AgentErrorKind::SpawnFailed,
         message: "no".into(),
         retryable: true,
     });
-    let sender = Arc::clone(&a);
-    let second = std::thread::spawn(move || sender.send(Outgoing::text("C")));
-    start_entered.recv().unwrap();
     release.send(()).unwrap();
-    sending.join().unwrap().unwrap();
-    start_release.send(()).unwrap();
-    let _ = second.join().unwrap();
-    wait_for("a finish", || finished.load(Ordering::SeqCst) >= 1);
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(started.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        finished.load(Ordering::SeqCst),
-        1,
-        "A's turn is finished once"
-    );
+    assert_eq!(sending.join().unwrap().unwrap().dropped, ["A"]);
+    assert_eq!(undelivered(&a), ["C"]);
+    wait_for("the finish", || seen.lock().len() >= 2);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
 }
 
 /// A turn whose process died and whose respawn finds no room is finished once.
@@ -2084,35 +2069,6 @@ fn a_turn_whose_respawn_has_no_room_is_finished_once() {
     wait_for("the turn finished", || finished.load(Ordering::SeqCst) == 1);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(finished.load(Ordering::SeqCst), 1);
-}
-
-/// Stop, then a new message that is flushed and whose turn is over before A's hook returns: A
-/// emits no second finish (one start, one finish).
-#[test]
-fn a_stopped_message_whose_replacement_already_finished_adds_no_second_finish() {
-    let w = Window::new(2.0);
-    let (a, fa) = w.idle_chat(1);
-    let (started, finished) = count_turn_points(&w.sessions, &a.chat_id);
-    let (entered, release) = hold_turn_started(&w.sessions, &a.chat_id);
-    let sender = Arc::clone(&a);
-    let sending = std::thread::spawn(move || sender.send(Outgoing::text("A")));
-    entered.recv().unwrap();
-    a.cancel();
-    a.send(Outgoing::text("C")).unwrap();
-    wait_for("C was written", || sent(&fa) == ["C".to_string()]);
-    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
-    // C's turn is over before A's hook returns (its finish waits for that hook, bounded)
-    std::thread::sleep(Duration::from_millis(150));
-    release.send(()).unwrap();
-    sending.join().unwrap().unwrap();
-    wait_for("C finished", || finished.load(Ordering::SeqCst) >= 1);
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(started.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        finished.load(Ordering::SeqCst),
-        1,
-        "A adds no second finish"
-    );
 }
 
 /// A finish names the turn it ends (the chat's turn sequence the start announced).
@@ -2226,14 +2182,13 @@ fn a_send_refused_for_a_closed_chat_finishes_the_turn_it_announced_by_number() {
 fn a_stop_between_an_exit_and_its_respawn_voids_the_replay() {
     let w = Window::new(2.0);
     let (a, fa) = w.chat(1);
-    a.send(Outgoing::text("stopped")).unwrap();
+    a.send(message("stopped")).unwrap();
     wait_for("it was written", || sent(&fa) == ["stopped".to_string()]);
     // the process died before it took the message: the exit replays it
     let restart = a
         .settle_exit(fa.gen.load(Ordering::SeqCst), killed(false))
         .unwrap();
-    assert_eq!(restart.replay.len(), 1);
-    a.cancel();
+    assert_eq!(a.cancel().dropped, ["stopped"]);
     run_respawn(&a, restart);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(sent(&fa).len(), 1, "the stopped message went out again");
@@ -2286,7 +2241,7 @@ fn killed(session_unknown: bool) -> Ended {
 }
 
 fn run_respawn(session: &Arc<Session>, r: super::runner::Respawn) {
-    session.respawn(r.replay, r.replaced_from, r.user_reload, r.stops_at_exit);
+    session.respawn(r.replaced_from, r.user_reload);
 }
 
 // ---- what the backend took and what it dropped (`HandOff`), and the turn numbers -------------
@@ -2414,10 +2369,202 @@ fn a_replayed_turn_keeps_its_announced_number() {
     assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
 }
 
-/// A message written while another's hook runs starts under the announced number and finishes
-/// it; the announcing message then takes a number of its own.
+// ---- a process that dies, a start that fails, a second message during the hook ---------------
+
+/// Ends the process of `s` and runs the restart its exit asks for, on this thread.
+fn die(s: &Arc<Session>, fake: &Fake) {
+    if let Some(r) = s.settle_exit(fake.gen.load(Ordering::SeqCst), killed(false)) {
+        run_respawn(s, r);
+    }
+}
+
+/// A Git-like `agent.turn-baseline` and its turn hooks: it vouches for `before` only while the
+/// asked turn is the one whose start it saw and whose finish it has not. Answers with the turn
+/// numbers it was asked for.
+fn git_like_baseline(w: &Window, before: &'static [u8]) -> Arc<Mutex<Vec<u64>>> {
+    use super::api;
+    let recorded: Arc<Mutex<Option<u64>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let start = Arc::clone(&recorded);
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "git-started", move |t| {
+            *start.lock() = Some(t.turn);
+        });
+    let finish = Arc::clone(&recorded);
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_FINISHED, "git-finished", move |t| {
+            let mut r = finish.lock();
+            if r.is_some_and(|n| n <= t.turn) {
+                *r = None;
+            }
+        });
+    let log = Arc::clone(&asked);
+    w.sessions
+        .points()
+        .provide_raw(&api::TURN_BASELINE, "git-baseline", move |q| {
+            log.lock().push(super::runner::turn_in_session(q.turn));
+            (*recorded.lock() == Some(q.turn)).then(|| {
+                q.paths
+                    .iter()
+                    .map(|_| Some(api::Baseline::Bytes(before.to_vec())))
+                    .collect()
+            })
+        });
+    asked
+}
+
+/// A crash in a turn the process had taken leaves nothing to replay: that turn is over there, so
+/// the queued message takes a number of its own. Under the dead turn's number Git would still
+/// vouch for the text from before the user's edit, and Undo would erase the edit.
 #[test]
-fn a_message_written_during_a_hook_takes_the_announced_number() {
+fn a_message_after_a_crash_mid_turn_never_runs_under_the_dead_turns_number() {
+    let w = Window::new(2.0);
+    let asked = git_like_baseline(&w, b"before\n");
+    let (a, fa) = w.idle_chat(1);
+    let note = w.root.join("n.md");
+    std::fs::write(&note, "before\n").unwrap();
+    a.send(message("one")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    fa.events(vec![started()]);
+    wait_for("init", || {
+        has(&a.snapshot(0).1, |e| {
+            matches!(e, AgentEvent::SessionStarted { .. })
+        })
+    });
+    // the user edits the note in Writer during the turn
+    std::fs::write(&note, "the user's edit\n").unwrap();
+    a.own_paths_written(std::slice::from_ref(&note));
+    a.send(message("two")).unwrap();
+    die(&a, &fa);
+    wait_for("the queued message is written", || sent(&fa).len() == 2);
+    fa.events(vec![
+        AgentEvent::ToolCallStarted {
+            tool_call_id: "sh".into(),
+            tool: "Bash".into(),
+            parent_tool_call_id: None,
+            message_id: "m2".into(),
+            foreign: false,
+        },
+        AgentEvent::ToolCallInput {
+            tool_call_id: "sh".into(),
+            input: json!({"command": "make"}),
+            writer_command: None,
+        },
+    ]);
+    wait_for("the command", || {
+        has(&a.snapshot(0).1, |e| {
+            matches!(e, AgentEvent::ToolCallInput { .. })
+        })
+    });
+    std::fs::write(&note, "the user's edit\nand the command's\n").unwrap();
+    a.vault_paths_changed(std::slice::from_ref(&note), Instant::now());
+    assert_eq!(*asked.lock(), [2], "asked for the dead turn");
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("the card", || {
+        has(&a.snapshot(0).1, |e| {
+            matches!(e, AgentEvent::TurnChanges(_))
+        })
+    });
+    let turn_id = a
+        .snapshot(0)
+        .1
+        .iter()
+        .find_map(|e| match &e.event {
+            AgentEvent::TurnChanges(s) => Some(s.turn_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let _ = w
+        .sessions
+        .changes()
+        .revert(&a.chat_id, &turn_id, &w.root, &["n.md".into()]);
+    // (the turn's end stamps the note: the body is what Undo must leave)
+    let now = std::fs::read_to_string(&note).unwrap();
+    assert!(
+        now.ends_with("the user's edit\nand the command's\n"),
+        "Undo erased the user's edit: {now:?}"
+    );
+}
+
+/// A process that keeps exiting before it takes the message: the message is reported as not
+/// sent, and its secret notes go back to the chat.
+#[test]
+fn a_process_that_keeps_exiting_reports_the_message_it_was_replaying() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+    let mut out = message("m");
+    out.notes = vec!["The user granted TOKEN.".into()];
+    a.send(out).unwrap();
+    for _ in 0..3 {
+        die(&a, &fa);
+    }
+    assert_eq!(sent(&fa).len(), 3, "written and replayed twice");
+    assert_eq!(undelivered(&a), ["m"]);
+    assert_eq!(a.claim_secret_notes(), ["The user granted TOKEN."]);
+    wait_for("the finish", || seen.lock().len() >= 2);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
+}
+
+/// A close between an exit and its restart drops the replay in its own answer.
+#[test]
+fn a_close_between_an_exit_and_its_respawn_answers_the_replay() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    a.send(message("m")).unwrap();
+    let restart = a
+        .settle_exit(fa.gen.load(Ordering::SeqCst), killed(false))
+        .unwrap();
+    assert_eq!(a.close().dropped, ["m"]);
+    run_respawn(&a, restart);
+    assert_eq!(sent(&fa).len(), 1);
+}
+
+/// A message sent between a resume that found nothing and the new session's start goes behind
+/// the replay, which waits for the history it must carry.
+#[test]
+fn a_message_sent_before_the_history_is_replayed_waits_behind_the_replay() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    a.rebind("55555555-5555-4555-8555-555555555555".into());
+    a.send(message("first")).unwrap();
+    let restart = a
+        .settle_exit(fa.gen.load(Ordering::SeqCst), killed(true))
+        .unwrap();
+    a.send(message("second")).unwrap();
+    assert_eq!(sent(&fa), ["first"], "written before the history");
+    run_respawn(&a, restart);
+    wait_for("the replay", || sent(&fa) == ["first", "first"]);
+}
+
+/// The process is replaced after the message was written and the replacement cannot start: the
+/// message is reported and its turn finished, once.
+#[test]
+fn a_start_that_fails_after_the_message_was_written_finishes_its_turn() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let seen = record_turn_numbers(&w.sessions, &a.chat_id);
+    let mut out = message("m");
+    out.notes = vec!["The user granted TOKEN.".into()];
+    a.send(out).unwrap();
+    fa.say(Message::StartFailed {
+        kind: AgentErrorKind::SpawnFailed,
+        message: "no".into(),
+        retryable: true,
+    });
+    wait_for("told", || undelivered(&a) == ["m"]);
+    wait_for("the finish", || seen.lock().len() >= 2);
+    assert_eq!(a.claim_secret_notes(), ["The user granted TOKEN."]);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
+}
+
+/// A second message while the first one's `turn-started` hook runs only joins the queue: the
+/// agent gets nothing while the hook's contributors still read the vault, and gets the two in the
+/// order they were sent.
+#[test]
+fn a_message_sent_during_the_hook_waits_behind_the_one_that_announced() {
     let w = Window::new(2.0);
     let (a, fa) = w.idle_chat(1);
     let seen = record_turn_numbers(&w.sessions, &a.chat_id);
@@ -2425,16 +2572,14 @@ fn a_message_written_during_a_hook_takes_the_announced_number() {
     let sender = Arc::clone(&a);
     let sending = std::thread::spawn(move || sender.send(message("A")));
     entered.recv().unwrap();
-    a.send(message("B")).unwrap();
-    wait_for("B was written", || sent(&fa) == ["B".to_string()]);
+    assert!(a.send(message("B")).unwrap().dropped.is_empty());
+    assert!(sent(&fa).is_empty(), "written during the hook");
     release.send(()).unwrap();
     sending.join().unwrap().unwrap();
+    wait_for("A was written", || sent(&fa) == ["A"]);
     fa.events(vec![finished_event(TurnFinishReason::Completed)]);
-    wait_for("A was written", || sent(&fa).len() == 2);
+    wait_for("then B", || sent(&fa) == ["A", "B"]);
     fa.events(vec![finished_event(TurnFinishReason::Completed)]);
-    wait_for("both turns finished", || seen.lock().len() >= 3);
-    assert_eq!(
-        *seen.lock(),
-        vec![("started", 1), ("finished", 1), ("finished", 2)]
-    );
+    wait_for("the finish", || seen.lock().len() >= 2);
+    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
 }

@@ -1333,9 +1333,10 @@ impl Repo {
             Ok(())
         })?;
         let tree = editor.write().map_err(git)?;
-        // asked here, after every file was read: a budget the reading spent is not a signer that
-        // failed, and what was read after a cutoff is not committed
-        if signer.as_ref().is_some_and(Exec::spent)
+        // asked here, after every file was read: a budget the reading spent (or left too little
+        // of to sign in) is not a signer that failed, and what was read after a cutoff is not
+        // committed
+        if signer.as_ref().is_some_and(Exec::too_short_to_sign)
             || self.exec.as_ref().is_some_and(Exec::past_cutoff)
         {
             return Err(Error::OutOfTime);

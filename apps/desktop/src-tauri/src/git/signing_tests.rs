@@ -424,6 +424,30 @@ fn nothing_is_committed_after_the_cutoff() {
     assert!(commit(&exec).unwrap().is_some());
 }
 
+/// Reading the files spent nearly the whole budget: what is left is less than a signer is given to
+/// answer in, so none is started to be cut and blamed for it.
+#[test]
+fn a_nearly_spent_budget_starts_no_signer() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    let before = d.head();
+    let (program, log) = recording_signer(&w.home, true, true);
+    sign_with(&d, &program);
+    let exec = Exec::new(Spawner::detached())
+        .with_env(w.env())
+        .with_deadline(Instant::now() + Duration::from_millis(500));
+    TEST_EXEC.with(|e| *e.borrow_mut() = Some(exec));
+    d.write("Plan.md", "2\n");
+    let made = commit_user(&d);
+    TEST_EXEC.with(|e| *e.borrow_mut() = None);
+    assert!(matches!(made, Err(Error::OutOfTime)), "{made:?}");
+    assert!(!log.exists(), "the signer was started");
+    assert_eq!(d.head(), before, "no commit");
+}
+
 #[test]
 fn a_signer_that_does_not_answer_is_killed_and_makes_no_commit() {
     need_git!();

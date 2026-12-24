@@ -582,9 +582,6 @@ pub fn commit_user_now<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<bo
     commit_user_with(app, label, git::ChatNotes::Commit, None)
 }
 
-/// The least of a budget worth starting a signed commit with.
-const MIN_SIGN_BUDGET: Duration = Duration::from_secs(2);
-
 /// How long the whole of `agent.turn-started` may take (the repository's lock, the save, the
 /// signer): the turn must not stall on a key prompt or a busy repository (it starts without a
 /// baseline instead). The agent's one budget for the hook.
@@ -667,12 +664,12 @@ fn commit_user_checked<R: Runtime>(
     // what is left of the budget is the signer's (when one runs): too little of it would cut a
     // signer that was never given the time to answer, and record a failure that did not happen
     let left = budget.map(|b| b.saturating_sub(waited.elapsed()));
-    if left.is_some_and(|l| l < MIN_SIGN_BUDGET) && git::signs_commits(&root) {
-        return Err(busy("the budget was spent waiting for the repository"));
-    }
     let Some(mut exec) = commit_exec(app, left) else {
         return Ok(false);
     };
+    if exec.too_short_to_sign() && git::signs_commits(&root) {
+        return Err(busy("the budget was spent waiting for the repository"));
+    }
     // the save before a turn: the turn's message goes out once this budget is spent
     // (`agent::api::TURN_STARTED_LIMIT`), so nothing read after it is committed as the user's
     if budget.is_some() && chats == git::ChatNotes::Hold {

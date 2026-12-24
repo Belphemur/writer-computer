@@ -1393,9 +1393,9 @@ impl AgentSessions {
         Ok(())
     }
 
-    /// Stop: whether a turn was there to stop (`Session::cancel`).
+    /// Stop: whether a turn was there to stop and what was dropped (`Session::cancel`).
     /// A chat with no session yet (its send is still before the start) has no turn to stop:
-    /// `Ok(false)`, as `close` answers; another window's chat stays an error.
+    /// the empty answer, as `close` gives; another window's chat stays an error.
     pub fn cancel(&self, label: &str, chat_id: &str) -> Result<HandOff, Rejected> {
         Ok(self
             .find(label, chat_id)?

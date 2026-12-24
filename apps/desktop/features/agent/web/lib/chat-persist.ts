@@ -139,6 +139,15 @@ export function markUndelivered(note: NoteState, messageId: string): NoteState {
   );
 }
 
+/** `note` (read from disk) with the delivery marks of `newer`, the same chat's note in memory:
+ *  an answer that arrived while the note was read is not in the file yet. */
+export function adoptDelivery(note: NoteState, newer: NoteState): NoteState {
+  return savedMessages(newer).reduce(
+    (n, m) => (m.id ? (m.unsent ? markUndelivered : markDelivered)(n, m.id) : n),
+    note,
+  );
+}
+
 /** Does the note hold `messageId` as not taken by the backend? */
 export function isUnsent(note: NoteState | undefined, messageId: string): boolean {
   return !!note && savedMessages(note).some((m) => m.id === messageId && m.unsent);

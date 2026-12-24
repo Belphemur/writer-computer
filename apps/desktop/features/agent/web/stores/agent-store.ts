@@ -66,6 +66,7 @@ import {
   recordEvents,
   recordSend,
   isUnsent,
+  adoptDelivery,
   markDelivered,
   markUndelivered,
   savedMessages,
@@ -731,16 +732,25 @@ type Closed = {
 };
 const closed = new Map<ChatId, Closed>();
 
-/** Drops a closed tab's note once nothing can change it any more and it is on disk. */
+/** The chat's tab once it holds the chat: a tab still loading its note (`opening`) holds a
+ *  placeholder, so what the chat's note learns meanwhile goes to its `closed` entry. */
+function loadedChat(chatId: ChatId): Chat | undefined {
+  const chat = useAgentStore.getState().chats[chatId];
+  return chat?.opening ? undefined : chat;
+}
+
+/** Drops a closed tab's note once nothing can change it any more and it is on disk. A tab being
+ *  reopened still needs it: its read takes it over (`loadOpeningChat`). */
 function forgetClosed(chatId: ChatId) {
+  const needed = () => useAgentStore.getState().chats[chatId]?.opening;
   const entry = closed.get(chatId);
-  if (!entry || entry.closing) return;
+  if (!entry || entry.closing || needed()) return;
   if ([...sending.values()].some((s) => s.chatId === chatId)) return;
   void persistence
     .saver()
     .flush(chatId)
     .finally(() => {
-      if (closed.get(chatId) === entry) closed.delete(chatId);
+      if (closed.get(chatId) === entry && !needed()) closed.delete(chatId);
     });
 }
 const OPEN_SOURCE = "agent-open";
@@ -949,8 +959,8 @@ function scheduleOpenChatsSave() {
 
 function scheduleSave(chatId: ChatId) {
   persistence.saver().schedule(chatId, () => {
-    const { chats, notes, chatModels } = useAgentStore.getState();
-    let chat: Chat | undefined = chats[chatId];
+    const { notes, chatModels } = useAgentStore.getState();
+    let chat: Chat | undefined = loadedChat(chatId);
     let note: NoteState | undefined = notes[chatId];
     let model: string | null | undefined = chatModels[chatId]?.model;
     if (!chat) {
@@ -1408,13 +1418,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
       sending.delete(messageId);
       // a send that failed or was stopped keeps its message in the note, still marked `unsent`
       if (get().chats[chatId]) scheduleSave(chatId);
-      else forgetClosed(chatId);
+      forgetClosed(chatId);
     }
   }
 
   /** Changes a chat's note, its tab open or just closed, and saves it. */
   function updateNote(chatId: ChatId, f: (note: NoteState) => NoteState) {
-    const open = get().notes[chatId];
+    const open = loadedChat(chatId) && get().notes[chatId];
     const entry = open ? undefined : closed.get(chatId);
     if (open) set((s) => ({ notes: { ...s.notes, [chatId]: f(s.notes[chatId]!) } }));
     else if (entry) entry.note = f(entry.note);
@@ -1426,7 +1436,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
    *  whichever command said so. An open chat hears it as the event a later drop would send. */
   function dropped(chatId: ChatId, ids: readonly MessageId[]) {
     if (ids.length === 0) return;
-    const chat = get().chats[chatId];
+    const chat = loadedChat(chatId);
     if (chat) {
       get().ingest(
         chatId,
@@ -1782,15 +1792,19 @@ export const useAgentStore = create<AgentState>((set, get) => {
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
       // the answers of a send in flight and of the close still have this note to write to
       const note = get().notes[chatId];
-      const entry: Closed | null = note
-        ? {
-            root: useWorkspaceStore.getState().root,
-            chat,
-            note,
-            model: get().chatModels[chatId]?.model,
-            closing: false,
-          }
-        : null;
+      // (a tab still loading holds a placeholder: the entry of the tab closed before it stands)
+      const kept = chat.opening ? closed.get(chatId) : undefined;
+      const entry: Closed | null =
+        kept ??
+        (note
+          ? {
+              root: useWorkspaceStore.getState().root,
+              chat,
+              note,
+              model: get().chatModels[chatId]?.model,
+              closing: false,
+            }
+          : null);
       if (entry) closed.set(chatId, entry);
       // (a chat that sent a message has a backend session even when no event ever came back)
       // (a chat still loading has no turns, yet its send may have started a session)
@@ -1854,6 +1868,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         view: "chat",
         focusComposerTick: s.focusComposerTick + 1,
       }));
+      forgetClosed(chatId);
       markOpen(chatId, "store");
     },
     cycleChat: (delta) => {
@@ -2226,8 +2241,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
         let queued = s.queued;
         for (const e of events) {
           if (e.type !== "message-received" && e.type !== "steer-undelivered") continue;
-          const flight = sending.get(e.messageId);
-          if (flight && e.type === "steer-undelivered") flight.dropped = true;
           if (!line(e.messageId)) continue;
           written = omitKey(written, e.messageId);
           received = received || e.type === "message-received";
@@ -2266,7 +2279,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
             : s.chatModels,
         };
       });
-      // Side effects after set(): recover a lost CLI session, save, send the queued message.
+      // Side effects after set(): tell the send in flight, recover a lost CLI session, save, send
+      // the queued message.
+      for (const e of events) {
+        const flight = e.type === "steer-undelivered" ? sending.get(e.messageId) : undefined;
+        if (flight) flight.dropped = true;
+      }
       if (get().resuming[chatId]) {
         if (eventErrorTexts(events).some(isSessionMissing)) {
           void recoverMissingSession(chatId);
@@ -2600,7 +2618,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
         `open ${id}: note read, ${Math.round(performance.now() - began)}ms after the click`,
       );
       markOpen(chatId, "read");
-      const doc = parseChatNote(markdown);
+      let doc = parseChatNote(markdown);
+      // closed and reopened while a send or a close is in flight: what they answered is newer
+      // than the file (nothing is awaited from here to the `set`)
+      const entry = closed.get(chatId);
+      if (entry && entry.root === useWorkspaceStore.getState().root) {
+        doc = { ...doc, messages: adoptDelivery(noteStateFromDoc(doc), entry.note).messages };
+      }
       const chat = chatFromNote(doc, summary);
       markOpen(chatId, "parse", chat.turns.length);
       const savedChoice = savedModelChoice(doc.meta, chat.backendId);

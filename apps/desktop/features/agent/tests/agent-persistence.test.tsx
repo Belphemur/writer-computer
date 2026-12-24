@@ -443,6 +443,17 @@ describe("chat saver", () => {
 // ---------------------------------------------------------------------------------------------
 const settle = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
+/** A note read the test answers itself. */
+function deferredLoad() {
+  let resolve!: (v: Awaited<ReturnType<ChatHistoryClient["load"]>>) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<Awaited<ReturnType<ChatHistoryClient["load"]>>>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { load: vi.fn(() => promise), resolve, reject };
+}
+
 function fakeHistory(over: Partial<ChatHistoryClient> = {}) {
   const saves: { chatId: string; markdown: string; titleHint?: string }[] = [];
   const client: ChatHistoryClient = {
@@ -1033,15 +1044,6 @@ describe("openSavedChat", () => {
   });
 
   /** A `load` the test settles itself: the wait the user sees. */
-  function deferredLoad() {
-    let resolve!: (v: Awaited<ReturnType<ChatHistoryClient["load"]>>) => void;
-    let reject!: (e: unknown) => void;
-    const promise = new Promise<Awaited<ReturnType<ChatHistoryClient["load"]>>>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { load: vi.fn(() => promise), resolve, reject };
-  }
 
   it("shows the tab, its title and a loading state at once, before the note is read", async () => {
     const d = deferredLoad();
@@ -1092,7 +1094,7 @@ describe("openSavedChat", () => {
       return { chatId: "x", sessionId: "s" };
     });
     vi.spyOn(mock, "send").mockResolvedValue(handOff());
-    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    const close = vi.spyOn(mock, "close").mockResolvedValue(handOff());
     configureAgentRuntimeForTests(mock);
     get().openPane();
     const sending = get().sendMessage("hello");
@@ -1601,8 +1603,11 @@ describe("the not-sent mark follows what the backend says", () => {
   type Held = { id: string; answer: (reply: HandOff) => void };
 
   /** A chat whose next send stays in flight until the test answers it. */
-  async function inFlight(over: Partial<AgentClient> = {}) {
-    const { client, saves } = fakeHistory();
+  async function inFlight(
+    over: Partial<AgentClient> = {},
+    history: Parameters<typeof fakeHistory>[0] = {},
+  ) {
+    const { client, saves } = fakeHistory(history);
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     const mock = createMockAgentClient({ goldens: g });
     const held: Held[] = [];
@@ -1651,6 +1656,41 @@ describe("the not-sent mark follows what the backend says", () => {
     get().closeChat(get().activeChatId!);
     await settle(10);
     expect(marks(saves)).toEqual([["in flight", true]]);
+    send.answer(handOff());
+    await sent;
+    await vi.waitFor(() => expect(marks(saves)).toEqual([["in flight", false]]));
+  });
+
+  /** Closes the tab of the send in flight and reopens it, the note's read held. */
+  async function reopened() {
+    const load = deferredLoad();
+    const held = await inFlight({}, { load: load.load });
+    const id = get().activeChatId!;
+    get().closeChat(id);
+    await vi.waitFor(() => expect(held.saves).not.toHaveLength(0));
+    const markdown = held.saves.at(-1)!.markdown;
+    const opening = get().openSavedChat(id);
+    const read = async () => {
+      load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown });
+      await opening;
+    };
+    return { ...held, id, read };
+  }
+
+  it("a chat reopened while its send is in flight keeps the cleared mark", async () => {
+    const { send, sent, saves, read } = await reopened();
+    // the answer comes while the reopened tab is still loading
+    send.answer(handOff());
+    await sent;
+    await read();
+    expect(chat().turns[0]!.user?.unsent).toBeFalsy();
+    await flushAgentChats();
+    expect(marks(saves)).toEqual([["in flight", false]]);
+  });
+
+  it("closing the reopened tab while it loads keeps what the answer still has to say", async () => {
+    const { send, sent, saves, id } = await reopened();
+    get().closeChat(id);
     send.answer(handOff());
     await sent;
     await vi.waitFor(() => expect(marks(saves)).toEqual([["in flight", false]]));
