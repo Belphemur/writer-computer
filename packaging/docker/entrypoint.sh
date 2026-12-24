@@ -1,0 +1,50 @@
+#!/bin/sh
+# The only root step of the writer-server image (SPECs/server-mode-spec.md §5.1):
+#  1. fix the /data ownership and modes the uid split needs;
+#  2. exec `writer serve` as writer-host (uid 1001, primary group writer-agent gid 1000) with
+#     ONLY CAP_SETUID and CAP_SETGID in the permitted/effective/inheritable/ambient/bounding
+#     sets, so the host can setuid/setgid its agent children (uid/gid 1000) and nothing else.
+# Every child clears its own capability sets before exec (the host spawn identity seam).
+set -eu
+
+install -d -o root -g root -m 0755 /data
+# Host private state (0700 writer-host) and the vault shared with writer-agent (0770).
+install -d -o writer-host -g writer-agent -m 0700 /data/writer
+install -d -o writer-host -g writer-agent -m 0770 /data/vault
+chown -R writer-host:writer-agent /data/writer /data/vault
+chmod 0700 /data/writer
+chmod 0770 /data/vault
+
+# Agent-readable artifacts, outside the 0700 data dir. /data/agents itself is traversable by both
+# identities; the agent-owned dirs are 0700 writer-agent, bin is 0775 group writer-agent, and
+# skills is owned writer-host:writer-agent 0755 (files 0644).
+install -d -o writer-host -g writer-agent -m 0755 /data/agents
+for dir in claude opencode tmp home; do
+  install -d -o writer-agent -g writer-agent -m 0700 "/data/agents/$dir"
+  chown -R writer-agent:writer-agent "/data/agents/$dir"
+  chmod 0700 "/data/agents/$dir"
+done
+install -d -o writer-agent -g writer-agent -m 0775 /data/agents/bin
+chown -R writer-agent:writer-agent /data/agents/bin
+chmod 0775 /data/agents/bin
+install -d -o writer-host -g writer-agent -m 0755 /data/agents/skills
+chown -R writer-host:writer-agent /data/agents/skills
+find /data/agents/skills -type d -exec chmod 0755 {} +
+find /data/agents/skills -type f -exec chmod 0644 {} +
+ln -sfn /usr/local/bin/writer /data/agents/bin/writer
+chown -h writer-agent:writer-agent /data/agents/bin/writer
+
+# Host HOME and XDG dirs stay under /data (never /home).
+export HOME=/data/writer
+export XDG_DATA_HOME=/data/writer/.local/share
+
+# setpriv: bounding set cut to the two caps, inheritable+ambient raised to them, effective and
+# permitted end up as CAP_SETUID+CAP_SETGID because exec as uid 1001 (from root) keeps only the
+# inheritable/ambient pair. Equivalent to capsh --caps='cap_setuid,cap_setgid+ep' --keep=1
+# --user=writer-host --addamb=cap_setuid,cap_setgid.
+exec setpriv \
+  --reuid=1001 --regid=1000 --groups 1000 \
+  --bounding-set=-all,+setuid,+setgid \
+  --inh-caps=+setuid,+setgid \
+  --ambient-caps=+setuid,+setgid \
+  /usr/local/bin/writer serve --vault /data/vault --data-dir /data/writer --listen 0.0.0.0:8443
