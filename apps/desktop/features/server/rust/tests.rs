@@ -1093,6 +1093,115 @@ exit 0
     join.join().unwrap();
 }
 
+/// A `docker run` that fails before creating a container reports Docker's own stderr and never
+/// saves `docker logs`'s `No such container` daemon error as the diagnosis.
+#[test]
+fn docker_run_refusal_without_a_container_reports_dockers_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+if [ "$1" = "run" ]; then
+  echo 'docker: Error response from daemon: driver failed programming external connectivity on endpoint writer-server: Bind for 0.0.0.0:18447 failed: bind: address already in use' >&2
+  exit 125
+fi
+if [ "$1" = "logs" ]; then
+  echo 'Error response from daemon: No such container: writer-server' >&2
+  exit 1
+fi
+if [ "$1 $2" = "rm -f" ]; then exit 0; fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let _ = store::set_failed_logs(&data, None);
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("bind: address already in use"), "{err}");
+    assert!(!err.contains("No such container"), "{err}");
+    let stored = store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .expect("Docker's reason is stored for Show logs when no container log exists");
+    assert!(stored.contains("bind: address already in use"), "{stored}");
+    assert!(!stored.contains("No such container"), "{stored}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    let _ = store::set_failed_logs(&data, None);
+}
+
+/// A failed `docker logs` never wipes logs already stored for a failed start.
+#[test]
+fn a_failed_docker_logs_does_not_wipe_a_previously_stored_failed_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        r#"#!/bin/sh
+if [ "$1" = "logs" ]; then
+  echo 'Error response from daemon: No such container: writer-server' >&2
+  exit 1
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let data = tempfile::tempdir().unwrap();
+    store::set_failed_logs(
+        data.path(),
+        Some(store::FailedContainerLogs {
+            container: "writer-server".into(),
+            context: None,
+            text: "earlier diagnosis".into(),
+        }),
+    )
+    .unwrap();
+    assert!(!commands::cleanup_failed_start(
+        data.path(),
+        None,
+        "writer-server"
+    ));
+    assert_eq!(
+        store::failed_logs(data.path(), "writer-server", None).unwrap(),
+        Some("earlier diagnosis".into())
+    );
+    // an empty store stays empty on a failed `docker logs`
+    store::set_failed_logs(data.path(), None).unwrap();
+    assert!(!commands::cleanup_failed_start(
+        data.path(),
+        None,
+        "writer-server"
+    ));
+    assert_eq!(
+        store::failed_logs(data.path(), "writer-server", None).unwrap(),
+        None
+    );
+}
+
+/// `bounded_tail` keeps the end of Docker's message, trimmed, on a UTF-8 character boundary.
+#[test]
+fn bounded_tail_keeps_the_end_on_a_char_boundary() {
+    assert_eq!(commands::bounded_tail("  short  ", 1024), "short");
+    let text = format!("{}…tail", "a".repeat(20));
+    assert_eq!(commands::bounded_tail(&text, 7), "…tail");
+    assert_eq!(commands::bounded_tail(&text, 6), "tail");
+}
+
 fn fake_docker_in(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);

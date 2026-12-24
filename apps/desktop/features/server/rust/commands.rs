@@ -615,6 +615,19 @@ pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
     text
 }
 
+/// The last `cap` bytes of `text`, trimmed, starting on a UTF-8 character boundary.
+pub(crate) fn bounded_tail(text: &str, cap: usize) -> &str {
+    let text = text.trim();
+    if text.len() <= cap {
+        return text;
+    }
+    let mut cut = text.len() - cap;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text[cut..].trim_start()
+}
+
 #[tauri::command]
 pub async fn server_container_logs<R: Runtime>(
     container: String,
@@ -1365,22 +1378,29 @@ pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String)
 
 /// Capture a failed start's bounded logs (so "Show logs" still has the diagnosis) and remove the
 /// container: used for a `docker run` that failed or timed out after creating it and for every
-/// failure after the run. Best-effort; a cleanup failure is logged and never replaces the error.
-fn cleanup_failed_start(data: &Path, context: Option<&str>, container: &str) {
+/// failure after the run. Only a `docker logs` that succeeded against a container that exists is
+/// stored; a failed `docker logs` (for example `No such container` after `docker run` refused
+/// before creating one) never overwrites stored logs. Best-effort; a cleanup failure is logged
+/// and never replaces the error. Returns whether the container's own logs were captured.
+pub(crate) fn cleanup_failed_start(data: &Path, context: Option<&str>, container: &str) -> bool {
+    let mut captured = false;
     if let Ok(logs) = docker_run(
         context,
         &docker_logs_args(container, Some(200)),
         Duration::from_secs(10),
     ) {
-        let text = combined_log_text(logs.stdout, &logs.stderr);
-        let _ = store::set_failed_logs(
-            data,
-            Some(store::FailedContainerLogs {
-                container: container.to_string(),
-                context: context.map(str::to_string),
-                text,
-            }),
-        );
+        if logs.ok() {
+            let text = combined_log_text(logs.stdout, &logs.stderr);
+            let _ = store::set_failed_logs(
+                data,
+                Some(store::FailedContainerLogs {
+                    container: container.to_string(),
+                    context: context.map(str::to_string),
+                    text,
+                }),
+            );
+            captured = true;
+        }
     }
     match docker_run(
         context,
@@ -1397,6 +1417,7 @@ fn cleanup_failed_start(data: &Path, context: Option<&str>, container: &str) {
             log::warn!(target: "server", "cleaning up the failed server container failed: {ce}");
         }
     }
+    captured
 }
 
 #[tauri::command]
@@ -1488,12 +1509,30 @@ pub async fn server_start_and_pair<R: Runtime>(
             if output_is_name_conflict(&started) {
                 return Err(AppError::Refused(docker_name_conflict(&container)));
             }
-            if !existed_before {
-                cleanup_failed_start(&data, context.as_deref(), &container);
+            let reason = bounded_tail(&started.stderr, 2048);
+            let captured = if !existed_before {
+                cleanup_failed_start(&data, context.as_deref(), &container)
+            } else {
+                false
+            };
+            // When Docker refused before creating a container there are no container logs to show:
+            // store Docker's own reason (bounded) so "Show logs" tells the same truth as the error.
+            if !captured && !reason.is_empty() {
+                let _ = store::set_failed_logs(
+                    &data,
+                    Some(store::FailedContainerLogs {
+                        container: container.clone(),
+                        context: context.clone(),
+                        text: reason.to_string(),
+                    }),
+                );
             }
-            return Err(AppError::Refused(
-                "the server container could not start".into(),
-            ));
+            let message = if reason.is_empty() {
+                "the server container could not start".to_string()
+            } else {
+                format!("the server container could not start: {reason}")
+            };
+            return Err(AppError::Refused(message));
         }
         // The whole post-run sequence has one exit: any Err captures the container's bounded logs
         // (so "Show logs" still has the diagnosis after the container is gone) and removes it.
