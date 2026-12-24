@@ -143,7 +143,13 @@ pub(super) fn resolve_literals(mut segments: Vec<Segment>, whole: &str) -> Vec<S
                 known.retain(|k| !k.conditional);
             }
             Joint::Or => known.retain(|k| !k.conditional),
-            Joint::Edge | Joint::Pipe | Joint::Background => {}
+            // `&` backgrounds the whole and-or list before it, so none of its assignments is
+            // this shell's
+            Joint::Background => {
+                chained = false;
+                known.clear();
+            }
+            Joint::Edge | Joint::Pipe => {}
         }
         let after = if i + 1 < segments.len() {
             segments[i].next
@@ -336,6 +342,14 @@ mod tests {
             last("f='|\\\n|'; g=\"&\\\n&\"; h=a; ls $h"),
             words(&["ls", "a"])
         );
+    }
+
+    #[test]
+    fn a_backgrounded_list_leaves_nothing_known() {
+        for line in ["f=x; f=a && true & ls $f", "f=x; f=a || true & ls $f"] {
+            assert_eq!(last(line), words(&["ls", "$f"]), "{line:?}");
+        }
+        assert_eq!(last("f=a && true | cat; ls $f"), words(&["ls", "a"]));
     }
 
     #[test]

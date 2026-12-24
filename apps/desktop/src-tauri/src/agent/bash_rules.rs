@@ -83,6 +83,14 @@ pub(super) fn join_continued_lines(text: &str) -> String {
     text.replace("\\\n", "")
 }
 
+/// Is a name found in `text` as written or with its continuations joined? The one way to search
+/// raw shell text for a name, where finding it is the stricter answer: a backslash-newline is no
+/// continuation in a comment or after an escaped backslash, so joining alone glues the next line's
+/// first word to the text before it and hides it.
+pub(super) fn in_either_reading(text: &str, found: impl Fn(&str) -> bool) -> bool {
+    found(text) || found(&join_continued_lines(text))
+}
+
 /// A space or a tab: what separates words. A shell keeps every other blank (`\r`, a no-break
 /// space) as part of the word.
 fn is_blank(c: char) -> bool {

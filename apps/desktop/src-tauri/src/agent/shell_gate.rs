@@ -52,7 +52,8 @@
 //! link made at run time) is the ADR's recorded limit.
 
 use super::bash_rules::{
-    glob, join_continued_lines, scan_gate, Joint, Segment, OPAQUE_WRAPPERS, PLAIN_WRAPPERS, SHELLS,
+    glob, in_either_reading, join_continued_lines, scan_gate, Joint, Segment, OPAQUE_WRAPPERS,
+    PLAIN_WRAPPERS, SHELLS,
 };
 use super::mcp_wiring::KEYCHAIN_CLI_DENIED;
 use super::shell_readonly;
@@ -756,18 +757,13 @@ fn names_gated(text: &str, ctx: &Cx) -> bool {
 }
 
 fn names_python(text: &str) -> bool {
-    let text = join_continued_lines(text);
-    let tokens = text
-        .split(|c: char| {
+    in_either_reading(text, |text| {
+        text.split(|c: char| {
             c.is_whitespace() || "'\"`$(){}<>|&;=,:".contains(c) || c == '\\' || c == '!'
         })
-        .filter(|t| !t.is_empty());
-    for t in tokens {
-        if is_python(t) || is_pip(t) || basename(t) == "uvx" || basename(t) == "uv" {
-            return true;
-        }
-    }
-    false
+        .filter(|t| !t.is_empty())
+        .any(|t| is_python(t) || is_pip(t) || basename(t) == "uvx" || basename(t) == "uv")
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2504,9 +2500,10 @@ fn segment_text<'a>(seg: &Segment, whole: &'a str) -> Option<&'a str> {
 
 /// Does the text name `program` as a word (a command the line may run inside an expansion)?
 fn names_program(text: &str, program: &str) -> bool {
-    join_continued_lines(text)
-        .split(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;=,:\\!".contains(c))
-        .any(|t| !t.is_empty() && basename(t) == program)
+    in_either_reading(text, |text| {
+        text.split(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;=,:\\!".contains(c))
+            .any(|t| !t.is_empty() && basename(t) == program)
+    })
 }
 
 /// What a here-document body that runs commands (`$(...)`, backticks) is refused for: it names

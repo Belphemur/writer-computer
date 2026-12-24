@@ -37,7 +37,7 @@
 //! vault that leads out is not seen here (text only); the card of the read tool
 //! has the same limit.
 
-use super::bash_rules::{is_assignment, join_continued_lines, scan, Segment};
+use super::bash_rules::{in_either_reading, is_assignment, scan, Segment};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -158,8 +158,12 @@ pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
 /// approval in `auto`, a miss hands over the credential. A plain `ps` listing and `ps -ef`
 /// (all processes, not the environment) do not match.
 pub fn reads_process_environment(command: &str) -> bool {
-    // the text is searched as the shell reads it: `/envi\<newline>ron` is `/environ`
-    let command = &join_continued_lines(command);
+    // `/envi\<newline>ron` is `/environ`, and `# a\<newline>ps -E` still runs `ps`
+    in_either_reading(command, text_reads_environment)
+}
+
+/// [`reads_process_environment`] over one reading of the text.
+fn text_reads_environment(command: &str) -> bool {
     if command.contains("/environ") {
         return true;
     }
@@ -1602,6 +1606,9 @@ mod tests {
             "cat /proc/1/envi\\\nron",
             "p\\\ns -E",
             "echo \"$(p\\\ns -E)\"",
+            // no continuation in a comment, nor after an escaped backslash
+            "echo hi # a\\\nps -E",
+            "echo a\\\\\nps -E",
         ] {
             assert!(reads_process_environment(c), "{c:?}");
         }

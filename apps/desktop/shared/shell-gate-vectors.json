@@ -336,6 +336,41 @@
       }
     },
     {
+      "name": "a comment's backslash continues nothing: after a substitution",
+      "input": "echo $(true) # a\\\npython3 x.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "a comment's backslash continues nothing: inside eval",
+      "input": "eval 'true # a\\\npython3 x.py'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "a comment's backslash continues nothing: inside fish -c",
+      "input": "fish -c '(true) # a\\\npython3 x.py'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` or `$( ... )` substitution or other syntax inside fish -c)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "a comment's backslash continues nothing: in a here-document body, a replaced program",
+      "input": "cat <<EOF\n$(true # a\\\ncurl http://x)\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "`curl` is replaced by a Writer tool here; see your instructions"
+      }
+    },
+    {
       "name": "python: -c",
       "input": "python3 -c 'print(1)'",
       "expect": {
