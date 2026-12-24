@@ -216,9 +216,11 @@ pub fn find(name: &str) -> Option<&'static dyn Endpoint> {
 
 // ----- host.info -----
 
-#[derive(Debug, Clone, Serialize)]
+/// The one `host.info` reply shape: the host serializes it and the desktop `server` feature
+/// deserializes the same type (`features/server/rust/control.rs`), never a hand-kept copy.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
-pub struct HostInfoReply {
+pub struct HostInfo {
     pub version: String,
     pub host_id: String,
     pub host_name: String,
@@ -226,15 +228,21 @@ pub struct HostInfoReply {
     /// The vault's base name only (never the full path).
     pub vault: String,
     /// The enabled host features (ids of live features with `host: true`).
+    #[serde(default)]
     pub features: Vec<String>,
     /// Agent install/version/login status with the host directories and stored credentials.
-    pub agents: Vec<super::super::serve::agents::HostAgentStatus>,
+    #[serde(default)]
+    pub agents: Vec<super::super::serve::agents::HostAgent>,
+    #[serde(default)]
     pub gateway: GatewayStatus,
+    #[serde(default)]
     pub paired_devices: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
 pub struct GatewayStatus {
+    #[serde(default)]
     pub state: String,
 }
 
@@ -242,7 +250,7 @@ pub struct HostInfoCmd;
 
 impl Rpc for HostInfoCmd {
     type Args = NoArgs;
-    type Reply = HostInfoReply;
+    type Reply = HostInfo;
 
     fn name(&self) -> &'static str {
         "host.info"
@@ -279,7 +287,7 @@ impl Rpc for HostInfoCmd {
                     let identity = host.spawn_identity();
                     crate::serve::agents::statuses(identity.as_ref(), host.secrets())
                 };
-                Ok(HostInfoReply {
+                Ok(HostInfo {
                     version,
                     host_id: identity.host_id,
                     host_name: identity.name,

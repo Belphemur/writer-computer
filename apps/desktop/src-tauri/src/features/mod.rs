@@ -262,6 +262,10 @@ pub struct Manifest {
     /// fragment even when its switch is on.
     #[serde(default)]
     pub host_only: bool,
+    /// The feature's children are agent CLIs or sandboxes and therefore run with the host spawn
+    /// identity (`writer-agent`); host-owned features such as `git` leave it off.
+    #[serde(default)]
+    pub spawns_agent_children: bool,
 }
 
 /// `hostOnly` implies `host` (SPECs/server-mode-spec.md 2.2); a manifest that breaks the rule is

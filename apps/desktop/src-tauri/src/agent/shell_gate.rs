@@ -170,6 +170,9 @@ pub struct GateCtx<'a> {
     pub data_dir: Option<PathBuf>,
     /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
     pub protected_data_dir: bool,
+    /// Host mode: the agents `bin` dir (`/data/agents/bin`) holding the `writer` launcher symlink,
+    /// recognised alongside the desktop `<data>/bin/writer` spelling.
+    pub agent_bin_dir: Option<PathBuf>,
     pub skills: Vec<SkillFolder>,
     /// `run_python` is there to take shell Python: it is rewritten (or refused where it cannot be
     /// read). False leaves Python to the usual rules; skill scripts keep theirs.
@@ -369,6 +372,8 @@ pub struct GateData {
     pub network_on: bool,
     /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
     pub protected_data_dir: bool,
+    /// Host mode: the agents `bin` dir (`/data/agents/bin`) with the `writer` launcher symlink.
+    pub agent_bin_dir: Option<PathBuf>,
 }
 
 /// Where [`ShellGate`] reads its [`GateData`] (the app answers it; the core has none).
@@ -583,6 +588,7 @@ impl ShellGate {
             home: data.home,
             data_dir: data.data_dir,
             protected_data_dir: data.protected_data_dir,
+            agent_bin_dir: data.agent_bin_dir,
             skills: data.skills,
             python: self.python,
             network_on: data.network_on,
@@ -1322,7 +1328,11 @@ fn is_writer_launcher(word: &str, raw: &str, ctx: &GateCtx, pinned: bool) -> boo
         same_path(word, &format!("{}/bin/writer", s.text))
             && s.raw_starts
                 .is_none_or(|starts| pinned && starts.iter().any(|p| raw.starts_with(p)))
-    })
+    }) || ctx
+        .agent_bin_dir
+        .as_ref()
+        .and_then(|bin| bin.to_str())
+        .is_some_and(|bin| same_path(word, &format!("{}/writer", bin.trim_end_matches('/'))))
 }
 
 /// A word that starts with `~` but is written quoted or escaped (`'~/x'`, `\\~/x`) is no tilde
@@ -1448,19 +1458,16 @@ fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
     })
 }
 
-/// Host mode: could an unresolved relative word (the shell moved somewhere the gate cannot
-/// follow) lead into the protected host data dir? Its components must name the data dir's own
-/// leaf (`/data/writer` -> `writer`), so a plain `notes.md` still falls through to the normal
-/// review while `../writer/secrets.json` is refused.
-fn unresolved_relative_into_data(word: &str, data: &Path) -> bool {
+/// Host mode: is this a relative word the gate cannot resolve because the shell moved to an
+/// unknown directory (`cd "$D"`)? Any relative spelling (not absolute, not `~`, not a `-` flag)
+/// is refused: it could name the protected data dir (SPECs/server-mode-spec.md §5.4: any
+/// unresolved relative spelling is denied). A plain `notes.md` in a known cwd still resolves
+/// normally and is not touched by this rule.
+fn unresolved_relative(word: &str) -> bool {
     if word.is_empty() || word.contains('\0') || word.starts_with('/') || word.starts_with('~') {
         return false;
     }
-    let Some(leaf) = data.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let leaf = fold(leaf);
-    word.split('/').any(|component| fold(component) == leaf)
+    !word.starts_with('-')
 }
 
 /// Host mode: does a word, resolved from `cwd`, lead into the protected host data dir
@@ -1477,7 +1484,7 @@ fn word_in_protected_data(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
         Some(p) => {
             Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&data.to_string_lossy()))
         }
-        None => cwd.is_none() && unresolved_relative_into_data(w, data),
+        None => cwd.is_none() && unresolved_relative(w),
     })
 }
 
@@ -3101,6 +3108,8 @@ mod tests {
         python: bool,
         denied: Vec<String>,
         scripts: HashMap<String, String>,
+        #[serde(default)]
+        agent_bin_dir: Option<String>,
     }
 
     #[derive(Deserialize, Debug, Default)]
@@ -3202,6 +3211,7 @@ mod tests {
             home: Some(v.ctx.home.clone().into()),
             data_dir: Some(v.ctx.data_dir.clone().into()),
             protected_data_dir: false,
+            agent_bin_dir: v.ctx.agent_bin_dir.clone().map(PathBuf::from),
             skills: v
                 .ctx
                 .skills
@@ -3330,6 +3340,7 @@ mod tests {
                 home: Some(v.host_ctx.home.clone().into()),
                 data_dir: Some(v.host_ctx.data_dir.clone().into()),
                 protected_data_dir: true,
+                agent_bin_dir: v.host_ctx.agent_bin_dir.clone().map(PathBuf::from),
                 skills: Vec::new(),
                 network_on: v.host_ctx.network_on,
                 python: case.python.unwrap_or(v.host_ctx.python),

@@ -132,6 +132,28 @@ fn validate_host_record(record: &HostRecord) -> Result<(), String> {
     Ok(())
 }
 
+/// Trim every text field of a host record before validation/storage, so padded input never
+/// lands in `servers.json` or `server_hosts_list`.
+fn trim_record(host: &mut HostRecord) {
+    host.id = host.id.trim().to_string();
+    host.name = host.name.trim().to_string();
+    host.address = host.address.trim().to_string();
+    host.host_id = host.host_id.trim().to_string();
+    host.device_id = host.device_id.trim().to_string();
+    for value in [
+        &mut host.version,
+        &mut host.context,
+        &mut host.container,
+        &mut host.data_volume,
+        &mut host.vault_volume,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *value = value.trim().to_string();
+    }
+}
+
 fn validate_host_patch(id: &str, patch: &HostPatch) -> Result<(), String> {
     validate_key_field(id, "host id")?;
     if let Some(name) = &patch.name {
@@ -217,7 +239,7 @@ pub struct DockerInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartServerInput {
     pub name: String,
     pub context: Option<String>,
@@ -285,6 +307,8 @@ pub async fn server_host_add<R: Runtime>(
 ) -> Result<HostRecord, AppError> {
     blocking(move || {
         let data = app_data(&app)?;
+        let mut host = host;
+        trim_record(&mut host);
         validate_host_record(&host).map_err(AppError::Refused)?;
         let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let pin = pin.as_deref().map(str::trim).filter(|p| !p.is_empty());
@@ -326,26 +350,22 @@ pub async fn server_host_update<R: Runtime>(
     blocking(move || {
         validate_host_patch(&id, &patch).map_err(AppError::Refused)?;
         let data = app_data(&app)?;
-        let mut hosts = store::load(&data).map_err(io_err)?;
-        let host = hosts
-            .iter_mut()
-            .find(|h| h.id == id)
-            .ok_or_else(|| AppError::NotFound("host".into()))?;
-        if let Some(name) = patch.name {
-            host.name = name.trim().to_string();
-        }
-        if let Some(address) = patch.address {
-            host.address = address.trim().to_string();
-        }
-        if let Some(version) = patch.version {
-            host.version = Some(version);
-        }
-        if let Some(last_seen) = patch.last_seen {
-            host.last_seen = Some(last_seen);
-        }
-        let updated = host.clone();
-        store::save(&data, &hosts).map_err(io_err)?;
-        Ok(updated)
+        let updated = store::update_host(&data, &id, |host| {
+            if let Some(name) = patch.name {
+                host.name = name.trim().to_string();
+            }
+            if let Some(address) = patch.address {
+                host.address = address.trim().to_string();
+            }
+            if let Some(version) = patch.version {
+                host.version = Some(version);
+            }
+            if let Some(last_seen) = patch.last_seen {
+                host.last_seen = Some(last_seen);
+            }
+        })
+        .map_err(io_err)?;
+        updated.ok_or_else(|| AppError::NotFound("host".into()))
     })
     .await
 }
@@ -378,6 +398,28 @@ fn stored_connection<R: Runtime>(
     Ok((host, secret.token, secret.pin, device_id, device_name))
 }
 
+/// Classify a failed `host.info` by the typed control error code (never by message substrings):
+/// `unauthorized` means the stored device token is no longer accepted (`not-paired`); anything
+/// else is `offline`.
+pub(crate) fn host_check_for_control_error(
+    error: crate::control::protocol::ControlError,
+) -> HostCheck {
+    let status = if error.code == crate::control::protocol::ControlErrorCode::Unauthorized {
+        "not-paired"
+    } else {
+        "offline"
+    };
+    HostCheck {
+        status: status.into(),
+        version: None,
+        host_name: None,
+        vault: None,
+        error: Some(error.message),
+        agents: Vec::new(),
+        gateway: GatewayStatus::default(),
+    }
+}
+
 #[tauri::command]
 pub async fn server_test_connection<R: Runtime>(
     id: String,
@@ -403,7 +445,7 @@ pub async fn server_test_connection<R: Runtime>(
         };
         let (device_id, device_name) = device_identity(&app)?;
         let (token, pin) = (secret.token, secret.pin);
-        match control::call::<HostInfo, ()>(
+        match control::call_typed::<HostInfo, ()>(
             &host.address,
             &pin,
             &token,
@@ -415,13 +457,13 @@ pub async fn server_test_connection<R: Runtime>(
         ) {
             Ok(info) => {
                 let data = app_data(&app)?;
-                if let Ok(mut hosts) = store::load(&data) {
-                    if let Some(h) = hosts.iter_mut().find(|h| h.id == id) {
-                        h.version = Some(info.version.clone());
-                        h.last_seen = Some(crate::features::recovery::now_ms() as f64);
-                    }
-                    let _ = store::save(&data, &hosts);
-                }
+                let now = crate::features::recovery::now_ms() as f64;
+                // locked read-modify-write: re-reads inside the lock and no-ops when the host was
+                // removed meanwhile (never resurrects or loses another call's metadata)
+                let _ = store::update_host(&data, &id, |h| {
+                    h.version = Some(info.version.clone());
+                    h.last_seen = Some(now);
+                });
                 Ok(HostCheck {
                     status: "connected".into(),
                     version: Some(info.version),
@@ -432,26 +474,7 @@ pub async fn server_test_connection<R: Runtime>(
                     gateway: info.gateway,
                 })
             }
-            Err(error) => {
-                let lower = error.to_lowercase();
-                let status = if lower.contains("auth")
-                    || lower.contains("token")
-                    || lower.contains("pair")
-                {
-                    "not-paired"
-                } else {
-                    "offline"
-                };
-                Ok(HostCheck {
-                    status: status.into(),
-                    version: None,
-                    host_name: None,
-                    vault: None,
-                    error: Some(error),
-                    agents: Vec::new(),
-                    gateway: GatewayStatus::default(),
-                })
-            }
+            Err(error) => Ok(host_check_for_control_error(error)),
         }
     })
     .await

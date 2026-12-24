@@ -19,7 +19,7 @@ pub const MAX_HOSTS: usize = 10;
 
 /// One configured host record (metadata only, never the device token or the pin).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostRecord {
     pub id: String,
     pub name: String,
@@ -112,13 +112,16 @@ pub fn load(data_dir: &Path) -> Result<Vec<HostRecord>, String> {
     Ok(read_file(data_dir)?.hosts)
 }
 
-pub fn save(data_dir: &Path, hosts: &[HostRecord]) -> Result<(), String> {
-    let mut file = read_file(data_dir)?;
-    file.hosts = hosts.to_vec();
-    write_file(data_dir, &file)
+/// One mutex over every `servers.json` read-modify-write so concurrent metadata updates
+/// (`test_connection`, `update`, `remove`) serialize: a stale read can never resurrect a removed
+/// host or lose another call's metadata.
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn store_guard() -> std::sync::MutexGuard<'static, ()> {
+    STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
+fn upsert_locked(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
     let mut file = read_file(data_dir)?;
     match file.hosts.iter_mut().find(|h| h.id == record.id) {
         Some(existing) => *existing = record.clone(),
@@ -133,14 +136,44 @@ pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String>
     Ok(record)
 }
 
-pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
+#[cfg(test)]
+pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
+    let _guard = store_guard();
+    upsert_locked(data_dir, record)
+}
+
+fn remove_locked(data_dir: &Path, id: &str) -> Result<(), String> {
     let mut file = read_file(data_dir)?;
     file.hosts.retain(|h| h.id != id);
     write_file(data_dir, &file)
 }
 
+pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
+    let _guard = store_guard();
+    remove_locked(data_dir, id)
+}
+
+/// Update one host record under the store lock; re-reads inside the lock and returns `Ok(None)`
+/// when the host was removed meanwhile (never resurrects it).
+pub fn update_host(
+    data_dir: &Path,
+    id: &str,
+    update: impl FnOnce(&mut HostRecord),
+) -> Result<Option<HostRecord>, String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    let Some(host) = file.hosts.iter_mut().find(|h| h.id == id) else {
+        return Ok(None);
+    };
+    update(host);
+    let updated = host.clone();
+    write_file(data_dir, &file)?;
+    Ok(Some(updated))
+}
+
 /// Store the bounded logs of a failed container start; `None` clears them (a fresh start).
 pub fn set_failed_logs(data_dir: &Path, logs: Option<FailedContainerLogs>) -> Result<(), String> {
+    let _guard = store_guard();
     let mut file = read_file(data_dir)?;
     file.failed_container_logs = logs;
     write_file(data_dir, &file)
@@ -168,13 +201,14 @@ pub fn save_host_and_secret(
     record: HostRecord,
     secret: Option<(&str, &str)>,
 ) -> Result<HostRecord, String> {
+    let _guard = store_guard();
     let previous = find(data_dir, &record.id)?;
-    let saved = upsert(data_dir, record)?;
+    let saved = upsert_locked(data_dir, record)?;
     if let Some((token, pin)) = secret {
         if let Err(e) = store_host_secret(secrets, &saved.host_id, token, pin) {
             let rollback = match previous {
-                Some(old) => upsert(data_dir, old).map(|_| ()),
-                None => remove(data_dir, &saved.id),
+                Some(old) => upsert_locked(data_dir, old).map(|_| ()),
+                None => remove_locked(data_dir, &saved.id),
             };
             if let Err(r) = rollback {
                 log::warn!(target: "server", "rolling back the host record failed: {r}");
@@ -200,12 +234,13 @@ pub fn remove_host_and_secret(
     secrets: &PluginSecrets,
     id: &str,
 ) -> Result<(), String> {
+    let _guard = store_guard();
     let Some(host) = find(data_dir, id)? else {
-        return remove(data_dir, id);
+        return remove_locked(data_dir, id);
     };
-    remove(data_dir, id)?;
+    remove_locked(data_dir, id)?;
     if let Err(e) = remove_host_secret(secrets, &host.host_id) {
-        if let Err(r) = upsert(data_dir, host) {
+        if let Err(r) = upsert_locked(data_dir, host) {
             log::warn!(target: "server", "restoring the host record failed: {r}");
         }
         return Err(e);

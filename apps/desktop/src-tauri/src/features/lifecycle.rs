@@ -176,13 +176,13 @@ pub fn start_feature(
     start_locked(features, host, f)
 }
 
-/// Features whose children are agent CLIs or sandboxes and therefore run with the host spawn
-/// identity (`writer-agent`). Host-owned features such as `git` keep running as `writer-host`.
-const AGENT_CHILD_FEATURES: &[&str] = &["agent", "opencode", "skills", "python"];
-
-/// Does feature `id` spawn agent children (and so receive the host spawn identity on its scope)?
-pub(crate) fn spawns_agent_children(id: &str) -> bool {
-    AGENT_CHILD_FEATURES.contains(&id)
+/// Does feature `f` declare that its children are agent CLIs or sandboxes (and so receive the
+/// host spawn identity on its scope)? The property lives in the manifest (`spawnsAgentChildren`),
+/// never as a hardcoded id list in core.
+pub(crate) fn spawns_agent_children(f: &dyn Feature) -> bool {
+    f.manifest()
+        .map(|manifest| manifest.spawns_agent_children)
+        .unwrap_or(false)
 }
 
 fn start_locked(
@@ -210,7 +210,7 @@ fn start_locked(
             }
         })),
     );
-    let identity = if spawns_agent_children(&id) {
+    let identity = if spawns_agent_children(f) {
         host.spawn_identity().map(Arc::new)
     } else {
         None

@@ -143,19 +143,20 @@ pub fn normalize_credential(kind: &str, value: &str) -> Result<String, String> {
             Ok(token.to_string())
         }
         "auth-export" => {
-            let parsed: serde_json::Value = serde_json::from_str(value)
+            let trimmed = value.trim();
+            let parsed: serde_json::Value = serde_json::from_str(trimmed)
                 .map_err(|_| "the OpenCode auth export is not valid JSON".to_string())?;
             if !parsed.is_object() {
                 return Err("the OpenCode auth export must be a JSON object".into());
             }
-            if value.len() > crate::plugin_secrets::MAX_SECRET_BYTES {
+            if trimmed.len() > crate::plugin_secrets::MAX_SECRET_BYTES {
                 return Err(format!(
                     "the OpenCode auth export is {} bytes; the store holds at most {}",
-                    value.len(),
+                    trimmed.len(),
                     crate::plugin_secrets::MAX_SECRET_BYTES
                 ));
             }
-            Ok(value.to_string())
+            Ok(trimmed.to_string())
         }
         _ => Err("unknown credential".into()),
     }
@@ -188,16 +189,22 @@ pub fn detect_one(
 }
 
 /// The `host.info` agent status rows (installed, version, minimum, ok?, supported/version issue).
-#[derive(Debug, Clone, serde::Serialize)]
+/// The one reply shape shared by the host strip and the desktop `server` feature's deserializer
+/// (`features/server/rust/control.rs`), so a field rename cannot drift between them.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
-pub struct HostAgentStatus {
+pub struct HostAgent {
     pub backend: String,
     pub installed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default)]
     pub min_version: Option<String>,
+    #[serde(default)]
     pub ok: Option<bool>,
+    #[serde(default)]
     pub supported: Option<bool>,
+    #[serde(default)]
     pub version_issue: Option<String>,
 }
 
@@ -206,12 +213,12 @@ pub struct HostAgentStatus {
 pub fn statuses(
     identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
-) -> Vec<HostAgentStatus> {
+) -> Vec<HostAgent> {
     let mut out = Vec::new();
     // Claude: VERIFIED_VERSION is a warning only; `supported: None`, no minimum.
     if let Some(info) = detect_one(identity, secrets, BACKEND_CLAUDE) {
         let ok = info.authenticated == Some(true);
-        out.push(HostAgentStatus {
+        out.push(HostAgent {
             backend: BACKEND_CLAUDE.to_string(),
             installed: info.found,
             version: info.version,
@@ -240,13 +247,25 @@ pub fn statuses(
                     "Not supported yet".to_string()
                 }
             });
-        let ok = secrets.is_some_and(|s| opencode_configured(s).unwrap_or(false));
-        out.push(HostAgentStatus {
+        // An unreadable secret store is reported honestly as unknown (`ok: None`, warning logged),
+        // never coerced to `false` like a valid "not logged in"; `credentials.status` keeps its
+        // explicit error.
+        let ok = match secrets {
+            Some(s) => match opencode_configured(s) {
+                Ok(configured) => Some(configured),
+                Err(e) => {
+                    log::warn!(target: "serve", "opencode login status could not be read: {e}");
+                    None
+                }
+            },
+            None => Some(false),
+        };
+        out.push(HostAgent {
             backend: BACKEND_OPENCODE.to_string(),
             installed: info.found,
             version: info.version,
             min_version: Some(min),
-            ok: info.found.then_some(ok),
+            ok: if info.found { ok } else { None },
             supported,
             version_issue,
         });
@@ -727,6 +746,31 @@ printf 'exit 0\n'
         );
     }
 
+    /// L15: host.info reports an unreadable secret store as unknown (`ok: None`) for OpenCode,
+    /// logging a warning, never as a silent valid `false`.
+    #[test]
+    fn host_info_reports_an_unreadable_opencode_secret_store_as_unknown() {
+        if !skip_unless_host_ids("host_info_reports_an_unreadable_opencode_secret_store_as_unknown")
+        {
+            return;
+        }
+        let tmp = host_test_tempdir();
+        let id = host_identity_in(tmp.path());
+        let opencode = id.bin_dir.join("opencode");
+        std::fs::write(&opencode, "#!/bin/sh\necho '2.6.4'\n").unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let flaky = crate::plugin_secrets::Flaky::default();
+        let store = PluginSecrets::new(Box::new(flaky.clone()));
+        *flaky.fail.lock() = Some("keychain locked".into());
+        let rows = statuses(Some(&id), Some(&store));
+        let row = rows.iter().find(|r| r.backend == BACKEND_OPENCODE).unwrap();
+        assert!(row.installed);
+        assert_eq!(row.ok, None, "an unreadable store is unknown, not false");
+        // the explicit credentials.status path still reports the read error
+        let err = opencode_configured(&store).unwrap_err();
+        assert!(err.contains("could not be read"), "{err}");
+    }
+
     /// M6: an existing binary's update pins the install dir and the post-check rejects a no-op
     /// or wrong-place install (the binary did not change in identity.bin_dir).
     #[test]
@@ -837,6 +881,11 @@ echo "{v1}"
         }
         assert_eq!(
             normalize_credential("auth-export", "{\"providers\":{}}").unwrap(),
+            "{\"providers\":{}}"
+        );
+        // L10: the export is stored trimmed, whitespace around the JSON is not part of it
+        assert_eq!(
+            normalize_credential("auth-export", "  {\"providers\":{}}\n").unwrap(),
             "{\"providers\":{}}"
         );
         for bad in ["", "not json", "[]", "\"string\"", "null", "42"] {

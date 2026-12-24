@@ -92,6 +92,11 @@ export type GatewayStatus = {
 	state?: string,
 };
 
+/**
+ *  The `host.info` agent status rows (installed, version, minimum, ok?, supported/version issue).
+ *  The one reply shape shared by the host strip and the desktop `server` feature's deserializer
+ *  (`features/server/rust/control.rs`), so a field rename cannot drift between them.
+ */
 export type HostAgent = {
 	backend: string,
 	installed: boolean,
@@ -113,14 +118,20 @@ export type HostCheck = {
 	gateway?: GatewayStatus,
 };
 
-/**  The host's `host.info` answer (the control reply shape). */
+/**
+ *  The one `host.info` reply shape: the host serializes it and the desktop `server` feature
+ *  deserializes the same type (`features/server/rust/control.rs`), never a hand-kept copy.
+ */
 export type HostInfo = {
 	version: string,
 	hostId: string,
 	hostName: string,
 	deviceId: string,
+	/**  The vault's base name only (never the full path). */
 	vault: string,
+	/**  The enabled host features (ids of live features with `host: true`). */
 	features?: string[],
+	/**  Agent install/version/login status with the host directories and stored credentials. */
 	agents?: HostAgent[],
 	gateway?: GatewayStatus,
 	pairedDevices?: number,

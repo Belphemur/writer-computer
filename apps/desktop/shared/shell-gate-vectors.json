@@ -3972,6 +3972,7 @@
     "cwd": "/data/vault",
     "home": "/data/agents/home",
     "dataDir": "/data/writer",
+    "agentBinDir": "/data/agents/bin",
     "skills": [],
     "networkOn": false,
     "python": true,
@@ -4082,6 +4083,21 @@
     {
       "name": "host: an unresolved relative word into writer/ after an unknown cd is denied",
       "input": "cd \"$D\" && cat ../writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: /data/agents/bin/writer help is the launcher symlink and is allowed",
+      "input": "/data/agents/bin/writer help",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: an unresolved relative word after an unknown cd is denied",
+      "input": "cd \"$D\" && cat secrets.json",
       "expect": {
         "kind": "deny",
         "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"

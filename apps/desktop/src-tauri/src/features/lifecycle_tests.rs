@@ -1088,9 +1088,12 @@ fn host_spawn_identity_is_attached_only_to_agent_child_features() {
     }
     let mut probes = Vec::new();
     for id in ["git", "agent", "opencode", "skills", "python"] {
+        let spawns = matches!(id, "agent" | "opencode" | "skills" | "python");
         let manifest: &'static str = Box::leak(
-            format!(r#"{{"id":"{id}","name":"{id}","host":true,"enabledByDefault":true}}"#)
-                .into_boxed_str(),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","host":true,"enabledByDefault":true,"spawnsAgentChildren":{spawns}}}"#
+            )
+            .into_boxed_str(),
         );
         let seen = Arc::new(Mutex::new(None));
         let feature: &'static dyn Feature = Box::leak(Box::new(IdProbe {
@@ -1106,18 +1109,16 @@ fn host_spawn_identity_is_attached_only_to_agent_child_features() {
     );
     for (id, feature, seen) in &probes {
         lifecycle::start_feature(&features, &host, *feature).unwrap();
-        let expected = lifecycle::spawns_agent_children(id);
-        assert_eq!(
-            expected,
-            matches!(*id, "agent" | "opencode" | "skills" | "python"),
-            "{id}"
-        );
+        let expected = matches!(*id, "agent" | "opencode" | "skills" | "python");
         assert_eq!((*seen.lock()).expect("started"), expected, "{id}");
     }
-    assert!(!lifecycle::spawns_agent_children("git"));
-    for id in ["agent", "opencode", "skills", "python"] {
-        assert!(lifecycle::spawns_agent_children(id), "{id}");
-    }
+    let mut declared: Vec<String> = crate::features::registry()
+        .iter()
+        .filter(|f| lifecycle::spawns_agent_children(**f))
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    declared.sort();
+    assert_eq!(declared, ["agent", "opencode", "python", "skills"]);
 }
 
 /// Points driven on a Tauri-free `TestHost`: a feature extends a point and another provides an

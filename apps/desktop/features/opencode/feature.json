@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Chat with OpenCode models over your notes, as a second backend of the Agent pane.",
   "enabledByDefault": true,
+  "spawnsAgentChildren": true,
   "activation": ["onStartup"],
   "settingsNamespace": "agent.opencode",
   "memory": {

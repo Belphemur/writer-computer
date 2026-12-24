@@ -87,6 +87,10 @@ impl GateSource for DiskGateSource {
             skills,
             network_on,
             protected_data_dir,
+            agent_bin_dir: self
+                .host_identity
+                .as_ref()
+                .map(|identity| identity.bin_dir.clone()),
         }
     }
 }

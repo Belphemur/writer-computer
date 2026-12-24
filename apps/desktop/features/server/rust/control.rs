@@ -7,7 +7,7 @@ use crate::control::client::{Connected, ControlClient};
 use crate::control::protocol::{ControlError, Hello};
 use crate::ipc::protocol::{from_value, to_wire};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
@@ -24,48 +24,10 @@ pub const CREDENTIALS_PUT: Duration = crate::serve::agents::CREDENTIALS_PUT_TIME
 /// auth import).
 pub const INSTALL: Duration = crate::serve::agents::INSTALL_CALL_TIMEOUT;
 
-/// The host's `host.info` answer (the control reply shape).
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct HostInfo {
-    pub version: String,
-    pub host_id: String,
-    pub host_name: String,
-    pub device_id: String,
-    pub vault: String,
-    #[serde(default)]
-    pub features: Vec<String>,
-    #[serde(default)]
-    pub agents: Vec<HostAgent>,
-    #[serde(default)]
-    pub gateway: GatewayStatus,
-    #[serde(default)]
-    pub paired_devices: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct HostAgent {
-    pub backend: String,
-    pub installed: bool,
-    #[serde(default)]
-    pub version: Option<String>,
-    #[serde(default)]
-    pub min_version: Option<String>,
-    #[serde(default)]
-    pub ok: Option<bool>,
-    #[serde(default)]
-    pub supported: Option<bool>,
-    #[serde(default)]
-    pub version_issue: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct GatewayStatus {
-    #[serde(default)]
-    pub state: String,
-}
+// The host's `host.info` answer is the one shared reply shape from the host control table (no
+// second hand-kept copy: a rename cannot drift between host and desktop).
+pub use crate::control::commands::{GatewayStatus, HostInfo};
+pub use crate::serve::agents::HostAgent;
 
 /// Parse `host:port` (a bare host gets the default control port).
 pub fn parse_addr(address: &str) -> Result<SocketAddr, String> {
@@ -124,8 +86,38 @@ where
     T: DeserializeOwned,
     A: Serialize,
 {
-    let addr = parse_addr(address)?;
-    let rt = runtime()?;
+    call_typed(
+        address,
+        pin,
+        token,
+        device_id,
+        device_name,
+        timeout,
+        cmd,
+        args,
+    )
+    .map_err(error_text)
+}
+
+/// [`call`] keeping the typed [`ControlError`] (code and message) so callers classify
+/// `Unauthorized` by code, never by matching message text.
+#[allow(clippy::too_many_arguments)]
+pub fn call_typed<T, A>(
+    address: &str,
+    pin: &str,
+    token: &str,
+    device_id: &str,
+    device_name: &str,
+    timeout: Duration,
+    cmd: &str,
+    args: Option<&A>,
+) -> Result<T, ControlError>
+where
+    T: DeserializeOwned,
+    A: Serialize,
+{
+    let addr = parse_addr(address).map_err(ControlError::invalid_args)?;
+    let rt = runtime().map_err(ControlError::unavailable)?;
     rt.block_on(async move {
         let hello = Hello {
             v: crate::control::PROTOCOL_VERSION,
@@ -134,21 +126,31 @@ where
             token: Some(token.to_string()),
             pair_code: None,
         };
-        let connected = ControlClient::connect(addr, pin, "writer-host", hello, timeout)
-            .await
-            .map_err(error_text)?;
+        let connected = ControlClient::connect(addr, pin, "writer-host", hello, timeout).await?;
         let Connected::Welcome { mut client, .. } = connected else {
-            return Err("the host did not accept the device token".to_string());
+            return Err(ControlError::new(
+                crate::control::protocol::ControlErrorCode::Unauthorized,
+                "the host did not accept the device token",
+            ));
         };
         let reply = match args {
             Some(args) => {
-                let value = to_wire(args)
-                    .map_err(|e| format!("the request could not be encoded: {}", e.message))?;
-                client.call(cmd, value).await.map_err(error_text)?
+                let value = to_wire(args).map_err(|e| {
+                    ControlError::new(
+                        e.code.into(),
+                        format!("the request could not be encoded: {}", e.message),
+                    )
+                })?;
+                client.call(cmd, value).await?
             }
-            None => client.call_empty(cmd).await.map_err(error_text)?,
+            None => client.call_empty(cmd).await?,
         };
-        from_value(reply).map_err(|_| "the host's answer could not be read".to_string())
+        from_value(reply).map_err(|_| {
+            ControlError::new(
+                crate::control::protocol::ControlErrorCode::Internal,
+                "the host's answer could not be read",
+            )
+        })
     })
 }
 

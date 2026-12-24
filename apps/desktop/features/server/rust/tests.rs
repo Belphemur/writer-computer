@@ -1026,6 +1026,154 @@ fn removing_a_host_rolls_back_the_record_when_the_keychain_delete_fails() {
     call(&app, "server_host_remove", json!({"id": "host-remove"})).unwrap();
 }
 
+/// L11: the connection status comes from the typed control error code, never from message text.
+#[test]
+fn test_connection_error_classification_uses_the_control_error_code() {
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    let unrelated = commands::host_check_for_control_error(ControlError::new(
+        ControlErrorCode::Internal,
+        "the pair store could not be read",
+    ));
+    assert_eq!(unrelated.status, "offline");
+    assert_eq!(
+        unrelated.error.as_deref(),
+        Some("the pair store could not be read")
+    );
+    let unauthorized = commands::host_check_for_control_error(ControlError::new(
+        ControlErrorCode::Unauthorized,
+        "unauthorized",
+    ));
+    assert_eq!(unauthorized.status, "not-paired");
+}
+
+/// L11: update_host serializes with remove, re-reads under the lock and never resurrects or
+/// leaves a half-written file.
+#[test]
+fn concurrent_update_host_and_remove_keep_servers_json_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    store::upsert(dir.path(), record_with("host-1", None, None)).unwrap();
+    let d1 = dir.path().to_path_buf();
+    let updates = std::thread::spawn(move || {
+        for i in 0..40 {
+            store::update_host(&d1, "host-1", |h| h.version = Some(i.to_string())).unwrap();
+        }
+    });
+    let d2 = dir.path().to_path_buf();
+    let removes = std::thread::spawn(move || {
+        for _ in 0..10 {
+            store::remove(&d2, "host-1").unwrap();
+        }
+    });
+    updates.join().unwrap();
+    removes.join().unwrap();
+    // every read parses cleanly; update_host on a removed host is a no-op
+    assert!(store::load(dir.path()).unwrap().len() <= 1);
+    store::remove(dir.path(), "host-1").unwrap();
+    assert_eq!(
+        store::update_host(dir.path(), "host-1", |h| h.version = Some("late".into())).unwrap(),
+        None
+    );
+    assert!(store::load(dir.path()).unwrap().is_empty());
+}
+
+/// L14: unknown fields are refused on HostRecord/StartServerInput and server_host_add trims.
+#[test]
+fn host_record_and_start_input_refuse_unknown_fields_and_add_trims() {
+    let _g = app_lock();
+    let app = app();
+    let added = call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "  host-trim  ",
+                "name": "  Studio  ",
+                "address": " 127.0.0.1:8443 ",
+                "hostId": " h1 ",
+                "deviceId": " d1 "
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(added["id"], "host-trim");
+    assert_eq!(added["name"], "Studio");
+    assert_eq!(added["address"], "127.0.0.1:8443");
+    assert_eq!(added["hostId"], "h1");
+    assert_eq!(added["deviceId"], "d1");
+    assert!(call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "host-bogus",
+                "name": "Studio",
+                "address": "127.0.0.1:8443",
+                "hostId": "h1",
+                "deviceId": "d1",
+                "bogus": 1
+            }
+        }),
+    )
+    .is_err());
+    assert!(call(
+        &app,
+        "server_start_and_pair",
+        json!({
+            "input": {
+                "name": "Studio",
+                "port": 8443,
+                "bind": "127.0.0.1",
+                "bogus": true
+            }
+        }),
+    )
+    .is_err());
+    call(&app, "server_host_remove", json!({"id": "host-trim"})).unwrap();
+}
+
+/// L16: the shared host.info reply shape round-trips with an agents row and pins its camelCase
+/// field names (a rename in either side breaks this test).
+#[test]
+fn host_info_reply_round_trips_through_the_shared_desktop_type() {
+    use crate::control::commands::{GatewayStatus, HostInfo};
+    use crate::serve::agents::HostAgent;
+    let reply = HostInfo {
+        version: "0.16.0".into(),
+        host_id: "host-id".into(),
+        host_name: "Host".into(),
+        device_id: "device-id".into(),
+        vault: "vault".into(),
+        features: vec!["code-files".into()],
+        agents: vec![HostAgent {
+            backend: "claude".into(),
+            installed: true,
+            version: Some("2.1.325".into()),
+            min_version: None,
+            ok: Some(true),
+            supported: None,
+            version_issue: None,
+        }],
+        gateway: GatewayStatus {
+            state: "off".into(),
+        },
+        paired_devices: 2,
+    };
+    let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+    let parsed: control::HostInfo = rmp_serde::from_slice(&bytes).unwrap();
+    let json = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(json["hostId"], "host-id");
+    assert_eq!(json["hostName"], "Host");
+    assert_eq!(json["deviceId"], "device-id");
+    assert_eq!(json["pairedDevices"], 2);
+    assert_eq!(json["features"][0], "code-files");
+    assert_eq!(json["agents"][0]["backend"], "claude");
+    assert_eq!(json["agents"][0]["ok"], true);
+    assert_eq!(json["agents"][0]["minVersion"], serde_json::Value::Null);
+    assert_eq!(json["gateway"]["state"], "off");
+    assert_eq!(json["vault"], "vault");
+    assert_eq!(json["version"], "0.16.0");
+}
+
 #[test]
 fn test_connection_reports_not_paired_without_a_token_and_errors_on_malformed_store() {
     let _g = app_lock();

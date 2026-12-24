@@ -8569,6 +8569,7 @@ impl super::shell_gate::GateSource for TestGate {
             }],
             network_on: true,
             protected_data_dir: false,
+            agent_bin_dir: None,
         }
     }
 }

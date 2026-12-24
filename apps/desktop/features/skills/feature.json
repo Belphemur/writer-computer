@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Create, check and switch the skills of your vault and projects, and hand the ones that are on to every agent: skills live in .agents/skills, follow the Agent Skills spec, and lean on scripts.",
   "enabledByDefault": true,
+  "spawnsAgentChildren": true,
   "activation": ["onStartup"],
   "parent": "agent",
   "settingsNamespace": "agent.skills",
