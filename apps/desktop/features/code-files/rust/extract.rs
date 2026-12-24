@@ -36,7 +36,7 @@ fn extract(_path: &Path, bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ExtractError::NotText)?;
     Ok(Extracted {
         title: None,
-        body: text.strip_prefix('\u{feff}').unwrap_or(text).to_string(),
+        body: crate::index::frontmatter::strip_bom(text).to_string(),
         links: Vec::new(),
     })
 }

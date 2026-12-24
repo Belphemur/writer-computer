@@ -45,6 +45,7 @@ import {
   type MarkdownTable,
   type TableCursor,
 } from "./markdown-table";
+import { blockIdLineOf } from "@/lib/block-ids";
 import { isCommunityPluginRunning } from "@/lib/community-plugins";
 import { getTableEditorView, setTableContextProbe, setTableEditorView } from "./active";
 import {
@@ -134,13 +135,13 @@ export function tableNodeLines(
   };
 }
 
-function tableNodeAt(state: EditorState, pos: number): { from: number; to: number } | null {
+function tableNodeAt(state: EditorState, pos: number): SyntaxNode | null {
   const tree =
     ensureSyntaxTree(state, Math.min(state.doc.length, pos + 1), 25) ?? syntaxTree(state);
-  let table: { from: number; to: number } | null = null;
+  let table: SyntaxNode | null = null;
   for (let n: SyntaxNode | null = tree.resolveInner(pos, 1); n; n = n.parent) {
     if (CODE_NODES.has(n.name)) return null;
-    if (n.name === "Table" && !table) table = { from: n.from, to: n.to };
+    if (n.name === "Table" && !table) table = n;
   }
   return table;
 }
@@ -417,8 +418,9 @@ const deleteTableCommand: StateCommand = ({ state, dispatch }) => {
   const ctx = tableContextAt(state);
   if (!ctx) return false;
   const { doc } = state;
-  // Take the blank line that separated the table from what follows, if any.
-  const to = ctx.to < doc.length ? ctx.to + 1 : ctx.to;
+  // The table's block id goes with it; take the line break after the block, if any.
+  const end = blockEnd(state, ctx);
+  const to = end < doc.length ? end + 1 : end;
   dispatch(
     state.update({
       changes: { from: ctx.from, to },
@@ -515,6 +517,20 @@ function exitBelow(
   return { changes: { from: l1.to, insert: "\n" }, caret: l1.to + 1 };
 }
 
+/**
+ * Where the table's block ends: the line of the `^id` that names it (`blockIdLineOf`) when the
+ * table is a block of the note itself and an id names it, else its last row. A table in a quote,
+ * a callout or a list is never named by the id after its container, so that id is left alone.
+ * Leaving or deleting the table goes past its own id, so the id stays right under its table (or
+ * goes with it) and never ends up naming the next paragraph.
+ */
+export function blockEnd(state: EditorState, ctx: TableContext): number {
+  const line = state.doc.lineAt(ctx.from);
+  const node = tableNodeAt(state, line.from + line.text.indexOf("|"));
+  const id = node ? blockIdLineOf(state, node) : null;
+  return id === null ? ctx.to : id.to;
+}
+
 export function exitTable(
   state: EditorState,
   ctx: TableContext,
@@ -522,8 +538,9 @@ export function exitTable(
 ): TransactionSpec {
   const text = layoutTable(table).lines.join("\n");
   const old = state.sliceDoc(ctx.from, ctx.to);
-  // Format, then step out below. Build one change list against the old document.
-  const exit = exitBelow(state, ctx.to);
+  // Format, then step out below (below its block id, if one names it). Build one change list
+  // against the old document.
+  const exit = exitBelow(state, blockEnd(state, ctx));
   const changes = [];
   if (old !== text) changes.push({ from: ctx.from, to: ctx.to, insert: text });
   if (exit.changes) changes.push(exit.changes);

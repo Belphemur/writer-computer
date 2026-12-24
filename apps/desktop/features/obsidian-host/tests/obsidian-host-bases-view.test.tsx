@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn(), ask: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn(), readText: vi.fn() }));
+vi.mock("@/lib/content-search", { spy: true });
 vi.mock("@features/bases/web/ipc", () => ({
   baseList: vi.fn(),
   baseRead: vi.fn(),
@@ -17,7 +18,6 @@ vi.mock("@features/bases/web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
@@ -28,6 +28,7 @@ import bases from "@features/bases/web";
 import { BaseView } from "@features/bases/web/view";
 import { createFeatureHost } from "@/lib/features/registry";
 import * as ipc from "@features/bases/web/ipc";
+import { onIndexChanged } from "@/lib/content-search";
 import { resetFunctionRegistry } from "@features/bases/web/lib/function-registry";
 import { FUNCTIONS } from "@features/bases/tests/helpers/bases-functions";
 import { getBaseView, type BaseViewProps } from "@features/bases/web/lib/view-registry";
@@ -152,7 +153,7 @@ const m = {
   baseWriteText: vi.mocked(ipc.baseWriteText),
   baseEval: vi.mocked(ipc.baseEval),
   indexProperties: vi.mocked(ipc.indexProperties),
-  onIndexChanged: vi.mocked(ipc.onIndexChanged),
+  onIndexChanged: vi.mocked(onIndexChanged),
 };
 
 const frame = () => new Promise<void>((r) => setTimeout(r, 40));

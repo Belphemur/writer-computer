@@ -7,7 +7,6 @@ import { resolve } from "node:path";
 import LZString from "lz-string";
 import { describe, expect, it } from "vite-plus/test";
 import {
-  newDrawingText,
   parseDrawing,
   serializeDrawing,
   shortenTextIds,
@@ -300,19 +299,5 @@ describe("writing", () => {
     );
     expect(none).not.toContain("Element Links");
     expect(parseDrawing(none, "md").scene.elements).toHaveLength(2);
-  });
-
-  it("a new drawing is an empty .excalidraw.md in the plugin's shape", () => {
-    const text = newDrawingText();
-    expect(text.startsWith("---\n\nexcalidraw-plugin: parsed\ntags: [excalidraw]\n\n---\n")).toBe(
-      true,
-    );
-    expect(text).toContain(
-      "# Excalidraw Data\n\n## Text Elements\n%%\n## Drawing\n```compressed-json\n",
-    );
-    const parsed = parseDrawing(text, "md");
-    expect(parsed.scene.elements).toEqual([]);
-    expect(serializeDrawing(parsed, { scene: parsed.scene, embedded: {} })).toBe(text);
-    expect(parseDrawing(newDrawingText("plain"), "plain").scene.elements).toEqual([]);
   });
 });

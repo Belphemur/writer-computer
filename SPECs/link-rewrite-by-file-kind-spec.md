@@ -30,6 +30,7 @@ A kind with no entry is never rewritten. The kind of a file is found by its name
 | `note` (and chats) | `linkfix::rewrite_text_many`, as before             | backlinks, plus the moved note itself         |
 | `base`             | `linkfix::rewrite_base_text`, as before             | name scan                                     |
 | `drawing`          | the Excalidraw feature's rewriter, beside its codec | backlinks; name scan while the feature is off |
+| `chart`            | the Charts feature's rewriter of its `source`       | backlinks; name scan while the feature is off |
 | every other kind   | none                                                |                                               |
 
 ## How `relocate` uses it
@@ -58,7 +59,7 @@ A kind's entry applies whether its feature is on or off. The registry (`index/ki
 
 Each rule has a test that fails when it is broken.
 
-- **One registry for a kind's links** (DRY): how a kind's links are read (`extract`) and written (`links`) sit on the same `FileKind`. Contract test: for every kind with both, each link the extractor reports for the kind's fixture is rewritten when its target moves, and the rewritten file's extracted links are the new targets.
+- **One registry for a kind's links** (DRY): how a kind's links are read (`extract`) and written (`links`) sit on the same `FileKind`. Contract test: for every kind with both, each link the extractor reports for the kind's fixture (links to `Old`, `[[Old]]` and `[[Old#H|a]]`, both or one for a kind with a single link such as a chart) is rewritten when its target moves, and the rewritten file's extracted links are the new targets.
 - **No format in `relocate/`** (single responsibility): a boundary test fails on a file suffix or a kind id in `relocate/mod.rs`, the dispatcher, outside its tests (`linkfix.rs` is the note and base rewriters themselves: the Markdown syntax they read).
 - **One write path**: only `relocate::apply` writes the edits. A kind's `rewrite` returns text.
 - **Old behaviour is the regression net**: the `relocate` and CLI move tests that existed before pass without an edit to their expectations.

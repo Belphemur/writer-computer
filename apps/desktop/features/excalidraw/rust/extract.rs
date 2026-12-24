@@ -50,7 +50,7 @@ pub static KINDS: [FileKind; 1] = [FileKind {
     id: "drawing",
     label: "Drawings",
     icon: "DrawingModeIcon",
-    matches: &[".excalidraw.md", ".excalidraw"],
+    matches: excalidraw_md::SUFFIXES,
     names: None,
     listed_by: Gate::Feature("excalidraw"),
     content_by: Gate::Feature("excalidraw"),

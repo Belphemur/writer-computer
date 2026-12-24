@@ -8,9 +8,11 @@ import type { BaseViewProps, ViewConfig } from "../lib/view-registry";
 import { BaseToolbar } from "./base-toolbar";
 import { useBaseConfig } from "./use-base-config";
 import { useBaseEdits } from "./use-base-edits";
-import { errorMessage, useBaseQuery, type BaseSource } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
+import { useBaseQuery, type BaseSource } from "./use-base-query";
 import { useCellActions } from "./use-cell-actions";
-import { useEmbeddedFile } from "./use-embedded-file";
+import { embeddedFileText, useEmbeddedFile } from "@/hooks/use-embedded-file";
+import { usePaneShown } from "@/hooks/use-pane-shown";
 import { BaseViewBody, ErrorBanner, extrasFor } from "./view-content";
 
 /**
@@ -63,9 +65,18 @@ function EditButton({ title, onClick }: { title: string; onClick: () => void }) 
   );
 }
 
-function Frame({ children, label }: { children: React.ReactNode; label: string }) {
+function Frame({
+  children,
+  label,
+  ref,
+}: {
+  children: React.ReactNode;
+  label: string;
+  ref?: React.Ref<HTMLDivElement>;
+}) {
   return (
     <div
+      ref={ref}
       data-base-embed
       role="group"
       aria-label={label}
@@ -123,14 +134,14 @@ function FileEmbed({
         querying={false}
         trailing={onEdit ? <EditButton title="Edit the embed link" onClick={onEdit} /> : null}
       />
-      {file.status === "loading" ? (
+      {file.status === "loading" || file.status === "building" ? (
         <div
           role="status"
           aria-busy="true"
           data-base-embed-loading
           className="px-3 py-2 text-[12px] text-text-muted"
         >
-          Loading {embed.target}
+          {embeddedFileText(file, "Base", embed.target)}
         </div>
       ) : file.status === "missing" ? (
         <ErrorBanner title={`Base not found: ${embed.target}`}>
@@ -157,11 +168,12 @@ function Body({
   onEdit?: () => void;
 }) {
   const [chosen, setChosen] = useState<string | undefined>(initialView);
+  const [frame, setFrame] = useState<HTMLDivElement | null>(null);
   const { state, refresh, reload } = useBaseQuery({
     source,
     thisPath: notePath,
     view: chosen,
-    isActive: true,
+    isActive: usePaneShown(frame),
     extras: extrasFor,
   });
   const edits = useBaseEdits({ result: state.result, refresh, readOnly: EMBED_READ_ONLY });
@@ -228,7 +240,7 @@ function Body({
     : null;
 
   return (
-    <Frame label={label}>
+    <Frame label={label} ref={setFrame}>
       <BaseToolbar
         compact
         views={choices}

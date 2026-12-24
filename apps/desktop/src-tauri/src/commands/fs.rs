@@ -4,11 +4,10 @@ use crate::ignore::WorkspaceIgnore;
 use crate::state::{AppState, WorkspaceState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, Runtime};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DirEntry {
@@ -49,6 +48,7 @@ pub struct WriteResult {
 }
 
 use super::blocking;
+use super::vault_edit::WindowCreates;
 
 /// The note's display-title override: a non-empty top-level frontmatter `title:` read from the
 /// first few KB. `None` means the note shows its file name; a heading is never a title.
@@ -426,9 +426,9 @@ pub async fn read_directory(
 /// roots (workspace root, or the one standalone file). Every command that
 /// takes a raw path from the webview goes through this, so script running in
 /// the webview — including plugin code — cannot reach other files.
-fn authorized_state(
-    app: &tauri::AppHandle,
-    webview: &tauri::Webview,
+fn authorized_state<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    webview: &tauri::Webview<R>,
     paths: &[&str],
 ) -> Result<Arc<WorkspaceState>, AppError> {
     let state = app.state::<AppState>().get_or_create(webview.label());
@@ -570,11 +570,7 @@ fn write_bytes_atomic_gated(
         }
     }
     #[cfg(test)]
-    BEFORE_RENAME.with(|h| {
-        if let Some(f) = h.borrow().as_ref() {
-            f(file_path);
-        }
-    });
+    run_before_rename(file_path);
     if !gate() {
         let _ = fs::remove_file(&temp_path);
         return Ok(None);
@@ -602,6 +598,16 @@ pub fn write_bytes_impl_no_follow_gated(
 #[cfg(test)]
 pub(crate) fn before_rename_hook(hook: Option<BeforeRenameFn>) {
     BEFORE_RENAME.with(|h| *h.borrow_mut() = hook);
+}
+
+/// Runs the test's hook: every write that commits a temporary file calls it right before.
+#[cfg(test)]
+pub(crate) fn run_before_rename(path: &Path) {
+    BEFORE_RENAME.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(path);
+        }
+    });
 }
 
 /// [`write_file_impl`] for bytes (an exported PNG): the same atomic, link-following write.
@@ -791,51 +797,44 @@ pub async fn read_file_entries(
     blocking(move || Ok(read_file_entries_impl(paths, &root))).await
 }
 
-/// [`create_file_impl`] in the vault at `root`: a new note is created stamped
-/// (`vault_ops::new_note_text`) in a vault that keeps the two keys.
+/// A new file at `path`, which must not exist, in the vault at `root`: a note is created stamped in
+/// a vault that keeps the two keys (`vault_ops::create_note`).
 pub fn create_file_in(root: Option<&Path>, path: &str) -> Result<FileContent, AppError> {
+    create_file_with(root, path, "# ")
+}
+
+/// [`create_file_in`] with the text of the file.
+fn create_file_with(root: Option<&Path>, path: &str, text: &str) -> Result<FileContent, AppError> {
+    use crate::vault_ops;
     let file_path = PathBuf::from(path);
-    if let Some(parent) = file_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let default_content = "# ";
-    let default_content = &match root {
-        Some(root) => {
-            // the path as the vault knows it (a folder reached through a link inside it)
-            let resolved =
-                crate::vault_ops::resolve_lenient(&file_path).unwrap_or(file_path.clone());
-            crate::vault_ops::new_note_text(root, &resolved, default_content)
-        }
-        None => default_content.to_string(),
+    // the path as the vault knows it (a folder reached through a link inside it)
+    let resolved = vault_ops::resolve_lenient(&file_path).unwrap_or(file_path.clone());
+    let in_vault = root.and_then(|r| Some((r, crate::vault_events::rel_of(r, &resolved)?)));
+    let written = match in_vault {
+        Some((root, rel)) => vault_ops::create_note(root, &rel, &file_path, text),
+        None => vault_ops::create_bytes(&file_path, text.as_bytes())
+            .map(|made| made.then(|| text.to_string())),
     };
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file_path)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                AppError::AlreadyExists(path.to_string())
-            } else {
-                AppError::Io(error.to_string())
-            }
-        })?;
-    if let Err(error) = file.write_all(default_content.as_bytes()) {
-        let _ = fs::remove_file(&file_path);
-        return Err(AppError::Io(error.to_string()));
-    }
+    let content = written
+        .map_err(|e| match e {
+            // a folder that went away is a failed write, as any other
+            vault_ops::VaultOpError::NotFound(m) => AppError::Io(m),
+            e => crate::commands::vault_edit::op_err(e),
+        })?
+        .ok_or_else(|| AppError::AlreadyExists(path.to_string()))?;
     crate::telemetry::track("file_created");
     Ok(FileContent {
         path: path.to_string(),
-        content: default_content.to_string(),
+        content,
         modified_at: modified_time(&file_path),
     })
 }
 
 #[tauri::command]
-pub async fn create_file(
+pub async fn create_file<R: Runtime>(
     path: String,
-    webview: tauri::Webview,
-    app: tauri::AppHandle,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
 ) -> Result<FileContent, AppError> {
     let state = authorized_state(&app, &webview, &[&path])?;
     let root = state
@@ -843,7 +842,63 @@ pub async fn create_file(
         .read()
         .as_deref()
         .and_then(|r| r.canonicalize().ok());
-    blocking(move || create_file_in(root.as_deref(), &path)).await
+    let window = WindowCreates::of(&app, webview.label());
+    blocking(move || {
+        let made = create_file_in(root.as_deref(), &path)?;
+        window.made(Path::new(&made.path), None);
+        Ok(made)
+    })
+    .await
+}
+
+/// `content` in a new file beside `source`: `note copy.md`, or the first of `note copy 2.md`,
+/// `note copy 3.md`… that is free.
+fn duplicate_file_in(
+    root: Option<&Path>,
+    source: &Path,
+    content: &str,
+) -> Result<FileContent, AppError> {
+    let part = |p: Option<&std::ffi::OsStr>| p.map(|p| p.to_string_lossy().into_owned());
+    let stem = part(source.file_stem())
+        .ok_or_else(|| AppError::InvalidPath(source.to_string_lossy().into_owned()))?;
+    let suffix = part(source.extension()).map_or(String::new(), |ext| format!(".{ext}"));
+    let base = format!("{stem} copy");
+    crate::vault_ops::first_free(&base, crate::vault_ops::Numbering::FromTwo, |name| {
+        let target = source.with_file_name(format!("{name}{suffix}"));
+        match create_file_with(root, &target.to_string_lossy(), content) {
+            Err(AppError::AlreadyExists(_)) => Ok(None),
+            made => made.map(Some),
+        }
+    })
+}
+
+/// "Duplicate": `content` (what the user sees of the file at `path`, saved or not) as a new file
+/// beside it, never over another. Answers the new file's path.
+#[tauri::command]
+pub async fn duplicate_file<R: Runtime>(
+    path: String,
+    content: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<String, AppError> {
+    // the folder too: the copy goes there, and a single-file window reaches only its own file
+    let folder = Path::new(&path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let state = authorized_state(&app, &webview, &[&path, &folder])?;
+    let root = state
+        .workspace_root
+        .read()
+        .as_deref()
+        .and_then(|r| r.canonicalize().ok());
+    let window = WindowCreates::of(&app, webview.label());
+    blocking(move || {
+        let made = duplicate_file_in(root.as_deref(), Path::new(&path), &content)?;
+        window.made(Path::new(&made.path), None);
+        Ok(made.path)
+    })
+    .await
 }
 
 pub fn create_directory_impl(path: &str) -> Result<DirEntry, AppError> {
@@ -934,37 +989,24 @@ fn create_sidebar_entry_with(
         ));
     }
 
-    let mut suffix = 1_u64;
-    loop {
-        let numbered = |base: &str| {
-            if suffix == 1 {
-                base.to_string()
-            } else {
-                format!("{base} {suffix}")
-            }
-        };
-        let candidate = match kind {
-            SidebarEntryKind::File => parent.join(format!("{}.md", numbered("Untitled"))),
-            SidebarEntryKind::Folder => parent.join(numbered("Untitled Folder")),
-        };
-        let result = create_candidate(&candidate, kind);
-        match result {
+    let (base, suffix) = match kind {
+        SidebarEntryKind::File => ("Untitled", ".md"),
+        SidebarEntryKind::Folder => ("Untitled Folder", ""),
+    };
+    crate::vault_ops::first_free(base, crate::vault_ops::Numbering::FromTwo, |name| {
+        match create_candidate(&parent.join(format!("{name}{suffix}")), kind) {
             Ok(mut entry) => {
                 // Created through a symlinked folder: the entry belongs to the path the user
                 // opened (`.agents/skills/x`), not to the real folder it was written into.
                 if parent != parent_path && parent_path.starts_with(&root) {
                     entry.path = parent_path.join(&entry.name).to_string_lossy().into_owned();
                 }
-                return Ok(entry);
+                Ok(Some(entry))
             }
-            Err(AppError::AlreadyExists(_)) => {
-                suffix = suffix
-                    .checked_add(1)
-                    .ok_or_else(|| AppError::Io("Untitled name counter overflowed".into()))?;
-            }
-            Err(error) => return Err(error),
+            Err(AppError::AlreadyExists(_)) => Ok(None),
+            Err(error) => Err(error),
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1018,16 +1060,23 @@ fn create_sidebar_entry_for_snapshot(
 }
 
 #[tauri::command]
-pub async fn create_sidebar_entry(
+pub async fn create_sidebar_entry<R: Runtime>(
     parent_path: String,
     kind: SidebarEntryKind,
-    webview: tauri::Webview,
-    app: tauri::AppHandle,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
 ) -> Result<DirEntry, AppError> {
     let state = app.state::<AppState>().get_or_create(webview.label());
     let (root, epoch) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
+    let window = WindowCreates::of(&app, webview.label());
     blocking(move || {
-        create_sidebar_entry_for_snapshot(&state, Path::new(&parent_path), &root, epoch, kind)
+        let parent = Path::new(&parent_path);
+        let entry = create_sidebar_entry_for_snapshot(&state, parent, &root, epoch, kind)?;
+        // the watcher tells of a new folder
+        if !entry.is_dir {
+            window.made(Path::new(&entry.path), None);
+        }
+        Ok(entry)
     })
     .await
 }
@@ -2160,6 +2209,78 @@ mod tests {
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), AppError::AlreadyExists(_)));
         assert_eq!(fs::read_to_string(path).unwrap(), "do not overwrite");
+    }
+
+    /// The new file is never seen empty at its name, and one another program makes there first stays.
+    #[test]
+    fn a_created_file_appears_whole_and_never_replaces_one_made_meanwhile() {
+        use crate::cli::testkit::while_another_program_saves;
+        let (_d, root, _path) = stamping_vault("x");
+        for vault in [Some(root.as_path()), None] {
+            let path = root.join("raced.md");
+            let p = path.to_string_lossy().into_owned();
+            let locked = std::rc::Rc::new(std::cell::Cell::new(None));
+            let (seen, at) = (locked.clone(), path.clone());
+            before_rename_hook(Some(Box::new(move |target| {
+                if target == at {
+                    seen.set(Some((at.exists(), crate::vault_ops::note_writes_free())));
+                }
+            })));
+            let made = create_file_in(vault, &p);
+            before_rename_hook(None);
+            assert!(fs::read_to_string(&path).unwrap() == made.unwrap().content);
+            let (existed, free) = locked.get().expect("committed from a temporary file");
+            assert!(!existed, "seen before it was whole");
+            assert!(
+                vault.is_none() || !free,
+                "stamped under the note-write lock"
+            );
+            fs::remove_file(&path).unwrap();
+
+            let raced =
+                while_another_program_saves(path.clone(), "theirs", || create_file_in(vault, &p));
+            assert!(matches!(raced, Err(AppError::AlreadyExists(said)) if said == p));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
+            fs::remove_file(&path).unwrap();
+        }
+        // the sidebar takes the next name
+        let entry = while_another_program_saves(root.join("Untitled.md"), "theirs", || {
+            create_sidebar_entry_impl(&root, &root, SidebarEntryKind::File).unwrap()
+        });
+        assert_eq!(entry.name, "Untitled 2.md");
+        let left = fs::read_dir(&root).unwrap().flatten();
+        assert!(!left
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .any(|n| n.starts_with(".~")));
+    }
+
+    #[test]
+    fn a_duplicate_takes_the_next_free_name_and_never_replaces_a_file() {
+        use crate::cli::testkit::while_another_program_saves;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        crate::vault_ops::keep_off_for_test(&root);
+        let copy = |name: &str| {
+            let made = duplicate_file_in(Some(&root), &root.join(name), "text").unwrap();
+            assert_eq!(fs::read_to_string(&made.path).unwrap(), "text");
+            made.path
+        };
+        let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+        assert_eq!(copy("Plan.md"), at("Plan copy.md"));
+        assert_eq!(copy("v1.2 notes.txt"), at("v1.2 notes copy.txt"));
+        assert_eq!(copy("Makefile"), at("Makefile copy"));
+        let raced = root.join("Plan copy 2.md");
+        let made = while_another_program_saves(raced.clone(), "theirs", || copy("Plan.md"));
+        assert_eq!(made, at("Plan copy 3.md"));
+        assert_eq!(fs::read_to_string(raced).unwrap(), "theirs");
+        #[cfg(unix)]
+        {
+            // a link to nothing holds its name
+            let link = root.join("Plan copy 4.md");
+            std::os::unix::fs::symlink(root.join("gone.md"), &link).unwrap();
+            assert_eq!(copy("Plan.md"), at("Plan copy 5.md"));
+            assert!(link.is_symlink() && !root.join("gone.md").exists());
+        }
     }
 
     #[test]

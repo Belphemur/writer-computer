@@ -6,7 +6,7 @@ import { katexLibrary } from "./katex-loader";
 import { closeEditorSearch } from "./editor-search-store";
 import { findOuterScroller, recordScrollPerFrame, scrollPosToSafeTop } from "./editor-scroll";
 import { createEditorExtensions } from "./editor-extensions";
-import { findHeadingBySlug } from "./link-navigation";
+import { anchorNotFoundNotice, anchorPosition } from "./link-navigation";
 import { advanceViewportParse } from "./viewport-parse";
 import * as editorApi from "@/hooks/editor-api";
 import { registerEditorView } from "@/lib/editor-views";
@@ -211,18 +211,16 @@ export function useProsemarkEditor(
         if (applyPendingLine(view, filePath, scrollContainer)) {
           // Line revealed (content search): it wins over a heading anchor and the saved scroll.
         } else if (pendingAnchor !== undefined) {
-          const heading = findHeadingBySlug(content, pendingAnchor.anchor);
-          if (heading) {
+          const pos = anchorPosition(view, content, pendingAnchor.anchor);
+          if (pos !== undefined) {
             requestAnimationFrame(() => {
               if (disposedRef.current) return;
-              scrollPosToSafeTop(view, scrollContainer, heading.pos, "auto");
+              scrollPosToSafeTop(view, scrollContainer, pos, "auto");
             });
           } else {
             scrollContainer.scrollTo({ top: 0, behavior: "auto" });
             if (!pendingAnchor.quiet) {
-              showEditorNotice(
-                `Heading "#${pendingAnchor.anchor}" not found in ${getFileName(filePath)}`,
-              );
+              showEditorNotice(anchorNotFoundNotice(pendingAnchor.anchor, getFileName(filePath)));
             }
           }
         } else {

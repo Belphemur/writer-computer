@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import vectors from "@shared/list-text-vectors.json";
+import { jsonEqual } from "@/lib/json-equal";
 import { joinList } from "@/lib/property-conversion";
 import {
   canonicalPropertyKey,
@@ -10,7 +11,6 @@ import {
   editTargetFor,
   inferColumnKind,
   itemText,
-  jsonEqual,
   parseCellText,
   parseListText,
   parseWikiLinkText,

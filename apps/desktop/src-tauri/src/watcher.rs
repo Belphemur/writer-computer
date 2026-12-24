@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 const SELF_WRITE_TTL: Duration = Duration::from_secs(2);
 pub(crate) const DEBOUNCE_MS: u64 = 300;
@@ -107,6 +107,35 @@ fn file_change_payload(path: &Path, kind: &str, root: &Path, epoch: u64) -> File
             epoch,
         }),
     }
+}
+
+/// Tells the window that the folder of `path` lists something else now.
+fn emit_listing_changed<R: Runtime>(
+    handle: &AppHandle<R>,
+    label: &str,
+    path: &Path,
+    root: &Path,
+    epoch: u64,
+) {
+    if let Some(parent) = path.parent() {
+        wlog!("emit fs:directory-changed (parent) {}", parent.display());
+        let payload = file_change_payload(parent, "modified", root, epoch);
+        let _ = handle.emit_to(label, "fs:directory-changed", payload);
+    }
+}
+
+/// Tells the window of a file Writer made in it at `path` what the watcher tells of one made
+/// outside: a write that is marked as Writer's own ([`record_write`]) is silent there.
+pub(crate) fn emit_file_created<R: Runtime>(
+    handle: &AppHandle<R>,
+    label: &str,
+    path: &Path,
+    root: &Path,
+    epoch: u64,
+) {
+    let payload = file_change_payload(path, "created", root, epoch);
+    let _ = handle.emit_to(label, "fs:file-changed", payload);
+    emit_listing_changed(handle, label, path, root, epoch);
 }
 
 /// Check the workspace ignore matcher, if any. Returns `false` when no
@@ -696,22 +725,7 @@ pub fn start_watcher(
                     // non-`.md` file changes, folder deletes, and Finder
                     // moves never trigger a sidebar refresh.
                     if !is_dir {
-                        if let Some(parent) = path.parent() {
-                            wlog!("emit fs:directory-changed (parent) {}", parent.display());
-                            let parent_payload = FileChangeEvent {
-                                path: parent.to_string_lossy().to_string(),
-                                kind: "modified".to_string(),
-                                workspace: Some(WorkspaceIdentity {
-                                    root: watched_root.to_string_lossy().into_owned(),
-                                    epoch: captured_epoch,
-                                }),
-                            };
-                            let _ = handle.emit_to(
-                                label.clone(),
-                                "fs:directory-changed",
-                                &parent_payload,
-                            );
-                        }
+                        emit_listing_changed(&handle, &label, path, &watched_root, captured_epoch);
                     }
                 }
             }

@@ -4,7 +4,7 @@
 use super::args::Args;
 use super::format::{list_lines, render, Table};
 use super::registry::{self, CommandSpec};
-use super::{CliError, Ctx, Target};
+use super::{create_note, create_note_numbered, CliError, Ctx, Target};
 use crate::bases::document::Document;
 use crate::bases::query::{equality_properties, pushdown_hint, BaseQueryResult, CompareOp};
 use crate::bases::value::Value;
@@ -190,20 +190,10 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
             format!("{folder}/{n}")
         }
     };
-    let mut c = ctx.confine(&join(&file_name))?;
-    if c.abs.exists() {
-        if name.is_some() {
-            return Err(CliError::fail(format!("{} already exists", c.rel)));
-        }
-        let mut n = 1;
-        loop {
-            let cand = ctx.confine(&join(&format!("{base_name} {n}.md")))?;
-            if !cand.abs.exists() {
-                c = cand;
-                break;
-            }
-            n += 1;
-        }
+    let c = ctx.confine(&join(&file_name))?;
+    let taken = || CliError::fail(format!("{} already exists", c.rel));
+    if name.is_some() && c.abs.exists() {
+        return Err(taken());
     }
     // Writer sets both keys when it creates the note, so a view filtered on one would not match
     // the note just made: refuse rather than report a creation that is not in the view
@@ -217,9 +207,6 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
                 "Writer keeps {key}: a note created from a view filtered on it would not match"
             )));
         }
-    }
-    if let Some(parent) = c.abs.parent() {
-        std::fs::create_dir_all(parent)?;
     }
     // composed in memory and written once: a write per property would stamp the note each time
     let mut text = args.get("content").unwrap_or("").to_string();
@@ -247,6 +234,10 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
         text = patch::set_property(&text, "tags", &Json::Array(tags), Some(ValueType::List))
             .map_err(vault_ops::VaultOpError::from)?;
     }
-    vault_ops::write_note(root, &c.rel, &text, vault_ops::Origin::Edit)?;
-    Ok(format!("Created {}\n", c.rel))
+    let made = if name.is_some() {
+        create_note(ctx, &c, &text)?.ok_or_else(taken)?
+    } else {
+        create_note_numbered(ctx, &c, &text)?
+    };
+    Ok(format!("Created {made}\n"))
 }

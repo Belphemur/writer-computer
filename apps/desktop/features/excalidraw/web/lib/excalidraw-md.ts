@@ -82,17 +82,6 @@ export function drawingFormatOf(path: string): DrawingFormat | null {
 // Scene helpers
 // ---------------------------------------------------------------------------------------------
 
-export function emptyScene(source = "https://excalidraw.com"): Scene {
-  return {
-    type: "excalidraw",
-    version: 2,
-    source,
-    elements: [],
-    appState: { gridSize: null, viewBackgroundColor: "#ffffff" },
-    files: {},
-  };
-}
-
 function asScene(value: unknown): Scene {
   if (!value || typeof value !== "object") throw new Error("the drawing data is not an object");
   const v = value as Partial<Scene>;
@@ -469,20 +458,4 @@ export function serializeDrawing(parsed: ParsedDrawing, next: DrawingState): str
     lines.splice(sectionInsertAt(layout, true), 0, "## Text Elements", ...texts);
   }
   return lines.join(layout.eol);
-}
-
-// ---------------------------------------------------------------------------------------------
-// New drawings
-// ---------------------------------------------------------------------------------------------
-
-const NEW_FRONT_MATTER = "---\n\nexcalidraw-plugin: parsed\ntags: [excalidraw]\n\n---\n";
-const BANNER =
-  "==⚠  Switch to EXCALIDRAW VIEW in the MORE OPTIONS menu of this document. ⚠== You can decompress Drawing data with the command palette: 'Decompress current Excalidraw file'. For more info check in plugin settings under 'Saving'\n\n\n";
-
-/** The text of a new, empty `.excalidraw.md` drawing (compressed, the plugin's default). */
-export function newDrawingText(format: DrawingFormat = "md"): string {
-  const scene = emptyScene();
-  if (format === "plain") return `${JSON.stringify(scene, null, 2)}\n`;
-  const body = encodeBody(scene, "compressed-json").join("\n");
-  return `${NEW_FRONT_MATTER}${BANNER}# Excalidraw Data\n\n## Text Elements\n%%\n## Drawing\n\`\`\`compressed-json\n${body}\n\`\`\`\n%%\n`;
 }

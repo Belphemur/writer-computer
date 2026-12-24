@@ -2,6 +2,7 @@
 //! The rules and the one write path are `crate::attachments`; this file only
 //! authorizes, reads the setting and moves bytes.
 
+use super::vault_edit::WindowCreates;
 use crate::attachments::{self, AttachmentError, Source};
 use crate::dropped;
 use crate::error::AppError;
@@ -9,7 +10,7 @@ use crate::state::AppState;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tauri::Manager;
+use tauri::{Manager, Runtime};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AttachmentSaved {
@@ -85,7 +86,9 @@ fn target_for(
     }
 }
 
-fn saved(s: attachments::Saved) -> AttachmentSaved {
+/// The answer for a file just copied into the vault, the window's own new file.
+fn saved(window: &WindowCreates<tauri::Wry>, s: attachments::Saved) -> AttachmentSaved {
+    window.made(&s.abs_path, None);
     AttachmentSaved {
         absolute_path: s.abs_path.to_string_lossy().to_string(),
         relative_path: s.rel_path,
@@ -123,12 +126,15 @@ pub async fn save_attachment(
         super::settings::get_merged_string_setting(&app, &label, attachments::SETTING_KEY)?;
     super::blocking(move || {
         let target = target_for(&app, &label, &meta.note_path, &setting)?;
-        Ok(saved(attachments::save(
-            &target.root,
-            &target.folder,
-            &meta.name,
-            Source::Bytes(&bytes),
-        )?))
+        Ok(saved(
+            &WindowCreates::of(&app, &label),
+            attachments::save(
+                &target.root,
+                &target.folder,
+                &meta.name,
+                Source::Bytes(&bytes),
+            )?,
+        ))
     })
     .await
 }
@@ -162,7 +168,7 @@ pub async fn import_attachment_file(
             )),
             dropped::Dropped::Outside { is_dir: false } => {
                 dropped::copy_file(&target.root, &target.folder, source)
-                    .map(saved)
+                    .map(|s| saved(&WindowCreates::of(&app, &label), s))
                     .map_err(AppError::Refused)
             }
         }
@@ -187,12 +193,15 @@ pub async fn import_attachment_url(
     let downloaded = attachments::download_image(&url, &fallback_stem).await?;
     super::blocking(move || {
         let target = target_for(&app, &label, &note_path, &setting)?;
-        Ok(saved(attachments::save(
-            &target.root,
-            &target.folder,
-            &downloaded.name,
-            Source::Bytes(&downloaded.bytes),
-        )?))
+        Ok(saved(
+            &WindowCreates::of(&app, &label),
+            attachments::save(
+                &target.root,
+                &target.folder,
+                &downloaded.name,
+                Source::Bytes(&downloaded.bytes),
+            )?,
+        ))
     })
     .await
 }
@@ -202,11 +211,11 @@ pub async fn import_attachment_url(
 /// as `InVault` for the frontend to move through `relocate_entry` (links rewritten, never copied).
 /// Paths in the outcomes are vault-relative.
 #[tauri::command]
-pub async fn drop_import(
+pub async fn drop_import<R: Runtime>(
     dest_dir: String,
     sources: Vec<String>,
-    webview: tauri::Webview,
-    app: tauri::AppHandle,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
 ) -> Result<Vec<dropped::Outcome>, AppError> {
     let state = app.state::<AppState>().get_or_create(webview.label());
     state.authorize_path(Path::new(&dest_dir))?;
@@ -215,11 +224,24 @@ pub async fn drop_import(
         .read()
         .clone()
         .ok_or_else(|| AppError::InvalidPath("no vault is open".into()))?;
+    let window = WindowCreates::of(&app, webview.label());
     super::blocking(move || {
         let root = root.canonicalize()?;
         let dest = dropped::folder_rel(&root, Path::new(&dest_dir)).map_err(AppError::Refused)?;
         let sources: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
-        Ok(dropped::import_into(&root, &dest, &sources))
+        let outcomes = dropped::import_into(&root, &dest, &sources);
+        for outcome in &outcomes {
+            // a folder arrives whole by a rename, which the watcher tells of as a folder
+            if let dropped::Outcome::Copied {
+                path,
+                is_dir: false,
+                ..
+            } = outcome
+            {
+                window.made(&root.join(path), None);
+            }
+        }
+        Ok(outcomes)
     })
     .await
 }

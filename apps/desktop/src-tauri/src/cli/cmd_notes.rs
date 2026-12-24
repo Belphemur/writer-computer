@@ -4,7 +4,7 @@
 
 use super::args::Args;
 use super::registry::{self, CommandSpec};
-use super::{CliError, Ctx, Target};
+use super::{create_note, create_note_numbered, CliError, Ctx, Target};
 use crate::index::frontmatter;
 use crate::index::markdown;
 use crate::vault_ops;
@@ -49,27 +49,13 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         (None, Some(n)) => (with_md(n), true),
         (None, None) => ("Untitled.md".to_string(), false),
     };
-    let mut c = ctx.confine(&input)?;
-    if !explicit && c.abs.exists() && !overwrite {
-        // Untitled, Untitled 1, ...
-        let mut n = 1;
-        loop {
-            let cand = ctx.confine(&format!("Untitled {n}.md"))?;
-            if !cand.abs.exists() {
-                c = cand;
-                break;
-            }
-            n += 1;
-        }
-    }
+    let c = ctx.confine(&input)?;
+    let taken = || CliError::fail(format!("{} already exists (use the overwrite flag)", c.rel));
     let existed = c.abs.exists();
-    if existed && !overwrite {
-        return Err(CliError::fail(format!(
-            "{} already exists (use the overwrite flag)",
-            c.rel
-        )));
+    if existed && explicit && !overwrite {
+        return Err(taken());
     }
-    if existed && !c.abs.is_file() {
+    if existed && overwrite && !c.abs.is_file() {
         return Err(CliError::fail(format!("{} is not a file", c.rel)));
     }
     let mut text = String::new();
@@ -92,6 +78,14 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             text.push('\n');
         }
         text.push_str(content);
+    }
+    if !overwrite {
+        let made = if explicit {
+            create_note(ctx, &c, &text)?.ok_or_else(taken)?
+        } else {
+            create_note_numbered(ctx, &c, &text)?
+        };
+        return Ok(format!("Created {made}\n"));
     }
     if let Some(parent) = c.abs.parent() {
         std::fs::create_dir_all(parent)?;

@@ -176,7 +176,7 @@ describe("resolveWikiLink", () => {
   test("same-file fragment links resolve to the current file without asking", async () => {
     const resolve = resolver(null);
     const result = await resolveWikiLink("#^0f681f|alias", "/vault/Self.md", resolve);
-    expect(result).toEqual({ kind: "internal", path: "/vault/Self.md" });
+    expect(result).toEqual({ kind: "internal", path: "/vault/Self.md", fragment: "^0f681f" });
     expect(resolve).not.toHaveBeenCalled();
   });
 
@@ -456,8 +456,10 @@ describe("linkAnchor: what a #fragment asks for", () => {
     ["Note", "Getting Started!", "getting-started"],
     ["Note", "A#Deep Dive", "deep-dive"],
     ["Note", "A#", "a"],
-    ["Note", "^block-id", null],
-    ["Note", "A#^block-id", null],
+    ["Note", "^block-id", "^block-id"],
+    ["Note", "A#^block-id", "^block-id"],
+    ["Note", "^not an id", null],
+    ["Note", "^", null],
     ["Note", "", null],
     ["Note", null, null],
     ["Tasks.base", "Open Tasks", "Open Tasks"],
@@ -485,10 +487,11 @@ describe("resolveWikiLink fragments", () => {
     });
   });
 
-  test("a block link opens the note without a fragment", async () => {
+  test("a block link carries its id, caret kept, so the editor reveals that block", async () => {
     expect(await resolveWikiLink("Note#^abc", "/v/a.md", resolve)).toEqual({
       kind: "internal",
       path: "/v/Note.md",
+      fragment: "^abc",
     });
   });
 });

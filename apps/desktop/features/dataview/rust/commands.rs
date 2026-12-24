@@ -6,10 +6,12 @@
 
 use crate::commands::blocking;
 use crate::commands::index::{ensure_ready, window_index};
+use crate::commands::vault_edit::create_vault_file;
 use crate::dql;
 use crate::error::AppError;
-use crate::vault_ops;
+use crate::vault_ops::{self, Confined, VaultOpError};
 use serde::Serialize;
+use std::path::Path;
 use tauri::Runtime;
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -97,8 +99,9 @@ pub async fn dql_convert<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<String, AppError> {
-    blocking(move || {
-        let (_, index) = window_index(&app, &webview)?;
+    let (handle, window) = (app.clone(), webview.clone());
+    let (index, base) = blocking(move || {
+        let (_, index) = window_index(&handle, &window)?;
         ensure_ready(&index)?;
         let lowered = dql::lower(&text).map_err(|e| AppError::Refused(e.to_string()))?;
         let base = lowered.base_text().map_err(|u| {
@@ -107,44 +110,18 @@ pub async fn dql_convert<R: Runtime>(
                 u[0].clause, u[0].reason
             ))
         })?;
-        let note = vault_ops::confine_markdown(index.root(), &note_path).map_err(op_err)?;
-        let dir = note
-            .abs
-            .parent()
-            .ok_or_else(|| AppError::InvalidPath(note.rel.clone()))?
-            .to_path_buf();
-        let mut n = 1;
-        let abs = loop {
-            let name = if n == 1 {
-                "Dataview query.base".to_string()
-            } else {
-                format!("Dataview query {n}.base")
-            };
-            let candidate = dir.join(name);
-            if !candidate.exists() {
-                break candidate;
-            }
-            n += 1;
-        };
-        vault_ops::write_text(&abs, &base).map_err(op_err)?;
-        // the embed `![[...]]` resolves at once; a failed refresh is the watcher's to repair
-        let _ = index.index_paths_blocking(vec![abs.clone()]);
-        let rel = abs
-            .strip_prefix(index.root())
-            .map_err(|_| AppError::InvalidPath(note.rel.clone()))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        Ok(rel)
+        Ok((index, base))
     })
-    .await
+    .await?;
+    // indexed, so the embed `![[...]]` resolves at once
+    let create = move |root: &Path| create_base(root, &note_path, &base);
+    create_vault_file(&webview, &app, Some(index), create).await
 }
 
-fn op_err(e: vault_ops::VaultOpError) -> AppError {
-    match e {
-        vault_ops::VaultOpError::NotFound(m) => AppError::NotFound(m),
-        vault_ops::VaultOpError::Invalid(m) => AppError::InvalidPath(m),
-        other => AppError::Io(other.to_string()),
-    }
+/// The converted query as a new file beside its note, never over another.
+fn create_base(root: &Path, note_path: &str, base: &str) -> Result<Confined, VaultOpError> {
+    let note = vault_ops::confine_markdown(root, note_path)?;
+    vault_ops::create_beside(root, &note, "Dataview query", ".base", base.as_bytes())
 }
 
 #[cfg(test)]
@@ -170,5 +147,35 @@ mod tests {
         assert!(l.live_text.is_some());
         assert!(!l.convertible);
         assert_eq!(l.unmapped[0].clause, "GROUP BY");
+    }
+
+    #[test]
+    fn a_converted_query_is_a_new_base_beside_its_note_and_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("Notes")).unwrap();
+        std::fs::write(root.join("Notes/Plan.md"), "").unwrap();
+        std::fs::write(root.join("Top.md"), "").unwrap();
+        let convert = |note: &str| create_base(&root, note, "views: []\n").unwrap();
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(convert("Top.md").rel, "Dataview query.base");
+        // another program makes the file between the look and the write
+        let made = crate::cli::testkit::while_another_program_saves(
+            root.join("Notes/Dataview query.base"),
+            "theirs",
+            || convert(root.join("Notes/Plan.md").to_str().unwrap()),
+        );
+        assert_eq!(read("Notes/Dataview query.base"), "theirs");
+        assert_eq!(made.rel, "Notes/Dataview query 2.base");
+        assert_eq!(made.abs, root.join(&made.rel));
+        assert_eq!(read(&made.rel), "views: []\n");
+        #[cfg(unix)]
+        {
+            // a link to nothing holds its name
+            let link = root.join("Dataview query 2.base");
+            std::os::unix::fs::symlink(root.join("gone.base"), link).unwrap();
+            assert_eq!(convert("Top.md").rel, "Dataview query 3.base");
+            assert!(!root.join("gone.base").exists());
+        }
     }
 }

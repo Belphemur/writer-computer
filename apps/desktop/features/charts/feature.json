@@ -1,0 +1,42 @@
+{
+  "id": "charts",
+  "name": "Charts",
+  "version": "1.0.0",
+  "description": "Charts in .chart files, fed by a view of a base or a table in a note: a chart tab, charts embedded in notes, images, and agent commands (writer chart:*) with the writer-charts skill.",
+  "enabledByDefault": true,
+  "activation": ["onFileKind:chart"],
+  "memory": {
+    "level": "medium",
+    "note": "ECharts (about 0.6 MB) loads when the first chart opens or a note shows one; nothing runs in the background. The writer chart commands and the writer-charts skill are read at launch; a chart's data is read when a command or a view asks for it."
+  },
+  "rust": {
+    "commands": ["chart_table", "chart_new"],
+    "skills": ["writer-charts"],
+    "cliCommands": [
+      "chart:create",
+      "chart:update",
+      "chart:read",
+      "chart:data",
+      "chart:preview",
+      "chart:export"
+    ],
+    "ipcCommands": ["charts:export", "charts:preview"],
+    "fileKinds": ["chart"]
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "charts.new-chart",
+        "label": "New chart",
+        "description": "Create a chart next to the open note",
+        "when": "workspace-window"
+      }
+    ],
+    "editorExtensions": ["charts.embeds"],
+    "slots": ["charts.chart-tab"],
+    "menus": {
+      "sidebar-create": ["charts.new-chart"]
+    },
+    "ipcRequests": ["charts.render"]
+  }
+}

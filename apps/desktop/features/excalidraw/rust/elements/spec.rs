@@ -282,17 +282,5 @@ pub fn parse_spec(json: &str) -> Result<Spec, SpecError> {
     })
 }
 
-/// The one message for a list of problems (a single one stays a plain line).
-pub fn problems_message(problems: &[String]) -> String {
-    match problems {
-        [one] => one.clone(),
-        many => format!(
-            "{} problems:\n{}",
-            many.len(),
-            many.iter()
-                .map(|p| format!("  {p}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    }
-}
+/// The one message for a list of problems, core's (`cli::problems_message`): charts use it too.
+pub use crate::cli::problems_message;

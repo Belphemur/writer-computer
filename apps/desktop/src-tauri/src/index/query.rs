@@ -347,6 +347,19 @@ fn link_entry(r: &rusqlite::Row, o: usize) -> rusqlite::Result<LinkEntry> {
     })
 }
 
+/// The block a block id names in a note (`Index::block`): what it is (`table`) and its 1-based
+/// file lines, `start_line..=end_line` the block, `id_line` the `^id` line.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockRange {
+    /// The id as the note writes it, without its caret.
+    pub id: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub id_line: u32,
+}
+
 #[cfg(test)]
 fn require_file_id(conn: &Connection, path: &str) -> Res<i64> {
     conn.query_row("SELECT id FROM files WHERE path = ?1", [path], |r| r.get(0))
@@ -903,6 +916,37 @@ impl Index {
                 folders,
                 size,
             })
+        })
+    }
+
+    /// The block `^id` names in the indexed note `path` (vault-relative): `Ok(None)` when the note
+    /// has no block with that id, an `Invalid` error when the note is not in the index. The caret
+    /// is optional; ids match without regard to case and a repeated id names its first block. This
+    /// is how `[[Note#^id]]` resolves once `Note` has (`resolve_link`).
+    pub fn block(&self, path: &str, id: &str) -> Res<Option<BlockRange>> {
+        let id = id.strip_prefix('^').unwrap_or(id).to_string();
+        self.read(|c| {
+            let file: Option<i64> = c
+                .query_row("SELECT id FROM files WHERE path = ?1", [path], |r| r.get(0))
+                .optional()?;
+            let Some(file) = file else {
+                return Err(IndexError::Invalid(format!("not in the index: {path}")));
+            };
+            Ok(c.query_row(
+                "SELECT block_id, kind, start_line, end_line, id_line FROM blocks \
+                 WHERE file_id = ?1 AND block_id = ?2 COLLATE NOCASE ORDER BY id_line LIMIT 1",
+                rusqlite::params![file, id],
+                |r| {
+                    Ok(BlockRange {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        start_line: r.get(2)?,
+                        end_line: r.get(3)?,
+                        id_line: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
         })
     }
 

@@ -1,5 +1,5 @@
 //! Vault index: a SQLite cache of file metadata, frontmatter properties, tags,
-//! links, headings and tasks (Obsidian Bases spec, section 4.1).
+//! links, headings, tasks and the tables block ids name (Obsidian Bases spec, section 4.1).
 //!
 //! This module is deliberately free of `tauri::` types so the Tauri app
 //! (`commands/index.rs`) and the standalone `writer` CLI share one
@@ -39,6 +39,8 @@ mod search_where;
 pub mod snapshot;
 pub(crate) mod yaml;
 
+#[cfg(test)]
+mod block_tests;
 #[cfg(test)]
 mod chat_tests;
 #[cfg(test)]
@@ -448,6 +450,13 @@ impl Index {
     /// Queue a scan (cold build or warm diff) and return immediately.
     pub fn start_scan(&self) -> Result<(), IndexError> {
         self.send(Job::Scan(None))
+    }
+
+    /// Tests outside `index/`: index under `policy` (a feature switched off) instead of the
+    /// process-wide one, from the next scan on (`Shared::policy`).
+    #[cfg(test)]
+    pub(crate) fn set_policy_for_test(&self, policy: Option<crate::code_files::Policy>) {
+        *self.shared.policy_override.lock() = policy;
     }
 
     /// Scan and wait for the result.

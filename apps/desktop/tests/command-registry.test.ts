@@ -79,6 +79,7 @@ describe("palette built-in commands", () => {
       "agent.projects",
       "agent.archive-project",
       "agent.unarchive-project",
+      "charts.new-chart",
       "excalidraw.new-drawing",
       "git.settings",
       "graph.open",

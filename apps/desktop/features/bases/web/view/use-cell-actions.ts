@@ -3,7 +3,7 @@ import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { toAbsolutePath } from "../lib/paths";
 import { activateLink, openPath, wikiLinkTarget, type WikiLinkReport } from "@/lib/link-activation";
 import type { CellActions } from "./cell-view";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 
 /** Cells never replace the Bases view: every gesture, a plain click included, opens a new tab. */
 const CELL_INTENT = "new-tab-active";

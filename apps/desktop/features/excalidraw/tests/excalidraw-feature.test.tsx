@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 
+import { invoke } from "@tauri-apps/api/core";
 import { DESKTOP, importsOf, sourceFiles, staticGraph } from "@tests/helpers/import-graph";
 import { createFeatureHost } from "@/lib/features/registry";
 import { slotContributions } from "@/lib/features/slots";
@@ -26,6 +27,7 @@ import {
 } from "@/components/editor-area/page-kinds";
 import { useFeatureHealth } from "@/stores/feature-health-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import { drawingsHandledNatively } from "@/lib/drawing-files";
 import schema from "@shared/settings.schema.json";
 import fragment from "../settings.schema.json";
@@ -73,6 +75,23 @@ describe("manifest contract", () => {
     expect(ids.every((id) => id.startsWith("excalidraw."))).toBe(true);
     expect(c.slots![0]!.slot).toBe("page-view:drawing");
     expect(c.ipcRequests![0]!.topic).toBe("excalidraw:render");
+  });
+
+  it("New drawing, from the palette and the sidebar, asks Rust for the file", async () => {
+    vi.mocked(invoke).mockClear();
+    useWorkspaceStore.setState({ root: "/v" });
+    const c = excalidraw.contributes!;
+    await (c.commands![0]!.run as () => Promise<void>)();
+    const [item] = c.menus!["sidebar-create"]![0]!.items("/v/Plans");
+    (item as { action: () => void }).action();
+    const asked = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd.endsWith("drawing_new"));
+    await vi.waitFor(() =>
+      expect(asked()).toEqual([
+        ["plugin:excalidraw|drawing_new", { folder: "" }, undefined],
+        ["plugin:excalidraw|drawing_new", { folder: "Plans/" }, undefined],
+      ]),
+    );
+    useWorkspaceStore.setState({ root: null });
   });
 
   it("names the Rust commands the CLI exposes", () => {

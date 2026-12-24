@@ -30,11 +30,11 @@ vi.mock("../web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
 }));
+vi.mock("@/lib/content-search", { spy: true });
 
 import {
   BaseEmbedWidget,
@@ -56,12 +56,15 @@ import {
 } from "../web/lib/embeds";
 import { foldExtension, prosemarkMarkdownSyntaxExtensions } from "@/lib/prosemark-core/main";
 import * as ipc from "../web/ipc";
+import { onIndexChanged, type IndexChangedPayload } from "@/lib/content-search";
 import * as tauri from "@/lib/tauri";
 import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
-import type { BaseQueryResult, IndexChangedEvent } from "../web/lib/types";
+import type { BaseQueryResult } from "../web/lib/types";
 import { BASE_PATH, baseDocument, taskResult } from "./helpers/bases-fixtures";
 import { open, optionNames, options, pickView, trigger } from "./helpers/view-switcher";
+import building from "@shared/index-building.json";
+import { pageSlotProps, PAGE_ACTIVE_ATTR } from "@/lib/page-visibility";
 import { withFullParse } from "@tests/helpers/parsed-state";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -75,12 +78,12 @@ const m = {
   baseQueryText: vi.mocked(ipc.baseQueryText),
   baseWriteText: vi.mocked(ipc.baseWriteText),
   notePropertySet: vi.mocked(ipc.notePropertySet),
-  onIndexChanged: vi.mocked(ipc.onIndexChanged),
+  onIndexChanged: vi.mocked(onIndexChanged),
   fileExists: vi.mocked(tauri.fileExists),
   resolveWikiLinkTarget: vi.mocked(tauri.resolveWikiLinkTarget),
 };
 
-let indexHandler: ((e: IndexChangedEvent) => void) | null;
+let indexHandler: ((e: IndexChangedPayload) => void) | null;
 let unlisten: ReturnType<typeof vi.fn>;
 let opened: string[];
 
@@ -522,6 +525,17 @@ describe("embedded base: states", () => {
     expect(host.querySelector('[role="grid"]')).not.toBeNull();
   });
 
+  it("an index being built is no error, and the base comes when it is ready", async () => {
+    m.resolveWikiLinkTarget.mockRejectedValue(`IO error: ${building.message}`);
+    await mountEmbed(fileEmbed);
+    expect(errorText()).toBe("");
+    expect(host.textContent).toContain("Indexing the vault");
+    m.resolveWikiLinkTarget.mockResolvedValue(BASE_PATH);
+    await act(async () => indexHandler!({ epoch: 1, root: "/vault", paths: [], full: true }));
+    await flush();
+    expect(host.querySelector('[role="grid"]')).not.toBeNull();
+  });
+
   it("a resolution failure is shown, not swallowed", async () => {
     m.resolveWikiLinkTarget.mockRejectedValue(new Error("lookup exploded"));
     await mountEmbed(fileEmbed);
@@ -700,6 +714,28 @@ describe("embedded base: behaviour", () => {
       await vi.advanceTimersByTimeAsync(400);
     });
     expect(queries()).toBe(q1);
+  });
+
+  it("in a tab that is not shown it only remembers it is stale, and queries once when shown", async () => {
+    await mountEmbed(fileEmbed);
+    for (const [name, value] of Object.entries(pageSlotProps("file", false))) {
+      host.setAttribute(name, String(value));
+    }
+    // moved into a hidden slot: mount again, as a kept-alive note is
+    await act(async () => root.render(null));
+    await act(async () => root.render(<EmbeddedBase embed={fileEmbed} notePath={NOTE} />));
+    await flush();
+    const queries = m.baseQuery.mock.calls.length;
+    const change = { epoch: 1, root: "/vault", paths: ["Tasks/alpha.md"], full: false };
+    await act(async () => {
+      indexHandler!(change);
+      indexHandler!(change);
+    });
+    await flush(300);
+    expect(m.baseQuery.mock.calls.length).toBe(queries);
+    host.setAttribute(PAGE_ACTIVE_ATTR, "true");
+    await flush(10);
+    expect(m.baseQuery.mock.calls.length).toBe(queries + 1);
   });
 
   it("links in cells open notes in new tabs", async () => {

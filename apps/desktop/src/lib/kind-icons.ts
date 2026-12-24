@@ -4,6 +4,7 @@
 import type { IconSvgElement } from "@hugeicons/react";
 import {
   BubbleChatIcon,
+  ChartBarLineIcon,
   CodeIcon,
   Database02Icon,
   DrawingModeIcon,
@@ -14,6 +15,7 @@ import {
 
 export const KIND_ICONS: Record<string, IconSvgElement> = {
   BubbleChatIcon,
+  ChartBarLineIcon,
   CodeIcon,
   Database02Icon,
   DrawingModeIcon,

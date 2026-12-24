@@ -23,7 +23,6 @@ vi.mock("@features/bases/web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(async () => () => {}),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),

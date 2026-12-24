@@ -1090,6 +1090,7 @@ mod tests {
                         chat: "chat-a".into(),
                         tool_call: None,
                     }),
+                    wanted: Default::default(),
                 };
                 temp(
                     call,

@@ -25,9 +25,10 @@ pub struct Rewrite {
 pub struct LinkRewrite {
     pub rewrite: RewriteLinks,
     pub referrers: Referrers,
-    /// Tests only: a file of the kind (its path and text) whose extractor reports the links
-    /// `[[Old]]` and `[[Old#H|a]]`, for the contract test of every kind that reads and rewrites
-    /// links. A kind with both and no fixture fails it.
+    /// Tests only: a file of the kind (its path and text) whose extractor reports links to `Old`,
+    /// among `[[Old]]` and `[[Old#H|a]]` (both, or one for a kind that holds a single link), for the
+    /// contract test of every kind that reads and rewrites links. A kind with both and no fixture
+    /// fails it.
     #[cfg(test)]
     pub fixture: Option<(&'static str, &'static str)>,
 }

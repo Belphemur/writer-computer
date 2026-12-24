@@ -1034,6 +1034,35 @@ fn a_contributed_command_cannot_replace_a_core_one() {
     assert_eq!(registry.names(), ["status", "open", "reveal", "active"]);
 }
 
+/// Every command the socket serves on its token alone, with no chat behind it. ADR 2026-12-02 (shell
+/// gate, addenda of 2026-12-08 and 2026-12-23) says what each may do: a new one is a decision
+/// recorded there, or is bound to a chat.
+#[test]
+fn the_commands_served_on_the_token_alone_are_the_ones_the_adr_lists() {
+    let registry = Registry::new(crate::features::ipc_commands());
+    let mut unbound: Vec<&str> = registry
+        .commands()
+        .filter(|c| c.descriptor().tools.is_empty())
+        .map(|c| c.name())
+        .collect();
+    unbound.sort_unstable();
+    assert_eq!(
+        unbound,
+        [
+            "active",
+            "charts:export",
+            "charts:preview",
+            "excalidraw:export",
+            "excalidraw:preview",
+            "git:resolve",
+            "git:sync",
+            "open",
+            "reveal",
+            "status",
+        ]
+    );
+}
+
 /// Every command's `Args` derives `deny_unknown_fields`, and every `ToolBinding.keys` entry is a
 /// field of that command's `Args` (ADR 2026-12-20).
 #[test]

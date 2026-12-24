@@ -1,0 +1,6 @@
+{
+  "identifier": "feature-excalidraw",
+  "description": "Grants the excalidraw feature's commands to every Writer window.",
+  "windows": ["main", "w-*"],
+  "permissions": ["excalidraw:default"]
+}

@@ -18,6 +18,7 @@ import { ownerOf } from "@/lib/features/id";
 import { defineFeature } from "@/lib/features/registry";
 import type { CommandContribution } from "@/lib/features/types";
 import { DRAWING_FILES, type DrawingFiles } from "@/lib/drawing-files";
+import { createNewFile, newFileFolder } from "@/lib/new-file";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import manifest from "../feature.json";
@@ -34,6 +35,9 @@ const files: DrawingFiles = {
     useSettingsStore.getState().settings["excalidraw.handle-files"] !== "plugin",
 };
 
+const createDrawing = async (folder: string) =>
+  createNewFile(folder, "drawing", (await import("./ipc")).drawingNew);
+
 const commands: CommandContribution[] = [
   {
     id: "excalidraw.new-drawing",
@@ -41,9 +45,8 @@ const commands: CommandContribution[] = [
     description: "Create a drawing next to the open note",
     when: (ctx) => ctx.hasWorkspace && !ctx.isCompactFileMode,
     run: async () => {
-      const m = await import("./lib/new-drawing");
-      const dir = m.defaultDrawingDir();
-      if (dir) await m.createDrawing(dir);
+      const folder = newFileFolder();
+      if (folder) await createDrawing(folder);
     },
   },
   {
@@ -92,7 +95,7 @@ export default defineFeature({
               kind: "item",
               id: "excalidraw-new-drawing",
               text: "New Drawing",
-              action: () => void import("./lib/new-drawing").then((m) => m.createDrawing(folder)),
+              action: () => void createDrawing(folder),
             },
           ],
         },

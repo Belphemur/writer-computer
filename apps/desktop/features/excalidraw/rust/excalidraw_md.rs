@@ -51,11 +51,17 @@ pub fn has_data_block(text: &str) -> bool {
     text.lines().any(|l| trim_cr(l) == "## Drawing")
 }
 
+/// The native format's suffix.
+pub const PLAIN_SUFFIX: &str = ".excalidraw";
+const MD_SUFFIX: &str = ".excalidraw.md";
+/// Every suffix of a drawing file, the longest first.
+pub const SUFFIXES: &[&str] = &[MD_SUFFIX, PLAIN_SUFFIX];
+
 pub fn format_of(path: &str) -> Option<Format> {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".excalidraw.md") {
+    if lower.ends_with(MD_SUFFIX) {
         Some(Format::Md)
-    } else if lower.ends_with(".excalidraw") {
+    } else if lower.ends_with(PLAIN_SUFFIX) {
         Some(Format::Plain)
     } else {
         None
@@ -85,9 +91,9 @@ pub struct State {
 /// The drawing's title: its file name without the drawing suffix.
 pub fn title_of(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    ["excalidraw.md", "excalidraw"]
+    SUFFIXES
         .iter()
-        .find_map(|ext| name.strip_suffix(&format!(".{ext}")))
+        .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name)
         .to_string()
 }

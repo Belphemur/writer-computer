@@ -41,7 +41,7 @@ Cmd/Ctrl+F in a PDF tab opens a find bar over the viewer (the core find command,
 ## Links and embeds
 
 - `[[file.pdf]]` opens the tab; `[[file.pdf#page=3]]` opens it at page 3 (an open tab scrolls to it).
-- `![[file.pdf]]` renders an embedded viewer in the note: fixed height (default 480 px), its own scroller, page `x / n`, an "Open in tab" button. `![[file.pdf#page=3]]` opens at page 3; Obsidian's `#height=600` sets the height.
+- `![[file.pdf]]` renders an embedded viewer in the note: fixed height (default 480 px), its own scroller, page `x / n`, an "Open in tab" button. `![[file.pdf#page=3]]` opens at page 3; Obsidian's `#height=600` sets the height. A PDF added later, or not indexed yet, appears by itself.
 - Embeds go through the editor's embed registry (`editorExtensions` contribution; the bases embed is the model).
 
 ## Agent attachments

@@ -13,6 +13,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn(), ask: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn(), readText: vi.fn() }));
 vi.mock("@/lib/tauri", () => ({ writeFile: vi.fn(), readFile: vi.fn() }));
+vi.mock("@/lib/content-search", { spy: true });
 vi.mock("../web/ipc", () => ({
   baseList: vi.fn(),
   baseRead: vi.fn(),
@@ -21,7 +22,6 @@ vi.mock("../web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
@@ -31,6 +31,7 @@ vi.mock("../web/ipc", () => ({
 import { BaseView } from "../web/view";
 import { resetFunctionRegistry } from "../web/lib/function-registry";
 import * as ipc from "../web/ipc";
+import { onIndexChanged } from "@/lib/content-search";
 import type { BaseQueryResult } from "../web/lib/types";
 import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
@@ -52,7 +53,7 @@ const m = {
   baseQueryText: vi.mocked(ipc.baseQueryText),
   baseWriteText: vi.mocked(ipc.baseWriteText),
   indexProperties: vi.mocked(ipc.indexProperties),
-  onIndexChanged: vi.mocked(ipc.onIndexChanged),
+  onIndexChanged: vi.mocked(onIndexChanged),
 };
 
 const GROUPS = 30;

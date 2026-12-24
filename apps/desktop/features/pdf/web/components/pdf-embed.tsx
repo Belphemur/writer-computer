@@ -1,14 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { linkHandlers, openPathAtAnchor, resolveVaultLink } from "@/lib/link-activation";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { embeddedFileText, useEmbeddedFile } from "@/hooks/use-embedded-file";
+import { linkHandlers, openPathAtAnchor } from "@/lib/link-activation";
 import type { LinkTarget } from "@/lib/link-activation";
 import { usePdfDocument } from "../lib/use-pdf-document";
 import { PdfReader, type ReaderApi, type ReaderState } from "./pdf-reader";
-
-type Resolved =
-  | { status: "loading" }
-  | { status: "missing" }
-  | { status: "error" }
-  | { status: "ready"; path: string };
 
 /**
  * A PDF shown in a note (spec SPECs/pdf-spec.md, "Links and embeds"): a box of fixed height with
@@ -28,40 +23,21 @@ export function PdfEmbed({
   page: number;
   height: number;
 }) {
-  const [resolved, setResolved] = useState<Resolved>({ status: "loading" });
-  useEffect(() => {
-    let live = true;
-    setResolved({ status: "loading" });
-    resolveVaultLink(target, notePath).then(
-      (r) => {
-        if (!live) return;
-        setResolved(
-          r.kind === "internal" ? { status: "ready", path: r.path } : { status: "missing" },
-        );
-      },
-      () => live && setResolved({ status: "error" }),
-    );
-    return () => {
-      live = false;
-    };
-  }, [target, notePath]);
-
-  if (resolved.status !== "ready") {
+  const file = useEmbeddedFile(target, notePath);
+  if (file.status !== "ready") {
     return (
       <div
         data-pdf-embed
         role="status"
         className="rounded-md border border-[var(--line-subtler)] px-3 py-2 text-[12px] text-[var(--text-muted)]"
       >
-        {resolved.status === "loading"
-          ? `Loading ${target}`
-          : resolved.status === "missing"
-            ? `PDF not found: ${target}`
-            : "The PDF could not be found"}
+        {file.status === "error"
+          ? "The PDF could not be found"
+          : embeddedFileText(file, "PDF", target)}
       </div>
     );
   }
-  return <Embedded path={resolved.path} target={target} page={page} height={height} />;
+  return <Embedded path={file.path} target={target} page={page} height={height} />;
 }
 
 function Embedded({

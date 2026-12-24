@@ -265,25 +265,35 @@ pub fn resolve(common: &Path, blob: Vec<u8>) -> Vec<u8> {
 /// streamed through a temp file under `<common>/lfs/tmp` and renamed into place; the temp file
 /// is removed when anything fails. `false` when the store does not hold the object.
 pub fn materialize(common: &Path, target: &Path, p: &Pointer) -> io::Result<bool> {
+    let placed = place_object(common, target, p, |tmp| {
+        #[cfg(unix)]
+        if let Ok(m) = std::fs::metadata(target) {
+            let _ = std::fs::set_permissions(tmp, m.permissions());
+        }
+        std::fs::rename(tmp, target).map(|()| true)
+    })?;
+    Ok(placed.is_some())
+}
+
+/// The content of `p` streamed to a temp file under `<common>/lfs/tmp` that `commit` puts at
+/// `target` (its folder made when missing); the temp file is gone whatever happened. `None` when
+/// the store does not hold the object.
+fn place_object(
+    common: &Path,
+    target: &Path,
+    p: &Pointer,
+    commit: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<Option<bool>> {
     if !has_object(common, p) {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = temp_in(common)?;
-    let result = (|| {
-        std::fs::copy(object_path(common, p), &tmp)?;
-        #[cfg(unix)]
-        if let Ok(m) = std::fs::metadata(target) {
-            let _ = std::fs::set_permissions(&tmp, m.permissions());
-        }
-        std::fs::rename(&tmp, target)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.map(|()| true)
+    let placed = std::fs::copy(object_path(common, p), &tmp).and_then(|_| commit(&tmp));
+    let _ = std::fs::remove_file(&tmp);
+    placed.map(Some)
 }
 
 /// The largest object [`materialize_note`] reads to record an exemption (a note is text).
@@ -300,19 +310,35 @@ pub fn materialize_note(
     target: &Path,
     p: &Pointer,
 ) -> io::Result<bool> {
-    let _held = crate::vault_ops::hold_note_writes(root);
-    let text = (p.size <= NOTE_MAX_BYTES && crate::note_stamp::eligible(rel))
+    crate::vault_ops::exempting(root, rel, note_text(rel, common, p).as_deref(), || {
+        materialize(common, target, p)
+    })
+}
+
+/// [`materialize_note`] for a file that must not exist: `false` when something is there, and that
+/// file stays. A missing object is an error.
+pub fn create_note(
+    root: &Path,
+    rel: &str,
+    common: &Path,
+    target: &Path,
+    p: &Pointer,
+) -> io::Result<bool> {
+    let text = note_text(rel, common, p);
+    crate::vault_ops::exempting_create(root, rel, target, text.as_deref(), || {
+        place_object(common, target, p, |tmp| {
+            crate::vault_ops::commit_new(tmp, target)
+        })?
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+    })
+}
+
+/// The text of the object when the file at `rel` is a note, for its exemption.
+fn note_text(rel: &str, common: &Path, p: &Pointer) -> Option<String> {
+    (p.size <= NOTE_MAX_BYTES && crate::note_stamp::eligible(rel))
         .then(|| read_object(common, p))
         .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    if let Some(text) = &text {
-        crate::vault_ops::exempt_note(root, rel, text);
-    }
-    let done = materialize(common, target, p);
-    if let (Some(text), Ok(false) | Err(_)) = (&text, &done) {
-        crate::index::exempt::forget(root, rel, text);
-    }
-    done
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 // ---- `.gitattributes` ----------------------------------------------------------------------------
@@ -587,11 +613,39 @@ mod tests {
             crate::index::exempt::testing::recorded(&db),
             vec!["big.md".to_string()]
         );
+        // a create that finds its name taken leaves the entry of the write that took it
+        assert!(!create_note(&root, "big.md", &root, &root.join("big.md"), &p).unwrap());
+        assert_eq!(crate::index::exempt::testing::recorded(&db).len(), 1);
         // not a note: no entry
         std::fs::write(root.join("big.bin"), b"0123456789").unwrap();
         let q = store_file(&root, &root.join("big.bin")).unwrap();
         assert!(materialize_note(&root, "big.bin", &root, &root.join("big.bin"), &q).unwrap());
         assert_eq!(crate::index::exempt::testing::recorded(&db).len(), 1);
         crate::index::exempt::use_test_db(None);
+    }
+
+    #[test]
+    fn a_created_large_file_never_replaces_one_made_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("big.bin"), b"0123456789").unwrap();
+        let p = store_file(root, &root.join("big.bin")).unwrap();
+        let create = |rel: &str| create_note(root, rel, root, &root.join(rel), &p);
+        assert!(create("a/new.bin").unwrap());
+        assert_eq!(
+            std::fs::read(root.join("a/new.bin")).unwrap(),
+            b"0123456789"
+        );
+        let late = crate::cli::testkit::while_another_program_saves(
+            root.join("raced.bin"),
+            "theirs",
+            || create("raced.bin"),
+        );
+        assert!(!late.unwrap());
+        assert_eq!(std::fs::read(root.join("raced.bin")).unwrap(), b"theirs");
+        let missing = pointer_of_bytes(b"other");
+        assert!(create_note(root, "x", root, &root.join("x"), &missing).is_err());
+        let left = std::fs::read_dir(store_dir(root).join("tmp")).unwrap();
+        assert_eq!(left.count(), 0, "no temporary file");
     }
 }

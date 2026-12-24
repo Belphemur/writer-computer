@@ -1429,6 +1429,30 @@ fn a_path_writer_wrote_itself_since_the_turn_began_is_never_asked_about() {
 }
 
 #[test]
+fn a_file_the_user_made_in_writer_is_never_the_commands_to_undo() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    store.begin_turn(CHAT);
+    let t = one_command(&store, &root);
+    let answers = [
+        ("mine.base", Baseline::Absent),
+        ("made.md", Baseline::Absent),
+    ];
+    for (rel, _) in &answers {
+        std::fs::write(root.join(rel), "views: []\n").unwrap();
+    }
+    store.note_own_writes(CHAT, &root, &[root.join("mine.base")]);
+    seen_asking(&store, &root, &["mine.base", "made.md"], t, &answers);
+    end_command(&store, t);
+    let s = finish(&store).unwrap();
+    let undo = ["mine.base".to_string(), "made.md".to_string()];
+    let out = store.revert(CHAT, &s.turn_id, &root, &undo).unwrap();
+    assert_eq!(out[0].result, RevertResult::Unavailable);
+    assert_eq!(out[1].result, RevertResult::Reverted);
+    assert!(root.join("mine.base").exists() && !root.join("made.md").exists());
+}
+
+#[test]
 fn a_path_another_chats_open_turn_tracks_is_not_asked_about() {
     let (_d, root) = vault();
     let store = ChangeStore::default();

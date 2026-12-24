@@ -1575,7 +1575,11 @@ mod tests {
             AgentPermissionMode::Auto,
             AgentPermissionMode::DontAsk,
         ] {
-            for action in ["writer_create", "writer_excalidraw_create"] {
+            for action in [
+                "writer_create",
+                "writer_excalidraw_create",
+                "writer_chart_export",
+            ] {
                 for call in [Some(execute), None] {
                     let go = |args: Option<Value>| {
                         via_args(&p, mode, Asker::Own, action, call, args.as_ref())
@@ -1649,6 +1653,7 @@ mod tests {
         assert_eq!(
             flagged,
             [
+                "chart:export:overwrite",
                 "create:overwrite",
                 "excalidraw:create:overwrite",
                 "run_python:online",

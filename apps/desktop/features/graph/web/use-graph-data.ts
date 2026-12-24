@@ -3,8 +3,8 @@
 // names a note the slice may now gain; debounced, and only for the workspace that is open.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { logger } from "@/lib/logger";
-import { getWorkspaceEventIdentity } from "@/hooks/workspace-api";
-import { graphSlice, onIndexChanged, type GraphSlice, type GraphSliceArgs } from "./ipc";
+import { useIndexChanged } from "@/hooks/use-index-changed";
+import { graphSlice, type GraphSlice, type GraphSliceArgs } from "./ipc";
 
 export const REFETCH_DEBOUNCE_MS = 300;
 
@@ -75,26 +75,18 @@ export function useGraphData(args: GraphSliceArgs | null): GraphData {
   }, [argsKey, fetchNow]);
 
   // Live updates.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let dead = false;
-    let unlisten: (() => void) | null = null;
-    const identity = getWorkspaceEventIdentity();
-    void onIndexChanged((batch) => {
-      if (!identity || getWorkspaceEventIdentity()?.root !== identity.root) return;
-      if (!batchAffects(batch, nodePaths.current, argsRef.current?.center !== undefined)) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => fetchNow(false), REFETCH_DEBOUNCE_MS);
-    }).then((u) => {
-      if (dead) u();
-      else unlisten = u;
-    });
-    return () => {
-      dead = true;
-      if (timer) clearTimeout(timer);
-      unlisten?.();
-    };
-  }, [fetchNow]);
+  const debounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useIndexChanged((batch) => {
+    if (!batchAffects(batch, nodePaths.current, args?.center !== undefined)) return;
+    if (debounce.current) clearTimeout(debounce.current);
+    debounce.current = setTimeout(() => fetchNow(false), REFETCH_DEBOUNCE_MS);
+  });
+  useEffect(
+    () => () => {
+      if (debounce.current) clearTimeout(debounce.current);
+    },
+    [],
+  );
 
   const refetch = useCallback(() => fetchNow(true), [fetchNow]);
   return { ...state, refetch };

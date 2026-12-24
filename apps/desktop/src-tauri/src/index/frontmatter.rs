@@ -61,10 +61,15 @@ pub fn split(content: &str) -> Split<'_> {
     none
 }
 
+/// `text` without the byte order mark some editors write first.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// `content` opens a `---` block it never closes: [`split`] reads none, but the text is not a
 /// plain body either (a caller that rewrites front matter must leave it as it is).
 pub fn is_unterminated(content: &str) -> bool {
-    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let text = strip_bom(content);
     let first = text.split('\n').next().unwrap_or("");
     is_fence(first, false) && split(content).fm.is_none()
 }
@@ -292,22 +297,26 @@ fn split_tag_string(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The link `[[x]]` a value is when it was written without quotes: a flow list holding a flow list
+/// holding `x`. The one reading of that shape, for front matter and for any other YAML Writer
+/// reads links from (a chart's `source`).
+pub(crate) fn unquoted_link(node: &YNode) -> Option<String> {
+    let YNode::Seq(outer) = node else { return None };
+    let [YNode::Seq(inner)] = outer.as_slice() else {
+        return None;
+    };
+    let [YNode::Str { s, .. }] = inner.as_slice() else {
+        return None;
+    };
+    Some(format!("[[{s}]]"))
+}
+
 /// `[[Note]]` written without quotes is a flow list holding a flow list holding `Note`. Obsidian
 /// reads that shape as the link, so the index does too: such a value, or such a list item (the
 /// `- [[x]]` line), becomes the string `[[x]]`. Writer itself always writes the quoted form.
 fn fold_unquoted_links(node: YNode) -> YNode {
     fn as_link(node: &YNode) -> Option<YNode> {
-        let YNode::Seq(outer) = node else { return None };
-        let [YNode::Seq(inner)] = outer.as_slice() else {
-            return None;
-        };
-        let [YNode::Str { s, .. }] = inner.as_slice() else {
-            return None;
-        };
-        Some(YNode::Str {
-            s: format!("[[{s}]]"),
-            quoted: false,
-        })
+        unquoted_link(node).map(|s| YNode::Str { s, quoted: false })
     }
     fn fold_value(value: YNode) -> YNode {
         if let Some(link) = as_link(&value) {

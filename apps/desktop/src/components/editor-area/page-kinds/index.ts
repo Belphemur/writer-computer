@@ -1,4 +1,5 @@
 import { baseKind, type BaseLocation } from "./base";
+import { chartKind, type ChartLocation } from "./chart";
 import { codeKind, type CodeLocation } from "./code";
 import { drawingKind, type DrawingLocation } from "./drawing";
 import { fileKind, type FileLocation } from "./file";
@@ -31,6 +32,7 @@ const kinds = [
   imageKind,
   pdfKind,
   drawingKind,
+  chartKind,
   launcherKind,
   settingsKind,
   pluginViewKind,
@@ -49,6 +51,7 @@ export type Location =
   | ImageLocation
   | PdfLocation
   | DrawingLocation
+  | ChartLocation
   | LauncherLocation
   | SettingsLocation
   | PluginViewLocation
@@ -85,6 +88,7 @@ export function locationForPath(
   | ImageLocation
   | PdfLocation
   | DrawingLocation
+  | ChartLocation
   | PluginFileLocation {
   for (const k of kinds) {
     // A kind whose feature is off claims nothing: its files open as text (unless they are not
@@ -100,6 +104,7 @@ export function locationForPath(
         | ImageLocation
         | PdfLocation
         | DrawingLocation
+        | ChartLocation
         | PluginFileLocation
         | null
     )(path);
@@ -139,6 +144,7 @@ export type { CodeLocation } from "./code";
 export type { ImageLocation } from "./image";
 export type { PdfLocation } from "./pdf";
 export type { DrawingLocation } from "./drawing";
+export type { ChartLocation } from "./chart";
 export type { LauncherLocation } from "./launcher";
 export type { SettingsLocation } from "./settings";
 export type { PluginViewLocation } from "./plugin-view";

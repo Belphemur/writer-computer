@@ -38,6 +38,7 @@ pub mod logging;
 mod macos;
 pub mod managed_skills;
 pub mod markdown_mask;
+pub mod md_table;
 pub mod note_stamp;
 pub mod open_target;
 pub mod platform;
@@ -49,6 +50,7 @@ mod plugin_proc;
 mod plugin_secrets;
 mod plugin_store;
 mod plugins;
+pub mod previews;
 mod process_run;
 pub mod property_types;
 pub mod pysandbox;
@@ -806,6 +808,7 @@ pub fn run() {
             commands::fs::create_file,
             commands::fs::create_directory,
             commands::fs::create_sidebar_entry,
+            commands::fs::duplicate_file,
             commands::fs::relocate_entry,
             commands::fs::retitle_note,
             commands::fs::delete_entry,

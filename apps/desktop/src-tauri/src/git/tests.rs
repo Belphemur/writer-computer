@@ -1646,6 +1646,91 @@ fn restoring_a_deleted_file_recreates_it_at_its_path_or_a_free_name() {
     );
 }
 
+#[test]
+fn a_restore_never_replaces_a_file_another_program_makes_meanwhile() {
+    use crate::cli::testkit::while_another_program_saves;
+    let dir = history_vault();
+    let root = &dir.path().canonicalize().unwrap();
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+    write(root, "Idea.md", "the idea\n");
+    save(root, &[add("Idea.md")]);
+    std::fs::remove_file(root.join("Idea.md")).unwrap();
+    save(root, &[del("Idea.md")]);
+    let repo = Repo::open(root).unwrap().unwrap();
+    let gone = history::versions(&repo, "Idea.md", 5).unwrap()[0]
+        .version
+        .id
+        .clone();
+    let restore = || history::restore(&repo, root, "Idea.md", &gone, "Studio").unwrap();
+    // the path is free when looked at and taken when written
+    let done = while_another_program_saves(root.join("Idea.md"), "theirs", restore);
+    assert_eq!(done.path, "Idea (restored).md");
+    assert_eq!(
+        (read("Idea.md"), read(&done.path)),
+        ("theirs".into(), "the idea\n".into())
+    );
+    // and so is the free name beside it; a link to nothing holds its name
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("nowhere.md"), root.join("Idea (restored 2).md")).unwrap();
+    #[cfg(not(unix))]
+    write(root, "Idea (restored 2).md", "taken");
+    let done =
+        while_another_program_saves(root.join("Idea (restored 3).md"), "theirs too", restore);
+    assert_eq!(done.path, "Idea (restored 4).md");
+    assert_eq!(read("Idea (restored 3).md"), "theirs too");
+    assert!(!root.join("nowhere.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restore_goes_past_a_name_held_by_a_link_out_of_the_vault() {
+    let dir = history_vault();
+    let root = &dir.path().canonicalize().unwrap();
+    let gone = deleted_note(root, "Idea.md", "the idea\n");
+    write(root, "Idea.md", "something else\n");
+    let outside = tempfile::tempdir().unwrap();
+    let theirs = outside.path().join("theirs.md");
+    std::fs::write(&theirs, "theirs").unwrap();
+    std::os::unix::fs::symlink(&theirs, root.join("Idea (restored).md")).unwrap();
+    let repo = Repo::open(root).unwrap().unwrap();
+    let done = history::restore(&repo, root, "Idea.md", &gone, "Studio").unwrap();
+    assert_eq!(done.path, "Idea (restored 2).md");
+    assert_eq!(std::fs::read_to_string(theirs).unwrap(), "theirs");
+}
+
+#[test]
+fn restoring_twice_beside_a_taken_path_keeps_the_exemption_of_both() {
+    let dir = vault();
+    let root = &dir.path().canonicalize().unwrap();
+    write(root, ".writer/config", "workspace.note-timestamps = true\n");
+    crate::note_stamp::forget_switch(root);
+    let data = tempfile::tempdir().unwrap();
+    let db = crate::index::exempt::testing::recording_db(data.path());
+    let restored = ["Plan (restored).md", "Plan (restored 2).md"];
+    for name in restored {
+        let gone = deleted_note(root, "Plan.md", "the plan\n");
+        write(root, "Plan.md", "something else\n");
+        let repo = Repo::open(root).unwrap().unwrap();
+        let done = history::restore(&repo, root, "Plan.md", &gone, "Studio").unwrap();
+        assert_eq!(done.path, name);
+    }
+    let mut recorded = crate::index::exempt::testing::recorded(&db);
+    crate::index::exempt::use_test_db(None);
+    recorded.sort_by_key(|name| name.len());
+    assert_eq!(recorded, restored);
+}
+
+/// Saves the note `rel`, deletes it, and answers the deletion's version.
+fn deleted_note(root: &Path, rel: &str, text: &str) -> String {
+    write(root, rel, text);
+    save(root, &[add(rel)]);
+    std::fs::remove_file(root.join(rel)).unwrap();
+    save(root, &[del(rel)]);
+    let repo = Repo::open(root).unwrap().unwrap();
+    let versions = history::versions(&repo, rel, 5).unwrap();
+    versions[0].version.id.clone()
+}
+
 fn agent_turn(repo: &Repo, chat: &str, turn: &str, title: &str) -> String {
     let changes = repo.changes().unwrap();
     let models = vec!["claude-opus-5-5".to_string()];

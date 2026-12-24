@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { indexProperties } from "../ipc";
 import { propertyChoices } from "../lib/property-choices";
 import type { BaseDocument, VaultProperty } from "../lib/types";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 import { FIELD } from "./toolbar-menu";
 import { Dropdown } from "@/components/dropdown/dropdown";
 

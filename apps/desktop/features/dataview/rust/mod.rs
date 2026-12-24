@@ -139,4 +139,14 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn a_converted_query_is_the_windows_own_new_file() {
+        crate::features::lifecycle_tests::convert_makes_an_own_file(
+            &Dataview,
+            "plugin:dataview|dql_convert",
+            json!({"text": "TABLE status FROM \"x\"", "notePath": "Notes/Plan.md"}),
+            "Notes/Dataview query.base",
+        );
+    }
 }
