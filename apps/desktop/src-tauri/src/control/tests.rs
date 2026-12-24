@@ -841,7 +841,12 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_ne!(info["hostId"], info["deviceId"]);
         assert_eq!(info["vault"], "vault");
         assert_eq!(info["features"], serde_json::json!([]));
-        assert_eq!(info["agents"], serde_json::json!([]));
+        let agents = info["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0]["backend"], "claude");
+        assert_eq!(agents[1]["backend"], "opencode");
+        assert!(agents[1]["minVersion"].is_string());
+        assert!(agents.iter().all(|a| a.get("version").is_some()));
         assert_eq!(info["gateway"]["state"], "off");
         assert_eq!(info["pairedDevices"], 1);
 

@@ -505,7 +505,7 @@ impl AgentSessions {
     ) -> Result<Self, String> {
         let (config_tx, config_rx) = channel();
         let shared = Arc::new(Shared {
-            procs: Arc::new(ProcManager::default()),
+            procs: Arc::new(ProcManager::with_identity(spawn.identity())),
             ports: Arc::new(AgentPorts::default()),
             sessions: Mutex::new(HashMap::new()),
             gate: Mutex::new(()),
@@ -961,6 +961,7 @@ impl AgentSessions {
                 settings,
                 restart_on_config_change: backend.roles().restart_on_config_change(),
                 hook_answer_wait: self.shared.timing.hook_answer_wait,
+                injected_env: self.shared.ports.credentials().injected_env(),
             },
             missing,
         ))
@@ -1000,6 +1001,7 @@ impl AgentSessions {
             settings,
             restart_on_config_change: false,
             hook_answer_wait: super::transport::HOOK_ANSWER_WAIT,
+            injected_env: Vec::new(),
         };
         let session = Session::with_transport(
             SessionInit {
@@ -1152,6 +1154,7 @@ impl AgentSessions {
             settings: req.settings.clone(),
             restart_on_config_change: false,
             hook_answer_wait: super::transport::HOOK_ANSWER_WAIT,
+            injected_env: Vec::new(),
         });
         let session = Session::new(
             SessionInit {

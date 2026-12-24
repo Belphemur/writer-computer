@@ -1,0 +1,416 @@
+//! What the headless host knows and runs about the agent CLIs (SPECs/server-mode-spec.md §5.3–5.4):
+//! detection with the host's directories, `agents.install`/`agents.update` through each vendor's
+//! official installer/updater as `writer-agent`, and the OpenCode `auth import` on stdin from the
+//! stored export. Everything runs with the host spawn identity (uid/gid 1000, caps cleared) and
+//! never logs credentials or output containing them.
+
+use crate::agent::binary::{self, AgentBinaryInfo, Program, CLAUDE};
+use crate::agent::env;
+use crate::agent::ports::CredentialsPort;
+use crate::control::commands::{CREDENTIAL_CLAUDE_KEY, CREDENTIAL_OPENCODE_KEY};
+use crate::features::scope::Spawner;
+use crate::plugin_secrets::PluginSecrets;
+use crate::spawn_identity::SpawnIdentity;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long an installer/updater may take (SPECs/server-mode-spec.md §4.3: 10 min).
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long `opencode auth import` may take.
+pub const AUTH_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The agent backend ids the host supports.
+pub const BACKEND_CLAUDE: &str = "claude";
+pub const BACKEND_OPENCODE: &str = "opencode";
+
+/// The OpenCode program descriptor: the binary and the installer's own folder (relative home).
+pub const OPENCODE: Program = Program {
+    name: "opencode",
+    extra_dirs: &[".opencode/bin"],
+};
+
+/// The host's `CredentialsPort`: reads the stored Claude login from the host secret store and
+/// hands `CLAUDE_CODE_OAUTH_TOKEN` to the child environment at spawn (never the process env).
+pub struct HostCredentials {
+    secrets: Option<Arc<PluginSecrets>>,
+}
+
+impl HostCredentials {
+    pub fn new(secrets: Option<Arc<PluginSecrets>>) -> Self {
+        Self { secrets }
+    }
+}
+
+/// The injected vars for a Claude child from the host secret store. Never log or print values.
+pub fn claude_injected_env(secrets: Option<&PluginSecrets>) -> Vec<(String, String)> {
+    let Some(secrets) = secrets else {
+        return Vec::new();
+    };
+    match secrets.feature_get(CREDENTIAL_CLAUDE_KEY) {
+        Ok(Some(value)) if !value.is_empty() => {
+            vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl CredentialsPort for HostCredentials {
+    fn injected_env(&self) -> Vec<(String, String)> {
+        claude_injected_env(self.secrets.as_deref())
+    }
+}
+
+/// The host's spawner for one-off agent commands (`agents.install/update`, `opencode auth
+/// import`, probes): the detached spawner carrying the host spawn identity.
+pub fn host_spawner(identity: &SpawnIdentity) -> Spawner {
+    Spawner::for_host(Arc::new(identity.clone()))
+}
+
+fn injectable(secrets: Option<&PluginSecrets>) -> Vec<(String, String)> {
+    claude_injected_env(secrets)
+}
+
+/// Find a backend program with the host's directories (`/data/agents/bin` + home).
+pub fn find_program(identity: &SpawnIdentity, backend: &str) -> Option<PathBuf> {
+    let program = match backend {
+        BACKEND_CLAUDE => &CLAUDE,
+        BACKEND_OPENCODE => &OPENCODE,
+        _ => return None,
+    };
+    binary::locate_host(program, None, &identity.home, &identity.extra_path)
+        .0
+        .map(|(p, _)| p)
+}
+
+/// Detect one backend with the host's directories and the stored credential injection.
+pub fn detect_one(
+    identity: &SpawnIdentity,
+    secrets: Option<&PluginSecrets>,
+    backend: &str,
+) -> Option<AgentBinaryInfo> {
+    let injected = injectable(secrets);
+    let spawner = host_spawner(identity);
+    match backend {
+        BACKEND_CLAUDE => Some(binary::detect_program_host(
+            &spawner,
+            &CLAUDE,
+            None,
+            true,
+            &injected,
+            &identity.home,
+            &identity.extra_path,
+        )),
+        BACKEND_OPENCODE => Some(binary::detect_program_host(
+            &spawner,
+            &OPENCODE,
+            None,
+            false,
+            &injected,
+            &identity.home,
+            &identity.extra_path,
+        )),
+        _ => None,
+    }
+}
+
+/// The `host.info` agent status rows (installed, version, minimum, ok?, supported/version issue).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostAgentStatus {
+    pub backend: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub min_version: Option<String>,
+    pub ok: Option<bool>,
+    pub supported: Option<bool>,
+    pub version_issue: Option<String>,
+}
+
+/// Build the agent status of every host backend for `host.info`.
+pub fn statuses(identity: &SpawnIdentity, secrets: Option<&PluginSecrets>) -> Vec<HostAgentStatus> {
+    let mut out = Vec::new();
+    // Claude: VERIFIED_VERSION is a warning only; `supported: None`, no minimum.
+    if let Some(info) = detect_one(identity, secrets, BACKEND_CLAUDE) {
+        let ok = info.authenticated == Some(true);
+        out.push(HostAgentStatus {
+            backend: BACKEND_CLAUDE.to_string(),
+            installed: info.found,
+            version: info.version,
+            min_version: None,
+            ok: info.found.then_some(ok),
+            supported: None,
+            version_issue: None,
+        });
+    }
+    // OpenCode: contract/VERSION is a hard refusal (newer minor accepted, newer major refused).
+    if let Some(info) = detect_one(identity, secrets, BACKEND_OPENCODE) {
+        let min = crate::features::opencode::opencode_api::MIN_VERSION.to_string();
+        let supported = info
+            .version
+            .as_deref()
+            .map(crate::features::opencode::server::version_ok);
+        let version_issue = info
+            .version
+            .as_deref()
+            .and_then(crate::features::opencode::server::version_issue)
+            .map(|issue| match issue {
+                crate::features::opencode::server::VersionIssue::TooOld => {
+                    format!("Not supported: update to {min} or newer")
+                }
+                crate::features::opencode::server::VersionIssue::NewerMajor => {
+                    "Not supported yet".to_string()
+                }
+            });
+        let ok = secrets
+            .and_then(|s| s.feature_get(CREDENTIAL_OPENCODE_KEY).ok().flatten())
+            .is_some_and(|v| !v.is_empty());
+        out.push(HostAgentStatus {
+            backend: BACKEND_OPENCODE.to_string(),
+            installed: info.found,
+            version: info.version,
+            min_version: Some(min),
+            ok: info.found.then_some(ok),
+            supported,
+            version_issue,
+        });
+    }
+    out
+}
+
+/// Where an install command runs (the vendor's official script or the found program's own
+/// updater/installer). Kept as data so tests can see the command without running a network fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+}
+
+/// The install/update command of a backend as `writer-agent`.
+pub fn install_command(
+    identity: &SpawnIdentity,
+    backend: &str,
+    update: bool,
+) -> Result<HostCommand, String> {
+    let existing = find_program(identity, backend);
+    match backend {
+        BACKEND_CLAUDE => {
+            if let Some(program) = existing {
+                // the official CLI's own in-place installer/updater
+                return Ok(HostCommand {
+                    program,
+                    args: vec!["install".into()],
+                    stdin: None,
+                });
+            }
+            // official install script, fetched with curl and run by sh; output under /data/agents
+            Ok(HostCommand {
+                program: PathBuf::from("sh"),
+                args: vec![
+                    "-c".into(),
+                    "curl -fsSL https://claude.ai/install.sh | bash".into(),
+                ],
+                stdin: None,
+            })
+        }
+        BACKEND_OPENCODE => {
+            if let Some(program) = existing {
+                return Ok(HostCommand {
+                    program,
+                    args: vec!["upgrade".into()],
+                    stdin: None,
+                });
+            }
+            if update {
+                return Err("OpenCode is not installed".into());
+            }
+            // official install script, output target /data/agents/bin
+            Ok(HostCommand {
+                program: PathBuf::from("sh"),
+                args: vec![
+                    "-c".into(),
+                    "curl -fsSL https://opencode.ai/install | bash".into(),
+                ],
+                stdin: None,
+            })
+        }
+        _ => Err("unknown backend".into()),
+    }
+}
+
+/// Run `agents.install`/`agents.update` as `writer-agent`, bounded to 10 minutes. Returns the
+/// installed version (probed after the run). Output is not logged (it can carry tokens).
+pub fn install_or_update(
+    identity: &SpawnIdentity,
+    secrets: Option<&PluginSecrets>,
+    backend: &str,
+    update: bool,
+) -> Result<String, String> {
+    if backend != BACKEND_CLAUDE && backend != BACKEND_OPENCODE {
+        return Err("unknown backend".into());
+    }
+    let spec = install_command(identity, backend, update)?;
+    let spawner = host_spawner(identity);
+    let injected = injectable(secrets);
+    let mut cmd = std::process::Command::new(&spec.program);
+    crate::host_env::apply(&mut cmd);
+    cmd.args(&spec.args)
+        .env_clear()
+        .envs(env::child_env_with(
+            Some(identity),
+            &injected,
+            &crate::plugin_env::login_path(),
+            None,
+        ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if spec.stdin.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
+    let mut opts = crate::process_run::RunOptions::new(INSTALL_TIMEOUT).max_out(64 * 1024);
+    if let Some(text) = spec.stdin {
+        opts = opts.stdin(text);
+    }
+    let out = crate::process_run::run_to_end(&spawner, cmd, &opts, crate::process_run::Keep::Ends)
+        .map_err(|e| match e {
+            crate::process_run::RunError::Absent => {
+                "the installer program was not found".to_string()
+            }
+            crate::process_run::RunError::Timeout => "the installer timed out".to_string(),
+            crate::process_run::RunError::Cancelled => "the installer was stopped".to_string(),
+            crate::process_run::RunError::Io(_) => "the installer could not start".to_string(),
+        })?;
+    if !out.output.ok() {
+        log::warn!(
+            target: "serve",
+            "agent install failed for {backend} (exit {})",
+            out.output.code.map_or("none".to_string(), |c| c.to_string())
+        );
+        return Err("the installer failed".into());
+    }
+    let info = detect_one(identity, secrets, backend);
+    let version = info
+        .and_then(|i| i.version)
+        .or_else(|| find_program(identity, backend).map(|_| "unknown".to_string()))
+        .ok_or_else(|| "the program was not found after install".to_string())?;
+    // an OpenCode install/update re-imports the stored auth export when one is stored
+    if backend == BACKEND_OPENCODE {
+        if let Some(secrets) = secrets {
+            if let Ok(Some(export)) = secrets.feature_get(CREDENTIAL_OPENCODE_KEY) {
+                let _ = import_opencode_auth(identity, &export);
+            }
+        }
+    }
+    Ok(version)
+}
+
+/// Import an OpenCode auth export (`opencode auth import`) reading the JSON on **stdin** (never
+/// argv, a vault file or a log). Returns `Ok(true)` when imported, `Ok(false)` when OpenCode is
+/// not installed yet (the export stays stored for a later install/update).
+pub fn import_opencode_auth(identity: &SpawnIdentity, export: &str) -> Result<bool, String> {
+    let Some(program) = find_program(identity, BACKEND_OPENCODE) else {
+        return Ok(false);
+    };
+    let spawner = host_spawner(identity);
+    let mut cmd = std::process::Command::new(&program);
+    crate::host_env::apply(&mut cmd);
+    cmd.args(["auth", "import"])
+        .env_clear()
+        .envs(env::child_env_with(
+            Some(identity),
+            &[],
+            &crate::plugin_env::login_path(),
+            None,
+        ))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let opts = crate::process_run::RunOptions::new(AUTH_IMPORT_TIMEOUT)
+        .max_out(16 * 1024)
+        .stdin(export);
+    let out = crate::process_run::run_to_end(&spawner, cmd, &opts, crate::process_run::Keep::Ends)
+        .map_err(|_| "opencode auth import could not run".to_string())?;
+    if !out.output.ok() {
+        log::warn!(target: "serve", "opencode auth import failed");
+        return Err("opencode auth import failed".into());
+    }
+    Ok(true)
+}
+
+/// OpenCode version refusal text for the control `agents.install` reply and status.
+pub fn opencode_min_version() -> &'static str {
+    crate::features::opencode::opencode_api::MIN_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn host_identity_in(dir: &std::path::Path) -> SpawnIdentity {
+        let data = dir.join("writer");
+        std::fs::create_dir_all(&data).unwrap();
+        let id = SpawnIdentity::for_host_data_dir(&data);
+        for d in [
+            &id.home,
+            &id.claude_dir,
+            &id.opencode_dir,
+            &id.tmp_dir,
+            &id.bin_dir,
+            &id.skills_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        id
+    }
+
+    #[test]
+    fn claude_install_finds_the_host_program_and_runs_as_the_agent_uid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
+        let log = tmp.path().join("install.log");
+        let program = id.bin_dir.join("claude");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = install ]; then echo \"uid=$(id -u) gid=$(id -g) args=$*\" > '{}'\nexit 0\nfi\necho '2.1.325 (Claude Code)'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let version = install_or_update(&id, None, "claude", true).unwrap();
+        assert_eq!(version, "2.1.325");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("uid=1000 gid=1000 args=install"), "{text}");
+    }
+
+    #[test]
+    fn opencode_auth_import_feeds_the_export_on_stdin_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
+        let log = tmp.path().join("import.log");
+        let program = id.bin_dir.join("opencode");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"args=$* uid=$(id -u)\" > '{}'\n  cat >> '{}'\n  exit 0\nfi\necho '2.6.4'\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let export = "{\"providers\":{\"x\":{\"token\":\"sentinel-not-logged\"}}}";
+        assert!(import_opencode_auth(&id, export).unwrap());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("args=auth import uid=1000"), "{text}");
+        assert!(text.contains(export), "stdin carries the export");
+        assert_eq!(
+            export,
+            "{\"providers\":{\"x\":{\"token\":\"sentinel-not-logged\"}}}"
+        );
+    }
+}

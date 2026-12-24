@@ -12,12 +12,33 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default)]
 pub struct DiskGateSource {
     pub data_dir: Option<PathBuf>,
+    /// Host mode: the host spawn identity; the gate protects its whole data dir and resolves the
+    /// child's `HOME` to `/data/agents/home` (SPECs/server-mode-spec.md §5.4).
+    pub host_identity: Option<crate::spawn_identity::SpawnIdentity>,
+}
+
+impl DiskGateSource {
+    pub fn for_host(identity: crate::spawn_identity::SpawnIdentity) -> Self {
+        Self {
+            data_dir: Some(identity.data_dir.clone()),
+            host_identity: Some(identity),
+        }
+    }
 }
 
 impl GateSource for DiskGateSource {
     fn data(&self, root: &Path) -> GateData {
-        let data_dir = self.data_dir.clone();
-        let home = crate::plugin_env::home_dir();
+        let data_dir = self
+            .host_identity
+            .as_ref()
+            .map(|i| i.data_dir.clone())
+            .or_else(|| self.data_dir.clone());
+        let home = self
+            .host_identity
+            .as_ref()
+            .map(|i| Some(i.home.clone()))
+            .unwrap_or_else(crate::plugin_env::home_dir);
+        let protected_data_dir = self.host_identity.is_some();
         let network_on = data_dir.as_deref().is_some_and(|d| {
             crate::pysandbox::app_run::online_refusal(
                 crate::pysandbox::settings_from_config(d).network,
@@ -65,6 +86,7 @@ impl GateSource for DiskGateSource {
             home,
             skills,
             network_on,
+            protected_data_dir,
         }
     }
 }

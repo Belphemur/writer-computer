@@ -168,6 +168,8 @@ pub struct GateCtx<'a> {
     pub home: Option<PathBuf>,
     /// The app data folder (its `ipc/` holds the token).
     pub data_dir: Option<PathBuf>,
+    /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
+    pub protected_data_dir: bool,
     pub skills: Vec<SkillFolder>,
     /// `run_python` is there to take shell Python: it is rewritten (or refused where it cannot be
     /// read). False leaves Python to the usual rules; skill scripts keep theirs.
@@ -365,6 +367,8 @@ pub struct GateData {
     pub home: Option<PathBuf>,
     pub skills: Vec<SkillFolder>,
     pub network_on: bool,
+    /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
+    pub protected_data_dir: bool,
 }
 
 /// Where [`ShellGate`] reads its [`GateData`] (the app answers it; the core has none).
@@ -578,6 +582,7 @@ impl ShellGate {
             cwd: self.cwd.clone(),
             home: data.home,
             data_dir: data.data_dir,
+            protected_data_dir: data.protected_data_dir,
             skills: data.skills,
             python: self.python,
             network_on: data.network_on,
@@ -1190,6 +1195,31 @@ fn fold(text: &str) -> String {
     text.to_lowercase()
 }
 
+/// Does `text` name `path` as a path (not as a prefix of a longer name: `/data/writer` is not
+/// mentioned by `/data/writer-old`)?
+fn mentions_path(text: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(i) = text[from..].find(path) {
+        let at = from + i;
+        let end = at + path.len();
+        let next = text[end..].chars().next();
+        if next.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '/' | '"' | '\'' | '`' | ')' | ']' | '}' | ';' | '&' | '|' | '<' | '>'
+                )
+        }) {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 /// Writer's IPC folder or a keychain tool, named anywhere in the text.
 fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
     let flat = unquote(text)
@@ -1201,14 +1231,24 @@ fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
     }
     let mut forms: Vec<String> = data_dir_spellings(ctx)
         .into_iter()
-        .map(|s| format!("{}/ipc", s.text))
+        .map(|s| {
+            if ctx.protected_data_dir {
+                s.text
+            } else {
+                format!("{}/ipc", s.text)
+            }
+        })
         .collect();
     // a relative form, once the shell has moved somewhere the gate cannot follow
     if let Some(leaf) = data_dir_leaf(ctx) {
-        forms.push(format!("{leaf}/ipc"));
+        forms.push(if ctx.protected_data_dir {
+            leaf.to_string()
+        } else {
+            format!("{leaf}/ipc")
+        });
     }
     let flat = fold(&flat);
-    forms.iter().any(|f| flat.contains(&fold(f)))
+    forms.iter().any(|f| mentions_path(&flat, &fold(f)))
 }
 
 /// The data folder's own name (`computer.writer.app`).
@@ -1404,6 +1444,23 @@ fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
     [word, value].iter().any(|w| {
         resolve(w, cwd, ctx).is_some_and(|p| {
             Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&ipc.to_string_lossy()))
+        })
+    })
+}
+
+/// Host mode: does a word, resolved from `cwd`, lead into the protected host data dir
+/// (`/data/writer`, read-only commands included)?
+fn word_in_protected_data(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
+    if !ctx.protected_data_dir {
+        return false;
+    }
+    let Some(data) = &ctx.data_dir else {
+        return false;
+    };
+    let value = word.split_once('=').map_or(word, |(_, v)| v);
+    [word, value].iter().any(|w| {
+        resolve(w, cwd, ctx).is_some_and(|p| {
+            Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&data.to_string_lossy()))
         })
     })
 }
@@ -2595,7 +2652,9 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             .words
             .iter()
             .chain(seg.redirects.iter().map(|r| &r.target))
-            .any(|w| word_in_ipc(w, at.as_deref(), ctx));
+            .any(|w| {
+                word_in_ipc(w, at.as_deref(), ctx) || word_in_protected_data(w, at.as_deref(), ctx)
+            });
         let program_live = seg
             .word_live
             .get(program_index(seg))
@@ -2705,8 +2764,17 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
                 // a `cd` reads nothing itself, but what follows runs where it went
                 cd_stays_inside(seg, to.as_deref(), &ctx.root)
             } else {
-                segment_text(seg, command)
-                    .is_none_or(|t| shell_readonly::is_read_only(t, Some(&ctx.root)))
+                segment_text(seg, command).is_none_or(|t| {
+                    shell_readonly::is_read_only_with_home(
+                        t,
+                        Some(&ctx.root),
+                        if ctx.protected_data_dir {
+                            ctx.home.as_deref()
+                        } else {
+                            None
+                        },
+                    )
+                })
             } && writes_files(seg, command) == Rest::Allow;
             if runs || asks || !readonly {
                 rest = Rest::Ask;
@@ -2748,7 +2816,17 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             program,
         );
     }
-    if !asks && shell_readonly::is_read_only(command, Some(&ctx.root)) {
+    if !asks
+        && shell_readonly::is_read_only_with_home(
+            command,
+            Some(&ctx.root),
+            if ctx.protected_data_dir {
+                ctx.home.as_deref()
+            } else {
+                None
+            },
+        )
+    {
         return Verdict::new(Decision::Allow, "readonly", program);
     }
     Verdict::new(Decision::Ask, "ask", program)
@@ -3082,6 +3160,7 @@ mod tests {
             cwd: case.cwd.clone().unwrap_or_else(|| v.ctx.cwd.clone()).into(),
             home: Some(v.ctx.home.clone().into()),
             data_dir: Some(v.ctx.data_dir.clone().into()),
+            protected_data_dir: false,
             skills: v
                 .ctx
                 .skills
@@ -3180,6 +3259,46 @@ mod tests {
                     "{command}"
                 );
             }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HostVectors {
+        host_ctx: CtxJson,
+        host_cases: Vec<Case>,
+    }
+
+    /// The host shell-gate vectors (SPECs/server-mode-spec.md §5.4/§8): the protected data dir
+    /// and the agent child's HOME. A read-only command inside `/data/writer` is denied; `~` is
+    /// `/data/agents/home`.
+    #[test]
+    fn the_host_vectors_pin_the_protected_data_dir_and_child_home() {
+        let raw = std::fs::read_to_string(FILE).unwrap();
+        let v: HostVectors = serde_json::from_str(&raw).expect("host vectors parse");
+        assert!(v.host_cases.len() >= 5);
+        for case in &v.host_cases {
+            let read = |p: &Path| v.host_ctx.scripts.get(p.to_str()?).cloned();
+            let ctx = GateCtx {
+                root: v.host_ctx.root.clone().into(),
+                cwd: case
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| v.host_ctx.cwd.clone())
+                    .into(),
+                home: Some(v.host_ctx.home.clone().into()),
+                data_dir: Some(v.host_ctx.data_dir.clone().into()),
+                protected_data_dir: true,
+                skills: Vec::new(),
+                network_on: v.host_ctx.network_on,
+                python: case.python.unwrap_or(v.host_ctx.python),
+                denied: Vec::new(),
+                script_text: Some(&read),
+            };
+            let got = describe(&decide(&case.input, &ctx));
+            let want = case.expect.as_ref().expect("expect");
+            assert_eq!(got.kind, want.kind, "{}: {got:?}", case.name);
+            assert_eq!(got.reason, want.reason, "{}", case.name);
         }
     }
 

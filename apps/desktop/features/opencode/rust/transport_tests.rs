@@ -55,6 +55,7 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         settings: settings(mode),
         restart_on_config_change: false,
         hook_answer_wait: Duration::from_secs(10),
+        injected_env: Vec::new(),
     }
 }
 

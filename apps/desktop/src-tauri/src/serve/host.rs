@@ -37,7 +37,7 @@ struct ServeHostInner {
     features: RwLock<Option<Arc<Features>>>,
     /// The host secret store: `run_host` passes the file-backed `FileBackend` through
     /// [`ServeHost::with_secrets`]; `None` on a host built without one (tests).
-    secrets: Option<PluginSecrets>,
+    secrets: Option<Arc<PluginSecrets>>,
 }
 
 impl std::fmt::Debug for ServeHost {
@@ -66,14 +66,14 @@ impl ServeHost {
         settings: Settings,
         secrets: PluginSecrets,
     ) -> Result<Self, AppError> {
-        Self::build(data_dir, vault, settings, Some(secrets))
+        Self::build(data_dir, vault, settings, Some(Arc::new(secrets)))
     }
 
     fn build(
         data_dir: PathBuf,
         vault: PathBuf,
         settings: Settings,
-        secrets: Option<PluginSecrets>,
+        secrets: Option<Arc<PluginSecrets>>,
     ) -> Result<Self, AppError> {
         // The host identity is pinned: one process, one data dir, never copied between
         // machines; a container recreate or image upgrade must not rotate `<data-dir>/device-id`
@@ -99,6 +99,26 @@ impl ServeHost {
     /// The composition root's runtime, once composed.
     pub fn set_features(&self, features: Arc<Features>) {
         *self.inner.features.write() = Some(features);
+    }
+
+    /// The host's injected-credentials port: reads the stored Claude login from the secret store
+    /// and never touches the process environment.
+    pub fn credentials_port(&self) -> Arc<dyn crate::agent::ports::CredentialsPort> {
+        Arc::new(crate::serve::agents::HostCredentials::new(
+            self.inner.secrets.clone(),
+        ))
+    }
+
+    /// The shell gate source of the host: data dir protected, child HOME `/data/agents/home`.
+    pub fn gate_source(&self) -> Arc<dyn crate::agent::shell_gate::GateSource> {
+        Arc::new(crate::agent::gate_source::DiskGateSource::for_host(
+            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&self.inner.data_dir),
+        ))
+    }
+
+    /// The host's secret store shared for a host port (the agent `CredentialsPort`).
+    pub fn secrets_shared(&self) -> Option<Arc<PluginSecrets>> {
+        self.inner.secrets.clone()
     }
 
     pub fn data_dir_path(&self) -> &Path {
@@ -174,14 +194,22 @@ impl Host for ServeHost {
     }
 
     fn secrets(&self) -> Option<&PluginSecrets> {
-        self.inner.secrets.as_ref()
+        self.inner.secrets.as_deref()
     }
 
     fn skills_bundle_home(&self) -> Option<PathBuf> {
-        // None in phase 2: nothing is written until the container layout pins the agent-readable
-        // `/data/agents/skills` home outside the 0700 data dir (SPECs/server-mode-spec.md 2.3);
-        // `install_roots` skips the bundle thread while this is None.
-        None
+        // Agent-readable artifacts live outside the 0700 data dir (SPECs/server-mode-spec.md §5.1):
+        // the bundle under `<data>/../agents/skills` (`/data/agents/skills` in the image).
+        Some(
+            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&self.inner.data_dir)
+                .skills_dir,
+        )
+    }
+
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        Some(crate::spawn_identity::SpawnIdentity::for_host_data_dir(
+            &self.inner.data_dir,
+        ))
     }
 
     fn clone_host(&self) -> Arc<dyn Host> {
@@ -248,7 +276,7 @@ impl IpcHost for ServeHost {
     }
 
     fn secrets(&self) -> Option<&PluginSecrets> {
-        self.inner.secrets.as_ref()
+        self.inner.secrets.as_deref()
     }
 
     fn data_dir(&self) -> Option<PathBuf> {

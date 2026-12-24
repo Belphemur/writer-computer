@@ -3966,5 +3966,66 @@
         "rest": "ask"
       }
     }
+  ],
+  "hostCtx": {
+    "root": "/data/vault",
+    "cwd": "/data/vault",
+    "home": "/data/agents/home",
+    "dataDir": "/data/writer",
+    "skills": [],
+    "networkOn": false,
+    "python": true,
+    "denied": [],
+    "scripts": {}
+  },
+  "hostCases": [
+    {
+      "name": "host: the data dir secrets are denied even for a read-only cat",
+      "input": "cat /data/writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the control TLS key is in the protected data dir",
+      "input": "cat /data/writer/control/tls/key.pem",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: cd /data then a relative word into writer/ is denied",
+      "input": "cd /data && cat writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: ../writer/secrets.json from the vault is denied",
+      "input": "cat ../writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: ../writer/secrets.json from /data/agents is denied",
+      "input": "cat ../writer/secrets.json",
+      "cwd": "/data/agents",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: ~ resolves to the agent child's HOME (/data/agents/home), not the data dir",
+      "input": "cat ~/notes/x.md",
+      "expect": {
+        "kind": "allow"
+      }
+    }
   ]
 }

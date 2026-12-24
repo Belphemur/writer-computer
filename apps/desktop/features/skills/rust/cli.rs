@@ -112,6 +112,7 @@ fn python_live(env: &Env) -> bool {
                     find: &find,
                     env: &[],
                     data_dir: &dir,
+                    spawner: None,
                 };
                 crate::pysandbox::skill_code_runs(&m, || crate::pysandbox::sandbox_found(&find))
             });

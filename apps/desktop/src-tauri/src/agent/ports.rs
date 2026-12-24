@@ -99,6 +99,24 @@ pub struct ChatSessionInfo {
     pub model: Option<String>,
 }
 
+/// Credentials a host injects into agent child environments at spawn (SPECs/server-mode-spec.md
+/// §5.4): the host reads the stored login (`CLAUDE_CODE_OAUTH_TOKEN`) from its secret store and
+/// returns it here; the desktop's default is empty. Nothing is ever put in the process env.
+pub trait CredentialsPort: Send + Sync {
+    /// The extra environment variables for an agent child (empty on the desktop).
+    fn injected_env(&self) -> Vec<(String, String)>;
+}
+
+/// The desktop default: no injected credentials.
+#[derive(Default)]
+pub struct NoCredentials;
+
+impl CredentialsPort for NoCredentials {
+    fn injected_env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
 /// Lane 3. Project context and working directory.
 pub trait ProjectPort: Send + Sync {
     /// The CLI's cwd: the project folder, or the vault root for `None`. MUST be canonical,
@@ -533,6 +551,7 @@ pub struct AgentPorts {
     guidance: RwLock<Arc<dyn GuidancePort>>,
     shell_gate: RwLock<Arc<dyn GateSource>>,
     app_link: RwLock<Arc<dyn AppLinkPort>>,
+    credentials: RwLock<Arc<dyn CredentialsPort>>,
 }
 
 impl Default for AgentPorts {
@@ -545,6 +564,7 @@ impl Default for AgentPorts {
             guidance: RwLock::new(Arc::new(NoGuidance)),
             shell_gate: RwLock::new(Arc::new(NoGateData)),
             app_link: RwLock::new(Arc::new(NoApp)),
+            credentials: RwLock::new(Arc::new(NoCredentials)),
         }
     }
 }
@@ -606,6 +626,15 @@ impl AgentPorts {
 
     pub fn set_app_link(&self, port: Arc<dyn AppLinkPort>) {
         *self.app_link.write() = port;
+    }
+
+    /// The host's injected credential variables (`CredentialsPort`; empty on the desktop).
+    pub fn credentials(&self) -> Arc<dyn CredentialsPort> {
+        Arc::clone(&self.credentials.read())
+    }
+
+    pub fn set_credentials(&self, port: Arc<dyn CredentialsPort>) {
+        *self.credentials.write() = port;
     }
 }
 

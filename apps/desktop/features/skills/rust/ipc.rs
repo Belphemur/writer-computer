@@ -516,6 +516,7 @@ fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
                     find: &*e.find,
                     env: &e.env,
                     data_dir: &e.data_dir,
+                    spawner: None,
                 };
                 crate::pysandbox::skill_code_runs(&m, || true)
             })

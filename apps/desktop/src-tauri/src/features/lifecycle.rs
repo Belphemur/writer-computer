@@ -201,6 +201,7 @@ fn start_locked(
             }
         })),
     );
+    let scope = scope.with_spawn_identity(host.spawn_identity().map(Arc::new));
     let outcome = guard_with(features, host, &id, Boundary::Setup, || {
         f.start(host, &scope)
     })

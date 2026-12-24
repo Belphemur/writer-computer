@@ -80,7 +80,10 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     assert!(IpcHost::open_vaults(&host).is_empty());
     assert!(FeatureHost::ensure_workspace_state(&host, SERVE_LABEL).is_some());
     assert!(FeatureHost::index_registry(&host).is_some());
-    assert_eq!(FeatureHost::skills_bundle_home(&host), None);
+    assert_eq!(
+        FeatureHost::skills_bundle_home(&host),
+        Some(crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path()).skills_dir)
+    );
     assert!(!data.path().join("agent-skills").exists());
     assert!(FeatureHost::secrets(&host).is_none());
 
@@ -690,4 +693,302 @@ fn serve_health_probe_maps_wildcards_and_fails_on_a_closed_port() {
     assert!(probe_listener(&addr).is_ok());
     drop(listener);
     assert!(probe_listener(&addr).is_err());
+}
+
+/// The mandatory §5.4 probe test: after `credentials.put` stores the Claude OAuth token in the
+/// host's secret store, the host's `CredentialsPort` injects `CLAUDE_CODE_OAUTH_TOKEN` into the
+/// `claude auth status` probe child and `host.info`'s agent status reflects it; the desktop probe
+/// (empty injected env) still env-clears, and nothing is written to the process environment.
+#[test]
+fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
+    use crate::control::commands::{CredentialsPutArgs, CredentialsPutCmd};
+    use crate::control::protocol::SecretWire;
+    use crate::ipc::registry::{Call, Origin, Rpc};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (data, _vault, root) = host_dirs();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
+        crate::serve::secrets::FileBackend::new(
+            data.path().join(crate::serve::secrets::SECRETS_FILE),
+        ),
+    ));
+    let host =
+        ServeHost::with_secrets(data.path().to_path_buf(), root.clone(), settings, store).unwrap();
+    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+    for d in [
+        &identity.home,
+        &identity.claude_dir,
+        &identity.opencode_dir,
+        &identity.tmp_dir,
+        &identity.bin_dir,
+        &identity.skills_dir,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let sentinel = "sentinel-claude-oauth-p5-Zq93";
+    let fake = identity.bin_dir.join("claude");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n  if [ \"$CLAUDE_CODE_OAUTH_TOKEN\" = \"{sentinel}\" ]; then\n    echo '{{\"loggedIn\":true,\"authMethod\":\"apiKey\"}}'\n  else\n    echo '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'\n  fi\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // credentials.put through the control command Rpc on this ServeHost.
+    let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
+        std::sync::Arc::new(host.clone()),
+        data.path().to_path_buf(),
+        root.clone(),
+        Vec::new(),
+    ));
+    let endpoint = crate::control::commands::find("credentials.put").unwrap();
+    let ctx = crate::control::commands::control_ctx(&control_host, root.clone(), endpoint);
+    let call = Call::from_ctx(
+        ctx,
+        rmpv::Value::Nil,
+        Origin::Control {
+            device_id: "dev-test".into(),
+        },
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(CredentialsPutCmd.call(
+        call,
+        CredentialsPutArgs {
+            backend: "claude".into(),
+            kind: "oauth-token".into(),
+            value: SecretWire::new(sentinel),
+        },
+    ))
+    .unwrap();
+
+    // The host port reads the stored token; the probe child sees it in its explicit env.
+    let injected = host.credentials_port().injected_env();
+    assert_eq!(
+        injected,
+        vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
+    );
+    let spawner = crate::serve::agents::host_spawner(&identity);
+    let host_auth = crate::agent::binary::probe_auth(&spawner, &fake, &injected);
+    assert_eq!(host_auth.authenticated, Some(true));
+    // host.info's agent status reflects the stored login (through the same seam).
+    let statuses = crate::serve::agents::statuses(&identity, host.secrets_shared().as_deref());
+    let claude = statuses.iter().find(|s| s.backend == "claude").unwrap();
+    assert!(claude.installed);
+    assert_eq!(claude.ok, Some(true));
+    // The desktop probe with empty injected vars still sees no credential (env_clear + filtered
+    // process env), and the injected var never leaked into this process.
+    let desktop =
+        crate::agent::binary::probe_auth(&crate::features::scope::Spawner::detached(), &fake, &[]);
+    assert_eq!(desktop.authenticated, Some(false));
+    assert!(std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_err());
+}
+
+/// §5.3/§5.4 host identity: every spawn seam runs as uid/gid 1000 with every capability set
+/// cleared: Claude's stdio `ProcManager`, the scope `Spawner::process` (OpenCode's server),
+/// `process_run` / the Python sandbox, a probe capture, and the `agents.install`/`auth import`
+/// runners.
+#[cfg(unix)]
+#[test]
+fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
+    use std::os::unix::fs::PermissionsExt;
+    // Only a uid 1000 process (or root) can become 1000 in a unit test without the image's caps.
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 && euid != 1000 {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("writer");
+    std::fs::create_dir_all(&data).unwrap();
+    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
+    for d in [
+        &identity.home,
+        &identity.claude_dir,
+        &identity.opencode_dir,
+        &identity.tmp_dir,
+        &identity.bin_dir,
+        &identity.skills_dir,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let probe = tmp.path().join("probe.sh");
+    std::fs::write(
+        &probe,
+        "#!/bin/sh\necho \"uid=$(id -u) gid=$(id -g)\"\ngrep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let check = |text: &str, seam: &str| {
+        assert!(text.contains("uid=1000 gid=1000"), "{seam}: {text}");
+        for cap in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+            let line = text
+                .lines()
+                .find(|l| l.starts_with(cap))
+                .unwrap_or_else(|| panic!("{seam}: missing {cap}: {text}"));
+            let value = line.split(':').nth(1).unwrap().trim();
+            assert_eq!(value, "0000000000000000", "{seam}: {cap}: {text}");
+        }
+    };
+
+    // Spawner::process (the scope seam used by OpenCode's server) and process_run.
+    let scope = crate::features::scope::FeatureScope::new("host-seam", None)
+        .with_spawn_identity(Some(std::sync::Arc::new(identity.clone())));
+    let spawner = scope.spawner();
+    let mut cmd = std::process::Command::new(&probe);
+    cmd.stdout(std::process::Stdio::piped());
+    let mut child = spawner.process(&mut cmd).unwrap();
+    let mut stdout = String::new();
+    use std::io::Read as _;
+    child
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let _ = child.wait();
+    check(&stdout, "Spawner::process");
+
+    // process_run / pysandbox runner.
+    let opts = crate::process_run::RunOptions::new(std::time::Duration::from_secs(10));
+    let mut cmd = std::process::Command::new(&probe);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = crate::process_run::run(&spawner, cmd, &opts).unwrap();
+    check(&out.stdout, "process_run");
+
+    // probe capture (agent/binary.rs explicit builder).
+    let captured = crate::agent::binary::run_capture(
+        &spawner,
+        &probe,
+        &[],
+        tmp.path(),
+        None,
+        std::time::Duration::from_secs(10),
+        16 * 1024,
+        &[],
+    )
+    .unwrap();
+    check(&captured.1, "probe capture");
+
+    // Claude stdio ProcManager.
+    let procs =
+        crate::plugin_proc::ProcManager::with_identity(Some(std::sync::Arc::new(identity.clone())));
+    let prepared = crate::plugin_proc::Prepared {
+        program: probe.clone(),
+        args: Vec::new(),
+        cwd: tmp.path().to_path_buf(),
+        env: Vec::new(),
+        stdin_pipe: false,
+        inherit_env: false,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let events = std::sync::Arc::new(move |ev: crate::plugin_proc::ProcEvent| {
+        let _ = tx.send(ev);
+        true
+    });
+    let label = "host-seam";
+    let root = tmp.path();
+    procs
+        .spawn(label, root, "agent", &prepared, events)
+        .unwrap();
+    let mut text = String::new();
+    while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        if let crate::plugin_proc::ProcEvent::Stdout { data_base64 } = &ev {
+            use base64::Engine as _;
+            text.push_str(&String::from_utf8_lossy(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(data_base64)
+                    .unwrap(),
+            ));
+        }
+        if matches!(
+            ev,
+            crate::plugin_proc::ProcEvent::Exit { .. }
+                | crate::plugin_proc::ProcEvent::Error { .. }
+        ) {
+            break;
+        }
+    }
+    check(&text, "ProcManager::spawn (Claude stdio)");
+
+    // agents.install / agents.update / opencode auth import runners.
+    let log = tmp.path().join("runner.log");
+    let bin = identity.bin_dir.join("claude");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
+            log.display(),
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::serve::agents::install_or_update(&identity, None, "claude", true).unwrap();
+    check(
+        &std::fs::read_to_string(&log).unwrap(),
+        "agents.install/update",
+    );
+
+    let olog = tmp.path().join("import.log");
+    let opencode = identity.bin_dir.join("opencode");
+    std::fs::write(
+        &opencode,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  cat >/dev/null\n  exit 0\nfi\necho '2.6.4'\n",
+            olog.display(),
+            olog.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::serve::agents::import_opencode_auth(&identity, "{}").unwrap();
+    check(
+        &std::fs::read_to_string(&olog).unwrap(),
+        "opencode auth import",
+    );
+}
+
+/// The host shell gate from `ServeHost`: `/data/writer` (or the temp data dir) is protected and
+/// read-only commands there are denied, while `~/notes/x.md` under the agent HOME is allowed.
+#[test]
+fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
+    use crate::agent::shell_gate::{Decision, ShellGate};
+    let (data, _vault, root) = host_dirs();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let gate = ShellGate::new(
+        host.gate_source(),
+        root.clone(),
+        root.clone(),
+        false,
+        Vec::new(),
+    );
+    let data_str = data.path().to_string_lossy().into_owned();
+    assert!(matches!(
+        gate.decide(&format!("cat {data_str}/secrets.json")),
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        gate.decide(&format!("cat {data_str}/control/tls/key.pem")),
+        Decision::Deny { .. }
+    ));
+    // `cd data && cat writer/secrets.json` resolves into the data dir.
+    let parent = data.path().parent().unwrap().to_string_lossy().into_owned();
+    let leaf = data
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(matches!(
+        gate.decide(&format!("cd {parent} && cat {leaf}/secrets.json")),
+        Decision::Deny { .. }
+    ));
+    // `~/notes/x.md` is the agent child's HOME, not the data dir: allowed as read-only.
+    assert_eq!(gate.decide("cat ~/notes/x.md"), Decision::Allow);
 }

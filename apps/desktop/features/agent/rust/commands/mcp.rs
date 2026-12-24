@@ -27,12 +27,14 @@ fn with_ctx<R: Runtime, T>(
     let override_path = config::global_string(app, label, backend.ops().binary_setting());
     let program = backend.ops().find(override_path.as_deref())?;
     let spawner = sessions.spawner();
+    let injected = sessions.ports().credentials().injected_env();
     Some(f(&HelperCtx {
         spawner: &spawner,
         program: &program,
         cwd: root,
         label,
         root,
+        injected_env: &injected,
     }))
 }
 

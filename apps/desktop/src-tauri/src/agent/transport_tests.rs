@@ -317,6 +317,7 @@ fn launch_config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
         settings,
         restart_on_config_change: false,
         hook_answer_wait: Duration::from_secs(10),
+        injected_env: Vec::new(),
     }
 }
 

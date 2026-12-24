@@ -756,6 +756,7 @@ pub(crate) struct RecheckTarget {
     pub cwd: PathBuf,
     pub root: PathBuf,
     pub label: String,
+    pub injected_env: Vec<(String, String)>,
 }
 
 /// Turn numbers of one session are `base + 1, base + 2, ...`; this many per session, so the
@@ -3866,12 +3867,12 @@ impl Session {
     /// What the MCP re-check asks, `None` when there is no process (or the chat ended): the chat's
     /// backend lists its own servers (`BackendOps::mcp_list`), in the chat's own folder.
     pub(crate) fn probe_target(&self) -> Option<RecheckTarget> {
-        let program = {
+        let (program, injected_env) = {
             let g = self.inner.lock();
             if g.terminal || g.live_gen.is_none() {
                 return None;
             }
-            g.launch.program.clone()?
+            (g.launch.program.clone()?, g.launch.injected_env.clone())
         };
         Some(RecheckTarget {
             backend: Arc::clone(&self.backend),
@@ -3879,6 +3880,7 @@ impl Session {
             cwd: self.cwd.clone(),
             root: self.root.clone(),
             label: self.label.clone(),
+            injected_env,
         })
     }
 

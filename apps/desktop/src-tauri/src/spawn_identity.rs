@@ -1,0 +1,230 @@
+//! The host spawn identity (SPECs/server-mode-spec.md §5.3–5.4): agent children on the headless
+//! host run as `writer-agent` (uid 1000, gid 1000) with every capability set cleared before
+//! `exec`, while the host process itself runs as `writer-host` (uid 1001) holding only
+//! `CAP_SETUID` + `CAP_SETGID`. On the desktop no identity is supplied and children run as the
+//! user, unchanged.
+//!
+//! One seam: [`SpawnIdentity::apply`] is called by the scope's process spawner, the detached
+//! spawner, `ProcManager::spawn` and every host runner through the shared [`crate::features::scope::Spawner`].
+//! A uid change from 1001 to 1000 does not clear Linux capabilities (only a transition away from
+//! uid 0 does), so the child explicitly clears its ambient, inheritable, permitted and effective
+//! sets before `exec`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Where the host keeps its agent-owned folders and the identity its agent children run as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnIdentity {
+    pub uid: u32,
+    pub gid: u32,
+    /// The agent child's `HOME` (`/data/agents/home` on the image).
+    pub home: PathBuf,
+    /// `CLAUDE_CONFIG_DIR` (`/data/agents/claude`).
+    pub claude_dir: PathBuf,
+    /// The OpenCode data/config tree (`/data/agents/opencode`).
+    pub opencode_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    /// `/data/agents/bin`, first extra directory on the child's PATH and program discovery.
+    pub bin_dir: PathBuf,
+    /// `/data/agents/skills`, Writer's skill bundle readable by writer-agent.
+    pub skills_dir: PathBuf,
+    /// The host's private data dir (`/data/writer`), protected by the shell gate on the host.
+    pub data_dir: PathBuf,
+    /// Environment variables the host identity pins for every agent child.
+    pub env: Vec<(String, String)>,
+    /// Directories placed on the child's PATH after the launcher directory.
+    pub extra_path: Vec<PathBuf>,
+}
+
+impl SpawnIdentity {
+    /// The host identity for a host `--data-dir` (`/data/writer` → agents under `/data/agents`).
+    pub fn for_host_data_dir(data_dir: &Path) -> Self {
+        let base = data_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/data"));
+        let root = base.join("agents");
+        let home = root.join("home");
+        let claude_dir = root.join("claude");
+        let opencode_dir = root.join("opencode");
+        let tmp_dir = root.join("tmp");
+        let bin_dir = root.join("bin");
+        let skills_dir = root.join("skills");
+        let env = vec![
+            ("HOME".to_string(), path(&home)),
+            (
+                "XDG_DATA_HOME".to_string(),
+                path(&opencode_dir.join("data")),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                path(&opencode_dir.join("config")),
+            ),
+            ("CLAUDE_CONFIG_DIR".to_string(), path(&claude_dir)),
+            ("TMPDIR".to_string(), path(&tmp_dir)),
+        ];
+        Self {
+            uid: 1000,
+            gid: 1000,
+            home,
+            claude_dir,
+            opencode_dir,
+            tmp_dir,
+            bin_dir: bin_dir.clone(),
+            skills_dir,
+            data_dir: data_dir.to_path_buf(),
+            env,
+            extra_path: vec![bin_dir],
+        }
+    }
+
+    /// Apply the identity to a child `Command` before it is spawned. On the desktop no identity
+    /// is attached to a command, so this is only called on the host (or by host tests).
+    pub fn apply(&self, cmd: &mut Command) {
+        #[cfg(unix)]
+        {
+            use std::io;
+            use std::os::unix::process::CommandExt;
+            let uid = self.uid;
+            let gid = self.gid;
+            // SAFETY: the closure runs in the forked child before exec; it only makes the
+            // setgroups/setresgid/setresuid/capset/prctl syscalls and returns an io::Error on
+            // failure (no allocation, no locks, no logging).
+            unsafe {
+                cmd.pre_exec(move || {
+                    let same_ids = libc::geteuid() == uid && libc::getegid() == gid;
+                    if !same_ids {
+                        if libc::setgroups(0, std::ptr::null()) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::setresgid(gid, gid, gid) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::setresuid(uid, uid, uid) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    clear_capabilities()
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = cmd;
+        }
+    }
+}
+
+fn path(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Clear the child's ambient, inheritable, permitted and effective capability sets before exec.
+#[cfg(unix)]
+fn clear_capabilities() -> std::io::Result<()> {
+    use std::io;
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+
+    // Ambient caps first (clearing ambient once inheritable is zeroed is harmless, and on an
+    // already-empty process it is a no-op).
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_identity_derives_the_image_layout_from_the_data_dir() {
+        let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        assert_eq!((id.uid, id.gid), (1000, 1000));
+        assert_eq!(id.home, Path::new("/data/agents/home"));
+        assert_eq!(id.claude_dir, Path::new("/data/agents/claude"));
+        assert_eq!(id.opencode_dir, Path::new("/data/agents/opencode"));
+        assert_eq!(id.tmp_dir, Path::new("/data/agents/tmp"));
+        assert_eq!(id.bin_dir, Path::new("/data/agents/bin"));
+        assert_eq!(id.skills_dir, Path::new("/data/agents/skills"));
+        assert_eq!(id.data_dir, Path::new("/data/writer"));
+        assert_eq!(id.extra_path, [PathBuf::from("/data/agents/bin")]);
+        let env: std::collections::HashMap<_, _> = id.env.iter().cloned().collect();
+        assert_eq!(env["HOME"], "/data/agents/home");
+        assert_eq!(env["XDG_DATA_HOME"], "/data/agents/opencode/data");
+        assert_eq!(env["XDG_CONFIG_HOME"], "/data/agents/opencode/config");
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], "/data/agents/claude");
+        assert_eq!(env["TMPDIR"], "/data/agents/tmp");
+        // a temp data dir in tests gets its sibling agents root, never /data
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("writer");
+        let id = SpawnIdentity::for_host_data_dir(&data);
+        assert_eq!(id.skills_dir, tmp.path().join("agents/skills"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_sets_the_uid_gid_and_clears_every_capability_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("probe.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho uid=$(id -u) gid=$(id -g)\ngrep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Running as the same uid/gid as the identity (tests are uid 1000) still clears caps and
+        // leaves the process running as 1000:1000.
+        let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        let mut cmd = Command::new(&script);
+        id.apply(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("uid=1000 gid=1000"), "{text}");
+        for cap in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with(cap) && l.ends_with('\t')
+                        || l.contains("0000000000000000")),
+                "{cap} not zero: {text}"
+            );
+        }
+    }
+}

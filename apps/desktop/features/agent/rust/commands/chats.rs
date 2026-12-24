@@ -525,12 +525,14 @@ pub async fn agent_auto_title<R: Runtime>(
             return Ok(None);
         };
         let spawner = sessions.spawner();
+        let injected = sessions.ports().credentials().injected_env();
         let Some(asker) = session.backend().ops().titler(&HelperCtx {
             spawner: &spawner,
             program: &program,
             cwd: &cwd,
             label: &label,
             root: &root,
+            injected_env: &injected,
         }) else {
             return Ok(None);
         };
@@ -630,12 +632,14 @@ pub async fn agent_regenerate_title<R: Runtime>(
             return refused(RegenerateRefusal::NoBinary);
         };
         let spawner = sessions.spawner();
+        let injected = sessions.ports().credentials().injected_env();
         let Some(asker) = backend.ops().titler(&HelperCtx {
             spawner: &spawner,
             program: &program,
             cwd: &cwd,
             label: &label,
             root: &root,
+            injected_env: &injected,
         }) else {
             return refused(RegenerateRefusal::NoBinary);
         };
@@ -711,22 +715,22 @@ pub async fn agent_branch_summary<R: Runtime>(
                 crate::config::global_string(&app, &label, b.ops().binary_setting());
             b.ops().find(override_path.as_deref())
         });
+        let injected = sessions.ports().credentials().injected_env();
         let asker = match (&backend, &program) {
             // the pane cancelled the agent's call (it cannot be stopped: its late result is
             // dropped there) and asks for the replay alone, which asks nobody
             _ if replay_only == Some(true) => Err(Fallback::Cancelled),
             (None, _) => Err(Fallback::Unavailable),
             (Some(_), None) => Err(Fallback::NoProgram),
-            (Some(b), Some(program)) => b
-                .ops()
-                .titler(&HelperCtx {
-                    spawner: &spawner,
-                    program,
-                    cwd: &cwd,
-                    label: &label,
-                    root: &root,
-                })
-                .ok_or(Fallback::NoProgram),
+            (Some(b), Some(program)) => Ok(b.ops().titler(&HelperCtx {
+                spawner: &spawner,
+                program,
+                cwd: &cwd,
+                label: &label,
+                root: &root,
+                injected_env: &injected,
+            }))
+            .and_then(|a| a.ok_or(Fallback::NoProgram)),
         };
         let asker = asker.as_ref().map(|b| &**b).map_err(|f| *f);
         // the vault's link rule needs the index; without a ready one the notes list names files

@@ -31,6 +31,7 @@
 //! The scope is Tauri-free except for [`FeatureScope::listen`]; the agent's pure core only sees
 //! [`Spawner`] and [`CancelToken`].
 
+use crate::spawn_identity::SpawnIdentity;
 use crate::watcher::{self, ObserverHandle, PathObserver};
 use parking_lot::{Condvar, Mutex};
 use std::any::{Any, TypeId};
@@ -171,6 +172,7 @@ pub struct Spawner {
     spawn: Arc<SpawnFn>,
     process: Arc<ProcessFn>,
     token: CancelToken,
+    identity: Option<Arc<SpawnIdentity>>,
 }
 
 impl Spawner {
@@ -199,7 +201,14 @@ impl Spawner {
             spawn: Arc::clone(&self.spawn),
             process: Arc::clone(&self.process),
             token,
+            identity: self.identity.clone(),
         }
+    }
+
+    /// The host spawn identity this spawner carries (`None` on the desktop): agent children run
+    /// with these uid/gid and environment overrides, and their capability sets cleared.
+    pub fn identity(&self) -> Option<Arc<SpawnIdentity>> {
+        self.identity.clone()
     }
 
     /// An interruptible sleep (`false`: the scope stopped, do not go on).
@@ -215,12 +224,24 @@ impl Spawner {
             spawn: Arc::new(|_, _| Err(io::Error::other("this test starts no thread"))),
             process: Arc::new(|_| Err(io::Error::other("this test starts no process"))),
             token: CancelToken::default(),
+            identity: None,
         }
     }
 
     /// Plain threads and a token that never fires: for the CLI, which has no feature host, and
     /// for tests of a pure core. Never used by the app.
     pub fn detached() -> Self {
+        Self::detached_with_identity(None)
+    }
+
+    /// A detached spawner that applies `identity` to every child it starts (the host's
+    /// `agents.install` / probes / `opencode auth import` runners).
+    pub fn for_host(identity: Arc<SpawnIdentity>) -> Self {
+        Self::detached_with_identity(Some(identity))
+    }
+
+    fn detached_with_identity(identity: Option<Arc<SpawnIdentity>>) -> Self {
+        let for_child = identity.clone();
         Self {
             spawn: Arc::new(|name, f| {
                 let token = CancelToken::default();
@@ -229,7 +250,10 @@ impl Spawner {
                     .spawn(move || f(token))
                     .map(drop)
             }),
-            process: Arc::new(|cmd| {
+            process: Arc::new(move |cmd| {
+                if let Some(id) = &for_child {
+                    id.apply(cmd);
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::CommandExt;
@@ -243,6 +267,7 @@ impl Spawner {
                 Ok(ScopedChild { child, cell })
             }),
             token: CancelToken::default(),
+            identity,
         }
     }
 }
@@ -368,6 +393,7 @@ struct Parts {
 struct Inner {
     id: String,
     token: CancelToken,
+    identity: Option<Arc<SpawnIdentity>>,
     /// Runs a scope thread under `features::guard`; `None` in tests of the scope itself.
     wrap: Option<Wrap>,
     stopped: AtomicBool,
@@ -390,10 +416,20 @@ impl FeatureScope {
         Self(Arc::new(Inner {
             id: id.to_string(),
             token: CancelToken::default(),
+            identity: None,
             wrap,
             stopped: AtomicBool::new(false),
             parts: Mutex::new(Parts::default()),
         }))
+    }
+
+    /// Attach the host spawn identity to every child this scope starts (before the scope is
+    /// shared: the lifecycle calls this right after [`FeatureScope::new`]).
+    pub fn with_spawn_identity(mut self, identity: Option<Arc<SpawnIdentity>>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.identity = identity;
+        }
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -463,6 +499,7 @@ impl FeatureScope {
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
         Spawner {
             token: self.0.token.clone(),
+            identity: self.0.identity.clone(),
             spawn: Arc::new({
                 let weak = weak.clone();
                 move |name, f| match weak.upgrade() {
@@ -483,6 +520,9 @@ impl FeatureScope {
         let mut parts = self.0.parts.lock();
         if self.is_stopped() {
             return Err(refused(&self.0.id));
+        }
+        if let Some(identity) = &self.0.identity {
+            identity.apply(cmd);
         }
         #[cfg(unix)]
         {

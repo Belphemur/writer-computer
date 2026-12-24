@@ -203,6 +203,9 @@ pub struct LaunchConfig {
     /// How long the CLI has to answer the hook registration before it counts as refused
     /// (`Timing::hook_answer_wait`).
     pub hook_answer_wait: std::time::Duration,
+    /// Credential variables injected by the host's `CredentialsPort` (`CLAUDE_CODE_OAUTH_TOKEN`);
+    /// empty on the desktop. Never written into the process environment.
+    pub injected_env: Vec<(String, String)>,
 }
 
 /// The production wait for the hook registration answer: a slow cold start may take this long.

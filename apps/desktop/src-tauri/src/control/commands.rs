@@ -187,7 +187,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 10] = [
+static TABLE: [&'static dyn Endpoint; 12] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
@@ -198,6 +198,8 @@ static TABLE: [&'static dyn Endpoint; 10] = [
     &SECRETS_DELETE,
     &CREDENTIALS_PUT,
     &CREDENTIALS_STATUS,
+    &AGENTS_INSTALL,
+    &AGENTS_UPDATE,
 ];
 
 pub fn table() -> &'static [&'static dyn Endpoint] {
@@ -221,17 +223,10 @@ pub struct HostInfoReply {
     pub vault: String,
     /// The enabled host features (ids of live features with `host: true`).
     pub features: Vec<String>,
-    /// Agent install/credential status; empty until the agents phase.
-    pub agents: Vec<AgentStatus>,
+    /// Agent install/version/login status with the host directories and stored credentials.
+    pub agents: Vec<super::super::serve::agents::HostAgentStatus>,
     pub gateway: GatewayStatus,
     pub paired_devices: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentStatus {
-    pub backend: String,
-    pub installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,6 +248,7 @@ impl Rpc for HostInfoCmd {
         Box::pin(async move {
             let data_dir = call_data_dir(&ctx)?;
             let root = call_vault_root(&ctx)?;
+            let host = ctx.host.clone();
             let version = ctx.host.app_version();
             let mut features = Vec::new();
             for feature in crate::features::registry() {
@@ -275,6 +271,11 @@ impl Rpc for HostInfoCmd {
                 let paired = devices::list(&data_dir).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the paired devices could not be read")
                 })?;
+                let agent_status = {
+                    let identity_paths =
+                        crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
+                    crate::serve::agents::statuses(&identity_paths, host.secrets())
+                };
                 Ok(HostInfoReply {
                     version,
                     host_id: identity.host_id,
@@ -282,7 +283,7 @@ impl Rpc for HostInfoCmd {
                     device_id,
                     vault: vault_name(&root),
                     features,
-                    agents: Vec::new(),
+                    agents: agent_status,
                     gateway: GatewayStatus {
                         state: "off".to_string(),
                     },
@@ -692,6 +693,7 @@ impl Rpc for CredentialsPutCmd {
             let Some(key) = credential_key(&args.backend, &args.kind) else {
                 return Err(IpcError::invalid_args("unknown credential"));
             };
+            let data_dir = call_data_dir(&ctx)?;
             let host = ctx.host.clone();
             let value = args.value;
             blocking(move || {
@@ -699,6 +701,17 @@ impl Rpc for CredentialsPutCmd {
                 secrets.feature_set(key, value.expose()).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the credential could not be stored")
                 })?;
+                if key == CREDENTIAL_OPENCODE_KEY {
+                    // Import the stored export on stdin when OpenCode is already installed; an
+                    // export stored before the install is imported on agents.install/update.
+                    let identity =
+                        crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
+                    if let Err(e) =
+                        crate::serve::agents::import_opencode_auth(&identity, value.expose())
+                    {
+                        log::warn!(target: "serve", "{e}");
+                    }
+                }
                 Ok(EmptyReply {})
             })
             .await
@@ -756,6 +769,89 @@ impl Rpc for CredentialsStatusCmd {
 
 static CREDENTIALS_STATUS: Adapted<CredentialsStatusCmd> =
     Adapted::new(CredentialsStatusCmd, DEFAULT_DESCRIPTOR);
+
+// ----- agents.install / agents.update -----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsInstallArgs {
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentsInstallReply {
+    pub version: String,
+}
+
+pub struct AgentsInstallCmd {
+    name: &'static str,
+    update: bool,
+}
+
+impl Rpc for AgentsInstallCmd {
+    type Args = AgentsInstallArgs;
+    type Reply = AgentsInstallReply;
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: AgentsInstallArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        let update = self.update;
+        Box::pin(async move {
+            if args.backend != crate::serve::agents::BACKEND_CLAUDE
+                && args.backend != crate::serve::agents::BACKEND_OPENCODE
+            {
+                return Err(IpcError::invalid_args("unknown backend"));
+            }
+            let data_dir = call_data_dir(&ctx)?;
+            let host = ctx.host.clone();
+            let backend = args.backend;
+            blocking(move || {
+                let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
+                let version = crate::serve::agents::install_or_update(
+                    &identity,
+                    host.secrets(),
+                    &backend,
+                    update,
+                )
+                .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
+                Ok(AgentsInstallReply { version })
+            })
+            .await
+        })
+    }
+}
+
+static AGENTS_INSTALL: Adapted<AgentsInstallCmd> = Adapted::new(
+    AgentsInstallCmd {
+        name: "agents.install",
+        update: false,
+    },
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: crate::serve::agents::INSTALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+static AGENTS_UPDATE: Adapted<AgentsInstallCmd> = Adapted::new(
+    AgentsInstallCmd {
+        name: "agents.update",
+        update: true,
+    },
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: crate::serve::agents::INSTALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
 
 /// Build the context of one control call exactly as `SPECs/server-mode-spec.md` §4.2 prescribes:
 /// `Ctx::for_control` with the vault open and this command's own endpoint, and the origin set by

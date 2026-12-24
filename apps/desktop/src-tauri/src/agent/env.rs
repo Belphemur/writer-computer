@@ -13,6 +13,7 @@ use crate::cli::vault::VAULT_ENV;
 use crate::cli::{CHAT_ENV, CHAT_KEY_ENV};
 use crate::platform::Os;
 use crate::plugin_env::secret_looking;
+use crate::spawn_identity::SpawnIdentity;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -53,13 +54,21 @@ fn shim_dirs(os: Os, home: Option<&OsStr>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `launcher` first (so a stale user-installed shim never wins), then `login` entries, then `app`,
+/// `launcher` first (so a stale user-installed shim never wins), then the host identity's extra
+/// dirs (`/data/agents/bin`, SPECs/server-mode-spec.md §5.3), then `login` entries, then `app`,
 /// then the `shim` dirs: absolute and unique.
-fn merge_path(launcher: Option<&Path>, login: &str, app: &str, shim: Vec<PathBuf>) -> String {
+fn merge_path(
+    launcher: Option<&Path>,
+    extra: &[PathBuf],
+    login: &str,
+    app: &str,
+    shim: Vec<PathBuf>,
+) -> String {
     let mut seen = HashSet::new();
     let dirs: Vec<_> = launcher
         .map(Path::to_path_buf)
         .into_iter()
+        .chain(extra.iter().cloned())
         .chain(std::env::split_paths(login))
         .chain(std::env::split_paths(app))
         .chain(shim)
@@ -85,8 +94,39 @@ fn child_env_on(
     login_path: &str,
     launcher_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
+    child_env_on_with(os, vars, login_path, launcher_dir, None, &[])
+}
+
+/// The one builder of a child's environment with the host spawn identity (HOME/XDG/config dirs
+/// and extra PATH dirs) and the credentials injected through the host `CredentialsPort`. Injected
+/// vars are an explicit parameter: never read from the process environment and never written to
+/// it (SPECs/server-mode-spec.md §5.4).
+pub fn child_env_with(
+    identity: Option<&SpawnIdentity>,
+    injected: &[(String, String)],
+    login_path: &str,
+    launcher_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    child_env_on_with(
+        Os::current(),
+        crate::host_env::vars_utf8().into_iter(),
+        login_path,
+        launcher_dir,
+        identity,
+        injected,
+    )
+}
+
+fn child_env_on_with(
+    os: Os,
+    vars: impl Iterator<Item = (String, String)>,
+    login_path: &str,
+    launcher_dir: Option<&Path>,
+    identity: Option<&SpawnIdentity>,
+    injected: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut app_path = String::new();
-    let mut home = None;
+    let mut home: Option<String> = None;
     let mut out: Vec<(String, String)> = Vec::new();
     for (k, v) in vars {
         if v.contains('\0') {
@@ -103,10 +143,27 @@ fn child_env_on(
             }
         }
     }
+    if let Some(identity) = identity {
+        for (k, v) in &identity.env {
+            out.retain(|(name, _)| name != k);
+            out.push((k.clone(), v.clone()));
+            if k == "HOME" {
+                home = Some(v.clone());
+            }
+        }
+    }
+    for (k, v) in injected {
+        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+            continue;
+        }
+        out.retain(|(name, _)| name != k);
+        out.push((k.clone(), v.clone()));
+    }
+    let extra = identity.map(|i| i.extra_path.as_slice()).unwrap_or(&[]);
     let shim = shim_dirs(os, home.as_deref().map(OsStr::new));
     out.push((
         "PATH".into(),
-        merge_path(launcher_dir, login_path, &app_path, shim),
+        merge_path(launcher_dir, extra, login_path, &app_path, shim),
     ));
     out.push(("TERM".into(), "dumb".into()));
     out.sort();
@@ -173,6 +230,21 @@ pub fn with_memory_mode(
 pub fn current(launcher_dir: Option<&Path>) -> Vec<(String, String)> {
     child_env(
         crate::host_env::vars_utf8().into_iter(),
+        &crate::plugin_env::login_path(),
+        launcher_dir,
+    )
+}
+
+/// [`current`] with the host spawn identity and explicitly injected credential variables (the
+/// desktop passes `None` and `&[]`, unchanged).
+pub fn current_with(
+    identity: Option<&SpawnIdentity>,
+    injected: &[(String, String)],
+    launcher_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    child_env_with(
+        identity,
+        injected,
         &crate::plugin_env::login_path(),
         launcher_dir,
     )

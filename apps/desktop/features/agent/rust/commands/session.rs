@@ -120,7 +120,7 @@ pub async fn agent_detect_binary<R: Runtime>(
     let override_path = binary_override
         .or_else(|| crate::config::global_string(&app, webview.label(), "agent.binary-path"));
     let spawner = super::super::sessions(&app)?.spawner();
-    blocking(move || Ok(binary::detect(&spawner, override_path.as_deref()))).await
+    blocking(move || Ok(binary::detect(&spawner, override_path.as_deref(), &[]))).await
 }
 
 /// `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
@@ -273,6 +273,7 @@ pub async fn agent_start<R: Runtime>(
                 denied_skills,
                 sources,
                 sink,
+                credentials: Arc::new(crate::agent::ports::NoCredentials),
             },
         );
         let started = sessions.start(params).map_err(AppError::from);

@@ -144,10 +144,20 @@ fn table() -> &'static Table {
 /// Whether `command` reads and changes nothing (see the module). `root` is the vault: an absolute
 /// path below it (no `..`) counts as inside.
 pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
+    is_read_only_with_home(command, root, None)
+}
+
+/// [`is_read_only`] with the agent child's HOME for `~/...` paths (the headless host: `~` is
+/// `/data/agents/home`, SPECs/server-mode-spec.md §5.4). The desktop passes `None`, so `~` asks
+/// there as before.
+pub fn is_read_only_with_home(command: &str, root: Option<&Path>, home: Option<&Path>) -> bool {
     let Some(segments) = scan(command) else {
         return false;
     };
-    !segments.is_empty() && segments.iter().all(|g| segment_reads(g, root))
+    !segments.is_empty()
+        && segments
+            .iter()
+            .all(|g| segment_reads_with_home(g, root, home))
 }
 
 /// Whether `command` reads a process's environment (`ps` with its environment flags or
@@ -478,10 +488,14 @@ pub(super) fn args_allowed(program: &str, args: &[String]) -> bool {
     table()
         .programs
         .get(program)
-        .is_some_and(|rule| rule.subcommands.is_empty() && flags_allowed(rule, args, None))
+        .is_some_and(|rule| rule.subcommands.is_empty() && flags_allowed(rule, args, None, None))
 }
 
 pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
+    segment_reads_with_home(segment, root, None)
+}
+
+fn segment_reads_with_home(segment: &Segment, root: Option<&Path>, home: Option<&Path>) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {
         return false;
@@ -496,12 +510,12 @@ pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
         return false;
     };
     let args = &words[1..];
-    args.iter().all(|w| stays_inside(w, root)) && rule_allows(rule, args, root)
+    args.iter().all(|w| stays_inside(w, root, home)) && rule_allows(rule, args, root, home)
 }
 
-fn rule_allows(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
+fn rule_allows(rule: &Rule, args: &[String], root: Option<&Path>, home: Option<&Path>) -> bool {
     if rule.subcommands.is_empty() {
-        return flags_allowed(rule, args, root);
+        return flags_allowed(rule, args, root, home);
     }
     if holds_any(args, &rule.ask_if_contains) {
         return false;
@@ -520,7 +534,7 @@ fn rule_allows(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
     };
     rule.subcommands
         .get(sub.as_str())
-        .is_some_and(|r| flags_allowed(r, &args[first + 1..], root))
+        .is_some_and(|r| flags_allowed(r, &args[first + 1..], root, home))
 }
 
 fn is_long(a: &str) -> bool {
@@ -608,7 +622,7 @@ fn is_count(rest: &str, suffixes: &str) -> bool {
 }
 
 /// Whether one word starting with `-` is a flag the rule lists.
-fn flag_allowed(rule: &Rule, a: &str, root: Option<&Path>) -> bool {
+fn flag_allowed(rule: &Rule, a: &str, root: Option<&Path>, home: Option<&Path>) -> bool {
     if a == "--" || rule.any_flag {
         return true;
     }
@@ -622,7 +636,7 @@ fn flag_allowed(rule: &Rule, a: &str, root: Option<&Path>) -> bool {
     let cluster = Cluster::read(rule, rest);
     cluster.switches.chars().all(|c| rule.short.contains(c))
         // the value attached to a letter is a path as any other: `-f/etc/hosts`
-        && cluster.value.is_none_or(|(_, v)| path_inside(v, root))
+        && cluster.value.is_none_or(|(_, v)| path_inside_with_home(v, root, home))
 }
 
 /// Whether `format` holds only the conversions and escapes of the rule (no rule: any text).
@@ -649,7 +663,7 @@ fn format_allowed(rule: &Rule, format: &str) -> bool {
 }
 
 /// The arguments of one program (or git subcommand) against its rule.
-fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
+fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>, home: Option<&Path>) -> bool {
     if holds_any(args, &rule.ask_if_contains) {
         return false;
     }
@@ -670,7 +684,7 @@ fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
         }
         let dashed = a.len() > 1 && a.starts_with('-');
         // a word after `--` that looks like a flag is judged as one unless the rule says not
-        if dashed && !(options_ended && rule.end_of_options) && !flag_allowed(rule, a, root) {
+        if dashed && !(options_ended && rule.end_of_options) && !flag_allowed(rule, a, root, home) {
             return false;
         }
         if options_ended || !dashed {
@@ -710,19 +724,29 @@ fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
 /// Whether a word stays where the agent works: it names no path outside the vault. Looked at
 /// whole and after the `=` of an option; the value attached to a short option is
 /// [`flag_allowed`]'s.
-fn stays_inside(word: &str, root: Option<&Path>) -> bool {
+fn stays_inside(word: &str, root: Option<&Path>, home: Option<&Path>) -> bool {
     let mut parts = vec![word];
     if let Some((_, value)) = word.split_once('=') {
         parts.push(value);
     }
-    parts.into_iter().all(|p| path_inside(p, root))
+    parts
+        .into_iter()
+        .all(|p| path_inside_with_home(p, root, home))
 }
 
 /// The one rule on a path's text: no `..` component, no `~`, an absolute path only below the root
 /// (or `/dev/null`).
 pub(super) fn path_inside(p: &str, root: Option<&Path>) -> bool {
-    if p.split('/').any(|c| c == "..") || p.starts_with('~') {
+    path_inside_with_home(p, root, None)
+}
+
+fn path_inside_with_home(p: &str, root: Option<&Path>, home: Option<&Path>) -> bool {
+    if p.split('/').any(|c| c == "..") {
         return false;
+    }
+    if p.starts_with('~') {
+        // `~/...` is the agent child's HOME on the host; any other `~user`/`~` form asks.
+        return home.is_some() && (p == "~" || p.starts_with("~/"));
     }
     if p.starts_with('/') {
         return p == "/dev/null" || root.is_some_and(|r| Path::new(p).starts_with(r));
@@ -733,6 +757,19 @@ pub(super) fn path_inside(p: &str, root: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_words_only_count_inside_the_host_home() {
+        assert!(is_read_only_with_home(
+            "cat ~/notes/x.md",
+            Some(Path::new("/data/vault")),
+            Some(Path::new("/data/agents/home")),
+        ));
+        assert!(!is_read_only(
+            "cat ~/notes/x.md",
+            Some(Path::new("/data/vault"))
+        ));
+    }
 
     fn yes(c: &str) {
         assert!(

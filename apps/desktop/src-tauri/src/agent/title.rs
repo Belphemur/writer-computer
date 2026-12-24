@@ -186,6 +186,7 @@ pub struct ClaudeAsker<'a> {
     pub spawner: &'a Spawner,
     pub program: &'a Path,
     pub cwd: &'a Path,
+    pub injected_env: &'a [(String, String)],
 }
 
 impl ClaudeAsker<'_> {
@@ -207,6 +208,7 @@ impl ClaudeAsker<'_> {
             Some(prompt),
             timeout,
             max_bytes,
+            self.injected_env,
         ) {
             Some((true, out)) => Ok(out),
             _ => Err(TitleFailure::Other),
@@ -1005,6 +1007,7 @@ esac
             spawner: &f.spawner,
             program: &f.program,
             cwd,
+            injected_env: &[],
         }
     }
 
@@ -1105,7 +1108,8 @@ esac
                 &ClaudeAsker {
                     spawner: &Spawner::detached(),
                     program: &f.dir.path().join("nope"),
-                    cwd: cwd.path()
+                    cwd: cwd.path(),
+                    injected_env: &[],
                 },
                 None,
                 None,

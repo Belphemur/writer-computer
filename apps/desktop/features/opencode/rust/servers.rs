@@ -75,8 +75,12 @@ impl<R: Runtime> Servers<R> {
         let app_data = app.path().app_data_dir().ok();
         let launcher = Arc::new(ProcessLauncher::new(spawner.clone()));
         // the login shell's PATH with the launcher's folder first, and the user's own SHELL (the
-        // server hands it to its wrapper): `agent::env`, the same environment a Claude chat gets
-        let env: Env = Arc::new(env::current);
+        // server hands it to its wrapper): `agent::env`, the same environment a Claude chat gets;
+        // on the host the spawn identity pins the agent dirs and adds /data/agents/bin
+        let ident_spawner = spawner.clone();
+        let env: Env = Arc::new(move |launcher| {
+            env::current_with(ident_spawner.identity().as_deref(), &[], launcher)
+        });
         Self::with(app, spawner, launcher, app_data, env)
     }
 

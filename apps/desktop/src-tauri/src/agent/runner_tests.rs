@@ -3065,6 +3065,7 @@ fn detect_reports_version_and_sign_in_state_of_the_override() {
     let info = super::binary::detect(
         &crate::features::scope::Spawner::detached(),
         Some(h.fake.to_str().unwrap()),
+        &[],
     );
     assert!(info.found);
     assert_eq!(info.version.as_deref(), Some("2.1.346"));
@@ -5395,7 +5396,7 @@ impl super::backend::BackendOps for ListingOps {
         s: &crate::features::scope::Spawner,
         o: Option<&str>,
     ) -> super::binary::AgentBinaryInfo {
-        super::binary::detect(s, o)
+        super::binary::detect(s, o, &[])
     }
     fn skills_installed(&self, _: &Path) -> bool {
         false
@@ -8565,6 +8566,7 @@ impl super::shell_gate::GateSource for TestGate {
                 folders: Vec::new(),
             }],
             network_on: true,
+            protected_data_dir: false,
         }
     }
 }

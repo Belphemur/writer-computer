@@ -66,6 +66,7 @@ pub mod skills_script;
 pub mod skills_spec;
 pub mod skills_state;
 pub mod skills_store;
+pub mod spawn_identity;
 pub mod spellcheck;
 mod state;
 mod system_open;

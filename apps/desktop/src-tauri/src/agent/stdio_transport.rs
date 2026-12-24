@@ -1077,7 +1077,11 @@ impl StdioTransport {
         .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held
         let mut env = env::with_memory_mode(
-            env::current(launch.cli_dir.as_deref()),
+            env::current_with(
+                self.spawner.identity().as_deref(),
+                &launch.injected_env,
+                launch.cli_dir.as_deref(),
+            ),
             launch.settings.memory,
         );
         if launch.cli_dir.is_some() {

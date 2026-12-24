@@ -392,9 +392,21 @@ struct Proc {
 pub struct ProcManager {
     next: AtomicU64,
     procs: Arc<Mutex<HashMap<u64, Proc>>>,
+    /// Host spawn identity applied to every child (uid/gid + capability clear); `None` on the
+    /// desktop. Set once from the owning scope's spawner.
+    identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>,
 }
 
 impl ProcManager {
+    /// A manager whose children run with `identity` (the host's agent children).
+    pub fn with_identity(identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>) -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            procs: Arc::new(Mutex::new(HashMap::new())),
+            identity,
+        }
+    }
+
     pub fn active(&self) -> usize {
         self.procs.lock().len()
     }
@@ -494,6 +506,9 @@ impl ProcManager {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(identity) = &self.identity {
+            identity.apply(&mut cmd);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

@@ -610,6 +610,7 @@ fn opencode_lists_its_mcp_servers_through_its_server_and_never_runs_a_cli_list()
                 cwd: &root,
                 label: "main",
                 root: &root,
+                injected_env: &[],
             },
             &NeverRun,
         )
@@ -635,6 +636,7 @@ fn the_title_call_uses_a_throwaway_session_on_the_cheap_model_and_removes_it() {
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .expect("a server is up for the call");
     let messages = [
@@ -732,6 +734,7 @@ fn title_with_waits(
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .unwrap();
     let messages = [TitleMessage {
@@ -795,6 +798,7 @@ fn title_a_saved_chat(
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .unwrap();
     let result = crate::agent::title::title_chat(
@@ -1222,6 +1226,7 @@ fn the_text_call_uses_a_throwaway_session_on_the_handoff_agent_denies_everything
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .expect("a server is up for the call");
     let text = asker
@@ -1570,6 +1575,7 @@ fn the_mcp_list_holds_the_servers_the_policies_keep_off_as_disabled_rows() {
         cwd: &root,
         label: "main",
         root: &root,
+        injected_env: &[],
     };
     let got = backend
         .ops()
@@ -1654,6 +1660,7 @@ fn applying_a_switch_renders_the_config_again_and_reloads_once() {
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .unwrap();
     assert_eq!(reloads(), before + 1);

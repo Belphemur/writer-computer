@@ -124,6 +124,12 @@ pub trait Host: Send + Sync + Any {
     fn skills_bundle_home(&self) -> Option<PathBuf> {
         None
     }
+    /// The host's spawn identity for agent children (SPECs/server-mode-spec.md §5.3–5.4):
+    /// `None` on the desktop (children run as the user, unchanged); `Some` on the headless host
+    /// (uid/gid 1000, capability sets cleared, agent-owned dirs and env overrides).
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        None
+    }
     /// A shared clone of this host (for threads and point handlers).
     fn clone_host(&self) -> Arc<dyn Host>;
     /// The per-label workspace state (`WorkspaceState`) this host owns. The desktop reads the

@@ -83,6 +83,8 @@ pub struct HelperCtx<'a> {
     /// vault finds it by these.
     pub label: &'a str,
     pub root: &'a Path,
+    /// Credential variables injected by the host's `CredentialsPort` (empty on the desktop).
+    pub injected_env: &'a [(String, String)],
 }
 
 /// A deleted chat: what its backend may still hold of it.
@@ -234,7 +236,7 @@ impl BackendOps for ClaudeOps {
     }
 
     fn detect(&self, spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
-        binary::detect(spawner, override_path)
+        binary::detect(spawner, override_path, &[])
     }
 
     fn skills_installed(&self, root: &Path) -> bool {
@@ -269,7 +271,7 @@ impl BackendOps for ClaudeOps {
             &ProbeTarget {
                 program: ctx.program.to_path_buf(),
                 cwd: ctx.cwd.to_path_buf(),
-                env: env::current(None),
+                env: env::current_with(ctx.spawner.identity().as_deref(), ctx.injected_env, None),
             },
             MCP_LIST_TIMEOUT,
             ctx.spawner,
@@ -293,6 +295,7 @@ impl BackendOps for ClaudeOps {
             Some(&encode_models_request()),
             MODELS_TIMEOUT,
             MODELS_MAX_BYTES,
+            &[],
         )
         .ok_or(ModelsFailure::Failed)?;
         parse_models(&stdout)
@@ -303,6 +306,7 @@ impl BackendOps for ClaudeOps {
             spawner: ctx.spawner,
             program: ctx.program,
             cwd: ctx.cwd,
+            injected_env: ctx.injected_env,
         }))
     }
 }
@@ -399,6 +403,7 @@ mod tests {
                     cwd: vault.path(),
                     label: "w",
                     root: vault.path(),
+                    injected_env: &[],
                 },
                 &crate::agent::config_sync::CliMcpProbe,
             )

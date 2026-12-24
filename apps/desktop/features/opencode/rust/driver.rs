@@ -532,7 +532,7 @@ async fn generate(
 /// The program as found and probed, with the version rule filled in: the one detection, for a
 /// chat's start and for Settings.
 pub fn detect(spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
-    let mut info = binary::detect_program(spawner, &PROGRAM, override_path, false);
+    let mut info = binary::detect_program(spawner, &PROGRAM, override_path, false, &[]);
     info.supported = info.version.as_deref().map(version_ok);
     info.min_version = Some(api::MIN_VERSION.to_string());
     info

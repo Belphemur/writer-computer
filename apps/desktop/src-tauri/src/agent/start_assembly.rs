@@ -3,7 +3,7 @@
 //! desktop `ChatPort` on the sessions' ports.
 
 use super::events::StartSessionRequest;
-use super::ports::{AgentPorts, ChatPort, InjectAgentsMd};
+use super::ports::{AgentPorts, ChatPort, CredentialsPort, InjectAgentsMd};
 use super::project_context::SourceIndex;
 use super::session::{Sink, StartParams};
 use crate::managed_skills::{Bundle, UserSkills};
@@ -22,6 +22,8 @@ pub struct StartInput {
     pub denied_skills: Vec<String>,
     pub sources: Option<Arc<dyn SourceIndex + Send + Sync>>,
     pub sink: Sink,
+    /// Injected credential variables from the host's `CredentialsPort` (empty on desktop).
+    pub credentials: Arc<dyn CredentialsPort>,
 }
 
 /// Install the chat port and assemble the launch parameters.
@@ -31,6 +33,7 @@ pub fn assemble_start(
     input: StartInput,
 ) -> StartParams {
     ports.set_chats(chats);
+    ports.set_credentials(input.credentials);
     StartParams {
         label: input.label,
         root: input.root,
@@ -130,6 +133,7 @@ mod tests {
                 denied_skills: Vec::new(),
                 sources: None,
                 sink: Arc::new(|_| {}),
+                credentials: Arc::new(crate::agent::ports::NoCredentials),
             },
         );
         assert_eq!(params.label, "main");
@@ -191,6 +195,7 @@ mod tests {
                 denied_skills: Vec::new(),
                 sources: None,
                 sink: Arc::new(|_| {}),
+                credentials: Arc::new(crate::agent::ports::NoCredentials),
             },
         );
         assert_eq!(
