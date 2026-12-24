@@ -605,7 +605,7 @@ pub(crate) fn docker_logs_args(container: &str, lines: Option<u32>) -> Vec<Strin
     args
 }
 
-fn combined_log_text(mut text: String, stderr: &str) -> String {
+pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
     if !stderr.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -614,7 +614,11 @@ fn combined_log_text(mut text: String, stderr: &str) -> String {
     }
     let cap = 64 * 1024;
     if text.len() > cap {
-        text.truncate(cap);
+        let mut cut = cap;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
     }
     text
 }
@@ -1231,6 +1235,42 @@ pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String)
     ))
 }
 
+/// Capture a failed start's bounded logs (so "Show logs" still has the diagnosis) and remove the
+/// container: used for a `docker run` that failed or timed out after creating it and for every
+/// failure after the run. Best-effort; a cleanup failure is logged and never replaces the error.
+fn cleanup_failed_start(data: &Path, context: Option<&str>, container: &str) {
+    if let Ok(logs) = docker_run(
+        context,
+        &docker_logs_args(container, Some(200)),
+        Duration::from_secs(10),
+    ) {
+        let text = combined_log_text(logs.stdout, &logs.stderr);
+        let _ = store::set_failed_logs(
+            data,
+            Some(store::FailedContainerLogs {
+                container: container.to_string(),
+                context: context.map(str::to_string),
+                text,
+            }),
+        );
+    }
+    match docker_run(
+        context,
+        &docker_remove_args(container),
+        Duration::from_secs(30),
+    ) {
+        Ok(out) if out.ok() => {}
+        Ok(out) => log::warn!(
+            target: "server",
+            "cleaning up the failed server container failed (exit {})",
+            out.code.map_or("none".to_string(), |c| c.to_string())
+        ),
+        Err(ce) => {
+            log::warn!(target: "server", "cleaning up the failed server container failed: {ce}");
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn server_start_and_pair<R: Runtime>(
     input: StartServerInput,
@@ -1299,8 +1339,15 @@ pub async fn server_start_and_pair<R: Runtime>(
         let _ = store::set_failed_logs(&data, None);
         let run_args =
             docker_run_args(&container, &data_volume, &vault_source, &bind, port, &image);
-        let started = docker_run(context.as_deref(), &run_args, Duration::from_secs(60))?;
+        let started = match docker_run(context.as_deref(), &run_args, Duration::from_secs(60)) {
+            Ok(out) => out,
+            Err(e) => {
+                cleanup_failed_start(&data, context.as_deref(), &container);
+                return Err(e);
+            }
+        };
         if !started.ok() {
+            cleanup_failed_start(&data, context.as_deref(), &container);
             return Err(AppError::Refused(
                 "the server container could not start".into(),
             ));
@@ -1383,28 +1430,7 @@ pub async fn server_start_and_pair<R: Runtime>(
         match outcome {
             Ok(record) => Ok(record),
             Err(e) => {
-                if let Ok(logs) = docker_run(
-                    context.as_deref(),
-                    &docker_logs_args(&container, Some(200)),
-                    Duration::from_secs(10),
-                ) {
-                    let text = combined_log_text(logs.stdout, &logs.stderr);
-                    let _ = store::set_failed_logs(
-                        &data,
-                        Some(store::FailedContainerLogs {
-                            container: container.clone(),
-                            context: context.clone(),
-                            text,
-                        }),
-                    );
-                }
-                if let Err(ce) = docker_run(
-                    context.as_deref(),
-                    &docker_remove_args(&container),
-                    Duration::from_secs(30),
-                ) {
-                    log::warn!(target: "server", "cleaning up the failed server container failed: {ce}");
-                }
+                cleanup_failed_start(&data, context.as_deref(), &container);
                 Err(e)
             }
         }

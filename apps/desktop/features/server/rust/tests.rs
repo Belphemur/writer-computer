@@ -942,6 +942,254 @@ exit 0
     }
 }
 
+/// M2: a `docker run` that creates the container then fails still captures logs and removes it,
+/// so the fixed container name is free for a retry.
+#[test]
+fn docker_run_failure_captures_logs_and_frees_the_container_name_for_a_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let container = dir.path().join("container.exists");
+    let fail_once = dir.path().join("fail-once");
+    let run_succeeded = dir.path().join("run-succeeded");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(&fail_once, b"").unwrap();
+
+    // a real control host on loopback so the retry pairs and stores the record
+    let host_data = dir.path().join("host-data");
+    std::fs::create_dir_all(&host_data).unwrap();
+    let vault = dir.path().join("host-vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let (identity, issued) = {
+        let _g = crate::device::lock_globals();
+        crate::device::identity_pinned(&host_data).unwrap();
+        let identity = crate::control::identity::load_or_create(&host_data).unwrap();
+        let issued =
+            crate::control::pairing::issue(&host_data, crate::features::recovery::now_ms())
+                .unwrap();
+        (identity, issued)
+    };
+    let inner: std::sync::Arc<dyn crate::ipc::host::Host> = std::sync::Arc::new(DelayedHost {
+        delay: std::time::Duration::ZERO,
+    });
+    let server = crate::control::server::ControlServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        std::sync::Arc::new(crate::control::commands::ControlHost::new(
+            inner,
+            host_data.clone(),
+            vault.clone(),
+            Vec::new(),
+        )),
+        crate::control::server::ServerLimits::default(),
+        &identity,
+    )
+    .unwrap();
+    let address = server.local_addr().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(server.run(async move {
+            let _ = rx.await;
+        }))
+        .unwrap();
+    });
+
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "run" ]; then
+  if [ -e '{container}' ]; then
+    echo 'docker: Error response from daemon: Conflict. The container name "/writer-server" is already in use' >&2
+    exit 125
+  fi
+  touch '{container}'
+  if [ -e '{fail_once}' ]; then
+    rm -f '{fail_once}'
+    echo 'docker: Error response from daemon: bind: address already in use' >&2
+    exit 125
+  fi
+  touch '{run_succeeded}'
+  exit 0
+fi
+if [ "$1 $2" = "inspect -f" ]; then echo true; exit 0; fi
+case "$*" in
+  *"serve health"*) exit 0;;
+  *"serve pair"*)
+    echo '{host_id} {pin} {code}'
+    exit 0;;
+esac
+if [ "$1" = "logs" ]; then
+  if [ -e '{container}' ]; then echo 'startup log sentinel'; exit 0; fi
+  echo 'Error: No such container' >&2
+  exit 1
+fi
+if [ "$1 $2" = "rm -f" ]; then
+  rm -f '{container}'
+  exit 0
+fi
+exit 0
+"#,
+            log = log.display(),
+            container = container.display(),
+            fail_once = fail_once.display(),
+            run_succeeded = run_succeeded.display(),
+            host_id = identity.host_id.as_str(),
+            pin = identity.pin.as_str(),
+            code = issued.code.as_str(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let input = json!({
+        "name": "Studio",
+        "context": null,
+        "vaultPath": null,
+        "vaultVolume": "writer-vault",
+        "dataVolume": "writer-data",
+        "port": 18445,
+        "bind": "127.0.0.1",
+        "address": address,
+        "image": "test:1"
+    });
+    let err = call(
+        &app,
+        "server_start_and_pair",
+        json!({"input": input.clone()}),
+    )
+    .unwrap_err();
+    assert!(err.contains("could not start"), "{err}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("logs --tail 200 writer-server"), "{logged}");
+    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    assert!(!container.exists(), "the failed container was removed");
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    assert_eq!(shown, json!("startup log sentinel\n"));
+
+    // the retry with a working run has no container-name conflict and pairs
+    let record = call(&app, "server_start_and_pair", json!({"input": input})).unwrap();
+    assert_eq!(record["hostId"].as_str(), Some(identity.host_id.as_str()));
+    assert_eq!(record["container"], "writer-server");
+    assert!(run_succeeded.exists(), "the second docker run succeeded");
+
+    call(&app, "server_host_remove", json!({"id": record["id"]})).unwrap();
+    if let Ok(data) = app.path().app_data_dir() {
+        let _ = store::set_failed_logs(&data, None);
+    }
+    let _ = tx.send(());
+    join.join().unwrap();
+}
+
+#[test]
+fn a_docker_run_timeout_still_captures_logs_and_removes_the_container() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let container = dir.path().join("container.exists");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "run" ]; then
+  touch '{container}'
+  sleep 5
+  exit 0
+fi
+if [ "$1" = "logs" ]; then
+  if [ -e '{container}' ]; then echo 'timed out run sentinel'; exit 0; fi
+  echo 'Error: No such container' >&2
+  exit 1
+fi
+if [ "$1 $2" = "rm -f" ]; then
+  rm -f '{container}'
+  exit 0
+fi
+exit 0
+"#,
+            log = log.display(),
+            container = container.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard =
+        DockerOverrideGuard::with_timeout_cap(&docker, std::time::Duration::from_millis(150));
+    let _app_guard = app_lock();
+    let app = app();
+    let err = call(
+        &app,
+        "server_start_and_pair",
+        json!({
+            "input": {
+                "name": "Studio",
+                "context": null,
+                "vaultPath": null,
+                "vaultVolume": "writer-vault",
+                "dataVolume": "writer-data",
+                "port": 18446,
+                "bind": "127.0.0.1",
+                "address": "127.0.0.1:9",
+                "image": "test:1"
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("did not answer in time"), "{err}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("logs --tail 200 writer-server"), "{logged}");
+    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    assert!(!container.exists(), "the timed-out container was removed");
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    assert_eq!(shown, json!("timed out run sentinel\n"));
+    if let Ok(data) = app.path().app_data_dir() {
+        let _ = store::set_failed_logs(&data, None);
+    }
+}
+
+/// M4: the 64 KiB log cap cuts on a UTF-8 char boundary, never panicking mid-character.
+#[test]
+fn combined_log_text_truncates_on_a_char_boundary() {
+    let cap = 64 * 1024;
+    assert_eq!(commands::combined_log_text("abc".into(), ""), "abc");
+    let ascii = "a".repeat(cap + 10);
+    let cut = commands::combined_log_text(ascii, "");
+    assert_eq!(cut.len(), cap);
+    // a 3-byte character starts one byte before the cap and straddles byte `cap`
+    let mut straddling = "a".repeat(cap - 1);
+    straddling.push('…');
+    straddling.push_str(&"b".repeat(16));
+    let cut = commands::combined_log_text(straddling, "");
+    assert_eq!(cut.len(), cap - 1);
+    assert!(cut.is_char_boundary(cut.len()));
+    // the stderr join is cut on a boundary too
+    let mut joined = "a".repeat(cap - 1);
+    joined.push('é');
+    let cut = commands::combined_log_text(joined, "tail");
+    assert_eq!(cut.len(), cap - 1);
+    assert!(cut.is_char_boundary(cut.len()));
+}
+
 #[test]
 fn server_host_add_replacing_a_host_rolls_back_metadata_when_the_keychain_fails() {
     let _app_guard = app_lock();

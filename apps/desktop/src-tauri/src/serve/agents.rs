@@ -69,12 +69,19 @@ pub fn injected_env_for(secrets: Option<&PluginSecrets>, backend: &str) -> Vec<(
     let Some(secrets) = secrets else {
         return Vec::new();
     };
-    match secrets.feature_get(CREDENTIAL_CLAUDE_KEY) {
-        Ok(Some(value)) if !value.is_empty() => {
-            vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value)]
-        }
+    match claude_credential_state(secrets) {
+        Ok(Some(value)) => vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value)],
         _ => Vec::new(),
     }
+}
+
+/// The stored Claude OAuth token: `Ok(None)` when none is stored (or the value is empty), an
+/// explicit error when the host secret store cannot be read.
+pub(crate) fn claude_credential_state(secrets: &PluginSecrets) -> Result<Option<String>, String> {
+    let value = secrets
+        .feature_get(CREDENTIAL_CLAUDE_KEY)
+        .map_err(|_| "the stored Claude login could not be read".to_string())?;
+    Ok(value.filter(|v| !v.is_empty()))
 }
 
 impl CredentialsPort for HostCredentials {
@@ -215,15 +222,27 @@ pub fn statuses(
     secrets: Option<&PluginSecrets>,
 ) -> Vec<HostAgent> {
     let mut out = Vec::new();
+    let claude_credential = secrets.map(claude_credential_state);
+    if let Some(Err(e)) = &claude_credential {
+        log::warn!(target: "serve", "claude login status could not be read: {e}");
+    }
     // Claude: VERIFIED_VERSION is a warning only; `supported: None`, no minimum.
     if let Some(info) = detect_one(identity, secrets, BACKEND_CLAUDE) {
-        let ok = info.authenticated == Some(true);
+        // An unreadable secret store is reported honestly as unknown (`ok: None`, warning
+        // logged), never coerced to `false` ("signed out"); `credentials.status` keeps its
+        // explicit error.
+        let ok = match &claude_credential {
+            None => Some(false),
+            Some(Ok(Some(_))) => Some(info.authenticated == Some(true)),
+            Some(Ok(None)) => Some(false),
+            Some(Err(_)) => None,
+        };
         out.push(HostAgent {
             backend: BACKEND_CLAUDE.to_string(),
             installed: info.found,
             version: info.version,
             min_version: None,
-            ok: info.found.then_some(ok),
+            ok: if info.found { ok } else { None },
             supported: None,
             version_issue: None,
         });
@@ -769,6 +788,62 @@ printf 'exit 0\n'
         // the explicit credentials.status path still reports the read error
         let err = opencode_configured(&store).unwrap_err();
         assert!(err.contains("could not be read"), "{err}");
+    }
+
+    /// M3: host.info reports an unreadable Claude secret store as unknown (`ok: None`) with a
+    /// warning, and a readable token reports true only when the probe sees it authenticated.
+    #[test]
+    fn host_info_reports_claude_status_honestly_for_a_store_error_and_probe_results() {
+        if !skip_unless_host_ids(
+            "host_info_reports_claude_status_honestly_for_a_store_error_and_probe_results",
+        ) {
+            return;
+        }
+        fn write_fake_claude(id: &SpawnIdentity, authenticated: bool) {
+            let claude = id.bin_dir.join("claude");
+            let body = format!(
+                "#!/bin/sh\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n  if [ \"${{CLAUDE_CODE_OAUTH_TOKEN:-}}\" = \"sk-ant-sentinel\" ] && [ \"{authenticated}\" = \"true\" ]; then\n    echo '{{\"loggedIn\":true,\"authMethod\":\"apiKey\"}}'\n  else\n    echo '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'\n  fi\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n"
+            );
+            std::fs::write(&claude, body).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // unreadable secret store: unknown, not "signed out", and a warning is logged
+        let tmp = host_test_tempdir();
+        let id = host_identity_in(tmp.path());
+        write_fake_claude(&id, true);
+        let flaky = crate::plugin_secrets::Flaky::default();
+        let store = PluginSecrets::new(Box::new(flaky.clone()));
+        *flaky.fail.lock() = Some("keychain locked".into());
+        crate::logging::test_logger();
+        let before = crate::logging::test_records().len();
+        let rows = statuses(Some(&id), Some(&store));
+        let row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
+        assert!(row.installed);
+        assert_eq!(row.ok, None, "an unreadable store is unknown, not false");
+        let records = crate::logging::test_records();
+        assert!(
+            records[before..]
+                .iter()
+                .any(|r| r.contains("claude login status could not be read")),
+            "{records:?}"
+        );
+
+        // readable store with a token: authenticated probe -> true, logged-out probe -> false
+        for (authenticated, expected) in [(true, Some(true)), (false, Some(false))] {
+            let tmp = host_test_tempdir();
+            let id = host_identity_in(tmp.path());
+            write_fake_claude(&id, authenticated);
+            let store =
+                PluginSecrets::new(Box::new(crate::plugin_secrets::MemoryBackend::default()));
+            store
+                .feature_set(CREDENTIAL_CLAUDE_KEY, "sk-ant-sentinel")
+                .unwrap();
+            let rows = statuses(Some(&id), Some(&store));
+            let row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
+            assert!(row.installed);
+            assert_eq!(row.ok, expected, "authenticated={authenticated}");
+        }
     }
 
     /// M6: an existing binary's update pins the install dir and the post-check rejects a no-op
