@@ -866,7 +866,9 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0]["backend"], "claude");
         assert_eq!(agents[1]["backend"], "opencode");
-        assert!(agents[1]["minVersion"].is_string());
+        // no live opencode backend answers `agent.backends` on this test host: the version
+        // policy fields stay absent (the seam is pinned by the backend and serve tests)
+        assert!(agents[1]["minVersion"].is_null());
         for a in agents {
             if a["installed"].as_bool() == Some(true) {
                 assert!(a["version"].is_string(), "{a}");
@@ -1700,7 +1702,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         let declared = vec!["features.test.token".to_string()];
         let setup = setup_with_declared(ServerLimits::default(), "9.9.9", declared).await;
         setup.test_host.set_spawn_identity(
-            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir),
+            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir),
         );
         let token = devices::new_token();
         devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
@@ -2687,7 +2689,7 @@ fn credentials_put_validates_values_before_storing() {
     rt().block_on(async {
         let setup = setup().await;
         setup.test_host.set_spawn_identity(
-            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir),
+            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir),
         );
         let put = |backend: &str, kind: &str, value: &str| {
             let args = map_args(vec![

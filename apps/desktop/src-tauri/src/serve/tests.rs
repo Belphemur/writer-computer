@@ -46,7 +46,7 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     )
     .unwrap();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+    let identity = crate::spawn_identity::tests_support::identity_for_current_user(data.path());
     let host = ServeHost::with_spawn_identity_for_tests(
         data.path().to_path_buf(),
         root.clone(),
@@ -90,7 +90,9 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     assert!(FeatureHost::index_registry(&host).is_some());
     assert_eq!(
         FeatureHost::skills_bundle_home(&host),
-        Some(crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path()).skills_dir)
+        Some(
+            crate::spawn_identity::tests_support::identity_for_current_user(data.path()).skills_dir
+        )
     );
     assert!(!data.path().join("agent-skills").exists());
     assert!(FeatureHost::secrets(&host).is_none());
@@ -781,7 +783,7 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     assert_eq!(host_auth.authenticated, Some(true));
     // host.info's agent status reflects the stored login (through the same seam).
     let statuses =
-        crate::serve::agents::statuses(Some(&identity), host.secrets_shared().as_deref());
+        crate::serve::agents::statuses(Some(&identity), host.secrets_shared().as_deref(), None);
     let claude = statuses.iter().find(|s| s.backend == "claude").unwrap();
     assert!(claude.installed);
     assert_eq!(claude.ok, Some(true));
@@ -889,9 +891,9 @@ cat "{answer}"
 /// Always runnable: the host spawner and scopes carry the identity; the desktop carry none.
 #[test]
 fn host_spawner_and_scopes_carry_the_identity_while_desktop_does_not() {
-    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(std::path::Path::new(
-        "/data/writer",
-    ));
+    let identity = crate::spawn_identity::tests_support::identity_for_current_user(
+        std::path::Path::new("/data/writer"),
+    );
     let host = crate::serve::agents::host_spawner(Some(&identity));
     assert_eq!(host.identity().as_deref(), Some(&identity));
     assert!(crate::features::scope::Spawner::detached()
@@ -1069,7 +1071,7 @@ fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
     use crate::agent::shell_gate::{Decision, ShellGate};
     let (data, _vault, root) = host_dirs();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+    let identity = crate::spawn_identity::tests_support::identity_for_current_user(data.path());
     let host = ServeHost::with_spawn_identity_for_tests(
         data.path().to_path_buf(),
         root.clone(),

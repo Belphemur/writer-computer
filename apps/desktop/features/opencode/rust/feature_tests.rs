@@ -82,6 +82,51 @@ fn on_it_answers_the_backends_point_for_its_own_id_and_no_other() {
     assert!(ask(&app, "codex").is_none());
 }
 
+/// The host `host.info` status rows ask this backend through `agent.backends` and copy its own
+/// version policy and wording for both a too-old and a newer-major version.
+#[test]
+fn host_status_rows_copy_the_backends_version_policy_and_wording() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, s) = settings(None);
+    let app = mock_app();
+    install_features(app.handle(), opencode(), &s);
+    let points = app.state::<Arc<Features>>().points.clone();
+    let backend = ask(&app, "opencode").expect("the backend answers the point");
+    for (version, expected_issue) in [
+        (
+            "1.0.0",
+            format!(
+                "Not supported: update to {} or newer",
+                super::opencode_api::MIN_VERSION
+            ),
+        ),
+        ("99.0.0", "Not supported yet".to_string()),
+    ] {
+        let tmp = crate::spawn_identity::tests_support::host_test_tempdir();
+        let data = tmp.path().join("writer");
+        std::fs::create_dir_all(&data).unwrap();
+        let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
+        let opencode = id.bin_dir.join("opencode");
+        std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rows = crate::serve::agents::statuses(Some(&id), None, Some(&points));
+        let row = rows
+            .iter()
+            .find(|r| r.backend == "opencode")
+            .expect("the opencode row");
+        let policy = backend.ops().version_policy(Some(version));
+        assert_eq!(row.version.as_deref(), Some(version));
+        assert_eq!(row.supported, policy.supported);
+        assert_eq!(
+            row.min_version.as_deref(),
+            Some(super::opencode_api::MIN_VERSION)
+        );
+        assert_eq!(row.version_issue.as_deref(), Some(expected_issue.as_str()));
+        assert_eq!(row.version_issue, policy.version_issue);
+    }
+}
+
 #[test]
 fn it_is_busy_only_while_a_turn_runs() {
     let (_dir, s) = settings(None);

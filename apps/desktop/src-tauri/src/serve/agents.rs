@@ -4,6 +4,8 @@
 //! stored export. Everything runs with the host spawn identity (uid/gid 1000, caps cleared) and
 //! never logs credentials or output containing them.
 
+use crate::agent::api::BACKENDS;
+use crate::agent::backend::VersionPolicy;
 use crate::agent::binary::{self, AgentBinaryInfo, Program, CLAUDE};
 use crate::agent::env;
 use crate::agent::ports::CredentialsPort;
@@ -219,11 +221,28 @@ pub struct HostAgent {
     pub version_issue: Option<String>,
 }
 
+/// The backend's own version policy for a found version, asked through the `agent.backends`
+/// point (no feature module is named here). No contributor, or no points, means no policy.
+fn backend_version_policy(
+    points: Option<&crate::features::points::Points>,
+    backend: &str,
+    version: Option<&str>,
+) -> VersionPolicy {
+    let Some(points) = points else {
+        return VersionPolicy::default();
+    };
+    let Some(backend) = points.ask(&BACKENDS, &backend.to_string()) else {
+        return VersionPolicy::default();
+    };
+    backend.ops().version_policy(version)
+}
+
 /// Build the agent status of every host backend for `host.info` (the identity is `None` on a
 /// bare-machine host, where children run as the caller).
 pub fn statuses(
     identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
+    points: Option<&crate::features::points::Points>,
 ) -> Vec<HostAgent> {
     let mut out = Vec::new();
     let claude_credential = secrets.map(claude_credential_state);
@@ -251,25 +270,10 @@ pub fn statuses(
             version_issue: None,
         });
     }
-    // OpenCode: contract/VERSION is a hard refusal (newer minor accepted, newer major refused).
+    // OpenCode: contract/VERSION is a hard refusal (newer minor accepted, newer major refused);
+    // the backend answers its own rule and wording through `agent.backends`.
     if let Some(info) = detect_one(identity, secrets, BACKEND_OPENCODE) {
-        let min = crate::features::opencode::opencode_api::MIN_VERSION.to_string();
-        let supported = info
-            .version
-            .as_deref()
-            .map(crate::features::opencode::server::version_ok);
-        let version_issue = info
-            .version
-            .as_deref()
-            .and_then(crate::features::opencode::server::version_issue)
-            .map(|issue| match issue {
-                crate::features::opencode::server::VersionIssue::TooOld => {
-                    format!("Not supported: update to {min} or newer")
-                }
-                crate::features::opencode::server::VersionIssue::NewerMajor => {
-                    "Not supported yet".to_string()
-                }
-            });
+        let policy = backend_version_policy(points, BACKEND_OPENCODE, info.version.as_deref());
         // An unreadable secret store is reported honestly as unknown (`ok: None`, warning logged),
         // never coerced to `false` like a valid "not logged in"; `credentials.status` keeps its
         // explicit error.
@@ -287,10 +291,10 @@ pub fn statuses(
             backend: BACKEND_OPENCODE.to_string(),
             installed: info.found,
             version: info.version,
-            min_version: Some(min),
+            min_version: policy.min_version,
             ok: if info.found { ok } else { None },
-            supported,
-            version_issue,
+            supported: policy.supported,
+            version_issue: policy.version_issue,
         });
     }
     out
@@ -595,11 +599,6 @@ fn clear_opencode_imported(secrets: &PluginSecrets) {
     let _ = secrets.feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY);
 }
 
-/// OpenCode version refusal text for the control `agents.install` reply and status.
-pub fn opencode_min_version() -> &'static str {
-    crate::features::opencode::opencode_api::MIN_VERSION
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +621,92 @@ mod tests {
         let id = identity_for_current_user(&data);
         host_identity_dirs(&id).unwrap();
         id
+    }
+
+    struct PolicyOps(VersionPolicy);
+
+    impl crate::agent::backend::BackendOps for PolicyOps {
+        fn binary_setting(&self) -> &'static str {
+            "agent.fake.binary-path"
+        }
+        fn find(&self, _: &Spawner, _: Option<&str>) -> Option<PathBuf> {
+            None
+        }
+        fn detect(&self, _: &Spawner, _: Option<&str>, _: &[(String, String)]) -> AgentBinaryInfo {
+            unreachable!()
+        }
+        fn skills_installed(&self, _: &Path) -> bool {
+            false
+        }
+        fn mcp_switches(&self) -> Option<crate::agent::mcp_menu::SwitchSpec> {
+            None
+        }
+        fn mcp_list(
+            &self,
+            _: &crate::agent::backend::HelperCtx<'_>,
+            _: &dyn crate::agent::config_sync::McpProbe,
+        ) -> Result<Vec<crate::agent::events::McpServerStatus>, String> {
+            Ok(Vec::new())
+        }
+        fn version_policy(&self, _: Option<&str>) -> VersionPolicy {
+            self.0.clone()
+        }
+        fn session_id_ok(&self, _: &str) -> bool {
+            false
+        }
+        fn connect(
+            &self,
+            _: crate::agent::transport::TransportInit,
+        ) -> Result<Arc<dyn crate::agent::transport::Transport>, String> {
+            Err("not used".into())
+        }
+        fn titler<'a>(
+            &self,
+            _: &crate::agent::backend::HelperCtx<'a>,
+        ) -> Option<Box<dyn crate::agent::title::TitleAsker + 'a>> {
+            None
+        }
+    }
+
+    /// The host `host.info` rows copy the `supported`/`min_version`/`version_issue` answered by
+    /// the backend through `agent.backends`; no feature module is named by the core.
+    #[test]
+    fn statuses_copy_the_backends_version_policy_answer() {
+        for (version, issue) in [
+            ("1.0.0", "Not supported: update to 2.6.4 or newer"),
+            ("99.0.0", "Not supported yet"),
+        ] {
+            let tmp = host_test_tempdir();
+            let id = current_identity_in(tmp.path());
+            let opencode = id.bin_dir.join("opencode");
+            std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+            std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let policy = VersionPolicy {
+                supported: Some(false),
+                min_version: Some("2.6.4".into()),
+                version_issue: Some(issue.into()),
+            };
+            let answer = policy.clone();
+            let points = crate::features::points::Points::default();
+            points.provide_raw(&crate::agent::api::BACKENDS, "test-opencode", move |id| {
+                (id == BACKEND_OPENCODE).then(|| {
+                    Arc::new(crate::agent::backend::Backend::new(
+                        BACKEND_OPENCODE,
+                        &crate::agent::claude_adapter::ClaudeAdapter,
+                        Arc::new(PolicyOps(answer.clone())),
+                    ))
+                })
+            });
+            let rows = statuses(Some(&id), None, Some(&points));
+            let row = rows
+                .iter()
+                .find(|r| r.backend == BACKEND_OPENCODE)
+                .expect("the opencode row");
+            assert_eq!(row.version.as_deref(), Some(version));
+            assert_eq!(row.supported, policy.supported);
+            assert_eq!(row.min_version, policy.min_version);
+            assert_eq!(row.version_issue, policy.version_issue);
+        }
     }
 
     #[test]
@@ -783,7 +868,7 @@ printf 'exit 0\n'
         let flaky = crate::plugin_secrets::Flaky::default();
         let store = PluginSecrets::new(Box::new(flaky.clone()));
         *flaky.fail.lock() = Some("keychain locked".into());
-        let rows = statuses(Some(&id), Some(&store));
+        let rows = statuses(Some(&id), Some(&store), None);
         let row = rows.iter().find(|r| r.backend == BACKEND_OPENCODE).unwrap();
         assert!(row.installed);
         assert_eq!(row.ok, None, "an unreadable store is unknown, not false");
@@ -814,7 +899,7 @@ printf 'exit 0\n'
         *flaky.fail.lock() = Some("keychain locked".into());
         crate::logging::test_logger();
         let before = crate::logging::test_records().len();
-        let rows = statuses(Some(&id), Some(&store));
+        let rows = statuses(Some(&id), Some(&store), None);
         let row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
         assert!(row.installed);
         assert_eq!(row.ok, None, "an unreadable store is unknown, not false");
@@ -836,7 +921,7 @@ printf 'exit 0\n'
             store
                 .feature_set(CREDENTIAL_CLAUDE_KEY, "sk-ant-sentinel")
                 .unwrap();
-            let rows = statuses(Some(&id), Some(&store));
+            let rows = statuses(Some(&id), Some(&store), None);
             let row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
             assert!(row.installed);
             assert_eq!(row.ok, expected, "authenticated={authenticated}");
@@ -1027,7 +1112,7 @@ echo "{v1}"
         .unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let rows = statuses(Some(&id), Some(&store));
+        let rows = statuses(Some(&id), Some(&store), None);
         let claude_row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
         assert_eq!(
             claude_row.ok,

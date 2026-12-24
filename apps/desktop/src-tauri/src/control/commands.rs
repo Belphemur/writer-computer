@@ -285,7 +285,12 @@ impl Rpc for HostInfoCmd {
                 })?;
                 let agent_status = {
                     let identity = host.spawn_identity();
-                    crate::serve::agents::statuses(identity.as_ref(), host.secrets())
+                    let points = host.points();
+                    crate::serve::agents::statuses(
+                        identity.as_ref(),
+                        host.secrets(),
+                        points.as_ref(),
+                    )
                 };
                 Ok(HostInfo {
                     version,

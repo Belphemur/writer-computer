@@ -72,6 +72,19 @@ const MODELS_TIMEOUT: std::time::Duration =
 /// The answer is a few KiB (the models and the rest of `initialize`).
 const MODELS_MAX_BYTES: u64 = 1 << 20;
 
+/// What a backend's own version rule says about a version it found (`None`: no version was read).
+/// Filled by the backend that owns the rule; the desktop status and the host `host.info` rows copy
+/// these fields from the one answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VersionPolicy {
+    /// Whether the version is supported (`None`: the backend has no such rule or no version).
+    pub supported: Option<bool>,
+    /// The oldest version Writer supports, when the backend has a minimum.
+    pub min_version: Option<String>,
+    /// The refusal text the user reads for an unsupported version (`None`: no issue).
+    pub version_issue: Option<String>,
+}
+
 /// Where a one-shot helper call of a chat runs (the title).
 pub struct HelperCtx<'a> {
     pub spawner: &'a Spawner,
@@ -139,6 +152,13 @@ pub trait BackendOps: Send + Sync {
     /// argument of each spawn, read from the settings then.
     fn mcp_apply(&self, _ctx: &HelperCtx<'_>) -> Result<(), String> {
         Ok(())
+    }
+
+    /// The backend's own version rule for the version `found` (`None` when no version was read):
+    /// whether Writer supports it, the oldest supported version and the refusal text the user
+    /// reads. Default: no rule (Claude's minimum is a warning only). Called without IO.
+    fn version_policy(&self, _found: Option<&str>) -> VersionPolicy {
+        VersionPolicy::default()
     }
 
     /// Whether `id` can be this backend's session id (a resumed chat passes the one it stored).
@@ -220,6 +240,11 @@ impl Backend {
 
     pub fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String> {
         self.ops.connect(init)
+    }
+
+    /// The backend's own version rule for a found version (one answer copied by callers).
+    pub fn version_policy(&self, found: Option<&str>) -> VersionPolicy {
+        self.ops.version_policy(found)
     }
 }
 

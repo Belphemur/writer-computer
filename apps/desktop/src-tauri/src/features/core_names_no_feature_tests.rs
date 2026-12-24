@@ -91,16 +91,13 @@ fn the_literal_scan_catches_a_feature_id_in_every_call_shape() {
 /// The CLI's core commands reach a feature only through a core hook (`cli::versions` is the one
 /// the Git feature answers), never by importing it: the `writer` process keeps working with any
 /// feature removed.
-#[test]
-fn the_cli_imports_no_feature() {
-    let import =
-        Regex::new(r"crate::features::(git|agent|bases|lint|graph|icons|code_files|pdf)\b")
-            .unwrap();
+fn feature_imports_in(dir: &str) -> Vec<String> {
+    let import = Regex::new(
+        r"crate::features::(git|agent|bases|lint|graph|icons|code_files|pdf|opencode)\b",
+    )
+    .unwrap();
     let mut files = Vec::new();
-    rust_files(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli"),
-        &mut files,
-    );
+    rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join(dir), &mut files);
     let mut found = Vec::new();
     for file in files {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
@@ -112,9 +109,27 @@ fn the_cli_imports_no_feature() {
             found.push(format!("{}: {}", file.display(), m.as_str()));
         }
     }
+    found
+}
+
+#[test]
+fn the_cli_imports_no_feature() {
+    let found = feature_imports_in("src/cli");
     assert!(
         found.is_empty(),
         "cli/ must not import a feature: {found:#?}"
+    );
+}
+
+/// The headless `serve/` core never imports a feature's internals (spec §2.2): a backend's own
+/// version policy is asked through `agent.backends`, never by importing `opencode` (or any
+/// other feature module).
+#[test]
+fn serve_imports_no_feature() {
+    let found = feature_imports_in("src/serve");
+    assert!(
+        found.is_empty(),
+        "serve/ must not import a feature: {found:#?}"
     );
 }
 

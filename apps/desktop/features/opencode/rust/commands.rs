@@ -70,16 +70,17 @@ pub async fn opencode_status<R: Runtime>(
             .filter(|o| !o.is_empty())
             .or_else(|| servers.setting(&label, super::servers::BINARY_SETTING));
         let info = super::driver::detect(servers.spawner(), override_path.as_deref());
+        let policy = super::driver::version_policy_for(info.version.as_deref());
         let version_issue = info
             .version
             .as_deref()
             .and_then(super::server::version_issue);
         Ok(OpencodeStatus {
             found: info.found,
-            supported: info.supported.unwrap_or(true),
+            supported: policy.supported.unwrap_or(true),
             path: info.path,
             version: info.version,
-            min_version: info.min_version.unwrap_or_default(),
+            min_version: policy.min_version.unwrap_or_default(),
             min_enforced: true,
             version_issue,
             global_config: servers.global_config(&label),

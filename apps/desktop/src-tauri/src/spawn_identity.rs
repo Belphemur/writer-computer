@@ -611,7 +611,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn apply_is_a_no_op_off_linux() {
-        let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        let id = tests_support::identity_for_current_user(Path::new("/data/writer"));
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("printf ok");
         id.apply(&mut cmd);

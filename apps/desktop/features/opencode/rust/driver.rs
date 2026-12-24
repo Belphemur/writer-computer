@@ -11,7 +11,7 @@ use super::opencode_api::{self as api, CreateSessionBody, GenerateBody, Location
 use super::server::{version_ok, OpencodeServer};
 use super::servers::{delete_session, Servers, PROGRAM};
 use super::transport::{agents_when_loaded, OpencodeTransport, Policy};
-use crate::agent::backend::{Backend, BackendOps, ForgetCtx, HelperCtx};
+use crate::agent::backend::{Backend, BackendOps, ForgetCtx, HelperCtx, VersionPolicy};
 use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
 use crate::agent::events::{McpServerStatus, McpState};
@@ -124,6 +124,10 @@ impl<R: Runtime> BackendOps for Driver<R> {
     /// (`.agents/skills` reaches a chat through its user skills, ADR 2026-12-02).
     fn skills_installed(&self, root: &Path) -> bool {
         crate::managed_skills::claude_skills_installed(root)
+    }
+
+    fn version_policy(&self, found: Option<&str>) -> VersionPolicy {
+        version_policy_for(found)
     }
 
     fn session_id_ok(&self, id: &str) -> bool {
@@ -534,13 +538,35 @@ async fn generate(
         })
 }
 
+/// The OpenCode version rule for a found version (`contract/VERSION` is the minimum; a newer
+/// minor is accepted, a newer major refused) and the refusal text the user reads. One source for
+/// the desktop status, a chat's start and the host `host.info` rows.
+pub fn version_policy_for(found: Option<&str>) -> VersionPolicy {
+    let min = api::MIN_VERSION.to_string();
+    let supported = found.map(version_ok);
+    let version_issue = found
+        .and_then(super::server::version_issue)
+        .map(|issue| match issue {
+            super::server::VersionIssue::TooOld => {
+                format!("Not supported: update to {min} or newer")
+            }
+            super::server::VersionIssue::NewerMajor => "Not supported yet".to_string(),
+        });
+    VersionPolicy {
+        supported,
+        min_version: Some(min),
+        version_issue,
+    }
+}
+
 /// The program as found and probed, with the version rule filled in: the one detection, for a
 /// chat's start and for Settings. OpenCode needs no injected credential (its login lives in its
 /// own data dir); its `--version` probe never receives another backend's environment.
 pub fn detect(spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
     let mut info = binary::detect_program(spawner, &PROGRAM, override_path, false, &[]);
-    info.supported = info.version.as_deref().map(version_ok);
-    info.min_version = Some(api::MIN_VERSION.to_string());
+    let policy = version_policy_for(info.version.as_deref());
+    info.supported = policy.supported;
+    info.min_version = policy.min_version;
     info
 }
 
@@ -573,6 +599,29 @@ mod tests {
         ] {
             assert_eq!(failure_of(&e), want, "{e}");
         }
+    }
+
+    #[test]
+    fn version_policy_for_reports_the_rule_and_the_refusal_wording() {
+        let min = api::MIN_VERSION;
+        let ok = version_policy_for(Some(min));
+        assert_eq!(ok.supported, Some(true));
+        assert_eq!(ok.min_version.as_deref(), Some(min));
+        assert_eq!(ok.version_issue, None);
+        let old = version_policy_for(Some("1.0.0"));
+        assert_eq!(old.supported, Some(false));
+        assert_eq!(old.min_version.as_deref(), Some(min));
+        assert_eq!(
+            old.version_issue.as_deref(),
+            Some(format!("Not supported: update to {min} or newer").as_str())
+        );
+        let major = version_policy_for(Some("99.0.0"));
+        assert_eq!(major.supported, Some(false));
+        assert_eq!(major.version_issue.as_deref(), Some("Not supported yet"));
+        let unknown = version_policy_for(None);
+        assert_eq!(unknown.supported, None);
+        assert_eq!(unknown.min_version.as_deref(), Some(min));
+        assert_eq!(unknown.version_issue, None);
     }
 
     #[test]

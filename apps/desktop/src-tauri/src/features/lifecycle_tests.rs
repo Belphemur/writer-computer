@@ -1105,7 +1105,7 @@ fn host_spawn_identity_is_attached_only_to_agent_child_features() {
     let list: Vec<&'static dyn Feature> = probes.iter().map(|(_, f, _)| *f).collect();
     let features = Arc::new(Features::new(Boot::none(), list, HostKind::Host));
     let host = TestHost::new(Arc::clone(&features)).with_spawn_identity(
-        crate::spawn_identity::SpawnIdentity::for_host_data_dir(Path::new("/data/writer")),
+        crate::spawn_identity::tests_support::identity_for_current_user(Path::new("/data/writer")),
     );
     for (id, feature, seen) in &probes {
         lifecycle::start_feature(&features, &host, *feature).unwrap();
