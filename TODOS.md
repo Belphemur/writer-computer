@@ -91,6 +91,7 @@
 
 ## Up Next
 
+- Agent chat hand-off, two minor findings of CodeRabbit's review of #119 (2026-12-24), not fixed: `close` names a written but unechoed message as dropped after asking the CLI to discard it without waiting for the answer, so a message Claude had already taken can be saved as "Not sent" and offered for Retry; the pane retries a missed Stop for one send, but the backend can only stop the chat's current work. Both need the CLI's confirmed removal to be waited for (bounded)
 - Shell gate, low findings of the last review (2026-12-24): `reads_process_environment` (`shell_readonly.rs`) has no production caller although its doc says auto mode cards such a command through it: wire it in or delete it
 - Shell gate, skill scripts (found 2026-12-23, read from the code, not tested): the "Run skill scripts with skill_run" refusal looks only at the command right before `python3`, so `cat <skill script> | cat | python3 -` would not be refused
 - Review (shell gate): `cd notes && ls` alone asks, while `cd notes && ls && python3 -c 1` runs the first part with no card (the final Allow re-reads the whole line with `is_read_only`, which does not list `cd`); the reviewer proposes answering Allow when `!asks && rest == Rest::Allow`, with a dated note on ADR 2026-12-02; left for the maintainer on 2026-12-23
