@@ -382,7 +382,7 @@ use crate::control::commands::{self, ControlHost, EmptyReply, NoArgs};
 use crate::control::devices;
 use crate::control::identity::ControlIdentity;
 use crate::control::protocol::{ControlErrorCode, Hello, Reply};
-use crate::control::server::{dispatch_endpoint, ControlServer, ServerLimits};
+use crate::control::server::{dispatch_endpoint, ControlServer, ServerLimits, Throttle};
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{Adapted, Call, CommandDescriptor, Endpoint, Origin, Rpc, VaultRule};
@@ -684,7 +684,24 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         let err = client2.subscribe("follow", empty_args()).await.unwrap_err();
         assert_eq!(err.code, ControlErrorCode::UnknownCommand);
 
-        // revoke the paired device: its token is refused on the next connection
+        // revoke is idempotent: an unknown or already-revoked device still returns {}
+        // while the calling device stays paired and its calls keep working
+        for _ in 0..2 {
+            let revoked = client2
+                .call(
+                    "devices.revoke",
+                    map_args(vec![("deviceId", rmpv::Value::String("not-paired".into()))]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(to_json(revoked), serde_json::json!({}));
+        }
+        assert_eq!(
+            to_json(client2.call_empty("host.info").await.unwrap())["deviceId"],
+            host_device_id
+        );
+        // revoke the paired device: its live session's next Call is refused and closed, and
+        // its token is refused on the next connection
         let revoked = client2
             .call(
                 "devices.revoke",
@@ -693,14 +710,9 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
             .await
             .unwrap();
         assert_eq!(to_json(revoked), serde_json::json!({}));
-        let error = client2
-            .call(
-                "devices.revoke",
-                map_args(vec![("deviceId", rmpv::Value::String("desk-1".into()))]),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::NotFound);
+        let error = client2.call_empty("host.info").await.unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert_eq!(error.message, "unauthorized");
         let error = ControlClient::connect(
             setup.addr,
             &setup.identity.pin,
@@ -1451,6 +1463,337 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                 .as_deref(),
             Some("{\"provider\":\"x\"}")
         );
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn per_peer_throttle_counts_failures_in_a_sliding_window_with_a_peer_cap() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::{Duration, Instant};
+    let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let other = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let t0 = Instant::now();
+    let window = Duration::from_secs(60);
+    let mut th = Throttle::new(window, 5, 2);
+    for i in 0..4 {
+        assert!(!th.record_failure(ip, t0 + Duration::from_secs(i)));
+        assert!(!th.is_blocked(ip, t0 + Duration::from_secs(i)));
+    }
+    assert!(th.record_failure(ip, t0 + Duration::from_secs(4)));
+    assert!(th.is_blocked(ip, t0 + Duration::from_secs(4)));
+    assert!(th.is_blocked(ip, t0 + Duration::from_secs(59)));
+    assert!(
+        !th.is_blocked(ip, t0 + window),
+        "failures outside the one-minute window no longer count"
+    );
+    // a success clears the peer's record
+    let mut cleared = Throttle::new(window, 5, 2);
+    for i in 0..4 {
+        assert!(!cleared.record_failure(ip, t0 + Duration::from_secs(i)));
+    }
+    cleared.record_success(ip);
+    for i in 0..4 {
+        assert!(!cleared.record_failure(ip, t0 + Duration::from_secs(10 + i)));
+    }
+    assert!(cleared.record_failure(ip, t0 + Duration::from_secs(14)));
+    // old failures do not add up with new ones
+    let mut spread = Throttle::new(window, 5, 2);
+    for _ in 0..4 {
+        assert!(!spread.record_failure(ip, t0));
+    }
+    assert!(!spread.record_failure(ip, t0 + window + Duration::from_secs(1)));
+    assert!(!spread.is_blocked(ip, t0 + window + Duration::from_secs(1)));
+    // the peer cap evicts the least recently failing peer
+    let mut capped = Throttle::new(window, 1, 2);
+    assert!(capped.record_failure(ip, t0));
+    assert!(capped.record_failure(other, t0 + Duration::from_secs(1)));
+    let third = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+    assert!(capped.record_failure(third, t0 + Duration::from_secs(2)));
+    assert!(!capped.is_blocked(ip, t0 + Duration::from_secs(2)));
+    assert!(capped.is_blocked(other, t0 + Duration::from_secs(2)));
+    assert!(capped.is_blocked(third, t0 + Duration::from_secs(2)));
+}
+
+#[test]
+fn server_closes_a_peer_after_five_failed_auth_attempts() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        for _ in 0..5 {
+            let error = ControlClient::connect(
+                setup.addr,
+                &setup.identity.pin,
+                &setup.identity.host_id,
+                Hello::with_token("desk-1", "Desk", "wrong-token"),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, ControlErrorCode::Unauthorized);
+            assert_eq!(error.message, "unauthorized");
+        }
+        // the sixth connection from the same peer address is refused before authentication
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_pairing_attempt_at_the_cap_reports_it_and_keeps_the_code_usable() {
+    rt().block_on(async {
+        let setup = setup().await;
+        for i in 0..devices::MAX_DEVICES {
+            devices::add(
+                &setup.data_dir,
+                &format!("d{i}"),
+                "Desk",
+                &devices::new_token(),
+                i as u64,
+            )
+            .unwrap();
+        }
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("new-device", "New", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unavailable);
+        assert_eq!(error.message, "too many paired devices");
+        assert!(
+            pairing::pairing_path(&setup.data_dir).exists(),
+            "the code is restored after the cap refusal"
+        );
+        assert!(pairing::verify_and_consume(&setup.data_dir, &issued.code, setup.now()).is_ok());
+
+        // replacing an existing device at the cap is allowed and consumes the code
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued {
+            issued: pair_issued,
+            ..
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("d0", "Replaced", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
+        assert_eq!(pair_issued.token.len(), 64);
+        let list = devices::list(&setup.data_dir).unwrap();
+        assert_eq!(list.len(), devices::MAX_DEVICES);
+        assert_eq!(list[0].device_id, "d0");
+        assert_eq!(list[0].name, "Replaced");
+        assert!(!pairing::pairing_path(&setup.data_dir).exists());
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_device_store_failure_restores_the_pairing_code() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let control = setup.data_dir.join("control");
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(control.join(devices::DEVICES_FILE), b"{not json").unwrap();
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-1", "Desk", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Internal);
+        assert!(
+            pairing::pairing_path(&setup.data_dir).exists(),
+            "the code stays usable after the device store failed"
+        );
+        assert!(pairing::verify_and_consume(&setup.data_dir, &issued.code, setup.now()).is_ok());
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn an_invalid_pair_device_id_is_unauthorized_and_leaves_the_code_active() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("bad id!", "Desk", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert_eq!(error.message, "unauthorized");
+        assert!(pairing::pairing_path(&setup.data_dir).exists());
+        let Connected::PairIssued { .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-1", "Desk", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected PairIssued");
+        };
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_device_store_read_failure_during_auth_is_unauthorized() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let control = setup.data_dir.join("control");
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(control.join(devices::DEVICES_FILE), b"{not json").unwrap();
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", devices::new_token()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert_eq!(error.message, "unauthorized");
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_concurrent_double_pair_allows_exactly_one_device() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let a = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-a", "A", &issued.code),
+            Duration::from_secs(3),
+        );
+        let b = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-b", "B", &issued.code),
+            Duration::from_secs(3),
+        );
+        let (ra, rb) = tokio::join!(a, b);
+        let wins = [ra.as_ref().is_ok(), rb.as_ref().is_ok()]
+            .into_iter()
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(wins, 1, "exactly one concurrent pair succeeds");
+        for result in [ra, rb] {
+            if let Err(error) = result {
+                assert_eq!(error.code, ControlErrorCode::Unauthorized);
+            }
+        }
+        let list = devices::list(&setup.data_dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(matches!(list[0].device_id.as_str(), "desk-a" | "desk-b"));
+        assert!(!pairing::pairing_path(&setup.data_dir).exists());
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn revoking_a_device_ends_its_live_session_and_other_paired_devices_keep_working() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let first = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued {
+            client: mut client_a,
+            ..
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-a", "A", &first.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
+        let second = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued {
+            client: mut client_b,
+            ..
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-b", "B", &second.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
+
+        let revoked = client_b
+            .call(
+                "devices.revoke",
+                map_args(vec![("deviceId", rmpv::Value::String("desk-a".into()))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(revoked), serde_json::json!({}));
+
+        let error = client_a.call_empty("host.info").await.unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert_eq!(error.message, "unauthorized");
+        assert!(
+            client_a.ping().await.is_err(),
+            "the revoked session is closed"
+        );
+
+        // the still-paired device keeps working and revoke stays idempotent
+        assert_eq!(
+            to_json(client_b.call_empty("host.info").await.unwrap())["deviceId"],
+            crate::device::existing_id(&setup.data_dir).unwrap()
+        );
+        let again = client_b
+            .call(
+                "devices.revoke",
+                map_args(vec![("deviceId", rmpv::Value::String("desk-a".into()))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(again), serde_json::json!({}));
         setup.shutdown().await;
     });
 }

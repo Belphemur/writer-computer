@@ -476,15 +476,12 @@ impl Rpc for DevicesRevokeCmd {
             let data_dir = call_data_dir(&ctx)?;
             let device_id = args.device_id;
             blocking(move || {
-                let removed = devices::revoke(&data_dir, &device_id).map_err(|_| {
+                devices::revoke(&data_dir, &device_id).map_err(|_| {
                     IpcError::new(
                         ErrorCode::Internal,
                         "the paired devices could not be written",
                     )
                 })?;
-                if !removed {
-                    return Err(IpcError::new(ErrorCode::NotFound, "unknown device"));
-                }
                 Ok(EmptyReply {})
             })
             .await

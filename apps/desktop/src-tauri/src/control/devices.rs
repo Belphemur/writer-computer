@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 pub const DEVICES_FILE: &str = "devices.json";
 /// The most paired desktops one host accepts.
 pub const MAX_DEVICES: usize = 64;
+/// The refusal when the store is already at [`MAX_DEVICES`].
+pub const CAP_ERROR: &str = "too many paired devices";
 
 static DEVICES_LOCK: Mutex<()> = Mutex::new(());
 
@@ -98,6 +100,14 @@ pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>
     Ok(matched)
 }
 
+/// Whether `device_id` is still paired (the live-session revocation check). A missing file is
+/// no devices; a malformed or symlinked file is an error.
+pub fn has_device(data_dir: &Path, device_id: &str) -> Result<bool, String> {
+    let _guard = DEVICES_LOCK.lock();
+    let doc = load_doc(data_dir)?;
+    Ok(doc.devices.iter().any(|r| r.device_id == device_id))
+}
+
 /// Store a newly paired desktop (or replace the record of an already-paired device id with its
 /// fresh token and name). Capped at [`MAX_DEVICES`]; refuses to grow past the cap.
 pub fn add(
@@ -123,7 +133,7 @@ pub fn add(
         *existing = record;
     } else {
         if doc.devices.len() >= MAX_DEVICES {
-            return Err("too many paired devices".into());
+            return Err(CAP_ERROR.into());
         }
         doc.devices.push(record);
     }
@@ -182,6 +192,8 @@ mod tests {
             authenticate(dir.path(), &token).unwrap().unwrap().device_id,
             "d1"
         );
+        assert!(has_device(dir.path(), "d1").unwrap());
+        assert!(!has_device(dir.path(), "nope").unwrap());
         assert!(authenticate(dir.path(), "wrong").unwrap().is_none());
         assert!(authenticate(dir.path(), &token_hash(&token))
             .unwrap()
