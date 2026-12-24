@@ -17,6 +17,28 @@ fn is_fence(line: &str, closing: bool) -> bool {
     t == "---" || (closing && t == "...")
 }
 
+/// The TS twin's frontmatter closing-fence rule (`chat-note.ts` `FM_RE`): the closing line is
+/// `---` followed only by spaces or tabs (`...` never closes, and a `---`-prefixed content line
+/// is not a fence). `rest` is the text right after the opening `---\n` (already normalized to
+/// `\n` line endings): returns the byte offset of the `\n` that ends the frontmatter (so
+/// `&rest[..end]` is the block, matching the TS capture), `None` when no such line closes.
+pub(crate) fn ts_closing_fence_end(rest: &str) -> Option<usize> {
+    let mut line_start = 0;
+    loop {
+        let rel_nl = rest[line_start..].find('\n');
+        let line_end = rel_nl.map_or(rest.len(), |i| line_start + i);
+        let line = &rest[line_start..line_end];
+        // the fence must itself follow a `\n`: `---\n---` (empty block) is not valid in `FM_RE`
+        if line_start > 0 && line.trim_end_matches([' ', '\t']) == "---" {
+            return Some(line_start - 1);
+        }
+        match rel_nl {
+            Some(_) => line_start = line_end + 1,
+            None => return None,
+        }
+    }
+}
+
 /// Split `content` into frontmatter and body. A leading BOM is skipped and CRLF
 /// is tolerated. The block must open with `---` on the first line and close
 /// with a `---` (or `...`) line; an unterminated block is not frontmatter
@@ -413,6 +435,19 @@ mod tests {
         assert_eq!(items[2].vtype, "text");
         assert_eq!(ty("real"), "list", "a real nested list stays a list");
         assert!(d.links.iter().any(|l| l.link.raw == "A"));
+    }
+
+    #[test]
+    fn ts_closing_fence_is_a_dash_line_not_a_prefix_or_dots() {
+        assert_eq!(ts_closing_fence_end("a: 1\n---\nbody"), Some(4));
+        assert_eq!(ts_closing_fence_end("a: 1\n---  \t\nbody"), Some(4));
+        assert_eq!(ts_closing_fence_end("a: 1\n---"), Some(4));
+        assert_eq!(ts_closing_fence_end("\n---\nbody"), Some(0));
+        let prefixed = "a: 1\n---x: 2\ntags:\n  - k\n---\nbody";
+        assert_eq!(ts_closing_fence_end(prefixed), Some(24));
+        assert_eq!(&prefixed[..24], "a: 1\n---x: 2\ntags:\n  - k");
+        assert_eq!(ts_closing_fence_end("a: 1\n...\nbody"), None);
+        assert_eq!(ts_closing_fence_end("---\nbody"), None);
     }
 
     #[test]

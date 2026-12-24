@@ -462,9 +462,34 @@ impl HandoffComment {
     /// The comment line as stored: one line of JSON inside the HTML comment, escaped like the
     /// formatter's other comments (`<`/`>` as unicode escapes, so `-->` cannot close it early).
     pub fn comment_line(&self) -> String {
-        let mut c = self.clone();
-        c = c.sanitized();
-        let json = serde_json::to_string(&c).unwrap_or_default();
+        let c = self.clone().sanitized();
+        // the key order is the shared table's (`handoff_field_order`, twin of the TS
+        // `handoffCommentLine`), not the struct declaration order; an unknown field name in the
+        // shared table is skipped (a test pins that every shared field is known and emitted)
+        let mut map = serde_json::Map::new();
+        for field in handoff_field_order() {
+            let value = match field.as_str() {
+                "from" => Some(Value::String(c.from.clone())),
+                "fromName" => c.from_name.clone().map(Value::String),
+                "to" => Some(Value::String(c.to.clone())),
+                "epoch" => Some(Value::from(c.epoch)),
+                "at" => Some(Value::from(c.at)),
+                "source" => Some(serde_json::to_value(c.source).unwrap_or(Value::Null)),
+                "reason" => c.reason.clone().map(Value::String),
+                "summary" => Some(Value::String(c.summary.clone())),
+                _ => {
+                    log::warn!(
+                        target: "agent",
+                        "agent: unknown handoff field name in the shared table"
+                    );
+                    None
+                }
+            };
+            if let Some(value) = value {
+                map.insert(field.clone(), value);
+            }
+        }
+        let json = serde_json::to_string(&Value::Object(map)).unwrap_or_default();
         format!("<!-- writer:handoff {} -->", comment_json(&json))
     }
 

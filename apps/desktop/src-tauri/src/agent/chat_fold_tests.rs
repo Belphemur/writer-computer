@@ -899,6 +899,22 @@ fn js_number_and_json_writer_match_ecmascript() {
 }
 
 #[test]
+fn frontmatter_end_is_the_ts_fence_line_not_any_dash_prefixed_line() {
+    let md = "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\ncustom: first\n---note: second\ntags:\n  - keep\n---\n\n## user · 2026-11-17 09:12\n\nhi\n";
+    let state = parse_note(md).unwrap();
+    assert_eq!(
+        state.extra_frontmatter,
+        "custom: first\n---note: second\ntags:\n  - keep"
+    );
+    // a `...` closing is not a TS fence: the note store still accepts it, the fold extracts none
+    let dots = "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\ncustom: 1\n...\n\n## user · 2026-11-17 09:12\n\nhi\n";
+    let (meta, body) = chat_store::parse_note(dots).unwrap();
+    assert_eq!(meta.chat_id, "5328964b-5fe4-4e06-8843-5cf92bdc9e7c");
+    assert_eq!(body.turns.len(), 1);
+    assert_eq!(parse_note(dots).unwrap().extra_frontmatter, "");
+}
+
+#[test]
 fn js_json_plain_keeps_order_and_the_tool_input_caps_measure_the_js_spelling() {
     let value: Value =
         serde_json::from_str(r#"{"b":1.0,"a":-0.0,"c":1e-7,"d":1e-6,"e":1e30}"#).unwrap();

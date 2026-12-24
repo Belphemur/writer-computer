@@ -551,6 +551,41 @@ fn handoff_comment_json_escapes_and_omits_an_oversized_from_name() {
 }
 
 #[test]
+fn handoff_comment_order_follows_the_shared_field_list_one_source() {
+    let mut c = comment("dev-b", "Goal");
+    c.from_name = Some("Studio Mac".into());
+    c.reason = Some("provider".into());
+    let shared: Vec<&str> = handoff_field_order().iter().map(|s| s.as_str()).collect();
+    // the plain struct serialization matches the shared list order too (catches struct drift)
+    let plain: Value = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    let plain_keys: Vec<&str> = plain
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(plain_keys, shared);
+    // the comment line emits every shared field once, in the shared order
+    let line = c.comment_line();
+    let payload = line
+        .strip_prefix("<!-- writer:handoff ")
+        .and_then(|s| s.strip_suffix(" -->"))
+        .expect("comment shape");
+    let parsed: Value = serde_json::from_str(payload).unwrap();
+    let keys: Vec<&str> = parsed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(keys, shared);
+    assert_eq!(
+        keys,
+        ["from", "fromName", "to", "epoch", "at", "source", "reason", "summary"]
+    );
+}
+
+#[test]
 fn handoff_rules_come_from_the_shared_file_and_keep_the_field_order() {
     assert_eq!(max_handoff_device_id_chars(), 120);
     assert_eq!(max_handoff_from_name_chars(), 80);

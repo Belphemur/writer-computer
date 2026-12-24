@@ -2326,7 +2326,9 @@ fn parse_extra_frontmatter(text: &str) -> String {
     let Some(rest) = normalized.strip_prefix("---\n") else {
         return String::new();
     };
-    let Some(end) = rest.find("\n---") else {
+    // the closing fence is the TS `FM_RE` line rule (`---` + optional spaces/tabs, `...` never
+    // closes): a `---`-prefixed line inside a value or key stays part of the block
+    let Some(end) = crate::index::frontmatter::ts_closing_fence_end(rest) else {
         return String::new();
     };
     let fm = &rest[..end];

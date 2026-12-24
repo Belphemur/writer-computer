@@ -417,6 +417,10 @@ describe("chat note golden files", () => {
   it("rejects notes that are not chats", () => {
     expect(() => parseChatNote("# plain\n")).toThrow(/frontmatter/);
     expect(() => parseChatNote("---\ntitle: x\n---\n")).toThrow(/writer-chat-id/);
+    // FM_RE only closes on a `---` line (`...` does not close; Rust's index splitter accepts it)
+    expect(() => parseChatNote(`---\nwriter-chat-id: ${ID}\ncustom: 1\n...\n`)).toThrow(
+      /frontmatter/,
+    );
   });
 });
 
