@@ -141,18 +141,124 @@ fn write_pairing_file(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), Strin
     crate::plugins::write_atomic_private(dir, PAIRING_FILE, bytes, 0o600)
 }
 
-/// Verify `code` and consume it. A wrong, expired or malformed code (or a malformed/missing file)
-/// fails without consuming; a valid code deletes pairing.json under the lock, and a second use
-/// fails. The comparison is constant time on the SHA-256 hex strings.
-pub fn verify_and_consume(data_dir: &Path, code: &str, now_ms: u64) -> Result<(), String> {
-    let _guard = PAIRING_LOCK.lock();
-    let path = pairing_path(data_dir);
-    match crate::plugins::plain_file_present(&path) {
+/// A claimed pairing file: `pairing.json` was atomically renamed to a unique claimed name in the
+/// same directory and its content verified against `code`. Only the claimed file is touched:
+/// [`Claim::commit`] deletes it (consuming the code), [`Claim::restore`] (and dropping the claim)
+/// puts it back only if no newer `pairing.json` was issued meanwhile. Cross-process safety comes
+/// from the atomic rename of `pairing.json` to this claim's unique name; the process-wide mutex
+/// only serialises the claim selection itself.
+pub struct Claim {
+    claimed: Option<PathBuf>,
+    active: PathBuf,
+}
+
+impl Claim {
+    /// Consume the claimed code: delete only the claimed file. A newly issued `pairing.json`
+    /// written while the claim was open is left untouched.
+    pub fn commit(mut self) -> Result<(), String> {
+        let claimed = self
+            .claimed
+            .take()
+            .ok_or_else(|| "the pairing claim is already settled".to_string())?;
+        std::fs::remove_file(&claimed)
+            .map_err(|_| "the pairing code could not be consumed".to_string())
+    }
+
+    /// Put the claimed code back when no newer `pairing.json` exists; if a new code was issued
+    /// while the claim was open, the new code supersedes this one and the claimed file is removed.
+    pub fn restore(mut self) -> Result<(), String> {
+        let claimed = self
+            .claimed
+            .take()
+            .ok_or_else(|| "the pairing claim is already settled".to_string())?;
+        restore_claimed(&self.active, &claimed)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(claimed) = self.claimed.take() {
+            let _ = restore_claimed(&self.active, &claimed);
+        }
+    }
+}
+
+/// Restore `claimed` to `active` only if `active` is absent (hard link refuses to replace it),
+/// so a newer code issued concurrently is never overwritten. Fallback rename for filesystems
+/// without hard links.
+fn restore_claimed(active: &Path, claimed: &Path) -> Result<(), String> {
+    match std::fs::hard_link(claimed, active) {
+        Ok(()) => std::fs::remove_file(claimed)
+            .map_err(|_| "the claimed pairing file could not be cleaned up".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(claimed);
+            Ok(())
+        }
+        Err(_) => {
+            if std::fs::symlink_metadata(active).is_err() {
+                match std::fs::rename(claimed, active) {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        let _ = std::fs::remove_file(claimed);
+                        Err("the pairing code could not be restored".into())
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(claimed);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Claim and verify `code` without consuming it yet: atomically rename `pairing.json` to a
+/// unique claimed name (so a concurrent attempt sees no active code and a concurrent `issue`
+/// writes a fresh `pairing.json` that this claim never touches), then verify the claimed file's
+/// hash and expiry in constant time. A wrong, expired or malformed code (or a malformed/missing
+/// file) restores the claimed file and returns an error. An invalid claim is dropped/restored.
+pub fn claim(data_dir: &Path, code: &str, now_ms: u64) -> Result<Claim, String> {
+    let guard = PAIRING_LOCK.lock();
+    let control = super::identity::control_dir(data_dir);
+    crate::plugins::require_plain_dir(&control)
+        .map_err(|_| "the control directory is not a plain directory".to_string())?;
+    let active = pairing_path(data_dir);
+    match crate::plugins::plain_file_present(&active) {
         Ok(true) => {}
         Ok(false) => return Err("no pairing code is active".into()),
         Err(_) => return Err("the pairing file is not a plain file".into()),
     }
-    let raw = std::fs::read(&path).map_err(|_| "the pairing file is unreadable".to_string())?;
+    let dir = active
+        .parent()
+        .ok_or_else(|| "the pairing file has no folder".to_string())?
+        .to_path_buf();
+    let claimed = dir.join(format!("{PAIRING_FILE}.claimed.{}", uuid::Uuid::new_v4()));
+    match std::fs::rename(&active, &claimed) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("no pairing code is active".into())
+        }
+        Err(_) => return Err("the pairing file could not be read".into()),
+    }
+    match verify_claimed(&claimed, code, now_ms) {
+        Ok(()) => {
+            drop(guard);
+            Ok(Claim {
+                claimed: Some(claimed),
+                active,
+            })
+        }
+        Err(reason) => {
+            if let Err(restore) = restore_claimed(&active, &claimed) {
+                let _ = std::fs::remove_file(&claimed);
+                return Err(format!("{reason} ({restore})"));
+            }
+            Err(reason)
+        }
+    }
+}
+
+fn verify_claimed(path: &Path, code: &str, now_ms: u64) -> Result<(), String> {
+    let raw = std::fs::read(path).map_err(|_| "the pairing file is unreadable".to_string())?;
     let doc: PairingDoc =
         serde_json::from_slice(&raw).map_err(|_| "the pairing file is unreadable".to_string())?;
     if doc.hash.len() != 64 || !doc.hash.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -167,9 +273,14 @@ pub fn verify_and_consume(data_dir: &Path, code: &str, now_ms: u64) -> Result<()
     if now_ms >= doc.expires_at {
         return Err("the pairing code has expired".into());
     }
-    std::fs::remove_file(&path)
-        .map_err(|_| "the pairing code could not be consumed".to_string())?;
     Ok(())
+}
+
+/// Verify `code` and consume it. A wrong, expired or malformed code (or a malformed/missing file)
+/// fails without consuming; a valid code deletes the claimed pairing file under the lock, and a
+/// second use fails. The comparison is constant time on the SHA-256 hex strings.
+pub fn verify_and_consume(data_dir: &Path, code: &str, now_ms: u64) -> Result<(), String> {
+    claim(data_dir, code, now_ms)?.commit()
 }
 
 #[cfg(test)]
@@ -315,5 +426,87 @@ mod tests {
             assert!(verify_and_consume(dir.path(), "ABCDEFGH-23456723", now).is_err());
             assert_eq!(std::fs::read(&outside).unwrap().len(), 26);
         }
+    }
+
+    fn claimed_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("pairing.json.claimed."))
+            .collect()
+    }
+
+    #[test]
+    fn a_new_code_issued_while_an_old_code_is_claimed_survives_commit_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now();
+        let first = issue(dir.path(), now).unwrap();
+        let claimed = claim(dir.path(), &first.code, now + 1).unwrap();
+        assert!(
+            !pairing_path(dir.path()).exists(),
+            "the old code is claimed away"
+        );
+        let second = issue(dir.path(), now + 2).unwrap();
+        assert!(pairing_path(dir.path()).exists(), "the new code is active");
+        // committing the old claim deletes only its own claimed file
+        claimed.commit().unwrap();
+        assert!(pairing_path(dir.path()).exists());
+        assert!(verify_and_consume(dir.path(), &first.code, now + 3).is_err());
+        assert!(verify_and_consume(dir.path(), &second.code, now + 3).is_ok());
+        assert!(claimed_files(&dir.path().join("control")).is_empty());
+
+        // and restoring the old claim never overwrites a newer code either
+        let third = issue(dir.path(), now + 4).unwrap();
+        let claimed = claim(dir.path(), &third.code, now + 5).unwrap();
+        let fourth = issue(dir.path(), now + 6).unwrap();
+        claimed.restore().unwrap();
+        assert!(verify_and_consume(dir.path(), &third.code, now + 7).is_err());
+        assert!(verify_and_consume(dir.path(), &fourth.code, now + 7).is_ok());
+        assert!(claimed_files(&dir.path().join("control")).is_empty());
+    }
+
+    #[test]
+    fn a_wrong_code_restores_the_claimed_file_without_leaving_claimed_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now();
+        let issued = issue(dir.path(), now).unwrap();
+        let before = std::fs::read(pairing_path(dir.path())).unwrap();
+        assert!(claim(dir.path(), "AAAAAAAA-AAAAAAAA", now + 1).is_err());
+        assert_eq!(std::fs::read(pairing_path(dir.path())).unwrap(), before);
+        assert!(claimed_files(&dir.path().join("control")).is_empty());
+        let err = claim(dir.path(), &issued.code, issued.expires_at)
+            .err()
+            .unwrap();
+        assert!(err.contains("expired"), "{err}");
+        assert!(pairing_path(dir.path()).exists());
+        assert!(claimed_files(&dir.path().join("control")).is_empty());
+        assert!(verify_and_consume(dir.path(), &issued.code, issued.expires_at - 1).is_ok());
+        assert!(claimed_files(&dir.path().join("control")).is_empty());
+    }
+
+    #[test]
+    fn concurrent_claims_of_the_same_code_allow_exactly_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now();
+        let issued = issue(dir.path(), now).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let root = dir.path().to_path_buf();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let code = issued.code.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                verify_and_consume(&root, &code, now + 1).is_ok()
+            }));
+        }
+        let wins = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(wins, 1);
+        assert!(claimed_files(&dir.path().join("control")).is_empty());
     }
 }

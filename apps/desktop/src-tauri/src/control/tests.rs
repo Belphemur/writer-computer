@@ -74,6 +74,74 @@ fn identity_is_created_once_private_and_byte_stable() {
 }
 
 #[test]
+fn concurrent_first_start_produces_one_complete_identity() {
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let root = root.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            identity::load_or_create(&root)
+        }));
+    }
+    let results: Vec<Result<identity::ControlIdentity, String>> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let first = results[0].as_ref().unwrap();
+    for result in &results {
+        let id = result.as_ref().unwrap();
+        assert_eq!(id.host_id, first.host_id);
+        assert_eq!(id.name, first.name);
+        assert_eq!(id.pin, first.pin);
+        assert_eq!(id.cert_der, first.cert_der);
+        assert_eq!(id.key_der, first.key_der);
+    }
+    let loaded = identity::load(dir.path()).unwrap();
+    assert_eq!(&loaded, first);
+    tls::server_config(&loaded.cert_der, &loaded.key_der).unwrap();
+    assert!(
+        !dir.path().join("control").join(".identity.lock").exists(),
+        "the creation lock is removed after publishing"
+    );
+}
+
+#[test]
+fn a_complete_identity_loads_without_creating_a_lock_and_a_stale_lock_is_removed() {
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let first = identity::load_or_create(dir.path()).unwrap();
+    let lock = dir.path().join("control").join(".identity.lock");
+    assert!(!lock.exists());
+    let second = identity::load_or_create(dir.path()).unwrap();
+    assert_eq!(second, first);
+    assert!(
+        !lock.exists(),
+        "a complete identity does not take the creation lock"
+    );
+
+    // A stale marker (a crashed creator) is removed instead of wedging startup.
+    let fresh = tempfile::tempdir().unwrap();
+    let control = fresh.path().join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let stale_lock = control.join(".identity.lock");
+    std::fs::write(&stale_lock, b"").unwrap();
+    let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_lock)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stale))
+        .unwrap();
+    let created = identity::load_or_create(fresh.path()).unwrap();
+    assert!(identity::is_host_id(&created.host_id));
+    assert!(!stale_lock.exists(), "the stale lock is removed");
+    assert_eq!(identity::load(fresh.path()).unwrap(), created);
+}
+
+#[test]
 fn corrupt_or_partial_identity_is_an_error_never_rotated() {
     let _g = crate::device::lock_globals();
     let dir = tempfile::tempdir().unwrap();

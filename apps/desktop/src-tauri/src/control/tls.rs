@@ -199,12 +199,9 @@ pub fn client_config(pin: &str) -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
-/// The fixed SNI name the client sends: with the custom pin verifier the name is not validated,
-/// but rustls still wants a valid DNS `ServerName`. The certificate's SAN is the host's random
-/// `hostId`; the client uses `hostId` when it knows it, else this fixed label.
-pub const DEFAULT_SERVER_NAME: &str = "writer-host";
-
-/// Parse the server name the client sends in its TLS handshake.
+/// Parse the server name the client sends in its TLS handshake. The pin verifier does not validate
+/// the name (the pin is the identity), but rustls still wants a valid DNS `ServerName`; callers
+/// pass the host's `hostId` (32 hex characters) when they know it.
 pub fn server_name(name: &str) -> Result<ServerName<'static>, String> {
     ServerName::try_from(name.to_string())
         .map_err(|_| "the server name is not a valid DNS name".to_string())

@@ -9,6 +9,7 @@
 use super::tls::{self, GeneratedCert};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 /// `<data-dir>/control`.
 pub(crate) fn control_dir(data_dir: &Path) -> PathBuf {
@@ -103,9 +104,23 @@ fn ensure_tls_dir(data_dir: &Path) -> Result<PathBuf, String> {
 /// Read the identity and TLS pair; never creates or repairs anything.
 pub fn load(data_dir: &Path) -> Result<ControlIdentity, String> {
     let dir = control_dir(data_dir);
-    if !dir.is_dir() {
-        return Err("the host has no control identity".into());
+    crate::plugins::require_plain_dir(&dir)
+        .map_err(|_| "the control directory is not a plain directory".to_string())?;
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err("the control directory is not a plain directory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("the host has no control identity".into())
+        }
+        Err(e) => {
+            return Err(format!(
+                "the control directory is unreadable ({})",
+                e.kind()
+            ))
+        }
     }
+    crate::plugins::require_plain_dir(&tls_dir(data_dir))
+        .map_err(|_| "the control TLS directory is not a plain directory".to_string())?;
     let doc_path = identity_path(data_dir);
     match crate::plugins::plain_file_present(&doc_path) {
         Ok(true) => {}
@@ -153,20 +168,29 @@ fn file_exists(path: &Path) -> Result<bool, String> {
         .map_err(|_| "a control identity file is not a plain file".to_string())
 }
 
-/// Load the host's control identity if complete, else generate it once (identity document + TLS
-/// pair written atomically, key 0600, cert 0644). A partial or unreadable identity is an error: it
-/// is never rotated.
-pub fn load_or_create(data_dir: &Path) -> Result<ControlIdentity, String> {
-    if !data_dir.is_dir() {
-        return Err("the data directory does not exist".into());
-    }
+/// Cross-process marker guarding first-time identity creation under `<data-dir>/control/`.
+const IDENTITY_LOCK_FILE: &str = ".identity.lock";
+/// A lock marker older than this (by mtime) is left by a crashed process and may be removed.
+const IDENTITY_LOCK_STALE: Duration = Duration::from_secs(30);
+/// How long a loser waits for the winner to publish the identity (or release the lock).
+const IDENTITY_LOCK_WAIT: Duration = Duration::from_secs(5);
+const IDENTITY_LOCK_POLL: Duration = Duration::from_millis(20);
+
+enum ExistingIdentity {
+    Complete(ControlIdentity),
+    Missing,
+    Partial,
+}
+
+/// Inspect the control identity without writing. Mirrors `load_or_create`'s fail-closed rules:
+/// a symlinked control/TLS directory or a corrupt stored pair is an error, a partial set is
+/// `Partial`, and only an absent set is `Missing`.
+fn read_existing(data_dir: &Path) -> Result<ExistingIdentity, String> {
     let dir = control_dir(data_dir);
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => return Err("the control directory is not a plain directory".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return generate(data_dir);
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExistingIdentity::Missing),
         Err(e) => {
             return Err(format!(
                 "the control directory is unreadable ({})",
@@ -193,10 +217,127 @@ pub fn load_or_create(data_dir: &Path) -> Result<ControlIdentity, String> {
             let identity = load(data_dir)?;
             // The stored pair must be a usable server certificate: a corrupt pair is an error.
             tls::server_config(&identity.cert_der, &identity.key_der)?;
-            Ok(identity)
+            Ok(ExistingIdentity::Complete(identity))
         }
-        (false, false, false) => generate(data_dir),
-        _ => Err("the control identity is incomplete".into()),
+        (false, false, false) => Ok(ExistingIdentity::Missing),
+        _ => Ok(ExistingIdentity::Partial),
+    }
+}
+
+fn try_create_lock(lock_path: &Path) -> std::io::Result<bool> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(lock_path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove `lock_path` when it is a stale marker (mtime older than [`IDENTITY_LOCK_STALE`]).
+/// `true` says the lock is gone or was removed and the caller should retry at once.
+fn remove_if_stale(lock_path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(m) if m.is_file() => {
+            if let Ok(modified) = m.modified() {
+                if SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > IDENTITY_LOCK_STALE)
+                {
+                    match std::fs::remove_file(lock_path) {
+                        Ok(()) => return Ok(true),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                        Err(e) => {
+                            return Err(format!(
+                                "the control identity lock could not be removed ({})",
+                                e.kind()
+                            ))
+                        }
+                    }
+                }
+            }
+            Ok(false)
+        }
+        Ok(_) => Err("the control identity lock is not a plain file".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(format!(
+            "the control identity lock is unreadable ({})",
+            e.kind()
+        )),
+    }
+}
+
+/// Points at the lock while we own it; removes the marker on every exit, after all identity
+/// files were written (or an attempt failed).
+struct IdentityLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for IdentityLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Load the host's control identity if complete, else generate it once (identity document + TLS
+/// pair written atomically, key 0600, cert 0644). A partial or unreadable identity is an error: it
+/// is never rotated.
+///
+/// First creation is serialised across processes with an O_EXCL marker
+/// (`<data-dir>/control/.identity.lock`): the winner writes all three files and removes the lock
+/// last, a loser waits and reloads the winner's identity instead of generating a second one. A
+/// complete identity loads without touching the lock; a stale marker (older than 30 s) is
+/// removed. A partial or corrupt set fails closed.
+pub fn load_or_create(data_dir: &Path) -> Result<ControlIdentity, String> {
+    if !data_dir.is_dir() {
+        return Err("the data directory does not exist".into());
+    }
+    let dir = control_dir(data_dir);
+    let lock_path = dir.join(IDENTITY_LOCK_FILE);
+    match read_existing(data_dir)? {
+        ExistingIdentity::Complete(identity) => return Ok(identity),
+        ExistingIdentity::Partial => {
+            if std::fs::symlink_metadata(&lock_path).is_err() {
+                return Err("the control identity is incomplete".into());
+            }
+        }
+        ExistingIdentity::Missing => {}
+    }
+    ensure_control_dir(data_dir)?;
+    let deadline = Instant::now() + IDENTITY_LOCK_WAIT;
+    loop {
+        match try_create_lock(&lock_path) {
+            Ok(true) => {
+                let _guard = IdentityLockGuard {
+                    path: lock_path.clone(),
+                };
+                return match read_existing(data_dir)? {
+                    ExistingIdentity::Complete(identity) => Ok(identity),
+                    ExistingIdentity::Missing => generate(data_dir),
+                    ExistingIdentity::Partial => Err("the control identity is incomplete".into()),
+                };
+            }
+            Ok(false) => {
+                if remove_if_stale(&lock_path)? {
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err("the control identity could not be created in time".into());
+                }
+                std::thread::sleep(IDENTITY_LOCK_POLL);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "the control identity lock could not be created ({})",
+                    e.kind()
+                ))
+            }
+        }
     }
 }
 

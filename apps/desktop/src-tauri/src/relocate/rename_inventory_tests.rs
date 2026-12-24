@@ -84,6 +84,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "atomic write of a managed skill file (never linked)",
     ),
     ("git/lfs.rs", 2, "atomic write of an LFS object"),
+    (
+        "control/pairing.rs",
+        2,
+        "claim/restore of the host's own control/pairing.json in its app data dir (never a vault note)",
+    ),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
