@@ -372,6 +372,157 @@ describe("server feature", () => {
     expect(container.querySelector("[data-test=server-login-stream]")).toBeNull();
   });
 
+  it("buffers login events until the id resolves and ignores foreign ids", async () => {
+    let resolveStart: (id: string) => void = () => {};
+    ipc.loginStart.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    setLoginsMocks();
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openLoginsStep();
+    const forward = container.querySelector<HTMLButtonElement>(
+      "[data-test=server-login-forward-claude]",
+    )!;
+    act(() => forward.click());
+    await flush();
+    // before loginStart resolves, events are buffered: foreign ones are never adopted
+    act(() => emitLoginOutput({ loginId: "login-foreign", stream: "stdout", text: "FOREIGN\n" }));
+    act(() =>
+      emitLoginFinished({ loginId: "login-foreign", backend: "claude", ok: true, error: null }),
+    );
+    act(() =>
+      emitLoginOutput({ loginId: "login-real", stream: "stdout", text: "REAL-BUFFERED\n" }),
+    );
+    await flush();
+    expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
+    expect(container.textContent).not.toContain("FOREIGN");
+    expect(container.textContent).not.toContain("REAL-BUFFERED");
+    expect(ipc.loginStop).not.toHaveBeenCalled();
+    act(() => resolveStart("login-real"));
+    await flush();
+    const output = container.querySelector<HTMLElement>("[data-test=server-login-output]")!;
+    expect(output.textContent).toContain("REAL-BUFFERED");
+    expect(output.textContent).not.toContain("FOREIGN");
+    expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
+    // foreign events after the id resolves are ignored too
+    act(() => emitLoginOutput({ loginId: "login-other", stream: "stdout", text: "LATE\n" }));
+    act(() =>
+      emitLoginFinished({
+        loginId: "login-unknown",
+        backend: "claude",
+        ok: false,
+        error: "FOREIGN-FAIL",
+      }),
+    );
+    await flush();
+    expect(output.textContent).not.toContain("LATE");
+    expect(container.textContent).not.toContain("FOREIGN-FAIL");
+    expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
+  });
+
+  it("applies only a buffered finish for the resolved login", async () => {
+    let resolveStart: (id: string) => void = () => {};
+    ipc.loginStart.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    setLoginsMocks();
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openLoginsStep();
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-login-forward-claude]")!
+        .click(),
+    );
+    await flush();
+    act(() =>
+      emitLoginOutput({ loginId: "login-1", stream: "stdout", text: "SHOULD-NOT-APPLY\n" }),
+    );
+    act(() =>
+      emitLoginFinished({
+        loginId: "login-1",
+        backend: "claude",
+        ok: false,
+        error: "buffered failure",
+      }),
+    );
+    await flush();
+    expect(container.textContent).not.toContain("buffered failure");
+    act(() => resolveStart("login-1"));
+    await flush();
+    expect(container.textContent).toContain("buffered failure");
+    expect(container.textContent).not.toContain("SHOULD-NOT-APPLY");
+    expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
+  });
+
+  it("ignores a stale finish from a stopped login after restarting", async () => {
+    setLoginsMocks();
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openLoginsStep();
+    ipc.loginStart.mockResolvedValueOnce("login-old");
+    const forward = container.querySelector<HTMLButtonElement>(
+      "[data-test=server-login-forward-claude]",
+    )!;
+    act(() => forward.click());
+    await flush();
+    act(() => emitLoginOutput({ loginId: "login-old", stream: "stdout", text: "old output\n" }));
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-login-stop]")!.click());
+    expect(ipc.loginStop).toHaveBeenCalledWith("login-old");
+    await flush();
+    expect(container.querySelector("[data-test=server-login-stream]")).toBeNull();
+    let resolveNew: (id: string) => void = () => {};
+    ipc.loginStart.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNew = resolve;
+        }),
+    );
+    act(() => forward.click());
+    await flush();
+    // the old login's late finish arrives while the new login is still starting
+    act(() =>
+      emitLoginFinished({
+        loginId: "login-old",
+        backend: "claude",
+        ok: false,
+        error: "the login was stopped",
+      }),
+    );
+    await flush();
+    expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
+    expect(container.textContent).not.toContain("the login was stopped");
+    act(() => resolveNew("login-new"));
+    await flush();
+    expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
+    expect(container.textContent).not.toContain("the login was stopped");
+    // a stale finish after the new id resolved is ignored as well
+    act(() =>
+      emitLoginFinished({
+        loginId: "login-old",
+        backend: "claude",
+        ok: false,
+        error: "stale again",
+      }),
+    );
+    await flush();
+    expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
+    expect(container.textContent).not.toContain("stale again");
+    act(() =>
+      emitLoginFinished({ loginId: "login-new", backend: "claude", ok: true, error: null }),
+    );
+    await flush();
+    expect(container.querySelector("[data-test=server-login-stream]")).toBeNull();
+  });
+
   it("closing the dialog stops a pending Claude login without waiting", async () => {
     let resolveStart: (id: string) => void = () => {};
     ipc.loginStart.mockImplementation(

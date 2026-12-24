@@ -65,6 +65,8 @@ pub(crate) struct LoginLaunch {
 struct LoginSession {
     stop: CancelToken,
     stdin: Mutex<Option<ChildStdin>>,
+    /// The window that started the login: events go to it alone.
+    window: String,
 }
 
 impl LoginSession {
@@ -103,6 +105,7 @@ impl LoginRegistry {
     pub fn start<R: Runtime>(
         self: &Arc<Self>,
         app: AppHandle<R>,
+        window: String,
         launch: LoginLaunch,
     ) -> Result<String, String> {
         let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
@@ -127,6 +130,7 @@ impl LoginRegistry {
         let session = Arc::new(LoginSession {
             stop: stop.clone(),
             stdin: Mutex::new(stdin),
+            window,
         });
         self.active.lock().insert(id.clone(), session.clone());
         let registry = Arc::clone(self);
@@ -233,6 +237,7 @@ struct OutputBudget {
 
 fn emit_text<R: Runtime>(
     app: &AppHandle<R>,
+    window: &str,
     id: &str,
     stream: Stream,
     text: String,
@@ -244,7 +249,8 @@ fn emit_text<R: Runtime>(
         if left == 0 {
             if !budget.truncated {
                 budget.truncated = true;
-                let _ = app.emit(
+                let _ = app.emit_to(
+                    window,
                     LOGIN_OUTPUT_EVENT,
                     LoginOutput {
                         login_id: id.to_string(),
@@ -262,7 +268,8 @@ fn emit_text<R: Runtime>(
         if take == 0 {
             if !budget.truncated {
                 budget.truncated = true;
-                let _ = app.emit(
+                let _ = app.emit_to(
+                    window,
                     LOGIN_OUTPUT_EVENT,
                     LoginOutput {
                         login_id: id.to_string(),
@@ -275,7 +282,8 @@ fn emit_text<R: Runtime>(
         }
         let (piece, tail) = rest.split_at(take);
         budget.used += piece.len();
-        let _ = app.emit(
+        let _ = app.emit_to(
+            window,
             LOGIN_OUTPUT_EVENT,
             LoginOutput {
                 login_id: id.to_string(),
@@ -396,6 +404,7 @@ fn run_login<R: Runtime>(
     mut child: ScopedChild,
     stop: CancelToken,
 ) {
+    let window = session.window.clone();
     let (tx, rx) = mpsc::channel::<StreamMsg>();
     let mut open_readers = 0usize;
     if let Some(pipe) = child.take_stdout() {
@@ -409,6 +418,7 @@ fn run_login<R: Runtime>(
             finish_login(
                 registry,
                 app,
+                &window,
                 id,
                 &launch.backend,
                 Err("the login command could not start".to_string()),
@@ -429,6 +439,7 @@ fn run_login<R: Runtime>(
             finish_login(
                 registry,
                 app,
+                &window,
                 id,
                 &launch.backend,
                 Err("the login command could not start".to_string()),
@@ -461,7 +472,7 @@ fn run_login<R: Runtime>(
             Ok(StreamMsg::Chunk { stream, bytes }) => {
                 let text = String::from_utf8_lossy(&bytes);
                 let safe = scanners[stream.index()].feed(&text);
-                emit_text(app, id, stream, safe, &mut budget);
+                emit_text(app, &window, id, stream, safe, &mut budget);
             }
             Ok(StreamMsg::Closed) => open_readers = open_readers.saturating_sub(1),
             Err(RecvTimeoutError::Timeout) => {}
@@ -488,7 +499,7 @@ fn run_login<R: Runtime>(
             Ok(StreamMsg::Chunk { stream, bytes }) => {
                 let text = String::from_utf8_lossy(&bytes);
                 let safe = scanners[stream.index()].feed(&text);
-                emit_text(app, id, stream, safe, &mut budget);
+                emit_text(app, &window, id, stream, safe, &mut budget);
             }
             Ok(StreamMsg::Closed) => open_readers = open_readers.saturating_sub(1),
             Err(RecvTimeoutError::Timeout) => {}
@@ -498,7 +509,7 @@ fn run_login<R: Runtime>(
     *session.stdin.lock() = None;
     for stream in [Stream::Stdout, Stream::Stderr] {
         let rest = scanners[stream.index()].finish();
-        emit_text(app, id, stream, rest, &mut budget);
+        emit_text(app, &window, id, stream, rest, &mut budget);
     }
 
     let result = if stopped {
@@ -513,12 +524,13 @@ fn run_login<R: Runtime>(
             None => Err("no sk-ant- login token was produced".to_string()),
         }
     };
-    finish_login(registry, app, id, &launch.backend, result);
+    finish_login(registry, app, &window, id, &launch.backend, result);
 }
 
 fn finish_login<R: Runtime>(
     registry: &Arc<LoginRegistry>,
     app: &AppHandle<R>,
+    window: &str,
     id: &str,
     backend: &str,
     result: Result<(), String>,
@@ -528,7 +540,8 @@ fn finish_login<R: Runtime>(
         Ok(()) => (true, None),
         Err(message) => (false, Some(message)),
     };
-    let _ = app.emit(
+    let _ = app.emit_to(
+        window,
         LOGIN_FINISHED_EVENT,
         LoginFinished {
             login_id: id.to_string(),

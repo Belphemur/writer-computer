@@ -937,8 +937,10 @@ fn login_registry<R: Runtime>(
 pub async fn server_login_start<R: Runtime>(
     id: String,
     backend: String,
+    webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<String, AppError> {
+    let window = webview.label().to_string();
     blocking(move || {
         if backend != "claude" {
             return Err(AppError::Refused(if backend == "opencode" {
@@ -965,6 +967,7 @@ pub async fn server_login_start<R: Runtime>(
         registry
             .start(
                 app.clone(),
+                window,
                 super::login::LoginLaunch {
                     backend: "claude".into(),
                     program,

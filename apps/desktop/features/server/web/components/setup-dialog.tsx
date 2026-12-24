@@ -24,6 +24,17 @@ const BACKENDS: { id: Backend; label: string }[] = [
 
 const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");
 
+type BufferedLoginEvent =
+  | { kind: "output"; payload: ipc.LoginOutputPayload }
+  | { kind: "finished"; payload: ipc.LoginFinishedPayload };
+
+const MAX_BUFFERED_LOGIN_EVENTS = 64;
+
+const bufferLoginEvent = (buffer: BufferedLoginEvent[], event: BufferedLoginEvent) => {
+  if (buffer.length >= MAX_BUFFERED_LOGIN_EVENTS) buffer.shift();
+  buffer.push(event);
+};
+
 const LOCAL_BIND = "127.0.0.1";
 const REMOTE_BIND = "0.0.0.0";
 const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
@@ -76,6 +87,7 @@ export function ServerSetupDialog({
     id: null,
     running: false,
   });
+  const loginBufferRef = useRef<BufferedLoginEvent[]>([]);
   const claudeRunning = claudeLogin?.running ?? false;
   const [configured, setConfigured] = useState<Record<Backend, boolean>>({
     claude: false,
@@ -107,6 +119,34 @@ export function ServerSetupDialog({
       setInfoError(message(e));
     }
   }, []);
+
+  const applyLoginOutput = useCallback((p: ipc.LoginOutputPayload) => {
+    setClaudeLogin((s) => {
+      if (!s || !s.running || s.id !== p.loginId) return s;
+      const output = s.output + p.text;
+      return {
+        ...s,
+        output: output.length > 64 * 1024 ? output.slice(output.length - 64 * 1024) : output,
+      };
+    });
+  }, []);
+
+  const applyLoginFinished = useCallback(
+    (p: ipc.LoginFinishedPayload, hostId: string) => {
+      claudeRef.current = { id: null, running: false };
+      if (p.backend !== "claude") return;
+      if (p.ok) {
+        setConfigured((c) => ({ ...c, claude: true }));
+        setClaudeLogin(null);
+        setLoginError(null);
+        void refreshInfo(hostId);
+      } else {
+        setClaudeLogin((s) => (s ? { ...s, running: false, id: p.loginId } : s));
+        setLoginError(p.error ?? "the login failed");
+      }
+    },
+    [refreshInfo],
+  );
 
   const start = async () => {
     if (startBusy) return;
@@ -206,19 +246,37 @@ export function ServerSetupDialog({
 
   const startClaude = async () => {
     if (!host || loginBusy || claudeRef.current.running) return;
+    loginBufferRef.current = [];
     claudeRef.current = { id: null, running: true };
     setLoginError(null);
     setClaudeLogin({ id: null, output: "", input: "", running: true });
     try {
       const loginId = await ipc.loginStart(host.id, "claude");
       if (!claudeRef.current.running) {
+        loginBufferRef.current = [];
         void ipc.loginStop(loginId).catch(() => {});
         return;
       }
       claudeRef.current.id = loginId;
       setClaudeLogin((s) => (s && s.running ? { ...s, id: loginId } : s));
+      const buffered = loginBufferRef.current;
+      loginBufferRef.current = [];
+      const finished = buffered.find(
+        (e): e is Extract<BufferedLoginEvent, { kind: "finished" }> =>
+          e.kind === "finished" && e.payload.loginId === loginId,
+      );
+      if (finished) {
+        applyLoginFinished(finished.payload, host.id);
+        return;
+      }
+      for (const event of buffered) {
+        if (event.kind === "output" && event.payload.loginId === loginId) {
+          applyLoginOutput(event.payload);
+        }
+      }
     } catch (e) {
       logger.warn("server", "starting the Claude login failed");
+      loginBufferRef.current = [];
       claudeRef.current = { id: null, running: false };
       setClaudeLogin(null);
       setLoginError(message(e));
@@ -228,6 +286,7 @@ export function ServerSetupDialog({
   const stopClaude = () => {
     const active = claudeRef.current;
     claudeRef.current = { id: null, running: false };
+    loginBufferRef.current = [];
     setClaudeLogin(null);
     if (active.id) void ipc.loginStop(active.id).catch(() => {});
   };
@@ -257,48 +316,39 @@ export function ServerSetupDialog({
     };
     track(
       ipc.listenLoginOutput((p) => {
-        if (!claudeRef.current.running) return;
-        setClaudeLogin((s) => {
-          if (!s || !s.running) return s;
-          if (s.id !== null && p.loginId !== s.id) return s;
-          if (claudeRef.current.id === null) claudeRef.current.id = p.loginId;
-          const output = s.output + p.text;
-          return {
-            ...s,
-            id: s.id ?? p.loginId,
-            output: output.length > 64 * 1024 ? output.slice(output.length - 64 * 1024) : output,
-          };
-        });
+        const current = claudeRef.current;
+        if (!current.running) return;
+        if (current.id === null) {
+          bufferLoginEvent(loginBufferRef.current, { kind: "output", payload: p });
+          return;
+        }
+        if (p.loginId !== current.id) return;
+        applyLoginOutput(p);
       }),
     );
     track(
       ipc.listenLoginFinished((p) => {
-        if (!claudeRef.current.running) return;
-        const active = claudeRef.current.id;
-        if (active !== null && p.loginId !== active) return;
-        claudeRef.current = { id: null, running: false };
-        if (p.backend !== "claude") return;
-        if (p.ok) {
-          setConfigured((c) => ({ ...c, claude: true }));
-          setClaudeLogin(null);
-          setLoginError(null);
-          void refreshInfo(host.id);
-        } else {
-          setClaudeLogin((s) => (s ? { ...s, running: false, id: p.loginId } : s));
-          setLoginError(p.error ?? "the login failed");
+        const current = claudeRef.current;
+        if (!current.running) return;
+        if (current.id === null) {
+          bufferLoginEvent(loginBufferRef.current, { kind: "finished", payload: p });
+          return;
         }
+        if (p.loginId !== current.id) return;
+        applyLoginFinished(p, host.id);
       }),
     );
     return () => {
       live = false;
       for (const off of offs) off();
     };
-  }, [host, refreshInfo]);
+  }, [host, applyLoginFinished, applyLoginOutput]);
 
   useEffect(
     () => () => {
       const active = claudeRef.current;
       claudeRef.current = { id: null, running: false };
+      loginBufferRef.current = [];
       if (active.running && active.id) void ipc.loginStop(active.id).catch(() => {});
     },
     [],

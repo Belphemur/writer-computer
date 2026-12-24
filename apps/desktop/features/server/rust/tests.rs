@@ -1983,20 +1983,44 @@ fn claude_login_streams_output_takes_stdin_and_redacts_the_token() {
     let app = app();
     let outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-    let out_sink = outputs.clone();
-    let fin_sink = finished.clone();
-    app.listen_any("server:login-output", move |e| {
-        out_sink
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str(e.payload()).unwrap());
-    });
-    app.listen_any("server:login-finished", move |e| {
-        fin_sink
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str(e.payload()).unwrap());
-    });
+    let other_outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let other_finished =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    tauri::WebviewWindowBuilder::new(&app, "other", Default::default())
+        .build()
+        .unwrap();
+    let main_window = app.get_webview_window("main").unwrap();
+    let other_window = app.get_webview_window("other").unwrap();
+    {
+        let out_sink = outputs.clone();
+        main_window.listen("server:login-output", move |e| {
+            out_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(e.payload()).unwrap());
+        });
+        let fin_sink = finished.clone();
+        main_window.listen("server:login-finished", move |e| {
+            fin_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(e.payload()).unwrap());
+        });
+        let out_sink = other_outputs.clone();
+        other_window.listen("server:login-output", move |e| {
+            out_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(e.payload()).unwrap());
+        });
+        let fin_sink = other_finished.clone();
+        other_window.listen("server:login-finished", move |e| {
+            fin_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(e.payload()).unwrap());
+        });
+    }
     let login_id = call(
         &app,
         "server_login_start",
@@ -2050,6 +2074,14 @@ fn claude_login_streams_output_takes_stdin_and_redacts_the_token() {
         "the token was captured and forwarded: {err}"
     );
     assert!(!err.contains("sk-ant-oat01-live-secret-token"), "{err}");
+    assert!(
+        other_outputs.lock().unwrap().is_empty(),
+        "login output goes only to the starting window"
+    );
+    assert!(
+        other_finished.lock().unwrap().is_empty(),
+        "login finish goes only to the starting window"
+    );
 }
 
 /// M4: Stop kills the running child immediately (and the child's whole group); its exit emits the
@@ -2072,8 +2104,9 @@ fn claude_login_stop_kills_the_child_at_once() {
     let _guard = ClaudeProgramGuard::new(&script);
     let app = app();
     let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let main_window = app.get_webview_window("main").unwrap();
     let fin_sink = finished.clone();
-    app.listen_any("server:login-finished", move |e| {
+    main_window.listen("server:login-finished", move |e| {
         fin_sink
             .lock()
             .unwrap()
