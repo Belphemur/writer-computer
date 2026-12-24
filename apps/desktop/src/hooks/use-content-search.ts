@@ -1,10 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  indexSearch,
-  isIndexBuildingError,
-  onIndexChanged,
-  type ContentSearchHit,
-} from "@/lib/content-search";
+import { useIndexChanged } from "@/hooks/use-index-changed";
+import { indexSearch, isIndexBuildingError, type ContentSearchHit } from "@/lib/content-search";
 
 export const CONTENT_SEARCH_DEBOUNCE_MS = 150;
 export const CONTENT_SEARCH_MIN_CHARS = 2;
@@ -99,28 +95,12 @@ export function useContentSearch(
     return () => clearTimeout(timer);
   }, [active, trimmed, retry, kindsKey, folder, maxSnippets, snippetLen, recency, fuzzy]);
 
-  // Listener registered once per open palette; reads nothing but bumps the retry counter.
-  // eslint-disable-next-line react-doctor/no-event-handler
-  useEffect(() => {
-    if (!enabled) return;
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    onIndexChanged((event) => {
-      if (event.full) setRetry((n) => n + 1);
-    }).then(
-      (fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      },
-      () => {
-        // No event bridge (tests, browser): the search still works, it just does not auto-retry.
-      },
-    );
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [enabled]);
+  useIndexChanged(
+    (batch) => {
+      if (batch.full) setRetry((n) => n + 1);
+    },
+    { enabled },
+  );
 
   return active ? state : IDLE;
 }

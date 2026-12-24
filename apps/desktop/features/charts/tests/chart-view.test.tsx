@@ -20,7 +20,9 @@ type Fake = {
   merged: boolean[];
   on: Record<string, (event?: unknown) => void>;
   actions: unknown[];
-  zoom: { start: number; end: number };
+  zoom: { start: number; end: number; startValue?: number; endValue?: number };
+  /** The dates marked on the x axis. */
+  marks: unknown;
   disposed: boolean;
 };
 const env = vi.hoisted(() => ({
@@ -83,16 +85,25 @@ vi.mock("../web/lib/echarts-lib", () => ({
       on: {},
       actions: [],
       zoom: { start: 0, end: 100 },
+      marks: undefined,
       disposed: false,
     };
     env.charts.push(fake);
     return {
-      setOption: (o: Record<string, unknown>, { notMerge }: { notMerge: boolean }) => {
+      setOption: (
+        o: Record<string, unknown>,
+        { notMerge = false }: { notMerge?: boolean } = {},
+      ) => {
         fake.options.push(o);
+        const x = o.xAxis as { axisLabel?: { customValues?: unknown } } | undefined;
+        if (x?.axisLabel) fake.marks = x.axisLabel.customValues;
         fake.merged.push(!notMerge);
       },
       on: (event: string, run: (e?: unknown) => void) => (fake.on[event] = run),
-      getOption: () => ({ dataZoom: [fake.zoom] }),
+      getOption: () => ({
+        dataZoom: [fake.zoom],
+        xAxis: [{ axisLabel: { customValues: fake.marks } }],
+      }),
       dispatchAction: (a: unknown) => fake.actions.push(a),
       resize: () => {},
       dispose: () => (fake.disposed = true),
@@ -322,6 +333,35 @@ describe("the tab", () => {
     chart!.zoom = { start: 0, end: 100 };
     await act(async () => chart!.on.datazoom!());
     expect(id("chart-reset-zoom")).toBeNull();
+  });
+
+  it("zoomed in between two of a few dates ECharts marks the axis, also after a redraw", async () => {
+    const days = ["2026-01-31", "2026-02-28"];
+    env.answer = async () =>
+      table(
+        { type: "bar" },
+        "date",
+        [series("a")],
+        days.map((d): [string, number] => [d, 1]),
+      );
+    await show();
+    const chart = env.charts[0]!;
+    const own = days.map((d) => Date.parse(d));
+    expect(chart.marks).toEqual(own);
+    const zoom = async (from: string, to: string) => {
+      chart.zoom = { start: 10, end: 50, startValue: Date.parse(from), endValue: Date.parse(to) };
+      await act(async () => chart.on.datazoom!());
+    };
+    await zoom("2026-02-05", "2026-02-15");
+    expect(chart.marks).toBeNull();
+    const draws = chart.options.length;
+    document.documentElement.style.setProperty("--accent", "#010203");
+    await settle(5);
+    expect(chart.options.length).toBeGreaterThan(draws);
+    expect(chart.marks).toBeNull();
+    document.documentElement.removeAttribute("style");
+    await zoom("2026-01-31", "2026-02-15");
+    expect(chart.marks).toEqual(own);
   });
 
   it("a theme change recolours the same chart, merged", async () => {

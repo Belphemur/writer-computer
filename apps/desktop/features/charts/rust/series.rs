@@ -71,7 +71,7 @@ fn too_many(spec: &ChartSpec, points: &str) -> Problem {
     )
 }
 
-/// The most series a chart draws. ECharts' palette repeats after nine colours and a legend of more
+/// The most series a chart draws. Writer's palette repeats after eight colours and a legend of more
 /// than a few dozen names is not read; it also bounds the drawn table (rows times series).
 pub const MAX_SERIES: usize = 50;
 

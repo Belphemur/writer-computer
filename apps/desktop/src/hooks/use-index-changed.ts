@@ -8,15 +8,16 @@ import { isWorkspaceEventCurrent } from "@/lib/workspace-events";
  * Runs `handler` on every `index://changed` batch of the open workspace while `enabled`. It covers
  * outside changes and Writer's own saves alike, and comes after the index holds them (the watcher's
  * `fs:file-changed` leaves the app's own saves out). The latest `handler` is called; the listener is
- * registered once.
+ * registered once. `onError` takes a listener that could not be registered, for a surface that says
+ * so itself; without it that is logged.
  */
 export function useIndexChanged(
   handler: (batch: IndexChangedPayload) => void,
-  enabled = true,
+  { enabled = true, onError }: { enabled?: boolean; onError?: (error: unknown) => void } = {},
 ): void {
-  const latest = useRef(handler);
+  const latest = useRef({ handler, onError });
   useEffect(() => {
-    latest.current = handler;
+    latest.current = { handler, onError };
   });
   useEffect(() => {
     if (!enabled) return;
@@ -24,14 +25,17 @@ export function useIndexChanged(
     let unlisten: (() => void) | null = null;
     onIndexChanged((batch) => {
       if (disposed || !isWorkspaceEventCurrent(batch, getWorkspaceEventIdentity())) return;
-      latest.current(batch);
+      latest.current.handler(batch);
     }).then(
       (fn) => {
         if (disposed) fn();
         else unlisten = fn;
       },
-      (e: unknown) =>
-        logger.warn("app", `index changes are not followed: ${describeError(e).message}`),
+      (e: unknown) => {
+        if (disposed) return;
+        if (latest.current.onError) latest.current.onError(e);
+        else logger.warn("app", `index changes are not followed: ${describeError(e).message}`);
+      },
     );
     return () => {
       disposed = true;

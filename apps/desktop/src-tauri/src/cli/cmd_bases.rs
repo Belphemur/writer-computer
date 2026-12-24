@@ -4,7 +4,7 @@
 use super::args::Args;
 use super::format::{list_lines, render, Table};
 use super::registry::{self, CommandSpec};
-use super::{create_note, CliError, Ctx, Target};
+use super::{create_note, create_note_numbered, CliError, Ctx, Target};
 use crate::bases::document::Document;
 use crate::bases::query::{equality_properties, pushdown_hint, BaseQueryResult, CompareOp};
 use crate::bases::value::Value;
@@ -234,10 +234,10 @@ pub fn base_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
         text = patch::set_property(&text, "tags", &Json::Array(tags), Some(ValueType::List))
             .map_err(vault_ops::VaultOpError::from)?;
     }
-    let untitled = |n: usize| join(&format!("{base_name} {n}.md"));
-    let numbered = name
-        .is_none()
-        .then_some(&untitled as &dyn Fn(usize) -> String);
-    let made = create_note(ctx, &c, numbered, &text)?.ok_or_else(taken)?;
+    let made = if name.is_some() {
+        create_note(ctx, &c, &text)?.ok_or_else(taken)?
+    } else {
+        create_note_numbered(ctx, &c, &text)?
+    };
     Ok(format!("Created {made}\n"))
 }

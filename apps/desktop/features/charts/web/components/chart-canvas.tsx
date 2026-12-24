@@ -3,7 +3,7 @@ import { useDateFormat } from "@/hooks/use-date-format";
 import { onThemeChange } from "@/lib/canvas-colors";
 import { formatWallDate } from "@/lib/stored-date";
 import type { ChartReady } from "../ipc";
-import { chartOption, fitOption, structureKey, type Size } from "../lib/chart-option";
+import { chartOption, fitOption, marksInView, structureKey, type Size } from "../lib/chart-option";
 import type { ChartInstance } from "../lib/echarts-lib";
 import { echartsLibrary } from "../lib/echarts-loader";
 import { readChartTheme, type ChartTheme } from "../lib/theme";
@@ -56,6 +56,13 @@ interface Drawn {
   selected: Record<string, boolean>;
 }
 
+/** Keeps a date marked in what the zoom shows. After every draw too: it writes the marks of the whole
+ *  chart and keeps the zoom. */
+function markZoom(chart: ChartInstance, table: ChartReady) {
+  const marks = marksInView(table, chart);
+  if (marks) chart.setOption(marks);
+}
+
 /**
  * The one renderer of a chart: ECharts on a canvas that fills its box. `interactive` adds zoom and
  * pan on the axes, tooltips and the legend's switches; without it the chart is a picture that takes
@@ -100,6 +107,7 @@ export function ChartCanvas({
       setFailure(null);
       const made = (instance = lib.createChart(el, ratio));
       made.on("datazoom", () => {
+        if (drawn.current?.chart === made) markZoom(made, drawn.current.table);
         const zooms = (made.getOption().dataZoom ?? []) as { start?: number; end?: number }[];
         const whole = zooms.every((z) => (z.start ?? 0) <= 0 && (z.end ?? 100) >= 100);
         zoomed.current?.(
@@ -157,6 +165,7 @@ export function ChartCanvas({
         }),
         { notMerge: !same },
       );
+      markZoom(chart, table);
       drawn.current = { chart, key, table, selected: same ? last.selected : {} };
       setFailure(null);
       if (!same) zoomed.current?.(null);

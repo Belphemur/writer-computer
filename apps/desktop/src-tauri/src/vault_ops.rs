@@ -449,7 +449,7 @@ impl Seen {
         })
     }
 
-    /// Does the file at `abs` still the one seen?
+    /// Is the file at `abs` still the one seen?
     fn holds(&self, abs: &Path) -> bool {
         Seen::of(abs).is_ok_and(|now| now == *self)
     }
@@ -518,26 +518,39 @@ pub fn create_bytes_in_place(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpEr
     }
 }
 
-/// The `n`th name a new entry of `base` tries: `Untitled`, `Untitled 2`, `Untitled 3`…
-fn numbered(base: &str, n: u64) -> String {
-    match n {
-        1 => base.to_string(),
-        n => format!("{base} {n}"),
+/// How a new entry is named when its plain name is taken: the value is the first number it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Numbering {
+    /// `Untitled`, `Untitled 1`, `Untitled 2`…: a note the CLI names (parity with Obsidian's,
+    /// `SPECs/writer-cli-spec.md`) and a repeated attachment.
+    FromOne = 1,
+    /// `Untitled`, `Untitled 2`, `Untitled 3`…: a new entry of the app.
+    FromTwo = 2,
+}
+
+impl Numbering {
+    /// The name after `taken` others of `base`.
+    fn name(self, base: &str, taken: u64) -> String {
+        match taken {
+            0 => base.to_string(),
+            taken => format!("{base} {}", taken - 1 + self as u64),
+        }
     }
 }
 
-/// Offers `create` the names of a new entry of `base` in order ([`numbered`]) until one is made
+/// Offers `create` the names of a new entry of `base` in order (`numbering`) until one is made
 /// (`Some`). `None` is a name that was taken: only the create itself can tell, never a look before.
 pub fn first_free<T, E>(
     base: &str,
+    numbering: Numbering,
     mut create: impl FnMut(&str) -> Result<Option<T>, E>,
 ) -> Result<T, E> {
-    let mut n = 1;
+    let mut taken = 0;
     loop {
-        if let Some(made) = create(&numbered(base, n))? {
+        if let Some(made) = create(&numbering.name(base, taken))? {
             return Ok(made);
         }
-        n += 1;
+        taken += 1;
     }
 }
 
@@ -552,7 +565,7 @@ pub fn create_numbered(
     bytes: &[u8],
 ) -> Result<Confined, VaultOpError> {
     let folder = folder.trim_end_matches('/');
-    first_free(base, |name| {
+    first_free(base, Numbering::FromTwo, |name| {
         let rel = match folder {
             "" => format!("{name}{suffix}"),
             folder => format!("{folder}/{name}{suffix}"),
@@ -1371,6 +1384,31 @@ mod tests {
         std::fs::write(r.join("a/n.md"), "---\nk: 1\n---\nx\n").unwrap();
         std::fs::write(r.join("a/pic.png"), "x").unwrap();
         (d, r)
+    }
+
+    #[test]
+    fn the_names_after_a_taken_one_count_from_one_or_from_two() {
+        let tried = |numbering: Numbering| {
+            let mut names = Vec::new();
+            let made = first_free("Untitled", numbering, |name| {
+                names.push(name.to_string());
+                Ok::<_, ()>((names.len() == 4).then(|| name.to_string()))
+            });
+            assert_eq!(made.as_ref(), Ok(&names[3]));
+            names
+        };
+        assert_eq!(
+            tried(Numbering::FromOne),
+            ["Untitled", "Untitled 1", "Untitled 2", "Untitled 3"]
+        );
+        assert_eq!(
+            tried(Numbering::FromTwo),
+            ["Untitled", "Untitled 2", "Untitled 3", "Untitled 4"]
+        );
+        let failed = first_free("Untitled", Numbering::FromTwo, |_| {
+            Err::<Option<()>, _>("disk")
+        });
+        assert_eq!(failed, Err("disk"), "a failure ends it");
     }
 
     #[test]
@@ -2658,7 +2696,7 @@ mod tests {
         let allowed_features: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
             (
                 "features/dataview/rust/commands.rs",
-                (1, "a `.base` file, not a note"),
+                (1, "`create_numbered`: a new `.base` file, not a note"),
             ),
             (
                 "features/tasks/rust/commands.rs",

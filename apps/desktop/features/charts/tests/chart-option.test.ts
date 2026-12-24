@@ -12,6 +12,7 @@ import {
   fitOption,
   formWarnings,
   isEmptyChart,
+  marksInView,
   plotOf,
   structureKey,
   wallClock,
@@ -193,6 +194,45 @@ describe("the x axis", () => {
     const { axisTick, axisLabel } = option(bars(MONTH_ENDS)).xAxis;
     expect(axisTick.customValues).toEqual(MONTH_ENDS.map((d) => wallClock(d)));
     expect(axisLabel.customValues).toEqual(axisTick.customValues);
+  });
+
+  it("zoomed in between two of a few dates the axis still names dates, also after new data", () => {
+    const chart = draw(bars(MONTH_ENDS));
+    let shown = bars(MONTH_ENDS);
+    // as the canvas does: merged from inside ECharts' own event
+    chart.on("datazoom", () => {
+      const marks = marksInView(shown, chart);
+      if (marks) chart.setOption(marks);
+    });
+    const zoom = (start: number, end: number) => {
+      chart.dispatchAction({ type: "dataZoom", start, end });
+      return dateTexts(chart);
+    };
+    // 2026-02-07 to 2026-02-20: no row's date is in it
+    const between = zoom(8, 22);
+    expect(between.length).toBeGreaterThan(1);
+    expect(between.every((x) => /^on 2026-02-\d\d$/.test(x))).toBe(true);
+    // down to a part of one day
+    for (let end = 21; end > 10; end--) expect(zoom(10, end), `${end}`).not.toEqual([]);
+    for (const start of [10, 10.2, 10.4, 10.6, 10.8])
+      expect(zoom(start, start + 0.1), `${start}`).not.toEqual([]);
+    zoom(8, 22);
+    // a redraw writes the rows' own marks and keeps the zoom
+    const next = bars([...MONTH_ENDS.slice(0, 3), "2026-04-29"]);
+    shown = next;
+    chart.setOption(chartOption(next, context));
+    expect(dateTexts(chart)).toEqual([]);
+    chart.setOption(marksInView(next, chart)!);
+    expect(dateTexts(chart)).not.toEqual([]);
+    expect(marksInView(next, chart)).toBeNull();
+    // one of them in view: they are the marks again, and only they
+    expect(zoom(0, 50)).toEqual(["on 2026-01-31", "on 2026-02-28"]);
+    expect(zoom(0, 100)).toEqual([
+      "on 2026-01-31",
+      "on 2026-02-28",
+      "on 2026-03-31",
+      "on 2026-04-29",
+    ]);
   });
 
   it("many dates have ECharts' ticks, and nothing of the few stays when they are merged over them", () => {

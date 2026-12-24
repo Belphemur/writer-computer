@@ -330,22 +330,45 @@ function sidesOf(plot: Plot): DrawnSeries["axis"][] {
   return (["left", "right"] as const).filter((side) => plot.series.some((s) => s.axis === side));
 }
 
+/** The dates marked on a time axis: these, or (null) the ones ECharts chooses. Null is written, so a
+ *  merge leaves nothing of the last ones. */
+function marked(dates: number[] | null) {
+  const customValues = dates ?? (null as unknown as undefined);
+  return { axisLabel: { customValues }, axisTick: { customValues } };
+}
+
+/** The rows' own dates when a time axis is marked with them: few rows. ECharts would mark the first
+ *  of each month or year, right beside a bar of the day before, which then reads as the next
+ *  period. With many rows it chooses. */
+function ownMarks({ axis, rows }: Plot): number[] | null {
+  return axis === "time" && rows.length <= SPARSE_ROWS
+    ? [...new Set(rows.map((r) => wallClock(r.x)!))]
+    : null;
+}
+
+/** Do the dates of a time axis have a time of day? */
+const isTimed = (rows: DrawnRow[]) => rows.some((r) => String(r.x).includes("T"));
+
+/** The part of an ECharts option that says where the zoom is and what is marked. */
+interface Shown {
+  dataZoom?: { startValue?: unknown; endValue?: unknown }[];
+  xAxis?: { axisLabel?: { customValues?: unknown } }[];
+}
+
 /**
- * The marks of a time axis. With a few rows they are the rows' own dates: ECharts would mark the
- * first of each month or year, right beside a bar of the day before, which then reads as the next
- * period. With many it chooses. Written either way (null: ECharts' own), so a merge leaves nothing.
+ * The option to merge after a draw or a zoom so that a time axis marked with its rows' own dates
+ * never shows none: zoomed in between two of them ECharts chooses, and the rows' dates are back once
+ * one is in view. Null when nothing changes.
  */
-function timeMarks(rows: DrawnRow[], formatDate: (iso: string) => string) {
-  const few = rows.length <= SPARSE_ROWS;
-  const labels = new Map(rows.map((r) => [wallClock(r.x)!, xLabel(r.x, true, formatDate)]));
-  const customValues = few ? [...labels.keys()] : (null as unknown as undefined);
-  return {
-    label: {
-      customValues,
-      formatter: few ? (t: number) => labels.get(t) ?? "" : (null as unknown as undefined),
-    },
-    tick: { customValues },
-  };
+export function marksInView(table: ChartReady, chart: { getOption: () => unknown }) {
+  const own = ownMarks(plotOf(table));
+  if (!own) return null; // before `getOption`, which copies every row
+  const { dataZoom, xAxis } = chart.getOption() as Shown;
+  const { startValue: from, endValue: to } = dataZoom?.[0] ?? {};
+  if (typeof from !== "number" || typeof to !== "number") return null;
+  const inView = own.some((t) => t >= from && t <= to);
+  if (inView === (xAxis?.[0]?.axisLabel?.customValues != null)) return null;
+  return { xAxis: { id: "x", ...marked(inView ? own : null) } };
 }
 
 function axes(
@@ -359,8 +382,15 @@ function axes(
   const line = { lineStyle: { color: theme.line } };
   const name = { nameTextStyle: { color: theme.muted }, nameLocation: "middle" as const };
   const tick = { ...line, show: plot.axis !== "category" };
-  const marks = plot.axis === "time" ? timeMarks(plot.rows, formatDate) : null;
-  const own = {
+  const own = ownMarks(plot);
+  const marks = marked(own);
+  const timed = isTimed(plot.rows);
+  // a row's date as it is written, a mark between two rows as a whole date: a day alone would not
+  // say its month
+  const written = new Map(own ? plot.rows.map((r) => [wallClock(r.x), String(r.x)]) : []);
+  const dateAt = (t: number) =>
+    written.get(t) ?? new Date(t).toISOString().slice(0, timed ? 19 : 10);
+  const kind = {
     category: {
       type: "category" as const,
       // by place: a repeated name is a second category
@@ -371,9 +401,13 @@ function axes(
     time: {
       type: "time" as const,
       // dates without a time never get hours between them
-      minInterval: plot.rows.some((r) => String(r.x).includes("T")) ? 0 : DAY,
-      axisLabel: { ...label, ...marks?.label },
-      axisTick: { ...tick, ...marks?.tick },
+      minInterval: timed ? 0 : DAY,
+      axisLabel: {
+        ...label,
+        ...marks.axisLabel,
+        formatter: own ? (t: number) => formatDate(dateAt(t)) : (null as unknown as undefined),
+      },
+      axisTick: { ...tick, ...marks.axisTick },
     },
     value: { type: "value" as const, scale: true, axisLabel: label },
   }[plot.axis];
@@ -386,7 +420,7 @@ function axes(
       axisLine: line,
       axisTick: tick,
       splitLine: { ...line, show: plot.axis === "value" },
-      ...own,
+      ...kind,
     },
     yAxis: sidesOf(plot).map((side, i) => ({
       ...fit.yAxis?.[i],

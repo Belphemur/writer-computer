@@ -1,6 +1,6 @@
 // Which `index://changed` batches make a base view requery.
 import { isBasePath } from "@/lib/paths";
-import type { IndexChangedEvent } from "./types";
+import type { IndexChangedPayload } from "@/lib/content-search";
 
 export type IndexChangeEffect = "none" | "requery" | "reload-document";
 
@@ -12,7 +12,7 @@ export type IndexChangeEffect = "none" | "requery" | "reload-document";
  * when it is itself a row.
  */
 export function indexChangeEffect(
-  event: Pick<IndexChangedEvent, "paths" | "full">,
+  event: Pick<IndexChangedPayload, "paths" | "full">,
   baseRelativePath: string | null,
   rowPaths: ReadonlySet<string>,
 ): IndexChangeEffect {

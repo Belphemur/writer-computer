@@ -213,4 +213,4 @@ Measured in headless Chrome on the maintainer's machine, at a pixel ratio of 2; 
 - The socket commands are `charts:preview` and `charts:export`: a socket command carries its feature's id. The CLI's are
   `chart:preview` and `chart:export`.
 - An SVG is written by ECharts' own SVG renderer, without a DOM; the view and the PNG use the canvas.
-- `chart:export` never replaces a file. An image is 960 x 540, in the app's current theme.
+- `chart:export` replaces an image that is there only with `overwrite`, and a tool call with it asks. An image is 960 x 540, in the app's current theme.

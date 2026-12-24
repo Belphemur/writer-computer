@@ -30,16 +30,11 @@ vi.mock("../web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
 }));
-// the embed's file resolution listens through core (`hooks/use-index-changed.ts`): the same event
-vi.mock("@/lib/content-search", async (importActual) => ({
-  ...(await importActual<typeof import("@/lib/content-search")>()),
-  onIndexChanged: (handler: never) => ipc.onIndexChanged(handler),
-}));
+vi.mock("@/lib/content-search", { spy: true });
 
 import {
   BaseEmbedWidget,
@@ -61,10 +56,11 @@ import {
 } from "../web/lib/embeds";
 import { foldExtension, prosemarkMarkdownSyntaxExtensions } from "@/lib/prosemark-core/main";
 import * as ipc from "../web/ipc";
+import { onIndexChanged, type IndexChangedPayload } from "@/lib/content-search";
 import * as tauri from "@/lib/tauri";
 import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
-import type { BaseQueryResult, IndexChangedEvent } from "../web/lib/types";
+import type { BaseQueryResult } from "../web/lib/types";
 import { BASE_PATH, baseDocument, taskResult } from "./helpers/bases-fixtures";
 import { open, optionNames, options, pickView, trigger } from "./helpers/view-switcher";
 import building from "@shared/index-building.json";
@@ -82,12 +78,12 @@ const m = {
   baseQueryText: vi.mocked(ipc.baseQueryText),
   baseWriteText: vi.mocked(ipc.baseWriteText),
   notePropertySet: vi.mocked(ipc.notePropertySet),
-  onIndexChanged: vi.mocked(ipc.onIndexChanged),
+  onIndexChanged: vi.mocked(onIndexChanged),
   fileExists: vi.mocked(tauri.fileExists),
   resolveWikiLinkTarget: vi.mocked(tauri.resolveWikiLinkTarget),
 };
 
-let indexHandler: ((e: IndexChangedEvent) => void) | null;
+let indexHandler: ((e: IndexChangedPayload) => void) | null;
 let unlisten: ReturnType<typeof vi.fn>;
 let opened: string[];
 

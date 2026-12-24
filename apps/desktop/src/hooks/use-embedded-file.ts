@@ -59,7 +59,7 @@ export function useEmbeddedFile(target: string, notePath: string | undefined): E
   }, [key, target, notePath, attempt]);
 
   const file: EmbeddedFile = state?.key === key ? state.value : { status: "loading" };
-  useIndexChanged(() => setAttempt((n) => n + 1), file.status !== "ready");
+  useIndexChanged(() => setAttempt((n) => n + 1), { enabled: file.status !== "ready" });
   return file;
 }
 

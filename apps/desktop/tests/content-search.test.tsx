@@ -32,6 +32,7 @@ import {
   splitByRanges,
   type ContentSearchHit,
   type ContentSearchPage,
+  type IndexChangedPayload,
 } from "../src/lib/content-search";
 import building from "@shared/index-building.json";
 import { searchHitOpenerContributions } from "../src/lib/features/search-hit-openers";
@@ -113,7 +114,7 @@ describe("hit places", () => {
 describe("ContentSearchPalette", () => {
   let host: HTMLDivElement;
   let root: Root;
-  let changed: ((e: { payload: { full: boolean; paths: string[] } }) => void) | null;
+  let changed: ((e: { payload: IndexChangedPayload }) => void) | null;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -134,7 +135,7 @@ describe("ContentSearchPalette", () => {
       disconnect() {}
     };
     Element.prototype.scrollIntoView = () => {};
-    useWorkspaceStore.setState({ root: "/ws" });
+    useWorkspaceStore.setState({ root: "/ws", workspaceEpoch: 1 });
     useUIStore.setState({
       isCommandPaletteOpen: true,
       commandPaletteIntent: "search-notes",
@@ -348,12 +349,12 @@ describe("ContentSearchPalette", () => {
     await settle();
     expect(text()).toContain("Index is being built…");
     await act(async () => {
-      changed?.({ payload: { full: false, paths: ["a.md"] } });
+      changed?.({ payload: { root: "/ws", epoch: 1, full: false, paths: ["a.md"] } });
     });
     await settle();
     expect(mockedInvoke).toHaveBeenCalledTimes(1); // partial batches do not retry
     await act(async () => {
-      changed?.({ payload: { full: true, paths: [] } });
+      changed?.({ payload: { root: "/ws", epoch: 1, full: true, paths: [] } });
     });
     await settle();
     expect(mockedInvoke).toHaveBeenCalledTimes(2);

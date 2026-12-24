@@ -73,7 +73,7 @@ y:
 title: Revenue and cost
 ```
 
-The same chart with one bar per region, as the `spec` of `create`:
+One bar per month, split by region, as the `spec` of `create`:
 
 ```json
 {

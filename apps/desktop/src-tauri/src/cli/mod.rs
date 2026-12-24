@@ -120,25 +120,20 @@ pub fn write_back(rel: &str, abs: &Path, text: &str, seen: &Seen) -> Result<(), 
 }
 
 /// Creates a note at `first` (`vault_ops::create_note`), its path in the answer. `None` when
-/// something is there, also when it appeared while the command ran; with `numbered` (a command that
-/// picks the name itself) the first free one of `first`, `numbered(1)`, `numbered(2)`… instead.
-pub fn create_note(
-    ctx: &Ctx,
-    first: &Confined,
-    numbered: Option<&dyn Fn(usize) -> String>,
-    text: &str,
-) -> Result<Option<String>, CliError> {
-    let mut at = first.clone();
-    for n in 1.. {
-        if !at.abs.exists()
-            && vault_ops::create_note(ctx.root()?, &at.rel, &at.abs, text)?.is_some()
-        {
-            return Ok(Some(at.rel));
-        }
-        let Some(name) = numbered else { break };
-        at = ctx.confine(&name(n))?;
-    }
-    Ok(None)
+/// something is there, also when it appeared while the command ran.
+pub fn create_note(ctx: &Ctx, first: &Confined, text: &str) -> Result<Option<String>, CliError> {
+    let made = vault_ops::create_note(ctx.root()?, &first.rel, &first.abs, text)?;
+    Ok(made.map(|_| first.rel.clone()))
+}
+
+/// [`create_note`] for a command that picks the name itself: the first free one of `first`. Numbered
+/// from one, unlike the app's new notes: these are the names Obsidian's CLI gives, and a script
+/// written for it finds them here (`SPECs/writer-cli-spec.md`, `create`).
+pub fn create_note_numbered(ctx: &Ctx, first: &Confined, text: &str) -> Result<String, CliError> {
+    let base = first.rel.strip_suffix(".md").unwrap_or(&first.rel);
+    vault_ops::first_free(base, vault_ops::Numbering::FromOne, |name| {
+        create_note(ctx, &ctx.confine(&format!("{name}.md"))?, text)
+    })
 }
 
 /// What `writer` says when a command needs the app and none is running.

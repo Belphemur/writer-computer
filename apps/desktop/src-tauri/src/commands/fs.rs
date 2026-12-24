@@ -932,7 +932,7 @@ fn create_sidebar_entry_with(
         SidebarEntryKind::File => ("Untitled", ".md"),
         SidebarEntryKind::Folder => ("Untitled Folder", ""),
     };
-    crate::vault_ops::first_free(base, |name| {
+    crate::vault_ops::first_free(base, crate::vault_ops::Numbering::FromTwo, |name| {
         match create_candidate(&parent.join(format!("{name}{suffix}")), kind) {
             Ok(mut entry) => {
                 // Created through a symlinked folder: the entry belongs to the path the user
