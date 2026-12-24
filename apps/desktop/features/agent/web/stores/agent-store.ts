@@ -2405,10 +2405,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // the vault changed while the notes loaded: this restore is stale
       if (chatRestore.root !== root || useWorkspaceStore.getState().root !== root) return;
       if (restored.length > 0) {
+        let installedIds: ChatId[] = [];
         set((s) => {
           // a chat the user opened while the notes loaded is theirs (its own read fills it in)
           const installed = restored.filter((r) => !s.chats[r.chat.chatId]);
           if (installed.length === 0) return s;
+          installedIds = installed.map((r) => r.chat.chatId);
           const chats = { ...s.chats };
           const notes = { ...s.notes };
           const chatModels = { ...s.chatModels };
@@ -2435,6 +2437,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
               : installed[installed.length - 1]!.chat.chatId;
           return { chats, notes, chatModels, order, activeChatId: current ?? wanted };
         });
+        // a restored chat is opened again on this device: no old refusal's sticky cancel stays
+        for (const id of installedIds) persistence.saver().reopen(id);
       }
       // No chat came back and the first tab is still empty: it starts in the remembered project.
       const first = get().activeChatId ? get().chats[get().activeChatId!] : undefined;
@@ -2813,10 +2817,17 @@ function wireAgentStore(ctx: FeatureContext) {
 function resetAgentStore() {
   flushOpenChats();
   for (const id of Object.keys(useAgentStore.getState().chats)) void persistence.saver().flush(id);
+  // the off/on cycle starts clean: no sticky cancel from a refusal outlives the feature
+  persistence.instance?.reset();
   teardownRuntime();
   runtimeStarting = null;
   chatRestore.reset(chatRestore.io, chatRestore.delayMs);
   useAgentStore.setState(useAgentStore.getInitialState(), true);
+}
+
+/** Test seam: the feature-off reset (`resetAgentStore`), as its dispose hook runs it. */
+export function resetAgentStoreForTests(): void {
+  resetAgentStore();
 }
 
 registerAgentStore({ wire: wireAgentStore, reset: resetAgentStore });

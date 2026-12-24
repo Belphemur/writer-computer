@@ -284,12 +284,17 @@ fn ownership_shape_ok(meta: &ChatMeta) -> bool {
 /// Whether `device` may write a note with `meta` (spec 3.1): a legacy note (no owner) is writable
 /// by any device; an owned note only by its owner. The one device-owner rule every write entry
 /// point calls.
+/// An empty or whitespace-only device id is no identity at all.
+fn blank_device_id(device: Option<&str>) -> bool {
+    device.is_some_and(|d| d.trim().is_empty())
+}
+
 pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
     if !ownership_shape_ok(meta) {
         return Err(ownership_changed(meta));
     }
     // an empty/whitespace device id is no identity: never write a legacy note under it
-    if device.is_some_and(|d| d.trim().is_empty()) {
+    if blank_device_id(device) {
         return Err(ownership_changed(meta));
     }
     match meta.owner.as_deref() {
@@ -303,6 +308,12 @@ pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
 /// note is allowed (a new chat starts from the unowned expectation path); a malformed or half-owned
 /// note and a foreign-owned note are refused with `OwnershipChanged`.
 pub fn check_device_owner(root: &Path, chat_id: &str, device: Option<&str>) -> Result<()> {
+    if blank_device_id(device) {
+        return Err(ChatStoreError::OwnershipChanged {
+            owner: None,
+            epoch: None,
+        });
+    }
     let Some(abs) = find(root, chat_id)? else {
         return Ok(());
     };
@@ -1888,12 +1899,15 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
                 "the chat note's handoff comment is too large for its size limit".into(),
             ));
         }
-        let core = &text[..start];
+        // Only the final trailing handoff comment is preserved. Any earlier handoff comment
+        // lines in the core (a hand-edited note may hold thousands) are stripped once here,
+        // never recursed per comment.
+        let core = strip_handoff_comment(&text[..start]);
         let sep = usize::from(!core.is_empty() && !core.ends_with('\n'));
         let budget = max
             .checked_sub(tail.len() + sep)
             .ok_or_else(front_matter_too_large)?;
-        let bounded = bound_note(core, budget)?;
+        let bounded = bound_core(&core, budget)?;
         let need_sep = !bounded.is_empty() && !bounded.ends_with('\n');
         let mut out = String::with_capacity(bounded.len() + usize::from(need_sep) + tail.len());
         out.push_str(&bounded);
@@ -1906,6 +1920,11 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
         }
         return Ok(out);
     }
+    bound_core(text, max)
+}
+
+/// [`bound_note`] on a note whose trailing handoff comment (if any) was already split off.
+fn bound_core(text: &str, max: usize) -> Result<String> {
     let body_start = frontmatter::split(text).body_start;
     let head = &text[..body_start];
     if head.len() + TRUNCATED_TAIL.len() > max {

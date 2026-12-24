@@ -490,6 +490,26 @@ fn bound_note_keeps_the_handoff_comment_byte_for_byte() {
 }
 
 #[test]
+fn bound_note_strips_thousands_of_handoff_comments_iteratively() {
+    let line = "<!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\"} -->";
+    let mut text = format!(
+        "---\nwriter-chat-id: {ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"m1\",\"at\":1}} -->\n\n{}\n\n",
+        "x".repeat(2000)
+    );
+    for _ in 0..5000 {
+        text.push_str(line);
+        text.push('\n');
+    }
+    assert!(text.len() > 300_000);
+    let bounded = bound_note(&text, 1_000).unwrap();
+    assert!(bounded.len() <= 1_000, "{} bytes", bounded.len());
+    assert!(bounded.ends_with(&format!("{line}\n")));
+    let (_, body) = parse_note(&bounded).unwrap();
+    assert_eq!(body.handoff.map(|h| h.summary), Some("Goal".into()));
+    assert!(!body.turns.is_empty(), "the newest header survived");
+}
+
+#[test]
 fn handoff_comment_json_escapes_and_omits_an_oversized_from_name() {
     let mut c = comment("dev-b", "a --> b < c > d");
     c.from_name = Some("n".repeat(81));

@@ -35,6 +35,8 @@ export type ChatSaver = {
   cancel(chatId: ChatId): void;
   /** Clears a cancel's sticky refusal for `chatId`: the chat is open again on this device. */
   reopen(chatId: ChatId): void;
+  /** Clears every sticky cancel and pending timer (the feature turned off and on again). */
+  reset(): void;
   /** Is a write scheduled, running or queued? Then the pane's text is newer than the note's. */
   pending(chatId: ChatId): boolean;
 };
@@ -110,6 +112,15 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
     },
     reopen(chatId) {
       cancelled.delete(chatId);
+    },
+    reset() {
+      for (const slot of slots.values()) {
+        slot.cancelled = true;
+        if (slot.timer) clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      slots.clear();
+      cancelled.clear();
     },
     pending(chatId) {
       const slot = slots.get(chatId);

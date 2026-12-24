@@ -58,6 +58,7 @@ import {
   configureChatPersistenceForTests,
   flushAgentChats,
   notifyChatSaveErrorForTests,
+  resetAgentStoreForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
@@ -70,6 +71,7 @@ import {
   startNewAgentChat,
 } from "@features/agent/web/hooks/agent-api";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 import type { RegenerateOutcome } from "@features/agent/web/lib/auto-title";
 
@@ -510,6 +512,20 @@ describe("chat saver", () => {
     saver.schedule("c", () => ({ markdown: "c", titleHint: "t" }));
     await vi.advanceTimersByTimeAsync(20);
     expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("reset clears sticky cancels and pending timers", async () => {
+    const save = vi.fn(async () => summary);
+    const saver = createChatSaver({ save, delayMs: 10 });
+    saver.schedule("d", () => ({ markdown: "pending", titleHint: "t" }));
+    saver.cancel("c");
+    saver.reset();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(save).not.toHaveBeenCalled();
+    saver.schedule("c", () => ({ markdown: "after reset", titleHint: "t" }));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith("c", { markdown: "after reset", titleHint: "t" });
   });
 });
 
@@ -1118,6 +1134,65 @@ describe("autosave from the store", () => {
     expect(saves.length).toBe(1);
     expect(get().chats[id]!.ownershipRefused).toBe(false);
     expect(get().chats[id]!.saveError).toBeNull();
+  });
+
+  it("a reset clears a chat's sticky cancel so the same chat saves again", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("hi");
+    await vi.waitFor(() => expect(saves.length).toBeGreaterThanOrEqual(1));
+    // a refusal cancels the saver stickily for this chat
+    notifyChatSaveErrorForTests(id, new Error(CHAT_OWNERSHIP_REFUSED));
+    resetAgentStoreForTests();
+    // the chat comes back in the same process with its id; the reset saver accepts it again
+    useAgentStore.setState({
+      chats: { [id]: createChat(id, { projectPath: null, backendId: "claude" }) },
+      notes: { [id]: newNoteState(id, null, Date.now()) },
+      order: [id],
+      activeChatId: id,
+    });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    const before = saves.length;
+    await get().sendMessage("after reset");
+    await vi.waitFor(() => expect(saves.length).toBeGreaterThan(before));
+  });
+
+  it("restoreChats reopens a restored chat whose id was cancelled before", async () => {
+    const previousRoot = useWorkspaceStore.getState().root;
+    const { client, saves } = fakeHistory();
+    const io = {
+      load: vi.fn(async () => ({
+        chats: [{ chatId: SUMMARY.chatId, sessionId: SUMMARY.sessionId }],
+        activeChatId: SUMMARY.chatId,
+      })),
+      save: vi.fn(async () => {}),
+    };
+    configureChatPersistenceForTests({
+      history: client,
+      delayMs: 2,
+      reload: async () => false,
+      chatsIo: io,
+    });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    useWorkspaceStore.setState({ root: "/vault-restore-1" } as never);
+    await get().restoreChats("/vault-restore-1");
+    expect(get().chats[SUMMARY.chatId]).toBeTruthy();
+    // a refusal cancels the saver stickily for this restored chat
+    notifyChatSaveErrorForTests(SUMMARY.chatId, new Error(CHAT_OWNERSHIP_REFUSED));
+    // a vault restore in the same process installs the chat again without showOpeningChat
+    resetStore();
+    useWorkspaceStore.setState({ root: "/vault-restore-2" } as never);
+    await get().restoreChats("/vault-restore-2");
+    expect(get().chats[SUMMARY.chatId]?.ownershipRefused).toBeFalsy();
+    const before = saves.length;
+    await get().sendMessage("after restore");
+    await vi.waitFor(() => expect(saves.length).toBeGreaterThan(before));
+    useWorkspaceStore.setState({ root: previousRoot } as never);
   });
 });
 

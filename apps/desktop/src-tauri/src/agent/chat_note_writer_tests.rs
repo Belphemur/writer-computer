@@ -414,6 +414,41 @@ fn a_stale_writer_expectation_refuses_and_leaves_the_note_untouched() {
 }
 
 #[test]
+fn a_blank_writer_device_id_refuses_a_new_chat_before_any_write() {
+    let (_d, root) = vault();
+    let (rec, writes) = recording("main");
+    for bad in ["", "   ", "\t "] {
+        let writer = ChatNoteWriter::with_clock(
+            root.clone(),
+            Duration::from_secs(30),
+            writes.clone(),
+            Arc::new(|| T0),
+            Some(bad.into()),
+        );
+        writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+        writer.send(ID, &msg("m-u1", "Should not land."));
+        writer.flush_all();
+        assert_eq!(
+            chat_store::find(&root, ID).unwrap(),
+            None,
+            "no note for {bad:?}"
+        );
+        assert!(
+            matches!(
+                writer.last_error(ID),
+                Some(chat_store::ChatStoreError::OwnershipChanged { .. })
+            ),
+            "{bad:?}: {:?}",
+            writer.last_error(ID)
+        );
+    }
+    assert!(
+        rec.paths.lock().unwrap().is_empty(),
+        "nothing was marked written"
+    );
+}
+
+#[test]
 fn close_flushes_and_drops_the_slot() {
     let (_d, root) = vault();
     let (_rec, writes) = recording("main");
