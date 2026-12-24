@@ -1,7 +1,7 @@
 {
   "meta": {
     "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
-    "title": "Plan the Q4 review",
+    "title": "Never sent.",
     "titleRenamed": false,
     "titleAuto": false,
     "backend": "claude",
@@ -23,5 +23,14 @@
     "preview": null
   },
   "trimmed": 0,
-  "turns": []
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-bad",
+      "at": 1794906727623,
+      "text": "Never sent.",
+      "steer": true,
+      "unsent": true
+    }
+  ]
 }

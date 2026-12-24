@@ -173,6 +173,8 @@ export type UserMessage = {
   contextLabel?: string;
   /** Unix milliseconds. */
   ts: number;
+  /** A reopened chat's message the backend never took: its card says "not sent". */
+  unsent?: true;
 };
 
 export type TurnUsage = {

@@ -5,7 +5,7 @@ import { cycleSort } from "../lib/sort";
 import type { BaseView } from "../lib/types";
 import type { ViewConfig } from "../lib/view-registry";
 import { hasUnsavedEditorChanges, reloadOpenNoteAfterWrite } from "@/lib/open-note-sync";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 
 interface Params {
   /** Absolute path of the `.base`. */

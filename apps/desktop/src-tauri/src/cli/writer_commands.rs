@@ -205,6 +205,8 @@ mod tests {
         assert_eq!(
             previews,
             [
+                ("chart:create", "check"),
+                ("chart:update", "check"),
                 ("excalidraw:add", "check"),
                 ("excalidraw:create", "check"),
                 ("excalidraw:update", "check"),

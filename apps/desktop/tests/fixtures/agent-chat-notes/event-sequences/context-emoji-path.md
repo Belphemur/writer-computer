@@ -8,9 +8,8 @@ writer-chat-cli-version: "2.1.325"
 writer-chat-model: claude-sonnet-5-5
 writer-chat-created: 1794906726123
 writer-chat-updated: 1794906726123
-writer-chat-turns: 1
+writer-chat-turns: 0
 writer-chat-pinned: false
-writer-chat-preview: Check the emoji path.
 ---
 
 ## user · 2026-11-17 09:12

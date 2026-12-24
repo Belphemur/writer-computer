@@ -12,13 +12,12 @@
 // (`revealBlockOnArrow`) come for free.
 import { EditorSelection, type EditorState } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
-import { Decoration, EditorView } from "@codemirror/view";
+import { EditorView } from "@codemirror/view";
 import type { SyntaxNode, SyntaxNodeRef } from "@lezer/common";
 import { createElement, type ReactElement } from "react";
 import { EmbeddedBase } from "./view/embedded";
 import { embedKey, isBaseFenceInfo, parseBaseEmbedLine, type BaseEmbed } from "./lib/embeds";
-import { editorNotePath } from "@/lib/editor-views";
-import { foldableSyntaxFacet } from "@/lib/prosemark-core/main";
+import { blockEmbeds, embedInParagraph, type FoundEmbed as Found } from "@/lib/block-embed";
 import { HeightMemory, ReactBlockWidget } from "@/lib/react-block-widget";
 import { parseFencedCode } from "@/components/editor-area/fenced-code";
 
@@ -31,25 +30,11 @@ const heightCache = new HeightMemory(160, 200);
 // Finding embeds in the syntax tree
 // ---------------------------------------------------------------------------
 
-export interface FoundEmbed {
-  /** The whole block: the embed line, or the whole fence including its markers. */
-  from: number;
-  to: number;
-  embed: BaseEmbed;
-}
+export type FoundEmbed = Found<BaseEmbed>;
 
-/**
- * `![[x.base]]` alone on a top-level line. Only a `Paragraph` that is a direct child of the
- * document counts, so frontmatter, code (fenced, indented, inline), HTML comments, list items and
- * block quotes never render one; a paragraph that continues onto the next line is not an embed.
- */
-export function baseEmbedInParagraph(state: EditorState, node: SyntaxNodeRef): FoundEmbed | null {
-  if (node.name !== "Paragraph" || node.node.parent?.name !== "Document") return null;
-  const line = state.doc.lineAt(node.from);
-  if (node.to > line.to) return null;
-  const embed = parseBaseEmbedLine(line.text);
-  return embed ? { from: line.from, to: line.to, embed } : null;
-}
+/** `![[x.base]]` alone on a top-level line. */
+export const baseEmbedInParagraph = (state: EditorState, node: SyntaxNodeRef) =>
+  embedInParagraph(state, node, parseBaseEmbedLine);
 
 /** A closed fenced ```base block with a non-empty body. */
 export function baseEmbedInFence(state: EditorState, node: SyntaxNodeRef): FoundEmbed | null {
@@ -156,14 +141,6 @@ export class BaseEmbedWidget extends ReactBlockWidget {
 // Decorations
 // ---------------------------------------------------------------------------
 
-function decorate(found: FoundEmbed, notePath: string, touches: boolean) {
-  const widget = new BaseEmbedWidget(found.embed, notePath);
-  // `side: 1` puts a block widget after the line it is anchored on (the default is above it).
-  return touches
-    ? Decoration.widget({ widget, block: true, side: 1 }).range(found.to, found.to)
-    : Decoration.replace({ widget, block: true }).range(found.from, found.to);
-}
-
 const embedTheme = EditorView.baseTheme({
   // Padding, not margin: CodeMirror measures a block widget's own box, not its margins.
   ".cm-base-embed": { padding: "6px 0" },
@@ -172,24 +149,10 @@ const embedTheme = EditorView.baseTheme({
 /** The feature's one editor extension (`index.ts`); `this` is the embedding note, which the
  *  `editorNotePath` facet of `createEditorExtensions` gives each editor. */
 export function baseEmbedDecorations() {
-  const notePath = (state: EditorState) => state.facet(editorNotePath)();
+  const widget = (embed: BaseEmbed, note: string) => new BaseEmbedWidget(embed, note);
   return [
-    foldableSyntaxFacet.of({
-      nodePath: "Paragraph",
-      keepDecorationOnUnfold: true,
-      buildDecorations: (state, node, touches) => {
-        const found = baseEmbedInParagraph(state, node);
-        return found ? decorate(found, notePath(state), touches) : undefined;
-      },
-    }),
-    foldableSyntaxFacet.of({
-      nodePath: "FencedCode",
-      keepDecorationOnUnfold: true,
-      buildDecorations: (state, node, touches) => {
-        const found = baseEmbedInFence(state, node);
-        return found ? decorate(found, notePath(state), touches) : undefined;
-      },
-    }),
+    blockEmbeds("Paragraph", baseEmbedInParagraph, widget),
+    blockEmbeds("FencedCode", baseEmbedInFence, widget),
     embedTheme,
   ];
 }

@@ -12,6 +12,7 @@ import { SettingsPanel } from "@/components/settings-panel";
 import type { PageViewProps } from "@/lib/features/slots";
 import type { Location } from "./index";
 import type { BaseLocation } from "./base";
+import type { ChartLocation } from "./chart";
 import type { CodeLocation } from "./code";
 import type { DrawingLocation } from "./drawing";
 import type { FileLocation } from "./file";
@@ -118,6 +119,10 @@ const views = {
     feature: "excalidraw",
     actions: (location) => <OpenAsTextButton path={location.path} />,
   }) satisfies PageKindView<DrawingLocation>,
+  chart: featureView("chart", {
+    feature: "charts",
+    actions: (location) => <OpenAsTextButton path={location.path} />,
+  }) satisfies PageKindView<ChartLocation>,
   base: featureView("base", {
     feature: "bases",
     actions: (location) => <OpenAsTextButton path={location.path} />,

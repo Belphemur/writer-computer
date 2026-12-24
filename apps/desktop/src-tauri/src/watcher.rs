@@ -118,6 +118,29 @@ fn file_change_payload(path: &Path, kind: &str, root: &Path, epoch: u64) -> File
     }
 }
 
+/// Tells the window that the folder of `path` lists something else now.
+fn emit_listing_changed(host: &dyn Host, label: &str, path: &Path, root: &Path, epoch: u64) {
+    if let Some(parent) = path.parent() {
+        wlog!("emit fs:directory-changed (parent) {}", parent.display());
+        let payload = file_change_payload(parent, "modified", root, epoch);
+        emit_event(host, label, "fs:directory-changed", payload);
+    }
+}
+
+/// Tells the window of a file Writer made in it at `path` what the watcher tells of one made
+/// outside: a write that is marked as Writer's own ([`record_write`]) is silent there.
+pub(crate) fn emit_file_created(
+    host: &dyn Host,
+    label: &str,
+    path: &Path,
+    root: &Path,
+    epoch: u64,
+) {
+    let payload = file_change_payload(path, "created", root, epoch);
+    emit_event(host, label, "fs:file-changed", payload);
+    emit_listing_changed(host, label, path, root, epoch);
+}
+
 /// Check the workspace ignore matcher, if any. Returns `false` when no
 /// matcher is loaded yet so events are never silently dropped.
 fn is_workspace_ignored(state: &WorkspaceState, path: &Path, is_dir: bool) -> bool {
@@ -702,18 +725,7 @@ pub fn start_watcher(
                     // non-`.md` file changes, folder deletes, and Finder
                     // moves never trigger a sidebar refresh.
                     if !is_dir {
-                        if let Some(parent) = path.parent() {
-                            wlog!("emit fs:directory-changed (parent) {}", parent.display());
-                            let parent_payload = FileChangeEvent {
-                                path: parent.to_string_lossy().to_string(),
-                                kind: "modified".to_string(),
-                                workspace: Some(WorkspaceIdentity {
-                                    root: watched_root.to_string_lossy().into_owned(),
-                                    epoch: captured_epoch,
-                                }),
-                            };
-                            emit_event(&*host, &label, "fs:directory-changed", &parent_payload);
-                        }
+                        emit_listing_changed(&*host, &label, path, &watched_root, captured_epoch);
                     }
                 }
             }

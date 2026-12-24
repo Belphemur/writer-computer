@@ -1101,6 +1101,58 @@ export function failSend(chat: Chat, message: string, kind: ChatErrorKind, now: 
 }
 type ChatErrorKind = NonNullable<Chat["error"]>["kind"];
 
+/** The error of a message the backend never took. */
+export const NOT_SENT = "Not sent";
+
+/** The chat without the turn of a message that never went out and shows nothing: what sends it
+ *  again adds its card. */
+export function takeBackTurn(chat: Chat, messageId: MessageId): Chat {
+  const turns = chat.turns.filter((t) => t.user?.messageId !== messageId || t.blocks.length > 0);
+  return turns.length === chat.turns.length ? chat : { ...chat, turns };
+}
+
+/** A chat read from its note showed this message as not sent, and the backend took it after all:
+ *  its card says so no more. Only `chatFromNote` sets `unsent` on a card, so a turn a Stop settled
+ *  here is left for `reopenStopped`. */
+export function markTaken(chat: Chat, messageId: MessageId): Chat {
+  let changed = false;
+  let lastTaken = false;
+  const turns = chat.turns.map((turn, i) => {
+    const blocks = mapBlock(turn.blocks, `steer:${messageId}`, (b) => {
+      if (b.kind !== "steer" || !b.undelivered) return b;
+      const { undelivered: _undelivered, ...taken } = b;
+      return taken;
+    });
+    if (blocks?.some((b, j) => b !== turn.blocks[j])) {
+      changed = true;
+      return { ...turn, blocks };
+    }
+    if (turn.user?.messageId !== messageId || !turn.user.unsent) return turn;
+    changed = true;
+    lastTaken = i === chat.turns.length - 1;
+    const { unsent: _unsent, ...user } = turn.user;
+    // a turn with nothing in it read as failed (`chatFromNote`)
+    return { ...turn, user, ...(turn.blocks.length === 0 ? { status: "completed" as const } : {}) };
+  });
+  if (!changed) return chat;
+  // the error of a later message stays
+  return lastTaken && chat.error?.message === NOT_SENT
+    ? { ...chat, turns, error: null, state: "idle" }
+    : { ...chat, turns };
+}
+
+/** A Stop the backend took for a turn it then got: the turn settled as not sent runs after all,
+ *  and is being stopped. */
+export function reopenStopped(chat: Chat): Chat {
+  const last = chat.turns[chat.turns.length - 1];
+  if (!last || chat.error?.message !== NOT_SENT) return markCancelling(chat);
+  const turns = [
+    ...chat.turns.slice(0, -1),
+    { ...last, status: "running" as const, finishedAt: null },
+  ];
+  return { ...chat, turns, error: null, state: "cancelling" };
+}
+
 /** A turn is running and takes a message into it (a starting or cancelling one does not). */
 export const canSteer = (chat: Chat): boolean =>
   chat.state === "running" || chat.state === "awaiting-permission";

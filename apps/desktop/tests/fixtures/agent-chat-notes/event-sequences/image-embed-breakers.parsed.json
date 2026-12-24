@@ -12,11 +12,11 @@
     "model": "claude-sonnet-5-5",
     "createdAt": 1794906726123,
     "updatedAt": 1794906726123,
-    "turns": 1,
+    "turns": 0,
     "pinned": false,
     "archivedAt": null,
     "usage": null,
-    "preview": "See these images."
+    "preview": null
   },
   "trimmed": 0,
   "turns": [

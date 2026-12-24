@@ -8,13 +8,12 @@ writer-chat-cli-version: "2.1.325"
 writer-chat-model: claude-sonnet-5-5
 writer-chat-created: 1794906728123
 writer-chat-updated: 1794906728123
-writer-chat-turns: 1
+writer-chat-turns: 0
 writer-chat-pinned: false
 writer-chat-usage:
   inputTokens: 0
   outputTokens: 0
   costUsd: 0
-writer-chat-preview: Edit the plan.
 ---
 
 <!-- writer:session-changes {"files":[{"path":"Plan.md","status":"modified","added":3,"removed":1}]} -->

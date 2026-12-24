@@ -1,16 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getWorkspaceEventIdentity, getWorkspaceRoot } from "@/hooks/workspace-api";
+import { useIndexChanged } from "@/hooks/use-index-changed";
 import { indexChangeEffect, type IndexChangeEffect } from "../lib/events";
 import { extraColumnsToAdd, withExtraColumns } from "../lib/base-yaml";
-import { baseParseText, baseQuery, baseQueryText, baseRead, onIndexChanged } from "../ipc";
+import { errorMessage } from "@/lib/error-message";
+import { baseParseText, baseQuery, baseQueryText, baseRead } from "../ipc";
 import { toRelativePath } from "../lib/paths";
-import type {
-  BaseDocument,
-  BaseQueryResult,
-  BaseReadResult,
-  IndexChangedEvent,
-} from "../lib/types";
-import { isWorkspaceEventCurrent } from "@/lib/workspace-events";
+import type { BaseDocument, BaseQueryResult, BaseReadResult } from "../lib/types";
 
 /** Quiet period after the last relevant index change before the view requeries. */
 export const REQUERY_DEBOUNCE_MS = 200;
@@ -66,21 +61,6 @@ const INITIAL: BaseQueryState = {
   querying: false,
   liveError: null,
 };
-
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object") {
-    const m = (error as { message?: unknown }).message;
-    if (typeof m === "string") return m;
-    try {
-      return JSON.stringify(error);
-    } catch {
-      // fall through
-    }
-  }
-  return String(error);
-}
 
 const rowPathCache = new WeakMap<BaseQueryResult, Set<string>>();
 function rowPathsOf(result: BaseQueryResult | null): ReadonlySet<string> {
@@ -274,17 +254,13 @@ export function useBaseQuery({ source, thisPath, view, isActive, extras }: Param
     return () => clearTimeout(timer);
   }, [inlineText, loadDocument, runQuery]);
 
-  // Live updates: register once, read current state at event time.
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    const onChanged = (event: IndexChangedEvent) => {
-      const root = getWorkspaceRoot();
-      if (!root || !isWorkspaceEventCurrent(event, getWorkspaceEventIdentity())) return;
+  // Live updates: current state is read at event time.
+  useIndexChanged(
+    (batch) => {
       const effect = indexChangeEffect(
-        event,
+        batch,
         latest.current.source.kind === "file"
-          ? toRelativePath(root, latest.current.source.path)
+          ? toRelativePath(batch.root, latest.current.source.path)
           : null,
         rowPathsOf(latest.current.result),
       );
@@ -296,23 +272,16 @@ export function useBaseQuery({ source, thisPath, view, isActive, extras }: Param
         debounce.current = null;
         flush();
       }, REQUERY_DEBOUNCE_MS);
-    };
-    onIndexChanged(onChanged).then(
-      (fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      },
-      (e) => {
-        if (!disposed) setState((s) => ({ ...s, liveError: errorMessage(e) }));
-      },
-    );
-    return () => {
-      disposed = true;
+    },
+    { onError: (e) => setState((s) => ({ ...s, liveError: errorMessage(e) })) },
+  );
+  useEffect(
+    () => () => {
       if (debounce.current) clearTimeout(debounce.current);
       debounce.current = null;
-      unlisten?.();
-    };
-  }, [flush]);
+    },
+    [],
+  );
 
   // A kept-alive tab that went stale while hidden refreshes when shown again.
   useEffect(() => {

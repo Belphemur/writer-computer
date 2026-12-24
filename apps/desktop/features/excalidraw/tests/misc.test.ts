@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The small pieces around the canvas: the embed grammar, SVG paths and auto-export, the socket
-// handler, new-drawing names, the one-time plugin takeover and the live-view registry.
+// handler, the one-time plugin takeover and the live-view registry.
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const confirmAction = vi.hoisted(() => vi.fn(async () => true));
@@ -32,7 +32,6 @@ import { setRunningCommunityPlugins, setCommunityPluginControl } from "@/lib/com
 import { useSettingsStore } from "@/stores/settings-store";
 import { parseDrawingEmbedLine, parseDrawingEmbedTarget } from "../web/lib/embeds";
 import { flushLiveView, registerLiveView } from "../web/lib/live-views";
-import { freeDrawingPath } from "../web/lib/new-drawing";
 import { PLUGIN_ID, offerTakeover, __testTakeover } from "../web/lib/takeover";
 import {
   __testExport,
@@ -160,14 +159,6 @@ describe("live views", () => {
     off();
     await flushLiveView("x");
     expect(flush).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("new drawing", () => {
-  it("takes the first free name", async () => {
-    const taken = new Set(["D/Drawing.excalidraw", "D/Drawing 1.excalidraw"]);
-    expect(await freeDrawingPath("D", async (p) => taken.has(p))).toBe("D/Drawing 2.excalidraw");
-    expect(await freeDrawingPath("E", async () => false)).toBe("E/Drawing.excalidraw");
   });
 });
 

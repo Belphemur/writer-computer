@@ -16,6 +16,22 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tauri::{Manager, Runtime};
 
+/// Makes `index` the one of the window `label` for the vault it has open, so a test's command never
+/// opens one in the real app data folder.
+#[cfg(test)]
+pub(crate) fn use_test_index<R: Runtime>(app: &tauri::AppHandle<R>, label: &str, index: Index) {
+    app.manage(IndexRegistry::default());
+    let state = app.state::<AppState>().get_or_create(label);
+    let (root, epoch) = state.workspace_snapshot().unwrap();
+    let index = Arc::new(index);
+    let entry = IndexEntry { root, epoch, index };
+    let registry = app.state::<IndexRegistry>();
+    registry
+        .entries_lock()
+        .lock()
+        .insert(label.to_string(), entry);
+}
+
 /// How long index changes settle before enum lists are brought up to date (a burst of saves is
 /// one pass).
 const ENUM_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
@@ -84,14 +100,30 @@ pub(crate) fn app_err(e: IndexError) -> AppError {
 
 use super::blocking;
 
-/// Queries over a cold index would silently miss rows: fail instead (Bases, the graph).
+/// Queries over a cold index would silently miss rows: fail instead (search, Bases, the graph).
 pub(crate) fn ensure_ready(index: &Index) -> Result<(), AppError> {
     if index.status().map_err(app_err)?.state == IndexState::Building {
-        return Err(AppError::Io(
-            "the vault index is still being built; try again when it is ready".into(),
-        ));
+        return Err(index_building());
     }
     Ok(())
+}
+
+/// What every index command answers while the cold build runs: the web knows the state by this text
+/// (`isIndexBuildingError`) and asks again on `index://changed`. One text for both sides:
+/// `shared/index-building.json`.
+const INDEX_BUILDING_MESSAGE: &str =
+    "the vault index is still being built; try again when it is ready";
+
+pub(crate) fn index_building() -> AppError {
+    AppError::Io(INDEX_BUILDING_MESSAGE.into())
+}
+
+/// The wall clock in the operating system's time zone, read in Rust (never sent by the webview);
+/// an error when the system cannot tell it.
+pub(crate) fn system_clock() -> Result<crate::bases::context::SystemClock, AppError> {
+    crate::local_time::Zone::system()
+        .map(|zone| crate::bases::context::SystemClock { zone })
+        .map_err(|e| AppError::Io(e.to_string()))
 }
 
 /// Return this window's index, opening it (and queueing a warm scan) when the
@@ -499,12 +531,6 @@ pub struct SearchRequest {
     pub options: SearchOptions,
 }
 
-/// Content search runs over the index: while the cold build is still running
-/// it would silently miss notes, so it fails with the same "still being built"
-/// message the Bases commands use (the UI retries on `index://changed`).
-pub(crate) const INDEX_BUILDING_MESSAGE: &str =
-    "the vault index is still being built; try again when it is ready";
-
 /// The file kinds the vault lists right now, in registry order: the chips of quick open and content
 /// search. The registry is the one list (`index::kinds`); the UI never keeps a copy. No disk or
 /// lock work: the answer is the registry under the current policy.
@@ -521,9 +547,7 @@ pub async fn index_search(
 ) -> Result<SearchPage, AppError> {
     blocking(move || {
         let (_, index) = window_index(&app, &webview)?;
-        if index.status().map_err(app_err)?.state == IndexState::Building {
-            return Err(AppError::Io(INDEX_BUILDING_MESSAGE.into()));
-        }
+        ensure_ready(&index)?;
         let mut options = request.options;
         let exclusion = crate::commands::archive::folder(&app, webview.label(), index.root());
         apply_exclusion(&mut options, exclusion);
@@ -681,5 +705,21 @@ mod open_tests {
             "no entry is left (or resurrected) for a closed label"
         );
         assert!(index.is_closed(), "the opened index was closed by the stop");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The web tells "still indexing" from a failure by this text (`isIndexBuildingError`).
+    #[test]
+    fn the_building_message_is_the_one_the_web_looks_for() {
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/index-building.json")).unwrap();
+        assert_eq!(shared["message"], INDEX_BUILDING_MESSAGE);
+        assert!(index_building()
+            .to_string()
+            .contains(INDEX_BUILDING_MESSAGE));
     }
 }

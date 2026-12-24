@@ -8,7 +8,7 @@ import { selectionRefs, summaryRefs, trimNoteWs } from "./chat-note";
 import { chatFileRef } from "./chat-files";
 import type { ChatSummary, WriterShellCall } from "./events";
 import { chatIdIsSession, DEFAULT_BACKEND_ID } from "./backends";
-import { createChat, failSend } from "./reduce";
+import { createChat, failSend, NOT_SENT } from "./reduce";
 import type { Chat, SubagentMeta, ToolBlock, Turn, UserMessage } from "./transcript";
 import { restoreSessionChanges } from "./session-changes";
 import { isLaunchCall } from "./subagents";
@@ -120,7 +120,7 @@ export function chatFromNote(doc: ChatNoteDoc, summary: Pick<ChatSummary, "proje
   const turns: Turn[] = [];
   const open = (m: ChatNoteMessage | null, at: number): Turn => ({
     id: `turn-${turns.length}`,
-    user: m && userMessage(m),
+    user: m && { ...userMessage(m), ...(m.unsent ? { unsent: true as const } : {}) },
     blocks: [],
     status: "completed",
     startedAt: at,
@@ -199,18 +199,23 @@ export function chatFromNote(doc: ChatNoteDoc, summary: Pick<ChatSummary, "proje
     // An assistant message closes its turn: the next user message opens a new one.
     current = null;
   }
+  // a message the backend never took, and nothing after it in its turn, is not a finished turn
+  for (const turn of turns)
+    if (turn.user?.unsent && turn.blocks.length === 0) turn.status = "error";
   const backendId = doc.meta.backend ?? DEFAULT_BACKEND_ID;
-  const base = createChat(doc.meta.chatId, { projectPath: summary.projectPath, backendId });
+  const base = {
+    ...createChat(doc.meta.chatId, { projectPath: summary.projectPath, backendId }),
+    turns,
+  };
   // the last message went out of Writer's hands but never reached the backend: as a stopped send
   const lastMessage = doc.messages[doc.messages.length - 1];
   const notSent =
     lastMessage?.role === "user" && lastMessage.unsent && !lastMessage.steer
-      ? failSend(base, "Not sent", "unknown", lastMessage.at)
+      ? failSend(base, NOT_SENT, "unknown", lastMessage.at)
       : base;
   return {
     ...notSent,
     title: doc.meta.title,
-    turns,
     resumeSessionId: doc.meta.sessionId ?? (chatIdIsSession(backendId) ? doc.meta.chatId : null),
     totalCostUsd: doc.meta.usage?.costUsd ?? 0,
     ...(doc.sessionChanges ? { sessionChanges: restoreSessionChanges(doc.sessionChanges) } : {}),

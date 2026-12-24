@@ -8,12 +8,12 @@ use super::elements::{self, Gen, SpecError};
 use super::excalidraw_md::{self as md, Format, State};
 use super::lint;
 use crate::cli::args::Args;
-use crate::cli::cmd_app;
+use crate::cli::cmd_render;
 use crate::cli::registry::{
     cmd, p, pj, req, reqj, words, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH,
 };
-use crate::cli::{CliError, Ctx, Target};
-use crate::vault_ops;
+use crate::cli::{plural, CliError, Ctx, Target};
+use crate::vault_ops::{self, Seen};
 use serde_json::json;
 
 const FEATURE: Option<&str> = Some("excalidraw");
@@ -25,9 +25,6 @@ const SPEC_HELP: &str = "JSON, or @<vault file>, or - for stdin: {\"nodes\":[\"i
 
 const CHECK_HELP: &str =
     "validate the whole spec, list every problem and every overflowing text, write nothing";
-
-const FORMAT_HELP: &str = "png or svg (default svg for export, png for preview)";
-const SCALE_HELP: &str = "PNG scale, 0.5 to 4 (default 1)";
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -119,7 +116,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "excalidraw:export",
             GROUP,
             "Write the drawing as an SVG or PNG next to it (needs Writer running)",
-            &[FILE, PATH, p("format", FORMAT_HELP), p("scale", SCALE_HELP)],
+            &[FILE, PATH, cmd_render::FORMAT, cmd_render::SCALE],
             NO_FLAGS,
             NO_FORMATS,
             None,
@@ -134,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "excalidraw:preview",
             GROUP,
             "Render the drawing to an image outside the vault and print its path (needs Writer running)",
-            &[FILE, PATH, p("format", FORMAT_HELP), p("scale", SCALE_HELP)],
+            &[FILE, PATH, cmd_render::FORMAT, cmd_render::SCALE],
             NO_FLAGS,
             NO_FORMATS,
             None,
@@ -159,9 +156,12 @@ fn drawing(ctx: &Ctx, args: &Args) -> Result<(Target, Format), CliError> {
     Ok((t, format))
 }
 
-fn load(t: &Target, format: Format) -> Result<md::Parsed, CliError> {
+/// The drawing, and its file as it was read (what a change of it is committed over).
+fn load(t: &Target, format: Format) -> Result<(md::Parsed, Seen), CliError> {
+    let seen = Seen::of(&t.abs)?;
     let text = vault_ops::read_text(&t.abs)?;
-    md::parse(&text, format).map_err(|e| CliError::fail(format!("{}: {e}", t.rel)))
+    let parsed = md::parse(&text, format).map_err(|e| CliError::fail(format!("{}: {e}", t.rel)))?;
+    Ok((parsed, seen))
 }
 
 fn check_scene(scene: &serde_json::Value, rel: &str) -> Result<(), CliError> {
@@ -169,7 +169,12 @@ fn check_scene(scene: &serde_json::Value, rel: &str) -> Result<(), CliError> {
         .map_err(|e| CliError::fail(format!("{rel}: the result is not a valid drawing: {e}")))
 }
 
-fn write_back(t: &Target, parsed: &md::Parsed, scene: serde_json::Value) -> Result<(), CliError> {
+fn write_back(
+    t: &Target,
+    parsed: &md::Parsed,
+    seen: &Seen,
+    scene: serde_json::Value,
+) -> Result<(), CliError> {
     check_scene(&scene, &t.rel)?;
     let text = md::serialize(
         parsed,
@@ -179,8 +184,7 @@ fn write_back(t: &Target, parsed: &md::Parsed, scene: serde_json::Value) -> Resu
         },
     )
     .map_err(CliError::fail)?;
-    vault_ops::write_text(&t.abs, &text)?;
-    Ok(())
+    crate::cli::write_back(&t.rel, &t.abs, &text, seen)
 }
 
 /// The spec of `spec=`: text that is not JSON is a usage error (exit 2), items that are wrong are
@@ -199,10 +203,6 @@ fn spec_of(args: &Args, required: bool) -> Result<elements::Spec, CliError> {
 /// Every problem of a run in one failure, led by the file it was for.
 fn failed(rel: &str, problems: Vec<String>) -> CliError {
     CliError::fail(format!("{rel}: {}", elements::problems_message(&problems)))
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// What `check` prints once the spec is fine: the layout findings of the result, never an error.
@@ -250,9 +250,11 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
     let spec = spec_of(args, false)?;
     let c = ctx.confine(&input)?;
     let checking = args.flag("check");
+    let overwrite = args.flag("overwrite");
+    let exists = || format!("{} already exists (use the overwrite flag)", c.rel);
     let mut problems = Vec::new();
-    if c.abs.exists() && !args.flag("overwrite") {
-        problems.push(format!("{} already exists (use the overwrite flag)", c.rel));
+    if c.abs.exists() && !overwrite {
+        problems.push(exists());
     }
     if c.abs.is_dir() {
         problems.push(format!("{} is a folder", c.rel));
@@ -279,17 +281,19 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
             &scene,
         ));
     }
-    if let Some(parent) = c.abs.parent() {
-        std::fs::create_dir_all(parent)?;
+    let text = md::new_drawing_text(format, &scene);
+    if overwrite {
+        vault_ops::write_bytes_creating(&c.abs, text.as_bytes())?;
+    } else if !vault_ops::create_bytes(&c.abs, text.as_bytes())? {
+        return Err(CliError::fail(exists()));
     }
-    vault_ops::write_text(&c.abs, &md::new_drawing_text(format, &scene))?;
     Ok(format!("Created {} ({})\n", c.rel, counts(&added)))
 }
 
 pub fn add(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
     let spec = spec_of(args, true)?;
-    let parsed = load(&t, format)?;
+    let (parsed, seen) = load(&t, format)?;
     let mut scene = parsed.scene.clone();
     let added = elements::add_to_scene(&mut scene, &spec, &mut Gen::new())
         .map_err(|p| failed(&t.rel, p))?;
@@ -301,13 +305,13 @@ pub fn add(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> 
             &scene,
         ));
     }
-    write_back(&t, &parsed, scene)?;
+    write_back(&t, &parsed, &seen, scene)?;
     Ok(format!("Added {} to {}\n", counts_sentence(&added), t.rel))
 }
 
 pub fn read(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
-    let parsed = load(&t, format)?;
+    let (parsed, _) = load(&t, format)?;
     let read = elements::read_spec(&parsed.scene);
     let out = if args.format(spec)? == "json" {
         json!({
@@ -327,7 +331,7 @@ pub fn read(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliErr
 
 pub fn lint_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
-    let parsed = load(&t, format)?;
+    let (parsed, _) = load(&t, format)?;
     let findings = lint::lint(&parsed.scene);
     if args.format(spec)? == "text" {
         if findings.is_empty() {
@@ -349,7 +353,7 @@ pub fn lint_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cl
 pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let (t, format) = drawing(ctx, args)?;
     let spec = spec_of(args, true)?;
-    let parsed = load(&t, format)?;
+    let (parsed, seen) = load(&t, format)?;
     let mut scene = parsed.scene.clone();
     let done = elements::update_scene(&mut scene, &spec, &mut Gen::new())
         .map_err(|p| failed(&t.rel, p))?;
@@ -379,33 +383,14 @@ pub fn update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         check_scene(&scene, &t.rel)?;
         return Ok(checked(&t.rel, &said.to_lowercase(), &scene));
     }
-    write_back(&t, &parsed, scene)?;
+    write_back(&t, &parsed, &seen, scene)?;
     Ok(format!("{said} in {}\n", t.rel))
 }
 
-/// Ask the running app to draw the drawing as `format` and print the path it answers with.
+/// Ask the running app to draw the drawing and print the path it answers with.
 fn render(ctx: &Ctx, args: &Args, command: &str) -> Result<String, CliError> {
     let (t, _) = drawing(ctx, args)?;
-    let format = match args.get("format") {
-        Some(f) if matches!(f, "png" | "svg") => Some(f.to_string()),
-        Some(_) => return Err(CliError::Usage("format= is png or svg".into())),
-        None => None,
-    };
-    let scale = match args.get("scale") {
-        Some(s) => Some(
-            s.parse::<f64>()
-                .map_err(|_| CliError::Usage("scale= is a number from 0.5 to 4".into()))?,
-        ),
-        None => None,
-    };
-    let call = super::ipc::RenderArgs {
-        path: t.rel,
-        format,
-        scale,
-    };
-    let reply: super::ipc::RenderReply =
-        cmd_app::call_app_typed(ctx, command, Some(ctx.root()?), call)?;
-    Ok(format!("{}\n", reply.path))
+    cmd_render::render(ctx, args, command, t.rel)
 }
 
 pub fn export(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {

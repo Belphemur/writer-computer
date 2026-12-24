@@ -460,11 +460,18 @@ impl Value {
             Value::String(s) | Value::Html(s) | Value::Image(s) | Value::Icon(s) => {
                 json!({ "type": t, "value": s })
             }
-            Value::Date(d) => json!({
-                "type": t,
-                "value": iso(d, zone),
-                "hasTime": d.has_time
-            }),
+            Value::Date(d) => {
+                let mut date = json!({
+                    "type": t,
+                    "value": iso(d, zone),
+                    "hasTime": d.has_time
+                });
+                // the printed offset of a zone-less time is this device's, not a written one
+                if zone.is_some() && d.has_time && d.utc_ms.is_none() {
+                    date["zoneless"] = json!(true);
+                }
+                date
+            }
             Value::Duration(d) => {
                 json!({ "type": t, "value": { "months": d.months, "millis": d.millis } })
             }

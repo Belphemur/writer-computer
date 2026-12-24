@@ -44,6 +44,7 @@ import {
 } from "./model";
 import { edgeStyle, edgeTitle, neighborsOf, nodeStyle, type ViewState } from "./reducers";
 import { primitives, SIGMA_SETTINGS } from "./sigma-options";
+import { onThemeChange } from "@/lib/canvas-colors";
 import { FALLBACK_THEME, readTheme, type GraphTheme } from "./theme";
 
 /** What a parent can ask of the canvas. */
@@ -130,12 +131,7 @@ function Controller(
       hulls.current?.redraw();
     };
     apply();
-    const mo = new MutationObserver(apply);
-    mo.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-theme", "style"],
-    });
-    return () => mo.disconnect();
+    return onThemeChange(apply);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sigma]);
 

@@ -12,11 +12,11 @@
     "model": null,
     "createdAt": 1794906726123,
     "updatedAt": 1794906726123,
-    "turns": 1,
+    "turns": 0,
     "pinned": false,
     "archivedAt": null,
     "usage": null,
-    "preview": "> [from @a.md, lines 4294967296-4294967297] > quoted line > [from @\"a\"x, lines 1-2] > quoted line Ask away."
+    "preview": null
   },
   "trimmed": 0,
   "turns": [

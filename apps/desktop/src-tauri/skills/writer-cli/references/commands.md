@@ -109,6 +109,15 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 - `base:create` — Create a note in a base view. Params: `file=`, `path=`, `view=` (view name), `name=` (note name), `content=` (initial text). Flags: `open` (accepted, ignored), `newtab` (accepted, ignored).
 - `base:query` — Run a base view. Params: `file=`, `path=`, `view=` (view name), `format=` (json | csv | tsv | md | paths).
 
+## Charts
+
+- `chart:create` — Create a chart from a spec over a base's view or a note's table (never overwrites). Params: `path=` (required; new chart, e.g. Charts/Revenue.chart), `spec=` (required; JSON, or @<vault file>, or - for stdin: {"type":"bar|line|area|pie|scatter","source":"[[x.base#View]] or [[Note#^id]]","x":column,"y":[{"field":column,"aggregate"?:"count|sum|avg|min|max","label"?,"type"?:"bar|line|area|scatter","axis"?:"left|right"}],"group"?:column,"stack"?:bool,"columns"?:{column:"number|date|text|boolean"},"title"?,"xLabel"?,"yLabel"?,"legend"?:bool,"sort"?:"x|-x|field|-field","limit"?:n}). Flags: `check` (validate the chart and read its source, list every problem, write nothing).
+- `chart:update` — Change the keys of a chart. Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `spec=` (required; JSON, or @<vault file>, or - for stdin: the keys to change, as in chart:create's spec; null removes a key). Flags: `check` (validate the chart and read its source, list every problem, write nothing).
+- `chart:read` — Print a chart's spec (text), or with its path and source (json). Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (text | json).
+- `chart:data` — Print the table a chart draws: its source's columns and types, the rows after grouping and aggregation, and the warnings. Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (text | json), `limit=` (print at most this many rows). Flags: `raw` (the source's rows, before grouping and aggregation).
+- `chart:preview` — Render the chart to an image outside the vault and print its path (needs Writer running). Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (png or svg (default svg for export, png for preview)), `scale=` (PNG scale, 0.5 to 4 (default 1)).
+- `chart:export` — Write the chart as an SVG or PNG next to it (needs Writer running). Params: `path=` (required; the chart, e.g. Charts/Revenue.chart), `format=` (png or svg (default svg for export, png for preview)). Flags: `overwrite` (replace the image that is there).
+
 ## Dataview
 
 - `dql` — Run a Dataview query (TABLE, LIST, TASK, CALENDAR). Params: `query=` (the DQL text), `file=`, `path=`, `format=` (json | csv | tsv | md | paths).

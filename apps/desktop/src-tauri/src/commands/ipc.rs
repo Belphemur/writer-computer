@@ -590,6 +590,7 @@ mod control_registry_tests {
             }),
             command: &PROBE,
             routing: protocol::Routing::default(),
+            wanted: Default::default(),
         };
         let reply = rt()
             .block_on(PROBE.call_dyn(

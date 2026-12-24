@@ -10,6 +10,7 @@ use crate::bases::datetime;
 use serde_json::{Map, Number, Value};
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
+use yaml_rust2::{Yaml, YamlEmitter};
 
 /// Hard cap on materialised nodes; protects against alias bombs.
 const MAX_NODES: usize = 200_000;
@@ -179,10 +180,11 @@ impl MarkedEventReceiver for Builder {
     }
 }
 
-/// Parse the first YAML document of `text`. An empty document yields `None`.
+/// Parse the first YAML document of `text` (a byte order mark before it is no part of it). An empty
+/// document yields `None`.
 pub fn parse(text: &str) -> Result<Option<YNode>, String> {
     let mut builder = Builder::default();
-    let mut parser = Parser::new_from_str(text);
+    let mut parser = Parser::new_from_str(super::frontmatter::strip_bom(text));
     parser
         .load(&mut builder, false)
         .map_err(|e| format!("invalid YAML: {e}"))?;
@@ -208,6 +210,90 @@ pub fn parse_chat(text: &str) -> Result<Option<YNode>, String> {
         return Err(err);
     }
     Ok(builder.root)
+}
+
+/// The YAML text of a tree: the one emitter (a `.base` and a `.chart` file are written with it). A
+/// string that would read as something else is quoted, a float always reads back as one (`5.0`,
+/// `1e20`), and there is no `---`.
+pub fn emit(node: &YNode) -> String {
+    let mut out = String::new();
+    // writing to a String cannot fail
+    let _ = YamlEmitter::new(&mut out).dump(&yaml_of(node));
+    format!("{}\n", out.strip_prefix("---\n").unwrap_or(&out))
+}
+
+fn yaml_of(node: &YNode) -> Yaml {
+    match node {
+        YNode::Null => Yaml::Null,
+        YNode::Bool(b) => Yaml::Boolean(*b),
+        YNode::Int(i) => Yaml::Integer(*i),
+        // `{f}` would write a whole number
+        YNode::Float(f) => Yaml::Real(format!("{f:?}")),
+        YNode::Str { s, .. } | YNode::Date { raw: s, .. } | YNode::DateTime { raw: s, .. } => {
+            Yaml::String(s.clone())
+        }
+        YNode::Seq(items) => Yaml::Array(items.iter().map(yaml_of).collect()),
+        YNode::Map(pairs) => Yaml::Hash(
+            pairs
+                .iter()
+                .map(|(k, v)| (Yaml::String(k.clone()), yaml_of(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// What of `text` its tree does not hold, so a rewrite through [`emit`] drops it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unkept {
+    pub comments: bool,
+    /// A second document after the one [`parse`] reads.
+    pub documents: bool,
+}
+
+/// How many `#` of a file are tried as a comment ([`unkept`] parses the text once for each).
+const COMMENT_TRIES: usize = 64;
+
+/// What a rewrite of `text` drops. A `#` that may start a comment (first on its line or after a
+/// blank) starts one when the text reads the same without the rest of its line, so quoting and
+/// block scalars are told apart by the parser itself and not by a second reading of YAML.
+pub fn unkept(text: &str) -> Unkept {
+    let text = super::frontmatter::strip_bom(text);
+    let Ok(tree) = parse(text) else {
+        return Unkept::default();
+    };
+    let comment = |at: usize| {
+        let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
+        let without = format!("{}{}", &text[..at], &text[end..]);
+        parse(&without).is_ok_and(|t| t == tree)
+    };
+    let comments = text
+        .match_indices('#')
+        .map(|(at, _)| at)
+        .filter(|at| {
+            text[..*at]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+        })
+        .take(COMMENT_TRIES)
+        .any(comment);
+
+    #[derive(Default)]
+    struct Documents(usize);
+    impl MarkedEventReceiver for Documents {
+        fn on_event(&mut self, ev: Event, _mark: Marker) {
+            self.0 += usize::from(matches!(ev, Event::DocumentStart));
+        }
+    }
+    let mut documents = Documents::default();
+    // the first document reads, so an error is in what comes after it
+    let rest_fails = Parser::new_from_str(text)
+        .load(&mut documents, true)
+        .is_err();
+    Unkept {
+        comments,
+        documents: rest_fails || documents.0 > 1,
+    }
 }
 
 fn resolve_scalar(s: &str, style: TScalarStyle, tag: Option<&Tag>) -> YNode {
@@ -513,6 +599,47 @@ mod tests {
         assert_eq!(resolve_plain("-3"), YNode::Int(-3));
         assert!(matches!(resolve_plain(".inf"), YNode::Str { .. }));
         assert!(matches!(resolve_plain("1.2.3"), YNode::Str { .. }));
+    }
+
+    #[test]
+    fn what_is_emitted_reads_back_the_same() {
+        let text = "a: 5.0\nb: 1e20\nc: \"5\"\nd: \"true\"\ne:\n  - 1\n  - x: ~\n";
+        let tree = parse(text).unwrap().unwrap();
+        let out = emit(&tree);
+        assert_eq!(parse(&out).unwrap().unwrap().to_json(), tree.to_json());
+        assert!(out.starts_with("a: 5.0\nb: 1e20\nc: \"5\"\n"), "{out}");
+    }
+
+    #[test]
+    fn comments_and_later_documents_are_told_from_text() {
+        let got = |text: &str| {
+            let u = unkept(text);
+            (u.comments, u.documents)
+        };
+        for text in [
+            "a: \"[[N#^t]]\"\n",
+            "a: \"x # y\"\n",
+            "a: 'x # y'\n",
+            "a: |\n  # in a block\n",
+            "---\na: 1\n",
+        ] {
+            assert_eq!(got(text), (false, false), "{text:?}");
+        }
+        for text in [
+            "# c\na: 1\n",
+            "a: 1 # c",
+            "\u{feff}# c\r\na: 1\r\n",
+            "a: \"x # y\" # c\n",
+        ] {
+            assert_eq!(got(text), (true, false), "{text:?}");
+        }
+        assert_eq!(got("a: 1\n---\nb: 2\n"), (false, true));
+        assert_eq!(got("a: 1\n---\nb: [\n"), (false, true));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_no_part_of_the_first_key() {
+        assert_eq!(parse("\u{feff}a: 1\n"), parse("a: 1\n"));
     }
 
     #[test]

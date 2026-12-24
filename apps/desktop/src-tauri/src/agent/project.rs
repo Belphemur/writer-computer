@@ -744,45 +744,12 @@ fn list_within(
 // -------------------------------------------------------------------------------------------
 // Writing
 
-/// Write `content` to `abs` only if nothing is there (temp file + hard link: atomic, and the
-/// link fails when the destination exists). Returns whether the file was created.
+/// Write `content` to `abs`, inside the vault, only if nothing is there (`vault_ops::create_note`).
+/// Returns whether the file was created.
 fn create_new_file(root: &Path, abs: &Path, content: &str) -> Res<bool> {
-    use std::io::Write;
-    // a new note of the vault is stamped as a creation (`vault_ops::new_note_text`)
-    let content = &vault_ops::new_note_text(root, abs, content);
-    let dir = abs
-        .parent()
-        .ok_or_else(|| ProjectError::Invalid("no parent folder".into()))?;
-    let tmp = dir.join(format!(".~{}", uuid::Uuid::new_v4()));
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all().ok();
-    }
-    let linked = std::fs::hard_link(&tmp, abs);
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            // No hard links on this file system: fall back to an exclusive create.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(abs)
-            {
-                Ok(mut f) => {
-                    f.write_all(content.as_bytes())?;
-                    Ok(true)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e.into()),
-            }
-        }
-    }
+    let rel = crate::vault_events::rel_of(root, abs)
+        .ok_or_else(|| ProjectError::Invalid("the project is outside the vault".into()))?;
+    Ok(vault_ops::create_note(root, &rel, abs, content)?.is_some())
 }
 
 /// The `AGENTS.md` written when the user gave no instructions.
@@ -1178,19 +1145,6 @@ pub fn archive_destination(root: &Path, rel: &str, archive_folder: &str) -> Res<
     archive_plan(&c.rel, archive_folder)
 }
 
-/// `name`, else `name 2`, `name 3`, ... : the first that does not exist in `parent` (a dangling
-/// symlink counts as taken).
-fn free_name(parent: &Path, name: &str) -> String {
-    let taken = |n: &str| parent.join(n).symlink_metadata().is_ok();
-    if !taken(name) {
-        return name.to_string();
-    }
-    (2..)
-        .map(|i| format!("{name} {i}"))
-        .find(|n| !taken(n))
-        .expect("an unbounded range always yields a free name")
-}
-
 /// `Projects/X` -> (`Projects`, `X`); a top-level folder has the empty parent.
 fn split_folder(rel: &str) -> (String, String) {
     match rel.rsplit_once('/') {
@@ -1229,18 +1183,22 @@ fn move_project(
     let moved = std::fs::create_dir_all(&parent_abs)
         .map_err(ProjectError::from)
         .and_then(|()| {
-            let name = free_name(&parent_abs, name);
-            let to = parent_abs.join(&name);
-            crate::relocate::move_path_filtered(
-                root,
-                index,
-                crate::relocate::MoveScope::Strict,
-                &from.abs.to_string_lossy(),
-                &to.to_string_lossy(),
-                crate::relocate::LinkEdits::All(device),
-            )
-            .map(|_| name)
-            .map_err(ProjectError::from)
+            // the first of `name`, `name 2`, `name 3`… that nothing holds
+            vault_ops::first_free(name, vault_ops::Numbering::FromTwo, |name| {
+                let to = parent_abs.join(name);
+                if vault_ops::taken(&to) {
+                    return Ok(None);
+                }
+                crate::relocate::move_path_filtered(
+                    root,
+                    index,
+                    crate::relocate::MoveScope::Strict,
+                    &from.abs.to_string_lossy(),
+                    &to.to_string_lossy(),
+                    crate::relocate::LinkEdits::All(device),
+                )?;
+                Ok(Some(name.to_string()))
+            })
         });
     match moved {
         Ok(name) if dest_parent.is_empty() => Ok(name),

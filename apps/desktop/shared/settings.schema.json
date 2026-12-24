@@ -632,6 +632,15 @@
       "scope": "global"
     },
     {
+      "key": "features.charts.enabled",
+      "label": "Charts",
+      "description": "Turns the Charts feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": true,
+      "scope": "global"
+    },
+    {
       "key": "features.dataview.enabled",
       "label": "Dataview",
       "description": "Turns the Dataview feature on or off.",

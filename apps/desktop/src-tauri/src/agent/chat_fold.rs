@@ -1161,6 +1161,19 @@ pub fn mark_delivered(mut note: NoteState, message_id: &str) -> NoteState {
     note
 }
 
+/// The backend will never write the message (`HandOff.dropped`, `steer-undelivered`): marked.
+/// Returns whether anything changed.
+pub fn mark_undelivered(note: &mut NoteState, message_id: &str) -> bool {
+    let mut changed = false;
+    for m in note.messages.iter_mut().chain(note.steers.iter_mut()) {
+        if m.id == message_id && m.role == Role::User && !m.unsent {
+            m.unsent = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn unrecord_send(mut note: NoteState, message_id: &str) -> NoteState {
     note.messages.retain(|m| m.id != message_id);
     note.steers.retain(|m| m.id != message_id);
@@ -1578,6 +1591,14 @@ pub fn record_events(
                 }
                 continue;
             }
+            AgentEvent::SteerUndelivered { message_id } => {
+                // a message the backend accepted and then refused, or dropped with no command to
+                // answer
+                if mark_undelivered(&mut note, message_id) {
+                    finished = true;
+                }
+                continue;
+            }
             AgentEvent::SubagentStatus { tool_call_id, .. }
             | AgentEvent::SubagentModel { tool_call_id, .. } => {
                 if let Some((mi, ti)) = late_subagent_at(&note.messages, tool_call_id) {
@@ -1638,13 +1659,28 @@ pub fn apply_session_started(mut note: NoteState, info: &ChatSessionInfo) -> Not
 // ---------------------------------------------------------------------------------------------
 // Build and serialise (mirror of `buildNote` / `serializeChatNote` in `chat-note.ts`)
 
+/// What the saved note holds: its messages and the steers still waiting for their turn's end,
+/// which a Writer that quits mid-turn would otherwise lose (`savedMessages` in the TS twin).
+fn saved_messages(note: &NoteState) -> Vec<ChatNoteMessage> {
+    if note.steers.is_empty() {
+        note.messages.clone()
+    } else {
+        note.messages
+            .iter()
+            .chain(note.steers.iter())
+            .cloned()
+            .collect()
+    }
+}
+
 fn build_doc(
     chat: &BuildChat,
     note: &NoteState,
     now: i64,
     chosen_model: Option<Option<String>>,
 ) -> ChatNoteDoc {
-    let first_user = note.messages.iter().find(|m| m.role == Role::User);
+    let messages = saved_messages(note);
+    let first_user = messages.iter().find(|m| m.role == Role::User);
     let title_hint = title_from_message(
         first_user
             .map(|m| m.text.as_str())
@@ -1689,16 +1725,17 @@ fn build_doc(
         meta.model_default = Some(true);
     }
     meta.updated_at = now;
-    meta.turns = note
-        .messages
+    // history counts and previews what was said: a message the backend never took was not
+    let sent: Vec<&ChatNoteMessage> = messages
         .iter()
-        .filter(|m| m.role == Role::User)
-        .count() as u32;
-    meta.preview = first_user.map(|m| preview_of(&m.text));
+        .filter(|m| m.role == Role::User && !m.unsent)
+        .collect();
+    meta.turns = sent.len() as u32;
+    meta.preview = sent.first().map(|m| preview_of(&m.text));
     let session_changes = note.session_changes.as_ref().map(session_changes_files);
     ChatNoteDoc {
         meta,
-        messages: note.messages.clone(),
+        messages,
         trimmed: note.trimmed,
         session_changes,
         extra_frontmatter: note.extra_frontmatter.clone(),
@@ -1713,7 +1750,8 @@ pub fn build_note(
     chosen_model: Option<Option<String>>,
 ) -> BuiltNote {
     let doc = build_doc(chat, note, now, chosen_model);
-    let first_user = note.messages.iter().find(|m| m.role == Role::User);
+    let messages = saved_messages(note);
+    let first_user = messages.iter().find(|m| m.role == Role::User);
     let title_hint = title_from_message(
         first_user
             .map(|m| m.text.as_str())

@@ -57,6 +57,52 @@ pub(super) fn app_keeping(
     (app, dir)
 }
 
+/// The vault at `root` open in the window `main`, for a command that asks for its window's vault.
+pub(super) fn open_vault(
+    app: &tauri::App<MockRuntime>,
+    root: &Path,
+) -> std::sync::Arc<crate::state::WorkspaceState> {
+    let state = app.state::<crate::state::AppState>().get_or_create("main");
+    state.replace_workspace_root(root.canonicalize().unwrap());
+    state
+}
+
+/// "Convert to Base": the command `cmd` of `feature`, called with `args` in a vault that has the note
+/// `Notes/Plan.md`, makes `rel` as the window's own write, indexed and told to the window.
+pub(super) fn convert_makes_an_own_file(
+    feature: &'static dyn Feature,
+    cmd: &str,
+    args: serde_json::Value,
+    rel: &str,
+) {
+    use tauri::test::get_ipc_response;
+    let (app, _dir) = app_keeping(vec![feature]);
+    let (vault, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir(vault.path().join("Notes")).unwrap();
+    std::fs::write(vault.path().join("Notes/Plan.md"), "").unwrap();
+    let state = open_vault(&app, vault.path());
+    let index = crate::index::Index::open_for_cli(vault.path(), Some(data.path())).unwrap();
+    crate::commands::index::use_test_index(app.handle(), "main", index);
+    let told = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let sink = told.clone();
+    app.listen_any("fs:directory-changed", move |e| {
+        let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+        sink.lock().push(v["path"].as_str().unwrap().to_string());
+    });
+    let w = app.get_webview_window("main").unwrap();
+    get_ipc_response(&w, super::ipc_tests::request(cmd, args)).unwrap();
+    let made = vault.path().canonicalize().unwrap().join(rel);
+    assert!(made.is_file(), "{rel}");
+    assert!(crate::watcher::is_self_write(&state, &made));
+    assert_eq!(*told.lock(), [made.parent().unwrap().to_str().unwrap()]);
+    let (_, index) = crate::commands::index::window_index(app.handle(), w.as_ref()).unwrap();
+    let row = index.read(|c| {
+        let of = "SELECT count(*) FROM files WHERE path = ?1";
+        Ok(c.query_row(of, [rel], |r| r.get::<_, i64>(0))?)
+    });
+    assert_eq!(row.unwrap(), 1, "indexed");
+}
+
 /// Writes feature `id`'s switch the way the Settings page does, then runs the lifecycle's reaction.
 pub(super) fn write_switch(app: &AppHandle<MockRuntime>, id: &str, on: bool) {
     let key = format!("features.{id}.enabled");

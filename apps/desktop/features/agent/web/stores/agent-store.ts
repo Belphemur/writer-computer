@@ -26,6 +26,7 @@ import type {
   AgentBinaryInfo,
   AgentSettings,
   AgentEvent,
+  MessageId,
   AgentErrorKind,
   AgentPermissionMode,
   ChatId,
@@ -49,7 +50,11 @@ import {
   isRequestOpen,
   isComposerDisabled,
   markCancelling,
+  NOT_SENT,
   reduceEvents,
+  reopenStopped,
+  markTaken,
+  takeBackTurn,
   withCardWaits,
 } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
@@ -63,7 +68,11 @@ import {
   noteStateFromDoc,
   recordEvents,
   recordSend,
+  isUnsent,
+  adoptDelivery,
   markDelivered,
+  markUndelivered,
+  savedMessages,
   unrecordSend,
   recordSteer,
   type NoteState,
@@ -703,21 +712,51 @@ async function waitForModelChange(chatId: ChatId): Promise<void> {
     if (modelChanges.get(chatId) === pending) return;
   }
 }
-/** The messages of the sends the backend has not taken yet, by chat (a Cmd+Enter can start a second
- *  steer while the first still resolves its references): what Stop reads to tell a turn never
- *  taken. The note carries the same fact on the message itself (`unsent`, `recordSend`). */
-const unsent = new Map<ChatId, Set<string>>();
+/** A send whose answer is not in yet. */
+type Sending = {
+  chatId: ChatId;
+  /** The backend said it will never write it: final, whichever answer comes last. */
+  dropped: boolean;
+  /** Its send answered and the backend took it. */
+  taken: boolean;
+  /** A Stop pressed while it was in flight found nothing: repeated once it is known taken. */
+  stopMissed: boolean;
+};
+/** The sends in flight, by message id (a Cmd+Enter can start a second steer while the first still
+ *  resolves its references). What the note holds as `unsent` is the note's own fact. */
+const sending = new Map<MessageId, Sending>();
 
-function markUnsent(chatId: ChatId, messageId: string) {
-  const ids = unsent.get(chatId) ?? new Set<string>();
-  ids.add(messageId);
-  unsent.set(chatId, ids);
+/** A closed tab whose send or close has not answered: what its note still needs to be saved
+ *  with the answer. */
+type Closed = {
+  root: string | null;
+  chat: Chat;
+  note: NoteState;
+  model: string | null | undefined;
+  closing: boolean;
+};
+const closed = new Map<ChatId, Closed>();
+
+/** The chat's tab once it holds the chat: a tab still loading its note (`opening`) holds a
+ *  placeholder, so what the chat's note learns meanwhile goes to its `closed` entry. */
+function loadedChat(chatId: ChatId): Chat | undefined {
+  const chat = useAgentStore.getState().chats[chatId];
+  return chat?.opening ? undefined : chat;
 }
 
-function settleUnsent(chatId: ChatId, messageId: string) {
-  const ids = unsent.get(chatId);
-  if (!ids?.delete(messageId)) return;
-  if (ids.size === 0) unsent.delete(chatId);
+/** Drops a closed tab's note once nothing can change it any more and it is on disk. A tab being
+ *  reopened still needs it: its read takes it over (`loadOpeningChat`). */
+function forgetClosed(chatId: ChatId) {
+  const needed = () => useAgentStore.getState().chats[chatId]?.opening;
+  const entry = closed.get(chatId);
+  if (!entry || entry.closing || needed()) return;
+  if ([...sending.values()].some((s) => s.chatId === chatId)) return;
+  void persistence
+    .saver()
+    .flush(chatId)
+    .finally(() => {
+      if (closed.get(chatId) === entry && !needed()) closed.delete(chatId);
+    });
 }
 const OPEN_SOURCE = "agent-open";
 const shortId = (id: string) => id.slice(0, 8);
@@ -730,16 +769,10 @@ export const CHAT_OWNERSHIP_REFUSED = chatErrors.ownershipRefused;
 export const CHAT_OWNERSHIP_REFUSED_NOTICE =
   "This chat is read-only on this device: another device now owns it.";
 
-/** Stop found nothing to stop at the backend: "Stopping…" ends at once. A turn that got no event
- *  from the backend was never taken (the optimistic one of a send that was lost): it shows as not
- *  sent, so the user can send again. A turn that did get events stays as it is. */
-function settleStopWithNothing(
-  s: AgentState,
-  chatId: ChatId,
-  /** The send of the turn has not reached the backend (`unsent`): without it, a turn with no
-   *  block yet is a delivered one that has not answered, never "Not sent". */
-  sendPending = true,
-): Partial<AgentState> {
+/** Stop found nothing to stop at the backend: "Stopping…" ends at once. A turn with no event and
+ *  whose message the note holds as unsent was never taken: it shows as not sent, so the user can
+ *  send again. Any other stays as it is. */
+function settleStopWithNothing(s: AgentState, chatId: ChatId): Partial<AgentState> {
   const chat = s.chats[chatId];
   if (
     !chat ||
@@ -747,8 +780,15 @@ function settleStopWithNothing(
   )
     return s;
   const last = chat.turns[chat.turns.length - 1];
-  if (sendPending && last?.status === "running" && last.blocks.length === 0)
-    return withChat(s, chatId, failSend(chat, "Not sent", "unknown", Date.now()));
+  // a turn with no block yet whose message the backend has was not stopped: only one the note
+  // holds as unsent is "Not sent"
+  if (
+    last?.status === "running" &&
+    last.blocks.length === 0 &&
+    !!last.user &&
+    isUnsent(s.notes[chatId], last.user.messageId)
+  )
+    return withChat(s, chatId, failSend(chat, NOT_SENT, "unknown", Date.now()));
   return withChat(s, chatId, {
     ...chat,
     state: last?.status === "running" ? "running" : "idle",
@@ -911,6 +951,8 @@ export function configureChatPersistenceForTests(opts: {
   lastProject.root = null;
   persistence.instance = null;
   persistence.titleAttempts = new Set();
+  sending.clear();
+  closed.clear();
   persistence.history = opts.history ?? chatHistoryClient;
   persistence.delayMs = opts.delayMs ?? 500;
   persistence.reload = opts.reload ?? reloadChatNoteIfOpen;
@@ -1025,17 +1067,28 @@ function scheduleOpenChatsSave() {
 }
 
 function scheduleSave(chatId: ChatId) {
-  const chat = useAgentStore.getState().chats[chatId];
-  // a chat refused for another owner's ownership stays read-only: no saver slot for it
-  if (!chat || chat.ownershipRefused) return;
+  // a chat refused for another owner's ownership stays read-only: no saver slot for it (a
+  // closed tab's note still saves: the close-time answers write to its `closed` entry)
+  if (
+    useAgentStore.getState().chats[chatId]?.ownershipRefused ||
+    closed.get(chatId)?.chat.ownershipRefused
+  )
+    return;
   persistence.saver().schedule(chatId, () => {
-    const { chats, notes, chatModels } = useAgentStore.getState();
-    const chat = chats[chatId];
-    const note = notes[chatId];
+    const { notes, chatModels } = useAgentStore.getState();
+    let chat: Chat | undefined = loadedChat(chatId);
+    let note: NoteState | undefined = notes[chatId];
+    let model: string | null | undefined = chatModels[chatId]?.model;
+    if (!chat) {
+      // a closed tab, never written into another vault
+      const entry = closed.get(chatId);
+      if (entry && entry.root === useWorkspaceStore.getState().root)
+        ({ chat, note, model } = entry);
+    }
     if (!chat || !note) return null;
-    if (note.messages.length === 0) return null;
+    if (savedMessages(note).length === 0) return null;
     return {
-      ...buildNote(chat, note, Date.now(), chatModels[chatId]?.model),
+      ...buildNote(chat, note, Date.now(), model),
       owner: note.meta.owner ?? null,
       epoch: note.meta.ownerEpoch ?? null,
     };
@@ -1141,10 +1194,15 @@ export async function syncOpenChatFromDisk(absPath: string): Promise<boolean> {
   if (!quiet(chatId)) return false;
   const disk = noteStateFromDoc(parseChatNote(markdown));
   const note = useAgentStore.getState().notes[chatId];
-  if (!note || JSON.stringify(disk.messages) === JSON.stringify(note.messages)) return false;
+  if (!note || JSON.stringify(disk.messages) === JSON.stringify(savedMessages(note))) return false;
   useAgentStore.setState((s) =>
     s.notes[chatId]
-      ? { notes: { ...s.notes, [chatId]: { ...s.notes[chatId]!, messages: disk.messages } } }
+      ? {
+          notes: {
+            ...s.notes,
+            [chatId]: { ...s.notes[chatId]!, messages: disk.messages, steers: [] },
+          },
+        }
       : s,
   );
   // the pane holds that text now (no await since the check): tell Rust, the baseline of its next
@@ -1359,11 +1417,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
           resuming: { ...s.resuming, [chatId]: !live && resumeSessionId !== null },
         };
       });
+    const flight: Sending = { chatId, dropped: false, taken: false, stopMissed: false };
+    sending.set(messageId, flight);
     // the note has it at once, marked `unsent` until the backend takes it
-    if (!opts.queue) {
-      markUnsent(chatId, messageId);
-      scheduleSave(chatId);
-    }
+    if (!opts.queue) scheduleSave(chatId);
     // one line per await: a send that never reaches the backend is told from the log alone
     const began = performance.now();
     const epoch = stopEpoch.get(chatId) ?? 0;
@@ -1467,19 +1524,29 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const message = { chatId, messageId, text: sendText, context: refs };
       if (stopped()) return bail();
       lap("calling the backend");
-      if (opts.steer) await client.steer(message);
-      else if (opts.queue) await client.queue(message);
-      else await client.send(message);
+      const reply = opts.steer
+        ? await client.steer(message)
+        : opts.queue
+          ? await client.queue(message)
+          : await client.send(message);
+      dropped(chatId, reply.dropped);
+      if (flight.dropped) {
+        lap("backend dropped the message");
+        return;
+      }
       lap("backend took the message");
-      settleUnsent(chatId, messageId);
-      set((s) =>
-        s.notes[chatId]
-          ? { notes: { ...s.notes, [chatId]: markDelivered(s.notes[chatId]!, messageId) } }
-          : s,
-      );
-      scheduleSave(chatId);
+      flight.taken = true;
+      updateNote(chatId, (note) => markDelivered(note, messageId));
+      // a tab closed and reopened meanwhile read the message as not sent
+      set((s) => {
+        const chat = s.chats[chatId];
+        if (!chat || chat.opening) return s;
+        const taken = markTaken(chat, messageId);
+        return taken === chat ? s : withChat(s, chatId, taken);
+      });
       if (tabsBlock !== null && sendText.includes(tabsBlock))
         lastOpenTabsSent.set(chatId, tabsBlock);
+      repeatStop(messageId, flight);
     } catch (e) {
       const { kind, message } = classifyStartError(e);
       lap(`failed (${kind})`);
@@ -1504,9 +1571,86 @@ export const useAgentStore = create<AgentState>((set, get) => {
           : s,
       );
     } finally {
-      settleUnsent(chatId, messageId);
+      sending.delete(messageId);
       // a send that failed or was stopped keeps its message in the note, still marked `unsent`
       if (get().chats[chatId]) scheduleSave(chatId);
+      forgetClosed(chatId);
+    }
+  }
+
+  /** Changes a chat's note, its tab open or just closed, and saves it. */
+  function updateNote(chatId: ChatId, f: (note: NoteState) => NoteState) {
+    const open = loadedChat(chatId) && get().notes[chatId];
+    const entry = open ? undefined : closed.get(chatId);
+    if (open) set((s) => ({ notes: { ...s.notes, [chatId]: f(s.notes[chatId]!) } }));
+    else if (entry) entry.note = f(entry.note);
+    else return;
+    scheduleSave(chatId);
+  }
+
+  /** The backend will never write these messages (`HandOff.dropped`): the one thing that follows,
+   *  whichever command said so. An open chat hears it as the event a later drop would send. */
+  function dropped(chatId: ChatId, ids: readonly MessageId[]) {
+    if (ids.length === 0) return;
+    const chat = loadedChat(chatId);
+    if (chat) {
+      get().ingest(
+        chatId,
+        ids.map((messageId) => ({ type: "steer-undelivered", messageId }) as AgentEvent),
+        chat.lastSeq,
+      );
+      return;
+    }
+    for (const id of ids) {
+      const flight = sending.get(id);
+      if (flight) flight.dropped = true;
+      updateNote(chatId, (note) => markUndelivered(note, id));
+    }
+  }
+
+  /** A Stop found nothing while this message was on its way, and the backend then took it: stop
+   *  again, unless a later message is the chat's turn by now. */
+  function repeatStop(messageId: MessageId, flight: Sending) {
+    if (!flight.taken || !flight.stopMissed) return;
+    const { chatId } = flight;
+    const chat = get().chats[chatId];
+    if (!chat || chat.turns[chat.turns.length - 1]?.user?.messageId !== messageId) return;
+    flight.stopMissed = false;
+    set((s) => withChat(s, chatId, reopenStopped(s.chats[chatId]!)));
+    void cancelTurn(chatId);
+  }
+
+  /** Asks the backend to stop the chat's turn and settles what the pane shows with its answer. */
+  async function cancelTurn(chatId: ChatId): Promise<boolean | null> {
+    try {
+      const { client } = await ensureRuntime();
+      const reply = await client.cancel({ chatId });
+      logger.log(
+        "info",
+        "agent-send",
+        `stop ${shortId(chatId)}: backend found a turn: ${reply.stopped}, dropped ${reply.dropped.length}`,
+      );
+      dropped(chatId, reply.dropped);
+      if (!reply.stopped) set((s) => settleStopWithNothing(s, chatId));
+      return reply.stopped;
+    } catch (e) {
+      const { kind, message } = classifyStartError(e);
+      logger.log("info", "agent-send", `stop ${shortId(chatId)}: failed (${kind})`);
+      set((s) => {
+        if (!s.chats[chatId]) return s;
+        // a turn the backend never took is "Not sent", whatever the stop answered
+        // (a delivered one whose cancel failed keeps running, Stop and the error shown)
+        const settled = settleStopWithNothing(s, chatId);
+        const after = (settled.chats ?? s.chats)[chatId]!;
+        if (after.state === "error") return settled;
+        // the state the settle left (a turn with events is still running: Stop stays available)
+        return withChat(s, chatId, {
+          ...s.chats[chatId]!,
+          state: after.state === "cancelling" ? "idle" : after.state,
+          error: { kind: "unknown", message, retryable: true, at: Date.now() },
+        });
+      });
+      return null;
     }
   }
 
@@ -1802,16 +1946,38 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!chat) return;
       releaseBranchLoad(chatId);
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+      // the answers of a send in flight and of the close still have this note to write to
+      const note = get().notes[chatId];
+      // (a tab still loading holds a placeholder: the entry of the tab closed before it stands)
+      const kept = chat.opening ? closed.get(chatId) : undefined;
+      const entry: Closed | null =
+        kept ??
+        (note
+          ? {
+              root: useWorkspaceStore.getState().root,
+              chat,
+              note,
+              model: get().chatModels[chatId]?.model,
+              closing: false,
+            }
+          : null);
+      if (entry) closed.set(chatId, entry);
       // (a chat that sent a message has a backend session even when no event ever came back)
       // (a chat still loading has no turns, yet its send may have started a session)
-      if (hasChatStarted(chat) || chat.opening)
+      if (hasChatStarted(chat) || chat.opening) {
+        if (entry) entry.closing = true;
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
-          .catch(() => {});
+          .then((reply) => dropped(chatId, reply.dropped))
+          .catch(() => {})
+          .finally(() => {
+            if (entry) entry.closing = false;
+            forgetClosed(chatId);
+          });
+      }
       runtime?.pump.forget(chatId);
       useCardAnswers.getState().forgetChat(chatId);
       void persistence.saver().flush(chatId);
-      unsent.delete(chatId);
       set((s) => {
         const order = s.order.filter((id) => id !== chatId);
         const { [chatId]: _c, ...chats } = s.chats;
@@ -1844,6 +2010,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           activeChatId,
         };
       });
+      forgetClosed(chatId);
       if (get().order.length === 0) get().newChat();
     },
     selectChat: (chatId) => {
@@ -1857,6 +2024,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         view: "chat",
         focusComposerTick: s.focusComposerTick + 1,
       }));
+      forgetClosed(chatId);
       markOpen(chatId, "store");
     },
     cycleChat: (delta) => {
@@ -2030,36 +2198,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // an idle chat whose run goes on has no turn to mark as cancelling: the cancel alone stops
       // the run, and the session's count says when it is gone
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
-      // read now: the send this Stop voids ends by itself at its next await, long before the
-      // cancel answers, and a turn whose send already went out is not "Not sent"
-      const sendPending = unsent.has(chatId);
+      // the sends in flight now: one the backend turns out to have taken after finding nothing to
+      // stop is stopped again
+      const inFlight = [...sending].filter(([, flight]) => flight.chatId === chatId);
       if (isBusy(chat)) set((s) => withChat(s, chatId, markCancelling(s.chats[chatId]!)));
-      try {
-        const { client } = await ensureRuntime();
-        const stopped = await client.cancel({ chatId });
-        logger.log(
-          "info",
-          "agent-send",
-          `stop ${shortId(chatId)}: backend found a turn: ${stopped}`,
-        );
-        if (!stopped) set((s) => settleStopWithNothing(s, chatId));
-      } catch (e) {
-        const { kind, message } = classifyStartError(e);
-        logger.log("info", "agent-send", `stop ${shortId(chatId)}: failed (${kind})`);
-        set((s) => {
-          if (!s.chats[chatId]) return s;
-          // a turn the backend never took is "Not sent", whatever the stop answered
-          // (a delivered one whose cancel failed keeps running, Stop and the error shown)
-          const settled = settleStopWithNothing(s, chatId, sendPending);
-          const after = (settled.chats ?? s.chats)[chatId]!;
-          if (after.state === "error") return settled;
-          // the state the settle left (a turn with events is still running: Stop stays available)
-          return withChat(s, chatId, {
-            ...s.chats[chatId]!,
-            state: after.state === "cancelling" ? "idle" : after.state,
-            error: { kind: "unknown", message, retryable: true, at: Date.now() },
-          });
-        });
+      if ((await cancelTurn(chatId)) !== false) return;
+      for (const [messageId, flight] of inFlight) {
+        flight.stopMissed = true;
+        repeatStop(messageId, flight);
       }
     },
     decidePermission: async (requestId, decision, persist, message, rules) => {
@@ -2213,13 +2359,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!last?.user) return;
       set((s) => {
         const note = s.notes[chatId];
-        // a send the backend never took is in the note, marked: the new send replaces it
-        const again = note?.messages.some((m) => m.id === last.user!.messageId && m.unsent);
+        // a send the backend never took is in the note, marked: the new send replaces it, and
+        // its card in the pane
+        const id = last.user!.messageId;
+        const again = isUnsent(note, id);
+        const open = { ...s.chats[chatId]!, error: null, state: "idle" as const };
         return {
-          ...withChat(s, chatId, { ...s.chats[chatId]!, error: null, state: "idle" }),
-          ...(note && again
-            ? { notes: { ...s.notes, [chatId]: unrecordSend(note, last.user!.messageId) } }
-            : {}),
+          ...withChat(s, chatId, again ? takeBackTurn(open, id) : open),
+          ...(note && again ? { notes: { ...s.notes, [chatId]: unrecordSend(note, id) } } : {}),
         };
       });
       await deliver(chatId, last.user.text, last.user.context);
@@ -2326,7 +2473,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
             : s.chatModels,
         };
       });
-      // Side effects after set(): recover a lost CLI session, save, send the queued message.
+      // Side effects after set(): tell the send in flight, recover a lost CLI session, save, send
+      // the queued message.
+      for (const e of events) {
+        const flight = e.type === "steer-undelivered" ? sending.get(e.messageId) : undefined;
+        if (flight) flight.dropped = true;
+      }
       if (get().resuming[chatId]) {
         if (eventErrorTexts(events).some(isSessionMissing)) {
           void recoverMissingSession(chatId);
@@ -2659,6 +2811,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
   async function loadOpeningChat(chatId: ChatId, began: number): Promise<void> {
     const id = shortId(chatId);
     try {
+      // closed a moment ago: the note is read once the save that closing started has landed, or
+      // the chat would come back without its latest messages and save over them
+      await persistence.saver().flush(chatId);
       const { summary, markdown } = await traceIpc("load chat", persistence.history.load(chatId));
       logger.log(
         "info",
@@ -2666,7 +2821,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
         `open ${id}: note read, ${Math.round(performance.now() - began)}ms after the click`,
       );
       markOpen(chatId, "read");
-      const doc = parseChatNote(markdown);
+      let doc = parseChatNote(markdown);
+      // closed and reopened while a send or a close is in flight: what they answered is newer
+      // than the file (nothing is awaited from here to the `set`)
+      const entry = closed.get(chatId);
+      if (entry && entry.root === useWorkspaceStore.getState().root) {
+        doc = { ...doc, messages: adoptDelivery(noteStateFromDoc(doc), entry.note).messages };
+      }
       const chat = chatFromNote(doc, summary);
       markOpen(chatId, "parse", chat.turns.length);
       const savedChoice = savedModelChoice(doc.meta, chat.backendId);

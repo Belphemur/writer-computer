@@ -379,7 +379,8 @@ fn a_configuration_that_cannot_be_read_makes_no_commit_never_an_unsigned_one() {
         .with_env(w.env())
         .with_deadline(Instant::now());
     TEST_EXEC.with(|e| *e.borrow_mut() = Some(expired));
-    assert!(matches!(commit_user(&d), Err(Error::Signing { .. })));
+    // no signer is asked, and it is not the signer that failed
+    assert!(matches!(commit_user(&d), Err(Error::OutOfTime)));
     assert_eq!(d.head(), before, "no commit");
     assert_eq!(repo.changes().unwrap().len(), 1, "still pending");
     TEST_EXEC.with(|e| *e.borrow_mut() = None);
@@ -387,6 +388,103 @@ fn a_configuration_that_cannot_be_read_makes_no_commit_never_an_unsigned_one() {
     // unset is "off": the unsigned path
     d.git(&["config", "--unset", "commit.gpgsign"]);
     assert!(commit_user(&d).unwrap().is_some());
+}
+
+/// The save before an agent turn: what it reads after its cutoff may be the turn's own edits, so
+/// nothing is committed once the cutoff has passed, signed or not.
+#[test]
+fn nothing_is_committed_after_the_cutoff() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    let before = d.head();
+    d.write("Plan.md", "2\n");
+    let exec = Exec::new(Spawner::detached())
+        .with_env(w.env())
+        .with_deadline(Instant::now());
+    let commit = |exec: &Exec| {
+        commit_user_with(
+            &d.root,
+            "{{notes}}",
+            &super::sync::tests::ctx(),
+            &d.name,
+            Lfs::OFF,
+            ChatNotes::Hold,
+            Some(exec),
+        )
+    };
+    assert!(matches!(
+        commit(&exec.clone().as_cutoff()),
+        Err(Error::OutOfTime)
+    ));
+    assert_eq!(d.head(), before, "no commit");
+    // a deadline that is not a cutoff only bounds the children: an unsigned commit is made
+    assert!(commit(&exec).unwrap().is_some());
+}
+
+/// Reading the files spent nearly the whole budget: what is left is less than a signer is given to
+/// answer in, so none is started to be cut and blamed for it.
+#[test]
+fn a_nearly_spent_budget_starts_no_signer() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    let before = d.head();
+    let (program, log) = recording_signer(&w.home, true, true);
+    sign_with(&d, &program);
+    let exec = Exec::new(Spawner::detached())
+        .with_env(w.env())
+        .with_deadline(Instant::now() + Duration::from_millis(500));
+    TEST_EXEC.with(|e| *e.borrow_mut() = Some(exec));
+    d.write("Plan.md", "2\n");
+    let made = commit_user(&d);
+    TEST_EXEC.with(|e| *e.borrow_mut() = None);
+    assert!(matches!(made, Err(Error::OutOfTime)), "{made:?}");
+    assert!(!log.exists(), "the signer was started");
+    assert_eq!(d.head(), before, "no commit");
+}
+
+/// The user's files and the chat notes are two commits: the budget running out before the second
+/// does not turn the first into "nothing was committed".
+#[test]
+fn a_budget_spent_after_the_users_commit_still_reports_that_commit() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    let before = d.head();
+    let slow = w.home.join("sign-slow");
+    std::fs::write(
+        &slow,
+        "#!/bin/sh\nfor last; do :; done\nsleep 3.5\nprintf -- '-----BEGIN SSH SIGNATURE-----\\nZmFrZQ==\\n-----END SSH SIGNATURE-----\\n' > \"$last.sig\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sign_with(&d, &slow);
+    d.write("Plan.md", "2\n");
+    d.write(".chats/talk.md", "hello\n");
+    // enough for one signature, too little left to start the next
+    let exec = Exec::new(Spawner::detached())
+        .with_env(w.env())
+        .with_deadline(Instant::now() + Duration::from_secs(5));
+    TEST_EXEC.with(|e| *e.borrow_mut() = Some(exec));
+    let made = commit_user(&d);
+    TEST_EXEC.with(|e| *e.borrow_mut() = None);
+    let made = made.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_ne!(d.head(), before, "the user's commit");
+    assert_eq!(made, Some(d.head()));
+    let repo = Repo::open(&d.root).unwrap().unwrap();
+    let pending = repo.changes().unwrap();
+    assert_eq!(pending.len(), 1, "the chat note waits: {pending:?}");
 }
 
 #[test]

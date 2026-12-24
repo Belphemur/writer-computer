@@ -1,6 +1,6 @@
 ---
 writer-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c
-writer-chat-title: Plan the Q4 review
+writer-chat-title: Never sent.
 writer-chat-backend: claude
 writer-chat-session-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c
 writer-chat-project-path: Projects/Demo
@@ -15,3 +15,8 @@ writer-chat-usage:
   outputTokens: 0
   costUsd: 0
 ---
+
+## user · 2026-11-17 09:12
+<!-- writer:msg {"id":"m-bad","at":1794906727623,"steer":true,"unsent":true} -->
+
+Never sent.

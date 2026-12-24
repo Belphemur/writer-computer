@@ -39,6 +39,8 @@ pub struct ParsedNote {
     pub list_items: Vec<ListItem>,
     pub tasks: Vec<TaskItem>,
     pub headings: Vec<Heading>,
+    /// The tables a block id names (`md_table::named_tables`).
+    pub blocks: Vec<crate::md_table::NamedTable>,
     pub inline_fields: Vec<LocatedField>,
     pub words: u32,
     pub chars: u32,
@@ -49,7 +51,7 @@ pub struct ParsedNote {
 impl ParsedNote {
     /// What an agent chat note contributes to the index (ADR 2026-12-01): its links (the graph and
     /// backlinks), its text (the Chats search) and its size. Its properties, tags, tasks, list
-    /// items, headings and inline fields are dropped: a chat's `writer-chat-*` properties, the
+    /// items, headings, block ids and inline fields are dropped: a chat's `writer-chat-*` properties, the
     /// `#tags` of its context lines and the `## user` headers must not show up in the property, tag
     /// or task listings, Bases or the columns that rank a search. Only the values of
     /// `text_keys` (the chat's title and preview) stay searchable.
@@ -73,6 +75,7 @@ impl ParsedNote {
         self.list_items.clear();
         self.tasks.clear();
         self.headings.clear();
+        self.blocks.clear();
         self.inline_fields.clear();
         self.fts.headings.clear();
         self.fts.tags.clear();
@@ -151,6 +154,7 @@ pub fn parse_note(content: &str) -> ParsedNote {
     note.list_items = scan.list_items;
     note.tasks = scan.tasks;
     note.headings = scan.headings;
+    note.blocks = crate::md_table::named_tables(content);
     note.inline_fields = scan.inline_fields;
     note.words = scan.words;
     note.chars = scan.chars;

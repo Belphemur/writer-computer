@@ -1690,6 +1690,200 @@
       ],
       "flags": []
     },
+    "chart:create": {
+      "tool": "chart_create",
+      "kind": "edit",
+      "past": "Created chart",
+      "present": "Creating chart",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked chart",
+        "present": "Checking chart"
+      },
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "spec",
+          "show": "json"
+        }
+      ],
+      "flags": [
+        "check"
+      ]
+    },
+    "chart:update": {
+      "tool": "chart_update",
+      "kind": "edit",
+      "past": "Updated chart",
+      "present": "Updating chart",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked chart",
+        "present": "Checking chart"
+      },
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "spec",
+          "show": "json"
+        }
+      ],
+      "flags": [
+        "check"
+      ]
+    },
+    "chart:read": {
+      "tool": "chart_read",
+      "kind": "other",
+      "past": "Read chart",
+      "present": "Reading chart",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "chart:data": {
+      "tool": "chart_data",
+      "kind": "other",
+      "past": "Read chart data",
+      "present": "Reading chart data",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "format",
+          "show": "text"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "raw"
+      ]
+    },
+    "chart:preview": {
+      "tool": "chart_preview",
+      "kind": "edit",
+      "past": "Previewed chart",
+      "present": "Previewing chart",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "format",
+          "show": "text"
+        },
+        {
+          "name": "scale",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "chart:export": {
+      "tool": "chart_export",
+      "kind": "edit",
+      "past": "Exported chart",
+      "present": "Exporting chart",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".chart"
+          ]
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "overwrite"
+      ]
+    },
     "dql": {
       "tool": "dql",
       "kind": "search",

@@ -605,7 +605,17 @@ fn what_a_kind_reads_as_a_link_its_entry_rewrites() {
                 .unwrap()
                 .links
         };
-        assert_eq!(read(text), ["[[Old]]", "[[Old#H|a]]"], "{}", kind.id);
+        // the fixture links `Old` in one or both forms (`[[Old]]`, `[[Old#H|a]]`): a kind with a
+        // single link (a chart's `source`) has one
+        let found = read(text);
+        assert!(
+            !found.is_empty()
+                && found
+                    .iter()
+                    .all(|l| ["[[Old]]", "[[Old#H|a]]"].contains(&l.as_str())),
+            "{}: {found:?}",
+            kind.id
+        );
         let before = PathIndex::from_paths(["Old.md".to_string(), path.to_string()]);
         let after = PathIndex::from_paths(["New.md".to_string(), path.to_string()]);
         let moves = Moves::from([("Old.md".to_string(), "New.md".to_string())]);
@@ -618,11 +628,12 @@ fn what_a_kind_reads_as_a_link_its_entry_rewrites() {
             after: &after,
         })
         .unwrap();
-        assert_eq!(rw.changed, 2, "{}", kind.id);
-        assert_eq!(read(&rw.text), ["[[New]]", "[[New#H|a]]"], "{}", kind.id);
+        assert_eq!(rw.changed, found.len(), "{}", kind.id);
+        let renamed: Vec<String> = found.iter().map(|l| l.replace("[[Old", "[[New")).collect();
+        assert_eq!(read(&rw.text), renamed, "{}", kind.id);
         tested += 1;
     }
-    assert!(tested >= 1);
+    assert!(tested >= 2, "the drawing and the chart");
 }
 
 #[test]

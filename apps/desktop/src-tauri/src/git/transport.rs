@@ -41,6 +41,9 @@ pub const QUICK_TIMEOUT: Duration = Duration::from_secs(15);
 /// How much a probe's output may be: the configuration of a repository is a few KiB.
 pub const PROBE_CAP: u64 = 1 << 20;
 pub const LFS_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Less than this left of a budget is no time for a signer to answer in (a password manager's
+/// prompt): none is started, so none is cut and reported as a signing failure.
+const MIN_SIGN_BUDGET: Duration = Duration::from_secs(2);
 
 /// Where git and gh run: the scope's process starter and, for tests, directories searched first
 /// (a fake `gh` or `fj`, a missing `git`).
@@ -55,6 +58,8 @@ pub struct Exec {
     /// No call runs past this instant (the sync on window close has one budget for all its
     /// rounds).
     deadline: Option<Instant>,
+    /// The deadline is a cutoff for the commit itself ([`Exec::as_cutoff`]).
+    cutoff: bool,
     /// Where `git-lfs` is installed, looked up once (the login shell is not free). Its folder is
     /// on every child's `PATH`, so git's own hooks (`pre-push`) find the tool too.
     lfs_dir: std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>,
@@ -77,6 +82,7 @@ impl Exec {
             only_prefix: false,
             env: Vec::new(),
             deadline: None,
+            cutoff: false,
             lfs_dir: Default::default(),
             vouch_ports: None,
             vouch_allowed: true,
@@ -109,6 +115,30 @@ impl Exec {
     pub fn with_deadline(mut self, deadline: Instant) -> Exec {
         self.deadline = Some(deadline);
         self
+    }
+
+    /// Nothing may be committed once the deadline has passed: what a commit reads after it may
+    /// already hold someone else's edits (the save before an agent turn, whose message goes out
+    /// then).
+    pub fn as_cutoff(mut self) -> Exec {
+        self.cutoff = true;
+        self
+    }
+
+    /// The deadline has passed: no child of this runner would start.
+    pub fn spent(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// Not enough of the deadline is left to start a signer ([`MIN_SIGN_BUDGET`]).
+    pub fn too_short_to_sign(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| d.saturating_duration_since(Instant::now()) < MIN_SIGN_BUDGET)
+    }
+
+    /// [`Exec::spent`] on a runner whose deadline is a cutoff.
+    pub fn past_cutoff(&self) -> bool {
+        self.cutoff && self.spent()
     }
 
     /// Environment added to every child.

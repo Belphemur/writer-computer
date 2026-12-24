@@ -36,13 +36,13 @@ Terms are separated by spaces and ANDed. Matching is by whole word, case-insensi
 
 <!-- BEGIN GENERATED: filters (cargo test skill_doc) -->
 
-| Filter                                       | Matches                                                                                                                         |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `path:Projects/2025`, `folder:Projects/2025` | path contains the text; quote it if it has spaces, `path:"my dir"`                                                              |
-| `file:recipe`                                | file name contains the text                                                                                                     |
-| `tag:project`                                | notes with that tag; nested tags match their ancestors                                                                          |
-| `kind:pdf`                                   | that file kind; repeated uses are alternatives; an unknown kind is an error listing them: note, image, base, code, drawing, pdf |
-| `ext:py`                                     | that file extension, without the dot; repeated uses are alternatives                                                            |
+| Filter                                       | Matches                                                                                                                                |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `path:Projects/2025`, `folder:Projects/2025` | path contains the text; quote it if it has spaces, `path:"my dir"`                                                                     |
+| `file:recipe`                                | file name contains the text                                                                                                            |
+| `tag:project`                                | notes with that tag; nested tags match their ancestors                                                                                 |
+| `kind:pdf`                                   | that file kind; repeated uses are alternatives; an unknown kind is an error listing them: note, image, base, chart, code, drawing, pdf |
+| `ext:py`                                     | that file extension, without the dot; repeated uses are alternatives                                                                   |
 
 <!-- END GENERATED: filters -->
 

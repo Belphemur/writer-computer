@@ -145,7 +145,7 @@ pub const FREE_VARS: &str =
 /// plugin source starts the function body so its own "use strict" stays a
 /// directive. The trailing newline before "})" survives a final // comment.
 pub fn wrap_cjs(id: &str, src: &str) -> String {
-    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let src = crate::index::frontmatter::strip_bom(src);
     format!(
         ";(function(){{var d=window.{DEFINE_FN};if(typeof d!==\"function\")return;d({id:?},function(module,exports,require,{FREE_VARS}){{{src}\n}});}})();\n//# sourceURL={SCHEME}://localhost/{id}/main.js\n"
     )

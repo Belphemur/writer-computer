@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { loadFunctionRegistry } from "../lib/function-registry";
 import type { BaseFunctionInfo } from "../lib/types";
-import { errorMessage } from "./use-base-query";
+import { errorMessage } from "@/lib/error-message";
 
 const NONE: readonly BaseFunctionInfo[] = [];
 

@@ -523,6 +523,39 @@ fn a_binary_changed_on_both_sides_keeps_mine_beside_the_remote_version() {
     );
 }
 
+/// Both kinds of copy (bytes in memory, a large file streamed), with another program's file made
+/// under the first name right before the copy commits.
+#[test]
+fn a_conflict_copy_never_replaces_a_file_made_meanwhile() {
+    use crate::commands::fs::before_rename_hook;
+    type Create<'a> = &'a dyn Fn(&Confined) -> Result<bool, vault_ops::VaultOpError>;
+    need_git!();
+    let w = World::new();
+    let (a, _b) = pair(&w, &[("n.md", "n\n")]);
+    let root = a.root.canonicalize().unwrap();
+    a.write("pic.png", "mine");
+    let repo = Repo::open(&root).unwrap().unwrap();
+    let streamed = |at: &Confined| vault_ops::create_copy_in_place(&at.abs, &root.join("pic.png"));
+    let bytes =
+        |at: &Confined| vault_ops::create_bytes_mechanical(&root, &at.rel, &at.abs, b"mine");
+    for (device, create) in [("Large", &streamed as Create), ("Small", &bytes as Create)] {
+        let raced = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = raced.clone();
+        before_rename_hook(Some(Box::new(move |target| {
+            if seen.borrow().is_none() {
+                std::fs::write(target, "theirs").unwrap();
+                *seen.borrow_mut() = Some(target.to_path_buf());
+            }
+        })));
+        let copy = keep_copy(&repo, &root, "pic.png", device, create);
+        before_rename_hook(None);
+        let (copy, raced) = (copy.unwrap(), raced.take().unwrap());
+        assert!(copy.ends_with(" 2).png"), "{copy}");
+        assert_eq!(std::fs::read(raced).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(root.join(copy)).unwrap(), b"mine");
+    }
+}
+
 #[test]
 fn delete_against_edit_keeps_the_edit() {
     need_git!();

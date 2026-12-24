@@ -295,17 +295,15 @@ pub async fn agent_send<R: Runtime>(
     context: Vec<ContextRef>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<(), AppError> {
+) -> Result<HandOff, AppError> {
     root_of(&app, &webview)?;
     let label = webview.label().to_string();
-    // `message_id` is the UI's key for the optimistic card; the CLI has no use for it
-    let _ = message_id;
     let began = std::time::Instant::now();
     let short = id8(&chat_id);
     log::info!(target: "agent", "agent: send entered for chat {short} ({} context ref(s))", context.len());
     blocking(move || {
         let sent = sessions(&app)?
-            .send(&label, &chat_id, text, &context)
+            .send(&label, &chat_id, &message_id, text, &context)
             .map_err(AppError::from);
         log::info!(target: "agent", "agent: send for chat {short} returned in {}ms (ok {})", began.elapsed().as_millis(), sent.is_ok());
         sent
@@ -324,7 +322,7 @@ pub async fn agent_steer<R: Runtime>(
     context: Vec<ContextRef>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<(), AppError> {
+) -> Result<HandOff, AppError> {
     root_of(&app, &webview)?;
     let label = webview.label().to_string();
     blocking(move || {
@@ -346,7 +344,7 @@ pub async fn agent_queue<R: Runtime>(
     context: Vec<ContextRef>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<(), AppError> {
+) -> Result<HandOff, AppError> {
     root_of(&app, &webview)?;
     let label = webview.label().to_string();
     blocking(move || {
@@ -380,7 +378,7 @@ pub async fn agent_cancel<R: Runtime>(
     chat_id: ChatId,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<bool, AppError> {
+) -> Result<HandOff, AppError> {
     let label = webview.label().to_string();
     let short = id8(&chat_id);
     log::info!(target: "agent", "agent: stop entered for chat {short}");
@@ -388,7 +386,7 @@ pub async fn agent_cancel<R: Runtime>(
         let found = sessions(&app)?.cancel(&label, &chat_id).map_err(AppError::from);
         match &found {
             Ok(stopped) => {
-                log::info!(target: "agent", "agent: stop for chat {short} answered (a turn was found: {stopped})")
+                log::info!(target: "agent", "agent: stop for chat {short} answered (a turn was found: {}, {} message(s) dropped)", stopped.stopped, stopped.dropped.len())
             }
             Err(_) => log::info!(target: "agent", "agent: stop for chat {short} found no session"),
         }
@@ -725,7 +723,7 @@ pub async fn agent_close<R: Runtime>(
     chat_id: ChatId,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<(), AppError> {
+) -> Result<HandOff, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
         sessions(&app)?

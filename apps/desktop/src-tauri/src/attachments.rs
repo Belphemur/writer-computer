@@ -157,20 +157,6 @@ pub fn is_document_name(name: &str) -> bool {
         .is_some_and(|e| document_extensions().contains(&e.to_ascii_lowercase()))
 }
 
-/// `name`, `name 1`, `name 2`, ... : the `n`th candidate for a file name.
-fn numbered(stem: &str, ext: &str, n: u32) -> String {
-    let dot_ext = if ext.is_empty() {
-        String::new()
-    } else {
-        format!(".{ext}")
-    };
-    if n == 0 {
-        format!("{stem}{dot_ext}")
-    } else {
-        format!("{stem} {n}{dot_ext}")
-    }
-}
-
 /// What `files.attachment-folder` means once the Obsidian fallback is applied:
 /// the Writer setting when set, else the vault's `attachmentFolderPath`, else
 /// the default folder.
@@ -333,8 +319,13 @@ fn save_typed(
         ));
     }
 
-    for n in 0..10_000u32 {
-        let file_name = numbered(&stem, &ext, n);
+    let suffix = match ext.as_str() {
+        "" => String::new(),
+        ext => format!(".{ext}"),
+    };
+    // `pic.png`, `pic 1.png`, `pic 2.png`…
+    vault_ops::first_free(&stem, vault_ops::Numbering::FromOne, |name| {
+        let file_name = format!("{name}{suffix}");
         let target = dir.join(&file_name);
         let created = OpenOptions::new()
             .write(true)
@@ -342,7 +333,7 @@ fn save_typed(
             .open(&target);
         let mut out = match created {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let written = match &source {
@@ -362,15 +353,12 @@ fn save_typed(
             .and_then(|p| p.to_str())
             .map(|s| s.replace('\\', "/"))
             .unwrap_or(file_name.clone());
-        return Ok(Saved {
+        Ok(Some(Saved {
             abs_path: target,
             rel_path: rel,
             file_name,
-        });
-    }
-    Err(AttachmentError::Io(
-        "too many files with that name in the attachment folder".into(),
-    ))
+        }))
+    })
 }
 
 // ---- Downloading an image from a URL ---------------------------------------------------------

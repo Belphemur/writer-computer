@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@/lib/content-search", { spy: true });
 vi.mock("../web/ipc", () => ({
   baseList: vi.fn(),
   baseRead: vi.fn(),
@@ -15,7 +16,6 @@ vi.mock("../web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
@@ -23,6 +23,7 @@ vi.mock("../web/ipc", () => ({
 
 import { BaseView } from "../web/view";
 import * as ipc from "../web/ipc";
+import { onIndexChanged } from "@/lib/content-search";
 import { editTargetFor, isTaskRowColumn, READ_ONLY_REASONS } from "../web/lib/cells";
 import type { BaseQueryResult } from "../web/lib/types";
 import { serviceContributions } from "@/lib/features/services";
@@ -75,7 +76,7 @@ beforeEach(async () => {
     Object.defineProperty(HTMLElement.prototype, name, { configurable: true, get: () => 800 });
   vi.mocked(ipc.baseRead).mockResolvedValue({ text: "", document: baseDocument(), error: null });
   vi.mocked(ipc.baseQuery).mockImplementation(async () => taskRows());
-  vi.mocked(ipc.onIndexChanged).mockResolvedValue(() => {});
+  vi.mocked(onIndexChanged).mockResolvedValue(() => {});
   useWorkspaceStore.setState({ root: "/vault", workspaceEpoch: 1 });
   useEditorStore.setState({
     openFiles: new Map(),

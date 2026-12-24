@@ -2984,6 +2984,7 @@ pub(crate) mod tests {
                         chat: "chat-w".into(),
                         tool_call: None,
                     }),
+                    wanted: Default::default(),
                 }
             };
             let a = repeat_key(&call("{'a': 1}"), "chat-w", &h.vault);

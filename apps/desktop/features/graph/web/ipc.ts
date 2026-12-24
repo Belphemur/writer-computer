@@ -8,7 +8,6 @@
 // the web half reads them as plain optional fields. `tests/helpers/feature-ipc.ts` pins every call
 // to the bindings and the manifest. Tests mock this module, so nothing else reaches the backend.
 import { invoke } from "@tauri-apps/api/core";
-import { onIndexChanged as onCoreIndexChanged } from "@/lib/content-search";
 import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
@@ -62,8 +61,3 @@ export async function vaultPropertyNames(): Promise<string[]> {
   const props = await invoke<{ name: string }[]>("index_properties");
   return props.map((p) => p.name).sort((a, b) => a.localeCompare(b));
 }
-
-export type IndexChange = { full: boolean; paths: string[] };
-
-/** Subscribe to the vault index's change batches; resolves to the unsubscribe function. */
-export const onIndexChanged = onCoreIndexChanged;

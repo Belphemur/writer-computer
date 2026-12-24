@@ -298,7 +298,9 @@ fn concurrent_sends_to_an_idle_chat_announce_one_turn() {
                 let (sessions, barrier) = (&h.sessions, &barrier);
                 scope.spawn(move || {
                     barrier.wait();
-                    sessions.send("w", CHAT, text.into(), &[]).expect("send");
+                    sessions
+                        .send("w", CHAT, "m", text.into(), &[])
+                        .expect("send");
                 });
             }
         });
@@ -461,7 +463,7 @@ impl Harness {
 
     fn send(&self, chat: &str, text: &str) {
         self.sessions
-            .send("w", chat, text.into(), &[])
+            .send("w", chat, "m", text.into(), &[])
             .expect("send");
     }
 
@@ -583,17 +585,23 @@ fn an_attached_image_reaches_claude_as_a_native_image_block_before_the_text() {
     // a gone image or an unreadable type fails the send and writes nothing to claude
     assert!(h
         .sessions
-        .send("w", CHAT, "x".into(), &r("pics/gone.png"))
+        .send("w", CHAT, "m", "x".into(), &r("pics/gone.png"))
         .is_err());
     std::fs::write(h.root.join("pics/a.svg"), "<svg/>").unwrap();
     assert!(h
         .sessions
-        .send("w", CHAT, "x".into(), &r("pics/a.svg"))
+        .send("w", CHAT, "m", "x".into(), &r("pics/a.svg"))
         .is_err());
     assert!(h.lines("stdin.log").is_empty());
 
     h.sessions
-        .send("w", CHAT, "what is this? PICTEXT".into(), &r("pics/a.png"))
+        .send(
+            "w",
+            CHAT,
+            "m",
+            "what is this? PICTEXT".into(),
+            &r("pics/a.png"),
+        )
         .expect("send");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let line = h
@@ -2015,7 +2023,7 @@ fn close_ends_the_session_and_the_whole_process_group() {
         h.sessions.get("w", CHAT).is_err(),
         "removed from the registry"
     );
-    assert!(h.sessions.send("w", CHAT, "late".into(), &[]).is_err());
+    assert!(h.sessions.send("w", CHAT, "m", "late".into(), &[]).is_err());
 }
 
 #[test]
@@ -2365,7 +2373,7 @@ fn across_windows_the_process_cap_ends_an_idle_chat_anywhere_or_says_all_are_in_
     for (i, id) in ids[..8].iter().enumerate() {
         let label = if i % 2 == 0 { "w" } else { "w2" };
         h.sessions.start(h.params(id, label, None)).unwrap();
-        h.sessions.send(label, id, "x".into(), &[]).unwrap();
+        h.sessions.send(label, id, "m", "x".into(), &[]).unwrap();
         h.turn_finished(id);
     }
     assert_eq!(h.sessions.live_count("w") + h.sessions.live_count("w2"), 8);
@@ -2383,7 +2391,7 @@ fn across_windows_the_process_cap_ends_an_idle_chat_anywhere_or_says_all_are_in_
     for (i, id) in ids[..8].iter().enumerate() {
         let label = if i % 2 == 0 { "w" } else { "w2" };
         busy.sessions.start(busy.params(id, label, None)).unwrap();
-        busy.sessions.send(label, id, "x".into(), &[]).unwrap();
+        busy.sessions.send(label, id, "m", "x".into(), &[]).unwrap();
         busy.next(id, "permission", is_permission);
     }
     busy.sessions
@@ -2954,7 +2962,7 @@ fn chats_belong_to_their_window_and_context_paths_stay_in_the_vault() {
     h.start(CHAT);
     assert!(h
         .sessions
-        .send("other-window", CHAT, "x".into(), &[])
+        .send("other-window", CHAT, "m", "x".into(), &[])
         .is_err());
     assert!(h.sessions.cancel("other-window", CHAT).is_err());
     assert!(h
@@ -2964,7 +2972,10 @@ fn chats_belong_to_their_window_and_context_paths_stay_in_the_vault() {
     let outside = [ContextRef::Note {
         path: "../secrets.md".into(),
     }];
-    assert!(h.sessions.send("w", CHAT, "x".into(), &outside).is_err());
+    assert!(h
+        .sessions
+        .send("w", CHAT, "m", "x".into(), &outside)
+        .is_err());
     assert!(h.lines("stdin.log").is_empty());
     assert!(h.sessions.start(h.params("not-a-uuid", "w", None)).is_err());
     let mut p = h.params("22222222-2222-4222-8222-222222222222", "w", None);
@@ -4744,7 +4755,7 @@ fn an_mcp_switch_reaches_the_chats_of_every_window() {
     h.sessions.start(h.params(CHAT, "w", None)).unwrap();
     h.sessions.start(h.params(OTHER_CHAT, "w2", None)).unwrap();
     for (label, chat) in [("w", CHAT), ("w2", OTHER_CHAT)] {
-        h.sessions.send(label, chat, "x".into(), &[]).unwrap();
+        h.sessions.send(label, chat, "m", "x".into(), &[]).unwrap();
         h.next(chat, "turn-finished", |e| {
             matches!(e, AgentEvent::TurnFinished { .. })
         });
@@ -6901,9 +6912,12 @@ fn a_note_is_kept_when_the_message_fails_and_dropped_once_one_goes() {
     let outside = ContextRef::Note {
         path: "../../outside.md".into(),
     };
-    assert!(h.sessions.send("w", CHAT, "hi".into(), &[outside]).is_err());
+    assert!(h
+        .sessions
+        .send("w", CHAT, "m", "hi".into(), &[outside])
+        .is_err());
     assert_eq!(session.secret_note_count(), 1, "kept after a failed send");
-    h.sessions.send("w", CHAT, "hi".into(), &[]).unwrap();
+    h.sessions.send("w", CHAT, "m", "hi".into(), &[]).unwrap();
     h.turn_finished(CHAT);
     assert!(session.secret_note_count() == 0);
     assert!(h.log("stdin.log").contains("The user did not add `N_KEY`"));

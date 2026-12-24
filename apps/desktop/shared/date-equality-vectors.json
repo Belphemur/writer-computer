@@ -1,0 +1,73 @@
+{
+  "comment": "When two Bases dates are equal, read by src-tauri/src/bases/datetime.rs (DateValue::same_as, the engine's rule) and features/obsidian-host/tests/obsidian-host-bases-values.test.ts (the plugin shim's DateValue.equals). Each side is a stored date string. `wire` is the form a query sends each one in: the Rust test asserts the engine writes it, the TypeScript test builds the plugin's value from it. A time stored with no offset is printed with one and says `zoneless`. Two times with a written offset compare by instant; two dates alone, or a pair with a zone-less side, by the wall clock. `zone` is the local_time fixture the Rust side places the pair in: one where the pair's hour repeats or its offset is in force. The TypeScript side reads the wall clock as written and ignores it.",
+  "wire": {
+    "2026-10-25T02:30:00+02:00": { "value": "2026-10-25T02:30:00+02:00", "hasTime": true },
+    "2026-10-25T02:30:00+01:00": { "value": "2026-10-25T02:30:00+01:00", "hasTime": true },
+    "2026-10-25T01:30:00+01:00": { "value": "2026-10-25T02:30:00+02:00", "hasTime": true },
+    "2026-10-25T00:30:00+00:00": { "value": "2026-10-25T02:30:00+02:00", "hasTime": true },
+    "2026-11-01T01:30:00.500-04:00": { "value": "2026-11-01T01:30:00.500-04:00", "hasTime": true },
+    "2026-11-01T01:30:00.500-05:00": { "value": "2026-11-01T01:30:00.500-05:00", "hasTime": true },
+    "2026-10-25": { "value": "2026-10-25", "hasTime": false },
+    "2026-10-26": { "value": "2026-10-26", "hasTime": false },
+    "2026-10-26T00:00:00+01:00": { "value": "2026-10-26T00:00:00+01:00", "hasTime": true },
+    "2026-10-25T02:30:00": {
+      "value": "2026-10-25T02:30:00+02:00",
+      "hasTime": true,
+      "zoneless": true
+    },
+    "2026-10-25T02:31:00": {
+      "value": "2026-10-25T02:31:00+02:00",
+      "hasTime": true,
+      "zoneless": true
+    }
+  },
+  "vectors": [
+    {
+      "zone": "PARIS",
+      "a": "2026-10-25T02:30:00+02:00",
+      "b": "2026-10-25T02:30:00+01:00",
+      "equal": false
+    },
+    {
+      "zone": "PARIS",
+      "a": "2026-10-25T02:30:00+02:00",
+      "b": "2026-10-25T02:30:00+02:00",
+      "equal": true
+    },
+    {
+      "zone": "PARIS",
+      "a": "2026-10-25T02:30:00+02:00",
+      "b": "2026-10-25T01:30:00+01:00",
+      "equal": true
+    },
+    {
+      "zone": "PARIS",
+      "a": "2026-10-25T00:30:00+00:00",
+      "b": "2026-10-25T02:30:00+02:00",
+      "equal": true
+    },
+    {
+      "zone": "NEW_YORK",
+      "a": "2026-11-01T01:30:00.500-04:00",
+      "b": "2026-11-01T01:30:00.500-05:00",
+      "equal": false
+    },
+    { "zone": "PARIS", "a": "2026-10-25", "b": "2026-10-25", "equal": true },
+    { "zone": "PARIS", "a": "2026-10-25", "b": "2026-10-26", "equal": false },
+    { "zone": "PARIS", "a": "2026-10-25T02:30:00", "b": "2026-10-25T02:30:00", "equal": true },
+    { "zone": "PARIS", "a": "2026-10-25T02:30:00", "b": "2026-10-25T02:31:00", "equal": false },
+    {
+      "zone": "PARIS",
+      "a": "2026-10-25T02:30:00",
+      "b": "2026-10-25T02:30:00+01:00",
+      "equal": true
+    },
+    {
+      "zone": "PARIS",
+      "a": "2026-10-25T02:30:00",
+      "b": "2026-10-25T02:30:00+02:00",
+      "equal": true
+    },
+    { "zone": "PARIS", "a": "2026-10-26", "b": "2026-10-26T00:00:00+01:00", "equal": true }
+  ]
+}

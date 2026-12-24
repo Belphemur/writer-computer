@@ -149,15 +149,17 @@ describe("opening notes in the main editor", () => {
     ]);
   });
 
-  it("openLinkText passes the heading of a #subpath as an anchor (last segment, no blocks)", async () => {
+  it("openLinkText passes the heading of a #subpath (last segment) or the block id as an anchor", async () => {
     const ws = rig.app.workspace;
     await ws.openLinkText("b#Intro#Deep Dive", "", true, { active: false });
     await ws.openLinkText("b#^block-1", "", true);
+    await ws.openLinkText("b#^", "", true);
     expect(rig.opened).toMatchObject([
       { path: "b.md", newLeaf: true, activate: false, anchor: "deep-dive" },
+      { path: "b.md", newLeaf: true, anchor: "^block-1" },
       { path: "b.md", newLeaf: true },
     ]);
-    expect(rig.opened[1]).not.toHaveProperty("anchor");
+    expect(rig.opened[2]).not.toHaveProperty("anchor");
   });
 
   it("openLinkText to a missing note rejects explicitly", async () => {

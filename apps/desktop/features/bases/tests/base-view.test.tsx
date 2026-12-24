@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@/lib/content-search", { spy: true });
 vi.mock("../web/ipc", () => ({
   baseList: vi.fn(),
   baseRead: vi.fn(),
@@ -12,7 +13,6 @@ vi.mock("../web/ipc", () => ({
   noteProperties: vi.fn(),
   notePropertySet: vi.fn(),
   notePropertyRemove: vi.fn(),
-  onIndexChanged: vi.fn(),
   baseEval: vi.fn(),
   indexProperties: vi.fn(),
   baseWriteText: vi.fn(),
@@ -21,9 +21,10 @@ vi.mock("../web/ipc", () => ({
 import { BaseView } from "../web/view";
 import { REQUERY_DEBOUNCE_MS } from "../web/view/use-base-query";
 import * as ipc from "../web/ipc";
+import { onIndexChanged, type IndexChangedPayload } from "@/lib/content-search";
 import { rawToCell, type EditKind } from "../web/lib/cells";
 import { formatWallDate } from "@/lib/stored-date";
-import type { BaseQueryResult, IndexChangedEvent, NoteProperties } from "../web/lib/types";
+import type { BaseQueryResult, NoteProperties } from "../web/lib/types";
 import { open, optionNames, options, trigger } from "./helpers/view-switcher";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -46,7 +47,7 @@ const m = {
   noteProperties: vi.mocked(ipc.noteProperties),
   notePropertySet: vi.mocked(ipc.notePropertySet),
   notePropertyRemove: vi.mocked(ipc.notePropertyRemove),
-  onIndexChanged: vi.mocked(ipc.onIndexChanged),
+  onIndexChanged: vi.mocked(onIndexChanged),
 };
 
 // jsdom has no layout: give the scroll element a size so the virtualizer renders a window.
@@ -72,7 +73,7 @@ type Props = Record<string, Record<string, unknown>>;
 
 let props: Props;
 let frontmatterError: Record<string, string>;
-let indexHandler: ((e: IndexChangedEvent) => void) | null;
+let indexHandler: ((e: IndexChangedPayload) => void) | null;
 let unlisten: ReturnType<typeof vi.fn>;
 
 function freshProps(): Props {
@@ -197,7 +198,7 @@ async function editorKey(input: HTMLElement, k: string) {
   await flush();
 }
 
-async function fireIndex(event: Partial<IndexChangedEvent>) {
+async function fireIndex(event: Partial<IndexChangedPayload>) {
   await act(async () => {
     indexHandler!({ epoch: 1, root: "/vault", paths: [], full: false, ...event });
   });
