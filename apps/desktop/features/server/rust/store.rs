@@ -143,6 +143,7 @@ pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String>
 }
 
 fn remove_locked(data_dir: &Path, id: &str) -> Result<(), String> {
+    let id = id.trim();
     let mut file = read_file(data_dir)?;
     file.hosts.retain(|h| h.id != id);
     write_file(data_dir, &file)
@@ -161,6 +162,7 @@ pub fn update_host(
     update: impl FnOnce(&mut HostRecord),
 ) -> Result<Option<HostRecord>, String> {
     let _guard = store_guard();
+    let id = id.trim();
     let mut file = read_file(data_dir)?;
     let Some(host) = file.hosts.iter_mut().find(|h| h.id == id) else {
         return Ok(None);
@@ -249,6 +251,7 @@ pub fn remove_host_and_secret(
 }
 
 pub fn find(data_dir: &Path, id: &str) -> Result<Option<HostRecord>, String> {
+    let id = id.trim();
     Ok(load(data_dir)?.into_iter().find(|h| h.id == id))
 }
 
@@ -495,20 +498,38 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn remove_host_and_secret_keeps_the_secret_when_the_record_save_fails() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
         let rec = record("host-1");
-        save_host_and_secret(dir.path(), &secrets, rec, Some(("tok", "pin"))).unwrap();
-        // a read-only folder makes the atomic rewrite fail while the existing file still loads
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
+        // 12 records make the rewrite after removal exceed MAX_HOSTS, so the servers.json write
+        // fails while the existing file still loads (a 0555 folder does not fail: write_file
+        // re-applies 0700 to its own folder before writing).
+        let mut hosts = vec![rec];
+        for i in 2..=12 {
+            let mut other = record(&format!("host-{i}"));
+            other.host_id = format!("h{i}");
+            hosts.push(other);
+        }
+        let file = HostsFile {
+            hosts,
+            failed_container_logs: None,
+        };
+        std::fs::write(path(dir.path()), serde_json::to_vec(&file).unwrap()).unwrap();
         let result = remove_host_and_secret(dir.path(), &secrets, "host-1");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        if result.is_ok() {
-            // running as root bypasses directory permissions
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!(
+                "SKIP remove_host_and_secret_keeps_the_secret_when_the_record_save_fails: root bypasses directory permissions"
+            );
             return;
         }
-        assert_eq!(load(dir.path()).unwrap().len(), 1);
+        assert!(
+            result.is_err(),
+            "a failed servers.json write must report an error"
+        );
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 12);
+        assert!(loaded.iter().any(|h| h.id == "host-1"), "record intact");
         assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok");
     }
 

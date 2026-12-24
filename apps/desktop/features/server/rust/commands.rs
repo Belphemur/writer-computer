@@ -358,7 +358,7 @@ pub async fn server_host_update<R: Runtime>(
                 host.address = address.trim().to_string();
             }
             if let Some(version) = patch.version {
-                host.version = Some(version);
+                host.version = Some(version.trim().to_string());
             }
             if let Some(last_seen) = patch.last_seen {
                 host.last_seen = Some(last_seen);

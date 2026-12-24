@@ -2734,6 +2734,11 @@ fn credentials_put_validates_values_before_storing() {
         let err = put("opencode", "auth-export", &big).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgs);
         assert!(err.message.contains("2048"), "{}", err.message);
+        // N8: an over-2048 Claude token is invalid_args naming the limit too
+        let big_token = format!("sk-ant-{}", "a".repeat(2049 - "sk-ant-".len()));
+        let err = put("claude", "oauth-token", &big_token).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgs);
+        assert!(err.message.contains("2048"), "{}", err.message);
         let secrets = IpcHost::secrets(setup.host.as_ref()).unwrap();
         assert!(secrets
             .feature_get(commands::CREDENTIAL_OPENCODE_KEY)

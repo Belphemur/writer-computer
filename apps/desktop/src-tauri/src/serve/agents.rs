@@ -131,41 +131,45 @@ fn export_digest(export: &str) -> String {
     crate::control::sha256_hex(export.as_bytes())
 }
 
-/// Validate and normalise a forwarded credential value for its kind: a Claude OAuth token is
-/// returned trimmed (surrounding whitespace is not part of the token; whitespace inside or
-/// control characters are still refused) and an OpenCode auth export must be a JSON object of at
-/// most [`crate::plugin_secrets::MAX_SECRET_BYTES`] bytes (2048, the store's per-secret cap, on
-/// the host file store and the desktop keychain alike; rejected here with a clear message before
-/// any store write).
+/// Validate and normalise a forwarded credential value for its kind: values are trimmed, then
+/// limited to [`crate::plugin_secrets::MAX_SECRET_BYTES`] bytes (2048, the store's per-secret cap,
+/// on the host file store and the desktop keychain alike; rejected here with a clear message
+/// before any JSON parse or store write), then shape-checked: a Claude OAuth token is in the
+/// `sk-ant-…` form (no whitespace inside or control characters) and an OpenCode auth export is a
+/// JSON object.
 pub fn normalize_credential(kind: &str, value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let what = match kind {
+        "oauth-token" => "the Claude token",
+        "auth-export" => "the OpenCode auth export",
+        _ => return Err("unknown credential".into()),
+    };
+    let limit = crate::plugin_secrets::MAX_SECRET_BYTES;
+    if trimmed.len() > limit {
+        return Err(format!(
+            "{what} is {} bytes; the store holds at most {limit}",
+            trimmed.len()
+        ));
+    }
     match kind {
         "oauth-token" => {
-            let token = value.trim();
-            if !token.starts_with("sk-ant-")
-                || token.len() <= "sk-ant-".len()
-                || token.chars().any(|c| c.is_whitespace() || c.is_control())
+            if !trimmed.starts_with("sk-ant-")
+                || trimmed.len() <= "sk-ant-".len()
+                || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
             {
                 return Err("the Claude token is not in the sk-ant-… format".into());
             }
-            Ok(token.to_string())
+            Ok(trimmed.to_string())
         }
         "auth-export" => {
-            let trimmed = value.trim();
             let parsed: serde_json::Value = serde_json::from_str(trimmed)
                 .map_err(|_| "the OpenCode auth export is not valid JSON".to_string())?;
             if !parsed.is_object() {
                 return Err("the OpenCode auth export must be a JSON object".into());
             }
-            if trimmed.len() > crate::plugin_secrets::MAX_SECRET_BYTES {
-                return Err(format!(
-                    "the OpenCode auth export is {} bytes; the store holds at most {}",
-                    trimmed.len(),
-                    crate::plugin_secrets::MAX_SECRET_BYTES
-                ));
-            }
             Ok(trimmed.to_string())
         }
-        _ => Err("unknown credential".into()),
+        _ => unreachable!(),
     }
 }
 
@@ -979,6 +983,24 @@ echo "{v1}"
         let big = format!("{prefix}{}{suffix}", "a".repeat(pad + 1));
         assert_eq!(big.len(), 2049);
         let err = normalize_credential("auth-export", &big).unwrap_err();
+        assert!(err.contains("2049"), "{err}");
+        assert!(err.contains("2048"), "{err}");
+        // N8: the cap is enforced before JSON parsing, so an oversized malformed export names
+        // the limit instead of "not valid JSON"; the Claude token shares the cap
+        let malformed = "x".repeat(2049);
+        let err = normalize_credential("auth-export", &malformed).unwrap_err();
+        assert!(err.contains("2049"), "{err}");
+        assert!(err.contains("2048"), "{err}");
+        assert!(!err.contains("not valid JSON"), "{err}");
+        let token_at_cap = format!("sk-ant-{}", "a".repeat(2048 - "sk-ant-".len()));
+        assert_eq!(token_at_cap.len(), 2048);
+        assert_eq!(
+            normalize_credential("oauth-token", &token_at_cap).unwrap(),
+            token_at_cap
+        );
+        let token_over_cap = format!("sk-ant-{}", "a".repeat(2049 - "sk-ant-".len()));
+        assert_eq!(token_over_cap.len(), 2049);
+        let err = normalize_credential("oauth-token", &token_over_cap).unwrap_err();
         assert!(err.contains("2049"), "{err}");
         assert!(err.contains("2048"), "{err}");
         assert!(normalize_credential("auth-export", &"x".repeat(3000)).is_err());

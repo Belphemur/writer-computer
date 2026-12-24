@@ -102,7 +102,7 @@ fn hosts_list_and_remove_work_through_the_real_acl() {
     let updated = call(
         &app,
         "server_host_update",
-        json!({"id": "host-1", "patch": {"name": "Renamed", "version": "0.16.0"}}),
+        json!({"id": " host-1 ", "patch": {"name": "Renamed", "version": " 0.16.0 "}}),
     )
     .unwrap();
     assert_eq!(updated["name"], "Renamed");

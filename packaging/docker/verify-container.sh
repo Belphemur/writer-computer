@@ -112,6 +112,17 @@ assert_agent_reports() {
   ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
 }
 
+# The skills bundle holds no group/other-writable entry and only 0644 files / 0755 dirs.
+# Usage: assert_skills_modes <dir> [runner...] (`host_exec` as runner checks inside the container).
+assert_skills_modes() {
+  skills_dir="$1"
+  shift
+  skills_writable=$("$@" find "$skills_dir" -perm /022)
+  [ -z "$skills_writable" ] || fail "skills bundle entries are group/other-writable: $skills_writable"
+  skills_wrong_modes=$("$@" find "$skills_dir" -type f ! -perm 0644; "$@" find "$skills_dir" -type d ! -perm 0755)
+  [ -z "$skills_wrong_modes" ] || fail "skills bundle modes differ from 0644 files / 0755 dirs: $skills_wrong_modes"
+}
+
 if [ "${1:-}" = "--self-check" ]; then
   good_host='Name:	writer
 Uid:	1001	1001	1001	1001
@@ -167,6 +178,34 @@ $good_opencode"
   if is_uuid "$got"writer-server 2>/dev/null; then
     fail "self-check: a concatenated device-id passed the uuid check"
   fi
+  skills_tmp=$(mktemp -d)
+  trap 'rm -rf "$skills_tmp"' EXIT INT TERM
+  mkdir -p "$skills_tmp/sub"
+  printf 'skill\n' > "$skills_tmp/SKILL.md"
+  chmod 0755 "$skills_tmp" "$skills_tmp/sub"
+  chmod 0644 "$skills_tmp/SKILL.md"
+  assert_skills_modes "$skills_tmp"
+  chmod 0664 "$skills_tmp/SKILL.md"
+  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
+    fail "self-check: a group-writable skills file passed"
+  fi
+  chmod 0644 "$skills_tmp/SKILL.md"
+  chmod 0775 "$skills_tmp/sub"
+  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
+    fail "self-check: a group-writable skills dir passed"
+  fi
+  chmod 0755 "$skills_tmp/sub"
+  chmod 0600 "$skills_tmp/SKILL.md"
+  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
+    fail "self-check: a wrong-mode skills file passed"
+  fi
+  chmod 0644 "$skills_tmp/SKILL.md"
+  chmod 0750 "$skills_tmp/sub"
+  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
+    fail "self-check: a wrong-mode skills dir passed"
+  fi
+  chmod 0755 "$skills_tmp/sub"
+  assert_skills_modes "$skills_tmp"
   echo "OK: verify-container self-check"
   exit 0
 fi
@@ -267,10 +306,7 @@ until agent_exec sh -c 'find /data/agents/skills -name SKILL.md -readable | grep
   sleep 1
 done
 agent_exec sh -c 'test -x /data/agents/bin/writer' || fail "/data/agents/bin/writer is not executable by writer-agent"
-writable=$(host_exec sh -c 'find /data/agents/skills -perm /022')
-[ -z "$writable" ] || fail "skills bundle entries are group/other-writable: $writable"
-wrong_modes=$(host_exec sh -c 'find /data/agents/skills -type f ! -perm 0644; find /data/agents/skills -type d ! -perm 0755')
-[ -z "$wrong_modes" ] || fail "skills bundle modes differ from 0644 files / 0755 dirs: $wrong_modes"
+assert_skills_modes /data/agents/skills host_exec
 ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
 
 # 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/token for every spawn.
