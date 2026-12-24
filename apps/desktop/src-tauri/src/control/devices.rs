@@ -1,0 +1,241 @@
+//! Paired desktops (`SPECs/server-mode-spec.md` §4.1): `<data-dir>/control/devices.json` (0600,
+//! atomic, no symlink) holds `{ "devices": [ { "deviceId", "name", "tokenHash", "createdAt" } ] }`.
+//! Only the lowercase hex SHA-256 of each 32-byte device token is stored; the plaintext token is
+//! returned once in `PairIssued` and never written on the host.
+
+use super::identity::ensure_control_dir;
+use super::sha256_hex;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const DEVICES_FILE: &str = "devices.json";
+/// The most paired desktops one host accepts.
+pub const MAX_DEVICES: usize = 64;
+
+static DEVICES_LOCK: Mutex<()> = Mutex::new(());
+
+/// One paired desktop as stored on the host (token hash only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub name: String,
+    pub token_hash: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DevicesDoc {
+    #[serde(default)]
+    devices: Vec<DeviceRecord>,
+}
+
+pub fn devices_path(data_dir: &Path) -> PathBuf {
+    super::identity::control_dir(data_dir).join(DEVICES_FILE)
+}
+
+/// The lowercase hex SHA-256 of a device token (the canonical 64-char hex token string).
+pub fn token_hash(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}
+
+/// A fresh device token: 32 random bytes as 64 lowercase hex characters (two UUIDv4 values supply
+/// 32 bytes from the OS RNG; the six fixed UUID version/variant bits leave 250 random bits).
+pub fn new_token() -> String {
+    let mut out = String::with_capacity(64);
+    for _ in 0..2 {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+    }
+    out
+}
+
+fn load_doc(data_dir: &Path) -> Result<DevicesDoc, String> {
+    let path = devices_path(data_dir);
+    match crate::plugins::plain_file_present(&path) {
+        Ok(false) => return Ok(DevicesDoc::default()),
+        Ok(true) => {}
+        Err(_) => return Err("the paired devices file is not a plain file".into()),
+    }
+    let raw =
+        std::fs::read(&path).map_err(|_| "the paired devices file is unreadable".to_string())?;
+    serde_json::from_slice(&raw).map_err(|_| "the paired devices file is unreadable".to_string())
+}
+
+fn store_doc(data_dir: &Path, doc: &DevicesDoc) -> Result<(), String> {
+    let dir = ensure_control_dir(data_dir)?;
+    let path = devices_path(data_dir);
+    crate::plugins::plain_file_present(&path)
+        .map_err(|_| "the paired devices file is not a plain file".to_string())?;
+    let bytes = serde_json::to_vec(doc).map_err(|_| "the paired devices could not be encoded")?;
+    crate::plugins::write_atomic_private(&dir, DEVICES_FILE, &bytes, 0o600)
+}
+
+/// Every paired device, in stored order. A missing file is an empty list; a malformed file or
+/// symlink is an error (never silently reset).
+pub fn list(data_dir: &Path) -> Result<Vec<DeviceRecord>, String> {
+    let _guard = DEVICES_LOCK.lock();
+    Ok(load_doc(data_dir)?.devices)
+}
+
+/// Authenticate a device token: the record whose stored hash matches (constant-time compare), or
+/// `None`. Every stored hash is compared so a hit does not short-circuit visibly.
+pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>, String> {
+    let computed = token_hash(token);
+    let _guard = DEVICES_LOCK.lock();
+    let doc = load_doc(data_dir)?;
+    let mut matched: Option<DeviceRecord> = None;
+    for record in &doc.devices {
+        if crate::ipc::protocol::token_matches(&record.token_hash, &computed) {
+            matched = Some(record.clone());
+        }
+    }
+    Ok(matched)
+}
+
+/// Store a newly paired desktop (or replace the record of an already-paired device id with its
+/// fresh token and name). Capped at [`MAX_DEVICES`]; refuses to grow past the cap.
+pub fn add(
+    data_dir: &Path,
+    device_id: &str,
+    name: &str,
+    token: &str,
+    created_at: u64,
+) -> Result<(), String> {
+    let _guard = DEVICES_LOCK.lock();
+    let mut doc = load_doc(data_dir)?;
+    let record = DeviceRecord {
+        device_id: device_id.to_string(),
+        name: name.to_string(),
+        token_hash: token_hash(token),
+        created_at,
+    };
+    if let Some(existing) = doc
+        .devices
+        .iter_mut()
+        .find(|r| r.device_id == record.device_id)
+    {
+        *existing = record;
+    } else {
+        if doc.devices.len() >= MAX_DEVICES {
+            return Err("too many paired devices".into());
+        }
+        doc.devices.push(record);
+    }
+    store_doc(data_dir, &doc)
+}
+
+/// Remove the paired device `device_id`; `true` when it was there. Idempotent: revoking an
+/// already-revoked device writes nothing and returns `false`.
+pub fn revoke(data_dir: &Path, device_id: &str) -> Result<bool, String> {
+    let _guard = DEVICES_LOCK.lock();
+    let mut doc = load_doc(data_dir)?;
+    let before = doc.devices.len();
+    doc.devices.retain(|r| r.device_id != device_id);
+    if doc.devices.len() == before {
+        return Ok(false);
+    }
+    store_doc(data_dir, &doc)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_32_bytes_hex_and_only_hashes_are_stored() {
+        let token = new_token();
+        assert_eq!(token.len(), 64);
+        assert!(token
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        assert_ne!(token, new_token());
+        let dir = tempfile::tempdir().unwrap();
+        add(dir.path(), "d1", "Desk", &token, 100).unwrap();
+        let raw = std::fs::read(devices_path(dir.path())).unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(!text.contains(&token), "the token is never stored");
+        assert!(text.contains(&token_hash(&token)));
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let rec = &doc["devices"][0];
+        assert_eq!(rec["deviceId"], "d1");
+        assert_eq!(rec["name"], "Desk");
+        assert_eq!(rec["createdAt"], 100);
+        assert_eq!(rec["tokenHash"], token_hash(&token));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(devices_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(
+            authenticate(dir.path(), &token).unwrap().unwrap().device_id,
+            "d1"
+        );
+        assert!(authenticate(dir.path(), "wrong").unwrap().is_none());
+        assert!(authenticate(dir.path(), &token_hash(&token))
+            .unwrap()
+            .is_none());
+        // re-pairing the same device id replaces its record (fresh token only)
+        let token2 = new_token();
+        add(dir.path(), "d1", "Desk 2", &token2, 200).unwrap();
+        assert_eq!(list(dir.path()).unwrap().len(), 1);
+        assert!(authenticate(dir.path(), &token).unwrap().is_none());
+        assert_eq!(
+            authenticate(dir.path(), &token2).unwrap().unwrap().name,
+            "Desk 2"
+        );
+        assert!(revoke(dir.path(), "d1").unwrap());
+        assert!(!revoke(dir.path(), "d1").unwrap());
+        assert!(list(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_and_symlinked_files_fail_closed_and_the_cap_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control");
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(devices_path(dir.path()), b"{bad").unwrap();
+        assert!(list(dir.path()).is_err());
+        assert!(authenticate(dir.path(), "x").is_err());
+        assert!(add(dir.path(), "d", "n", "tok", 1).is_err());
+        assert_eq!(std::fs::read(devices_path(dir.path())).unwrap(), b"{bad");
+        std::fs::remove_file(devices_path(dir.path())).unwrap();
+        for i in 0..MAX_DEVICES {
+            add(
+                dir.path(),
+                &format!("d{i}"),
+                "n",
+                &format!("tok{i}"),
+                i as u64,
+            )
+            .unwrap();
+        }
+        let err = add(dir.path(), "overflow", "n", "tok", 0).unwrap_err();
+        assert!(err.contains("too many"));
+        assert_eq!(list(dir.path()).unwrap().len(), MAX_DEVICES);
+        // replacing an existing device at the cap is still allowed
+        add(dir.path(), "d0", "n", "fresh", 0).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = dir.path().join("outside.json");
+            std::fs::write(&outside, b"{}").unwrap();
+            std::fs::remove_file(devices_path(dir.path())).unwrap();
+            symlink(&outside, devices_path(dir.path())).unwrap();
+            assert!(list(dir.path()).is_err());
+            assert!(add(dir.path(), "x", "n", "t", 1).is_err());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"{}");
+        }
+    }
+}

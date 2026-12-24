@@ -6,9 +6,13 @@
 //! `server` feature and the host's `serve` wiring are the only callers; nothing here names a
 //! Tauri type, a feature id or the local CLI registry.
 
+pub mod client;
+pub mod commands;
+pub mod devices;
 pub mod identity;
 pub mod pairing;
 pub mod protocol;
+pub mod server;
 pub mod tls;
 
 /// The longest control frame payload (`u32` little-endian length prefix excluded): 4 MiB, checked

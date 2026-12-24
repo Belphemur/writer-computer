@@ -155,14 +155,27 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
     }
     assert!(fx.home_entries().is_empty());
 
-    // `writer serve pair` is an explicit stub until the control channel lands.
+    // `writer serve pair` prints `<hostId> <fingerprint> <code>` and stores only the code hash.
     let pair = fx.run(&["serve", "pair", "--data-dir", &data_str]);
-    assert!(!pair.status.success());
-    assert!(
-        String::from_utf8_lossy(&pair.stderr).contains("control channel"),
-        "{}",
-        String::from_utf8_lossy(&pair.stderr)
-    );
+    assert!(pair.status.success(), "{pair:?}");
+    let pair_line = String::from_utf8_lossy(&pair.stdout).trim().to_string();
+    let fields: Vec<&str> = pair_line.split(' ').collect();
+    assert_eq!(fields.len(), 3, "{pair_line}");
+    assert_eq!(fields[0].len(), 32, "{pair_line}");
+    assert_eq!(fields[1].len(), 64, "{pair_line}");
+    assert_eq!(fields[2].len(), 17, "{pair_line}");
+    let pairing_code = fields[2].to_string();
+    let pairing_path = fx.data.join("control").join("pairing.json");
+    assert!(pairing_path.is_file());
+    let pairing_mode = std::fs::metadata(&pairing_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(pairing_mode, 0o600, "pairing.json is 0600");
+    let pairing_doc: Value =
+        serde_json::from_slice(&std::fs::read(&pairing_path).unwrap()).unwrap();
+    assert_eq!(pairing_doc.as_object().unwrap().len(), 2, "{pairing_doc}");
     assert!(fx.home_entries().is_empty());
 
     let mut child = fx
@@ -247,6 +260,11 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
         "the host log never carries the vault path"
     );
     assert!(
+        !logs.contains(&pairing_code),
+        "the serving log never carries the pairing code"
+    );
+    assert!(logs.contains("\"target\":\"control\""), "{logs}");
+    assert!(
         fx.home_entries().is_empty(),
         "nothing under HOME: {:?}",
         fx.home_entries()
@@ -304,7 +322,15 @@ fn writer_serve_resets_the_startup_counter_so_restarts_never_hit_safe_mode() {
     let startup_path = fx.data.join("features").join("startup.json");
     for round in 0..3 {
         let mut child = fx
-            .command(&["serve", "--vault", &vault_str, "--data-dir", &data_str])
+            .command(&[
+                "serve",
+                "--vault",
+                &vault_str,
+                "--data-dir",
+                &data_str,
+                "--listen",
+                "127.0.0.1:0",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -341,7 +367,15 @@ fn writer_serve_redacts_vault_paths_in_debug_logs() {
         .to_string_lossy()
         .into_owned();
     let mut child = fx
-        .command(&["serve", "--vault", &vault_str, "--data-dir", &data_str])
+        .command(&[
+            "serve",
+            "--vault",
+            &vault_str,
+            "--data-dir",
+            &data_str,
+            "--listen",
+            "127.0.0.1:0",
+        ])
         .env("WRITER_LOG", "debug")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -522,7 +556,15 @@ fn writer_serve_second_signal_exits_immediately() {
         let data_str = fx.data.to_string_lossy().into_owned();
         let vault_str = fx.vault.to_string_lossy().into_owned();
         let mut child = fx
-            .command(&["serve", "--vault", &vault_str, "--data-dir", &data_str])
+            .command(&[
+                "serve",
+                "--vault",
+                &vault_str,
+                "--data-dir",
+                &data_str,
+                "--listen",
+                "127.0.0.1:0",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

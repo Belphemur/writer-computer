@@ -11,7 +11,8 @@
 //! (ownership/epoch or state conflict); [`ErrorCode`] itself is not extended (its strings are
 //! pinned by the socket's vectors).
 
-use super::{MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION};
+use super::PROTOCOL_VERSION;
+use crate::control::MAX_CONTROL_FRAME_BYTES;
 use crate::ipc::protocol::{self as ipc_protocol, ErrorCode, IpcError, FRAME_HEADER_BYTES};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

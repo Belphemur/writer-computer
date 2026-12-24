@@ -457,6 +457,7 @@ fn serve_cli_parses_flags_subcommands_and_honest_help() {
     assert!(parse(&os(&["health", "--data-dir", ""]), cwd).is_err());
     assert!(crate::serve::cli::USAGE.contains("--vault"));
     assert!(crate::serve::cli::USAGE.contains("control channel"));
+    assert!(!crate::serve::cli::USAGE.contains("Not available yet"));
 }
 
 /// The headless host applies the core file-visibility policy through the one lifecycle: the
@@ -558,4 +559,93 @@ fn host_settings_drive_the_code_files_policy() {
         );
         assert!(policy.show_pdfs);
     });
+}
+
+#[test]
+fn serve_pair_prints_identity_pin_and_a_single_use_code_and_replaces_old_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("host-data");
+    // pair before the first serve generates the identity idempotently
+    let line = crate::serve::cli::pair_line(&data).unwrap();
+    let fields: Vec<&str> = line.split(' ').collect();
+    assert_eq!(fields.len(), 3, "{line}");
+    let (host_id, pin, code) = (fields[0], fields[1], fields[2]);
+    assert_eq!(host_id.len(), 32);
+    assert!(host_id
+        .chars()
+        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+    assert_eq!(pin.len(), 64);
+    assert!(pin
+        .chars()
+        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+    assert_eq!(code.len(), 17, "{code}");
+    assert_eq!(&code[8..9], "-");
+    assert!(code
+        .chars()
+        .filter(|c| *c != '-')
+        .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)));
+    let identity = crate::control::identity::load(&data).unwrap();
+    assert_eq!(identity.host_id, host_id);
+    assert_eq!(identity.pin, pin);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let pairing_mode = std::fs::metadata(crate::control::pairing::pairing_path(&data))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(pairing_mode, 0o600);
+    }
+    let raw: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(crate::control::pairing::pairing_path(&data)).unwrap(),
+    )
+    .unwrap();
+    let obj = raw.as_object().unwrap();
+    assert_eq!(obj.len(), 2, "pairing.json holds only hash + expiry: {raw}");
+    assert_eq!(
+        obj["hash"].as_str().unwrap(),
+        crate::control::pairing::hash_code(code).unwrap()
+    );
+    assert!(obj["expiresAt"].as_u64().is_some());
+
+    // running pair again replaces the code: the first one is invalidated
+    let second = crate::serve::cli::pair_line(&data).unwrap();
+    let fields2: Vec<&str> = second.split(' ').collect();
+    assert_eq!(fields2.len(), 3);
+    assert_eq!(fields2[0], host_id);
+    assert_eq!(fields2[1], pin, "the identity is never rotated");
+    assert_ne!(fields2[2], code);
+    let now = crate::features::recovery::now_ms();
+    assert!(crate::control::pairing::verify_and_consume(&data, code, now).is_err());
+    assert!(crate::control::pairing::verify_and_consume(&data, fields2[2], now).is_ok());
+}
+
+#[test]
+fn serve_pair_fails_without_writing_when_the_data_dir_is_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-directory");
+    std::fs::write(&file, b"keep").unwrap();
+    assert!(crate::serve::cli::pair_line(&file).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    assert!(!file.join("control").exists());
+}
+
+#[test]
+fn serve_health_probe_maps_wildcards_and_fails_on_a_closed_port() {
+    use crate::serve::health::{probe_addr, probe_listener};
+    let wildcard_v4: std::net::SocketAddr = "0.0.0.0:8443".parse().unwrap();
+    let probe = probe_addr(&wildcard_v4.to_string()).unwrap();
+    assert_eq!(probe.ip().to_string(), "127.0.0.1");
+    let wildcard_v6: std::net::SocketAddr = "[::]:8443".parse().unwrap();
+    let probe = probe_addr(&wildcard_v6.to_string()).unwrap();
+    assert_eq!(probe.ip().to_string(), "::1");
+    assert!(probe_addr("not-an-address").is_err());
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    assert!(probe_listener(&addr).is_ok());
+    drop(listener);
+    assert!(probe_listener(&addr).is_err());
 }

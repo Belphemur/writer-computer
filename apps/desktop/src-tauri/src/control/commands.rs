@@ -1,0 +1,498 @@
+//! The control channel's small command table (`SPECs/server-mode-spec.md` §4.3): typed `Rpc`
+//! commands adapted by `ipc::registry::Adapted<T>` over the one `Call`/`Ctx` context, never the
+//! local IPC/CLI registry.
+//!
+//! Phase 1 rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list`,
+//! `devices.revoke` (the secret rows live in the host secret store phase). Anything else is
+//! refused as `unknown_command`; later phases add rows to [`table`] without touching the server.
+
+use super::devices;
+use super::identity;
+use crate::ipc::host::{BoxFuture, Host as IpcHost};
+use crate::ipc::protocol::{ErrorCode, IpcError};
+use crate::ipc::registry::{
+    Adapted, Call, CommandDescriptor, Endpoint, Origin, Rpc, Vault, VaultRule,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The default deadline of a control call (SPECs/server-mode-spec.md §4.2).
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+const DEFAULT_DESCRIPTOR: CommandDescriptor = CommandDescriptor {
+    vault: VaultRule::Optional,
+    timeout: DEFAULT_CALL_TIMEOUT,
+    feature: None,
+    tools: &[],
+};
+
+/// The headless host as the control commands see it: the `ipc::Host` port (server, tools, vault,
+/// data dir, secrets) plus the vault root the control server puts in every call's `Ctx`. It is
+/// itself the `Arc<dyn ipc::Host>` handed to `Ctx::for_control`, so the port stays the one seam.
+#[derive(Clone)]
+pub struct ControlHost {
+    inner: Arc<dyn IpcHost>,
+    data_dir: PathBuf,
+    vault: PathBuf,
+}
+
+impl ControlHost {
+    pub fn new(inner: Arc<dyn IpcHost>, data_dir: PathBuf, vault: PathBuf) -> Self {
+        Self {
+            inner,
+            data_dir,
+            vault,
+        }
+    }
+
+    pub fn data_dir_path(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn vault_root(&self) -> &Path {
+        &self.vault
+    }
+
+    fn as_ipc(self: &Arc<Self>) -> Arc<dyn IpcHost> {
+        Arc::clone(self) as Arc<dyn IpcHost>
+    }
+}
+
+impl std::fmt::Debug for ControlHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlHost")
+            .field("data_dir", &"<data>")
+            .field("vault", &"<vault>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IpcHost for ControlHost {
+    fn app_version(&self) -> String {
+        self.inner.app_version()
+    }
+
+    fn open_vaults(&self) -> Vec<PathBuf> {
+        vec![self.vault.clone()]
+    }
+
+    fn feature_live(&self, id: &str) -> bool {
+        self.inner.feature_live(id)
+    }
+
+    fn command_panicked(&self, feature: Option<&'static str>) {
+        self.inner.command_panicked(feature);
+    }
+
+    fn open_vault_window<'a>(
+        &'a self,
+        root: &'a Path,
+        focus: bool,
+    ) -> BoxFuture<'a, Result<(), IpcError>> {
+        self.inner.open_vault_window(root, focus)
+    }
+
+    fn ask_window<'a>(
+        &'a self,
+        root: &'a Path,
+        topic: &'a str,
+        payload: serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, IpcError>> {
+        self.inner.ask_window(root, topic, payload)
+    }
+
+    fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
+        self.inner.secrets()
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        Some(self.data_dir.clone())
+    }
+
+    fn python_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
+        self.inner.python_engine()
+    }
+
+    fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
+        self.inner.python_spawner()
+    }
+
+    fn points(&self) -> Option<crate::features::points::Points> {
+        self.inner.points()
+    }
+
+    fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+        self.inner.chat(chat_id)
+    }
+
+    fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+        self.inner.chat_for_session(session)
+    }
+}
+
+fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
+    call.host
+        .data_dir()
+        .ok_or_else(|| IpcError::new(ErrorCode::Internal, "the host has no data directory"))
+}
+
+fn call_device_id(call: &Call) -> String {
+    match &call.origin {
+        Origin::Control { device_id } => device_id.clone(),
+        _ => String::new(),
+    }
+}
+
+fn call_vault_root(call: &Call) -> Result<PathBuf, IpcError> {
+    call.vault()
+        .map(|v: &Vault| v.root.clone())
+        .map_err(|_| IpcError::new(ErrorCode::InvalidArgs, "this command needs a vault"))
+}
+
+fn vault_name(root: &Path) -> String {
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault")
+        .to_string()
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, IpcError> + Send + 'static,
+) -> Result<T, IpcError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| IpcError::new(ErrorCode::Internal, "the command did not finish"))?
+}
+
+/// No arguments: refuses any field.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoArgs {}
+
+/// An empty reply: `{}`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EmptyReply {}
+
+/// The command table, one place every control command is listed.
+static TABLE: [&'static dyn Endpoint; 5] = [
+    &HOST_INFO,
+    &VAULT_INFO,
+    &LOGS_TAIL,
+    &DEVICES_LIST,
+    &DEVICES_REVOKE,
+];
+
+pub fn table() -> &'static [&'static dyn Endpoint] {
+    &TABLE
+}
+
+pub fn find(name: &str) -> Option<&'static dyn Endpoint> {
+    table().iter().copied().find(|e| e.name() == name)
+}
+
+// ----- host.info -----
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostInfoReply {
+    pub version: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub device_id: String,
+    /// The vault's base name only (never the full path).
+    pub vault: String,
+    /// The enabled host features (ids of live features with `host: true`).
+    pub features: Vec<String>,
+    /// Agent install/credential status; empty until the agents phase.
+    pub agents: Vec<AgentStatus>,
+    pub gateway: GatewayStatus,
+    pub paired_devices: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatus {
+    pub backend: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayStatus {
+    pub state: String,
+}
+
+pub struct HostInfoCmd;
+
+impl Rpc for HostInfoCmd {
+    type Args = NoArgs;
+    type Reply = HostInfoReply;
+
+    fn name(&self) -> &'static str {
+        "host.info"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let version = ctx.host.app_version();
+            let mut features = Vec::new();
+            for feature in crate::features::registry() {
+                if let Ok(manifest) = feature.manifest() {
+                    if manifest.host && ctx.host.feature_live(&manifest.id) {
+                        features.push(manifest.id);
+                    }
+                }
+            }
+            blocking(move || {
+                let identity = identity::load(&data_dir).map_err(|e| {
+                    IpcError::new(
+                        ErrorCode::Internal,
+                        format!("the control identity is unavailable ({e})"),
+                    )
+                })?;
+                let device_id = crate::device::existing_id(&data_dir).ok_or_else(|| {
+                    IpcError::new(ErrorCode::Internal, "the host identity is missing")
+                })?;
+                let paired = devices::list(&data_dir).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the paired devices could not be read")
+                })?;
+                Ok(HostInfoReply {
+                    version,
+                    host_id: identity.host_id,
+                    host_name: identity.name,
+                    device_id,
+                    vault: vault_name(&root),
+                    features,
+                    agents: Vec::new(),
+                    gateway: GatewayStatus {
+                        state: "off".to_string(),
+                    },
+                    paired_devices: paired.len(),
+                })
+            })
+            .await
+        })
+    }
+}
+
+static HOST_INFO: Adapted<HostInfoCmd> = Adapted::new(HostInfoCmd, DEFAULT_DESCRIPTOR);
+
+// ----- vault.info -----
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultInfoReply {
+    pub name: String,
+    pub branch: Option<String>,
+    pub remote_configured: bool,
+    pub dirty: bool,
+}
+
+pub struct VaultInfoCmd;
+
+impl Rpc for VaultInfoCmd {
+    type Args = NoArgs;
+    type Reply = VaultInfoReply;
+
+    fn name(&self) -> &'static str {
+        "vault.info"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let root = call_vault_root(&ctx)?;
+            let name = vault_name(&root);
+            blocking(move || {
+                let status = crate::git::status(
+                    &root,
+                    &crate::git::IdentityCache::default(),
+                    false,
+                    crate::git::Lfs::OFF,
+                )
+                .map_err(|_| {
+                    IpcError::new(
+                        ErrorCode::Internal,
+                        "the vault's git status could not be read",
+                    )
+                })?;
+                if !status.has_repo {
+                    return Ok(VaultInfoReply {
+                        name,
+                        branch: None,
+                        remote_configured: false,
+                        dirty: false,
+                    });
+                }
+                Ok(VaultInfoReply {
+                    name,
+                    branch: status.remote.branch,
+                    remote_configured: status.remote.url.is_some(),
+                    dirty: !status.changes.is_empty(),
+                })
+            })
+            .await
+        })
+    }
+}
+
+static VAULT_INFO: Adapted<VaultInfoCmd> = Adapted::new(VaultInfoCmd, DEFAULT_DESCRIPTOR);
+
+// ----- logs.tail -----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LogsTailArgs {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+pub struct LogsTailCmd;
+
+impl Rpc for LogsTailCmd {
+    type Args = LogsTailArgs;
+    type Reply = Vec<crate::logging::tail::LogLine>;
+
+    fn name(&self) -> &'static str {
+        "logs.tail"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: LogsTailArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            if !crate::logging::tail::watchable(&args.target) {
+                return Err(IpcError::invalid_args("unknown log target"));
+            }
+            let data_dir = call_data_dir(&ctx)?;
+            let target = args.target;
+            let limit = args
+                .limit
+                .unwrap_or(200)
+                .min(crate::logging::tail::TAIL_MAX_LINES);
+            blocking(move || {
+                Ok(crate::logging::tail::tail(
+                    &data_dir.join("logs"),
+                    &target,
+                    limit,
+                ))
+            })
+            .await
+        })
+    }
+}
+
+static LOGS_TAIL: Adapted<LogsTailCmd> = Adapted::new(LogsTailCmd, DEFAULT_DESCRIPTOR);
+
+// ----- devices.list / devices.revoke -----
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    pub device_id: String,
+    pub name: String,
+    pub created_at: u64,
+    pub this_device: bool,
+}
+
+pub struct DevicesListCmd;
+
+impl Rpc for DevicesListCmd {
+    type Args = NoArgs;
+    type Reply = Vec<DeviceView>;
+
+    fn name(&self) -> &'static str {
+        "devices.list"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let this_device = call_device_id(&ctx);
+            blocking(move || {
+                let records = devices::list(&data_dir).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the paired devices could not be read")
+                })?;
+                Ok(records
+                    .into_iter()
+                    .map(|r| DeviceView {
+                        this_device: r.device_id == this_device,
+                        device_id: r.device_id,
+                        name: r.name,
+                        created_at: r.created_at,
+                    })
+                    .collect())
+            })
+            .await
+        })
+    }
+}
+
+static DEVICES_LIST: Adapted<DevicesListCmd> = Adapted::new(DevicesListCmd, DEFAULT_DESCRIPTOR);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DevicesRevokeArgs {
+    pub device_id: String,
+}
+
+pub struct DevicesRevokeCmd;
+
+impl Rpc for DevicesRevokeCmd {
+    type Args = DevicesRevokeArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "devices.revoke"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: DevicesRevokeArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let device_id = args.device_id;
+            blocking(move || {
+                let removed = devices::revoke(&data_dir, &device_id).map_err(|_| {
+                    IpcError::new(
+                        ErrorCode::Internal,
+                        "the paired devices could not be written",
+                    )
+                })?;
+                if !removed {
+                    return Err(IpcError::new(ErrorCode::NotFound, "unknown device"));
+                }
+                Ok(EmptyReply {})
+            })
+            .await
+        })
+    }
+}
+
+static DEVICES_REVOKE: Adapted<DevicesRevokeCmd> =
+    Adapted::new(DevicesRevokeCmd, DEFAULT_DESCRIPTOR);
+
+/// Build the context of one control call exactly as `SPECs/server-mode-spec.md` §4.2 prescribes:
+/// `Ctx::for_control` with the vault open and this command's own endpoint, and the origin set by
+/// the authenticated session. Kept here so the server and the contract tests share one path.
+pub fn control_ctx(
+    host: &Arc<ControlHost>,
+    vault_root: PathBuf,
+    command: &'static dyn Endpoint,
+) -> crate::ipc::Ctx {
+    crate::ipc::Ctx::for_control(
+        host.as_ipc(),
+        Some(Vault {
+            root: vault_root,
+            open: true,
+        }),
+        command,
+    )
+}

@@ -4,6 +4,10 @@
 //! implicit session label is [`SERVE_LABEL`].
 
 use crate::config::Settings;
+use crate::control::commands::ControlHost;
+use crate::control::identity as control_identity;
+use crate::control::pairing as control_pairing;
+use crate::control::server::{ControlServer, ServerLimits};
 use crate::features::{Features, HostKind};
 use crate::serve::health::{self, HealthReporter};
 use crate::serve::{ServeHost, SERVE_LABEL};
@@ -11,6 +15,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,16 +36,16 @@ Run Writer as a headless host serving one vault.
 
 Subcommands:
   health            Exit 0 when the health record exists, the vault is open, the host
-                    process is alive and its last tick is fresh (at most 15 s old).
-                    (The listener liveness probe lands with the control channel.)
-  pair              Print the host id, certificate fingerprint and a one-time pairing code.
-                    Not available yet: pairing lands with the control channel.
+                    process is alive, its last tick is fresh (at most 15 s old) and the
+                    control channel's listener accepts a TCP connection.
+  pair              Print the host id, certificate fingerprint and a one-time pairing code
+                    (`<hostId> <fingerprint> <XXXXXXXX-XXXXXXXX>`).
 
 Options:
   --vault <path>      The vault folder to serve (canonical; must be an existing directory).
   --data-dir <dir>    The host's Writer app data directory (settings, logs, index, identity).
-  --listen <addr:port>  The control listener address (default 127.0.0.1:8443; the container
-                      image passes 0.0.0.0:8443). The listener lands with the control channel.
+  --listen <addr:port>  The control channel listener address (default 127.0.0.1:8443; the
+                      container image passes 0.0.0.0:8443).
   -h, --help          Print this help and exit.
 ";
 
@@ -198,14 +203,50 @@ pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
                 ExitCode::from(EXIT_FAIL)
             }
         },
-        Mode::Pair { .. } => {
-            eprintln!(
-                "writer serve pair: pairing lands with the control channel; not available in this build"
-            );
-            ExitCode::from(EXIT_FAIL)
-        }
+        Mode::Pair { data_dir } => match pair_line(&data_dir) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::from(EXIT_SUCCESS)
+            }
+            Err(why) => {
+                eprintln!("writer serve pair: {why}");
+                ExitCode::from(EXIT_FAIL)
+            }
+        },
         Mode::Serve(options) => serve(options),
     }
+}
+
+/// `writer serve pair --data-dir <dir>`: ensure the data dir, load or generate the host's control
+/// identity (idempotent, so `pair` before the first `serve` prints the fingerprint that `serve`
+/// will then load), issue a one-time pairing code and return the single stdout line
+/// `<hostId> <fingerprint> <XXXXXXXX-XXXXXXXX>`. Nothing is logged and nothing is printed by the
+/// caller unless this returns `Ok`.
+pub(crate) fn pair_line(data_dir: &Path) -> Result<String, String> {
+    match std::fs::symlink_metadata(data_dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err("the data directory is not a plain directory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(data_dir)
+                .map_err(|e| format!("the data directory could not be created ({})", e.kind()))?;
+        }
+        Err(e) => return Err(format!("the data directory is unreadable ({})", e.kind())),
+    }
+    let canonical = data_dir
+        .canonicalize()
+        .map_err(|e| format!("the data directory is unreadable ({})", e.kind()))?;
+    crate::plugins::make_private_dir(&canonical).map_err(|e| {
+        format!(
+            "the data directory could not be restricted to its owner ({})",
+            e.kind()
+        )
+    })?;
+    let identity = control_identity::load_or_create(&canonical)?;
+    let issued = control_pairing::issue(&canonical, crate::features::recovery::now_ms())?;
+    Ok(format!(
+        "{} {} {}",
+        identity.host_id, identity.pin, issued.code
+    ))
 }
 
 /// Resolve `path` as the OS would without creating anything: every existing prefix is
@@ -339,6 +380,19 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     host.set_features(Arc::clone(&features));
     host.with_settings(|settings| crate::features::install_roots(&host, &features, settings));
 
+    // The control identity (self-signed TLS pair + hostId) exists from first start; a partial or
+    // corrupt pair is an error, never a silent rotation.
+    let control_identity = match control_identity::load_or_create(&options.data_dir) {
+        Ok(identity) => identity,
+        Err(why) => {
+            log::error!(target: "serve", "the control identity could not be prepared: {why}");
+            eprintln!("writer serve: the control identity could not be prepared: {why}");
+            let until = Instant::now() + crate::close::CLOSE_TOTAL;
+            crate::features::lifecycle::exit_until(&host, until);
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
+
     if crate::workspace::open_host(&host, SERVE_LABEL, vault).is_err() {
         log::error!(target: "serve", "the vault could not be opened");
         eprintln!("writer serve: the vault could not be opened");
@@ -350,10 +404,86 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     // desktop's first finished page load does.
     crate::features::mark_ready_host(&host);
 
+    // The control listener starts after the features and the workspace, before health reports it.
+    let control_host = Arc::new(ControlHost::new(
+        Arc::new(host.clone()),
+        options.data_dir.clone(),
+        vault.clone(),
+    ));
+    let server = match ControlServer::bind(
+        options.listen,
+        control_host,
+        ServerLimits::default(),
+        &control_identity,
+    ) {
+        Ok(server) => server,
+        Err(why) => {
+            log::error!(target: "serve", "{why}");
+            eprintln!("writer serve: {why}");
+            let until = Instant::now() + crate::close::CLOSE_TOTAL;
+            crate::workspace::close_host(
+                &host,
+                SERVE_LABEL,
+                vault,
+                crate::close::Limit::until(until),
+            );
+            crate::features::lifecycle::exit_until(&host, until);
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
+    let listen_addr = server.local_addr();
+    let stop_control = Arc::new(AtomicBool::new(false));
+    let control_stop = Arc::clone(&stop_control);
+    let control_thread = match std::thread::Builder::new()
+        .name("control".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!(
+                        target: "control",
+                        "the control runtime did not start ({})",
+                        e.kind()
+                    );
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let wait = async move {
+                    while !control_stop.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                };
+                if let Err(why) = server.run(wait).await {
+                    log::error!(target: "control", "{why}");
+                }
+            });
+            rt.shutdown_background();
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            log::error!(target: "serve", "the control thread did not start ({})", e.kind());
+            eprintln!("writer serve: the control listener could not start");
+            let until = Instant::now() + crate::close::CLOSE_TOTAL;
+            crate::workspace::close_host(
+                &host,
+                SERVE_LABEL,
+                vault,
+                crate::close::Limit::until(until),
+            );
+            crate::features::lifecycle::exit_until(&host, until);
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
+    let mut control_thread = Some(control_thread);
+
     let mut reporter = HealthReporter::new(
         options.data_dir.clone(),
         vault.to_string_lossy().into_owned(),
-        options.listen.to_string(),
+        listen_addr.to_string(),
     );
     reporter.open();
     while !signals::requested() {
@@ -362,9 +492,14 @@ fn run_host(options: &ServeOptions) -> ExitCode {
 
     let until = Instant::now() + crate::close::CLOSE_TOTAL;
     log::info!(target: "serve", "shutdown requested");
-    // The ordered close within the existing close.rs budget: feature close hooks, then the
-    // workspace state cleared and the vault index closed (the host has no gateway or listener
-    // until those features land).
+    // Stop accepting control connections and close the open ones, then the ordered close within
+    // the existing close.rs budget: feature close hooks, workspace state cleared, index closed.
+    stop_control.store(true, Ordering::SeqCst);
+    if let Some(handle) = control_thread.take() {
+        if handle.join().is_err() {
+            log::warn!(target: "serve", "the control thread panicked");
+        }
+    }
     crate::workspace::close_host(&host, SERVE_LABEL, vault, crate::close::Limit::until(until));
     reporter.close();
     crate::features::lifecycle::exit_until(&host, until);

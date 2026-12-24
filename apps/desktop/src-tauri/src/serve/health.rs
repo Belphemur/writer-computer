@@ -3,11 +3,8 @@
 //! `{ pid, vault, vaultOpen, lastTickMs, addr, startedAt }` (no note content), and
 //! `writer serve health` checks it.
 //!
-//! The listener probe is deferred to phase 4 together with the control channel: until then the
-//! health check passes when the record exists, the vault is open, `lastTickMs` is fresh (≤ 15 s)
-//! and `pid` is alive. When the control server is present, it also probes `addr` (a wildcard bind
-//! through loopback: `0.0.0.0` → `127.0.0.1`, `::` → `::1`) as a liveness check only, never TLS or
-//! a token.
+//! The health check probes the control listener's TCP `addr` (a wildcard bind through loopback:
+//! `0.0.0.0` → `127.0.0.1`, `::` → `::1`) as a liveness check only, never TLS or a token.
 
 use crate::features::recovery::now_ms;
 use parking_lot::Mutex;
@@ -90,7 +87,7 @@ fn read_record(data_dir: &Path) -> Result<HealthRecord, String> {
 }
 
 /// Checks one record at `now_ms` against the live pid probe. Pure apart from `alive`; the
-/// listener probe lands with the control channel (module docs).
+/// listener probe is a separate step in [`check_data_dir`].
 pub fn check_record(
     record: &HealthRecord,
     now_ms: u64,
@@ -108,11 +105,40 @@ pub fn check_record(
     Ok(())
 }
 
+/// The listener address to probe for a configured `addr`: a wildcard bind (`0.0.0.0`, `::`) is
+/// probed through its loopback address, everything else as written.
+pub fn probe_addr(addr: &str) -> Result<std::net::SocketAddr, String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let parsed: SocketAddr = addr
+        .parse()
+        .map_err(|_| "the health record has no valid listener address".to_string())?;
+    if !parsed.ip().is_unspecified() {
+        return Ok(parsed);
+    }
+    let loopback = match parsed {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    let mut out = parsed;
+    out.set_ip(loopback);
+    Ok(out)
+}
+
+/// Liveness only: a TCP connection to the control listener's address (loopback for a wildcard
+/// bind). No TLS, no token, nothing sent.
+pub fn probe_listener(addr: &str) -> Result<(), String> {
+    let target = probe_addr(addr)?;
+    std::net::TcpStream::connect_timeout(&target, Duration::from_millis(500))
+        .map(|_| ())
+        .map_err(|_| "the control listener is not accepting connections".to_string())
+}
+
 /// `writer serve health --data-dir <dir>`: exit 0 iff the record exists, is fresh, its pid is
-/// alive and the vault is open.
+/// alive, the vault is open and the control listener accepts a TCP connection on `addr`.
 pub fn check_data_dir(data_dir: &Path) -> Result<(), String> {
     let record = read_record(data_dir)?;
-    check_record(&record, now_ms(), crate::logging::pid_alive)
+    check_record(&record, now_ms(), crate::logging::pid_alive)?;
+    probe_listener(&record.addr)
 }
 
 /// The serving process's health writer: writes the record immediately when the vault opens,
@@ -385,7 +411,31 @@ mod tests {
         write_record(dir.path(), &record).unwrap();
         assert!(check_data_dir(dir.path()).unwrap_err().contains("stale"));
         record.last_tick_ms = now;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        record.addr = listener.local_addr().unwrap().to_string();
         write_record(dir.path(), &record).unwrap();
         assert!(check_data_dir(dir.path()).is_ok());
+        // a closed listener fails health even when the record is fresh
+        let addr = record.addr.clone();
+        drop(listener);
+        let err = check_data_dir(dir.path()).unwrap_err();
+        assert!(err.contains("not accepting"), "{err}");
+        // the legacy 8443 default is not listened on by this test: health fails closed
+        record.addr = "127.0.0.1:8443".into();
+        record.last_tick_ms = now;
+        write_record(dir.path(), &record).unwrap();
+        assert!(check_data_dir(dir.path()).is_err());
+        // a wildcard bind is probed through loopback
+        let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let wildcard_addr = wildcard.local_addr().unwrap();
+        assert!(wildcard_addr.ip().is_unspecified());
+        let probe = probe_addr(&wildcard_addr.to_string()).unwrap();
+        assert!(probe.ip().is_loopback());
+        record.addr = wildcard_addr.to_string();
+        record.last_tick_ms = now;
+        write_record(dir.path(), &record).unwrap();
+        assert!(check_data_dir(dir.path()).is_ok());
+        drop(wildcard);
+        let _ = addr;
     }
 }

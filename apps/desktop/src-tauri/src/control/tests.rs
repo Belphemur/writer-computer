@@ -306,3 +306,842 @@ fn control_never_names_a_feature_id_literally() {
         );
     }
 }
+
+// ----- control server / client integration (loopback) -----
+
+use crate::control::client::{Connected, ControlClient};
+use crate::control::commands::{self, ControlHost, EmptyReply, NoArgs};
+use crate::control::devices;
+use crate::control::identity::ControlIdentity;
+use crate::control::protocol::{ControlErrorCode, Hello, Reply};
+use crate::control::server::{dispatch_endpoint, ControlServer, ServerLimits};
+use crate::ipc::host::{BoxFuture, Host as IpcHost};
+use crate::ipc::protocol::{ErrorCode, IpcError};
+use crate::ipc::registry::{Adapted, Call, CommandDescriptor, Endpoint, Origin, Rpc, VaultRule};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct TestHost {
+    version: String,
+}
+
+impl IpcHost for TestHost {
+    fn app_version(&self) -> String {
+        self.version.clone()
+    }
+
+    fn open_vaults(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
+    fn feature_live(&self, _id: &str) -> bool {
+        false
+    }
+
+    fn command_panicked(&self, _feature: Option<&'static str>) {}
+
+    fn open_vault_window<'a>(
+        &'a self,
+        _root: &'a Path,
+        _focus: bool,
+    ) -> BoxFuture<'a, Result<(), IpcError>> {
+        Box::pin(async { Err(IpcError::new(ErrorCode::Unavailable, "test host")) })
+    }
+
+    fn ask_window<'a>(
+        &'a self,
+        _root: &'a Path,
+        _topic: &'a str,
+        _payload: serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, IpcError>> {
+        Box::pin(async { Err(IpcError::new(ErrorCode::Unavailable, "test host")) })
+    }
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+    data_dir: std::path::PathBuf,
+    _vault: std::path::PathBuf,
+    identity: ControlIdentity,
+    host: Arc<ControlHost>,
+    addr: SocketAddr,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl Setup {
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        let joined = tokio::time::timeout(Duration::from_secs(5), &mut self.join).await;
+        assert!(joined.is_ok(), "the control server stops on shutdown");
+        assert!(joined.unwrap().unwrap().is_ok());
+        drop(self.dir);
+    }
+
+    fn now(&self) -> u64 {
+        crate::features::recovery::now_ms()
+    }
+}
+
+async fn setup_with(limits: ServerLimits, version: &str) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    crate::device::identity_pinned(&data_dir).unwrap();
+    let identity = identity::load_or_create(&data_dir).unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let vault = vault.canonicalize().unwrap();
+    let host = Arc::new(ControlHost::new(
+        Arc::new(TestHost {
+            version: version.to_string(),
+        }),
+        data_dir.clone(),
+        vault.clone(),
+    ));
+    let server = ControlServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&host),
+        limits,
+        &identity,
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        server
+            .run(async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+    Setup {
+        dir,
+        data_dir,
+        _vault: vault,
+        identity,
+        host,
+        addr,
+        stop: Some(tx),
+        join,
+    }
+}
+
+async fn setup() -> Setup {
+    setup_with(ServerLimits::default(), "9.9.9").await
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn to_json(value: rmpv::Value) -> serde_json::Value {
+    let bytes = rmp_serde::to_vec_named(&value).unwrap();
+    rmp_serde::from_slice(&bytes).unwrap()
+}
+
+fn empty_args() -> rmpv::Value {
+    rmpv::Value::Map(Vec::new())
+}
+
+fn map_args(pairs: Vec<(&str, rmpv::Value)>) -> rmpv::Value {
+    rmpv::Value::Map(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (rmpv::Value::String(k.into()), v))
+            .collect(),
+    )
+}
+
+#[test]
+fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let now = setup.now();
+        let issued = pairing::issue(&setup.data_dir, now).unwrap();
+        let Connected::PairIssued {
+            mut client,
+            issued: pair_issued,
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-1", "Desk", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
+        assert_eq!(pair_issued.token.len(), 64);
+        let host_device_id = crate::device::existing_id(&setup.data_dir).unwrap();
+        assert_eq!(pair_issued.device_id, host_device_id);
+        // pairing is single use
+        assert!(ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("desk-2", "Desk 2", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err());
+
+        // host.info on the freshly paired connection
+        let info = to_json(client.call_empty("host.info").await.unwrap());
+        assert_eq!(info["version"], "9.9.9");
+        assert_eq!(info["hostId"], setup.identity.host_id);
+        assert_eq!(info["hostName"], setup.identity.name);
+        assert_eq!(info["deviceId"], host_device_id);
+        assert_ne!(info["hostId"], info["deviceId"]);
+        assert_eq!(info["vault"], "vault");
+        assert_eq!(info["features"], serde_json::json!([]));
+        assert_eq!(info["agents"], serde_json::json!([]));
+        assert_eq!(info["gateway"]["state"], "off");
+        assert_eq!(info["pairedDevices"], 1);
+
+        // devices.list shows the paired desktop, marked as thisDevice on its own connection
+        let devices = to_json(client.call_empty("devices.list").await.unwrap());
+        let list = devices.as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["deviceId"], "desk-1");
+        assert_eq!(list[0]["name"], "Desk");
+        assert_eq!(list[0]["thisDevice"], true);
+        assert!(list[0]["createdAt"].as_u64().unwrap() > 0);
+
+        // vault.info: a plain folder is not a git repository yet
+        let vault = to_json(client.call_empty("vault.info").await.unwrap());
+        assert_eq!(vault["name"], "vault");
+        assert!(vault["branch"].is_null());
+        assert_eq!(vault["remoteConfigured"], false);
+        assert_eq!(vault["dirty"], false);
+
+        // logs.tail returns the matching target's lines from <data-dir>/logs
+        let logs = setup.data_dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let line = serde_json::json!({
+            "timestamp": "2026-01-01T00:00:00Z",
+            "level": "INFO",
+            "target": "control",
+            "fields": {"message": "hello from the host"}
+        });
+        std::fs::write(logs.join("writer.2026-01-01.log"), format!("{line}\n")).unwrap();
+        let tailed = to_json(
+            client
+                .call(
+                    "logs.tail",
+                    map_args(vec![
+                        ("target", rmpv::Value::String("control".into())),
+                        ("limit", rmpv::Value::Integer(10.into())),
+                    ]),
+                )
+                .await
+                .unwrap(),
+        );
+        let lines = tailed.as_array().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["message"], "hello from the host");
+        assert_eq!(lines[0]["target"], "control");
+        let error = client
+            .call(
+                "logs.tail",
+                map_args(vec![("target", rmpv::Value::String("nope".into()))]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::InvalidArgs);
+
+        // unknown command and unknown args are refused explicitly
+        let error = client.call_empty("bogus.command").await.unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::UnknownCommand);
+        let error = client
+            .call("host.info", map_args(vec![("bogus", rmpv::Value::Nil)]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::InvalidArgs);
+        assert!(error.message.contains("unknown field"), "{}", error.message);
+
+        // token auth on a fresh connection: Welcome and ping
+        let Connected::Welcome {
+            client: mut client2,
+            welcome,
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &pair_issued.token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Welcome");
+        };
+        assert!(welcome.paired);
+        assert_eq!(welcome.v, super::PROTOCOL_VERSION);
+        assert_eq!(welcome.host_id, setup.identity.host_id);
+        assert_eq!(welcome.host_name, setup.identity.name);
+        assert_eq!(welcome.host_version, "9.9.9");
+        assert_eq!(welcome.device_id, host_device_id);
+        client2.ping().await.unwrap();
+
+        // subscriptions have no topic in this phase: refused explicitly
+        let err = client2.subscribe("follow", empty_args()).await.unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::UnknownCommand);
+
+        // revoke the paired device: its token is refused on the next connection
+        let revoked = client2
+            .call(
+                "devices.revoke",
+                map_args(vec![("deviceId", rmpv::Value::String("desk-1".into()))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(revoked), serde_json::json!({}));
+        let error = client2
+            .call(
+                "devices.revoke",
+                map_args(vec![("deviceId", rmpv::Value::String("desk-1".into()))]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::NotFound);
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &pair_issued.token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        drop(client);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn auth_version_and_pin_failures_close_before_any_command() {
+    rt().block_on(async {
+        let setup = setup().await;
+        // a paired device for token tests
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+
+        // wrong token
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", "wrong"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert_eq!(error.message, "unauthorized");
+        // token of another device id
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-2", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        // wrong protocol version
+        let mut hello = Hello::with_token("desk-1", "Desk", &token);
+        hello.v = 99;
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            hello,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::UnsupportedVersion);
+        // wrong certificate pin: the TLS handshake fails closed
+        let mut wrong_pin = setup.identity.pin.clone();
+        let first = wrong_pin.remove(0);
+        wrong_pin.insert(0, if first == '0' { '1' } else { '0' });
+        let error = ControlClient::connect(
+            setup.addr,
+            &wrong_pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+
+        // raw TLS session: a Ping (or Call) before Hello is refused as unauthorized and closed
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Ping(super::protocol::Ping { nonce: 1 }),
+        )
+        .await
+        .unwrap();
+        let reply = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let ControlFrame::Reply(Reply {
+            outcome: Err(error),
+            ..
+        }) = reply
+        else {
+            panic!("expected an error reply");
+        };
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        assert!(protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .is_none());
+
+        // raw TLS session: a Call before Hello is refused too (no command answered pre-auth)
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &ControlFrame::Call(super::protocol::Call {
+                id: 5,
+                cmd: "host.info".into(),
+                args: empty_args(),
+            }),
+        )
+        .await
+        .unwrap();
+        let reply = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let ControlFrame::Reply(Reply {
+            outcome: Err(error),
+            ..
+        }) = reply
+        else {
+            panic!("expected an error reply");
+        };
+        assert_eq!(error.code, ControlErrorCode::Unauthorized);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_declared_frame_over_the_control_cap_is_refused_before_allocation() {
+    rt().block_on(async {
+        let setup = setup().await;
+        use tokio::io::AsyncWriteExt;
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        stream
+            .write_all(&((MAX_CONTROL_FRAME_BYTES + 1) as u32).to_le_bytes())
+            .await
+            .unwrap();
+        let reply = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let ControlFrame::Reply(Reply {
+            outcome: Err(error),
+            ..
+        }) = reply
+        else {
+            panic!("expected an error reply");
+        };
+        assert_eq!(error.code, ControlErrorCode::TooLarge);
+        assert_eq!(error.message, "the frame is too large");
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn idle_connections_close_and_excess_connections_are_refused() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            idle_timeout: Duration::from_millis(200),
+            max_connections: 1,
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let Connected::Welcome { mut client, .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Welcome");
+        };
+        // a second connection beyond the cap is closed before TLS completes
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.code,
+                ControlErrorCode::Unavailable | ControlErrorCode::Unauthorized
+            ),
+            "{error:?}"
+        );
+        // idle past the timeout: the server closes the connection
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(client.ping().await.is_err());
+        // the slot is free again after the idle close
+        let Connected::Welcome { client: _c2, .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Welcome");
+        };
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn the_command_table_is_unique_typed_and_refuses_unknown_fields() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let mut names = std::collections::BTreeSet::new();
+        for endpoint in commands::table() {
+            let name = endpoint.name();
+            assert!(names.insert(name), "duplicate command {name}");
+            assert!(commands::find(name).is_some());
+            // every command's Args refuses an unknown field before the handler runs
+            let error = dispatch_endpoint(
+                *endpoint,
+                &setup.host,
+                "desk-1",
+                map_args(vec![("__not_a_field__", rmpv::Value::Nil)]),
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgs, "{name}: {error:?}");
+            assert!(
+                error.message.contains("unknown field"),
+                "{name}: {}",
+                error.message
+            );
+        }
+        assert!(names.contains("host.info"));
+        assert!(names.contains("vault.info"));
+        assert!(names.contains("logs.tail"));
+        assert!(names.contains("devices.list"));
+        assert!(names.contains("devices.revoke"));
+        assert!(commands::find("nope").is_none());
+        assert_eq!(ControlErrorCode::Conflict.as_str(), "conflict");
+        setup.shutdown().await;
+    });
+}
+
+struct InspectArgs {
+    secret_key: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for InspectArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(default, rename = "secretKey")]
+            secret_key: Option<String>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Ok(Self {
+            secret_key: raw.secret_key,
+        })
+    }
+}
+
+impl serde::Serialize for InspectArgs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Raw<'a> {
+            #[serde(rename = "secretKey")]
+            secret_key: &'a Option<String>,
+        }
+        Raw {
+            secret_key: &self.secret_key,
+        }
+        .serialize(s)
+    }
+}
+
+struct InspectReply {
+    origin_control: bool,
+    device_id: String,
+    args_nil: bool,
+    routing_default: bool,
+    vault_open: bool,
+}
+
+impl serde::Serialize for InspectReply {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("InspectReply", 5)?;
+        st.serialize_field("originControl", &self.origin_control)?;
+        st.serialize_field("deviceId", &self.device_id)?;
+        st.serialize_field("argsNil", &self.args_nil)?;
+        st.serialize_field("routingDefault", &self.routing_default)?;
+        st.serialize_field("vaultOpen", &self.vault_open)?;
+        st.end()
+    }
+}
+
+struct InspectCmd;
+
+impl Rpc for InspectCmd {
+    type Args = InspectArgs;
+    type Reply = InspectReply;
+
+    fn name(&self) -> &'static str {
+        "test.inspect"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        _args: InspectArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let (origin_control, device_id) = match ctx.origin {
+                Origin::Control { device_id } => (true, device_id),
+                _ => (false, String::new()),
+            };
+            Ok(InspectReply {
+                origin_control,
+                device_id,
+                args_nil: ctx.args == rmpv::Value::Nil,
+                routing_default: ctx.routing == crate::ipc::protocol::Routing::default(),
+                vault_open: ctx.vault.as_ref().is_some_and(|v| v.open),
+            })
+        })
+    }
+}
+
+struct PanicArgs {
+    #[allow(dead_code)]
+    secret: super::protocol::SecretWire,
+}
+
+impl<'de> serde::Deserialize<'de> for PanicArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            secret: super::protocol::SecretWire,
+        }
+        let raw = Raw::deserialize(d)?;
+        Ok(Self { secret: raw.secret })
+    }
+}
+
+impl serde::Serialize for PanicArgs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.secret.serialize(s)
+    }
+}
+
+struct PanicCmd;
+
+impl Rpc for PanicCmd {
+    type Args = PanicArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "test.panic"
+    }
+
+    fn call(
+        &self,
+        _ctx: Call,
+        _args: PanicArgs,
+    ) -> BoxFuture<'static, Result<EmptyReply, IpcError>> {
+        Box::pin(async move {
+            panic!("boom");
+        })
+    }
+}
+
+struct SlowCmd;
+
+impl Rpc for SlowCmd {
+    type Args = NoArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "test.slow"
+    }
+
+    fn call(&self, _ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<EmptyReply, IpcError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(EmptyReply {})
+        })
+    }
+}
+
+fn leak_endpoint<T: Rpc>(rpc: T, timeout: Duration) -> &'static dyn Endpoint {
+    let descriptor = CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout,
+        feature: None,
+        tools: &[],
+    };
+    Box::leak(Box::new(Adapted::new(rpc, descriptor)))
+}
+
+#[test]
+fn control_calls_use_origin_control_nil_args_and_contain_panics_and_timeouts() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let inspect = leak_endpoint(InspectCmd, Duration::from_secs(1));
+        let reply = dispatch_endpoint(
+            inspect,
+            &setup.host,
+            "desk-42",
+            map_args(vec![(
+                "secretKey",
+                rmpv::Value::String("sentinel-Zq93".into()),
+            )]),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let json = to_json(reply);
+        assert_eq!(json["originControl"], true);
+        assert_eq!(json["deviceId"], "desk-42");
+        assert_eq!(json["argsNil"], true, "control Call.args is Nil");
+        assert_eq!(json["routingDefault"], true);
+        assert_eq!(json["vaultOpen"], true);
+
+        // a panicking handler answers internal and the server keeps running
+        let panicking = leak_endpoint(PanicCmd, Duration::from_secs(1));
+        let error = dispatch_endpoint(
+            panicking,
+            &setup.host,
+            "desk-42",
+            map_args(vec![(
+                "secret",
+                rmpv::Value::String("sentinel-Zq93".into()),
+            )]),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(!error.message.contains("sentinel"), "{}", error.message);
+        // the host's table still answers after the panic
+        let info = dispatch_endpoint(
+            commands::find("host.info").unwrap(),
+            &setup.host,
+            "desk-42",
+            empty_args(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            to_json(info)["deviceId"],
+            crate::device::existing_id(&setup.data_dir).unwrap()
+        );
+
+        // a handler that outlives its deadline answers timeout
+        let slow = leak_endpoint(SlowCmd, Duration::from_secs(5));
+        let error = dispatch_endpoint(
+            slow,
+            &setup.host,
+            "desk-42",
+            empty_args(),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        let settings = crate::config::Settings::new_with_schema(
+            data_dir.clone(),
+            crate::features::HostKind::Host,
+        )
+        .unwrap();
+        let serve_host =
+            crate::serve::ServeHost::new(data_dir.clone(), vault.clone(), settings).unwrap();
+        let identity = identity::load_or_create(&data_dir).unwrap();
+        let host = Arc::new(ControlHost::new(
+            Arc::new(serve_host),
+            data_dir.clone(),
+            vault.clone(),
+        ));
+        let reply = dispatch_endpoint(
+            commands::find("host.info").unwrap(),
+            &host,
+            "desk-1",
+            empty_args(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let json = to_json(reply);
+        let host_device = crate::device::id(&data_dir).unwrap();
+        assert_eq!(json["deviceId"], host_device);
+        assert_eq!(json["hostId"], identity.host_id);
+        assert_ne!(json["deviceId"], json["hostId"]);
+        assert_eq!(json["vault"], "vault");
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    });
+}
