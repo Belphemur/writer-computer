@@ -68,7 +68,8 @@ pub fn generate_self_signed(device_id: &str, host_id: &str) -> Result<GeneratedC
 }
 
 /// Decode one PEM block with the given label (`CERTIFICATE`, `PRIVATE KEY`). Anything else around
-/// the block or invalid base64 is an error: a corrupt pair is refused, never silently replaced.
+/// the block (before it, after its closing marker, or a second block) or invalid base64 is an
+/// error: a corrupt pair is refused, never silently replaced.
 pub fn pem_decode(text: &str, label: &str) -> Result<Vec<u8>, String> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
@@ -81,7 +82,7 @@ pub fn pem_decode(text: &str, label: &str) -> Result<Vec<u8>, String> {
     }
     let mut body = String::new();
     let mut closed = false;
-    for line in lines {
+    for line in lines.by_ref() {
         if line == end {
             closed = true;
             break;
@@ -93,6 +94,9 @@ pub fn pem_decode(text: &str, label: &str) -> Result<Vec<u8>, String> {
     }
     if !closed {
         return Err("the PEM block is not closed".into());
+    }
+    if lines.next().is_some() {
+        return Err("the PEM file has content after the block".into());
     }
     base64::engine::general_purpose::STANDARD
         .decode(body.as_bytes())

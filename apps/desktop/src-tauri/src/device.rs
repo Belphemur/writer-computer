@@ -67,6 +67,35 @@ pub(crate) fn lock_globals() -> parking_lot::MutexGuard<'static, ()> {
     LOCK.lock()
 }
 
+/// The one test guard for the process-wide device globals: it holds the lock for the test's whole
+/// body and restores `host_mode`, the configured name and the open-tabs gate to their defaults on
+/// every exit path (including a panic). `Drop` runs before the lock field is released, so the
+/// reset is serialized with every other test that touches these globals.
+#[cfg(test)]
+pub(crate) struct GlobalsGuard {
+    _lock: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl GlobalsGuard {
+    pub(crate) fn new() -> Self {
+        let lock = lock_globals();
+        set_host_mode(false);
+        set_configured("");
+        set_sharing(true);
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for GlobalsGuard {
+    fn drop(&mut self) {
+        set_host_mode(false);
+        set_configured("");
+        set_sharing(true);
+    }
+}
+
 pub fn set_configured(name: &str) {
     *CONFIGURED.write() = name.to_string();
 }
@@ -232,7 +261,7 @@ mod tests {
 
     #[test]
     fn the_settings_feed_the_one_name_the_git_trailer_uses() {
-        let _g = lock_globals();
+        let _g = GlobalsGuard::new();
         set_configured("Studio Mac");
         assert_eq!(name(), "Studio Mac");
         assert_eq!(crate::git::device::name(), "Studio Mac");
@@ -242,7 +271,7 @@ mod tests {
 
     #[test]
     fn the_id_is_stable_and_repaired() {
-        let _g = lock_globals();
+        let _g = GlobalsGuard::new();
         let app = TempDir::new().unwrap();
         assert_eq!(existing_id(app.path()), None, "reading makes nothing");
         assert_eq!(std::fs::read_dir(app.path()).unwrap().count(), 0);
@@ -256,7 +285,7 @@ mod tests {
 
     #[test]
     fn an_id_made_on_another_host_is_replaced_and_the_old_one_kept_as_previous() {
-        let _g = lock_globals();
+        let _g = GlobalsGuard::new();
         let app = TempDir::new().unwrap();
         std::fs::write(app.path().join(ID_FILE), "cloned-id\nsome-other-host\n").unwrap();
         let made = identity_on(app.path(), "this-host").unwrap();
@@ -272,7 +301,7 @@ mod tests {
 
     #[test]
     fn the_host_identity_mode_keeps_the_stored_id_across_a_different_host_name() {
-        let _g = lock_globals();
+        let _g = GlobalsGuard::new();
         let app = TempDir::new().unwrap();
         std::fs::write(app.path().join(ID_FILE), "host-id-1\nwriter-server\n").unwrap();
         let kept = identity_pinned_on(app.path(), "another-host").unwrap();
@@ -286,14 +315,7 @@ mod tests {
 
     #[test]
     fn host_mode_pins_every_identity_entry_and_desktop_still_rotates() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                set_host_mode(false);
-            }
-        }
-        let _g = lock_globals();
-        let _reset = Reset;
+        let _g = GlobalsGuard::new();
         let app = TempDir::new().unwrap();
         let other_host = format!("other-host-{}", hostname().unwrap_or_default());
         std::fs::write(
@@ -313,7 +335,7 @@ mod tests {
 
     #[test]
     fn the_desktop_identity_resolves_and_rotates_once() {
-        let _g = lock_globals();
+        let _g = GlobalsGuard::new();
         let app = TempDir::new().unwrap();
         let other_host = format!("other-host-{}", hostname().unwrap_or_default());
         let old = identity_on(app.path(), &other_host).unwrap();
@@ -333,7 +355,7 @@ mod tests {
 
     #[test]
     fn the_open_tabs_gate_follows_the_settings() {
-        let _g = lock_globals();
+        let _g = GlobalsGuard::new();
         let dir = TempDir::new().unwrap();
         let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
         apply_settings(&settings);

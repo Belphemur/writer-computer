@@ -563,6 +563,7 @@ fn host_settings_drive_the_code_files_policy() {
 
 #[test]
 fn serve_pair_prints_identity_pin_and_a_single_use_code_and_replaces_old_codes() {
+    let _g = crate::device::GlobalsGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("host-data");
     // pair before the first serve generates the identity idempotently
@@ -625,7 +626,7 @@ fn serve_pair_prints_identity_pin_and_a_single_use_code_and_replaces_old_codes()
 
 #[test]
 fn serve_pair_applies_host_settings_before_generating_the_identity() {
-    let _g = crate::device::lock_globals();
+    let _g = crate::device::GlobalsGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("host-data");
     std::fs::create_dir_all(&data).unwrap();
@@ -640,11 +641,32 @@ fn serve_pair_applies_host_settings_before_generating_the_identity() {
     crate::serve::cli::pair_line(&plain).unwrap();
     let plain_identity = crate::control::identity::load(&plain).unwrap();
     assert_eq!(plain_identity.name, crate::device::name_from(""));
-    crate::device::set_configured("");
+}
+
+#[test]
+fn serve_pair_restores_the_device_globals_after_the_guarded_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("host-data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("config"), "workspace.device-name = My Server\n").unwrap();
+    {
+        let _g = crate::device::GlobalsGuard::new();
+        crate::serve::cli::pair_line(&data).unwrap();
+        assert!(crate::device::host_mode());
+        assert_eq!(crate::device::name(), "My Server");
+    }
+    let _g = crate::device::lock_globals();
+    assert!(!crate::device::host_mode(), "host mode is restored on exit");
+    assert_eq!(
+        crate::device::name(),
+        crate::device::name_from(""),
+        "the configured name is cleared on exit"
+    );
 }
 
 #[test]
 fn serve_pair_fails_without_writing_when_the_data_dir_is_unusable() {
+    let _g = crate::device::GlobalsGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("not-a-directory");
     std::fs::write(&file, b"keep").unwrap();

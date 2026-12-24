@@ -406,11 +406,11 @@ mod tests {
         vault: TempDir,
         a: TempDir,
         b: TempDir,
-        _globals: parking_lot::MutexGuard<'static, ()>,
+        _globals: device::GlobalsGuard,
     }
 
     fn rig() -> Rig {
-        let globals = device::lock_globals();
+        let globals = device::GlobalsGuard::new();
         device::set_sharing(true);
         device::set_configured("Laptop");
         Rig {

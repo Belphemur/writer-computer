@@ -431,6 +431,7 @@ fn symlinked_control_or_tls_directories_are_refused_on_read() {
 
 #[test]
 fn pem_decode_refuses_other_blocks_and_garbage() {
+    let _g = crate::device::GlobalsGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let id = identity::load_or_create(dir.path()).unwrap();
     let cert = tls::pem_decode(&id.cert_pem, "CERTIFICATE").unwrap();
@@ -438,6 +439,7 @@ fn pem_decode_refuses_other_blocks_and_garbage() {
     let key = tls::pem_decode(&id.key_pem, "PRIVATE KEY").unwrap();
     assert_eq!(key, id.key_der);
     assert!(tls::pem_decode(&id.cert_pem, "PRIVATE KEY").is_err());
+    assert!(tls::pem_decode(&id.key_pem, "CERTIFICATE").is_err());
     assert!(tls::pem_decode("", "CERTIFICATE").is_err());
     assert!(tls::pem_decode(
         "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
@@ -445,6 +447,18 @@ fn pem_decode_refuses_other_blocks_and_garbage() {
     )
     .is_err());
     assert!(tls::pem_decode("-----BEGIN CERTIFICATE-----\nAAAA\n", "CERTIFICATE").is_err());
+    assert!(tls::pem_decode(&format!("garbage\n{}", id.cert_pem), "CERTIFICATE").is_err());
+    for (pem, label) in [(&id.cert_pem, "CERTIFICATE"), (&id.key_pem, "PRIVATE KEY")] {
+        let trailing_garbage = format!("{pem}\ngarbage\n");
+        let err = tls::pem_decode(&trailing_garbage, label).unwrap_err();
+        assert!(err.contains("after the block"), "{err}");
+        let second_block = format!("{pem}\n{pem}");
+        let err = tls::pem_decode(&second_block, label).unwrap_err();
+        assert!(err.contains("after the block"), "{err}");
+        let foreign_after =
+            format!("{pem}\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        assert!(tls::pem_decode(&foreign_after, label).is_err());
+    }
 }
 
 fn test_pin_for(id: &identity::ControlIdentity) -> String {
@@ -521,6 +535,7 @@ fn tls_handshake_succeeds_with_the_pinned_certificate_and_fails_with_another_pin
 
 #[test]
 fn a_malformed_pin_is_refused_before_connecting() {
+    let _g = crate::device::GlobalsGuard::new();
     assert!(tls::client_config("nothex").is_err());
     assert!(tls::client_config(&"a".repeat(63)).is_err());
     assert!(tls::client_config(&"g".repeat(64)).is_err());
@@ -697,8 +712,11 @@ async fn setup_with_live_features(
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
-    crate::device::identity_pinned(&data_dir).unwrap();
-    let identity = identity::load_or_create(&data_dir).unwrap();
+    let identity = {
+        let _g = crate::device::lock_globals();
+        crate::device::identity_pinned(&data_dir).unwrap();
+        identity::load_or_create(&data_dir).unwrap()
+    };
     let vault = dir.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
     let vault = vault.canonicalize().unwrap();
@@ -1481,6 +1499,7 @@ fn control_calls_use_origin_control_nil_args_and_contain_panics_and_timeouts() {
 
 #[test]
 fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
+    let _g = crate::device::GlobalsGuard::new();
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
@@ -2344,6 +2363,7 @@ fn post_auth_stray_pong_and_answer_frames_are_ignored() {
 
 #[test]
 fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
+    let _g = crate::device::GlobalsGuard::new();
     rt().block_on(async {
         for method in ["call", "ping", "subscribe"] {
             let dir = tempfile::tempdir().unwrap();
