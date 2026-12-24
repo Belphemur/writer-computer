@@ -172,7 +172,7 @@ fn take_utf16(text: &str, max_units: usize) -> &str {
 }
 
 fn json_utf16_len(value: &Value) -> usize {
-    utf16_len(&serde_json::to_string(value).unwrap_or_default())
+    utf16_len(&js_json_plain(value))
 }
 
 /// `capWriterArgs` (chat-note.ts): a call's arguments for the note, whole when they fit, else each
@@ -1292,7 +1292,7 @@ pub fn calls_of_run(written: &[ChatNoteMessage], in_flight: &[Tool], call_id: &s
 }
 
 fn cap_tool_input(input: &Value) -> Value {
-    let json = serde_json::to_string(input).unwrap_or_default();
+    let json = js_json_plain(input);
     let max = writer_commands().tool_input_chars;
     if utf16_len(&json) <= max {
         return input.clone();
@@ -1843,10 +1843,12 @@ pub(crate) fn format_js_number(x: f64) -> String {
     out
 }
 
-/// One canonical raw-JSON value: compact, object keys sorted by Unicode code point (serde_json's
-/// map order), JS number spelling, and non-finite numbers as `null` (the twin of TS
-/// `canonicalJsonStringify`).
-pub(crate) fn write_js_json(v: &Value, out: &mut String) {
+/// One raw-JSON value: compact, JS number spelling, and non-finite numbers as `null`. With
+/// `sort_keys`, object keys are sorted by Unicode code point (serde_json's map order): the twin
+/// of TS `canonicalJsonStringify`. Without it, object keys keep their insertion order: the twin
+/// of JS `JSON.stringify`, which the tool-input cap measures and truncates like the TS
+/// `capToolInput`/`capWriterArgs`.
+fn write_js_json_impl(v: &Value, out: &mut String, sort_keys: bool) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -1872,14 +1874,16 @@ pub(crate) fn write_js_json(v: &Value, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                write_js_json(item, out);
+                write_js_json_impl(item, out, sort_keys);
             }
             out.push(']');
         }
         Value::Object(map) => {
             out.push('{');
             let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
+            if sort_keys {
+                keys.sort();
+            }
             for (i, key) in keys.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
@@ -1887,12 +1891,26 @@ pub(crate) fn write_js_json(v: &Value, out: &mut String) {
                 out.push_str(&json_str(key));
                 out.push(':');
                 if let Some(item) = map.get(key) {
-                    write_js_json(item, out);
+                    write_js_json_impl(item, out, sort_keys);
                 }
             }
             out.push('}');
         }
     }
+}
+
+/// One canonical raw-JSON value: compact, object keys sorted by Unicode code point, JS number
+/// spelling, and non-finite numbers as `null` (the twin of TS `canonicalJsonStringify`).
+pub(crate) fn write_js_json(v: &Value, out: &mut String) {
+    write_js_json_impl(v, out, true);
+}
+
+/// One raw-JSON value in JS `JSON.stringify` order (insertion order, no key sort) and JS number
+/// spelling: what the TS twin measures and cuts for a tool call's input.
+fn js_json_plain(v: &Value) -> String {
+    let mut out = String::new();
+    write_js_json_impl(v, &mut out, false);
+    out
 }
 
 fn js_json(v: &Value) -> String {

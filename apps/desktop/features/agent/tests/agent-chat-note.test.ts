@@ -791,6 +791,20 @@ describe("handoff comment parse", () => {
     expect(Array.from(parsed.handoff!.reason!).length).toBeLessThanOrEqual(120);
     expect(parsed.handoff!.reason!.endsWith("…")).toBe(true);
   });
+
+  it("trims the shared note whitespace set (U+FEFF) from handoff ids and fromName like Rust", () => {
+    const json = `{"from":"\\uFEFFdev-a\\uFEFF","to":"dev-b\\uFEFF","epoch":2,"at":5,"source":"agent","fromName":"\\uFEFF","summary":"Goal"}`;
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${json} -->\n`;
+    const h = parseChatNote(note).handoff!;
+    expect(h.from).toBe("dev-a");
+    expect(h.to).toBe("dev-b");
+    expect(h.fromName).toBeUndefined();
+    // U+0085 is a control character on both sides and is stripped before trimming
+    const nel = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify({ from: "dev\u0085a", to: "dev\u0085b", epoch: 2, at: 5, source: "agent", summary: "Goal" })} -->\n`;
+    const hn = parseChatNote(nel).handoff!;
+    expect(hn.from).toBe("deva");
+    expect(hn.to).toBe("devb");
+  });
 });
 
 describe("malformed note fields follow the shared strict rules", () => {

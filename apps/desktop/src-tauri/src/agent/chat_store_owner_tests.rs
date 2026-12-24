@@ -1890,6 +1890,33 @@ fn a_rename_relinks_unowned_and_own_children_but_skips_a_half_owned_child() {
 }
 
 #[test]
+fn handoff_sanitization_trims_the_shared_note_whitespace_including_feff() {
+    // the shared note whitespace set: JS `String.prototype.trim` strips U+FEFF, Rust `str::trim`
+    // does not; U+0085 is a control character on both sides and removed before trimming
+    let mut c = comment("dev-b\u{FEFF}", "Goal: carry on.");
+    c.from = "\u{FEFF}dev-a\u{FEFF}".into();
+    c.from_name = Some("\u{FEFF}".into());
+    let clean = c.clone().sanitized();
+    assert_eq!(clean.from, "dev-a");
+    assert_eq!(clean.to, "dev-b");
+    assert_eq!(clean.from_name, None, "a FEFF-only display name is blank");
+    // U+0085 still strips as a control character
+    let mut nel = comment("dev\u{85}b", "Goal");
+    nel.from = "dev\u{85}a".into();
+    let nel_clean = nel.sanitized();
+    assert_eq!(nel_clean.from, "deva");
+    assert_eq!(nel_clean.to, "devb");
+    // through a hand-edited note comment: both fields are trimmed exactly like the TS twin
+    let line = "<!-- writer:handoff {\"from\":\"\\uFEFFdev-a\\uFEFF\",\"to\":\"dev-b\\uFEFF\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"fromName\":\"\\uFEFF\",\"summary\":\"Goal\"} -->";
+    let note = format!("---\nwriter-chat-id: {ID}\n---\n\n{line}\n");
+    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let parsed = body.handoff.expect("handoff comment");
+    assert_eq!(parsed.from, "dev-a");
+    assert_eq!(parsed.to, "dev-b");
+    assert_eq!(parsed.from_name, None);
+}
+
+#[test]
 fn handoff_sanitized_bounds_ids_and_strips_control_characters() {
     let mut c = comment("dev-b", "Goal: carry on.");
     c.from = format!("{}\nInjected\r\nline", "a".repeat(30_000));

@@ -478,7 +478,7 @@ impl HandoffComment {
         self.to = clean_handoff_id(&self.to);
         if self.from_name.as_deref().is_some_and(|n| {
             n.chars().count() > max_handoff_from_name_chars()
-                || n.trim().is_empty()
+                || super::chat_fold::trim_note_ws(n).is_empty()
                 || n.chars().any(char::is_control)
         }) {
             self.from_name = None;
@@ -493,10 +493,15 @@ impl HandoffComment {
 }
 
 /// A handoff device id (untrusted note text) on one line and within the shared cap: control
-/// characters (newlines included) are removed, the ends trimmed, and the length cut.
+/// characters (newlines included) are removed, the ends trimmed with the shared note whitespace
+/// set ([`super::chat_fold::trim_note_ws`], which includes U+FEFF like JS `String.prototype.trim`
+/// and U+0085 is already gone as a control character), and the length cut.
 fn clean_handoff_id(s: &str) -> String {
     let one_line: String = s.chars().filter(|c| !c.is_control()).collect();
-    clamp_chars(one_line.trim(), max_handoff_device_id_chars())
+    clamp_chars(
+        super::chat_fold::trim_note_ws(&one_line),
+        max_handoff_device_id_chars(),
+    )
 }
 
 /// A real device id for an ownership write or check: non-empty, within the shared handoff cap,

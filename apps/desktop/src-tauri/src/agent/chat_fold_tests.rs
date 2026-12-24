@@ -897,3 +897,42 @@ fn js_number_and_json_writer_match_ecmascript() {
         r#"{"b":2,"big":9007199254740992,"n":1,"s":"a<b>","u":null,"z":[1e-7,100000000000000000000,0.5]}"#
     );
 }
+
+#[test]
+fn js_json_plain_keeps_order_and_the_tool_input_caps_measure_the_js_spelling() {
+    let value: Value =
+        serde_json::from_str(r#"{"b":1.0,"a":-0.0,"c":1e-7,"d":1e-6,"e":1e30}"#).unwrap();
+    assert_eq!(
+        super::js_json_plain(&value),
+        r#"{"b":1,"a":0,"c":1e-7,"d":0.000001,"e":1e+30}"#
+    );
+    // the canonical writer still sorts keys
+    assert_eq!(
+        super::js_json(&value),
+        r#"{"a":0,"b":1,"c":1e-7,"d":0.000001,"e":1e+30}"#
+    );
+    // `{"q":"<474 a's>","ratio":1.0,"neg":-0.0}` is 500 UTF-16 units in JS: kept whole
+    let q = "a".repeat(474);
+    let input = serde_json::json!({"q": q, "ratio": 1.0, "neg": -0.0});
+    assert_eq!(super::js_json_plain(&input).len(), 500);
+    assert_eq!(super::json_utf16_len(&input), 500);
+    assert_eq!(super::cap_tool_input(&input), input);
+    let over = serde_json::json!({"q": "a".repeat(475), "ratio": 1.0, "neg": -0.0});
+    let capped = super::cap_tool_input(&over);
+    let text = capped.as_str().expect("a capped JSON string");
+    assert!(text.ends_with('…'));
+    assert_eq!(super::utf16_len(text), 500);
+    // a Writer command's args at the 60-char field-cap tier fit exactly in JS spelling
+    let args = serde_json::json!({
+        "content": "c".repeat(600),
+        "name": "n".repeat(300),
+        "path": "p".repeat(336),
+        "ratio": 1.0,
+    });
+    let capped = super::cap_writer_args(&args, super::writer_command_spec("create"));
+    let obj = capped.as_object().expect("an object");
+    assert_eq!(obj["content"].as_str().unwrap().chars().count(), 60);
+    assert_eq!(obj["name"].as_str().unwrap().chars().count(), 60);
+    assert_eq!(obj["path"].as_str().unwrap().chars().count(), 336);
+    assert_eq!(super::json_utf16_len(&capped), 500);
+}
