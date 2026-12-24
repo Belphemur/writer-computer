@@ -453,8 +453,10 @@ struct Scanner {
     rewritten: bool,
     cur: String,
     cur_live: bool,
-    /// The word being read holds a quote or an escape: it is never a descriptor number.
+    /// The word being read holds a quote or an escape: every shell reads it as an argument.
     cur_quoted: bool,
+    /// A line continuation came after the word being read started.
+    cur_continued: bool,
     in_word: bool,
     word_start: usize,
     /// Byte offset of the character being read: where a word that ends here ends.
@@ -489,6 +491,7 @@ impl Scanner {
         let text = std::mem::take(&mut self.cur);
         let live = std::mem::take(&mut self.cur_live);
         self.cur_quoted = false;
+        self.cur_continued = false;
         self.in_word = false;
         match self.pending.take() {
             None => {
@@ -540,14 +543,20 @@ impl Scanner {
         }
     }
 
-    /// An unquoted `>` or `<`: one ASCII digit, typed bare and touching the operator, is the
-    /// descriptor (`2>&1`). Any other word is an argument the program gets (`"2">f`, `2026>f`:
-    /// zsh, dash and ksh read only one digit as a descriptor).
+    /// An unquoted `>` or `<`. The word touching it is the descriptor in every shell when it is
+    /// one bare ASCII digit with no line continuation in or after it (`2>&1`). Any other bare
+    /// number refuses the line, as the shells disagree on it (bash reads `12>f` as a descriptor,
+    /// zsh, dash and ksh as an argument; zsh reads `2\<newline>>f` as an argument, the others as
+    /// a descriptor). Every other word, a quoted or escaped number too, is an argument.
     fn redirect(&mut self, op: char, cur: &mut Cursor) {
         let start;
-        let descriptor =
-            !self.cur_quoted && matches!(self.cur.as_bytes(), [d] if d.is_ascii_digit());
-        if self.in_word && descriptor {
+        let number = self.in_word
+            && !self.cur_quoted
+            && !self.cur.is_empty()
+            && self.cur.bytes().all(|b| b.is_ascii_digit());
+        let descriptor = number && self.cur.len() == 1 && !self.cur_continued;
+        self.refused |= number && !descriptor;
+        if descriptor {
             start = self.word_start;
             self.cur.clear();
             self.in_word = false;
@@ -759,6 +768,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
         cur: String::new(),
         cur_live: false,
         cur_quoted: false,
+        cur_continued: false,
         in_word: false,
         word_start: 0,
         at: 0,
@@ -831,7 +841,8 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
             '\\' => {
                 s.rewritten = true;
                 match cur.next() {
-                    Some('\n') | None => {}
+                    Some('\n') => s.cur_continued |= s.in_word,
+                    None => {}
                     Some(n) => {
                         s.push_char(n, start);
                         s.cur_quoted = true;
@@ -1190,19 +1201,31 @@ mod tests {
         assert!(scan_gate("cat <<EOF\na \\\nb\nEOF").is_some());
     }
 
-    /// The gate's reading shares the rule: one bare digit is the descriptor, anything else is a
-    /// word of the command.
+    /// The gate's reading shares the rule: one bare digit is the descriptor, another bare number
+    /// refuses the line, a quoted or escaped one is a word of the command.
     #[test]
     fn a_descriptor_is_one_bare_digit() {
         for (line, words) in [
             ("cat a 2>f", vec!["cat", "a"]),
             ("cat a 0<&0", vec!["cat", "a"]),
             ("cat a 1>&-", vec!["cat", "a"]),
-            ("cat a 12>f", vec!["cat", "a", "12"]),
+            ("cat a \\\n2>f", vec!["cat", "a"]),
+            ("cat a 2>\\\nf", vec!["cat", "a"]),
             ("cat a \"2\">f", vec!["cat", "a", "2"]),
             ("cat a \\2<<EOF\nEOF", vec!["cat", "a", "2"]),
         ] {
             assert_eq!(scan_gate(line).unwrap()[0].words, words, "{line:?}");
+        }
+        // bash reads `12>` as a descriptor and zsh, dash and ksh as an argument; a continuation
+        // in or after a digit splits them the other way: neither reading is safe
+        for line in [
+            "cat a 12>f",
+            "cat a 10<f",
+            "cat a 2\\\n>f",
+            "cat a 1\\\n2>f",
+            "cat a 12\\\n<<EOF\nEOF",
+        ] {
+            assert_eq!(scan_gate(line), None, "{line:?}");
         }
     }
 

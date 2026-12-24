@@ -1,5 +1,5 @@
 {
-  "$comment": "The one list of shell programs that only read (ADR 2026-11-30 read-only shell). Read by src-tauri/src/agent/shell_readonly.rs; a command is read-only only when every segment is a program of this list with nothing but its listed flags. A program or flag not listed asks. List a flag only when it neither writes, runs a program, follows a link nor reads files named by data (a list of names) on both the BSD and GNU program. Two link followers are kept, by the ADR: `grep -R` and `file -L`, which read a link inside the vault no further than reading that path by name already does (the judge reads text, not the disk). A builtin that evaluates an argument or assigns a variable it names is held to what does neither (printf: formatConversions, formatEscapes). Fields: flags (whole words separated by spaces: --long, matched on the name before =, or a one-dash word such as find's -name), short (letters of a -x cluster that take no value), valued (letters whose value is the rest of the cluster; only when that is so on both platforms), countSuffix (units a -<digits> word may end with; -<digits> alone is always allowed), anyFlag (the program only prints its words), use (names of sets to add), maxOperands (non-flag words), operandPrefix (every operand starts with it), operandsOnlyWith (operands need one of these flags), takesNext (whole flags whose value is the next word, which is then neither a flag nor an operand; a rule that has it lists every listed flag taking a separate value it needs skipped), endOfOptions (after -- words are operands, never flags), optionsFirst (no word after the first operand is a flag), responseFiles (a word starting with @ names a file of arguments), askIfContains (a word holding one asks), operandNotPrefix (an operand starting with it asks), firstOperand (the first operand, if any, is one of these words), formatConversions and formatEscapes (the first operand is a format whose every % is %[-0-9.]* then one of the conversions, and every backslash is followed by one of the escapes), subcommands (git: the word after the program). Never list an abbreviation of a flag that is left out.",
+  "$comment": "The one list of shell programs that only read (ADR 2026-11-30 read-only shell). Read by src-tauri/src/agent/shell_readonly.rs; a command is read-only only when every segment is a program of this list with nothing but its listed flags. A program or flag not listed asks. List a flag only when it neither writes, runs a program nor reads files named by data (a list of names) on both the BSD and GNU program. The check confines the names in a command, not what they resolve to, so a flag that follows links is listed like any other, except `find -L` (and -follow), `du -L`, `rg -L/--follow` and `tree -l`: a link to a large folder makes their walk unbounded. A builtin that evaluates an argument or assigns a variable it names is held to what does neither (printf: formatConversions, formatEscapes). Fields: flags (whole words separated by spaces: --long, matched on the name before =, or a one-dash word such as find's -name), short (letters of a -x cluster that take no value), valued (letters whose value is the rest of the cluster; only when that is so on both platforms), countSuffix (units a -<digits> word may end with; -<digits> alone is always allowed), anyFlag (the program only prints its words), use (names of sets to add), maxOperands (non-flag words), operandPrefix (every operand starts with it), operandsOnlyWith (operands need one of these flags), takesNext (whole flags whose value is the next word, which is then neither a flag nor an operand; a rule that has it lists every listed flag taking a separate value it needs skipped), endOfOptions (after -- words are operands, never flags), optionsFirst (no word after the first operand is a flag), responseFiles (a word starting with @ names a file of arguments), askIfContains (a word holding one asks), operandNotPrefix (an operand starting with it asks), firstOperand (the first operand, if any, is one of these words), formatConversions and formatEscapes (the first operand is a format whose every % is %[-0-9.]* then one of the conversions, and every backslash is followed by one of the escapes), subcommands (git: the word after the program). Never list an abbreviation of a flag that is left out.",
   "sets": {
     "help": { "flags": "--help --version" },
     "sums": {
@@ -35,8 +35,8 @@
   "programs": {
     "ls": {
       "use": ["help"],
-      "flags": "--all --almost-all --author --escape --ignore-backups --color --directory --classify --file-type --format --full-time --group-directories-first --no-group --human-readable --si --hide --hyperlink --indicator-style --inode --kibibytes --numeric-uid-gid --literal --hide-control-chars --show-control-chars --quote-name --quoting-style --reverse --recursive --size --sort --time --time-style --context --block-size",
-      "short": "@ABCFGIOPRSTUWabcdefghiklmnopqrstuvxy1%,XZ",
+      "flags": "--all --almost-all --author --escape --ignore-backups --color --dereference --dereference-command-line --dereference-command-line-symlink-to-dir --directory --classify --file-type --format --full-time --group-directories-first --no-group --human-readable --si --hide --hyperlink --indicator-style --inode --kibibytes --numeric-uid-gid --literal --hide-control-chars --show-control-chars --quote-name --quoting-style --reverse --recursive --size --sort --time --time-style --context --block-size",
+      "short": "@ABCFGHILOPRSTUWabcdefghiklmnopqrstuvxy1%,XZ",
       "valued": "w"
     },
     "cat": {
@@ -130,8 +130,8 @@
     },
     "diff": {
       "use": ["help"],
-      "flags": "--normal --old-line-format --new-line-format --unchanged-line-format --brief --report-identical-files --context --unified --ed --rcs --side-by-side --width --left-column --suppress-common-lines --show-c-function --show-function-line --label --expand-tabs --initial-tab --tabsize --suppress-blank-empty --no-dereference --new-file --unidirectional-new-file --ignore-file-name-case --no-ignore-file-name-case --exclude --starting-file --ignore-case --ignore-tab-expansion --ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --text --strip-trailing-cr --ifdef --minimal --speed-large-files --color",
-      "short": "qsceuynptTNPiEZbwBaduf",
+      "flags": "--normal --old-line-format --new-line-format --unchanged-line-format --brief --report-identical-files --context --unified --ed --rcs --side-by-side --width --left-column --suppress-common-lines --show-c-function --show-function-line --label --expand-tabs --initial-tab --tabsize --suppress-blank-empty --recursive --no-dereference --new-file --unidirectional-new-file --ignore-file-name-case --no-ignore-file-name-case --exclude --starting-file --ignore-case --ignore-tab-expansion --ignore-trailing-space --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-matching-lines --text --strip-trailing-cr --ifdef --minimal --speed-large-files --color",
+      "short": "qsceuynptTrNPiEZbwBaduf",
       "valued": "CUWFLxSDI"
     },
     "sort": {
@@ -160,7 +160,7 @@
       "endOfOptions": true
     },
     "find": {
-      "flags": "-name -iname -path -ipath -wholename -iwholename -lname -ilname -regex -iregex -regextype -type -maxdepth -mindepth -depth -d -mtime -mmin -ctime -cmin -atime -amin -newer -newermt -anewer -cnewer -size -empty -perm -user -group -uid -gid -nouser -nogroup -links -inum -samefile -readable -writable -executable -daystart -xdev -mount -prune -quit -print -print0 -printf -ls -not -a -o -and -or -true -false -E -P -x -s",
+      "flags": "-name -iname -path -ipath -wholename -iwholename -lname -ilname -regex -iregex -regextype -type -xtype -maxdepth -mindepth -depth -d -mtime -mmin -ctime -cmin -atime -amin -newer -newermt -anewer -cnewer -size -empty -perm -user -group -uid -gid -nouser -nogroup -links -inum -samefile -readable -writable -executable -daystart -xdev -mount -prune -quit -print -print0 -printf -ls -not -a -o -and -or -true -false -E -H -P -x -s",
       "countSuffix": "bcwkMGTPsmhd",
       "takesNext": "-perm"
     },
@@ -205,8 +205,8 @@
     },
     "stat": {
       "use": ["help"],
-      "flags": "--format --printf --file-system --terse",
-      "short": "Fnqlrsx",
+      "flags": "--dereference --format --printf --file-system --terse",
+      "short": "FLnqlrsx",
       "valued": "cft"
     },
     "tree": {
@@ -217,7 +217,7 @@
     "du": {
       "use": ["help"],
       "flags": "--all --apparent-size --block-size --bytes --total --max-depth --human-readable --inodes --count-links --no-dereference --one-file-system --separate-dirs --si --summarize --threshold --time --time-style --exclude --null",
-      "short": "0APSabcghklmnrsx",
+      "short": "0AHPSabcghklmnrsx",
       "valued": "dBtI"
     },
     "df": {
@@ -345,7 +345,7 @@
           "short": "drtlz"
         },
         "cat-file": {
-          "flags": "--batch --batch-check --batch-all-objects --unordered --allow-unknown-type --mailmap",
+          "flags": "--batch --batch-check --batch-all-objects --unordered --allow-unknown-type --mailmap --follow-symlinks",
           "short": "ptse"
         },
         "grep": {

@@ -712,7 +712,9 @@ fn stays_inside(word: &str, root: Option<&Path>) -> bool {
     parts.into_iter().all(|p| path_inside(p, root))
 }
 
-fn path_inside(p: &str, root: Option<&Path>) -> bool {
+/// The one rule on a path's text: no `..` component, no `~`, an absolute path only below the root
+/// (or `/dev/null`).
+pub(super) fn path_inside(p: &str, root: Option<&Path>) -> bool {
     if p.split('/').any(|c| c == "..") || p.starts_with('~') {
         return false;
     }
@@ -740,8 +742,9 @@ mod tests {
         );
     }
 
-    /// Only one unquoted digit touching the operator is a descriptor; any other word before `>`
-    /// is an argument the shell passes on (`uniq a 2026>/dev/null` writes the file `2026`).
+    /// Only one bare digit touching the operator is a descriptor in every shell. A quoted or
+    /// escaped number is an argument everywhere; on any other bare number the shells disagree, so
+    /// the line asks (`uniq a 2026>/dev/null` writes the file `2026` in zsh, dash and ksh).
     #[test]
     fn a_number_before_a_redirection_is_an_argument_unless_it_is_a_descriptor() {
         for c in [
@@ -756,6 +759,19 @@ mod tests {
             r#"git branch "2">/dev/null"#,
             "git branch 12>/dev/null",
             r#"git tag "2">/dev/null"#,
+            // bash reads `12>` as a descriptor, so `--` turns into the pattern of `-e`
+            "rg -e 12>/dev/null -- --pre=sh n.md",
+            "rg --regexp 12>/dev/null -- --pre=sh n.md",
+            "rg -e 1\\\n2>/dev/null -- --pre=sh n.md",
+            "rg -e 2\\\n>/dev/null -- --pre=sh x",
+            "grep -e 12>/dev/null -- -f/etc/passwd a",
+            "ls 10>/dev/null",
+            "ls 12>/dev/null",
+            // zsh reads a digit before a continuation as an argument
+            "uniq a 2\\\n>/dev/null",
+            "xxd a 2\\\n>/dev/null",
+            "git branch 2\\\n>/dev/null",
+            "git tag 2\\\n>/dev/null",
             "ls 2>>f",
             "ls 1>&-",
             "ls {fd}>f",
@@ -771,9 +787,10 @@ mod tests {
             "ls 3>/dev/null",
             "ls >&2",
             "ls 2>>/dev/null",
-            "ls 12>/dev/null",
+            "echo x 2>/dev/null",
             "uniq a 2>/dev/null",
-            "uniq a 2\\\n>/dev/null",
+            "ls \\\n2>/dev/null",
+            "ls 2>\\\n/dev/null",
         ] {
             yes(c);
         }
@@ -832,42 +849,42 @@ mod tests {
         }
     }
 
-    /// A flag that follows links is not listed; `grep -R` and `file -L` are the two kept
-    /// exceptions (ADR 2026-11-30).
+    /// The check confines the names in a command, not what they resolve to (ADR 2026-11-30), so a
+    /// link flag is left out only where a link makes a walk unbounded.
     #[test]
-    fn flags_that_follow_links_ask_but_for_the_two_exceptions() {
+    fn link_flags_ask_only_where_a_link_makes_the_walk_unbounded() {
         for c in [
-            "ls -L",
-            "ls -LR .",
-            "ls -H a",
-            "ls --dereference",
-            "ls --dereference-command-line",
-            "stat -L a",
-            "stat --dereference a",
-            "git cat-file --follow-symlinks --batch",
-            "du -H .",
-            "du -shH .",
-            "du -L .",
-            "find -H . -name x",
             "find -L . -name x",
             "find . -follow",
-            "find . -xtype f",
+            "du -L .",
+            "du -shL .",
+            "du --dereference .",
             "rg -L x",
             "rg --follow x",
             "tree -l",
-            "diff -r a b",
-            "diff -ur a b",
-            "diff --recursive a b",
         ] {
             no(c);
         }
         for c in [
-            "ls -lR .",
-            "stat -x a",
+            "ls -L",
+            "ls -H a",
+            "ls --dereference a",
+            "ls --dereference-command-line a",
+            "ls --dereference-command-line-symlink-to-dir a",
+            "stat -L a",
+            "stat --dereference a",
+            "du -H .",
+            "du -shH .",
+            "find -H . -name x",
+            "find . -xtype f",
+            "diff -r a b",
+            "diff -ur a b",
+            "diff --recursive a b",
+            "git cat-file --follow-symlinks --batch",
             "file -L a",
-            "file --dereference a",
             "grep -R x .",
-            "grep --dereference-recursive x .",
+            "readlink -f a",
+            "realpath a",
         ] {
             yes(c);
         }

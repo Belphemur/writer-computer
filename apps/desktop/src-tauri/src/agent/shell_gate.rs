@@ -2430,10 +2430,12 @@ fn cd_targets(seg: &Segment) -> Vec<usize> {
 }
 
 /// Whether this `cd` leaves the shell in the vault, so the commands after it may run unasked.
-/// `to` is [`after_cd`]'s answer. The target is one plain word: an absolute path below the root,
-/// or a relative one whose `..` never climbs above where it starts (an earlier `cd` of the line
-/// may not have run, so what it climbs from is not certain). `~`, `-`, a bare `cd`, `popd`, a
-/// directory-stack `+N` and an expanded word do not count.
+/// `to` is [`after_cd`]'s answer. The one target is a plain word held to the read-only check's
+/// path rule ([`shell_readonly::path_inside`]: no `..` anywhere, no `~`, an absolute path only
+/// below the root). It is the last word, after no option but `-L` and `--`: `-P` follows a link
+/// before what comes after it, and zsh reads two words (`cd -old new`, `cd notes -L`) as a
+/// replacement in the current folder's path.
+/// A bare `cd`, `-`, `popd`, a directory-stack `+N` and an expanded word do not count.
 fn cd_stays_inside(seg: &Segment, to: Option<&Path>, root: &Path) -> bool {
     if seg.word_live.iter().any(|l| *l) {
         return false;
@@ -2441,21 +2443,15 @@ fn cd_stays_inside(seg: &Segment, to: Option<&Path>, root: &Path) -> bool {
     let [i] = cd_targets(seg)[..] else {
         return false;
     };
+    let options_known = i + 1 == seg.words.len()
+        && seg.words[1..i]
+            .iter()
+            .all(|w| matches!(w.as_str(), "-L" | "--"));
     let target = seg.words[i].as_str();
-    if target.starts_with(['~', '+']) {
-        return false;
-    }
-    let mut depth = 0i32;
-    let climbs = !Path::new(target).is_absolute()
-        && target.split('/').any(|c| {
-            depth += match c {
-                ".." => -1,
-                "" | "." => 0,
-                _ => 1,
-            };
-            depth < 0
-        });
-    !climbs && to.is_some_and(|p| p.starts_with(root))
+    options_known
+        && !target.starts_with('+')
+        && shell_readonly::path_inside(target, Some(root))
+        && to.is_some_and(|p| p.starts_with(root))
 }
 
 /// The word that is the program of a segment: past assignments, the plain wrappers, `env` (and its

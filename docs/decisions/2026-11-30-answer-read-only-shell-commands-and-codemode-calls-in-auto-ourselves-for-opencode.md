@@ -128,7 +128,7 @@ The list named each program's writing or running arguments, so a flag nobody had
 - After `--` a word is judged as a flag, except where the rule says `endOfOptions` (grep, `rg`, `printf`). For `maxOperands` rules (`uniq`, `xxd`) every word after the first operand is an operand, dash or not: BSD programs read it as the output file. A `--` that may be the value of the flag before it ends nothing.
 - A word starting with `@` asks only for a program that reads response files (`responseFiles`: `strings`; the macOS manual pages of the other listed programs name none).
 - A word holding a text of `askIfContains` asks: `%G` (git's signature placeholders start the configured `gpg.program`), `signature` in `for-each-ref`, `branch` and `tag`, and `:/`, `:..`, `:(` (any long-form pathspec magic), `:!/`, `:^/` in any git word (a pathspec or `rev:path` that starts above the folder).
-- Flags that follow links are left out (`find -L`, `find -H`, `find -follow`, `find -xtype`, `rg -L`, `du -L`, `du -H`, `ls -L`, `ls -H`, `stat -L`, `tree -l`, `diff -r` (it follows the links it meets), `git cat-file --follow-symlinks`, with their long forms); `grep -R` and `file -L` stay.
+- (Superseded by the note on links below.) Flags that follow links are left out (`find -L`, `find -H`, `find -follow`, `find -xtype`, `rg -L`, `du -L`, `du -H`, `ls -L`, `ls -H`, `stat -L`, `tree -l`, `diff -r` (it follows the links it meets), `git cat-file --follow-symlinks`, with their long forms); `grep -R` and `file -L` stay.
 - A safe flag missing from the list costs a card; adding it is one word of JSON.
 - The scanner reads words as a POSIX shell does: a backslash-newline is deleted (also inside double quotes), only space, tab and newline separate words, words after the target of `&>` refuse the line (dash and ksh read `&` then `>`), and so does a here-document delimiter that only bash and zsh would see across two lines.
 
@@ -139,7 +139,16 @@ Residuals, accepted (review):
 
 ### Amended 2026-12-23, final review of the branch (decided in auto mode, review)
 
-- A word before `>` or `<` is a descriptor only when it is one ASCII digit typed bare. A quoted, escaped or longer number is an argument (`uniq a 2026>/dev/null` writes the file `2026` in zsh, dash and ksh).
+- A bare number touching `>` or `<` is a descriptor only when it is one ASCII digit with no line continuation in or after it. On any other bare number the shells disagree, so the line asks: bash reads `12>` as a descriptor where zsh, dash and ksh read an argument (`rg -e 12>/dev/null -- --pre=sh n.md` runs the note as a script in bash), and zsh reads `2\<newline>>` as an argument where the others read a descriptor. A quoted or escaped number is an argument in every shell.
 - `printf` is a builtin that evaluates a numeric argument (zsh and ksh run a substitution inside an array index) and assigns a variable (`%n`). Its format holds only `%[-0-9.]*[sbcq%]` and the escapes of `formatEscapes`: zsh reads `\u0025` as the `%` of a conversion, and `%\x6e` as `%n` (ksh too).
 - `git show-ref`, `git reflog -n 5` and `git reflog HEAD` are read-only.
-- In the shell gate, a `cd` leaves the rest of a rewritten line unasked only when it surely stays in the vault: a plain folder below the root, relative with no `..` that climbs above where it starts (an earlier `cd` may not have run). Before, `cd /etc && cat hosts && python3 -c 1` ran the `cat` unasked.
+- In the shell gate, a `cd` leaves the rest of a rewritten line unasked only when its words surely name a folder in the vault: one plain target held to the read-only list's path rule (no `..` anywhere, no `~`, an absolute path only below the root), as the last word, after no option but `-L` and `--`. `-P` follows a link and then takes the parent of where it leads (`cd -P link/..`), and zsh reads two words (`cd -old new`, `cd notes -L`) as a replacement in the current folder's path. Before, `cd /etc && cat hosts && python3 -c 1` ran the `cat` unasked. Residual: a `CDPATH` exported by the user's own shell profile can send `cd d` elsewhere (setting it in the line already asks).
+
+### Amended 2026-12-23: the check confines names, not link targets (decided in auto mode, review)
+
+The check confines the names in the command, not what they resolve to. A link inside the vault that leads out can be read by any listed program. Making links a boundary needs a check on disk (`fs_entry.rs`), not flags. `cat link/f`, `diff dA dB` and `rg x link` read through such a link with no card, and `find . -type l` lists them, so a link flag reaches nothing an operand cannot already name.
+
+This supersedes the sentence of the first 2026-12-23 note that left every link-following flag out:
+
+- Listed again: `ls -L` and `-H` (with their long forms), `stat -L`, `du -H`, `find -H`, `find -xtype`, `diff -r`, `git cat-file --follow-symlinks`. `grep -R`, `file -L`, `readlink -f`, `realpath` and the `find` tests stay.
+- Still left out, because a link to a large folder makes the walk unbounded: `find -L` (and `-follow`), `du -L`, `rg -L`/`--follow`, `tree -l`. This bounds those four only: `ls -RL`, `diff -r` and `grep -R` walk through links too.

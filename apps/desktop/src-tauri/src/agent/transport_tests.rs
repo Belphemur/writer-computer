@@ -2496,39 +2496,114 @@ fn a_steer_lost_with_its_process_is_reported() {
     assert_eq!(sent(&fa), ["first", "turn left"], "not replayed");
 }
 
-/// A line reported undelivered before `init` is out of the replay: the process dying afterwards
-/// sends the turn's message again, not the reported one (`HandOff`: never both). Both ways a line
-/// is reported while the process lives: the receipt watchdog (a steer) and Stop (a queued line).
+/// A line the watchdog reported undelivered before `init` is out of the replay: the process dying
+/// afterwards sends the turn's message again, not the reported one (`HandOff`: never both).
 #[test]
 fn a_line_reported_undelivered_before_init_is_never_replayed() {
-    for stop in [false, true] {
-        let w = Window::with_timing(2.0, |t| {
-            if stop {
-                t.cancel_grace = Duration::from_secs(60);
-            }
-        });
-        let (a, fa) = w.idle_chat(1);
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    a.send(message("first")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    let line = Outgoing {
+        message_id: Some(QUEUED.into()),
+        ..Outgoing::text("turn left")
+    };
+    a.steer(line, QUEUED).unwrap();
+    wait_for("the report", || undelivered(&a) == [QUEUED]);
+    die(&a, &fa);
+    wait_for("the replay", || sent(&fa).len() == 3);
+    // a replayed line waits behind the turn's message: finish that turn to see it go
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(sent(&fa), ["first", "turn left", "first"]);
+    assert_eq!(undelivered(&a), [QUEUED]);
+}
+
+/// A process that dies by itself after Stop, before the watchdog's kill, is that kill: before
+/// `init` nothing was taken, so nothing runs again and every written message is reported.
+#[test]
+fn an_exit_after_stop_before_init_never_runs_the_stopped_message_again() {
+    for resume_missing in [false, true] {
+        let w = Window::with_timing(2.0, |t| t.cancel_grace = Duration::from_secs(60));
+        let (a, fa) = if resume_missing {
+            w.chat(1)
+        } else {
+            w.idle_chat(1)
+        };
+        if resume_missing {
+            a.rebind("55555555-5555-4555-8555-555555555555".into());
+        }
+        let (_started, finished) = count_turn_points(&w.sessions, &a.chat_id);
         a.send(message("first")).unwrap();
         wait_for("written", || sent(&fa).len() == 1);
         let line = Outgoing {
             message_id: Some(QUEUED.into()),
             ..Outgoing::text("turn left")
         };
-        if stop {
-            a.queue_line(line, QUEUED).unwrap();
-            a.cancel();
-        } else {
-            a.steer(line, QUEUED).unwrap();
-        }
-        wait_for("the report", || undelivered(&a) == [QUEUED]);
-        die(&a, &fa);
-        wait_for("the replay", || sent(&fa).len() == 3);
-        // a replayed line waits behind the turn's message: finish that turn to see it go
-        fa.events(vec![finished_event(TurnFinishReason::Completed)]);
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(sent(&fa), ["first", "turn left", "first"], "stop={stop}");
-        assert_eq!(undelivered(&a), [QUEUED], "stop={stop}");
+        a.queue_line(line, QUEUED).unwrap();
+        a.cancel();
+        let restart = a.settle_exit(fa.gen.load(Ordering::SeqCst), killed(resume_missing));
+        assert!(restart.is_none(), "resume_missing={resume_missing}");
+        wait_for("the finish", || finished.load(Ordering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sent(&fa), ["first", "turn left"], "not replayed");
+        assert_eq!(undelivered(&a), [QUEUED, "first"]);
+        assert_eq!(a.state(), AgentSessionState::Idle);
+        assert_eq!(finished.load(Ordering::SeqCst), 1, "once");
     }
+}
+
+/// After `init` the message was taken: the same exit settles the turn as stopped, with no respawn,
+/// no "connection lost" and nothing reported.
+#[test]
+fn an_exit_after_stop_settles_the_turn_as_stopped() {
+    let w = Window::with_timing(2.0, |t| t.cancel_grace = Duration::from_secs(60));
+    let (a, fa) = w.idle_chat(1);
+    let (_started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    a.send(message("first")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    fa.events(vec![started()]);
+    wait_for("init", || {
+        has(&a.snapshot(0).1, |e| {
+            matches!(e, AgentEvent::SessionStarted { .. })
+        })
+    });
+    a.cancel();
+    let restart = a.settle_exit(fa.gen.load(Ordering::SeqCst), killed(false));
+    assert!(restart.is_none());
+    wait_for("the finish", || finished.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(finished.load(Ordering::SeqCst), 1, "once");
+    assert_eq!(sent(&fa), ["first"]);
+    assert!(undelivered(&a).is_empty());
+    assert_eq!(a.state(), AgentSessionState::Idle);
+    let events = a.snapshot(0).1;
+    assert!(!has(&events, |e| matches!(e, AgentEvent::Error { .. })));
+    assert!(has(&events, |e| matches!(
+        e,
+        AgentEvent::SessionEnded {
+            reason: SessionEndReason::Killed,
+            ..
+        }
+    )));
+}
+
+/// Stop forgets a steer the backend has not echoed: it is taken back and reported, once.
+#[test]
+fn a_steer_pending_at_stop_is_discarded_and_reported() {
+    let r = Rig::new();
+    r.send("work");
+    r.fake.events(vec![started()]);
+    r.until("init seen", |s, _| s == AgentSessionState::Running);
+    let id = "22222222-2222-4222-8222-222222222222";
+    r.session
+        .steer(Outgoing::text("change course"), id)
+        .unwrap();
+    r.session.cancel();
+    assert_eq!(r.fake.count(|c| *c == Call::Discard(id.into())), 1);
+    r.fake.events(vec![finished(TurnFinishReason::Interrupted)]);
+    r.idle();
+    assert_eq!(undelivered(&r.session), [id]);
 }
 
 /// While a new session waits for the history it must carry (`reseeding`), a second exit and a

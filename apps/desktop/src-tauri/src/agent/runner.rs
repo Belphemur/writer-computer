@@ -125,7 +125,8 @@ enum Closing {
     Closed,
     /// Window closed, vault switched, trust revoked, app exit.
     Shutdown,
-    /// The cancel watchdog killed a process that ignored the interrupt.
+    /// The cancel watchdog killed a process that ignored the interrupt, or the process exited by
+    /// itself under a Stop (`settle_exit`).
     Killed,
     /// Writer restarts the process itself (permission-mode fallback): silent.
     Restart,
@@ -2626,7 +2627,12 @@ impl Session {
             let unacked = std::mem::take(&mut g.unechoed);
             g.echo_hold = false;
             self.live.store(false, Ordering::SeqCst);
-            let closing = g.closing.take();
+            // a process that dies by itself under a Stop is the kill it was about to become:
+            // nothing it was given runs again
+            let closing = g
+                .closing
+                .take()
+                .or_else(|| (g.state == AgentSessionState::Cancelling).then_some(Closing::Killed));
             let mid_turn = g.turn_active || !g.pending.is_empty();
             let init_seen = g.init_seen;
             let clean = code == Some(0) && signal.is_none();
@@ -2637,14 +2643,22 @@ impl Session {
                 && (session_unknown || !clean);
             // What the next process is given again, decided first: a planned restart sends what
             // was never acknowledged; a death before `init` took nothing of what it was given.
-            let inflight = std::mem::take(&mut g.inflight);
-            let replay: Vec<Outgoing> = match closing {
+            let mut inflight = std::mem::take(&mut g.inflight);
+            let mut replay: Vec<Outgoing> = Vec::new();
+            // stopped before `init`: never taken and never replayed, so it is reported
+            let mut untaken: Vec<Outgoing> = Vec::new();
+            match closing {
                 Some(Closing::Restart) | Some(Closing::Idle) => {
-                    unacked.iter().map(|u| u.out.clone()).collect()
+                    replay = unacked.iter().map(|u| u.out.clone()).collect()
                 }
-                None if resume_missing || (mid_turn && !init_seen) => inflight,
-                _ => Vec::new(),
-            };
+                Some(Closing::Killed) if !init_seen => {
+                    // the written lines among them are reported below, by their receipt ids
+                    inflight.retain(|o| !unacked.iter().any(|u| u.out == *o));
+                    untaken = inflight;
+                }
+                None if resume_missing || (mid_turn && !init_seen) => replay = inflight,
+                _ => {}
+            }
             // every other unacknowledged line is lost with the process: the pane hears it
             for u in unacked.iter().filter(|u| !replay.contains(&u.out)) {
                 self.report_unechoed(&mut g, u);
@@ -2670,6 +2684,13 @@ impl Session {
                 }
                 Some(Closing::Killed) => {
                     g.turn_active = false;
+                    self.report_dropped(
+                        untaken
+                            .iter()
+                            .filter_map(|o| o.message_id.clone())
+                            .collect(),
+                    );
+                    Self::give_back_notes(&mut g, untaken);
                     let emptied = self.drop_queue(&mut g);
                     self.report_dropped(emptied.ids);
                     finish = emptied.owed;
@@ -3517,14 +3538,11 @@ impl Session {
         });
     }
 
-    /// Forget every written message (the user's stop, a failed turn). A queued line is also taken
-    /// out of the CLI's queue (best effort, no answer awaited) and its chip told it is gone
-    /// (`steer-undelivered`); a steer has no chip.
+    /// Forget every written message (the user's stop, a failed turn): each one, steer or queued
+    /// line, is taken out of the CLI's queue (best effort, no answer awaited) and reported
+    /// (`steer-undelivered`), so the pane marks its card or chip.
     fn forget_unechoed(&self, g: &mut Inner) {
         for u in std::mem::take(&mut g.unechoed) {
-            if u.kind != LineKind::Queued {
-                continue;
-            }
             if g.ready {
                 self.transport.discard(&u.uuid);
             }
