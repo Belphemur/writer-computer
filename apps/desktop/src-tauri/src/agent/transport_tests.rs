@@ -2353,6 +2353,199 @@ fn a_message_dropped_with_no_command_to_answer_is_told_as_undelivered() {
     wait_for("told", || undelivered(&a) == ["waiting".to_string()]);
 }
 
+/// Runs a turn of `s` that edits `note` (`Edit`, then the write the tool would do) and leaves it
+/// open.
+fn edit_in_turn(s: &Arc<Session>, fake: &Fake, note: &std::path::Path, after: &str) {
+    wait_for("written", || !sent(fake).is_empty());
+    fake.events(vec![
+        started(),
+        AgentEvent::ToolCallStarted {
+            tool_call_id: "ed".into(),
+            tool: "Edit".into(),
+            parent_tool_call_id: None,
+            message_id: "m1".into(),
+            foreign: false,
+        },
+        AgentEvent::ToolCallInput {
+            tool_call_id: "ed".into(),
+            input: json!({"file_path": note}),
+            writer_command: None,
+        },
+    ]);
+    // inbound is read in order: the pre-image is taken once the next line is in
+    fake.events(vec![text("edited")]);
+    wait_for("the edit", || {
+        has(&s.snapshot(0).1, |e| matches!(e, AgentEvent::Text { .. }))
+    });
+    std::fs::write(note, after).unwrap();
+}
+
+fn cards(s: &Session) -> Vec<TurnChangesSummary> {
+    let (_, events) = s.snapshot(0);
+    events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            AgentEvent::TurnChanges(c) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn that ends with its process closes its change record there: it gets its own card, the
+/// next turn's card does not hold its files, and its Undo never takes back a later edit.
+#[test]
+fn a_turn_that_ends_with_its_process_gets_its_own_card() {
+    for killed_after_stop in [false, true] {
+        let w = Window::new(2.0);
+        let (a, fa) = w.idle_chat(1);
+        let note = w.root.join("n.md");
+        std::fs::write(&note, "original\n").unwrap();
+        a.send(message("one")).unwrap();
+        edit_in_turn(&a, &fa, &note, "agent\n");
+        if killed_after_stop {
+            a.cancel();
+            wait_for("the kill", || {
+                fa.count(|c| *c == Call::Close(Close::Kill)) == 1
+            });
+        }
+        die(&a, &fa);
+        let dead = cards(&a);
+        assert_eq!(dead.len(), 1, "killed={killed_after_stop}: {dead:?}");
+        assert_eq!(dead[0].files[0].path, "n.md");
+
+        let mine = std::fs::read_to_string(&note).unwrap() + "MY OWN EDIT\n";
+        std::fs::write(&note, &mine).unwrap();
+        a.send(message("two")).unwrap();
+        wait_for("written", || sent(&fa).len() == 2);
+        fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+        wait_for("idle", || a.state() == AgentSessionState::Idle);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(cards(&a).len(), 1, "the second turn changed nothing");
+
+        let out = w
+            .sessions
+            .changes()
+            .revert(&a.chat_id, &dead[0].turn_id, &w.root, &["n.md".into()])
+            .unwrap();
+        assert_eq!(out[0].result, RevertResult::ChangedSince);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), mine);
+    }
+}
+
+const QUEUED: &str = "33333333-3333-4333-8333-333333333333";
+
+/// A line queued into a process that dies before `init` goes to the next one, once, and is not
+/// reported as dropped. The same holds for a resume that found no conversation.
+#[test]
+fn a_queued_line_that_is_replayed_is_not_reported_dropped() {
+    for resume_missing in [false, true] {
+        let w = Window::new(2.0);
+        let (a, fa) = if resume_missing {
+            w.chat(1)
+        } else {
+            w.idle_chat(1)
+        };
+        if resume_missing {
+            a.rebind("55555555-5555-4555-8555-555555555555".into());
+        }
+        a.send(message("first")).unwrap();
+        wait_for("written", || sent(&fa).len() == 1);
+        let line = Outgoing {
+            message_id: Some(QUEUED.into()),
+            ..Outgoing::text("also")
+        };
+        a.queue_line(line, QUEUED).unwrap();
+        assert_eq!(sent(&fa), ["first", "also"]);
+        let restart = a
+            .settle_exit(fa.gen.load(Ordering::SeqCst), killed(resume_missing))
+            .unwrap();
+        run_respawn(&a, restart);
+        wait_for("the replay", || sent(&fa).len() == 3);
+        fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+        wait_for("the line", || sent(&fa).len() == 4);
+        assert_eq!(sent(&fa), ["first", "also", "first", "also"]);
+        assert!(
+            undelivered(&a).is_empty(),
+            "resume_missing={resume_missing}: {:?}",
+            undelivered(&a)
+        );
+    }
+}
+
+/// A steer written after `init` and never echoed is lost with the process: it is reported, once.
+#[test]
+fn a_steer_lost_with_its_process_is_reported() {
+    let w = Window::with_timing(2.0, |t| t.steer_ack = Duration::from_secs(60));
+    let (a, fa) = w.idle_chat(1);
+    a.send(message("first")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    fa.events(vec![started()]);
+    wait_for("init", || {
+        has(&a.snapshot(0).1, |e| {
+            matches!(e, AgentEvent::SessionStarted { .. })
+        })
+    });
+    let steer = Outgoing {
+        message_id: Some(QUEUED.into()),
+        ..Outgoing::text("turn left")
+    };
+    a.steer(steer, QUEUED).unwrap();
+    die(&a, &fa);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(undelivered(&a), [QUEUED]);
+    assert_eq!(sent(&fa), ["first", "turn left"], "not replayed");
+}
+
+/// While a new session waits for the history it must carry (`reseeding`), a second exit and a
+/// Stop both leave one account of the message: sent again once, or dropped and answered.
+#[test]
+fn a_second_exit_while_the_history_is_still_to_be_replayed_keeps_the_message_once() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (_started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    a.rebind("55555555-5555-4555-8555-555555555555".into());
+    a.send(message("first")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    let restart = a
+        .settle_exit(fa.gen.load(Ordering::SeqCst), killed(true))
+        .unwrap();
+    // the history is not replayed yet; a process started for it meanwhile dies too
+    a.ensure_process().unwrap();
+    let again = a.settle_exit(fa.gen.load(Ordering::SeqCst), killed(false));
+    assert_eq!(sent(&fa).len(), 1, "nothing goes out before the history");
+    assert!(undelivered(&a).is_empty());
+    run_respawn(&a, restart);
+    if let Some(r) = again {
+        run_respawn(&a, r);
+    }
+    wait_for("the replay", || sent(&fa) == ["first", "first"]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sent(&fa).len(), 2, "once");
+    assert!(undelivered(&a).is_empty());
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("the finish", || finished.load(Ordering::SeqCst) == 1);
+}
+
+#[test]
+fn a_stop_while_the_history_is_still_to_be_replayed_drops_the_message_and_answers_it() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (_started, finished) = count_turn_points(&w.sessions, &a.chat_id);
+    a.rebind("55555555-5555-4555-8555-555555555555".into());
+    a.send(message("first")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    let restart = a
+        .settle_exit(fa.gen.load(Ordering::SeqCst), killed(true))
+        .unwrap();
+    assert_eq!(a.cancel().dropped, ["first"]);
+    run_respawn(&a, restart);
+    wait_for("the finish", || finished.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sent(&fa).len(), 1);
+    assert_eq!(finished.load(Ordering::SeqCst), 1, "once");
+    assert!(undelivered(&a).is_empty(), "told once, by the answer");
+}
+
 /// A turn whose process died before it took the message is replayed under the number its start
 /// was told, and finished once, under that number.
 #[test]

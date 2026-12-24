@@ -1,5 +1,5 @@
 {
-  "$comment": "The one list of shell programs that only read (ADR 2026-11-30 read-only shell). Read by src-tauri/src/agent/shell_readonly.rs; a command is read-only only when every segment is a program of this list with nothing but its listed flags. A program or flag not listed asks. List a flag only when it neither writes, runs a program, follows a link nor reads files named by data (a list of names) on both the BSD and GNU program. Fields: flags (whole words separated by spaces: --long, matched on the name before =, or a one-dash word such as find's -name), short (letters of a -x cluster that take no value), valued (letters whose value is the rest of the cluster; only when that is so on both platforms), countSuffix (units a -<digits> word may end with; -<digits> alone is always allowed), anyFlag (the program only prints its words), use (names of sets to add), maxOperands (non-flag words), operandPrefix (every operand starts with it), operandsOnlyWith (operands need one of these flags), takesNext (whole flags whose value is the next word, which is then neither a flag nor an operand; a rule that has it lists every listed flag taking a separate value it needs skipped), endOfOptions (after -- words are operands, never flags), optionsFirst (no word after the first operand is a flag), responseFiles (a word starting with @ names a file of arguments), askIfContains (a word holding one asks), operandNotPrefix (an operand starting with it asks), firstOperand (the first operand, if any, is this word), subcommands (git: the word after the program). Never list an abbreviation of a flag that is left out.",
+  "$comment": "The one list of shell programs that only read (ADR 2026-11-30 read-only shell). Read by src-tauri/src/agent/shell_readonly.rs; a command is read-only only when every segment is a program of this list with nothing but its listed flags. A program or flag not listed asks. List a flag only when it neither writes, runs a program, follows a link nor reads files named by data (a list of names) on both the BSD and GNU program. Two link followers are kept, by the ADR: `grep -R` and `file -L`, which read a link inside the vault no further than reading that path by name already does (the judge reads text, not the disk). A builtin that evaluates an argument or assigns a variable it names is held to what does neither (printf: formatConversions, formatEscapes). Fields: flags (whole words separated by spaces: --long, matched on the name before =, or a one-dash word such as find's -name), short (letters of a -x cluster that take no value), valued (letters whose value is the rest of the cluster; only when that is so on both platforms), countSuffix (units a -<digits> word may end with; -<digits> alone is always allowed), anyFlag (the program only prints its words), use (names of sets to add), maxOperands (non-flag words), operandPrefix (every operand starts with it), operandsOnlyWith (operands need one of these flags), takesNext (whole flags whose value is the next word, which is then neither a flag nor an operand; a rule that has it lists every listed flag taking a separate value it needs skipped), endOfOptions (after -- words are operands, never flags), optionsFirst (no word after the first operand is a flag), responseFiles (a word starting with @ names a file of arguments), askIfContains (a word holding one asks), operandNotPrefix (an operand starting with it asks), firstOperand (the first operand, if any, is one of these words), formatConversions and formatEscapes (the first operand is a format whose every % is %[-0-9.]* then one of the conversions, and every backslash is followed by one of the escapes), subcommands (git: the word after the program). Never list an abbreviation of a flag that is left out.",
   "sets": {
     "help": { "flags": "--help --version" },
     "sums": {
@@ -35,8 +35,8 @@
   "programs": {
     "ls": {
       "use": ["help"],
-      "flags": "--all --almost-all --author --escape --ignore-backups --color --directory --classify --file-type --format --full-time --group-directories-first --no-group --human-readable --si --dereference-command-line --hide --hyperlink --indicator-style --inode --kibibytes --dereference --numeric-uid-gid --literal --hide-control-chars --show-control-chars --quote-name --quoting-style --reverse --recursive --size --sort --time --time-style --context --block-size",
-      "short": "@ABCFGHILOPRSTUWabcdefghiklmnopqrstuvxy1%,XZ",
+      "flags": "--all --almost-all --author --escape --ignore-backups --color --directory --classify --file-type --format --full-time --group-directories-first --no-group --human-readable --si --hide --hyperlink --indicator-style --inode --kibibytes --numeric-uid-gid --literal --hide-control-chars --show-control-chars --quote-name --quoting-style --reverse --recursive --size --sort --time --time-style --context --block-size",
+      "short": "@ABCFGIOPRSTUWabcdefghiklmnopqrstuvxy1%,XZ",
       "valued": "w"
     },
     "cat": {
@@ -166,7 +166,12 @@
     },
     "pwd": { "use": ["help"], "short": "LP" },
     "echo": { "anyFlag": true },
-    "printf": { "optionsFirst": true, "endOfOptions": true },
+    "printf": {
+      "optionsFirst": true,
+      "endOfOptions": true,
+      "formatConversions": "sbcq%",
+      "formatEscapes": "abefnrtv\\\"'"
+    },
     "true": { "anyFlag": true },
     "false": { "anyFlag": true },
     "which": { "use": ["help"], "flags": "--all", "short": "as" },
@@ -200,8 +205,8 @@
     },
     "stat": {
       "use": ["help"],
-      "flags": "--format --printf --dereference --file-system --terse",
-      "short": "FLnqlrsx",
+      "flags": "--format --printf --file-system --terse",
+      "short": "Fnqlrsx",
       "valued": "cft"
     },
     "tree": {
@@ -277,7 +282,7 @@
     },
     "git": {
       "globalFlags": ["--no-pager", "--no-optional-locks"],
-      "askIfContains": [":/", ":..", ":(top", ",top)", ":!/", ":^/"],
+      "askIfContains": [":/", ":..", ":(", ":!/", ":^/"],
       "subcommands": {
         "status": {
           "flags": "--short --branch --show-stash --porcelain --long --verbose --untracked-files --ignored --ignore-submodules --null --column --no-column --ahead-behind --no-ahead-behind --renames --no-renames --find-renames",
@@ -313,7 +318,15 @@
           "flags": "--quiet --timestamp --header --bisect --use-bitmap-index --filter --missing --disk-usage --object-names --no-object-names",
           "valued": "n"
         },
-        "reflog": { "use": ["gitHistory"], "firstOperand": "show" },
+        "reflog": {
+          "use": ["gitHistory"],
+          "takesNext": "-n",
+          "firstOperand": "show HEAD"
+        },
+        "show-ref": {
+          "flags": "--head --heads --branches --tags --hash --abbrev --dereference --verify --quiet --exists",
+          "short": "dsq"
+        },
         "merge-base": {
           "flags": "--all --octopus --independent --is-ancestor --fork-point",
           "short": "a"
@@ -332,7 +345,7 @@
           "short": "drtlz"
         },
         "cat-file": {
-          "flags": "--batch --batch-check --batch-all-objects --unordered --follow-symlinks --allow-unknown-type --mailmap",
+          "flags": "--batch --batch-check --batch-all-objects --unordered --allow-unknown-type --mailmap",
           "short": "ptse"
         },
         "grep": {

@@ -2415,14 +2415,47 @@ fn after_cd(seg: &Segment, cwd: Option<&Path>, ctx: &Cx) -> Option<PathBuf> {
     if seg.words[0] == "popd" {
         return None;
     }
-    let args: Vec<usize> = (1..seg.words.len())
-        .filter(|&i| !(seg.words[i].starts_with('-') && seg.words[i].len() > 1))
-        .collect();
-    match args.as_slice() {
+    match cd_targets(seg).as_slice() {
         [] if seg.words[0] == "cd" => ctx.home.clone(),
         [i] if !seg.word_live[*i] && seg.words[*i] != "-" => resolve(&seg.words[*i], cwd, ctx),
         _ => None,
     }
+}
+
+/// The words of a `cd` that name where it goes (options skipped; `-` is a target).
+fn cd_targets(seg: &Segment) -> Vec<usize> {
+    (1..seg.words.len())
+        .filter(|&i| !(seg.words[i].starts_with('-') && seg.words[i].len() > 1))
+        .collect()
+}
+
+/// Whether this `cd` leaves the shell in the vault, so the commands after it may run unasked.
+/// `to` is [`after_cd`]'s answer. The target is one plain word: an absolute path below the root,
+/// or a relative one whose `..` never climbs above where it starts (an earlier `cd` of the line
+/// may not have run, so what it climbs from is not certain). `~`, `-`, a bare `cd`, `popd`, a
+/// directory-stack `+N` and an expanded word do not count.
+fn cd_stays_inside(seg: &Segment, to: Option<&Path>, root: &Path) -> bool {
+    if seg.word_live.iter().any(|l| *l) {
+        return false;
+    }
+    let [i] = cd_targets(seg)[..] else {
+        return false;
+    };
+    let target = seg.words[i].as_str();
+    if target.starts_with(['~', '+']) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let climbs = !Path::new(target).is_absolute()
+        && target.split('/').any(|c| {
+            depth += match c {
+                ".." => -1,
+                "" | "." => 0,
+                _ => 1,
+            };
+            depth < 0
+        });
+    !climbs && to.is_some_and(|p| p.starts_with(root))
 }
 
 /// The word that is the program of a segment: past assignments, the plain wrappers, `env` (and its
@@ -2674,11 +2707,13 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             }
             Part::Skill { run } => skills.push((index, run)),
         }
+        // where the shell is after this command
+        let moved = is_cd(seg).then(|| after_cd(seg, at.as_deref(), ctx));
         if !replaced {
             // a command the gate did not replace has to be read-only, or the line asks
-            let readonly = if is_cd(seg) {
-                // moving the shell changes nothing outside it, unless the target is computed
-                !seg.word_live.iter().any(|l| *l)
+            let readonly = if let Some(to) = &moved {
+                // a `cd` reads nothing itself, but what follows runs where it went
+                cd_stays_inside(seg, to.as_deref(), &ctx.root)
             } else {
                 segment_text(seg, command)
                     .is_none_or(|t| shell_readonly::is_read_only(t, Some(&ctx.root)))
@@ -2688,8 +2723,8 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             }
             asks |= runs;
         }
-        if is_cd(seg) {
-            at = after_cd(seg, at.as_deref(), ctx);
+        if let Some(to) = moved {
+            at = to;
         }
         prev = Some(seg);
     }

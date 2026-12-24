@@ -3699,6 +3699,126 @@
         "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
+    },
+    {
+      "name": "cd out: /etc",
+      "input": "cd /etc && cat hosts && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd /etc && cat hosts && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: ~",
+      "input": "cd ~ && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd ~ && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: bare cd",
+      "input": "cd && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: ..",
+      "input": "cd .. && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd .. && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: -",
+      "input": "cd - && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd - && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: a variable",
+      "input": "cd \"$X\" && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd \"$X\" && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: dots that climb",
+      "input": "cd notes/..//.. && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd notes/..//.. && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: an earlier cd may not have run",
+      "input": "cd notes | true; cd .. && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd notes | true; cd .. && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd out: popd",
+      "input": "popd && cat a && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "popd && cat a && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "cd in: a vault folder by its path",
+      "input": "cd /v/notes && cat a.md && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd /v/notes && cat a.md && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "allow"
+      }
+    },
+    {
+      "name": "cd in: dots that stay",
+      "input": "cd notes/sub/.. && cat a.md && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd notes/sub/.. && cat a.md && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "allow"
+      }
+    },
+    {
+      "name": "cd in: a path above asks",
+      "input": "cd notes && cat ../../outside && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd notes && cat ../../outside && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
     }
   ]
 }

@@ -20,6 +20,8 @@
 //! - a word the program takes as the value of the flag before it (`takesNext`) is not judged as a
 //!   flag, only when that reading is certain; after `--`, or after the first operand, words are
 //!   judged as the data says (`endOfOptions`, `optionsFirst`, `maxOperands`);
+//! - a format operand (`formatConversions`: `printf`, whose other conversions evaluate an
+//!   argument or assign a variable) holds only the listed conversions and escapes;
 //! - a word holding a text of `askIfContains` asks (git: a signature placeholder starts `gpg`, a
 //!   pathspec starts above the folder);
 //! - nothing live in any segment: the scanner of `bash_rules` records what it saw unquoted, and a
@@ -78,8 +80,14 @@ struct Rule {
     ask_if_contains: Vec<String>,
     /// An operand starting with this asks.
     operand_not_prefix: Option<String>,
-    /// The first operand, when there is one, is this word.
+    /// The first operand, when there is one, is one of these words.
     first_operand: Option<String>,
+    /// The first operand is a format: every `%` in it is `%[-0-9.]*` and one of these.
+    format_conversions: Option<String>,
+    /// And every backslash in it is followed by one of these (a shell reads a numeric escape
+    /// as the character before it reads the conversions).
+    #[serde(default)]
+    format_escapes: String,
     #[serde(default)]
     global_flags: Vec<String>,
     #[serde(default)]
@@ -611,6 +619,29 @@ fn flag_allowed(rule: &Rule, a: &str, root: Option<&Path>) -> bool {
         && cluster.value.is_none_or(|(_, v)| path_inside(v, root))
 }
 
+/// Whether `format` holds only the conversions and escapes of the rule (no rule: any text).
+fn format_allowed(rule: &Rule, format: &str) -> bool {
+    let Some(conversions) = &rule.format_conversions else {
+        return true;
+    };
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        let ok = match c {
+            '\\' => chars
+                .next()
+                .is_some_and(|e| rule.format_escapes.contains(e)),
+            '%' => chars
+                .find(|c| !(c.is_ascii_digit() || matches!(c, '-' | '.')))
+                .is_some_and(|k| conversions.contains(k)),
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 /// The arguments of one program (or git subcommand) against its rule.
 fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
     if holds_any(args, &rule.ask_if_contains) {
@@ -645,7 +676,9 @@ fn flags_allowed(rule: &Rule, args: &[String], root: Option<&Path>) -> bool {
                     .operand_not_prefix
                     .as_ref()
                     .is_some_and(|p| a.starts_with(p.as_str()))
-                || (operands == 0 && rule.first_operand.as_ref().is_some_and(|f| f != a))
+                || (operands == 0
+                    && (rule.first_operand.as_ref().is_some_and(|f| !listed(f, a))
+                        || !format_allowed(rule, a)))
             {
                 return false;
             }
@@ -705,6 +738,141 @@ mod tests {
             !is_read_only(c, Some(Path::new("/vault"))),
             "{c:?} must ask"
         );
+    }
+
+    /// Only one unquoted digit touching the operator is a descriptor; any other word before `>`
+    /// is an argument the shell passes on (`uniq a 2026>/dev/null` writes the file `2026`).
+    #[test]
+    fn a_number_before_a_redirection_is_an_argument_unless_it_is_a_descriptor() {
+        for c in [
+            r#"uniq a "2">/dev/null"#,
+            "uniq a '2'>/dev/null",
+            r"uniq a \2>/dev/null",
+            r#"uniq a ""2>/dev/null"#,
+            "uniq a $'2'>/dev/null",
+            "uniq a 2026>/dev/null",
+            "uniq a 12>/dev/null",
+            "xxd a '77'>/dev/null",
+            r#"git branch "2">/dev/null"#,
+            "git branch 12>/dev/null",
+            r#"git tag "2">/dev/null"#,
+            "ls 2>>f",
+            "ls 1>&-",
+            "ls {fd}>f",
+            "ls {fd}>/dev/null",
+            // every unquoted `<` asks, descriptor or not
+            "cat a.md <&0",
+        ] {
+            no(c);
+        }
+        for c in [
+            "ls 2>/dev/null",
+            "ls 2>&1",
+            "ls 3>/dev/null",
+            "ls >&2",
+            "ls 2>>/dev/null",
+            "ls 12>/dev/null",
+            "uniq a 2>/dev/null",
+            "uniq a 2\\\n>/dev/null",
+        ] {
+            yes(c);
+        }
+    }
+
+    /// `printf` is a builtin that evaluates numeric arguments (zsh and ksh run `$(...)` inside an
+    /// array index) and assigns a variable (`%n`): only the listed conversions and escapes.
+    #[test]
+    fn printf_formats_that_evaluate_or_assign_ask() {
+        for c in [
+            "printf %d 'psvar[$(echo HI >marker)1]'",
+            "printf '%*s' 'psvar[$(echo HI >marker)1]' x",
+            "printf 'x%n' PATH; ls",
+            "printf %i 1",
+            "printf %x 1",
+            "printf '%.*f' 1 2",
+            "printf '%1$d' 1",
+            "printf -- %n PATH",
+            "printf '%5n' PATH",
+            "printf '%' x",
+            // zsh reads these escapes before the conversions
+            r"printf 'x\u0025n' PATH",
+            r"printf 'x\U00000025n' PATH",
+            r"printf '\x25d' x",
+            r"printf '\045n' PATH",
+            r"printf '%\x6e' PATH",
+            r"printf 'x\' y",
+        ] {
+            no(c);
+        }
+        for c in [
+            "printf '%s\\n' a",
+            "printf -- '---\\n'",
+            "printf '%-10s|%5.2s\\n' a b",
+            "printf '100%%\\n'",
+            "printf '%b%c%q\\t\\\\n' a b c",
+            "printf hello",
+            "printf '%s\\n' %n '%d' '\\x25'",
+        ] {
+            yes(c);
+        }
+    }
+
+    /// Any long-form pathspec magic can start above the vault.
+    #[test]
+    fn git_long_form_pathspec_magic_asks() {
+        for c in [
+            "git grep --untracked --no-exclude-standard KEYWORD -- ':(glob)../*'",
+            "git grep --untracked --no-exclude-standard KEYWORD -- ':(icase,top,literal).env'",
+            "git ls-files ':(icase)../'",
+        ] {
+            no(c);
+        }
+        for c in ["git log --format='%(trailers)'", "git diff -- a"] {
+            yes(c);
+        }
+    }
+
+    /// A flag that follows links is not listed; `grep -R` and `file -L` are the two kept
+    /// exceptions (ADR 2026-11-30).
+    #[test]
+    fn flags_that_follow_links_ask_but_for_the_two_exceptions() {
+        for c in [
+            "ls -L",
+            "ls -LR .",
+            "ls -H a",
+            "ls --dereference",
+            "ls --dereference-command-line",
+            "stat -L a",
+            "stat --dereference a",
+            "git cat-file --follow-symlinks --batch",
+        ] {
+            no(c);
+        }
+        for c in ["ls -lR .", "stat -x a", "file -L a", "grep -R x ."] {
+            yes(c);
+        }
+    }
+
+    #[test]
+    fn git_show_ref_and_the_reflog_listing_forms() {
+        for c in [
+            "git show-ref",
+            "git show-ref --heads",
+            "git reflog -n 5",
+            "git reflog HEAD",
+            "git reflog show HEAD",
+        ] {
+            yes(c);
+        }
+        for c in [
+            "git reflog expire --all",
+            "git reflog delete HEAD",
+            "git reflog -n 5 expire",
+            "git reflog --all -n 5",
+            "git show-ref --exclude-existing",
+        ] {
+            no(c);
+        }
     }
 
     #[test]
@@ -985,7 +1153,6 @@ mod tests {
             "git reflog expire --all",
             "git reflog delete HEAD",
             "git reflog --all expire",
-            "git reflog HEAD",
             "git branch --format --list newname",
             "git branch --all --sort --list newname",
             "git tag --sort --list v2",

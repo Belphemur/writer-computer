@@ -2627,21 +2627,33 @@ impl Session {
             g.echo_hold = false;
             self.live.store(false, Ordering::SeqCst);
             let closing = g.closing.take();
-            // Anything but a planned restart forgets a queued line: the chip learns it is gone.
-            let replayable = matches!(closing, Some(Closing::Restart) | Some(Closing::Idle));
-            if !replayable {
-                for u in unacked.iter().filter(|u| u.kind == LineKind::Queued) {
-                    self.log.push(AgentEvent::SteerUndelivered {
-                        message_id: u.uuid.clone(),
-                    });
-                }
-            }
             let mid_turn = g.turn_active || !g.pending.is_empty();
             let init_seen = g.init_seen;
+            let clean = code == Some(0) && signal.is_none();
+            let resume_missing = closing.is_none()
+                && !init_seen
+                && g.used_resume
+                && !g.fallback_used
+                && (session_unknown || !clean);
+            // What the next process is given again, decided first: a planned restart sends what
+            // was never acknowledged; a death before `init` took nothing of what it was given.
+            let inflight = std::mem::take(&mut g.inflight);
+            let replay: Vec<Outgoing> = match closing {
+                Some(Closing::Restart) | Some(Closing::Idle) => {
+                    unacked.iter().map(|u| u.out.clone()).collect()
+                }
+                None if resume_missing || (mid_turn && !init_seen) => inflight,
+                _ => Vec::new(),
+            };
+            // every other unacknowledged line is lost with the process: the pane hears it
+            for u in unacked.iter().filter(|u| !replay.contains(&u.out)) {
+                self.log.push(AgentEvent::SteerUndelivered {
+                    message_id: u.uuid.clone(),
+                });
+            }
             g.restart_after_turn = false;
             let reloaded = g.reload_pending.take();
             self.drop_pending(&mut g);
-            let clean = code == Some(0) && signal.is_none();
             log::info!(
                 target: "agent",
                 "agent: chat {} exited (code {:?}, signal {:?}, closing {closing:?}, mid-turn {mid_turn}, queue {}, announced {}, gen {gen})",
@@ -2663,7 +2675,6 @@ impl Session {
                     let emptied = self.drop_queue(&mut g);
                     self.report_dropped(emptied.ids);
                     finish = emptied.owed;
-                    g.inflight.clear();
                     self.set_state(&mut g, AgentSessionState::Idle, "on_exit");
                     self.log.push(AgentEvent::SessionEnded {
                         reason: SessionEndReason::Killed,
@@ -2678,8 +2689,7 @@ impl Session {
                     // goes to the new one, once (the same echo that settles it decides; a queued
                     // line keeps its receipt id, so its chip still resolves).
                     // A message may also be waiting, or a reload asked for the new process.
-                    Self::requeue(&mut g, unacked.into_iter().map(|s| s.out).collect());
-                    g.inflight.clear();
+                    Self::requeue(&mut g, replay);
                     if !g.queue.is_empty() || reloaded.is_some() {
                         respawn = Some(None);
                     }
@@ -2689,10 +2699,6 @@ impl Session {
                         .map(|why| (None, AgentEvent::SessionReloaded { reason: why.text() }));
                 }
                 None => {
-                    let resume_missing = !init_seen
-                        && g.used_resume
-                        && !g.fallback_used
-                        && (session_unknown || !clean);
                     if resume_missing {
                         // The CLI does not know this conversation: continue in a NEW session
                         // seeded from the chat note (spec 9).
@@ -2700,7 +2706,6 @@ impl Session {
                         let old =
                             std::mem::replace(&mut g.session_id, uuid::Uuid::new_v4().to_string());
                         g.resume_next = false;
-                        let replay = std::mem::take(&mut g.inflight);
                         finish = Self::requeue_turn(&mut g, replay);
                         g.reseeding = true;
                         log::info!(target: "agent", "agent: resume found no conversation, starting a new session");
@@ -2719,12 +2724,6 @@ impl Session {
                             respawn = Some(None);
                         }
                     } else {
-                        let replay = if init_seen {
-                            Vec::new()
-                        } else {
-                            std::mem::take(&mut g.inflight)
-                        };
-                        g.inflight.clear();
                         finish = Self::requeue_turn(&mut g, replay);
                         if g.respawns < MAX_RESPAWNS {
                             g.respawns += 1;
@@ -2770,6 +2769,11 @@ impl Session {
             // the process died under a turn that is not resumed: it is over
             if had_turn && respawn.is_none() {
                 finish = finish.or(Some(g.turn_seq));
+            }
+            // a turn that ends here (none owed to a replay) takes its change record with it: the
+            // next turn's card never holds its files, nor its Undo a later edit
+            if finish.is_some() && closed.is_none() {
+                closed = self.changes.close_turn(&self.chat_id);
             }
         }
         let ended_card = closed.is_some();

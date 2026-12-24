@@ -127,8 +127,8 @@ The list named each program's writing or running arguments, so a flag nobody had
 - The next word is read as a flag's value (not judged as a flag, not counted as an operand) only for the flags of `takesNext`, and only when the word before the flag could not have taken the flag itself (`find -name -perm -delete` judges `-delete`).
 - After `--` a word is judged as a flag, except where the rule says `endOfOptions` (grep, `rg`, `printf`). For `maxOperands` rules (`uniq`, `xxd`) every word after the first operand is an operand, dash or not: BSD programs read it as the output file. A `--` that may be the value of the flag before it ends nothing.
 - A word starting with `@` asks only for a program that reads response files (`responseFiles`: `strings`; the macOS manual pages of the other listed programs name none).
-- A word holding a text of `askIfContains` asks: `%G` (git's signature placeholders start the configured `gpg.program`), `signature` in `for-each-ref`, `branch` and `tag`, and `:/`, `:..`, `:(top`, `:!/`, `:^/` in any git word (a pathspec or `rev:path` that starts above the folder).
-- Flags that follow links are left out where they are not common (`find -L`, `rg -L`, `du -L`); `grep -R` and `file -L` stay.
+- A word holding a text of `askIfContains` asks: `%G` (git's signature placeholders start the configured `gpg.program`), `signature` in `for-each-ref`, `branch` and `tag`, and `:/`, `:..`, `:(` (any long-form pathspec magic), `:!/`, `:^/` in any git word (a pathspec or `rev:path` that starts above the folder).
+- Flags that follow links are left out (`find -L`, `rg -L`, `du -L`, `ls -L`, `ls -H`, `stat -L`, `git cat-file --follow-symlinks`, with their long forms); `grep -R` and `file -L` stay.
 - A safe flag missing from the list costs a card; adding it is one word of JSON.
 - The scanner reads words as a POSIX shell does: a backslash-newline is deleted (also inside double quotes), only space, tab and newline separate words, words after the target of `&>` refuse the line (dash and ksh read `&` then `>`), and so does a here-document delimiter that only bash and zsh would see across two lines.
 
@@ -136,3 +136,10 @@ Residuals, accepted (review):
 
 - A `pretty.<name>` alias of the user's git config can hold `%G`, and `log.showSignature` shows signatures with no flag.
 - In a vault inside a larger repository, git history reads are repository-wide: `git log -p` and `git show HEAD` print files above the vault, and `rev:path` without `./` (`git show HEAD:other/a.md`) is relative to the repository root, which no rule on the word can tell from a path below.
+
+### Amended 2026-12-23, final review of the branch (decided in auto mode, review)
+
+- A word before `>` or `<` is a descriptor only when it is one ASCII digit typed bare. A quoted, escaped or longer number is an argument (`uniq a 2026>/dev/null` writes the file `2026` in zsh, dash and ksh).
+- `printf` is a builtin that evaluates a numeric argument (zsh and ksh run a substitution inside an array index) and assigns a variable (`%n`). Its format holds only `%[-0-9.]*[sbcq%]` and the escapes of `formatEscapes`: zsh reads `\u0025` as the `%` of a conversion, and `%\x6e` as `%n` (ksh too).
+- `git show-ref`, `git reflog -n 5` and `git reflog HEAD` are read-only.
+- In the shell gate, a `cd` leaves the rest of a rewritten line unasked only when it surely stays in the vault: a plain folder below the root, relative with no `..` that climbs above where it starts (an earlier `cd` may not have run). Before, `cd /etc && cat hosts && python3 -c 1` ran the `cat` unasked.

@@ -453,6 +453,8 @@ struct Scanner {
     rewritten: bool,
     cur: String,
     cur_live: bool,
+    /// The word being read holds a quote or an escape: it is never a descriptor number.
+    cur_quoted: bool,
     in_word: bool,
     word_start: usize,
     /// Byte offset of the character being read: where a word that ends here ends.
@@ -486,6 +488,7 @@ impl Scanner {
         }
         let text = std::mem::take(&mut self.cur);
         let live = std::mem::take(&mut self.cur_live);
+        self.cur_quoted = false;
         self.in_word = false;
         match self.pending.take() {
             None => {
@@ -537,11 +540,14 @@ impl Scanner {
         }
     }
 
-    /// An unquoted `>` or `<`: a leading all-digit word is the descriptor (`2>&1`), not an
-    /// argument.
+    /// An unquoted `>` or `<`: one ASCII digit, typed bare and touching the operator, is the
+    /// descriptor (`2>&1`). Any other word is an argument the program gets (`"2">f`, `2026>f`:
+    /// zsh, dash and ksh read only one digit as a descriptor).
     fn redirect(&mut self, op: char, cur: &mut Cursor) {
         let start;
-        if self.in_word && !self.cur.is_empty() && self.cur.chars().all(|c| c.is_ascii_digit()) {
+        let descriptor =
+            !self.cur_quoted && matches!(self.cur.as_bytes(), [d] if d.is_ascii_digit());
+        if self.in_word && descriptor {
             start = self.word_start;
             self.cur.clear();
             self.in_word = false;
@@ -752,6 +758,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
         rewritten: false,
         cur: String::new(),
         cur_live: false,
+        cur_quoted: false,
         in_word: false,
         word_start: 0,
         at: 0,
@@ -825,7 +832,10 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 s.rewritten = true;
                 match cur.next() {
                     Some('\n') | None => {}
-                    Some(n) => s.push_char(n, start),
+                    Some(n) => {
+                        s.push_char(n, start);
+                        s.cur_quoted = true;
+                    }
                 }
             }
             // ANSI-C quoting: a backslash escapes, so `\'` does not end the word. The text is not
@@ -834,6 +844,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 cur.next();
                 s.begin(start);
                 s.cur_live = true;
+                s.cur_quoted = true;
                 s.cur.push('$');
                 loop {
                     match cur.next()? {
@@ -848,6 +859,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
             }
             '\'' => {
                 s.begin(start);
+                s.cur_quoted = true;
                 loop {
                     match cur.next()? {
                         '\'' => break,
@@ -857,6 +869,7 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
             }
             '"' => {
                 s.begin(start);
+                s.cur_quoted = true;
                 loop {
                     match cur.next()? {
                         '"' => break,
@@ -1175,6 +1188,22 @@ mod tests {
         // bash and zsh end this body at the joined `EOF` and run what follows; dash does not
         assert!(scan_gate("cat <<EOF\nEO\\\nF\nrm x\nEOF").is_none());
         assert!(scan_gate("cat <<EOF\na \\\nb\nEOF").is_some());
+    }
+
+    /// The gate's reading shares the rule: one bare digit is the descriptor, anything else is a
+    /// word of the command.
+    #[test]
+    fn a_descriptor_is_one_bare_digit() {
+        for (line, words) in [
+            ("cat a 2>f", vec!["cat", "a"]),
+            ("cat a 0<&0", vec!["cat", "a"]),
+            ("cat a 1>&-", vec!["cat", "a"]),
+            ("cat a 12>f", vec!["cat", "a", "12"]),
+            ("cat a \"2\">f", vec!["cat", "a", "2"]),
+            ("cat a \\2<<EOF\nEOF", vec!["cat", "a", "2"]),
+        ] {
+            assert_eq!(scan_gate(line).unwrap()[0].words, words, "{line:?}");
+        }
     }
 
     #[test]
