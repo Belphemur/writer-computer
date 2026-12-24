@@ -122,6 +122,10 @@ impl IpcHost for ControlHost {
         Some(self.data_dir.clone())
     }
 
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        self.inner.spawn_identity()
+    }
+
     fn python_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
         self.inner.python_engine()
     }
@@ -272,9 +276,8 @@ impl Rpc for HostInfoCmd {
                     IpcError::new(ErrorCode::Internal, "the paired devices could not be read")
                 })?;
                 let agent_status = {
-                    let identity_paths =
-                        crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
-                    crate::serve::agents::statuses(&identity_paths, host.secrets())
+                    let identity = host.spawn_identity();
+                    crate::serve::agents::statuses(identity.as_ref(), host.secrets())
                 };
                 Ok(HostInfoReply {
                     version,
@@ -703,7 +706,6 @@ impl Rpc for CredentialsPutCmd {
             };
             let value = crate::serve::agents::normalize_credential(&args.kind, args.value.expose())
                 .map_err(IpcError::invalid_args)?;
-            let data_dir = call_data_dir(&ctx)?;
             let host = ctx.host.clone();
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
@@ -715,11 +717,12 @@ impl Rpc for CredentialsPutCmd {
                     // export stored before the install is imported on agents.install/update. A
                     // failed import is reported (the stored export stays for a later retry) and
                     // `credentials.status` stays unconfigured until an import succeeds.
-                    let identity =
-                        crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
-                    if let Err(e) =
-                        crate::serve::agents::import_opencode_auth(&identity, secrets, &value)
-                    {
+                    let identity = host.spawn_identity();
+                    if let Err(e) = crate::serve::agents::import_opencode_auth(
+                        identity.as_ref(),
+                        secrets,
+                        &value,
+                    ) {
                         return Err(IpcError::new(
                             ErrorCode::Internal,
                             format!("{e}; the stored export is kept for retry"),
@@ -834,13 +837,12 @@ impl Rpc for AgentsInstallCmd {
             {
                 return Err(IpcError::invalid_args("unknown backend"));
             }
-            let data_dir = call_data_dir(&ctx)?;
             let host = ctx.host.clone();
             let backend = args.backend;
             blocking(move || {
-                let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
+                let identity = host.spawn_identity();
                 let version = crate::serve::agents::install_or_update(
-                    &identity,
+                    identity.as_ref(),
                     host.secrets(),
                     &backend,
                     update,

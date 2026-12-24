@@ -248,6 +248,67 @@ fn stop_failure_keeps_the_host_record_and_surfaces_the_error() {
     assert!(store::host_secret(&secrets, "h-host-1").unwrap().is_some());
 }
 
+/// M5: Stop/Remove are idempotent on an already-gone container/volume (retry reaches the record
+/// removal); a genuine Docker error still keeps the record and its secret.
+#[test]
+fn stop_and_remove_treat_a_missing_container_or_volume_as_success_and_keep_real_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$1" in
+  stop) echo "Error response from daemon: No such container: $2" >&2; exit 1;;
+  rm) echo "Error response from daemon: No such container: $3" >&2; exit 1;;
+  volume) echo "Error response from daemon: No such volume: $3" >&2; exit 1;;
+esac
+exit 0
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let (data, secrets) = temp_hosts();
+    let mut rec = record_with("host-1", Some("writer-server"), Some("writer-data"));
+    rec.vault_volume = Some("writer-vault".into());
+    store::store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
+    store::upsert(data.path(), rec).unwrap();
+    commands::stop_host_in(data.path(), &secrets, "host-1").unwrap();
+    commands::remove_host_in(data.path(), &secrets, "host-1", true).unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("stop writer-server"), "{logged}");
+    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    assert!(logged.contains("volume rm writer-data"), "{logged}");
+    assert!(logged.contains("volume rm writer-vault"), "{logged}");
+    assert!(store::load(data.path()).unwrap().is_empty());
+    assert!(store::host_secret(&secrets, "h-host-1").unwrap().is_none());
+
+    // a genuine Docker error is not swallowed and keeps the record and its secret
+    let dir2 = tempfile::tempdir().unwrap();
+    let docker2 = dir2.path().join("fake-docker");
+    std::fs::write(
+        &docker2,
+        "#!/bin/sh\necho 'Error response from daemon: conflict: volume is in use' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    super::commands::set_docker_program_for_tests(Some(docker2.clone()));
+    let (data2, secrets2) = temp_hosts();
+    let rec2 = record_with("host-2", Some("writer-server"), Some("writer-data"));
+    store::store_host_secret(&secrets2, &rec2.host_id, "tok", "pin").unwrap();
+    store::upsert(data2.path(), rec2).unwrap();
+    let err = commands::remove_host_in(data2.path(), &secrets2, "host-2", true).unwrap_err();
+    assert!(err.to_string().contains("could not be removed"), "{err}");
+    assert_eq!(store::load(data2.path()).unwrap().len(), 1);
+    assert!(store::host_secret(&secrets2, "h-host-2").unwrap().is_some());
+}
+
 #[test]
 fn remove_without_docker_metadata_never_invokes_docker() {
     use std::os::unix::fs::PermissionsExt;

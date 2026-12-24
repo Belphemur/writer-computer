@@ -60,6 +60,12 @@ pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> Option<PathBuf> {
         None
     }
+    /// The host's resolved spawn identity (`None` on the desktop and on a bare-machine
+    /// `writer serve`: children run as the caller). The one value `ServeHost` resolved at start
+    /// is answered by every control command, never recomputed per call.
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        None
+    }
     /// An engine for online Python runs, when the host has one to give (a test's fake). `None`:
     /// the command builds this machine's from [`Host::data_dir`].
     fn python_engine(&self) -> Option<std::sync::Arc<crate::pysandbox::Engine>> {

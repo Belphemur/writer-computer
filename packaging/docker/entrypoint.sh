@@ -44,6 +44,9 @@ chown -h writer-agent:writer-agent /data/agents/bin/writer
 # Host HOME and XDG dirs stay under /data (never /home).
 export HOME=/data/writer
 export XDG_DATA_HOME=/data/writer/.local/share
+# Explicit container identity mode (the resolver also detects writer-host + CAP_SETUID/CAP_SETGID,
+# and refuses startup if this signal is present without them).
+export WRITER_SERVER_CONTAINER_IDENTITY=1
 
 # setpriv: bounding set cut to the two caps, inheritable+ambient raised to them, effective and
 # permitted end up as CAP_SETUID+CAP_SETGID because exec as uid 1001 (from root) keeps only the

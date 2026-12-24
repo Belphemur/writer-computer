@@ -998,6 +998,20 @@ pub(crate) fn docker_volume_rm_args(volume: &str) -> Vec<String> {
     vec!["volume".into(), "rm".into(), volume.into()]
 }
 
+/// One idempotent Docker step: exit 0, or a non-zero exit whose stderr is Docker's own
+/// "already gone" message for the object kind (`No such container`/`No such volume`). A missing
+/// container or volume is success so a retried Remove reaches `remove_host_and_secret`; any real
+/// error still surfaces.
+fn docker_step_ok(out: &crate::process_run::Output, missing_markers: &[&str]) -> bool {
+    if out.ok() {
+        return true;
+    }
+    let stderr = out.stderr.to_lowercase();
+    missing_markers
+        .iter()
+        .any(|marker| stderr.contains(&marker.to_lowercase()))
+}
+
 fn docker_program() -> Result<PathBuf, AppError> {
     #[cfg(test)]
     if let Some(path) = DOCKER_PROGRAM_OVERRIDE
@@ -1389,7 +1403,7 @@ pub(crate) fn stop_host_in(
             &docker_stop_args(container),
             Duration::from_secs(60),
         )?;
-        if !out.ok() {
+        if !docker_step_ok(&out, &["no such container"]) {
             return Err(AppError::Refused("the server could not be stopped".into()));
         }
     }
@@ -1427,7 +1441,7 @@ pub(crate) fn remove_host_in(
             &docker_remove_args(container),
             Duration::from_secs(60),
         )?;
-        if !out.ok() {
+        if !docker_step_ok(&out, &["no such container"]) {
             return Err(AppError::Refused(
                 "the server container could not be removed".into(),
             ));
@@ -1459,7 +1473,7 @@ pub(crate) fn remove_host_in(
                 &docker_volume_rm_args(volume),
                 Duration::from_secs(30),
             )?;
-            if !out.ok() {
+            if !docker_step_ok(&out, &["no such volume"]) {
                 return Err(AppError::Refused(format!(
                     "the server {what} volume could not be removed"
                 )));

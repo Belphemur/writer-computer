@@ -29,6 +29,8 @@ pub type ServeIpcHost = ServeHost;
 struct ServeHostInner {
     data_dir: PathBuf,
     vault: PathBuf,
+    /// The one resolved host spawn identity (`Some` in container mode, `None` on a bare machine).
+    identity: Option<crate::spawn_identity::SpawnIdentity>,
     /// The host-owned per-label workspace state (the desktop's `AppState` equivalent).
     state: AppState,
     /// The host-owned per-label vault index registry (the desktop's managed `IndexRegistry`).
@@ -75,6 +77,18 @@ impl ServeHost {
         settings: Settings,
         secrets: Option<Arc<PluginSecrets>>,
     ) -> Result<Self, AppError> {
+        let identity =
+            crate::spawn_identity::resolve_host_identity(&data_dir).map_err(AppError::Refused)?;
+        Self::build_with(data_dir, vault, settings, secrets, identity)
+    }
+
+    fn build_with(
+        data_dir: PathBuf,
+        vault: PathBuf,
+        settings: Settings,
+        secrets: Option<Arc<PluginSecrets>>,
+        identity: Option<crate::spawn_identity::SpawnIdentity>,
+    ) -> Result<Self, AppError> {
         // The host identity is pinned: one process, one data dir, never copied between
         // machines; a container recreate or image upgrade must not rotate `<data-dir>/device-id`
         // (SPECs/server-mode-spec.md 2.1). A host that cannot persist it refuses to start rather
@@ -88,12 +102,26 @@ impl ServeHost {
             inner: Arc::new(ServeHostInner {
                 data_dir,
                 vault,
+                identity,
                 state,
                 indices: IndexRegistry::default(),
                 features: RwLock::new(None),
                 secrets,
             }),
         })
+    }
+
+    /// A host with an explicitly chosen spawn identity, for tests of the container-mode host
+    /// without the image's uid/capabilities.
+    #[cfg(test)]
+    pub(crate) fn with_spawn_identity_for_tests(
+        data_dir: PathBuf,
+        vault: PathBuf,
+        settings: Settings,
+        secrets: Option<PluginSecrets>,
+        identity: Option<crate::spawn_identity::SpawnIdentity>,
+    ) -> Result<Self, AppError> {
+        Self::build_with(data_dir, vault, settings, secrets.map(Arc::new), identity)
     }
 
     /// The composition root's runtime, once composed.
@@ -109,11 +137,17 @@ impl ServeHost {
         ))
     }
 
-    /// The shell gate source of the host: data dir protected, child HOME `/data/agents/home`.
+    /// The shell gate source of the host: container mode protects the data dir and uses the
+    /// child HOME `/data/agents/home`; a bare-machine host keeps the desktop-like gate.
     pub fn gate_source(&self) -> Arc<dyn crate::agent::shell_gate::GateSource> {
-        Arc::new(crate::agent::gate_source::DiskGateSource::for_host(
-            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&self.inner.data_dir),
-        ))
+        let source = match &self.inner.identity {
+            Some(identity) => crate::agent::gate_source::DiskGateSource::for_host(identity.clone()),
+            None => crate::agent::gate_source::DiskGateSource {
+                data_dir: Some(self.inner.data_dir.clone()),
+                host_identity: None,
+            },
+        };
+        Arc::new(source)
     }
 
     /// The host's secret store shared for a host port (the agent `CredentialsPort`).
@@ -200,16 +234,15 @@ impl Host for ServeHost {
     fn skills_bundle_home(&self) -> Option<PathBuf> {
         // Agent-readable artifacts live outside the 0700 data dir (SPECs/server-mode-spec.md §5.1):
         // the bundle under `<data>/../agents/skills` (`/data/agents/skills` in the image).
-        Some(
-            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&self.inner.data_dir)
-                .skills_dir,
-        )
+        // Bare-machine hosts have no agent layout and no bundle outside the data dir.
+        self.inner
+            .identity
+            .as_ref()
+            .map(|identity| identity.skills_dir.clone())
     }
 
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
-        Some(crate::spawn_identity::SpawnIdentity::for_host_data_dir(
-            &self.inner.data_dir,
-        ))
+        self.inner.identity.clone()
     }
 
     fn clone_host(&self) -> Arc<dyn Host> {
@@ -232,6 +265,10 @@ impl Host for ServeHost {
 impl IpcHost for ServeHost {
     fn app_version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        self.inner.identity.clone()
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {

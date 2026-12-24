@@ -37,6 +37,104 @@ pub struct SpawnIdentity {
     pub extra_path: Vec<PathBuf>,
 }
 
+/// The explicit container-mode signal `packaging/docker/entrypoint.sh` exports for `writer serve`.
+pub const CONTAINER_IDENTITY_ENV: &str = "WRITER_SERVER_CONTAINER_IDENTITY";
+/// The image's host uid and primary gid (`writer-host`/`writer-agent`); agent children run 1000.
+const HOST_UID: u32 = 1001;
+const HOST_GID: u32 = 1000;
+const CAP_SETGID: u64 = 1 << 6;
+const CAP_SETUID: u64 = 1 << 7;
+
+/// The inputs the one host identity resolver decides on (injected in tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostIdentityInputs {
+    pub linux: bool,
+    pub container_requested: bool,
+    pub euid: u32,
+    pub egid: u32,
+    pub effective_caps: u64,
+}
+
+impl HostIdentityInputs {
+    /// The running process's real inputs: Linux, the entrypoint signal (when set) and the
+    /// effective uid/gid plus `CapEff` from `/proc/self/status`.
+    pub fn current() -> Self {
+        let container_requested = std::env::var(CONTAINER_IDENTITY_ENV)
+            .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: geteuid/getegid are always-safe libc calls.
+            let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            let effective_caps = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        (name.trim() == "CapEff")
+                            .then(|| u64::from_str_radix(value.trim(), 16).ok())
+                            .flatten()
+                    })
+                })
+                .unwrap_or(0);
+            Self {
+                linux: true,
+                container_requested,
+                euid,
+                egid,
+                effective_caps,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                linux: false,
+                container_requested,
+                euid: 0,
+                egid: 0,
+                effective_caps: 0,
+            }
+        }
+    }
+}
+
+/// The one resolver decision (pure): `Ok(true)` selects the container identity (children uid/gid
+/// 1000 with cleared caps), `Ok(false)` leaves children as the caller (a bare-machine
+/// `writer serve`), `Err` refuses startup when container mode is requested but the process lacks
+/// the image's uid/gid/capabilities (never silently run children with the caller's groups).
+pub fn decide_host_identity(inputs: HostIdentityInputs) -> Result<bool, String> {
+    if !inputs.linux {
+        if inputs.container_requested {
+            return Err(format!(
+                "container host identity requested ({CONTAINER_IDENTITY_ENV}) but the spawn identity is Linux-only"
+            ));
+        }
+        return Ok(false);
+    }
+    let has_ids = inputs.euid == HOST_UID && inputs.egid == HOST_GID;
+    let has_caps = inputs.effective_caps & (CAP_SETUID | CAP_SETGID) == (CAP_SETUID | CAP_SETGID);
+    if inputs.container_requested {
+        if !(has_ids && has_caps) {
+            return Err(format!(
+                "container host identity requested ({CONTAINER_IDENTITY_ENV}) but the process is uid {} gid {} with effective caps {:#x}; it must be writer-host uid {HOST_UID} gid {HOST_GID} with CAP_SETUID+CAP_SETGID",
+                inputs.euid, inputs.egid, inputs.effective_caps
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(has_ids && has_caps)
+}
+
+/// The one resolver shared by `ServeHost` and every control command: `Some(identity)` only in
+/// container mode (the image's writer-host uid with CAP_SETUID+CAP_SETGID, or the explicit
+/// entrypoint signal), `None` on a bare machine (children run as the caller), an error when
+/// container mode is requested without the ids/caps.
+pub fn resolve_host_identity(data_dir: &Path) -> Result<Option<SpawnIdentity>, String> {
+    match decide_host_identity(HostIdentityInputs::current())? {
+        true => Ok(Some(SpawnIdentity::for_host_data_dir(data_dir))),
+        false => Ok(None),
+    }
+}
+
 impl SpawnIdentity {
     /// The host identity for a host `--data-dir` (`/data/writer` → agents under `/data/agents`).
     pub fn for_host_data_dir(data_dir: &Path) -> Self {
@@ -348,6 +446,54 @@ mod tests {
         assert_eq!(id.skills_dir, tmp.path().join("agents/skills"));
     }
 
+    #[test]
+    fn host_identity_resolver_decides_by_explicit_mode_ids_and_caps() {
+        let inputs = |linux, container_requested, euid, egid, effective_caps| HostIdentityInputs {
+            linux,
+            container_requested,
+            euid,
+            egid,
+            effective_caps,
+        };
+        // bare machine: not uid 1001 or no caps -> children as the caller
+        assert_eq!(
+            decide_host_identity(inputs(true, false, 1000, 1000, 0)),
+            Ok(false)
+        );
+        assert_eq!(
+            decide_host_identity(inputs(true, false, 1001, 1000, 0)),
+            Ok(false)
+        );
+        // the image's writer-host uid with both caps: container identity (auto or explicit)
+        assert_eq!(
+            decide_host_identity(inputs(true, false, 1001, 1000, 0xc0)),
+            Ok(true)
+        );
+        assert_eq!(
+            decide_host_identity(inputs(true, true, 1001, 1000, 0xc0)),
+            Ok(true)
+        );
+        // requested but ids/caps missing: fail at startup
+        for bad in [
+            (0, 0, 0),
+            (1001, 1000, 0x80),
+            (1001, 1000, 0x40),
+            (1001, 127, 0xc0),
+            (1000, 1000, 0xc0),
+        ] {
+            let err = decide_host_identity(inputs(true, true, bad.0, bad.1, bad.2)).unwrap_err();
+            assert!(err.contains("WRITER_SERVER_CONTAINER_IDENTITY"), "{err}");
+            assert!(err.contains("CAP_SETUID+CAP_SETGID"), "{err}");
+        }
+        // other OSes never select container mode
+        assert_eq!(
+            decide_host_identity(inputs(false, false, 1001, 1000, 0xc0)),
+            Ok(false)
+        );
+        assert!(decide_host_identity(inputs(false, true, 1001, 1000, 0xc0)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn capability_value_compares_the_named_line_only() {
         let status = "Name:\tprobe\nCapInh:\t0000000000000000\nCapPrm:\t00000000000000c0\nCapEff:\t00000000000000c0\nCapAmb:\t0000000000000000\n";

@@ -11,7 +11,7 @@ use crate::control::commands::{CREDENTIAL_CLAUDE_KEY, CREDENTIAL_OPENCODE_KEY};
 use crate::features::scope::Spawner;
 use crate::plugin_secrets::PluginSecrets;
 use crate::spawn_identity::SpawnIdentity;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,9 +84,13 @@ impl CredentialsPort for HostCredentials {
 }
 
 /// The host's spawner for one-off agent commands (`agents.install/update`, `opencode auth
-/// import`, probes): the detached spawner carrying the host spawn identity.
-pub fn host_spawner(identity: &SpawnIdentity) -> Spawner {
-    Spawner::for_host(Arc::new(identity.clone()))
+/// import`, probes): the detached spawner carrying the host spawn identity, or the plain detached
+/// spawner on a bare-machine host (children run as the caller).
+pub fn host_spawner(identity: Option<&SpawnIdentity>) -> Spawner {
+    match identity {
+        Some(identity) => Spawner::for_host(Arc::new(identity.clone())),
+        None => Spawner::detached(),
+    }
 }
 
 /// The program descriptor of one host backend.
@@ -122,7 +126,10 @@ fn export_digest(export: &str) -> String {
 
 /// Validate and normalise a forwarded credential value for its kind: a Claude OAuth token is
 /// returned trimmed (surrounding whitespace is not part of the token; whitespace inside or
-/// control characters are still refused) and an OpenCode auth export must be a JSON object.
+/// control characters are still refused) and an OpenCode auth export must be a JSON object of at
+/// most [`crate::plugin_secrets::MAX_SECRET_BYTES`] bytes (2048, the store's per-secret cap, on
+/// the host file store and the desktop keychain alike; rejected here with a clear message before
+/// any store write).
 pub fn normalize_credential(kind: &str, value: &str) -> Result<String, String> {
     match kind {
         "oauth-token" => {
@@ -141,21 +148,30 @@ pub fn normalize_credential(kind: &str, value: &str) -> Result<String, String> {
             if !parsed.is_object() {
                 return Err("the OpenCode auth export must be a JSON object".into());
             }
+            if value.len() > crate::plugin_secrets::MAX_SECRET_BYTES {
+                return Err(format!(
+                    "the OpenCode auth export is {} bytes; the store holds at most {}",
+                    value.len(),
+                    crate::plugin_secrets::MAX_SECRET_BYTES
+                ));
+            }
             Ok(value.to_string())
         }
         _ => Err("unknown credential".into()),
     }
 }
 
-/// Find a backend program with the host's directories (`/data/agents/bin` + home).
-pub fn find_program(identity: &SpawnIdentity, backend: &str) -> Option<PathBuf> {
+/// Find a backend program with the host's directories (`/data/agents/bin` + home), or the normal
+/// program discovery on a bare-machine host (no identity).
+pub fn find_program(identity: Option<&SpawnIdentity>, backend: &str) -> Option<PathBuf> {
     let program = program_for(backend)?;
     binary::find_with(&host_spawner(identity), program, None)
 }
 
-/// Detect one backend with the host's directories and the stored credential injection.
+/// Detect one backend with the host's directories (or the caller's on a bare host) and the stored
+/// credential injection.
 pub fn detect_one(
-    identity: &SpawnIdentity,
+    identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
     backend: &str,
 ) -> Option<AgentBinaryInfo> {
@@ -185,8 +201,12 @@ pub struct HostAgentStatus {
     pub version_issue: Option<String>,
 }
 
-/// Build the agent status of every host backend for `host.info`.
-pub fn statuses(identity: &SpawnIdentity, secrets: Option<&PluginSecrets>) -> Vec<HostAgentStatus> {
+/// Build the agent status of every host backend for `host.info` (the identity is `None` on a
+/// bare-machine host, where children run as the caller).
+pub fn statuses(
+    identity: Option<&SpawnIdentity>,
+    secrets: Option<&PluginSecrets>,
+) -> Vec<HostAgentStatus> {
     let mut out = Vec::new();
     // Claude: VERIFIED_VERSION is a warning only; `supported: None`, no minimum.
     if let Some(info) = detect_one(identity, secrets, BACKEND_CLAUDE) {
@@ -245,26 +265,85 @@ pub struct HostCommand {
     pub env: Vec<(String, String)>,
 }
 
-/// The install/update command of a backend as `writer-agent`.
+/// The vendor installer's install-target environment variable for a backend.
+fn install_dir_env(backend: &str) -> Option<&'static str> {
+    match backend {
+        BACKEND_CLAUDE => Some("CLAUDE_INSTALL_DIR"),
+        BACKEND_OPENCODE => Some("OPENCODE_INSTALL_DIR"),
+        _ => None,
+    }
+}
+
+/// The pinned install-target env for an installer command (container mode only; on a bare-machine
+/// host the vendor installer keeps its own default target).
+fn install_env(identity: Option<&SpawnIdentity>, backend: &str) -> Vec<(String, String)> {
+    match (identity, install_dir_env(backend)) {
+        (Some(identity), Some(var)) => vec![(
+            var.to_string(),
+            identity.bin_dir.to_string_lossy().into_owned(),
+        )],
+        _ => Vec::new(),
+    }
+}
+
+/// An existing install of `backend` for this host: `identity.bin_dir/<name>` in container mode
+/// (only a binary already there counts as installed for the in-place updater), the normal program
+/// discovery on a bare-machine host.
+fn installed_binary(identity: Option<&SpawnIdentity>, backend: &str) -> Option<PathBuf> {
+    let program = program_for(backend)?;
+    match identity {
+        Some(identity) => {
+            let path = identity.bin_dir.join(program.name);
+            path.is_file().then_some(path)
+        }
+        None => find_program(None, backend),
+    }
+}
+
+/// What the post-install check compares to reject a no-op update: size, mtime and inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BinaryStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    inode: u64,
+}
+
+fn binary_stamp(path: &Path) -> Option<BinaryStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(BinaryStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        inode,
+    })
+}
+
+/// The install/update command of a backend as `writer-agent` (or as the caller on a bare host).
 pub fn install_command(
-    identity: &SpawnIdentity,
+    identity: Option<&SpawnIdentity>,
     backend: &str,
     update: bool,
 ) -> Result<HostCommand, String> {
-    let program = program_for(backend).ok_or("unknown backend")?;
-    // a host install always lands in identity.bin_dir: only a binary already there counts as
-    // installed for the in-place updater
-    let in_bin = identity.bin_dir.join(program.name);
-    let existing = in_bin.is_file().then_some(in_bin);
+    if program_for(backend).is_none() {
+        return Err("unknown backend".into());
+    }
+    let existing = installed_binary(identity, backend);
+    let env = install_env(identity, backend);
     match backend {
         BACKEND_CLAUDE => {
             if let Some(program) = existing {
-                // the official CLI's own in-place installer/updater
+                // the official CLI's own in-place installer/updater, pinned to the install dir
                 return Ok(HostCommand {
                     program,
                     args: vec!["install".into()],
                     stdin: None,
-                    env: Vec::new(),
+                    env,
                 });
             }
             // official install script, fetched with curl and run by bash; the install target is
@@ -276,10 +355,7 @@ pub fn install_command(
                     "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash".into(),
                 ],
                 stdin: None,
-                env: vec![(
-                    "CLAUDE_INSTALL_DIR".to_string(),
-                    identity.bin_dir.to_string_lossy().into_owned(),
-                )],
+                env,
             })
         }
         BACKEND_OPENCODE => {
@@ -288,7 +364,7 @@ pub fn install_command(
                     program,
                     args: vec!["upgrade".into()],
                     stdin: None,
-                    env: Vec::new(),
+                    env,
                 });
             }
             if update {
@@ -302,10 +378,7 @@ pub fn install_command(
                     "set -o pipefail; curl -fsSL https://opencode.ai/install | bash".into(),
                 ],
                 stdin: None,
-                env: vec![(
-                    "OPENCODE_INSTALL_DIR".to_string(),
-                    identity.bin_dir.to_string_lossy().into_owned(),
-                )],
+                env,
             })
         }
         _ => Err("unknown backend".into()),
@@ -315,7 +388,7 @@ pub fn install_command(
 /// Run `agents.install`/`agents.update` as `writer-agent`, bounded to 10 minutes. Returns the
 /// installed version (probed after the run). Output is not logged (it can carry tokens).
 pub fn install_or_update(
-    identity: &SpawnIdentity,
+    identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
     backend: &str,
     update: bool,
@@ -324,6 +397,9 @@ pub fn install_or_update(
         return Err("unknown backend".into());
     }
     let spec = install_command(identity, backend, update)?;
+    let before_stamp = installed_binary(identity, backend)
+        .as_deref()
+        .and_then(binary_stamp);
     let spawner = host_spawner(identity);
     let mut cmd = std::process::Command::new(&spec.program);
     crate::host_env::apply(&mut cmd);
@@ -332,7 +408,7 @@ pub fn install_or_update(
     cmd.args(&spec.args)
         .env_clear()
         .envs(env::child_env_with(
-            Some(identity),
+            identity,
             &[],
             &crate::plugin_env::login_path(),
             None,
@@ -365,14 +441,29 @@ pub fn install_or_update(
         );
         return Err("the installer failed".into());
     }
-    let installed = identity
-        .bin_dir
-        .join(program_for(backend).expect("backend checked above").name);
-    if !installed.is_file() {
+    let installed = match identity {
+        Some(identity) => {
+            let path = identity
+                .bin_dir
+                .join(program_for(backend).expect("backend checked above").name);
+            path.is_file().then_some(path)
+        }
+        None => find_program(None, backend),
+    };
+    let Some(installed) = installed else {
         log::warn!(target: "serve", "agent install finished without the binary in the agents bin folder");
         return Err(
             "the installer finished without placing the program in the agents bin folder".into(),
         );
+    };
+    if let Some(before) = before_stamp {
+        if binary_stamp(&installed) == Some(before) {
+            let where_ = identity
+                .map(|identity| format!(" in {}", identity.bin_dir.display()))
+                .unwrap_or_default();
+            log::warn!(target: "serve", "agent update did not replace the binary for {backend}");
+            return Err(format!("the update did not replace the binary{where_}"));
+        }
     }
     let info = detect_one(identity, secrets, backend);
     let version = info
@@ -411,7 +502,7 @@ pub fn install_or_update(
 /// on a failed import. Returns `Ok(true)` when imported, `Ok(false)` when OpenCode is not
 /// installed yet (the export stays stored for a later install/update).
 pub fn import_opencode_auth(
-    identity: &SpawnIdentity,
+    identity: Option<&SpawnIdentity>,
     secrets: &PluginSecrets,
     export: &str,
 ) -> Result<bool, String> {
@@ -424,7 +515,7 @@ pub fn import_opencode_auth(
     cmd.args(["auth", "import"])
         .env_clear()
         .envs(env::child_env_with(
-            Some(identity),
+            identity,
             &[],
             &crate::plugin_env::login_path(),
             None,
@@ -496,13 +587,13 @@ mod tests {
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = install ]; then echo \"uid=$(id -u) gid=$(id -g) args=$*\" > '{}'\nexit 0\nfi\necho '2.1.325 (Claude Code)'\n",
+                "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g) args=$*\" > '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
                 log.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let version = install_or_update(&id, None, "claude", true).unwrap();
+        let version = install_or_update(Some(&id), None, "claude", true).unwrap();
         assert_eq!(version, "2.1.325");
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("uid=1000 gid=1000 args=install"), "{text}");
@@ -531,7 +622,7 @@ mod tests {
         let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::plugin_secrets::MemoryBackend::default(),
         ));
-        assert!(import_opencode_auth(&id, &store, export).unwrap());
+        assert!(import_opencode_auth(Some(&id), &store, export).unwrap());
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("args=auth import uid=1000"), "{text}");
         assert!(text.contains(export), "stdin carries the export");
@@ -564,10 +655,10 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let got = install_or_update(&id, None, backend, false).unwrap();
+            let got = install_or_update(Some(&id), None, backend, false).unwrap();
             assert_eq!(got, version, "{backend}");
             assert_eq!(
-                find_program(&id, backend),
+                find_program(Some(&id), backend),
                 Some(id.bin_dir.join(vendor)),
                 "{backend}: the binary landed in identity.bin_dir"
             );
@@ -623,7 +714,7 @@ printf 'exit 0\n'
         )
         .unwrap();
         std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        install_or_update(&id, Some(&store), "claude", false).unwrap();
+        install_or_update(Some(&id), Some(&store), "claude", false).unwrap();
         assert_eq!(
             std::fs::read_to_string(&env_log).unwrap().trim(),
             "token=absent",
@@ -634,6 +725,93 @@ printf 'exit 0\n'
             "sentinel-installer-token",
             "the post-install probe still receives the injected token"
         );
+    }
+
+    /// M6: an existing binary's update pins the install dir and the post-check rejects a no-op
+    /// or wrong-place install (the binary did not change in identity.bin_dir).
+    #[test]
+    fn existing_binary_update_pins_bin_dir_and_rejects_a_no_op_or_wrong_place_install() {
+        if !skip_unless_host_ids(
+            "existing_binary_update_pins_bin_dir_and_rejects_a_no_op_or_wrong_place_install",
+        ) {
+            return;
+        }
+        for (backend, vendor, install_arg, var, v1, v2, version2) in [
+            (
+                "claude",
+                "claude",
+                "install",
+                "CLAUDE_INSTALL_DIR",
+                "2.1.325 (Claude Code)",
+                "2.1.326 (Claude Code)",
+                "2.1.326",
+            ),
+            (
+                "opencode",
+                "opencode",
+                "upgrade",
+                "OPENCODE_INSTALL_DIR",
+                "2.6.4",
+                "2.6.5",
+                "2.6.5",
+            ),
+        ] {
+            // wrong place: the updater writes v2 under $HOME/.local/bin, v1 stays in bin_dir
+            let tmp = host_test_tempdir();
+            let id = host_identity_in(tmp.path());
+            let v1_path = id.bin_dir.join(vendor);
+            let wrong_place = format!(
+                r#"#!/bin/sh
+if [ "$1" = "{install_arg}" ]; then
+  mkdir -p "$HOME/.local/bin"
+  printf '#!/bin/sh\necho "%s"\n' "{v2}" > "$HOME/.local/bin/{vendor}"
+  chmod 0755 "$HOME/.local/bin/{vendor}"
+  exit 0
+fi
+echo "{v1}"
+"#
+            );
+            std::fs::write(&v1_path, wrong_place).unwrap();
+            std::fs::set_permissions(&v1_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = install_or_update(Some(&id), None, backend, true).unwrap_err();
+            assert!(
+                err.contains("did not replace the binary"),
+                "{backend}: {err}"
+            );
+            assert!(
+                err.contains(&id.bin_dir.display().to_string()),
+                "{backend}: {err}"
+            );
+
+            // right place: the updater honours the pinned install dir and replaces the binary
+            let tmp2 = host_test_tempdir();
+            let id2 = host_identity_in(tmp2.path());
+            let env_log = tmp2.path().join(format!("{backend}.env"));
+            let v1_path2 = id2.bin_dir.join(vendor);
+            let right_place = format!(
+                r#"#!/bin/sh
+if [ "$1" = "{install_arg}" ]; then
+  echo "{var}=${{{var}:-}}" > '{log}'
+  printf '#!/bin/sh\necho "%s"\n' "{v2}" > "${{{var}}}/{vendor}.new"
+  chmod 0755 "${{{var}}}/{vendor}.new"
+  mv "${{{var}}}/{vendor}.new" "${{{var}}}/{vendor}"
+  exit 0
+fi
+echo "{v1}"
+"#,
+                log = env_log.display()
+            );
+            std::fs::write(&v1_path2, right_place).unwrap();
+            std::fs::set_permissions(&v1_path2, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let version = install_or_update(Some(&id2), None, backend, true).unwrap();
+            assert_eq!(version, version2, "{backend}");
+            assert_eq!(
+                std::fs::read_to_string(&env_log).unwrap().trim(),
+                format!("{var}={}", id2.bin_dir.display()),
+                "{backend}: the existing-binary update pins identity.bin_dir"
+            );
+            assert!(std::fs::read_to_string(&v1_path2).unwrap().contains(v2));
+        }
     }
 
     #[test]
@@ -664,6 +842,22 @@ printf 'exit 0\n'
         for bad in ["", "not json", "[]", "\"string\"", "null", "42"] {
             assert!(normalize_credential("auth-export", bad).is_err(), "{bad:?}");
         }
+        // M8: the export shares the 2048-byte secret-store cap; over it is invalid_args with the limit
+        let prefix = "{\"providers\":{\"x\":\"";
+        let suffix = "\"}}";
+        let pad = crate::plugin_secrets::MAX_SECRET_BYTES - prefix.len() - suffix.len();
+        let at_cap = format!("{prefix}{}{suffix}", "a".repeat(pad));
+        assert_eq!(at_cap.len(), 2048);
+        assert_eq!(
+            normalize_credential("auth-export", &at_cap).unwrap(),
+            at_cap
+        );
+        let big = format!("{prefix}{}{suffix}", "a".repeat(pad + 1));
+        assert_eq!(big.len(), 2049);
+        let err = normalize_credential("auth-export", &big).unwrap_err();
+        assert!(err.contains("2049"), "{err}");
+        assert!(err.contains("2048"), "{err}");
+        assert!(normalize_credential("auth-export", &"x".repeat(3000)).is_err());
         assert!(normalize_credential("other", "x").is_err());
     }
 
@@ -702,7 +896,7 @@ printf 'exit 0\n'
         .unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let rows = statuses(&id, Some(&store));
+        let rows = statuses(Some(&id), Some(&store));
         let claude_row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
         assert_eq!(
             claude_row.ok,
@@ -735,7 +929,7 @@ printf 'exit 0\n'
         )
         .unwrap();
         std::fs::set_permissions(&opencode2, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let detected = detect_one(&id2, Some(&store), BACKEND_OPENCODE).unwrap();
+        let detected = detect_one(Some(&id2), Some(&store), BACKEND_OPENCODE).unwrap();
         assert!(detected.found);
         assert_eq!(
             std::fs::read_to_string(&log2).unwrap(),
@@ -764,9 +958,9 @@ printf 'exit 0\n'
             let fake_curl = id.bin_dir.join("curl");
             std::fs::write(&fake_curl, "#!/bin/sh\nexit 22\n").unwrap();
             std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let err = install_or_update(&id, None, backend, false).unwrap_err();
+            let err = install_or_update(Some(&id), None, backend, false).unwrap_err();
             assert_eq!(err, "the installer failed", "{backend} ({target_env})");
-            assert_eq!(find_program(&id, backend), None, "{backend}");
+            assert_eq!(find_program(Some(&id), backend), None, "{backend}");
         }
     }
 
@@ -790,12 +984,12 @@ printf 'exit 0\n'
             )
             .unwrap();
             std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let err = install_or_update(&id, None, backend, false).unwrap_err();
+            let err = install_or_update(Some(&id), None, backend, false).unwrap_err();
             assert_eq!(
                 err, "the installer finished without placing the program in the agents bin folder",
                 "{backend}"
             );
-            assert_eq!(find_program(&id, backend), None, "{backend}");
+            assert_eq!(find_program(Some(&id), backend), None, "{backend}");
         }
     }
 }

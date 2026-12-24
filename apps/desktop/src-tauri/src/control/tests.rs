@@ -625,6 +625,16 @@ struct TestHost {
     version: String,
     secrets: Option<PluginSecrets>,
     live_features: Vec<String>,
+    spawn_identity: std::sync::Mutex<Option<crate::spawn_identity::SpawnIdentity>>,
+}
+
+impl TestHost {
+    fn set_spawn_identity(&self, identity: crate::spawn_identity::SpawnIdentity) {
+        *self
+            .spawn_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(identity);
+    }
 }
 
 impl IpcHost for TestHost {
@@ -662,6 +672,13 @@ impl IpcHost for TestHost {
     fn secrets(&self) -> Option<&PluginSecrets> {
         self.secrets.as_ref()
     }
+
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        self.spawn_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 struct Setup {
@@ -669,6 +686,7 @@ struct Setup {
     data_dir: std::path::PathBuf,
     _vault: std::path::PathBuf,
     identity: ControlIdentity,
+    test_host: Arc<TestHost>,
     host: Arc<ControlHost>,
     addr: SocketAddr,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -723,12 +741,14 @@ async fn setup_with_live_features(
     let store = PluginSecrets::new(Box::new(FileBackend::new(
         data_dir.join(crate::serve::secrets::SECRETS_FILE),
     )));
+    let test_host = Arc::new(TestHost {
+        version: version.to_string(),
+        secrets: Some(store),
+        live_features,
+        spawn_identity: std::sync::Mutex::new(None),
+    });
     let host = Arc::new(ControlHost::new(
-        Arc::new(TestHost {
-            version: version.to_string(),
-            secrets: Some(store),
-            live_features,
-        }),
+        test_host.clone(),
         data_dir.clone(),
         vault.clone(),
         declared_secrets,
@@ -754,6 +774,7 @@ async fn setup_with_live_features(
         data_dir,
         _vault: vault,
         identity,
+        test_host,
         host,
         addr,
         stop: Some(tx),
@@ -1479,6 +1500,7 @@ fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
         let setup = setup().await;
         let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
+        setup.test_host.set_spawn_identity(identity.clone());
         let opencode = identity.bin_dir.join("opencode");
         std::fs::write(
             &opencode,
@@ -1681,6 +1703,9 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
     rt().block_on(async {
         let declared = vec!["features.test.token".to_string()];
         let setup = setup_with_declared(ServerLimits::default(), "9.9.9", declared).await;
+        setup.test_host.set_spawn_identity(
+            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir),
+        );
         let token = devices::new_token();
         devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
         let Connected::Welcome { mut client, .. } = ControlClient::connect(
@@ -2631,6 +2656,7 @@ fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
         let setup = setup().await;
         let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
+        setup.test_host.set_spawn_identity(identity.clone());
         let claude = identity.bin_dir.join("claude");
         std::fs::write(
             &claude,
@@ -2668,6 +2694,9 @@ fn credentials_put_validates_values_before_storing() {
     use crate::ipc::Host as IpcHost;
     rt().block_on(async {
         let setup = setup().await;
+        setup.test_host.set_spawn_identity(
+            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir),
+        );
         let put = |backend: &str, kind: &str, value: &str| {
             let args = map_args(vec![
                 ("backend", rmpv::Value::String(backend.into())),
@@ -2700,6 +2729,11 @@ fn credentials_put_validates_values_before_storing() {
                 "{backend}/{kind}/{value:?}"
             );
         }
+        // M8: an export over the 2048-byte store cap is invalid_args naming the limit, never stored
+        let big = format!("{{\"providers\":{{\"x\":\"{}\"}}}}", "a".repeat(3000));
+        let err = put("opencode", "auth-export", &big).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgs);
+        assert!(err.message.contains("2048"), "{}", err.message);
         let secrets = IpcHost::secrets(setup.host.as_ref()).unwrap();
         assert!(secrets
             .feature_get(commands::CREDENTIAL_OPENCODE_KEY)
@@ -2759,13 +2793,14 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         let setup = setup().await;
         let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
+        setup.test_host.set_spawn_identity(identity.clone());
         let flag = setup.data_dir.join("import-fails");
         std::fs::write(&flag, b"fail").unwrap();
         let opencode = identity.bin_dir.join("opencode");
         std::fs::write(
             &opencode,
             format!(
-                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  cat >/dev/null\n  if [ -e '{}' ]; then exit 1; fi\n  exit 0\nfi\nif [ \"$1\" = \"upgrade\" ]; then exit 0; fi\necho '2.6.4'\n",
+                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  cat >/dev/null\n  if [ -e '{}' ]; then exit 1; fi\n  exit 0\nfi\nif [ \"$1\" = \"upgrade\" ]; then\n  cp \"$0\" \"$0.new\" && printf '\\n# upgraded\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.6.4'\n",
                 flag.display()
             ),
         )

@@ -267,7 +267,11 @@ until agent_exec sh -c 'find /data/agents/skills -name SKILL.md -readable | grep
   sleep 1
 done
 agent_exec sh -c 'test -x /data/agents/bin/writer' || fail "/data/agents/bin/writer is not executable by writer-agent"
-ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer"
+writable=$(host_exec sh -c 'find /data/agents/skills -perm /022')
+[ -z "$writable" ] || fail "skills bundle entries are group/other-writable: $writable"
+wrong_modes=$(host_exec sh -c 'find /data/agents/skills -type f ! -perm 0644; find /data/agents/skills -type d ! -perm 0755')
+[ -z "$wrong_modes" ] || fail "skills bundle modes differ from 0644 files / 0755 dirs: $wrong_modes"
+ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
 
 # 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/token for every spawn.
 docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/claude && chmod 0755 /data/agents/bin/claude' <<'CLAUDE'

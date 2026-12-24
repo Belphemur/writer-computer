@@ -46,7 +46,15 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     )
     .unwrap();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+    let host = ServeHost::with_spawn_identity_for_tests(
+        data.path().to_path_buf(),
+        root.clone(),
+        settings,
+        None,
+        Some(identity),
+    )
+    .unwrap();
     assert_eq!(
         crate::device::existing_id(data.path()).as_deref(),
         Some(kept_id)
@@ -773,11 +781,12 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
         injected,
         vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
     );
-    let spawner = crate::serve::agents::host_spawner(&identity);
+    let spawner = crate::serve::agents::host_spawner(Some(&identity));
     let host_auth = crate::agent::binary::probe_auth(&spawner, &fake, &injected);
     assert_eq!(host_auth.authenticated, Some(true));
     // host.info's agent status reflects the stored login (through the same seam).
-    let statuses = crate::serve::agents::statuses(&identity, host.secrets_shared().as_deref());
+    let statuses =
+        crate::serve::agents::statuses(Some(&identity), host.secrets_shared().as_deref());
     let claude = statuses.iter().find(|s| s.backend == "claude").unwrap();
     assert!(claude.installed);
     assert_eq!(claude.ok, Some(true));
@@ -857,7 +866,7 @@ cat "{answer}"
         vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
     );
 
-    let host = crate::serve::agents::host_spawner(&identity);
+    let host = crate::serve::agents::host_spawner(Some(&identity));
     let desktop = crate::features::scope::Spawner::detached();
     let ops = crate::agent::backend::claude().ops();
     // discovery: the host identity finds the fake in identity.bin_dir; the desktop spawner does
@@ -892,7 +901,7 @@ fn host_spawner_and_scopes_carry_the_identity_while_desktop_does_not() {
     let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(std::path::Path::new(
         "/data/writer",
     ));
-    let host = crate::serve::agents::host_spawner(&identity);
+    let host = crate::serve::agents::host_spawner(Some(&identity));
     assert_eq!(host.identity().as_deref(), Some(&identity));
     assert!(crate::features::scope::Spawner::detached()
         .identity()
@@ -1027,14 +1036,14 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     std::fs::write(
         &bin,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
+            "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
             log.display(),
             log.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::serve::agents::install_or_update(&identity, None, "claude", true).unwrap();
+    crate::serve::agents::install_or_update(Some(&identity), None, "claude", true).unwrap();
     check(
         &std::fs::read_to_string(&log).unwrap(),
         "agents.install/update",
@@ -1055,7 +1064,7 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
         crate::plugin_secrets::MemoryBackend::default(),
     ));
-    crate::serve::agents::import_opencode_auth(&identity, &store, "{}").unwrap();
+    crate::serve::agents::import_opencode_auth(Some(&identity), &store, "{}").unwrap();
     check(
         &std::fs::read_to_string(&olog).unwrap(),
         "opencode auth import",
@@ -1069,7 +1078,15 @@ fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
     use crate::agent::shell_gate::{Decision, ShellGate};
     let (data, _vault, root) = host_dirs();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+    let host = ServeHost::with_spawn_identity_for_tests(
+        data.path().to_path_buf(),
+        root.clone(),
+        settings,
+        None,
+        Some(identity),
+    )
+    .unwrap();
     let gate = ShellGate::new(
         host.gate_source(),
         root.clone(),
@@ -1100,4 +1117,54 @@ fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
     ));
     // `~/notes/x.md` is the agent child's HOME, not the data dir: allowed as read-only.
     assert_eq!(gate.decide("cat ~/notes/x.md"), Decision::Allow);
+}
+
+/// M7: a bare-machine `ServeHost` resolves no identity, so its spawner runs a probe with the
+/// caller's identity (no setresuid attempt) and its gate does not protect the data dir.
+#[test]
+fn bare_serve_host_spawns_probes_with_the_callers_identity() {
+    let (data, _vault, root) = host_dirs();
+    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let host = ServeHost::with_spawn_identity_for_tests(
+        data.path().to_path_buf(),
+        root.clone(),
+        settings,
+        None,
+        None,
+    )
+    .unwrap();
+    let identity = FeatureHost::spawn_identity(&host);
+    assert!(identity.is_none(), "bare host has no container identity");
+    assert!(FeatureHost::skills_bundle_home(&host).is_none());
+    let spawner = crate::serve::agents::host_spawner(identity.as_ref());
+    assert!(spawner.identity().is_none());
+    let probe = data.path().join("probe.sh");
+    std::fs::write(&probe, "#!/bin/sh\nprintf '%s' \"$(id -u)\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut cmd = std::process::Command::new(&probe);
+    cmd.stdout(std::process::Stdio::piped());
+    let mut child = spawner.process(&mut cmd).unwrap();
+    let mut out = String::new();
+    use std::io::Read as _;
+    child
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let _ = child.wait();
+    let expected = {
+        #[cfg(unix)]
+        {
+            unsafe { libc::geteuid() }.to_string()
+        }
+        #[cfg(not(unix))]
+        {
+            String::new()
+        }
+    };
+    assert_eq!(out, expected, "the probe kept the caller's uid");
 }

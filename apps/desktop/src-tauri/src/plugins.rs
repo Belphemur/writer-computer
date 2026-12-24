@@ -235,11 +235,22 @@ pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> 
     write_atomic_with(dir, name, bytes, None)
 }
 
-/// [`write_atomic`] for a file only its owner may use: `mode` (`0o600` for a secret such as the IPC
-/// token, `0o700` for a script) is given at creation on Unix, so there is no moment with wider
-/// permissions and none before the rename that puts the file in place.
-pub fn write_atomic_private(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+/// [`write_atomic`] with an explicit Unix mode (`0o644` for agent-readable bundle files, `0o600`
+/// for a secret such as the IPC token, `0o700` for a script). The mode is applied to the temp
+/// file at creation and forced again after creation, so the rename lands the file with exactly
+/// that mode regardless of the process umask.
+pub(crate) fn write_atomic_mode(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
     write_atomic_with(dir, name, bytes, Some(mode))
+}
+
+/// [`write_atomic_mode`] for a file only its owner may use.
+pub fn write_atomic_private(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_atomic_mode(dir, name, bytes, mode)
 }
 
 /// Best-effort mode change: a filesystem may refuse chmod; the owner-only mode is the contract
@@ -328,6 +339,11 @@ fn write_atomic_with(
         #[cfg(not(unix))]
         let _ = mode; // the Windows profile folder is already per-user
         let mut f = options.open(&tmp)?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
