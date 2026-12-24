@@ -332,6 +332,7 @@ if [ "$1" = "auth" ]; then
 fi
 if [ "$1" = "install" ]; then
   probe claude
+  cp "$0" "$0.new" && printf '\n# updated\n' >> "$0.new" && chmod 0755 "$0.new" && mv "$0.new" "$0"
   exit 0
 fi
 probe claude
@@ -383,6 +384,7 @@ if [ "$1 $2" = "auth import" ]; then
 fi
 if [ "$1" = "upgrade" ]; then
   probe opencode
+  cp "$0" "$0.new" && printf '\n# updated\n' >> "$0.new" && chmod 0755 "$0.new" && mv "$0.new" "$0"
   exit 0
 fi
 probe opencode
