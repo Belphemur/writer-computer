@@ -404,7 +404,7 @@ Not settings: host metadata on the desktop (`<app data>/servers.json`: id, name,
 
 Phase 0 is one proof — the `matrix-sdk` spike, run in a throwaway crate/service — and it is the gate before migration step 5 (the gateway):
 
-1. `matrix-sdk` 0.21 with `e2e-encryption`, `sqlite`/`bundled-sqlite`, `rustls-aws-lc-rs` compiles on the toolchain (MSRV 1.96 ≤ 1.99.1) and a bot can: log in, create an encrypted room, invite/join, send/receive, read the sender's device id and verification state, reject an unencrypted room, and complete SAS verification with the emoji surfaced to the desktop side. If sender-device attribution or verification state is not available in the SDK, the gateway design needs a different verification gate before step 5.
+1. `matrix-sdk` 0.21 with `e2e-encryption`, `sqlite`/`bundled-sqlite`, `rustls-aws-lc-rs` compiles on the toolchain (MSRV 1.96 ≤ stable 1.101.0) and a bot can: log in, create an encrypted room, invite/join, send/receive, read the sender's device id and verification state, reject an unencrypted room, and complete SAS verification with the emoji surfaced to the desktop side. If sender-device attribution or verification state is not available in the SDK, the gateway design needs a different verification gate before step 5.
 
 The three integration proofs close the migration steps that produce their prerequisites (ADR Implementation Plan), not phase 0:
 
