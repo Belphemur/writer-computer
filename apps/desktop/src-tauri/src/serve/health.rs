@@ -34,7 +34,7 @@ pub struct HealthRecord {
     pub vault: String,
     pub vault_open: bool,
     pub last_tick_ms: u64,
-    /// The configured control address (no listener is bound before phase 4).
+    /// The bound control listener address (`server.local_addr()`), used by `probe_listener`.
     pub addr: String,
     pub started_at: u64,
 }

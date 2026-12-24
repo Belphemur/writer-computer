@@ -2,7 +2,7 @@
 //! beside their modules).
 
 use super::*;
-use crate::control::protocol::{ControlFrame, Ping, Pong};
+use crate::control::protocol::{ControlError, ControlFrame, Ping, Pong};
 use crate::control::tls;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -2304,6 +2304,100 @@ fn the_fifth_failed_auth_is_counted_before_the_refusal_is_read() {
         .unwrap_err();
         assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
         drop(stream);
+        setup.shutdown().await;
+    });
+}
+
+async fn first_frame_refusal(setup: &Setup, frame: ControlFrame) -> ControlError {
+    let cfg = tls::client_config(&setup.identity.pin).unwrap();
+    let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+    let mut stream = tokio_rustls::TlsConnector::from(cfg)
+        .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+        .await
+        .unwrap();
+    protocol::write_frame(&mut stream, &frame).await.unwrap();
+    let reply = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let ControlFrame::Reply(Reply {
+        id,
+        to,
+        outcome: Err(error),
+    }) = reply
+    else {
+        panic!("expected an error reply");
+    };
+    assert_eq!(id, 0);
+    assert_eq!(to, super::protocol::ReplyTo::Call);
+    assert!(
+        protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .is_none(),
+        "the refusal closes the connection"
+    );
+    error
+}
+
+#[test]
+fn a_non_hello_first_frame_is_refused_and_counts_toward_the_throttle() {
+    rt().block_on(async {
+        let setup = setup().await;
+        for _ in 0..5 {
+            let error = first_frame_refusal(
+                &setup,
+                ControlFrame::Ping(super::protocol::Ping { nonce: 1 }),
+            )
+            .await;
+            assert_eq!(error.code, ControlErrorCode::Unauthorized);
+            assert_eq!(error.message, "unauthorized");
+        }
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", "any-token"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_malformed_hello_credential_shape_counts_toward_the_throttle() {
+    rt().block_on(async {
+        let setup = setup().await;
+        for i in 0..5 {
+            let hello = if i % 2 == 0 {
+                Hello {
+                    token: Some("a".into()),
+                    pair_code: Some("B".into()),
+                    ..Hello::with_token("desk-1", "Desk", "")
+                }
+            } else {
+                Hello {
+                    token: None,
+                    pair_code: None,
+                    ..Hello::with_token("desk-1", "Desk", "")
+                }
+            };
+            let error = first_frame_refusal(&setup, ControlFrame::Hello(hello)).await;
+            assert_eq!(error.code, ControlErrorCode::InvalidArgs);
+        }
+        let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", "any-token"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
         setup.shutdown().await;
     });
 }

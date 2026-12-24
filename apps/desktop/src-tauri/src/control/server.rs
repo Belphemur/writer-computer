@@ -283,8 +283,9 @@ async fn send_error(
     let _ = super::protocol::write_frame(stream, &reply).await;
 }
 
-/// Count one failed authentication/pairing attempt before writing the refusal, so the
-/// per-peer 5-failure bound is exact before the client can see the refusal and reconnect.
+/// Count one failed pre-auth attempt (a refusal written before a session is authenticated) before
+/// writing the refusal, so the per-peer 5-failure bound is exact before the client can see the
+/// refusal and reconnect.
 async fn refuse(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     throttle: &Arc<Mutex<Throttle>>,
@@ -324,9 +325,10 @@ async fn handle_connection(
     {
         Err(_) => {
             log::debug!(target: "control", "connection closed: no Hello within the timeout");
-            send_error(
+            refuse(
                 &mut stream,
-                0,
+                &throttle,
+                peer_ip,
                 ControlError::new(
                     ControlErrorCode::Timeout,
                     "the hello was not received in time",
@@ -337,7 +339,7 @@ async fn handle_connection(
             return;
         }
         Ok(Err(error)) => {
-            send_error(&mut stream, 0, error).await;
+            refuse(&mut stream, &throttle, peer_ip, error).await;
             let _ = stream.shutdown().await;
             return;
         }
@@ -345,12 +347,24 @@ async fn handle_connection(
         Ok(Ok(Some(frame))) => frame,
     };
     let ControlFrame::Hello(hello) = first else {
-        send_error(&mut stream, 0, ControlError::unauthorized()).await;
+        refuse(
+            &mut stream,
+            &throttle,
+            peer_ip,
+            ControlError::unauthorized(),
+        )
+        .await;
         let _ = stream.shutdown().await;
         return;
     };
     if hello.v != PROTOCOL_VERSION {
-        send_error(&mut stream, 0, ControlError::unsupported_version()).await;
+        refuse(
+            &mut stream,
+            &throttle,
+            peer_ip,
+            ControlError::unsupported_version(),
+        )
+        .await;
         let _ = stream.shutdown().await;
         return;
     }
@@ -391,7 +405,7 @@ async fn authenticate(
     let data_dir = host.data_dir_path().to_path_buf();
     match hello.auth() {
         Err(error) => {
-            send_error(stream, 0, error).await;
+            refuse(stream, throttle, peer_ip, error).await;
             None
         }
         Ok(super::protocol::HelloAuth::Token(token)) => {
