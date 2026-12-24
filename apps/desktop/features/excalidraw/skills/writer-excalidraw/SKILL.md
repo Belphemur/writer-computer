@@ -16,7 +16,7 @@ You cannot judge a diagram from its spec. Draw, look, fix, look again:
 3. `update` to fix what you or `lint` saw (move, re-label, recolour, remove), or `add` more. Then `preview` again.
 4. Stop when the picture is clear, not when the spec is long. Two or three rounds is normal.
 
-`preview` needs Writer running with the vault open (exit 4, `Writer is not running`, otherwise); without it, `read` and trust the spec.
+`preview` and `export` need Writer running (exit 4, `Writer is not running`, otherwise) with this vault open in it (exit 1, `that vault is not open in Writer`, otherwise); without them, `read` and trust the spec.
 
 ## Commands
 

@@ -137,13 +137,14 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        asks_when: &["overwrite"],
         row: words("Exported chart", "Exporting chart"),
         ..cmd!(
             "chart:export",
             GROUP,
-            "Write the chart as an SVG or PNG next to it (never overwrites; needs Writer running)",
+            "Write the chart as an SVG or PNG next to it (needs Writer running)",
             &[CHART, cmd_render::FORMAT],
-            NO_FLAGS,
+            &[cmd_render::OVERWRITE],
             NO_FORMATS,
             None,
             writes,

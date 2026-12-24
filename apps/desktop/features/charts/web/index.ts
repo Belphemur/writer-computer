@@ -12,11 +12,11 @@
 // are plain wiki links, "New chart" is gone, and the `writer chart:*` commands say so.
 import { defineFeature } from "@/lib/features/registry";
 import type { CommandContribution } from "@/lib/features/types";
-import { newFileFolder } from "@/lib/new-file";
+import { createNewFile, newFileFolder } from "@/lib/new-file";
 import manifest from "../feature.json";
 
-const createChart = (folder: string) =>
-  import("./lib/new-chart").then((m) => m.createChart(folder));
+const createChart = async (folder: string) =>
+  createNewFile(folder, "chart", (await import("./ipc")).chartNew);
 
 const commands: CommandContribution[] = [
   {

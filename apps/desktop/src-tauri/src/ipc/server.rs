@@ -22,7 +22,7 @@ use super::protocol::{
     encode_frame, from_value, read_frame, token_matches, ErrorCode, IpcError, Request, Response,
     Routing, READ_TIMEOUT, VERSION,
 };
-use super::registry::{Ctx, Endpoint, InAppCaller, Origin, Registry, Vault, VaultRule};
+use super::registry::{Ctx, Endpoint, InAppCaller, Origin, Registry, Vault, VaultRule, Wanted};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +32,9 @@ use tokio::sync::{Notify, Semaphore};
 
 /// Connections served at once; a further one is dropped.
 const MAX_CONNECTIONS: usize = 16;
+
+/// What a command that needs the vault open says while no window has it.
+pub const VAULT_NOT_OPEN: &str = "that vault is not open in Writer";
 
 /// What a call is run with, whatever path it took: the allowlist and the app. One per launch, shared
 /// by the socket server and the app's in-process tools.
@@ -119,18 +122,20 @@ impl Dispatcher {
                 )
                 .await;
         }
+        let wanted = Wanted::default();
         let ctx = Ctx {
             host: self.host.clone(),
             vault,
             command,
             routing,
+            wanted: wanted.clone(),
         };
         // aborted when this future is dropped (the caller closed: `serve_one`; the chat's process
         // is gone: `call_in_app`), so a wait the command holds ends with it
-        let mut task = AbortOnDrop(tokio::spawn(command.call_dyn(ctx, args, origin)));
+        let mut task = AbortOnDrop(tokio::spawn(command.call_dyn(ctx, args, origin)), wanted);
         match tokio::time::timeout(descriptor.timeout, &mut task.0).await {
             Err(_) => {
-                task.0.abort();
+                drop(task);
                 Err(IpcError::new(
                     ErrorCode::Timeout,
                     "the command took too long",
@@ -306,10 +311,7 @@ async fn resolve_vault(
     };
     let open = host.open_vaults().contains(&root);
     if rule == VaultRule::MustBeOpen && !open {
-        return Err(IpcError::new(
-            ErrorCode::VaultNotOpen,
-            "that vault is not open in Writer",
-        ));
+        return Err(IpcError::new(ErrorCode::VaultNotOpen, VAULT_NOT_OPEN));
     }
     Ok(Some(Vault { root, open }))
 }
@@ -333,11 +335,12 @@ async fn run(
         .await
 }
 
-/// A spawned command that is aborted when its owner goes away.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+/// A spawned command that is given up and aborted when its owner goes away.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>, Wanted);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
+        self.1.give_up();
         self.0.abort();
     }
 }

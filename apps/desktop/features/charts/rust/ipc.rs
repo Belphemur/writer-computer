@@ -1,7 +1,7 @@
 //! `charts:export` and `charts:preview`, the socket commands behind `chart:export` and
 //! `chart:preview` (named by the feature's id, as every feature's). Both ask the window to draw the
 //! chart with the renderer of its tab (the one web handler, `web/render.ts`, topic `charts:render`);
-//! `export` writes `<name>.svg` or `<name>.png` beside the chart and never replaces a file,
+//! `export` writes `<name>.svg` or `<name>.png` beside the chart, over a file only with `overwrite`,
 //! `preview` a PNG (or SVG) outside the vault. The command itself is core's (`ipc::render`).
 
 use super::chart_file::SUFFIX;

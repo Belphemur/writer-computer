@@ -910,14 +910,6 @@ fn create_sidebar_candidate(
     }
 }
 
-/// The `n`th name a new entry of `base` tries: `Untitled`, `Untitled 2`, `Untitled 3`…
-pub fn numbered(base: &str, n: u64) -> String {
-    match n {
-        1 => base.to_string(),
-        n => format!("{base} {n}"),
-    }
-}
-
 fn create_sidebar_entry_with(
     parent_path: &Path,
     workspace_root: &Path,
@@ -936,30 +928,24 @@ fn create_sidebar_entry_with(
         ));
     }
 
-    let mut suffix = 1_u64;
-    loop {
-        let candidate = match kind {
-            SidebarEntryKind::File => parent.join(format!("{}.md", numbered("Untitled", suffix))),
-            SidebarEntryKind::Folder => parent.join(numbered("Untitled Folder", suffix)),
-        };
-        let result = create_candidate(&candidate, kind);
-        match result {
+    let (base, suffix) = match kind {
+        SidebarEntryKind::File => ("Untitled", ".md"),
+        SidebarEntryKind::Folder => ("Untitled Folder", ""),
+    };
+    crate::vault_ops::first_free(base, |name| {
+        match create_candidate(&parent.join(format!("{name}{suffix}")), kind) {
             Ok(mut entry) => {
                 // Created through a symlinked folder: the entry belongs to the path the user
                 // opened (`.agents/skills/x`), not to the real folder it was written into.
                 if parent != parent_path && parent_path.starts_with(&root) {
                     entry.path = parent_path.join(&entry.name).to_string_lossy().into_owned();
                 }
-                return Ok(entry);
+                Ok(Some(entry))
             }
-            Err(AppError::AlreadyExists(_)) => {
-                suffix = suffix
-                    .checked_add(1)
-                    .ok_or_else(|| AppError::Io("Untitled name counter overflowed".into()))?;
-            }
-            Err(error) => return Err(error),
+            Err(AppError::AlreadyExists(_)) => Ok(None),
+            Err(error) => Err(error),
         }
-    }
+    })
 }
 
 #[cfg(test)]

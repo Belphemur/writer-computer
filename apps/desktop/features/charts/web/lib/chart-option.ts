@@ -144,16 +144,75 @@ export function fitOption(table: ChartReady, { width, height }: Size) {
   };
 }
 
+/** How large `text` is drawn in `font`: the renderer's own measure (`echarts-lib.ts`). */
+export type TextSize = (text: string, font: string) => Size;
+
 export interface OptionContext {
   theme: ChartTheme;
   size: Size;
   /** Zoom, pan and tooltips; without them it is a picture. */
   interactive: boolean;
-  /** On the theme's background: an image has no page behind it. */
-  opaque?: boolean;
+  /** A file rather than a place in the window: on the theme's background, with no page behind it, and
+   *  every name of the legend in it, for a reader who cannot turn its pages. */
+  image?: { textSize: TextSize };
   formatDate: (iso: string) => string;
   /** The tooltip of a hovered point: an element, never markup (`lib/tooltip.ts`). */
   tooltip?: (params: unknown) => HTMLElement;
+}
+
+/** The legend's sizes, in pixels. Written out though some are ECharts' own: an image counts its rows
+ *  with them. */
+const LEGEND = { font: 12, icon: 10, gap: 10, padding: 5, side: 12, bottom: 8 };
+/** The part of an image its legend may take. 50 series, the most a chart draws, need less. */
+const LEGEND_SHARE = 0.6;
+
+/** The legend of an image: rows that wrap, none cut, and the height they take. Names past the room
+ *  for them (a pie has no bound of slices) are counted under it, never dropped unsaid. */
+function wrappedLegend(
+  names: string[],
+  { width, height }: Size,
+  textWidth: number,
+  { theme, image }: OptionContext & { image: { textSize: TextSize } },
+) {
+  const { gap, padding } = LEGEND;
+  const size = (name: string) => image.textSize(sliceLabel(name), `${LEGEND.font}px ${theme.font}`);
+  const across = width - 2 * (LEGEND.side + padding);
+  const line = Math.ceil(size("0").height) + gap;
+  const room = height * LEGEND_SHARE - line;
+  // ECharts reads these two as a new row, not as a name
+  const shown = names.filter((name) => name !== "" && name !== "\n");
+  let x = 0;
+  let row = 0;
+  let above = 0;
+  let rows = 0;
+  let fits = 0;
+  for (const name of shown) {
+    const text = size(name);
+    // the icon, its distance to the text (5), and a pixel for rounding
+    const entry = LEGEND.icon + 5 + Math.min(textWidth, Math.ceil(text.width)) + 1;
+    if (x > 0 && x + entry > across) {
+      above = rows + gap;
+      x = row = 0;
+    }
+    row = Math.max(row, Math.ceil(text.height), LEGEND.icon);
+    if (above + row > room) break;
+    rows = above + row;
+    x += entry + gap;
+    fits++;
+  }
+  const more = shown.length - fits;
+  const under = more > 0 ? line : 0;
+  return {
+    option: {
+      type: "plain" as const,
+      data: shown.slice(0, fits),
+      itemGap: gap,
+      padding,
+      bottom: LEGEND.bottom + under,
+    },
+    height: rows + 2 * padding + under,
+    more,
+  };
 }
 
 export function chartOption(table: ChartReady, context: OptionContext): ChartOption {
@@ -162,37 +221,64 @@ export function chartOption(table: ChartReady, context: OptionContext): ChartOpt
   const plot = plotOf(table);
   const pie = look.type === "pie";
   const fit = fitOption(table, context.size);
+  const slices = pie ? pieSlices(table, context.formatDate) : [];
+  const { image } = context;
+  const wrapped =
+    image && look.legend
+      ? wrappedLegend(
+          pie ? slices.map((s) => s.name) : plot.series.map((s) => s.name),
+          context.size,
+          fit.legend.textStyle.width,
+          { ...context, image },
+        )
+      : null;
+  // what the legend takes of the box, from its bottom
+  const below = look.legend ? LEGEND.bottom + (wrapped?.height ?? 24) : 0;
+  const title = {
+    ...fit.title,
+    show: !!look.title,
+    text: look.title ?? "",
+    left: 12,
+    top: 8,
+    textStyle: { ...fit.title.textStyle, color: theme.text, fontSize: 14, fontWeight: 600 },
+  };
   return {
     animation: false,
     useUTC: true,
-    backgroundColor: context.opaque ? theme.background : "transparent",
+    backgroundColor: image ? theme.background : "transparent",
     color: theme.palette,
     textStyle: { fontFamily: theme.font, color: theme.text },
-    title: {
-      ...fit.title,
-      show: !!look.title,
-      text: look.title ?? "",
-      left: 12,
-      top: 8,
-      textStyle: { ...fit.title.textStyle, color: theme.text, fontSize: 14, fontWeight: 600 },
-    },
+    title: wrapped?.more
+      ? [
+          title,
+          {
+            id: "legend-more",
+            text: `and ${wrapped.more} more`,
+            left: LEGEND.side,
+            bottom: LEGEND.bottom,
+            padding: LEGEND.padding,
+            textStyle: { color: theme.muted, fontSize: LEGEND.font, fontWeight: "normal" },
+          },
+        ]
+      : title,
     legend: {
       ...fit.legend,
       show: look.legend,
       type: "scroll",
-      bottom: 8,
-      left: 12,
-      right: 12,
+      bottom: LEGEND.bottom,
+      left: LEGEND.side,
+      right: LEGEND.side,
       icon: "roundRect",
-      itemWidth: 10,
-      itemHeight: 10,
-      textStyle: { ...fit.legend.textStyle, color: theme.muted },
+      itemWidth: LEGEND.icon,
+      itemHeight: LEGEND.icon,
+      textStyle: { ...fit.legend.textStyle, color: theme.muted, fontSize: LEGEND.font },
       formatter: sliceLabel,
       inactiveColor: theme.faint,
       inactiveBorderColor: theme.faint,
       pageTextStyle: { color: theme.muted },
       pageIconColor: theme.muted,
       pageIconInactiveColor: theme.line,
+      ...wrapped?.option,
     },
     tooltip: {
       id: "tooltip",
@@ -206,14 +292,14 @@ export function chartOption(table: ChartReady, context: OptionContext): ChartOpt
       ...(context.tooltip ? { formatter: context.tooltip } : {}),
     },
     ...(pie
-      ? { series: [pieSeries(table, context)] }
+      ? { series: [pieSeries(table, slices, below, theme)] }
       : {
           grid: {
             id: "grid",
             left: 12,
             right: 20,
             top: look.title ? 44 : 20,
-            bottom: look.legend ? 40 : 12,
+            bottom: look.legend ? below + 8 : 12,
             // the labels and the axis names stay inside these margins
             outerBoundsMode: "same",
             outerBoundsContain: "all",
@@ -389,14 +475,19 @@ function axisSeries(
   };
 }
 
-function pieSeries(table: ChartReady, { theme, formatDate }: OptionContext): SeriesOption {
+function pieSeries(
+  table: ChartReady,
+  slices: Slice[],
+  bottom: number,
+  theme: ChartTheme,
+): SeriesOption {
   const [series] = table.series;
   return {
     id: "series-0",
     type: "pie",
     name: series?.name ?? "",
     top: table.look.title ? 32 : 0,
-    bottom: table.look.legend ? 32 : 0,
+    bottom,
     radius: "68%",
     // the legend can leave only slices of zero: ECharts would draw them as equal parts
     stillShowZeroSum: false,
@@ -407,7 +498,7 @@ function pieSeries(table: ChartReady, { theme, formatDate }: OptionContext): Ser
     },
     labelLine: { lineStyle: { color: theme.line } },
     itemStyle: { borderColor: theme.background, borderWidth: 1 },
-    data: pieSlices(table, formatDate).map(({ row, name, value }) => ({
+    data: slices.map(({ row, name, value }) => ({
       name,
       value,
       itemStyle: { color: seriesColor(theme.palette, row) },

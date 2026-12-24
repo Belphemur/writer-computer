@@ -24,6 +24,10 @@ async function drawnTable(path: string): Promise<ChartReady> {
   return table;
 }
 
+/** A CSS font family for the SVG renderer, which puts it into an attribute as it is. */
+const inAttribute = (font: string) =>
+  font.replace(/"/g, "'").replace(/&/g, "&amp;").replace(/</g, "&lt;");
+
 export async function handleRender(payload: unknown): Promise<ImageAnswer> {
   const { path, format, scale } = readImageRequest(payload, "chart");
   const table = await drawnTable(path);
@@ -32,11 +36,10 @@ export async function handleRender(payload: unknown): Promise<ImageAnswer> {
   const dates = currentDateFormat();
   const theme = readChartTheme(document.body);
   const option = chartOption(table, {
-    // the font goes into an attribute of the SVG as it is
-    theme: { ...theme, font: theme.font.replace(/"/g, "'") },
+    theme: format === "svg" ? { ...theme, font: inAttribute(theme.font) } : theme,
     size: IMAGE_SIZE,
     interactive: false,
-    opaque: true,
+    image: { textSize: lib.textSize },
     formatDate: (iso) => formatWallDate(iso, dates),
   });
   try {

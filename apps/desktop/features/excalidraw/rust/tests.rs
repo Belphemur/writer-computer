@@ -109,10 +109,7 @@ fn the_manifest_names_exactly_what_the_feature_contributes() {
     assert_eq!(strings(&raw["rust"]["skills"]), skills);
     let m: Manifest = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(m.id, "excalidraw");
-    assert!(
-        m.rust.commands.is_empty(),
-        "no Tauri command: no plugin and no capability file"
-    );
+    assert_eq!(m.rust.commands, ["drawing_new"]);
 }
 
 fn skill_dir() -> PathBuf {
@@ -167,6 +164,21 @@ fn spec_blocks(text: &str) -> Vec<(&'static str, String)> {
         out.push((command, body.join("\n")));
     }
     out
+}
+
+#[test]
+fn the_skill_says_what_a_preview_answers_when_the_app_cannot_draw() {
+    let skill = SKILLS[0].files[0].content;
+    // what it says when the app cannot draw: the CLI's words and its exit codes
+    let closed = format!(
+        "(exit {EXIT_NOT_RUNNING}, `{}`, otherwise)",
+        crate::cli::NOT_RUNNING
+    );
+    let elsewhere = format!(
+        "(exit {EXIT_FAIL}, `{}`, otherwise)",
+        crate::ipc::server::VAULT_NOT_OPEN
+    );
+    assert!(skill.contains(&closed) && skill.contains(&elsewhere));
 }
 
 #[test]
@@ -818,6 +830,61 @@ fn an_answer_that_is_not_the_image_it_claims_is_not_believed() {
         );
         assert_eq!(out.unwrap_err().code, ErrorCode::Internal);
         assert!(!dir.path().join("D.png").exists() && !dir.path().join("D.svg").exists());
+    }
+}
+
+// ---------- the Tauri command ----------
+
+mod ipc_command {
+    use super::*;
+    use crate::features::ipc_tests::request;
+    use crate::features::lifecycle_tests::{app_keeping, open_vault, write_switch};
+    use tauri::test::{get_ipc_response, MockRuntime};
+    use tauri::{App, Manager, WebviewWindowBuilder};
+
+    fn new(app: &App<MockRuntime>, label: &str, folder: &str) -> Result<String, String> {
+        let w = app.get_webview_window(label).unwrap_or_else(|| {
+            WebviewWindowBuilder::new(app, label, Default::default())
+                .build()
+                .unwrap()
+        });
+        let args = json!({ "folder": folder });
+        get_ipc_response(&w, request("plugin:excalidraw|drawing_new", args))
+            .map(|b| b.deserialize().unwrap())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_new_drawing_is_an_empty_native_one_under_the_first_free_name() {
+        let (app, _dir) = app_keeping(vec![&Excalidraw]);
+        let v = Vaults::new();
+        let state = open_vault(&app, v.vault.path());
+        std::fs::create_dir(v.path("Plans")).unwrap();
+        assert_eq!(new(&app, "main", "").unwrap(), "Drawing.excalidraw");
+        assert_eq!(new(&app, "main", "").unwrap(), "Drawing 2.excalidraw");
+        let rel = new(&app, "main", "Plans/").unwrap();
+        assert_eq!(rel, "Plans/Drawing.excalidraw");
+        assert_eq!(v.scene(&rel), md::empty_scene());
+        // Writer's own write: the watcher does not report it as a change from outside
+        let written = v.vault.path().canonicalize().unwrap().join(&rel);
+        assert!(crate::watcher::is_self_write(&state, &written));
+        assert!(new(&app, "main", "Gone").unwrap_err().contains("Gone"));
+        assert!(!v.path("Gone").exists());
+    }
+
+    #[test]
+    fn it_is_allowed_from_main_and_workspace_windows_and_only_while_the_feature_is_on() {
+        let (app, _dir) = app_keeping(vec![&Excalidraw]);
+        for label in ["main", "w-1"] {
+            let err = new(&app, label, "").unwrap_err();
+            assert!(err.contains("No workspace is open"), "{label}: {err}");
+        }
+        assert!(new(&app, "stranger", "")
+            .unwrap_err()
+            .contains("not allowed"));
+        write_switch(app.handle(), "excalidraw", false);
+        let err = new(&app, "main", "").unwrap_err();
+        assert!(err.contains("Feature unavailable: excalidraw"), "{err}");
     }
 }
 

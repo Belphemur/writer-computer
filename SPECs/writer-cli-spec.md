@@ -954,14 +954,14 @@ Writes keep unknown sections and front matter byte for byte and never touch `.ob
 
 Group **Charts**, contributed by the `charts` feature (`feature: Some("charts")`, so they say "turned off" when the feature is off); all but `chart:preview` and `chart:export` work with Writer closed. Spec: [`charts-spec.md`](./charts-spec.md) ("Commands", "Phase 2 as built", "Phase 4 as built").
 
-| Command         | Params and flags                                       | Does                                                                                                                                                                     |
-| --------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `chart:create`  | `path=`, `spec=` (JSON), `check`                       | New `.chart` from a spec; refuses an existing path; validates the file and reads its source, listing every problem.                                                      |
-| `chart:update`  | `path=`, `spec=` (JSON, `null` removes a key), `check` | Changes the keys given, validated like `create`; a refused update writes nothing.                                                                                        |
-| `chart:read`    | `path=`, `format=text\|json`                           | The file as JSON (unknown keys included); `json` adds the path and the resolved source.                                                                                  |
-| `chart:data`    | `path=`, `format=text\|json`, `limit=`, `raw`          | The source's typed columns, the rows the chart draws after grouping and aggregation (`raw`: before), the warnings.                                                       |
-| `chart:preview` | `path=`, `format=png\|svg`, `scale=`                   | Renders the chart through the running app to the previews folder, as `excalidraw:preview` (socket command `charts:preview`; exit 4 when Writer is not running).          |
-| `chart:export`  | `path=`, `format=svg\|png`                             | Asks the running app for `<name>.svg` (default) or `<name>.png` beside the chart, never over a file (socket command `charts:export`; exit 4 when Writer is not running). |
+| Command         | Params and flags                                       | Does                                                                                                                                                                                     |
+| --------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chart:create`  | `path=`, `spec=` (JSON), `check`                       | New `.chart` from a spec; refuses an existing path; validates the file and reads its source, listing every problem.                                                                      |
+| `chart:update`  | `path=`, `spec=` (JSON, `null` removes a key), `check` | Changes the keys given, validated like `create`; a refused update writes nothing.                                                                                                        |
+| `chart:read`    | `path=`, `format=text\|json`                           | The file as JSON (unknown keys included); `json` adds the path and the resolved source.                                                                                                  |
+| `chart:data`    | `path=`, `format=text\|json`, `limit=`, `raw`          | The source's typed columns, the rows the chart draws after grouping and aggregation (`raw`: before), the warnings.                                                                       |
+| `chart:preview` | `path=`, `format=png\|svg`, `scale=`                   | Renders the chart through the running app to the previews folder, as `excalidraw:preview` (socket command `charts:preview`; exit 4 when Writer is not running).                          |
+| `chart:export`  | `path=`, `format=svg\|png`, `overwrite`                | Asks the running app for `<name>.svg` (default) or `<name>.png` beside the chart, over a file only with `overwrite` (socket command `charts:export`; exit 4 when Writer is not running). |
 
 ### The channel
 

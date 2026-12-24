@@ -1866,7 +1866,9 @@
           "show": "text"
         }
       ],
-      "flags": []
+      "flags": [
+        "overwrite"
+      ]
     },
     "dql": {
       "tool": "dql",

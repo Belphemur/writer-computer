@@ -1,4 +1,4 @@
-//! The CLI half of a feature's image commands (`ipc::render`): the two parameters they share and
+//! The CLI half of a feature's image commands (`ipc::render`): the arguments they share and
 //! the one call to the running app, which answers with the path of the image.
 
 use super::args::Args;
@@ -12,6 +12,8 @@ pub const FORMAT: ParamSpec = p(
     "png or svg (default svg for export, png for preview)",
 );
 pub const SCALE: ParamSpec = p("scale", "PNG scale, 0.5 to 4 (default 1)");
+
+pub const OVERWRITE: (&str, &str) = ("overwrite", "replace the image that is there");
 
 /// Asks the running app for the image of the file at `rel` through the socket command `command`
 /// and prints the path it answers with.
@@ -32,6 +34,7 @@ pub fn render(ctx: &Ctx, args: &Args, command: &str, rel: String) -> Result<Stri
         path: rel,
         format,
         scale,
+        overwrite: args.flag(OVERWRITE.0),
     };
     let reply: RenderReply = call_app_typed(ctx, command, Some(ctx.root()?), call)?;
     Ok(format!("{}\n", reply.path))

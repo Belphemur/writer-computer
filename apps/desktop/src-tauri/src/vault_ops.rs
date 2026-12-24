@@ -379,6 +379,18 @@ fn create_parent(abs: &Path) -> Result<(), VaultOpError> {
     Ok(())
 }
 
+/// The folder `abs` goes into, which must be there.
+fn existing_parent(abs: &Path) -> Result<&Path, VaultOpError> {
+    let dir = abs
+        .parent()
+        .ok_or_else(|| VaultOpError::Invalid("no parent folder".into()))?;
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    Err(VaultOpError::NotFound(format!("the folder {name}")))
+}
+
 /// [`write_text`] for bytes (an exported image).
 pub fn write_bytes(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
     let s = abs_str(abs)?;
@@ -462,16 +474,19 @@ pub fn write_bytes_if_unchanged(
 /// replaced. `false` when something was there. On a file system without hard links the file is
 /// created at `abs` and written there: still never over another, but it can be seen half written.
 pub fn create_bytes(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
-    use std::io::{ErrorKind, Write};
     create_parent(abs)?;
+    create_bytes_in_place(abs, bytes)
+}
+
+/// [`create_bytes`] into a folder that must be there: one that is gone is told, never made again.
+pub fn create_bytes_in_place(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
+    use std::io::{ErrorKind, Write};
     // the usual refusal costs no temporary file (a name that is numbered until one is free); the
     // link below decides
     if std::fs::symlink_metadata(abs).is_ok() {
         return Ok(false);
     }
-    let dir = abs
-        .parent()
-        .ok_or_else(|| VaultOpError::Invalid("no parent folder".into()))?;
+    let dir = existing_parent(abs)?;
     let write_new = |path: &Path| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -501,6 +516,50 @@ pub fn create_bytes(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpError> {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The `n`th name a new entry of `base` tries: `Untitled`, `Untitled 2`, `Untitled 3`…
+fn numbered(base: &str, n: u64) -> String {
+    match n {
+        1 => base.to_string(),
+        n => format!("{base} {n}"),
+    }
+}
+
+/// Offers `create` the names of a new entry of `base` in order ([`numbered`]) until one is made
+/// (`Some`). `None` is a name that was taken: only the create itself can tell, never a look before.
+pub fn first_free<T, E>(
+    base: &str,
+    mut create: impl FnMut(&str) -> Result<Option<T>, E>,
+) -> Result<T, E> {
+    let mut n = 1;
+    loop {
+        if let Some(made) = create(&numbered(base, n))? {
+            return Ok(made);
+        }
+        n += 1;
+    }
+}
+
+/// A new file for the user, never over another: `<base><suffix>` in `folder` (vault-relative, empty
+/// for the vault itself), or the first of `<base> 2`, `<base> 3`… that is free. The folder must be
+/// there. `rel` of the answer is below `folder` as it was named, also when that is a link.
+pub fn create_numbered(
+    root: &Path,
+    folder: &str,
+    base: &str,
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<Confined, VaultOpError> {
+    let folder = folder.trim_end_matches('/');
+    first_free(base, |name| {
+        let rel = match folder {
+            "" => format!("{name}{suffix}"),
+            folder => format!("{folder}/{name}{suffix}"),
+        };
+        let abs = confine(root, &rel)?.abs;
+        Ok(create_bytes_in_place(&abs, bytes)?.then_some(Confined { abs, rel }))
+    })
 }
 
 fn link(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1312,6 +1371,32 @@ mod tests {
         std::fs::write(r.join("a/n.md"), "---\nk: 1\n---\nx\n").unwrap();
         std::fs::write(r.join("a/pic.png"), "x").unwrap();
         (d, r)
+    }
+
+    #[test]
+    fn a_new_file_takes_the_first_free_name_in_a_folder_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let new = |folder: &str| create_numbered(&root, folder, "Sketch", ".pic", b"new");
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(new("").unwrap().rel, "Sketch.pic");
+        std::fs::write(root.join("Sketch 2.pic"), "mine").unwrap();
+        assert_eq!(new("").unwrap().rel, "Sketch 3.pic");
+        std::fs::create_dir(root.join("Notes")).unwrap();
+        assert_eq!(new("Notes/").unwrap().rel, "Notes/Sketch.pic");
+        // one that appears between the look and the write is kept, and the next name is taken
+        let made = crate::cli::testkit::while_another_program_saves(
+            root.join("Notes/Sketch 2.pic"),
+            "theirs",
+            || new("Notes").unwrap(),
+        );
+        assert_eq!(made.rel, "Notes/Sketch 3.pic");
+        let kept = ["Sketch 2.pic", "Notes/Sketch 2.pic", "Notes/Sketch 3.pic"].map(read);
+        assert_eq!(kept, ["mine", "theirs", "new"]);
+        for gone in ["Nowhere", "../out", ".obsidian"] {
+            assert!(new(gone).is_err(), "{gone}");
+        }
+        assert!(!root.join("Nowhere").exists());
     }
 
     #[test]
@@ -2536,6 +2621,10 @@ mod tests {
                 "ipc/render.rs",
                 (2, "an exported image beside a drawing or a chart"),
             ),
+            (
+                "commands/vault_edit.rs",
+                (1, "`create_new_file`: a new chart or drawing, not a note"),
+            ),
             ("agent/permission_rules.rs", (1, "a rules file, never a note")),
             ("git/mod.rs", (1, "device-local git files under .writer/git")),
             ("git/repo.rs", (1, "`.gitattributes`, never a note")),
@@ -2578,10 +2667,6 @@ mod tests {
             (
                 "features/charts/rust/cli.rs",
                 (1, "a `.chart` file, not a note"),
-            ),
-            (
-                "features/charts/rust/commands.rs",
-                (1, "a new `.chart` file, not a note"),
             ),
             (
                 "features/excalidraw/rust/cli.rs",
@@ -2662,7 +2747,8 @@ mod tests {
                     [
                         "vault_ops::write_text(",
                         "vault_ops::write_bytes",
-                        "vault_ops::create_bytes(",
+                        "vault_ops::create_bytes",
+                        "vault_ops::create_numbered(",
                         "fs::write(",
                         "write_file_impl(",
                     ]

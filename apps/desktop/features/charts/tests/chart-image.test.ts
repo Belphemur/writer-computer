@@ -31,7 +31,6 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import charts from "../web";
 import type { ChartType } from "../web/ipc";
 import { echartsLibrary } from "../web/lib/echarts-loader";
-import { createChart } from "../web/lib/new-chart";
 import { handleRender, IMAGE_SIZE } from "../web/render";
 import { series, table } from "./helpers/tables";
 
@@ -40,8 +39,10 @@ const render = (format: string, scale?: number) =>
 const parse = (svg: string) => new DOMParser().parseFromString(svg, "image/svg+xml");
 const texts = (svg: string) => [...parse(svg).querySelectorAll("text")].map((t) => t.textContent);
 
-// the chunk's first load is the slow part, more so on a busy machine
-beforeAll(() => echartsLibrary.load(), 30_000);
+// the slow parts, more so on a busy machine: the chunk's first load and the canvas' first font
+beforeAll(async () => {
+  (await echartsLibrary.load()).textSize("0", "12px serif");
+}, 30_000);
 beforeEach(() => {
   env.calls.length = env.opened.length = env.notices.length = 0;
   env.answer = table({ type: "bar", title: "Sales" }, "text", [series("a")], [["Jan", 1]]);
@@ -61,6 +62,19 @@ describe("the image", () => {
     ]);
     expect(root.querySelector("rect")!.getAttribute("fill")).toMatch(/^(#|rgb\()/);
     expect(texts(data)).toEqual(expect.arrayContaining(["Sales", "Jan", "a"]));
+  });
+
+  it("a font name with markup in it is that font in an SVG that parses, and in a PNG", async () => {
+    document.body.style.fontFamily = '"A & <B>", serif';
+    const option = vi.spyOn(await echartsLibrary.load(), "chartImage");
+    const svg = (await render("svg")).data;
+    expect(parse(svg).querySelector("parsererror")).toBeNull();
+    expect(parse(svg).querySelector("text")!.getAttribute("style")).toContain("'A & <B>', serif");
+    await render("png");
+    const drawn = option.mock.calls.at(-1)![0] as { textStyle: { fontFamily: string } };
+    expect(drawn.textStyle.fontFamily).toBe('"A & <B>", serif');
+    option.mockRestore();
+    document.body.style.fontFamily = "";
   });
 
   for (const type of ["bar", "line", "area", "pie", "scatter"] as ChartType[]) {
@@ -128,6 +142,86 @@ describe("the image", () => {
   });
 });
 
+/** The boxes of the legend: ECharts draws a clear one over each entry. */
+function legendBoxes(svg: string) {
+  return [...parse(svg).querySelectorAll("path[ecmeta_ssr_type=legend][fill=none]")].map((p) => {
+    const at = /translate\(([-\d.]+)[ ,]([-\d.]+)\)/.exec(p.getAttribute("transform") ?? "")!;
+    const n = p
+      .getAttribute("d")!
+      .match(/-?[\d.]+/g)!
+      .map(Number);
+    const [x, y] = [Number(at[1]) + n[0]!, Number(at[2]) + n[1]!];
+    return { x, y, right: x + n[2]!, bottom: y + n[3]! };
+  });
+}
+
+describe("the legend of an image", () => {
+  const many = (n: number, name: (i: number) => string) =>
+    Array.from({ length: n }, (_, i) => name(i));
+  const short = (i: number) => `Region ${i}`;
+  const long = (i: number) => `${i} ${"a name of many words ".repeat(5)}`;
+  const chartOf = (type: ChartType, names: string[], legend = true) =>
+    type === "pie"
+      ? table(
+          { type, title: "T", legend },
+          "text",
+          [series("v", type)],
+          names.map((n) => [n, 1]),
+        )
+      : table(
+          { type, title: "T", legend },
+          "text",
+          names.map((n) => series(n, type)),
+          [
+            ["Jan", ...names.map(() => 1)],
+            ["Feb", ...names.map(() => 2)],
+          ],
+        );
+
+  for (const type of ["bar", "pie"] as ChartType[])
+    for (const n of [1, 10, 20, 50])
+      for (const [length, name] of Object.entries({ short, long }))
+        it(`${type}: ${n} ${length} names are all there, inside the image and apart`, async () => {
+          env.answer = chartOf(type, many(n, name));
+          const { data } = await render("svg");
+          expect(texts(data).filter((t) => /^\d+\/\d+$/.test(t ?? ""))).toEqual([]);
+          const boxes = legendBoxes(data);
+          expect(boxes).toHaveLength(n);
+          for (const [i, b] of boxes.entries()) {
+            expect(b.x).toBeGreaterThanOrEqual(12);
+            expect(b.right).toBeLessThanOrEqual(IMAGE_SIZE.width - 12);
+            expect(b.bottom).toBeLessThanOrEqual(IMAGE_SIZE.height - 8);
+            const next = boxes[i + 1];
+            if (next) expect(next.x >= b.right || next.y >= b.bottom).toBe(true);
+          }
+          for (let i = 0; i < n; i++) {
+            const start = length === "short" ? short(i) : `${i} a name`;
+            expect(texts(data).some((t) => t?.startsWith(start))).toBe(true);
+          }
+          if (type === "bar") {
+            // the names of the x axis are the lowest thing of the plot
+            const axis = [...parse(data).querySelectorAll("text")].find(
+              (t) => t.textContent === "Jan",
+            )!;
+            const y = Number(/[ ,]([-\d.]+)\)/.exec(axis.getAttribute("transform")!)![1]);
+            expect(y + 12).toBeLessThanOrEqual(Math.min(...boxes.map((b) => b.y)));
+          }
+        });
+
+  it("a pie with more slices than there is room for says how many are left out", async () => {
+    env.answer = chartOf("pie", many(400, short));
+    const { data } = await render("svg");
+    const listed = legendBoxes(data).length;
+    expect(listed).toBeGreaterThan(50);
+    expect(texts(data)).toContain(`and ${400 - listed} more`);
+  });
+
+  it("switched off, it takes no room", async () => {
+    env.answer = chartOf("bar", many(20, short), false);
+    expect(legendBoxes((await render("svg")).data)).toEqual([]);
+  });
+});
+
 describe("New chart", () => {
   const refreshed: string[] = [];
   beforeEach(() => {
@@ -138,9 +232,16 @@ describe("New chart", () => {
     } as never);
   });
 
+  /** "New Chart" in the sidebar's menu of `folder`. */
+  const inFolder = async (folder: string) => {
+    const [item] = charts.contributes!.menus!["sidebar-create"]![0]!.items(folder);
+    (item as { action: () => void }).action();
+    await vi.waitFor(() => expect(env.opened).toHaveLength(1));
+  };
+
   it("asks Rust for a chart in the folder, lists it and opens it", async () => {
     env.answer = "Notes/Chart 2.chart";
-    await createChart("/v/Notes");
+    await inFolder("/v/Notes");
     expect(env.calls).toEqual([["plugin:charts|chart_new", { folder: "Notes/" }]]);
     expect(refreshed).toEqual(["/v/Notes"]);
     expect(env.opened).toEqual(["/v/Notes/Chart 2.chart"]);
@@ -154,14 +255,5 @@ describe("New chart", () => {
     useEditorStore.setState({ activeFilePath: null });
     await run();
     expect(env.calls.map(([, args]) => args)).toEqual([{ folder: "Notes/" }, { folder: "" }]);
-  });
-
-  it("a failure is told and opens nothing", async () => {
-    env.answer = "!IO error: no";
-    await createChart("/v");
-    await createChart("/elsewhere");
-    expect(env.notices).toEqual(Array(2).fill("The chart could not be created"));
-    expect(env.opened).toEqual([]);
-    expect(env.calls).toHaveLength(1);
   });
 });

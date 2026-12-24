@@ -313,6 +313,7 @@ fn call_with(
         command: COMMAND.endpoint,
         routing,
         origin: origin.into(),
+        wanted: Default::default(),
     }
 }
 
@@ -331,6 +332,7 @@ fn make_call(
         command: command.endpoint,
         routing,
         origin: origin.into(),
+        wanted: Default::default(),
     }
 }
 
@@ -658,6 +660,7 @@ fn a_plugin_skill_write_with_files_is_served_once_from_its_json_string_part() {
             command: endpoint,
             routing,
             origin: testkit::peer(Some(testkit::OTHER_AGENT_PEER), &dir).into(),
+            wanted: Default::default(),
         }
     };
     assert_eq!(make().chat().unwrap().id(), "chat-b");
@@ -730,6 +733,7 @@ fn the_routing_is_the_envelope_and_reserved_keys_in_arguments_open_nothing() {
         .unwrap(),
         command: COMMAND.endpoint,
         origin: peer.into(),
+        wanted: Default::default(),
     };
     assert_eq!(
         refused(&c).code,

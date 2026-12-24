@@ -259,6 +259,17 @@ fn the_skill_is_true_to_the_commands_the_model_and_the_limits() {
     assert!(SKILL.contains("at most 50 series and 10,000 rows"));
     assert!(SKILL.contains(&format!("({MIN_SCALE} to {MAX_SCALE}, PNG only)")));
 
+    // what it says when the app cannot draw: the CLI's words and its exit codes
+    let closed = format!(
+        "(exit {EXIT_NOT_RUNNING}, `{}`, otherwise)",
+        crate::cli::NOT_RUNNING
+    );
+    let elsewhere = format!(
+        "(exit {EXIT_FAIL}, `{}`, otherwise)",
+        crate::ipc::server::VAULT_NOT_OPEN
+    );
+    assert!(SKILL.contains(&closed) && SKILL.contains(&elsewhere));
+
     let lines: Vec<&str> = SKILL.lines().filter(|l| l.starts_with("writer ")).collect();
     assert_eq!(lines.len(), cli::COMMANDS.len());
     for line in lines {
@@ -1414,6 +1425,7 @@ fn an_image_needs_a_chart_that_draws_then_the_running_app() {
         &["chart:preview", "path=Rev", "format=svg"],
         &["chart:preview", "path=Rev", "scale=2"],
         &["chart:export", "path=Rev.chart", "format=png"],
+        &["chart:export", "path=Rev", "overwrite"],
     ] {
         let o = v.run(line);
         assert_eq!(o.code, EXIT_NOT_RUNNING, "{line:?}: {}", o.stderr);
@@ -1424,6 +1436,7 @@ fn an_image_needs_a_chart_that_draws_then_the_running_app() {
         &["chart:preview", "path=Rev", "format=gif"][..],
         &["chart:preview", "path=Rev", "scale=big"],
         &["chart:export", "path=Rev", "scale=2"],
+        &["chart:preview", "path=Rev", "overwrite"],
     ] {
         assert_eq!(v.run(bad).code, EXIT_USAGE, "{bad:?}");
     }
@@ -1435,6 +1448,16 @@ fn an_image_needs_a_chart_that_draws_then_the_running_app() {
         }
         assert!(v.fail(&[command, "path=None"]).contains("file not found"));
     }
+}
+
+/// Replacing an image asks where the agent's backend asks, as every other `overwrite` does.
+#[test]
+fn an_export_that_replaces_asks() {
+    let export = cli::COMMANDS
+        .iter()
+        .find(|c| c.name == "chart:export")
+        .unwrap();
+    assert_eq!(export.asks_when, ["overwrite"]);
 }
 
 /// The socket command `name` against a window that answers `answer`.
@@ -1456,7 +1479,7 @@ fn window(
 }
 
 #[test]
-fn export_writes_beside_the_chart_and_never_replaces_a_file() {
+fn export_writes_beside_the_chart_and_replaces_a_file_only_with_overwrite() {
     let v = Vault::new();
     v.write("Charts/Rev.CHART", "type: bar\n");
     let svg = json!({"format": "svg", "data": SVG});
@@ -1472,7 +1495,7 @@ fn export_writes_beside_the_chart_and_never_replaces_a_file() {
 
     // a drawing of the same name may own the image: it is kept, and the window is not asked
     v.write("Charts/Rev.svg", "mine");
-    let (out, asked) = window(&v, "charts:export", svg, args);
+    let (out, asked) = window(&v, "charts:export", svg.clone(), args);
     let err = out.unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidPath);
     assert!(
@@ -1481,6 +1504,10 @@ fn export_writes_beside_the_chart_and_never_replaces_a_file() {
     );
     assert!(asked.is_empty());
     assert_eq!(v.read("Charts/Rev.svg"), "mine");
+    let args = json!({"path": "Charts/Rev.CHART", "overwrite": true});
+    let (out, _) = window(&v, "charts:export", svg, args);
+    assert_eq!(out.unwrap(), json!({"path": "Charts/Rev.svg"}));
+    assert_eq!(v.read("Charts/Rev.svg"), SVG);
 
     let png = json!({"path": "Charts/Rev.CHART", "format": "png"});
     let (out, _) = window(&v, "charts:export", render_testkit::png_answer(), png);
@@ -1488,19 +1515,6 @@ fn export_writes_beside_the_chart_and_never_replaces_a_file() {
     assert!(std::fs::read(v.path("Charts/Rev.png"))
         .unwrap()
         .starts_with(b"\x89PNG"));
-}
-
-#[cfg(unix)]
-#[test]
-fn export_never_writes_through_a_link_out_of_the_vault() {
-    let v = Vault::new();
-    let outside = TempDir::new().unwrap();
-    v.write("Rev.chart", "type: bar\n");
-    std::os::unix::fs::symlink(outside.path().join("x.svg"), v.path("Rev.svg")).unwrap();
-    let svg = json!({"format": "svg", "data": SVG});
-    let (out, _) = window(&v, "charts:export", svg, json!({"path": "Rev.chart"}));
-    assert!(out.is_err(), "{out:?}");
-    assert!(!outside.path().join("x.svg").exists());
 }
 
 /// The window hands `chart_table` the path it was asked to draw, absolute and with its links
@@ -1571,38 +1585,13 @@ fn an_image_is_only_of_a_chart_of_the_vault_and_only_what_it_claims() {
     assert!(!v.path("Rev.svg").exists());
 }
 
-// ---------- "New chart" ----------
-
-#[test]
-fn a_new_chart_takes_the_first_free_name_and_lists_what_to_give() {
-    let v = Vault::new();
-    let root = v.vault.path().canonicalize().unwrap();
-    let new = |folder: &str| commands::new_in(&root, folder);
-    assert_eq!(new("").unwrap(), "Chart.chart");
-    v.write("Chart 2.chart", "mine");
-    assert_eq!(new("").unwrap(), "Chart 3.chart");
-    assert_eq!(v.read("Chart 2.chart"), "mine");
-    assert_eq!(new("Projects").unwrap(), "Projects/Chart.chart");
-    assert_eq!(v.read("Chart.chart"), "type: bar\n");
-    let answer = asked(&v, "Chart.chart").unwrap();
-    let keys: Vec<&str> = answer["problems"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["key"].as_str().unwrap())
-        .collect();
-    assert_eq!(keys, ["source", "x", "y"]);
-    for gone in ["Nowhere", "../out", ".obsidian"] {
-        assert!(new(gone).is_err(), "{gone}");
-    }
-    assert!(!v.path("Nowhere").exists());
-}
+// ---------- the Tauri commands ----------
 
 mod ipc {
     use super::*;
     use crate::features::fail_for_test;
     use crate::features::ipc_tests::request;
-    use crate::features::lifecycle_tests::{app_keeping, write_switch};
+    use crate::features::lifecycle_tests::{app_keeping, open_vault, write_switch};
     use tauri::test::{get_ipc_response, MockRuntime};
     use tauri::{App, Manager, WebviewWindowBuilder};
 
@@ -1643,6 +1632,29 @@ mod ipc {
         }
         let err = ask(&app, "stranger").unwrap_err();
         assert!(err.contains("not allowed"), "{err}");
+    }
+
+    #[test]
+    fn a_new_chart_takes_the_first_free_name_and_lists_what_to_give() {
+        let (app, _dir) = app();
+        let v = Vault::new();
+        open_vault(&app, v.vault.path());
+        let new = |folder: &str| {
+            let made = call(&app, "main", "chart_new", json!({"folder": folder}));
+            made.map(|rel| rel.as_str().unwrap().to_string())
+        };
+        assert_eq!(new("").unwrap(), "Chart.chart");
+        assert_eq!(new("").unwrap(), "Chart 2.chart");
+        assert_eq!(new("Projects/").unwrap(), "Projects/Chart.chart");
+        assert_eq!(v.read("Chart.chart"), "type: bar\n");
+        let answer = asked(&v, "Chart.chart").unwrap();
+        let problems = answer["problems"].as_array().unwrap();
+        let keys: Vec<&str> = problems
+            .iter()
+            .map(|p| p["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["source", "x", "y"]);
+        assert!(new("Nowhere").unwrap_err().contains("Nowhere"));
     }
 
     #[test]

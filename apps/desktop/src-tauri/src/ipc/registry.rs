@@ -15,6 +15,7 @@ use crate::vault_ops::{self, Confined};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +46,28 @@ pub struct Vault {
     pub open: bool,
 }
 
+/// Does the caller of a command still wait for its answer? The dispatch gives up at the deadline and
+/// when the caller is gone, and aborts the command; work on the blocking pool goes on after that,
+/// so a command that writes there asks right before the write.
+#[derive(Clone)]
+pub struct Wanted(Arc<AtomicBool>);
+
+impl Default for Wanted {
+    fn default() -> Self {
+        Wanted(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl Wanted {
+    pub fn still(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn give_up(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// What every call shares before its arguments are decoded: the app, the vault, the registered
 /// command and who the request says it is for.
 pub struct Ctx {
@@ -54,6 +77,7 @@ pub struct Ctx {
     pub command: &'static dyn Endpoint,
     /// Who the request says it is for (the envelope's `routing`, never an argument).
     pub routing: Routing,
+    pub wanted: Wanted,
 }
 
 /// Everything a handler gets: the shared context, the typed arguments as their wire value (for
@@ -69,6 +93,7 @@ pub struct Call {
     pub args: rmpv::Value,
     /// Who made the call: a process on the socket, or a tool the app serves in-process.
     pub origin: Origin,
+    pub wanted: Wanted,
 }
 
 impl Call {
@@ -80,6 +105,7 @@ impl Call {
             routing: ctx.routing,
             args,
             origin,
+            wanted: ctx.wanted,
         }
     }
 }
@@ -517,6 +543,7 @@ pub fn call_endpoint_json(
         vault,
         command: endpoint,
         routing,
+        wanted: Wanted::default(),
     };
     boxed(async move {
         endpoint

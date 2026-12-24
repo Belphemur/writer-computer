@@ -5,12 +5,13 @@
 //! writes a PNG (or SVG) to the OS temp folder, for an agent to look at. The command itself is
 //! core's (`ipc::render`).
 
+use super::excalidraw_md::SUFFIXES;
 use crate::ipc::render::{descriptor, Destination, Format, Pictures, Render};
 use crate::ipc::{Adapted, IpcCommand};
 
 static DRAWINGS: Pictures = Pictures {
     noun: "a drawing",
-    suffixes: &[".excalidraw.md", ".excalidraw"],
+    suffixes: SUFFIXES,
     topic: "excalidraw:render",
 };
 

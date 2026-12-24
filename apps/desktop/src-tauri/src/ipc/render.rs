@@ -2,8 +2,8 @@
 //! `export` and `preview`. One [`Render`] is one socket command; a feature declares what its files
 //! are ([`Pictures`]), where the image goes ([`Destination`]) and the format it starts from, and
 //! everything else is here: the arguments and their bounds, the path's confinement, asking the
-//! window (the feature's one web handler, `Pictures::topic`), checking that the answer is the image
-//! it claims, and the write.
+//! window (the feature's one web handler, `Pictures::topic`), checking that the answer starts as a
+//! file of its format does, and the write.
 //!
 //! The window hands the image to this half, not to the CLI, which is answered with one path only:
 //! vault-relative beside the file, absolute in the previews folder (`crate::previews`). Neither a
@@ -13,6 +13,7 @@ use super::{boxed, BoxFuture, Call, CommandDescriptor, ErrorCode, IpcError, Rpc,
 use crate::{previews, vault_ops};
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Rendering a large file off-screen can take a while.
@@ -52,6 +53,9 @@ pub struct RenderArgs {
     pub format: Option<String>,
     #[serde(default, deserialize_with = "opt_f64")]
     pub scale: Option<f64>,
+    /// Replace the image that is there ([`Destination::Create`] alone).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,7 +87,7 @@ impl Pictures {
 pub enum Destination {
     /// Beside the file, replacing the last image of that name.
     Replace,
-    /// Beside the file; an image that is there is never replaced.
+    /// Beside the file; an image that is there is replaced only when the call says `overwrite`.
     Create,
     /// The previews folder, outside the vault.
     Preview,
@@ -111,6 +115,7 @@ impl Format {
 }
 
 /// One image command of a feature.
+#[derive(Clone, Copy)]
 pub struct Render {
     pub name: &'static str,
     pub pictures: &'static Pictures,
@@ -142,7 +147,7 @@ impl Rpc for Render {
         call: Call,
         args: RenderArgs,
     ) -> BoxFuture<'static, Result<RenderReply, IpcError>> {
-        boxed(render(call, args, self.pictures, self.to, self.format))
+        boxed(render(call, args, *self))
     }
 }
 
@@ -165,8 +170,22 @@ fn scale_of(scale: Option<f64>, format: Format) -> Result<f64, IpcError> {
 fn already_exists(rel: &str) -> IpcError {
     IpcError::new(
         ErrorCode::InvalidPath,
-        format!("{rel} already exists; move or delete it first"),
+        format!("{rel} already exists; pass overwrite to replace it"),
     )
+}
+
+/// Where the image `rel` of the vault goes. A link that leads out of the vault, or nowhere, is
+/// refused.
+fn target_of(root: &Path, rel: &str) -> Result<PathBuf, IpcError> {
+    let abs = vault_ops::confine(root, rel)?.abs;
+    // a link that resolved is not in `abs` any more
+    if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(IpcError::new(
+            ErrorCode::InvalidPath,
+            format!("{rel} is a link that leads nowhere"),
+        ));
+    }
+    Ok(abs)
 }
 
 /// Runs `work` on the blocking pool (it touches the disk).
@@ -178,20 +197,20 @@ async fn on_disk<T: Send + 'static>(
         .map_err(|_| IpcError::new(ErrorCode::Internal, "the write did not finish"))?
 }
 
-async fn render(
-    call: Call,
-    args: RenderArgs,
-    pictures: &'static Pictures,
-    to: Destination,
-    default: Format,
-) -> Result<RenderReply, IpcError> {
+async fn render(call: Call, args: RenderArgs, command: Render) -> Result<RenderReply, IpcError> {
+    let pictures = command.pictures;
     let format = match args.format.as_deref() {
-        None => default,
+        None => command.format,
         Some(given) => {
             Format::parse(given).ok_or_else(|| IpcError::invalid_args("format is png or svg"))?
         }
     };
     let scale = scale_of(args.scale, format)?;
+    let to = match (command.to, args.overwrite) {
+        (to, false) => to,
+        (Destination::Create, true) => Destination::Replace,
+        _ => return Err(IpcError::invalid_args("this command takes no overwrite")),
+    };
     let file = call.confine_existing(&args.path, true).await?;
     let stem = pictures
         .stem(&file.rel)
@@ -199,13 +218,13 @@ async fn render(
         .to_string();
     let root = call.vault()?.root.clone();
     let image = format!("{stem}.{}", format.ext());
-    // told before the window draws; the write below is what decides
+    // told before the window draws; what decides is asked again right before the write
     let target = match to {
         Destination::Preview => None,
         Destination::Create | Destination::Replace => {
             let (root, rel) = (root.clone(), image.clone());
-            let target = on_disk(move || Ok(vault_ops::confine(&root, &rel)?)).await?;
-            if to == Destination::Create && target.abs.exists() {
+            let target = on_disk(move || target_of(&root, &rel)).await?;
+            if to == Destination::Create && target.exists() {
                 return Err(already_exists(&image));
             }
             Some(target)
@@ -219,32 +238,43 @@ async fn render(
             serde_json::json!({ "path": file.abs.to_string_lossy(), "format": format.ext(), "scale": scale }),
         )
         .await?;
+    let wanted = call.wanted.clone();
     let path = on_disk(move || {
         let bytes = image_of(&answer, format)?;
-        match target {
-            None => {
-                let name = stem.rsplit('/').next().unwrap_or_default();
-                let base = std::env::temp_dir();
-                previews::save(&base, name, format.ext(), &bytes, SystemTime::now())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .map_err(|_| IpcError::new(ErrorCode::Internal, "could not write the preview"))
-            }
-            Some(target) => {
-                if to == Destination::Replace {
-                    vault_ops::write_bytes(&target.abs, &bytes)?;
-                } else if !vault_ops::create_bytes(&target.abs, &bytes)? {
-                    return Err(already_exists(&image));
-                }
-                Ok(image)
+        // the drawing took a while: a folder of the path may be a link by now, or gone
+        if let Some(target) = &target {
+            if target_of(&root, &image)? != *target {
+                return Err(IpcError::new(
+                    ErrorCode::InvalidPath,
+                    format!("{image} moved while it was drawn"),
+                ));
             }
         }
+        if !wanted.still() {
+            return Err(IpcError::new(ErrorCode::Timeout, "nobody waits for it"));
+        }
+        let Some(target) = target else {
+            let name = stem.rsplit('/').next().unwrap_or_default();
+            let base = std::env::temp_dir();
+            return previews::save(&base, name, format.ext(), &bytes, SystemTime::now())
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|_| IpcError::new(ErrorCode::Internal, "could not write the preview"));
+        };
+        if to == Destination::Replace {
+            // `target` has no link in it: one that appears now is replaced, not followed
+            vault_ops::write_bytes_no_follow(&target, &bytes)?;
+        } else if !vault_ops::create_bytes_in_place(&target, &bytes)? {
+            return Err(already_exists(&image));
+        }
+        Ok(image)
     })
     .await?;
     Ok(RenderReply { path })
 }
 
 /// The image bytes from the window's answer `{ format, data }`: base64 for a PNG, markup for an
-/// SVG. Anything that is not what it says it is, is an error rather than a file.
+/// SVG. One that does not start as a file of its format does is an error rather than a file; the rest
+/// of it is not read.
 fn image_of(answer: &serde_json::Value, format: Format) -> Result<Vec<u8>, IpcError> {
     let bad = || {
         IpcError::new(
@@ -286,15 +316,199 @@ fn image_of(answer: &serde_json::Value, format: Format) -> Result<Vec<u8>, IpcEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::{render_testkit, Adapted, IpcCommand};
+    use serde_json::{json, Value};
+    use tempfile::TempDir;
+
+    static PICTURES: Pictures = Pictures {
+        noun: "a picture",
+        suffixes: &[".pic"],
+        topic: "pics:render",
+    };
+
+    const fn picture(name: &'static str, to: Destination, timeout: Duration) -> Adapted<Render> {
+        let mut descriptor = descriptor("pics");
+        descriptor.timeout = timeout;
+        let render = Render {
+            name,
+            pictures: &PICTURES,
+            to,
+            format: Format::Svg,
+        };
+        Adapted::new(render, descriptor)
+    }
+
+    static CREATE: Adapted<Render> = picture("create", Destination::Create, RENDER_TIMEOUT);
+    static REPLACE: Adapted<Render> = picture("replace", Destination::Replace, RENDER_TIMEOUT);
+    static PREVIEW: Adapted<Render> = picture("preview", Destination::Preview, RENDER_TIMEOUT);
+    static COMMANDS: &[IpcCommand] = &[
+        IpcCommand { endpoint: &CREATE },
+        IpcCommand { endpoint: &REPLACE },
+        IpcCommand { endpoint: &PREVIEW },
+    ];
+
+    const SVG: &str = "<svg>new</svg>";
+
+    /// A vault with the picture `Pics/A.pic`, and a folder outside it.
+    fn vault() -> (TempDir, TempDir) {
+        let (vault, outside) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        std::fs::create_dir(vault.path().join("Pics")).unwrap();
+        std::fs::write(vault.path().join("Pics/A.pic"), "x").unwrap();
+        (vault, outside)
+    }
+
+    fn draw(
+        vault: &TempDir,
+        name: &str,
+        args: Value,
+        meanwhile: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Value, IpcError> {
+        let answer = json!({ "data": SVG });
+        let root = vault.path();
+        render_testkit::run_while(COMMANDS, name, "pics:render", root, answer, args, meanwhile).0
+    }
+
+    /// The commands that write in the vault, each as it creates and as it replaces.
+    fn writing() -> [(&'static str, Value); 3] {
+        [
+            ("create", json!({"path": "Pics/A.pic"})),
+            ("create", json!({"path": "Pics/A.pic", "overwrite": true})),
+            ("replace", json!({"path": "Pics/A.pic"})),
+        ]
+    }
+
+    #[test]
+    fn an_image_that_is_there_is_replaced_only_when_the_call_says_so() {
+        let (v, _) = vault();
+        let image = v.path().join("Pics/A.svg");
+        std::fs::write(&image, "mine").unwrap();
+        let err = draw(&v, "create", json!({"path": "Pics/A.pic"}), || {}).unwrap_err();
+        assert_eq!(
+            err.message,
+            "Pics/A.svg already exists; pass overwrite to replace it"
+        );
+        assert_eq!(std::fs::read_to_string(&image).unwrap(), "mine");
+        let args = json!({"path": "Pics/A.pic", "overwrite": true});
+        let out = draw(&v, "create", args.clone(), || {}).unwrap();
+        assert_eq!(out, json!({"path": "Pics/A.svg"}));
+        assert_eq!(std::fs::read_to_string(&image).unwrap(), SVG);
+        // the others have nothing to replace, or always do
+        for name in ["replace", "preview"] {
+            let err = draw(&v, name, args.clone(), || {}).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgs, "{name}");
+        }
+    }
+
+    /// An app of the version before knows no `overwrite`: a call without it still reaches it.
+    #[test]
+    fn a_call_without_overwrite_does_not_name_it() {
+        let args = RenderArgs {
+            path: "A.pic".into(),
+            format: None,
+            scale: None,
+            overwrite: false,
+        };
+        assert!(serde_json::to_value(args)
+            .unwrap()
+            .get("overwrite")
+            .is_none());
+    }
+
+    /// A link that was there, or that appears while the window draws, never takes the image out of
+    /// the vault, whether it leads to a file or nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_is_never_written_through_a_link_out_of_the_vault() {
+        use std::os::unix::fs::symlink;
+        for (name, args) in writing() {
+            for (there, before) in [(true, true), (true, false), (false, true), (false, false)] {
+                let (v, outside) = vault();
+                let theirs = outside.path().join("theirs.svg");
+                if there {
+                    std::fs::write(&theirs, "theirs").unwrap();
+                }
+                let (to, link) = (theirs.clone(), v.path().join("Pics/A.svg"));
+                let plant = move || symlink(&to, &link).unwrap();
+                let out = if before {
+                    plant();
+                    draw(&v, name, args.clone(), || {})
+                } else {
+                    draw(&v, name, args.clone(), plant)
+                };
+                let case = format!("{name} {args} there={there} before={before}");
+                assert!(out.is_err(), "{case}");
+                let now = std::fs::read_to_string(&theirs).ok();
+                assert_eq!(now.as_deref(), there.then_some("theirs"), "{case}");
+            }
+        }
+    }
+
+    /// The folder of the picture becomes a link while the window draws: out of the vault, or to
+    /// another folder of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_becomes_a_link_while_the_window_draws_takes_no_image() {
+        for (name, args) in writing() {
+            for inside in [true, false] {
+                let (v, outside) = vault();
+                let root = v.path().to_path_buf();
+                let other = if inside {
+                    root.join("Other")
+                } else {
+                    outside.path().to_path_buf()
+                };
+                std::fs::create_dir_all(&other).unwrap();
+                let to = other.clone();
+                let swap = move || {
+                    std::fs::rename(root.join("Pics"), root.join("Old")).unwrap();
+                    std::os::unix::fs::symlink(&to, root.join("Pics")).unwrap();
+                };
+                let out = draw(&v, name, args.clone(), swap);
+                assert!(out.is_err(), "{name} {args} inside={inside}");
+                assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_renamed_while_the_window_draws_is_not_made_again() {
+        for (name, args) in writing() {
+            let (v, _) = vault();
+            let root = v.path().to_path_buf();
+            let rename = move || std::fs::rename(root.join("Pics"), root.join("Moved")).unwrap();
+            assert!(draw(&v, name, args.clone(), rename).is_err(), "{name}");
+            assert!(!v.path().join("Pics").exists(), "{name} {args}");
+        }
+    }
+
+    /// The caller was told "the command took too long": the image never shows up after that.
+    #[test]
+    fn an_image_that_comes_after_the_deadline_is_not_written() {
+        const DEADLINE: Duration = Duration::from_millis(100);
+        static LATE: Adapted<Render> = picture("late", Destination::Create, DEADLINE);
+        static LATE_COMMANDS: &[IpcCommand] = &[IpcCommand { endpoint: &LATE }];
+        let (v, _) = vault();
+        let err = render_testkit::run_late(
+            LATE_COMMANDS,
+            "pics:render",
+            v.path(),
+            json!({ "data": SVG }),
+            json!({"path": "Pics/A.pic"}),
+            DEADLINE * 4,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(!v.path().join("Pics/A.svg").exists());
+    }
 
     #[test]
     fn an_image_above_the_bound_is_refused() {
         let mut svg = "<svg>".to_string();
         svg.push_str(&" ".repeat(MAX_IMAGE_CHARS - svg.len()));
-        let answer = serde_json::json!({ "data": svg });
+        let answer = json!({ "data": svg });
         assert!(image_of(&answer, Format::Svg).is_ok());
         svg.push(' ');
-        let answer = serde_json::json!({ "data": svg });
+        let answer = json!({ "data": svg });
         let err = image_of(&answer, Format::Svg).unwrap_err();
         assert_eq!(err.code, ErrorCode::TooLarge);
     }

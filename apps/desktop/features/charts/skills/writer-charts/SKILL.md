@@ -17,7 +17,7 @@ Make a chart when the user asks for one, or when a trend, a comparison or a shar
 4. **`preview`** and open the printed path with your image reader. Check that the labels are readable, that the form fits the data and that nothing is missing.
 5. **`update`** what is wrong, and `preview` again. Only then tell the user it is done.
 
-`preview` needs Writer running with the vault open (exit 4, `Writer is not running`, otherwise). Without it, check `chart:data` and say that you have not seen the chart.
+`preview` and `export` need Writer running (exit 4, `Writer is not running`, otherwise) with this vault open in it (exit 1, `that vault is not open in Writer`, otherwise). Without them, check `chart:data` and say that you have not seen the chart.
 
 ## Commands
 
@@ -27,14 +27,14 @@ writer chart:update path=Charts/Sales.chart spec='<json>' [check]
 writer chart:read path=Charts/Sales.chart [format=json]
 writer chart:data path=Charts/Sales.chart [raw] [limit=20] [format=json]
 writer chart:preview path=Charts/Sales.chart [scale=2] [format=svg]
-writer chart:export path=Charts/Sales.chart [format=png]
+writer chart:export path=Charts/Sales.chart [format=png] [overwrite]
 ```
 
 - `path=` is exact from the vault root; `.chart` is added when it is missing. `create` never replaces a file: `update` changes one.
 - `spec=` is the JSON itself, `spec=@Specs/sales.json` (a file in the vault) or `spec=-` (standard input).
 - `update` takes the keys to change; `null` removes one. `y` is replaced whole.
 - `preview` prints the absolute path of a PNG in the OS temp folder, never in the vault. `scale` (0.5 to 4, PNG only) makes small text easier to read; `scale=2` is a good start.
-- `export` writes `Sales.svg` (default) or `Sales.png` beside the chart and never replaces a file. Use it when the user wants the image, not to look yourself.
+- `export` writes `Sales.svg` (default) or `Sales.png` beside the chart. Use it when the user wants the image, not to look yourself. An image that is there is kept unless you add the `overwrite` flag: add it only for an image you exported yourself in this task. Any other may be the user's own, or a drawing's of the same name: ask, and never delete it to make room.
 - Images are drawn in the colours of Writer's current theme, light or dark.
 
 ## The data

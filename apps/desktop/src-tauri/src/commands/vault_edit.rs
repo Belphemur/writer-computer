@@ -7,10 +7,11 @@
 use crate::commands::blocking;
 use crate::commands::index::{app_err, window_index};
 use crate::error::AppError;
+use crate::state::{AppState, WorkspaceState};
 use crate::vault_ops::{self, VaultOpError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::{Emitter, Runtime};
+use tauri::{Emitter, Manager, Runtime};
 
 pub(crate) fn op_err(e: VaultOpError) -> AppError {
     match e {
@@ -19,6 +20,39 @@ pub(crate) fn op_err(e: VaultOpError) -> AppError {
         VaultOpError::Refused(m) => AppError::Refused(m),
         other => AppError::Io(other.to_string()),
     }
+}
+
+/// Record every spelling of the path the watcher may report, so Writer's own write is not taken for
+/// a change from outside.
+fn record_own_write(state: &WorkspaceState, root: &Path, c: &vault_ops::Confined) {
+    crate::watcher::record_write(state, &c.abs);
+    let lexical: PathBuf = root.join(&c.rel);
+    if lexical != c.abs {
+        crate::watcher::record_write(state, &lexical);
+    }
+}
+
+/// The "New ..." command of a feature whose files are its own (a chart, a drawing): `text` in the
+/// first free `<base><suffix>` of `folder` in the window's vault (`vault_ops::create_numbered`).
+/// Answers its vault-relative path.
+pub(crate) async fn create_new_file<R: Runtime>(
+    folder: String,
+    (base, suffix): (&'static str, &'static str),
+    text: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<String, AppError> {
+    let state = app.state::<AppState>().get_or_create(webview.label());
+    let (root, _) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
+    blocking(move || {
+        let root = root.canonicalize()?;
+        let made = vault_ops::create_numbered(&root, &folder, base, suffix, text.as_bytes())
+            .map_err(op_err)?;
+        // the name is known only once the file is there; the watcher waits longer than this
+        record_own_write(&state, &root, &made);
+        Ok(made.rel)
+    })
+    .await
 }
 
 /// Confine `path` (a markdown note when `markdown_only`, else any vault file; it may not exist
@@ -40,12 +74,7 @@ pub(crate) async fn edit_vault_file<R: Runtime, T: Send + 'static>(
         vault_ops::confine(index.root(), &path)
     }
     .map_err(op_err)?;
-    // Record every spelling of the path the watcher may report.
-    crate::watcher::record_write(&state, &c.abs);
-    let lexical: PathBuf = index.root().join(&c.rel);
-    if lexical != c.abs {
-        crate::watcher::record_write(&state, &lexical);
-    }
+    record_own_write(&state, index.root(), &c);
     let confined = c.clone();
     let abs = c.abs.clone();
     let root = index.root().to_path_buf();

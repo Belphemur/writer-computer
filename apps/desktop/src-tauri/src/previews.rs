@@ -12,25 +12,41 @@ pub const FOLDER: &str = "writer-previews";
 /// A preview older than this is deleted by the next one.
 pub const KEEP: Duration = Duration::from_secs(60 * 60);
 
-fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
+/// The user the previews are for (`None` where files have no such owner).
+fn me() -> Option<u32> {
+    #[cfg(unix)]
+    // SAFETY: `geteuid` has no preconditions.
+    return Some(unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    None
+}
+
+/// The previews folder, made when missing. In a temp folder every user shares, another one can make
+/// it first and read or swap what lands there: only a plain folder of `owner`'s is used.
+fn private_dir(base: &Path, owner: Option<u32>) -> std::io::Result<PathBuf> {
     let dir = base.join(FOLDER);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            return Err(std::io::Error::other(
-                "the previews folder is not a plain folder",
-            ))
-        }
-        Err(_) => {
-            let mut b = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-            b.create(&dir)?;
-        }
+    if std::fs::symlink_metadata(&dir).is_err() {
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&dir)?;
     }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(
+            "the previews folder is not a plain folder",
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = owner;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if owner != Some(meta.uid()) {
+            return Err(std::io::Error::other(
+                "the previews folder belongs to another user",
+            ));
+        }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
@@ -82,7 +98,7 @@ pub fn save(
     bytes: &[u8],
     now: SystemTime,
 ) -> std::io::Result<PathBuf> {
-    let dir = private_dir(base)?;
+    let dir = private_dir(base, me())?;
     sweep(&dir, now);
     let id = uuid::Uuid::new_v4().simple().to_string();
     let path = dir.join(format!("{}-{}.{ext}", label(stem), &id[..8]));
@@ -129,5 +145,22 @@ mod tests {
             std::os::unix::fs::symlink(other.path(), b2.path().join(FOLDER)).unwrap();
             assert!(save(b2.path(), "x", "png", b"c", now).is_err());
         }
+    }
+
+    /// A folder another user made first in a shared temp folder is refused as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_previews_folder_of_another_user_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = TempDir::new().unwrap();
+        let dir = base.path().join(FOLDER);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let another = me().map(|uid| uid + 1);
+        let err = private_dir(base.path(), another).unwrap_err();
+        assert!(err.to_string().contains("another user"), "{err}");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "it is not touched");
+        assert_eq!(private_dir(base.path(), me()).unwrap(), dir);
     }
 }

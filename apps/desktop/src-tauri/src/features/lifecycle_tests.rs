@@ -57,6 +57,16 @@ pub(super) fn app_keeping(
     (app, dir)
 }
 
+/// The vault at `root` open in the window `main`, for a command that asks for its window's vault.
+pub(super) fn open_vault(
+    app: &tauri::App<MockRuntime>,
+    root: &Path,
+) -> std::sync::Arc<crate::state::WorkspaceState> {
+    let state = app.state::<crate::state::AppState>().get_or_create("main");
+    state.replace_workspace_root(root.canonicalize().unwrap());
+    state
+}
+
 /// Writes feature `id`'s switch the way the Settings page does, then runs the lifecycle's reaction.
 pub(super) fn write_switch(app: &AppHandle<MockRuntime>, id: &str, on: bool) {
     let key = format!("features.{id}.enabled");

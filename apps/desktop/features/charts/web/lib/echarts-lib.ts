@@ -26,7 +26,7 @@ import type {
   TitleComponentOption,
   TooltipComponentOption,
 } from "echarts/components";
-import { init, use } from "echarts/core";
+import { format as texts, init, use } from "echarts/core";
 import type { ComposeOption, ECharts } from "echarts/core";
 import { CanvasRenderer, SVGRenderer } from "echarts/renderers";
 import type { ImageFormat } from "@/lib/image-request";
@@ -65,6 +65,11 @@ export type ChartInstance = ECharts;
 /** A chart drawn in `el`, at `devicePixelRatio` (fixed for its life: a new ratio is a new chart). */
 export function createChart(el: HTMLElement, devicePixelRatio: number): ChartInstance {
   return init(el, null, { renderer: "canvas", devicePixelRatio });
+}
+
+/** How large `content` is drawn in the CSS font `font`, as the charts measure it. */
+export function textSize(content: string, font: string): { width: number; height: number } {
+  return texts.getTextRect(content, font);
 }
 
 /** What XML cannot hold, escaped or not (a cell of a note may have one), after a whole surrogate
