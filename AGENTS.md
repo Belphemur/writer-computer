@@ -126,9 +126,11 @@ Frontend:
 
 Rust (from `apps/desktop/src-tauri/`):
 
+- `rustc --version` — the team is on **1.101.0** (stable, released 2026-12-24; edition 2021, unchanged); run `rustup update stable` if the local default is older. CI installs the latest `stable` (`.github/actions/setup-writer`, and the `rust-fmt` job) — never a pinned version.
 - `cargo test`
 - `cargo clippy`
 - `cargo fmt --check`
+- 1.101.0 in new or already-touched code (never churn existing code just to adopt these): `String::into_chars`, `Vec::try_remove`, `<[T]>::split_once`/`rsplit_once`, the `<uN>::funnel_shl`/`funnel_shr` family, `CStr::display`, the `fmt` builder `*_with` entry methods, const `len()`/`is_empty()` on collections, and `std::sync::SyncView` (interior-mutable value shared across threads, read/mutated by one at a time). `#[optimize(size|speed|none)]` is a stable per-function hint in optimized builds only — use only with a measured reason. Cargo 1.101 adds `trim-paths` (privacy/reproducibility), `build.profile`/`install.profile`, and git dependency fetches through the `git` CLI by default. A new clippy lint from the current toolchain is a finding to fix, not a flake.
 
 ## Session Wrap
 
