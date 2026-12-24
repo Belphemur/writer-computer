@@ -62,15 +62,3 @@ SPECs/Agent/qa-typing-pass-2026-10-04/videos/
 oc-work/
 
 __pycache__/
-
-# writer:begin
-.obsidian/workspace*.json
-.obsidian/cache
-.writer/index/
-.writer/cache/
-.writer/git/
-.trash/
-node_modules/
-.DS_Store
-Thumbs.db
-# writer:end
