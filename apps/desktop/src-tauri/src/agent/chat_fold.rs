@@ -245,7 +245,7 @@ impl<'de> Deserialize<'de> for NoteUsage {
             match obj.get(key) {
                 None => Ok(0),
                 Some(val) => chat_store::whole_u64(val)
-                    .filter(|n| *n <= 9_007_199_254_740_991)
+                    .filter(|n| *n <= JS_MAX_SAFE_INTEGER as u64)
                     .ok_or_else(|| {
                         serde::de::Error::custom(
                             "usage token count must be a whole non-negative number",
@@ -1733,8 +1733,9 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-/// The largest integer a JavaScript number represents exactly (`Number.MAX_SAFE_INTEGER`).
-const JS_MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
+/// The largest integer a JavaScript number represents exactly (`Number.MAX_SAFE_INTEGER`): the
+/// one source for the safe-integer range checks on both sides of the note store.
+pub(crate) const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 /// A raw JSON integer beyond the JS safe range is the IEEE-754 double `JSON.parse` rounds it to
 /// (`9007199254740993` -> `9007199254740992`), never kept exact.
@@ -1764,13 +1765,13 @@ fn js_value(v: Value) -> Value {
     match v {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                if i128::from(i).abs() > JS_MAX_SAFE_INTEGER {
+                if i128::from(i).abs() > i128::from(JS_MAX_SAFE_INTEGER) {
                     return js_rounded_int(i128::from(i));
                 }
                 return Value::Number(n);
             }
             if let Some(u) = n.as_u64() {
-                if i128::from(u) > JS_MAX_SAFE_INTEGER {
+                if i128::from(u) > i128::from(JS_MAX_SAFE_INTEGER) {
                     return js_rounded_int(i128::from(u));
                 }
                 return Value::Number(n);
@@ -1806,9 +1807,8 @@ fn js_value(v: Value) -> Value {
 }
 
 /// The ECMAScript `Number::toString` spelling of a finite number (the twin of JS `String(x)` and
-/// `JSON.stringify(x)`): plain decimal within the shortest-decimal range, exponent notation
-/// outside it. Rust's `{:e}` gives the same shortest round-trip digits, which this formats by
-/// the ECMA-262 rules.
+/// `JSON.stringify(x)`): `ryu-js` implements the spec's shortest-decimal format, including the
+/// even-last-digit tie rule Rust's own formatter does not follow.
 pub(crate) fn format_js_number(x: f64) -> String {
     if x.is_nan() {
         return "NaN".into();
@@ -1823,53 +1823,13 @@ pub(crate) fn format_js_number(x: f64) -> String {
             "Infinity".into()
         };
     }
-    let neg = x < 0.0;
-    let ax = x.abs();
-    let sci = format!("{:e}", ax);
-    let Some((mant, exp)) = sci.split_once('e') else {
-        return sci;
-    };
-    let Ok(exp) = exp.parse::<i32>() else {
-        return sci;
-    };
-    let digits: String = mant.chars().filter(|c| *c != '.').collect();
-    let digits = digits.trim_end_matches('0');
-    let k = digits.len() as i32;
-    let n = exp + 1;
-    let mut out = String::new();
-    if neg {
-        out.push('-');
-    }
-    if k <= n && n <= 21 {
-        out.push_str(digits);
-        for _ in 0..(n - k) {
-            out.push('0');
-        }
-    } else if 0 < n && n <= 21 {
-        let split = n as usize;
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
-    } else if -6 < n && n <= 0 {
-        out.push_str("0.");
-        for _ in 0..(-n) {
-            out.push('0');
-        }
-        out.push_str(digits);
-    } else if k == 1 {
-        out.push_str(digits);
-        out.push('e');
-        out.push(if n > 0 { '+' } else { '-' });
-        out.push_str(&(n - 1).abs().to_string());
+    let mut buf = ryu_js::Buffer::new();
+    let s = buf.format(x.abs());
+    if x < 0.0 {
+        format!("-{s}")
     } else {
-        out.push_str(&digits[..1]);
-        out.push('.');
-        out.push_str(&digits[1..]);
-        out.push('e');
-        out.push(if n > 0 { '+' } else { '-' });
-        out.push_str(&(n - 1).abs().to_string());
+        s.to_string()
     }
-    out
 }
 
 /// One JSON number in JavaScript spelling: a finite number through [`format_js_number`], a
@@ -1885,7 +1845,8 @@ fn js_number_value(f: f64) -> String {
 /// One JSON integer in JS spelling: an integer beyond `Number.MAX_SAFE_INTEGER` is the double
 /// `JSON.parse` rounds it to.
 fn write_js_int(out: &mut String, n: i128) {
-    if !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&n) {
+    let max = i128::from(JS_MAX_SAFE_INTEGER);
+    if !(-max..=max).contains(&n) {
         out.push_str(&js_number_value(n as f64));
     } else {
         out.push_str(&n.to_string());

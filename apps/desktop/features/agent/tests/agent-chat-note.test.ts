@@ -488,7 +488,10 @@ describe("helpers", () => {
   });
 
   it("spells raw JSON numbers and keys like the Rust canonical writer", () => {
-    for (const x of [1.0, 1e20, 1e-7, -0, 0.5, 100000, 1e21, 1e-6, 1.5e-7]) {
+    for (const x of [
+      1.0, 1e20, 1e-7, -0, 0.5, 100000, 1e21, 1e-6, 1.5e-7, -161647069304469.125,
+      161647069304469.125,
+    ]) {
       expect(canonicalJsonStringify(x), String(x)).toBe(String(x));
     }
     expect(canonicalJsonStringify({ n: 1.0, b: 2, z: [1e-7, 1e20, 0.5] })).toBe(

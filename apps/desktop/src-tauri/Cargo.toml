@@ -51,6 +51,8 @@ sha2 = "0.11"
 # Vault index (Bases phase 0): SQLite cache + lenient YAML event parser.
 rusqlite = { version = "0.44", features = ["bundled"] }
 yaml-rust2 = "0.13"
+# ECMAScript `Number::toString` spelling for raw JSON numbers (`format_js_number`).
+ryu-js = "1.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 # Bases regexp literals (`/abc/i`); was dev-only.
 regex-lite = "0.1"

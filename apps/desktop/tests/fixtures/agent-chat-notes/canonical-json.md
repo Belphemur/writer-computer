@@ -16,4 +16,4 @@ writer-chat-usage:
 
 Done.
 
-<!-- writer:tools [{"id":"t1","tool":"X","input":{"n":1.0,"b":2,"z":[1e-7,1e20,0.5]},"outcome":"ok","writerCommand":{"command":"create","input":{"b":1.0,"a":2},"streamed":["x"]}}] -->
+<!-- writer:tools [{"id":"t1","tool":"X","input":{"n":1.0,"b":2,"z":[1e-7,1e20,0.5],"tie":-161647069304469.125},"outcome":"ok","writerCommand":{"command":"create","input":{"b":1.0,"a":2},"streamed":["x"]}}] -->

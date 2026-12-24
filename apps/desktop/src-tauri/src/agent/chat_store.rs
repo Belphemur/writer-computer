@@ -541,9 +541,10 @@ pub(crate) fn valid_owner_id(id: &str) -> bool {
         && crate::device::valid_id(id)
 }
 
-/// The largest integer a JavaScript number represents exactly (both twins reject a JSON
-/// comment timestamp beyond it, e.g. a hand-edited `9007199254740993`).
-const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+use super::chat_fold::JS_MAX_SAFE_INTEGER;
+
+/// A JS safe-integer bound: both twins reject a JSON comment timestamp beyond it, e.g. a
+/// hand-edited `9007199254740993`.
 /// The JS `Date` range in epoch milliseconds (`±8.64e15`): a timestamp outside it is not a
 /// serialisable header time (`new Date(ms)` is `NaN`), so both twins reject it as an `at`.
 const MAX_DATE_MS: i64 = 8_640_000_000_000_000;
@@ -553,10 +554,10 @@ const MAX_DATE_MS: i64 = 8_640_000_000_000_000;
 /// beyond the JS safe-integer range fail.
 pub(crate) fn whole_u64(v: &Value) -> Option<u64> {
     if let Some(n) = v.as_u64() {
-        return (n <= MAX_SAFE_INTEGER as u64).then_some(n);
+        return (n <= JS_MAX_SAFE_INTEGER as u64).then_some(n);
     }
     let f = v.as_f64()?;
-    (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_SAFE_INTEGER as f64)
+    (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= JS_MAX_SAFE_INTEGER as f64)
         .then_some(f as u64)
 }
 
@@ -564,15 +565,15 @@ pub(crate) fn whole_u64(v: &Value) -> Option<u64> {
 /// within the JS safe-integer range, so both twins reject the same out-of-range values.
 pub(crate) fn whole_i64(v: &Value) -> Option<i64> {
     if let Some(n) = v.as_i64() {
-        return (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+        return (-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER)
             .contains(&n)
             .then_some(n);
     }
     let f = v.as_f64()?;
     (f.is_finite()
         && f.fract() == 0.0
-        && f >= -MAX_SAFE_INTEGER as f64
-        && f <= MAX_SAFE_INTEGER as f64)
+        && f >= -JS_MAX_SAFE_INTEGER as f64
+        && f <= JS_MAX_SAFE_INTEGER as f64)
         .then_some(f as i64)
 }
 
