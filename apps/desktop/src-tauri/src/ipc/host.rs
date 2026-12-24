@@ -41,6 +41,12 @@ pub trait Host: Send + Sync + 'static {
     fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
         None
     }
+    /// Secret names (`features.<id>.<key>`) that live built-in features declare for the control
+    /// channel's `secrets.*` commands (`SPECs/server-mode-spec.md` §4.3, §5.4). Empty on the
+    /// desktop and on a host with no declarations yet.
+    fn declared_host_secrets(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The user's folder choices (writable beyond Writer's list, sockets), which a run's folders
     /// are resolved with; none where the host has no store or it cannot be read (the strictest
     /// answer). Reads the keyring the first time: call from blocking code.

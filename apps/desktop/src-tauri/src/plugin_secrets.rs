@@ -46,6 +46,8 @@ pub trait SecretBackend: Send + Sync {
     /// `Ok(None)` when the credential does not exist.
     fn get(&self, account: &str) -> Result<Option<String>, String>;
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
+    /// Removes the credential; one already missing is `Ok(())`.
+    fn delete(&self, account: &str) -> Result<(), String>;
 }
 
 /// Secrets kept in memory for the life of the process: the e2e build's store (a run never
@@ -64,6 +66,10 @@ impl SecretBackend for MemoryBackend {
     }
     fn set(&self, account: &str, value: &str) -> Result<(), String> {
         self.map.lock().insert(account.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.map.lock().remove(account);
         Ok(())
     }
 }
@@ -102,6 +108,12 @@ impl SecretBackend for Flaky {
         match self.fail.lock().clone() {
             Some(m) => Err(m),
             None => self.inner.set(a, v),
+        }
+    }
+    fn delete(&self, a: &str) -> Result<(), String> {
+        match self.fail.lock().clone() {
+            Some(m) => Err(m),
+            None => self.inner.delete(a),
         }
     }
 }
@@ -161,6 +173,14 @@ impl SecretBackend for KeyringBackend {
         self.entry(account)?
             .set_password(value)
             .map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        match self.entry(account)?.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 

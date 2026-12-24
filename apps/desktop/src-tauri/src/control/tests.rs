@@ -318,12 +318,15 @@ use crate::control::server::{dispatch_endpoint, ControlServer, ServerLimits};
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{Adapted, Call, CommandDescriptor, Endpoint, Origin, Rpc, VaultRule};
+use crate::plugin_secrets::PluginSecrets;
+use crate::serve::secrets::FileBackend;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 struct TestHost {
     version: String,
+    secrets: Option<PluginSecrets>,
 }
 
 impl IpcHost for TestHost {
@@ -357,6 +360,10 @@ impl IpcHost for TestHost {
     ) -> BoxFuture<'a, Result<serde_json::Value, IpcError>> {
         Box::pin(async { Err(IpcError::new(ErrorCode::Unavailable, "test host")) })
     }
+
+    fn secrets(&self) -> Option<&PluginSecrets> {
+        self.secrets.as_ref()
+    }
 }
 
 struct Setup {
@@ -387,6 +394,14 @@ impl Setup {
 }
 
 async fn setup_with(limits: ServerLimits, version: &str) -> Setup {
+    setup_with_declared(limits, version, Vec::new()).await
+}
+
+async fn setup_with_declared(
+    limits: ServerLimits,
+    version: &str,
+    declared_secrets: Vec<String>,
+) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -395,12 +410,17 @@ async fn setup_with(limits: ServerLimits, version: &str) -> Setup {
     let vault = dir.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
     let vault = vault.canonicalize().unwrap();
+    let store = PluginSecrets::new(Box::new(FileBackend::new(
+        data_dir.join(crate::serve::secrets::SECRETS_FILE),
+    )));
     let host = Arc::new(ControlHost::new(
         Arc::new(TestHost {
             version: version.to_string(),
+            secrets: Some(store),
         }),
         data_dir.clone(),
         vault.clone(),
+        declared_secrets,
     ));
     let server = ControlServer::bind(
         "127.0.0.1:0".parse().unwrap(),
@@ -1126,6 +1146,7 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
             Arc::new(serve_host),
             data_dir.clone(),
             vault.clone(),
+            Vec::new(),
         ));
         let reply = dispatch_endpoint(
             commands::find("host.info").unwrap(),
@@ -1143,5 +1164,225 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
         assert_ne!(json["deviceId"], json["hostId"]);
         assert_eq!(json["vault"], "vault");
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    });
+}
+
+#[test]
+fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names() {
+    rt().block_on(async {
+        let declared = vec!["features.test.token".to_string()];
+        let setup = setup_with_declared(ServerLimits::default(), "9.9.9", declared).await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let Connected::Welcome { mut client, .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Welcome");
+        };
+
+        // empty at first; names only
+        assert_eq!(
+            to_json(client.call_empty("secrets.list").await.unwrap()),
+            serde_json::json!([])
+        );
+        // undeclared names are refused and errors never carry the value
+        let sentinel = "sentinel-Zq93-secret-value";
+        let error = client
+            .call(
+                "secrets.put",
+                map_args(vec![
+                    ("name", rmpv::Value::String("features.unknown".into())),
+                    ("value", rmpv::Value::String(sentinel.into())),
+                ]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::InvalidArgs);
+        assert_eq!(error.message, "unknown secret name");
+        assert!(!error.message.contains(sentinel));
+        assert!(!format!("{error:?}").contains(sentinel));
+
+        // put / list / delete round trip through <data-dir>/secrets.json
+        let put = client
+            .call(
+                "secrets.put",
+                map_args(vec![
+                    ("name", rmpv::Value::String("features.test.token".into())),
+                    ("value", rmpv::Value::String(sentinel.into())),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(put), serde_json::json!({}));
+        assert_eq!(
+            to_json(client.call_empty("secrets.list").await.unwrap()),
+            serde_json::json!(["features.test.token"])
+        );
+        let raw = std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
+            .unwrap();
+        assert!(raw.contains(sentinel), "the value is persisted on disk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let deleted = client
+            .call(
+                "secrets.delete",
+                map_args(vec![(
+                    "name",
+                    rmpv::Value::String("features.test.token".into()),
+                )]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(deleted), serde_json::json!({}));
+        assert_eq!(
+            to_json(client.call_empty("secrets.list").await.unwrap()),
+            serde_json::json!([])
+        );
+
+        // credentials.status / credentials.put: never values, fixed account ids
+        let status = to_json(
+            client
+                .call(
+                    "credentials.status",
+                    map_args(vec![("backend", rmpv::Value::String("claude".into()))]),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, serde_json::json!({"configured": false}));
+        let token_sentinel = "sentinel-claude-oauth-Zq93";
+        client
+            .call(
+                "credentials.put",
+                map_args(vec![
+                    ("backend", rmpv::Value::String("claude".into())),
+                    ("kind", rmpv::Value::String("oauth-token".into())),
+                    ("value", rmpv::Value::String(token_sentinel.into())),
+                ]),
+            )
+            .await
+            .unwrap();
+        let status = client
+            .call(
+                "credentials.status",
+                map_args(vec![("backend", rmpv::Value::String("claude".into()))]),
+            )
+            .await
+            .unwrap();
+        let status_json = to_json(status);
+        assert_eq!(status_json, serde_json::json!({"configured": true}));
+        assert!(!status_json.to_string().contains(token_sentinel));
+        // opencode remains unconfigured until its own kind is stored
+        assert_eq!(
+            to_json(
+                client
+                    .call(
+                        "credentials.status",
+                        map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
+                    )
+                    .await
+                    .unwrap()
+            ),
+            serde_json::json!({"configured": false})
+        );
+        client
+            .call(
+                "credentials.put",
+                map_args(vec![
+                    ("backend", rmpv::Value::String("opencode".into())),
+                    ("kind", rmpv::Value::String("auth-export".into())),
+                    ("value", rmpv::Value::String("{\"provider\":\"x\"}".into())),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            to_json(
+                client
+                    .call(
+                        "credentials.status",
+                        map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
+                    )
+                    .await
+                    .unwrap()
+            ),
+            serde_json::json!({"configured": true})
+        );
+        // wrong kind and unknown backend are invalid_args, never echoing the value
+        let error = client
+            .call(
+                "credentials.put",
+                map_args(vec![
+                    ("backend", rmpv::Value::String("claude".into())),
+                    ("kind", rmpv::Value::String("auth-export".into())),
+                    ("value", rmpv::Value::String(sentinel.into())),
+                ]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::InvalidArgs);
+        assert!(!error.message.contains(sentinel));
+        let error = client
+            .call(
+                "credentials.status",
+                map_args(vec![("backend", rmpv::Value::String("other".into()))]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::InvalidArgs);
+
+        // Args Debug prints <redacted>, not the sentinel
+        let put_args: commands::SecretsPutArgs = crate::ipc::protocol::from_value(map_args(vec![
+            ("name", rmpv::Value::String("features.test.token".into())),
+            ("value", rmpv::Value::String(sentinel.into())),
+        ]))
+        .unwrap();
+        let debug = format!("{put_args:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        let cred_args: commands::CredentialsPutArgs =
+            crate::ipc::protocol::from_value(map_args(vec![
+                ("backend", rmpv::Value::String("claude".into())),
+                ("kind", rmpv::Value::String("oauth-token".into())),
+                ("value", rmpv::Value::String(sentinel.into())),
+            ]))
+            .unwrap();
+        let debug = format!("{cred_args:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(sentinel), "{debug}");
+
+        // the values survive in the file for a new store instance (fresh cache)
+        let fresh = PluginSecrets::new(Box::new(FileBackend::new(
+            setup.data_dir.join(crate::serve::secrets::SECRETS_FILE),
+        )));
+        assert_eq!(
+            fresh
+                .feature_get(commands::CREDENTIAL_CLAUDE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(token_sentinel)
+        );
+        assert_eq!(
+            fresh
+                .feature_get(commands::CREDENTIAL_OPENCODE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("{\"provider\":\"x\"}")
+        );
+        setup.shutdown().await;
     });
 }

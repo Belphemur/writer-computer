@@ -9,7 +9,9 @@ use crate::control::identity as control_identity;
 use crate::control::pairing as control_pairing;
 use crate::control::server::{ControlServer, ServerLimits};
 use crate::features::{Features, HostKind};
+use crate::plugin_secrets::PluginSecrets;
 use crate::serve::health::{self, HealthReporter};
+use crate::serve::secrets::FileBackend;
 use crate::serve::{ServeHost, SERVE_LABEL};
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -217,6 +219,27 @@ pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
     }
 }
 
+/// The secret names (`features.<id>.<key>`) declared by the built-in features that are live on
+/// this host (`SPECS/server-mode-spec.md` §4.3): the allowlist of the control `secrets.*`
+/// commands. Read from the one feature registry and manifest, never a hard-coded list.
+pub(crate) fn declared_host_secrets(host: &dyn crate::features::host::Host) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for feature in crate::features::registry() {
+        let Ok(manifest) = feature.manifest() else {
+            continue;
+        };
+        if !manifest.host || !crate::features::is_live_host(host, &manifest.id) {
+            continue;
+        }
+        for secret in &manifest.contributes.secrets {
+            if !out.contains(&secret.key) {
+                out.push(secret.key.clone());
+            }
+        }
+    }
+    out
+}
+
 /// `writer serve pair --data-dir <dir>`: ensure the data dir, load or generate the host's control
 /// identity (idempotent, so `pair` before the first `serve` prints the fingerprint that `serve`
 /// will then load), issue a one-time pairing code and return the single stdout line
@@ -364,14 +387,20 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     crate::device::apply_settings(&settings);
     crate::features::apply_settings_host(&settings);
     let boot = crate::features::boot(&options.data_dir, &mut settings);
-    let host = match ServeHost::new(options.data_dir.clone(), vault.clone(), settings) {
-        Ok(host) => host,
-        Err(e) => {
-            log::error!(target: "serve", "the host could not be started: {e}");
-            eprintln!("writer serve: {e}");
-            return ExitCode::from(EXIT_FAIL);
-        }
-    };
+    // The host has no OS keychain: one file-backed store under the private data dir backs
+    // `PluginSecrets` for the agent ports and the control `secrets.*`/`credentials.*` commands.
+    let secrets = PluginSecrets::new(Box::new(FileBackend::new(
+        options.data_dir.join(crate::serve::secrets::SECRETS_FILE),
+    )));
+    let host =
+        match ServeHost::with_secrets(options.data_dir.clone(), vault.clone(), settings, secrets) {
+            Ok(host) => host,
+            Err(e) => {
+                log::error!(target: "serve", "the host could not be started: {e}");
+                eprintln!("writer serve: {e}");
+                return ExitCode::from(EXIT_FAIL);
+            }
+        };
     let features = Arc::new(Features::new(
         boot,
         crate::features::registry().to_vec(),
@@ -405,10 +434,12 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     crate::features::mark_ready_host(&host);
 
     // The control listener starts after the features and the workspace, before health reports it.
+    let declared_secrets = declared_host_secrets(&host);
     let control_host = Arc::new(ControlHost::new(
         Arc::new(host.clone()),
         options.data_dir.clone(),
         vault.clone(),
+        declared_secrets,
     ));
     let server = match ControlServer::bind(
         options.listen,

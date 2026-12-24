@@ -36,14 +36,21 @@ pub struct ControlHost {
     inner: Arc<dyn IpcHost>,
     data_dir: PathBuf,
     vault: PathBuf,
+    declared_secrets: Vec<String>,
 }
 
 impl ControlHost {
-    pub fn new(inner: Arc<dyn IpcHost>, data_dir: PathBuf, vault: PathBuf) -> Self {
+    pub fn new(
+        inner: Arc<dyn IpcHost>,
+        data_dir: PathBuf,
+        vault: PathBuf,
+        declared_secrets: Vec<String>,
+    ) -> Self {
         Self {
             inner,
             data_dir,
             vault,
+            declared_secrets,
         }
     }
 
@@ -105,6 +112,10 @@ impl IpcHost for ControlHost {
 
     fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
         self.inner.secrets()
+    }
+
+    fn declared_host_secrets(&self) -> Vec<String> {
+        self.declared_secrets.clone()
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
@@ -176,12 +187,17 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 5] = [
+static TABLE: [&'static dyn Endpoint; 10] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
     &DEVICES_LIST,
     &DEVICES_REVOKE,
+    &SECRETS_LIST,
+    &SECRETS_PUT,
+    &SECRETS_DELETE,
+    &CREDENTIALS_PUT,
+    &CREDENTIALS_STATUS,
 ];
 
 pub fn table() -> &'static [&'static dyn Endpoint] {
@@ -478,6 +494,268 @@ impl Rpc for DevicesRevokeCmd {
 
 static DEVICES_REVOKE: Adapted<DevicesRevokeCmd> =
     Adapted::new(DevicesRevokeCmd, DEFAULT_DESCRIPTOR);
+
+// ----- secrets.list / secrets.put / secrets.delete -----
+
+fn store_unavailable() -> IpcError {
+    IpcError::new(
+        ErrorCode::Unavailable,
+        "the host secret store is unavailable",
+    )
+}
+
+fn secret_store_error() -> IpcError {
+    IpcError::new(ErrorCode::Internal, "the host secret store is unavailable")
+}
+
+pub struct SecretsListCmd;
+
+impl Rpc for SecretsListCmd {
+    type Args = NoArgs;
+    type Reply = Vec<String>;
+
+    fn name(&self) -> &'static str {
+        "secrets.list"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let declared = ctx.host.declared_host_secrets();
+            let host = ctx.host.clone();
+            blocking(move || {
+                let secrets = host.secrets().ok_or_else(store_unavailable)?;
+                let mut keys = secrets
+                    .feature_keys_set(&declared)
+                    .map_err(|_| secret_store_error())?;
+                keys.sort();
+                Ok(keys)
+            })
+            .await
+        })
+    }
+}
+
+static SECRETS_LIST: Adapted<SecretsListCmd> = Adapted::new(SecretsListCmd, DEFAULT_DESCRIPTOR);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsPutArgs {
+    pub name: String,
+    pub value: super::protocol::SecretWire,
+}
+
+impl std::fmt::Debug for SecretsPutArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretsPutArgs")
+            .field("name", &self.name)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+pub struct SecretsPutCmd;
+
+impl Rpc for SecretsPutCmd {
+    type Args = SecretsPutArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "secrets.put"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: SecretsPutArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            if !ctx.host.declared_host_secrets().contains(&args.name) {
+                return Err(IpcError::invalid_args("unknown secret name"));
+            }
+            let host = ctx.host.clone();
+            let name = args.name;
+            let value = args.value;
+            blocking(move || {
+                let secrets = host.secrets().ok_or_else(store_unavailable)?;
+                secrets.feature_set(&name, value.expose()).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the secret could not be stored")
+                })?;
+                Ok(EmptyReply {})
+            })
+            .await
+        })
+    }
+}
+
+static SECRETS_PUT: Adapted<SecretsPutCmd> = Adapted::new(SecretsPutCmd, DEFAULT_DESCRIPTOR);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsDeleteArgs {
+    pub name: String,
+}
+
+pub struct SecretsDeleteCmd;
+
+impl Rpc for SecretsDeleteCmd {
+    type Args = SecretsDeleteArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "secrets.delete"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: SecretsDeleteArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            if !ctx.host.declared_host_secrets().contains(&args.name) {
+                return Err(IpcError::invalid_args("unknown secret name"));
+            }
+            let host = ctx.host.clone();
+            let name = args.name;
+            blocking(move || {
+                let secrets = host.secrets().ok_or_else(store_unavailable)?;
+                secrets
+                    .feature_delete(&name)
+                    .map_err(|_| secret_store_error())?;
+                Ok(EmptyReply {})
+            })
+            .await
+        })
+    }
+}
+
+static SECRETS_DELETE: Adapted<SecretsDeleteCmd> =
+    Adapted::new(SecretsDeleteCmd, DEFAULT_DESCRIPTOR);
+
+// ----- credentials.put / credentials.status -----
+
+/// The host secret-store account of the Claude Code login (the OAuth token forwarded by the
+/// desktop, `CLAUDE_CODE_OAUTH_TOKEN`).
+pub const CREDENTIAL_CLAUDE_KEY: &str = "features.credentials.claude.oauth-token";
+/// The host secret-store account of the OpenCode auth export (JSON from `opencode auth export`).
+pub const CREDENTIAL_OPENCODE_KEY: &str = "features.credentials.opencode.auth-export";
+
+fn backend_key(backend: &str) -> Option<&'static str> {
+    match backend {
+        "claude" => Some(CREDENTIAL_CLAUDE_KEY),
+        "opencode" => Some(CREDENTIAL_OPENCODE_KEY),
+        _ => None,
+    }
+}
+
+fn credential_key(backend: &str, kind: &str) -> Option<&'static str> {
+    match (backend, kind) {
+        ("claude", "oauth-token") => Some(CREDENTIAL_CLAUDE_KEY),
+        ("opencode", "auth-export") => Some(CREDENTIAL_OPENCODE_KEY),
+        _ => None,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialsPutArgs {
+    pub backend: String,
+    pub kind: String,
+    pub value: super::protocol::SecretWire,
+}
+
+impl std::fmt::Debug for CredentialsPutArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialsPutArgs")
+            .field("backend", &self.backend)
+            .field("kind", &self.kind)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+pub struct CredentialsPutCmd;
+
+impl Rpc for CredentialsPutCmd {
+    type Args = CredentialsPutArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "credentials.put"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: CredentialsPutArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let Some(key) = credential_key(&args.backend, &args.kind) else {
+                return Err(IpcError::invalid_args("unknown credential"));
+            };
+            let host = ctx.host.clone();
+            let value = args.value;
+            blocking(move || {
+                let secrets = host.secrets().ok_or_else(store_unavailable)?;
+                secrets.feature_set(key, value.expose()).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the credential could not be stored")
+                })?;
+                Ok(EmptyReply {})
+            })
+            .await
+        })
+    }
+}
+
+static CREDENTIALS_PUT: Adapted<CredentialsPutCmd> =
+    Adapted::new(CredentialsPutCmd, DEFAULT_DESCRIPTOR);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialsStatusArgs {
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialsStatusReply {
+    pub configured: bool,
+}
+
+pub struct CredentialsStatusCmd;
+
+impl Rpc for CredentialsStatusCmd {
+    type Args = CredentialsStatusArgs;
+    type Reply = CredentialsStatusReply;
+
+    fn name(&self) -> &'static str {
+        "credentials.status"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: CredentialsStatusArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let Some(key) = backend_key(&args.backend) else {
+                return Err(IpcError::invalid_args("unknown backend"));
+            };
+            let host = ctx.host.clone();
+            blocking(move || {
+                let secrets = host.secrets().ok_or_else(store_unavailable)?;
+                let configured = secrets
+                    .feature_get(key)
+                    .map_err(|_| secret_store_error())?
+                    .is_some_and(|v| !v.is_empty());
+                Ok(CredentialsStatusReply { configured })
+            })
+            .await
+        })
+    }
+}
+
+static CREDENTIALS_STATUS: Adapted<CredentialsStatusCmd> =
+    Adapted::new(CredentialsStatusCmd, DEFAULT_DESCRIPTOR);
 
 /// Build the context of one control call exactly as `SPECs/server-mode-spec.md` §4.2 prescribes:
 /// `Ctx::for_control` with the vault open and this command's own endpoint, and the origin set by
