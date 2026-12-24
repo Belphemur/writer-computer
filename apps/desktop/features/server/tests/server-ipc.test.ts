@@ -80,6 +80,18 @@ describeFeatureIpc({
       call: () => ipc.forwardLogin("h1", "opencode"),
       args: { id: "h1", backend: "opencode" },
     },
+    server_login_start: {
+      call: () => ipc.loginStart("h1", "claude"),
+      args: { id: "h1", backend: "claude" },
+    },
+    server_login_input: {
+      call: () => ipc.loginInput("login-1", "code-1234"),
+      args: { loginId: "login-1", line: "code-1234" },
+    },
+    server_login_stop: {
+      call: () => ipc.loginStop("login-1"),
+      args: { loginId: "login-1" },
+    },
     server_docker_info: { call: () => ipc.dockerInfo(), args: {} },
     server_start_and_pair: { call: () => ipc.startAndPair(input), args: { input } },
     server_stop_host: { call: () => ipc.stopHost("h1"), args: { id: "h1" } },

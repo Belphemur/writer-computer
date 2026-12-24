@@ -1,7 +1,7 @@
 // The setup wizard (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → agents →
 // logins → done. One pending state at a time (a repeated click does nothing), failures show a
 // reason and "Show logs", and closing never waits on an unreachable host.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
 import { logger, describeError } from "@/lib/logger";
@@ -66,6 +66,17 @@ export function ServerSetupDialog({
   const [agentBusy, setAgentBusy] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState<string | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [claudeLogin, setClaudeLogin] = useState<{
+    id: string | null;
+    output: string;
+    input: string;
+    running: boolean;
+  } | null>(null);
+  const claudeRef = useRef<{ id: string | null; running: boolean }>({
+    id: null,
+    running: false,
+  });
+  const claudeRunning = claudeLogin?.running ?? false;
   const [configured, setConfigured] = useState<Record<Backend, boolean>>({
     claude: false,
     opencode: false,
@@ -82,7 +93,7 @@ export function ServerSetupDialog({
     };
   }, []);
 
-  const refreshInfo = async (id: string) => {
+  const refreshInfo = useCallback(async (id: string) => {
     try {
       const next = await ipc.hostInfo(id);
       setInfo(next);
@@ -95,7 +106,7 @@ export function ServerSetupDialog({
       setInfo(null);
       setInfoError(message(e));
     }
-  };
+  }, []);
 
   const start = async () => {
     if (startBusy) return;
@@ -177,7 +188,7 @@ export function ServerSetupDialog({
   };
 
   const forward = async (backend: Backend) => {
-    if (!host || loginBusy) return;
+    if (!host || loginBusy || claudeRef.current.running || backend !== "opencode") return;
     setLoginBusy(backend);
     setLoginError(null);
     try {
@@ -193,10 +204,113 @@ export function ServerSetupDialog({
     }
   };
 
+  const startClaude = async () => {
+    if (!host || loginBusy || claudeRef.current.running) return;
+    claudeRef.current = { id: null, running: true };
+    setLoginError(null);
+    setClaudeLogin({ id: null, output: "", input: "", running: true });
+    try {
+      const loginId = await ipc.loginStart(host.id, "claude");
+      if (!claudeRef.current.running) {
+        void ipc.loginStop(loginId).catch(() => {});
+        return;
+      }
+      claudeRef.current.id = loginId;
+      setClaudeLogin((s) => (s && s.running ? { ...s, id: loginId } : s));
+    } catch (e) {
+      logger.warn("server", "starting the Claude login failed");
+      claudeRef.current = { id: null, running: false };
+      setClaudeLogin(null);
+      setLoginError(message(e));
+    }
+  };
+
+  const stopClaude = () => {
+    const active = claudeRef.current;
+    claudeRef.current = { id: null, running: false };
+    setClaudeLogin(null);
+    if (active.id) void ipc.loginStop(active.id).catch(() => {});
+  };
+
+  const sendLoginLine = async () => {
+    const current = claudeLogin;
+    if (!current || !current.running || current.id === null) return;
+    const line = current.input.trim();
+    if (!line) return;
+    setClaudeLogin((s) => (s ? { ...s, input: "" } : s));
+    try {
+      await ipc.loginInput(current.id, line);
+    } catch (e) {
+      setLoginError(message(e));
+    }
+  };
+
+  useEffect(() => {
+    if (!host) return;
+    let live = true;
+    const offs: (() => void)[] = [];
+    const track = (pending: Promise<() => void>) => {
+      void pending.then((off) => {
+        if (live) offs.push(off);
+        else off();
+      });
+    };
+    track(
+      ipc.listenLoginOutput((p) => {
+        if (!claudeRef.current.running) return;
+        setClaudeLogin((s) => {
+          if (!s || !s.running) return s;
+          if (s.id !== null && p.loginId !== s.id) return s;
+          if (claudeRef.current.id === null) claudeRef.current.id = p.loginId;
+          const output = s.output + p.text;
+          return {
+            ...s,
+            id: s.id ?? p.loginId,
+            output: output.length > 64 * 1024 ? output.slice(output.length - 64 * 1024) : output,
+          };
+        });
+      }),
+    );
+    track(
+      ipc.listenLoginFinished((p) => {
+        if (!claudeRef.current.running) return;
+        const active = claudeRef.current.id;
+        if (active !== null && p.loginId !== active) return;
+        claudeRef.current = { id: null, running: false };
+        if (p.backend !== "claude") return;
+        if (p.ok) {
+          setConfigured((c) => ({ ...c, claude: true }));
+          setClaudeLogin(null);
+          setLoginError(null);
+          void refreshInfo(host.id);
+        } else {
+          setClaudeLogin((s) => (s ? { ...s, running: false, id: p.loginId } : s));
+          setLoginError(p.error ?? "the login failed");
+        }
+      }),
+    );
+    return () => {
+      live = false;
+      for (const off of offs) off();
+    };
+  }, [host, refreshInfo]);
+
+  useEffect(
+    () => () => {
+      const active = claudeRef.current;
+      claudeRef.current = { id: null, running: false };
+      if (active.running && active.id) void ipc.loginStop(active.id).catch(() => {});
+    },
+    [],
+  );
+
   const agent = (backend: Backend) => info?.agents?.find((a) => a.backend === backend);
   return (
     <ModalShell
-      onClose={onClose}
+      onClose={() => {
+        stopClaude();
+        onClose();
+      }}
       labelledBy="server-setup-title"
       className={`${MODAL_PANEL} flex max-h-[min(90vh,720px)] w-full max-w-lg flex-col gap-4 overflow-y-auto p-5`}
     >
@@ -479,18 +593,66 @@ export function ServerSetupDialog({
               <button
                 type="button"
                 className={BUTTON}
-                disabled={loginBusy !== null}
+                disabled={loginBusy !== null || claudeRunning}
                 data-test={`server-login-forward-${b.id}`}
-                onClick={() => void forward(b.id)}
+                onClick={() => (b.id === "claude" ? void startClaude() : void forward(b.id))}
               >
-                {loginBusy === b.id
-                  ? "Signing in…"
-                  : b.id === "claude"
-                    ? "Sign in to Claude Code"
+                {b.id === "claude"
+                  ? claudeRunning
+                    ? "Signing in…"
+                    : "Sign in to Claude Code"
+                  : loginBusy === b.id
+                    ? "Signing in…"
                     : "Send OpenCode login"}
               </button>
             </div>
           ))}
+          {claudeLogin && (
+            <div className="space-y-2" data-test="server-login-stream">
+              <pre
+                data-test="server-login-output"
+                className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] p-2 text-[11px] text-[var(--text-muted)]"
+              >
+                {claudeLogin.output || "(waiting for output)"}
+              </pre>
+              {claudeLogin.running && (
+                <div className="flex items-center gap-2">
+                  <input
+                    className={INPUT}
+                    value={claudeLogin.input}
+                    placeholder="Paste the code"
+                    onChange={(e) =>
+                      setClaudeLogin((s) => (s ? { ...s, input: e.target.value } : s))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void sendLoginLine();
+                      }
+                    }}
+                    data-test="server-login-input"
+                  />
+                  <button
+                    type="button"
+                    className={BUTTON}
+                    disabled={claudeLogin.id === null || claudeLogin.input.trim() === ""}
+                    data-test="server-login-send"
+                    onClick={() => void sendLoginLine()}
+                  >
+                    Send
+                  </button>
+                  <button
+                    type="button"
+                    className={BUTTON}
+                    data-test="server-login-stop"
+                    onClick={stopClaude}
+                  >
+                    Stop
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {loginError && (
             <p role="alert" className="text-[13px]">
               {loginError}

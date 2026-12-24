@@ -13,6 +13,7 @@ use crate::error::AppError;
 use crate::plugin_secrets::PluginSecrets;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{Manager, Runtime};
 
@@ -824,7 +825,28 @@ pub async fn server_credentials_put<R: Runtime>(
     .await
 }
 
+#[cfg(test)]
+pub(crate) static CLAUDE_PROGRAM_OVERRIDE: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_claude_program_for_tests(path: Option<PathBuf>) {
+    *CLAUDE_PROGRAM_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = path;
+}
+
 fn local_program(name: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if name == "claude" {
+        if let Some(path) = CLAUDE_PROGRAM_OVERRIDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(path);
+        }
+    }
     crate::plugin_env::which(name).ok().flatten()
 }
 
@@ -856,22 +878,14 @@ fn capture_program(program: &Path, args: &[&str], timeout: Duration) -> Result<S
     Ok(out.output.stdout)
 }
 
+#[cfg(test)]
 pub(crate) fn claude_token_from_stdout(stdout: &str) -> Option<String> {
-    for line in stdout.lines() {
-        let line = line.trim();
-        if let Some(word) = line.split_whitespace().find(|w| w.starts_with("sk-ant-")) {
-            let token = word.trim_end_matches([',', ';', '.']);
-            if let Ok(token) = crate::serve::agents::normalize_credential("oauth-token", token) {
-                return Some(token);
-            }
-        }
-    }
-    None
+    super::login::claude_token_from_stdout(stdout)
 }
 
-/// Run the desktop's local login/export CLI and forward its output to the host's credential
-/// store (`credentials.put`), keeping Writer's copy in the keychain. Claude: `claude setup-token`;
-/// OpenCode: `opencode auth export`. Never logs the value.
+/// Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
+/// credential store (`credentials.put`), keeping Writer's copy in the keychain. Claude Code uses
+/// the interactive streaming login (`server_login_start`/`input`/`stop`). Never logs the value.
 #[tauri::command]
 pub async fn server_forward_login<R: Runtime>(
     id: String,
@@ -879,34 +893,123 @@ pub async fn server_forward_login<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        let (program, args, kind, secret_key, timeout) = match backend.as_str() {
-            "claude" => (
-                local_program("claude")
-                    .ok_or_else(|| AppError::Refused("Claude Code is not installed".into()))?,
-                vec!["setup-token"],
-                "oauth-token",
-                store::CLAUDE_TOKEN_KEY,
-                Duration::from_secs(300),
-            ),
-            "opencode" => (
-                local_program("opencode")
-                    .ok_or_else(|| AppError::Refused("OpenCode is not installed".into()))?,
-                vec!["auth", "export"],
-                "auth-export",
-                store::OPENCODE_AUTH_KEY,
-                Duration::from_secs(30),
-            ),
-            _ => return Err(AppError::Refused("unknown backend".into())),
-        };
-        let stdout = capture_program(&program, &args, timeout).map_err(AppError::Refused)?;
-        let value = if backend == "claude" {
-            claude_token_from_stdout(&stdout)
-                .ok_or_else(|| AppError::Refused("no sk-ant- login token was produced".into()))?
-        } else {
-            let json = stdout.trim().to_string();
-            crate::serve::agents::normalize_credential(kind, &json).map_err(AppError::Refused)?
-        };
-        put_credential(&app, &id, &backend, kind, &value, secret_key).map_err(AppError::Refused)
+        if backend != "opencode" {
+            return Err(AppError::Refused(if backend == "claude" {
+                "Claude Code signs in interactively".into()
+            } else {
+                "unknown backend".into()
+            }));
+        }
+        let program = local_program("opencode")
+            .ok_or_else(|| AppError::Refused("OpenCode is not installed".into()))?;
+        let stdout =
+            capture_program(&program, &["auth", "export"], Duration::from_secs(30))
+                .map_err(AppError::Refused)?;
+        let value = crate::serve::agents::normalize_credential("auth-export", stdout.trim())
+            .map_err(AppError::Refused)?;
+        put_credential(
+            &app,
+            &id,
+            "opencode",
+            "auth-export",
+            &value,
+            store::OPENCODE_AUTH_KEY,
+        )
+        .map_err(AppError::Refused)
+    })
+    .await
+}
+
+fn login_registry<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Arc<super::login::LoginRegistry>, AppError> {
+    crate::features::state_of::<R, super::login::LoginRegistry>(app, "server")
+        .ok_or_else(|| AppError::Refused("the server feature is not running".into()))
+}
+
+/// Start the interactive Claude Code login (`claude setup-token` with piped stdin/stdout/stderr);
+/// output streams to the dialog and the token is forwarded on exit, redacted from every event.
+#[tauri::command]
+pub async fn server_login_start<R: Runtime>(
+    id: String,
+    backend: String,
+    app: tauri::AppHandle<R>,
+) -> Result<String, AppError> {
+    blocking(move || {
+        if backend != "claude" {
+            return Err(AppError::Refused(if backend == "opencode" {
+                "OpenCode signs in with Send OpenCode login".into()
+            } else {
+                "unknown backend".into()
+            }));
+        }
+        let registry = login_registry(&app)?;
+        let program = local_program("claude")
+            .ok_or_else(|| AppError::Refused("Claude Code is not installed".into()))?;
+        let host_id = id;
+        let app_for_token = app.clone();
+        let on_token: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync> = Arc::new(
+            move |token: &str| {
+                put_credential(
+                    &app_for_token,
+                    &host_id,
+                    "claude",
+                    "oauth-token",
+                    token,
+                    store::CLAUDE_TOKEN_KEY,
+                )
+            },
+        );
+        registry
+            .start(
+                app.clone(),
+                super::login::LoginLaunch {
+                    backend: "claude".into(),
+                    program,
+                    args: vec!["setup-token".into()],
+                    timeout: Duration::from_secs(300),
+                    on_token,
+                },
+            )
+            .map_err(AppError::Refused)
+    })
+    .await
+}
+
+/// Write one line to the running login child's stdin (a pasted code or confirmation).
+#[tauri::command]
+pub async fn server_login_input<R: Runtime>(
+    login_id: String,
+    line: String,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    blocking(move || {
+        if line.len() > 4096
+            || line
+                .chars()
+                .any(|c| c == '\n' || c == '\r' || (c.is_control() && c != '\t'))
+        {
+            return Err(AppError::Refused("the login input is invalid".into()));
+        }
+        let registry = login_registry(&app)?;
+        registry.input(&login_id, &line).map_err(AppError::Refused)
+    })
+    .await
+}
+
+/// Stop a running login at once (the dialog also calls this on close/unmount).
+#[tauri::command]
+pub async fn server_login_stop<R: Runtime>(
+    login_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    blocking(move || {
+        if let Some(registry) =
+            crate::features::state_of::<R, super::login::LoginRegistry>(&app, "server")
+        {
+            registry.stop(&login_id);
+        }
+        Ok(())
     })
     .await
 }

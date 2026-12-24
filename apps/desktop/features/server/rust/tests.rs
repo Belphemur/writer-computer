@@ -7,7 +7,7 @@ use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
 use serde_json::json;
 use std::path::Path;
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime};
-use tauri::Manager;
+use tauri::{Listener, Manager};
 
 fn manifest() -> Manifest {
     serde_json::from_str(include_str!("../feature.json")).unwrap()
@@ -1623,4 +1623,242 @@ fn test_connection_reports_not_paired_without_a_token_and_errors_on_malformed_st
         let _ = secrets.feature_delete(store::HOST_TOKENS_KEY);
     }
     call(&app, "server_host_remove", json!({"id": "host-nopair"})).unwrap();
+}
+
+/// The stream scanner holds a token word that spans read chunks, redacts it and still yields the
+/// token for the forward step.
+#[test]
+fn login_stream_scanner_redacts_and_captures_a_split_token() {
+    use super::login::LoginStreamScanner;
+    let mut scanner = LoginStreamScanner::default();
+    let mut emitted = String::new();
+    emitted.push_str(&scanner.feed("Visit https://example.test/device\nYour code: "));
+    assert!(emitted.contains("Visit https://example.test/device"));
+    emitted.push_str(&scanner.feed("sk-ant-"));
+    assert!(!emitted.contains("sk-ant-"), "partial token prefix held: {emitted}");
+    assert_eq!(scanner.token(), None);
+    emitted.push_str(&scanner.feed("oat01-split-secret-token, then more\n"));
+    emitted.push_str(&scanner.feed("second sk-ant-oat01-other-token here\n"));
+    emitted.push_str(&scanner.finish());
+    assert_eq!(scanner.token(), Some("sk-ant-oat01-split-secret-token"));
+    assert!(
+        !emitted.contains("sk-ant-"),
+        "no emitted text ever carries a token: {emitted}"
+    );
+    assert!(emitted.contains("[redacted]"));
+    assert!(emitted.contains("then more"));
+    // a token split with no trailing newline is still flushed redacted at the end
+    let mut tail = LoginStreamScanner::default();
+    let first = tail.feed("token sk-ant-oat01-tail");
+    assert!(!first.contains("sk-ant-"));
+    let last = tail.finish();
+    assert!(!last.contains("sk-ant-"));
+    assert_eq!(tail.token(), Some("sk-ant-oat01-tail"));
+}
+
+struct ClaudeProgramGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ClaudeProgramGuard {
+    fn new(script: &Path) -> Self {
+        let lock = app_lock();
+        commands::set_claude_program_for_tests(Some(script.to_path_buf()));
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for ClaudeProgramGuard {
+    fn drop(&mut self) {
+        commands::set_claude_program_for_tests(None);
+    }
+}
+
+fn wait_for(timeout: std::time::Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    check()
+}
+
+/// M4: the interactive Claude login streams output, takes a pasted line on stdin, scans the token
+/// from the same stream, redacts it from every event, and settles the login on exit.
+#[test]
+fn claude_login_streams_output_takes_stdin_and_redacts_the_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("typed.txt");
+    let script = dir.path().join("fake-claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho 'Open https://example.test/device'\nIFS= read -r typed\nprintf 'typed:%s' \"$typed\" > '{}'\necho 'token: sk-ant-oat01-live-secret-token'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = ClaudeProgramGuard::new(&script);
+    let app = app();
+    let outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let out_sink = outputs.clone();
+    let fin_sink = finished.clone();
+    app.listen_any("server:login-output", move |e| {
+        out_sink
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(e.payload()).unwrap());
+    });
+    app.listen_any("server:login-finished", move |e| {
+        fin_sink
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(e.payload()).unwrap());
+    });
+    let login_id = call(
+        &app,
+        "server_login_start",
+        json!({"id": "host-missing", "backend": "claude"}),
+    )
+    .unwrap();
+    let login_id = login_id.as_str().unwrap().to_string();
+    assert!(
+        wait_for(std::time::Duration::from_secs(5), || {
+            outputs.lock().unwrap().iter().any(|v| {
+                v["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Open https://example.test/device"))
+            })
+        }),
+        "the URL line streamed to the dialog"
+    );
+    call(
+        &app,
+        "server_login_input",
+        json!({"loginId": login_id, "line": "code-1234"}),
+    )
+    .unwrap();
+    assert!(
+        wait_for(std::time::Duration::from_secs(5), || {
+            !finished.lock().unwrap().is_empty()
+        }),
+        "the login finished"
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "typed:code-1234");
+    let text: String = outputs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        !text.contains("sk-ant-oat01-live-secret-token") && !text.contains("sk-ant-"),
+        "the token never appears in streamed output: {text}"
+    );
+    assert!(text.contains("[redacted]"), "{text}");
+    let finished = finished.lock().unwrap().clone();
+    let ev = &finished[0];
+    assert_eq!(ev["loginId"], login_id);
+    assert_eq!(ev["backend"], "claude");
+    assert_eq!(ev["ok"], false);
+    let err = ev["error"].as_str().unwrap();
+    assert!(
+        !err.contains("no sk-ant- login token was produced"),
+        "the token was captured and forwarded: {err}"
+    );
+    assert!(!err.contains("sk-ant-oat01-live-secret-token"), "{err}");
+}
+
+/// M4: Stop kills the running child immediately (and the child's whole group); its exit emits the
+/// stopped finish event and never leaves a process behind.
+#[test]
+fn claude_login_stop_kills_the_child_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let script = dir.path().join("fake-claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho 'Open https://example.test/device'\necho $$ > '{}'\nsleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = ClaudeProgramGuard::new(&script);
+    let app = app();
+    let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let fin_sink = finished.clone();
+    app.listen_any("server:login-finished", move |e| {
+        fin_sink
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(e.payload()).unwrap());
+    });
+    let login_id = call(
+        &app,
+        "server_login_start",
+        json!({"id": "host-missing", "backend": "claude"}),
+    )
+    .unwrap();
+    let login_id = login_id.as_str().unwrap().to_string();
+    assert!(wait_for(std::time::Duration::from_secs(5), || {
+        std::fs::read_to_string(&pid_file)
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+    }));
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    call(
+        &app,
+        "server_login_stop",
+        json!({"loginId": login_id}),
+    )
+    .unwrap();
+    assert!(
+        wait_for(std::time::Duration::from_secs(5), || {
+            !finished.lock().unwrap().is_empty()
+        }),
+        "the stopped login reported its finish"
+    );
+    assert_eq!(finished.lock().unwrap()[0]["error"], "the login was stopped");
+    assert!(
+        wait_for(std::time::Duration::from_secs(2), || {
+            // SAFETY: signal 0 only probes whether the pid still exists.
+            (unsafe { libc::kill(pid, 0) }) != 0
+        }),
+        "the login child is dead"
+    );
+}
+
+/// M4: OpenCode's non-interactive export keeps using `server_forward_login`; the interactive
+/// streaming command refuses other backends.
+#[test]
+fn login_start_refuses_non_claude_backends() {
+    let _guard = app_lock();
+    let app = app();
+    let err = call(
+        &app,
+        "server_login_start",
+        json!({"id": "host-1", "backend": "opencode"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("OpenCode"), "{err}");
+    let err = call(
+        &app,
+        "server_login_start",
+        json!({"id": "host-1", "backend": "other"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("unknown backend"), "{err}");
 }

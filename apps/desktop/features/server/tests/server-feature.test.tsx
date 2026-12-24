@@ -25,6 +25,11 @@ const ipc = vi.hoisted(() => ({
   credentialsStatus: vi.fn(),
   credentialsPut: vi.fn(),
   forwardLogin: vi.fn(),
+  loginStart: vi.fn(),
+  loginInput: vi.fn(),
+  loginStop: vi.fn(),
+  listenLoginOutput: vi.fn(),
+  listenLoginFinished: vi.fn(),
   dockerInfo: vi.fn(),
   startAndPair: vi.fn(),
   stopHost: vi.fn(),
@@ -48,11 +53,33 @@ const mine = (o: { owner: string }) => o.owner === "builtin:server";
 
 let container: HTMLDivElement;
 let root: Root;
+let emitLoginOutput: (p: {
+  loginId: string;
+  stream: "stdout" | "stderr";
+  text: string;
+}) => void = () => {};
+let emitLoginFinished: (p: {
+  loginId: string;
+  backend: string;
+  ok: boolean;
+  error: string | null;
+}) => void = () => {};
 beforeEach(() => {
   useFeatureHealth.setState({ sessionOff: {}, safeMode: false });
   Object.values(ipc).forEach((f) => f.mockReset());
   ipc.hostsList.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
+  ipc.loginStart.mockResolvedValue("login-1");
+  ipc.loginInput.mockResolvedValue(null);
+  ipc.loginStop.mockResolvedValue(null);
+  ipc.listenLoginOutput.mockImplementation(async (fn: typeof emitLoginOutput) => {
+    emitLoginOutput = fn;
+    return () => {};
+  });
+  ipc.listenLoginFinished.mockImplementation(async (fn: typeof emitLoginFinished) => {
+    emitLoginFinished = fn;
+    return () => {};
+  });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -170,6 +197,7 @@ describe("server feature", () => {
     ipc.agentsInstall.mockResolvedValue({ version: "2.1.325" });
     ipc.credentialsStatus.mockResolvedValueOnce(false).mockResolvedValue(true);
     ipc.forwardLogin.mockResolvedValue(null);
+    ipc.loginStart.mockResolvedValue("login-1");
     let done = 0;
     render(<ServerSetupDialog onClose={() => {}} onDone={() => done++} />);
     await flush();
@@ -197,7 +225,19 @@ describe("server feature", () => {
     )!;
     act(() => forward.click());
     await flush();
-    expect(ipc.forwardLogin).toHaveBeenCalledWith("h1", "claude");
+    expect(ipc.loginStart).toHaveBeenCalledWith("h1", "claude");
+    act(() =>
+      emitLoginOutput({
+        loginId: "login-1",
+        stream: "stdout",
+        text: "Open https://example.test/device\n",
+      }),
+    );
+    await flush();
+    expect(container.textContent).toContain("Open https://example.test/device");
+    act(() => emitLoginFinished({ loginId: "login-1", backend: "claude", ok: true, error: null }));
+    await flush();
+    expect(container.textContent).toContain("Configured");
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
     );
@@ -206,6 +246,156 @@ describe("server feature", () => {
     expect(container.textContent).toContain("Gateway: not configured");
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-done]")!.click());
     expect(done).toBe(1);
+  });
+
+  const setLoginsMocks = () => {
+    ipc.dockerInfo.mockResolvedValue({ found: true, contexts: [] });
+    ipc.startAndPair.mockResolvedValue({
+      id: "h1",
+      name: "Writer server",
+      address: "127.0.0.1:8443",
+      hostId: "host-1",
+      deviceId: "dev-1",
+      version: "0.16.0",
+    });
+    ipc.hostInfo.mockResolvedValue({
+      version: "0.16.0",
+      hostId: "host-1",
+      hostName: "writer-server",
+      deviceId: "dev-1",
+      vault: "vault",
+      agents: [],
+      gateway: { state: "off" },
+    });
+    ipc.credentialsStatus.mockResolvedValue(false);
+  };
+
+  const openLoginsStep = async () => {
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
+    await flush();
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
+    );
+  };
+
+  it("streams Claude login output, sends input, stops and settles on the terminal event", async () => {
+    setLoginsMocks();
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openLoginsStep();
+    ipc.loginStart.mockResolvedValue("login-1");
+    const forward = container.querySelector<HTMLButtonElement>(
+      "[data-test=server-login-forward-claude]",
+    )!;
+    act(() => {
+      forward.click();
+      forward.click();
+    });
+    await flush();
+    expect(ipc.loginStart).toHaveBeenCalledTimes(1);
+    expect(ipc.loginStart).toHaveBeenCalledWith("h1", "claude");
+    act(() =>
+      emitLoginOutput({
+        loginId: "login-1",
+        stream: "stdout",
+        text: "Open https://example.test/device\n",
+      }),
+    );
+    await flush();
+    const output = container.querySelector<HTMLElement>("[data-test=server-login-output]")!;
+    expect(output.textContent).toContain("Open https://example.test/device");
+    // an event for another login is ignored
+    act(() => emitLoginOutput({ loginId: "login-other", stream: "stdout", text: "NOT-MINE\n" }));
+    await flush();
+    expect(output.textContent).not.toContain("NOT-MINE");
+    const input = container.querySelector<HTMLInputElement>("[data-test=server-login-input]")!;
+    setInput(input, "code-1234");
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-login-send]")!.click());
+    await flush();
+    expect(ipc.loginInput).toHaveBeenCalledWith("login-1", "code-1234");
+    // terminal failure keeps the output visible and the row retryable
+    act(() =>
+      emitLoginFinished({
+        loginId: "login-1",
+        backend: "claude",
+        ok: false,
+        error: "no sk-ant- login token was produced",
+      }),
+    );
+    await flush();
+    expect(container.textContent).toContain("no sk-ant- login token was produced");
+    expect(container.querySelector("[data-test=server-login-stop]")).toBeNull();
+    // restart, then Stop clears at once and calls the stop command
+    ipc.loginStart.mockResolvedValue("login-2");
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-login-forward-claude]")!
+        .click(),
+    );
+    await flush();
+    act(() =>
+      emitLoginOutput({
+        loginId: "login-2",
+        stream: "stdout",
+        text: "Visit https://example.test\n",
+      }),
+    );
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-login-stop]")!.click());
+    expect(ipc.loginStop).toHaveBeenCalledWith("login-2");
+    await flush();
+    expect(container.querySelector("[data-test=server-login-stream]")).toBeNull();
+    // a late finish from the stopped login changes nothing
+    act(() =>
+      emitLoginFinished({
+        loginId: "login-2",
+        backend: "claude",
+        ok: false,
+        error: "the login was stopped",
+      }),
+    );
+    await flush();
+    expect(container.textContent).not.toContain("the login was stopped");
+    // a successful login settles Configured and clears the stream
+    ipc.loginStart.mockResolvedValue("login-3");
+    ipc.credentialsStatus.mockResolvedValue(true);
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-login-forward-claude]")!
+        .click(),
+    );
+    await flush();
+    act(() => emitLoginFinished({ loginId: "login-3", backend: "claude", ok: true, error: null }));
+    await flush();
+    expect(container.textContent).toContain("Configured");
+    expect(container.querySelector("[data-test=server-login-stream]")).toBeNull();
+  });
+
+  it("closing the dialog stops a pending Claude login without waiting", async () => {
+    let resolveStart: (id: string) => void = () => {};
+    ipc.loginStart.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    setLoginsMocks();
+    const onClose = vi.fn();
+    render(<ServerSetupDialog onClose={onClose} onDone={() => {}} />);
+    await flush();
+    await openLoginsStep();
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-login-forward-claude]")!
+        .click(),
+    );
+    await flush();
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    act(() => resolveStart("login-9"));
+    await flush();
+    expect(ipc.loginStop).toHaveBeenCalledWith("login-9");
   });
 
   it("a repeated Start click while pending does nothing", async () => {

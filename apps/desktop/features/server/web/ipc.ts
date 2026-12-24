@@ -1,6 +1,8 @@
 // The typed client of the server feature's commands (`plugin:server|*`). Every call goes through
 // the generated `bindings.ts` (tauri-specta), which owns the route, the argument names and the
 // types; this is its only importer. Tests mock this module.
+import { featureEvents } from "@/lib/features/events";
+import manifest from "../feature.json";
 import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
@@ -47,6 +49,29 @@ export const credentialsPut = (id: string, backend: string, kind: string, value:
   commands.serverCredentialsPut(id, backend, kind, value);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
+export const loginStart = (id: string, backend: string) => commands.serverLoginStart(id, backend);
+export const loginInput = (loginId: string, line: string) =>
+  commands.serverLoginInput(loginId, line);
+export const loginStop = (loginId: string) => commands.serverLoginStop(loginId);
+export interface LoginOutputPayload {
+  loginId: string;
+  stream: "stdout" | "stderr";
+  text: string;
+}
+export interface LoginFinishedPayload {
+  loginId: string;
+  backend: string;
+  ok: boolean;
+  error: string | null;
+}
+const loginEvents = featureEvents<{
+  "login-output": LoginOutputPayload;
+  "login-finished": LoginFinishedPayload;
+}>(manifest.id);
+export const listenLoginOutput = (fn: (p: LoginOutputPayload) => void) =>
+  loginEvents.listen("login-output", fn);
+export const listenLoginFinished = (fn: (p: LoginFinishedPayload) => void) =>
+  loginEvents.listen("login-finished", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);
 export const stopHost = (id: string) => commands.serverStopHost(id);

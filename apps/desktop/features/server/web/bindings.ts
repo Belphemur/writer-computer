@@ -25,11 +25,20 @@ export const commands = {
 	serverCredentialsStatus: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_credentials_status", { id, backend }, options),
 	serverCredentialsPut: (id: string, backend: string, kind: string, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_put", { id, backend, kind, value }, options),
 	/**
-	 * Run the desktop's local login/export CLI and forward its output to the host's credential
-	 * store (`credentials.put`), keeping Writer's copy in the keychain. Claude: `claude setup-token`;
-	 * OpenCode: `opencode auth export`. Never logs the value.
+	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
+	 * credential store (`credentials.put`), keeping Writer's copy in the keychain. Claude Code uses
+	 * the interactive streaming login (`server_login_start`/`input`/`stop`). Never logs the value.
 	 */
 	serverForwardLogin: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_forward_login", { id, backend }, options),
+	/**
+	 * Start the interactive Claude Code login (`claude setup-token` with piped stdin/stdout/stderr);
+	 * output streams to the dialog and the token is forwarded on exit, redacted from every event.
+	 */
+	serverLoginStart: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:server|server_login_start", { id, backend }, options),
+	/** Write one line to the running login child's stdin (a pasted code or confirmation). */
+	serverLoginInput: (loginId: string, line: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_input", { loginId, line }, options),
+	/** Stop a running login at once (the dialog also calls this on close/unmount). */
+	serverLoginStop: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_stop", { loginId }, options),
 	serverDockerInfo: (options?: InvokeOptions) => __TAURI_INVOKE<DockerInfo>("plugin:server|server_docker_info", undefined, options),
 	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_start_and_pair", { input }, options),
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),

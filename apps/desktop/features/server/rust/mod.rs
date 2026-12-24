@@ -7,9 +7,11 @@
 mod bindings;
 mod commands;
 pub(crate) mod control;
+mod login;
 pub(crate) mod store;
 
-use crate::features::{Feature, InvokeHandler, TauriFeature};
+use crate::features::scope::FeatureScope;
+use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
 use tauri::Runtime;
 
 pub struct Server;
@@ -17,6 +19,17 @@ pub struct Server;
 impl Feature for Server {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
+    }
+
+    fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        let logins = scope.manage(login::LoginRegistry::new(scope.spawner()));
+        let weak = std::sync::Arc::downgrade(&logins);
+        scope.on_stop(move || {
+            if let Some(logins) = weak.upgrade() {
+                logins.kill_all();
+            }
+        });
+        Ok(())
     }
 }
 
