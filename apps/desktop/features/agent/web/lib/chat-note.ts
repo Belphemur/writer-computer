@@ -355,8 +355,8 @@ export function unescapeLine(line: string): string {
 export function normalizeText(text: string): string {
   return text
     .replace(/\r\n/g, "\n")
-    .replace(/^(?:[ \t]*\n)+/, "")
-    .replace(/(?:\n[ \t]*)+$/, "");
+    .replace(/^(?:[^\S\n]*\n)+/, "")
+    .replace(/(?:\n[^\S\n]*)+$/, "");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -477,19 +477,27 @@ function cleanHandoffId(s: string): string {
  *  seed falls back to the id); summary and reason cut at a character boundary with `…` when
  *  shortened. */
 function sanitizeHandoff(c: HandoffComment): HandoffComment {
-  const out: HandoffComment = { ...c, from: cleanHandoffId(c.from), to: cleanHandoffId(c.to) };
-  if (out.fromName == null) delete out.fromName;
-  else if (
-    Array.from(out.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
-    out.fromName.trim() === "" ||
-    HAS_CONTROL_CHAR.test(out.fromName)
-  ) {
-    delete out.fromName;
-  }
-  out.summary = clampChars(out.summary, MAX_HANDOFF_SUMMARY_CHARS);
-  if (out.reason == null) delete out.reason;
-  else out.reason = clampChars(out.reason, MAX_HANDOFF_REASON_CHARS);
-  return out;
+  const from = cleanHandoffId(c.from);
+  const to = cleanHandoffId(c.to);
+  const fromName =
+    c.fromName == null ||
+    Array.from(c.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
+    c.fromName.trim() === "" ||
+    HAS_CONTROL_CHAR.test(c.fromName)
+      ? undefined
+      : c.fromName;
+  const reason = c.reason == null ? undefined : clampChars(c.reason, MAX_HANDOFF_REASON_CHARS);
+  // only the Rust `HandoffComment` fields, in its struct order: unknown JSON keys are dropped
+  return {
+    from,
+    ...(fromName !== undefined ? { fromName } : {}),
+    to,
+    epoch: c.epoch,
+    at: c.at,
+    source: c.source,
+    ...(reason !== undefined ? { reason } : {}),
+    summary: clampChars(c.summary, MAX_HANDOFF_SUMMARY_CHARS),
+  };
 }
 
 /** The trailing comment line in its one canonical key order (shared `fields` order), escaped

@@ -480,6 +480,7 @@ fn malformed_fields_match_the_ts_projection() {
         "malformed-numbers",
         "header-variants",
         "header-time-range",
+        "bom-note",
         "tool-roundtrip",
         "reordered-changes",
     ] {
@@ -762,6 +763,24 @@ fn reordered_changes_and_nested_tools_normalize_and_huge_at_values_drop() {
         "{range_serialized}"
     );
 
+    // a leading BOM is stripped and user frontmatter survives the round trip
+    let bom_md = std::fs::read_to_string(dir.join("bom-note.md")).unwrap();
+    assert!(bom_md.starts_with('\u{feff}'));
+    let bom_state = parse_note(&bom_md).unwrap();
+    assert_eq!(bom_state.extra_frontmatter, "custom: 1");
+    let bom_doc = ChatNoteDoc {
+        meta: bom_state.meta.clone(),
+        messages: bom_state.messages.clone(),
+        trimmed: bom_state.trimmed,
+        session_changes: bom_state
+            .session_changes
+            .as_ref()
+            .map(session_changes_files),
+        extra_frontmatter: bom_state.extra_frontmatter.clone(),
+        handoff: bom_state.handoff.clone(),
+    };
+    assert!(serialize_note(&bom_doc).contains("custom: 1"));
+
     // nested writerCommand vault:null and reversed keys normalize canonically
     let tools_md = std::fs::read_to_string(dir.join("tool-roundtrip.md")).unwrap();
     let tools = parse_note(&tools_md).unwrap();
@@ -775,4 +794,48 @@ fn reordered_changes_and_nested_tools_normalize_and_huge_at_values_drop() {
         serde_json::to_string(t9.ask.as_ref().unwrap()).unwrap(),
         "{\"status\":\"answered\",\"answers\":[{\"question\":\"Proceed?\",\"answers\":[\"yes\"]}]}"
     );
+}
+
+#[test]
+fn handoff_comment_unknown_keys_are_dropped_like_ts() {
+    let md = format!(
+        "---\nwriter-chat-id: {DEFAULT_CHAT_ID}\n---\n\nAfter.\n\n<!-- writer:handoff {{\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\",\"extra\":1,\"replay\":true}} -->\n"
+    );
+    let (_, body) = chat_store::parse_note(&md).unwrap();
+    let h = body.handoff.expect("handoff kept");
+    assert_eq!(h.from, "dev-a");
+    assert_eq!(h.to, "dev-b");
+    assert_eq!(h.epoch, 2);
+    assert_eq!(h.at, 5);
+    let value = serde_json::to_value(&h).unwrap();
+    let object = value.as_object().unwrap();
+    assert_eq!(object.len(), 6, "{value}");
+    assert!(!object.contains_key("extra"));
+    assert!(!object.contains_key("replay"));
+    assert!(!h.comment_line().contains("extra"));
+}
+
+#[test]
+fn normalize_text_matches_ts_for_unicode_whitespace_and_lone_cr_edge_lines() {
+    assert_eq!(super::normalize_text("\u{00a0}\nhello\n\u{00a0}"), "hello");
+    assert_eq!(super::normalize_text("hello\n\r"), "hello");
+    for text in ["\u{00a0}\nhello\n\u{00a0}", "hello\n\r"] {
+        let msg = ChatNoteMessage {
+            role: Role::User,
+            id: "m1".into(),
+            at: 0,
+            reason: None,
+            text: text.into(),
+            context: None,
+            selections: None,
+            summaries: None,
+            images: None,
+            steer: false,
+            unsent: false,
+            tools: None,
+            changes: None,
+        };
+        let serialized = serialize_message(&msg);
+        assert!(serialized.ends_with("\n\nhello"), "{serialized:?}");
+    }
 }

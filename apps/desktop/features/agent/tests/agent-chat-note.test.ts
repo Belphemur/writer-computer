@@ -790,6 +790,7 @@ describe("malformed note fields follow the shared strict rules", () => {
       "malformed-numbers",
       "header-variants",
       "header-time-range",
+      "bom-note",
       "tool-roundtrip",
       "reordered-changes",
     ]) {
@@ -944,5 +945,44 @@ describe("malformed note fields follow the shared strict rules", () => {
     doc.messages[0]!.context = " ";
     const note = serializeChatNote(doc);
     expect(note).not.toContain("> context:");
+  });
+
+  it("strips a leading BOM and keeps user frontmatter like Rust", () => {
+    const raw = readFileSync(join(FIXTURES, "bom-note.md"), "utf8");
+    expect(raw.startsWith("\uFEFF")).toBe(true);
+    const parsed = parseChatNote(raw);
+    expect(parsed.extraFrontmatter).toBe("custom: 1");
+    expect(serializeChatNote(parsed)).toContain("custom: 1");
+  });
+
+  it("normalises unicode whitespace and lone CR edge lines like Rust", () => {
+    expect(normalizeText("\u00A0\nhello\n\u00A0")).toBe("hello");
+    expect(normalizeText("hello\n\r")).toBe("hello");
+    const doc = base();
+    doc.messages = [{ role: "user", id: "m1", at: T0, text: "\u00A0\nhello\n\u00A0" }];
+    expect(serializeChatNote(doc)).toContain("\n\nhello");
+    doc.messages[0]!.text = "hello\n\r";
+    expect(serializeChatNote(doc)).toContain("\n\nhello");
+  });
+
+  it("drops unknown handoff comment keys like the Rust struct", () => {
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2,"at":5,"source":"agent","summary":"Goal","extra":1,"replay":true} -->\n`;
+    const parsed = parseChatNote(note);
+    expect(Object.keys(parsed.handoff!)).toEqual([
+      "from",
+      "to",
+      "epoch",
+      "at",
+      "source",
+      "summary",
+    ]);
+    expect(parsed.handoff).toEqual({
+      from: "dev-a",
+      to: "dev-b",
+      epoch: 2,
+      at: 5,
+      source: "agent",
+      summary: "Goal",
+    });
   });
 });

@@ -2096,6 +2096,7 @@ pub fn serialize_note(doc: &ChatNoteDoc) -> String {
 // Parse (mirror of `parseChatNote`, for reloads from disk)
 
 fn parse_extra_frontmatter(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let normalized = text.replace("\r\n", "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
         return String::new();
