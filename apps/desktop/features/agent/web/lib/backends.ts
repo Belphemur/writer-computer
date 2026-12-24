@@ -63,6 +63,9 @@ export type AgentBackendDescriptor = {
   owner?: string;
 };
 
+/** The built-in Claude backend's own id, independent of which backend is the default. */
+export const CLAUDE_BACKEND_ID = "claude";
+
 /** The backend a chat without a choice uses (shared with the Rust fold via `agent-backends.json`). */
 export const DEFAULT_BACKEND_ID: string = backendsSpec.defaultBackendId;
 
@@ -101,7 +104,7 @@ async function knownClaudeModels(): Promise<BackendModel[]> {
 }
 
 const CLAUDE: AgentBackendDescriptor = {
-  id: DEFAULT_BACKEND_ID,
+  id: CLAUDE_BACKEND_ID,
   label: "Claude",
   product: "Claude Code",
   glyph: "claude",
@@ -122,7 +125,7 @@ const CLAUDE: AgentBackendDescriptor = {
   blankModel: "backend-default",
   models: listClaudeModels,
   known: knownClaudeModels,
-  chatIdIsSession: SESSION_BACKEND_IDS.has(DEFAULT_BACKEND_ID),
+  chatIdIsSession: SESSION_BACKEND_IDS.has(CLAUDE_BACKEND_ID),
   effortRestarts: true,
 };
 
