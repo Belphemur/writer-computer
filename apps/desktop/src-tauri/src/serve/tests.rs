@@ -624,6 +624,26 @@ fn serve_pair_prints_identity_pin_and_a_single_use_code_and_replaces_old_codes()
 }
 
 #[test]
+fn serve_pair_applies_host_settings_before_generating_the_identity() {
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("host-data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("config"), "workspace.device-name = My Server\n").unwrap();
+    let line = crate::serve::cli::pair_line(&data).unwrap();
+    assert_eq!(line.split(' ').count(), 3, "{line}");
+    let identity = crate::control::identity::load(&data).unwrap();
+    assert_eq!(identity.name, "My Server");
+    // Without a configured name the host name fallback still applies.
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain = plain_dir.path().join("host-data");
+    crate::serve::cli::pair_line(&plain).unwrap();
+    let plain_identity = crate::control::identity::load(&plain).unwrap();
+    assert_eq!(plain_identity.name, crate::device::name_from(""));
+    crate::device::set_configured("");
+}
+
+#[test]
 fn serve_pair_fails_without_writing_when_the_data_dir_is_unusable() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("not-a-directory");

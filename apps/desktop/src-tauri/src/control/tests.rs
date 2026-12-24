@@ -102,27 +102,32 @@ fn concurrent_first_start_produces_one_complete_identity() {
     let loaded = identity::load(dir.path()).unwrap();
     assert_eq!(&loaded, first);
     tls::server_config(&loaded.cert_der, &loaded.key_der).unwrap();
+    let lock = dir.path().join("control").join(".identity.lock");
     assert!(
-        !dir.path().join("control").join(".identity.lock").exists(),
-        "the creation lock is removed after publishing"
+        lock.is_file(),
+        "the creation lock file stays in place as a plain inode"
     );
+    assert_eq!(mode(&lock), 0o600);
 }
 
 #[test]
-fn a_complete_identity_loads_without_creating_a_lock_and_a_stale_lock_is_removed() {
+fn a_complete_identity_loads_lock_free_and_a_pre_existing_lock_file_does_not_block() {
     let _g = crate::device::lock_globals();
     let dir = tempfile::tempdir().unwrap();
     let first = identity::load_or_create(dir.path()).unwrap();
     let lock = dir.path().join("control").join(".identity.lock");
-    assert!(!lock.exists());
+    assert!(lock.is_file());
+    // Remove the lock file to prove the complete fast path never creates one.
+    std::fs::remove_file(&lock).unwrap();
     let second = identity::load_or_create(dir.path()).unwrap();
     assert_eq!(second, first);
     assert!(
         !lock.exists(),
-        "a complete identity does not take the creation lock"
+        "a complete identity loads without creating the lock file"
     );
 
-    // A stale marker (a crashed creator) is removed instead of wedging startup.
+    // A lock file left by a crashed creator (old mtime) neither blocks nor wedges: the kernel
+    // released its lock, and four contenders still produce one complete identity.
     let fresh = tempfile::tempdir().unwrap();
     let control = fresh.path().join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -135,10 +140,127 @@ fn a_complete_identity_loads_without_creating_a_lock_and_a_stale_lock_is_removed
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(stale))
         .unwrap();
-    let created = identity::load_or_create(fresh.path()).unwrap();
-    assert!(identity::is_host_id(&created.host_id));
-    assert!(!stale_lock.exists(), "the stale lock is removed");
-    assert_eq!(identity::load(fresh.path()).unwrap(), created);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let root = fresh.path().to_path_buf();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            identity::load_or_create(&root)
+        }));
+    }
+    let results: Vec<Result<identity::ControlIdentity, String>> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winner = results[0].as_ref().unwrap();
+    for result in &results {
+        let id = result.as_ref().unwrap();
+        assert_eq!(id.host_id, winner.host_id);
+        assert_eq!(id.pin, winner.pin);
+        assert_eq!(id.cert_der, winner.cert_der);
+        assert_eq!(id.key_der, winner.key_der);
+    }
+    assert!(identity::is_host_id(&winner.host_id));
+    tls::server_config(&winner.cert_der, &winner.key_der).unwrap();
+    assert_eq!(identity::load(fresh.path()).unwrap(), *winner);
+    assert_eq!(mode(&stale_lock), 0o600);
+}
+
+#[test]
+fn a_held_identity_lock_waits_and_times_out_within_the_bound() {
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let lock_path = control.join(".identity.lock");
+    let holder = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    holder.try_lock().unwrap();
+    let root = dir.path().to_path_buf();
+    let started = std::time::Instant::now();
+    let result = std::thread::spawn(move || {
+        identity::load_or_create_with_limits(
+            &root,
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(10),
+        )
+    })
+    .join()
+    .unwrap();
+    let elapsed = started.elapsed();
+    let error = result.unwrap_err();
+    assert!(error.contains("in time"), "{error}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(100)
+            && elapsed < std::time::Duration::from_secs(2),
+        "the wait bound fired at {elapsed:?}"
+    );
+    assert!(
+        !identity::identity_path(dir.path()).exists(),
+        "a waiter never generates while another process holds the lock"
+    );
+    drop(holder);
+    let created = identity::load_or_create(dir.path()).unwrap();
+    assert_eq!(identity::load(dir.path()).unwrap(), created);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_identity_lock_is_refused_without_touching_the_target() {
+    let _g = crate::device::lock_globals();
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let outside = dir.path().join("outside.lock");
+    std::fs::write(&outside, b"keep").unwrap();
+    symlink(&outside, control.join(".identity.lock")).unwrap();
+    let err = identity::load_or_create(dir.path()).unwrap_err();
+    assert!(err.contains("not a plain file"), "{err}");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    assert!(!identity::identity_path(dir.path()).exists());
+}
+
+#[test]
+fn identity_tls_and_pairing_debug_redact_secrets() {
+    let sentinel = "sentinel-Zq93-secret";
+    let identity = identity::ControlIdentity {
+        host_id: "0123456789abcdef0123456789abcdef".into(),
+        name: "Host".into(),
+        cert_pem: "cert".into(),
+        key_pem: sentinel.into(),
+        cert_der: vec![1, 2],
+        key_der: sentinel.as_bytes().to_vec(),
+        pin: "pin".into(),
+    };
+    let debug = format!("{identity:?}");
+    assert!(!debug.contains(sentinel), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(
+        debug.contains("0123456789abcdef0123456789abcdef"),
+        "{debug}"
+    );
+    let cert = tls::GeneratedCert {
+        cert_pem: "cert".into(),
+        key_pem: sentinel.into(),
+        cert_der: vec![1, 2],
+        key_der: sentinel.as_bytes().to_vec(),
+    };
+    let debug = format!("{cert:?}");
+    assert!(!debug.contains(sentinel), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    let pairing = pairing::IssuedPairing {
+        code: sentinel.into(),
+        expires_at: 1234,
+    };
+    let debug = format!("{pairing:?}");
+    assert!(!debug.contains(sentinel), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(debug.contains("1234"), "{debug}");
 }
 
 #[test]

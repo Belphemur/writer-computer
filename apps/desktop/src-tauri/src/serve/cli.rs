@@ -250,6 +250,9 @@ pub(crate) fn pair_line(data_dir: &Path) -> Result<String, String> {
             e.kind()
         )
     })?;
+    // Apply the host settings (workspace.device-name, host identity mode) before the identity
+    // can be generated, so a pair-first host stores the configured name, not the OS hostname.
+    configure_host_identity(&canonical)?;
     let identity = control_identity::load_or_create(&canonical)?;
     let issued = control_pairing::issue(&canonical, crate::features::recovery::now_ms())?;
     Ok(format!(
@@ -312,10 +315,20 @@ pub(crate) fn prepare_data_dir(vault: &Path, data_dir: &Path) -> Result<PathBuf,
     Ok(canonical)
 }
 
-fn serve(mut options: ServeOptions) -> ExitCode {
-    // The one place that marks this process as the pinned host: every identity entry then keeps
-    // `<data-dir>/device-id` across host-name changes (SPECs/server-mode-spec.md 2.1).
+/// Apply the host's configured settings to this process's identity state: mark the process as
+/// the pinned headless host (every identity entry then keeps `<data-dir>/device-id` across
+/// host-name changes, SPECs/server-mode-spec.md 2.1) and feed `device.rs` from the host-kind
+/// settings (`workspace.device-name`). The one settings-load path shared by `run_host` and
+/// `pair_line`; neither opens the vault nor initializes logging.
+pub(crate) fn configure_host_identity(data_dir: &Path) -> Result<Settings, String> {
     crate::device::set_host_mode(true);
+    let settings = Settings::new_with_schema(data_dir.to_path_buf(), HostKind::Host)
+        .map_err(|e| format!("settings could not be loaded ({})", e.kind()))?;
+    crate::device::apply_settings(&settings);
+    Ok(settings)
+}
+
+fn serve(mut options: ServeOptions) -> ExitCode {
     let vault = match options.vault.canonicalize() {
         Ok(root) if root.is_dir() => root,
         _ => {
@@ -370,16 +383,15 @@ fn fail_started_host(host: &crate::serve::ServeHost, vault: &Path) -> ExitCode {
 
 fn run_host(options: &ServeOptions) -> ExitCode {
     let vault = &options.vault;
-    let mut settings = match Settings::new_with_schema(options.data_dir.clone(), HostKind::Host) {
+    let mut settings = match configure_host_identity(&options.data_dir) {
         Ok(settings) => settings,
-        Err(e) => {
-            log::error!(target: "serve", "settings could not be loaded ({})", e.kind());
-            eprintln!("writer serve: settings could not be loaded ({})", e.kind());
+        Err(why) => {
+            log::error!(target: "serve", "{why}");
+            eprintln!("writer serve: {why}");
             return ExitCode::from(EXIT_FAIL);
         }
     };
     crate::logging::apply_level_setting(crate::logging::level_setting(&settings).as_deref());
-    crate::device::apply_settings(&settings);
     crate::features::apply_settings_host(&settings);
     let boot = crate::features::boot(&options.data_dir, &mut settings);
     // The host has no OS keychain: one file-backed store under the private data dir backs

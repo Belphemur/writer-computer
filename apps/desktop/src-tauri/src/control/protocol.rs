@@ -247,13 +247,10 @@ impl Hello {
     /// The one credential set: both set, neither set or an empty value is refused as `invalid_args`.
     pub fn auth(&self) -> Result<HelloAuth<'_>, ControlError> {
         const BOTH: &str = "a Hello carries exactly one of token or pair_code";
-        match (
-            self.token.as_deref().filter(|s| !s.is_empty()),
-            self.pair_code.as_deref().filter(|s| !s.is_empty()),
-        ) {
-            (Some(token), None) => Ok(HelloAuth::Token(token)),
-            (None, Some(code)) => Ok(HelloAuth::PairCode(code)),
-            (Some(_), Some(_)) | (None, None) => Err(ControlError::invalid_args(BOTH)),
+        match (self.token.as_deref(), self.pair_code.as_deref()) {
+            (Some(token), None) if !token.is_empty() => Ok(HelloAuth::Token(token)),
+            (None, Some(code)) if !code.is_empty() => Ok(HelloAuth::PairCode(code)),
+            _ => Err(ControlError::invalid_args(BOTH)),
         }
     }
 }
@@ -704,6 +701,51 @@ mod tests {
         };
         assert_eq!(
             empty.auth().unwrap_err().code,
+            ControlErrorCode::InvalidArgs
+        );
+        let empty_code = Hello {
+            v: 1,
+            device_id: "d".into(),
+            device_name: "n".into(),
+            token: None,
+            pair_code: Some(String::new()),
+        };
+        assert_eq!(
+            empty_code.auth().unwrap_err().code,
+            ControlErrorCode::InvalidArgs
+        );
+        // a present-but-empty field never combines with the other credential
+        let empty_token_with_code = Hello {
+            v: 1,
+            device_id: "d".into(),
+            device_name: "n".into(),
+            token: Some(String::new()),
+            pair_code: Some("ABCD-EFGH".into()),
+        };
+        assert_eq!(
+            empty_token_with_code.auth().unwrap_err().code,
+            ControlErrorCode::InvalidArgs
+        );
+        let token_with_empty_code = Hello {
+            v: 1,
+            device_id: "d".into(),
+            device_name: "n".into(),
+            token: Some("tok".into()),
+            pair_code: Some(String::new()),
+        };
+        assert_eq!(
+            token_with_empty_code.auth().unwrap_err().code,
+            ControlErrorCode::InvalidArgs
+        );
+        let both_empty = Hello {
+            v: 1,
+            device_id: "d".into(),
+            device_name: "n".into(),
+            token: Some(String::new()),
+            pair_code: Some(String::new()),
+        };
+        assert_eq!(
+            both_empty.auth().unwrap_err().code,
             ControlErrorCode::InvalidArgs
         );
     }

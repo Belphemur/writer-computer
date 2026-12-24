@@ -37,11 +37,20 @@ struct PairingDoc {
 
 /// What [`issue`] produced: the displayed code and its expiry. The hash is not returned (only the
 /// file holds it); the code itself is the caller's to print once.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuedPairing {
     /// `XXXXXXXX-XXXXXXXX` (upper-case base32, two groups of 8).
     pub code: String,
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for IssuedPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedPairing")
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 pub fn pairing_path(data_dir: &Path) -> PathBuf {

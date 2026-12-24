@@ -18,12 +18,23 @@ pub fn cert_pin(der: &[u8]) -> String {
 }
 
 /// The generated certificate pair, in PEM (what is stored) and DER (what rustls loads).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GeneratedCert {
     pub cert_pem: String,
     pub key_pem: String,
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
+}
+
+impl std::fmt::Debug for GeneratedCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedCert")
+            .field("cert_pem", &self.cert_pem)
+            .field("key_pem", &"<redacted>")
+            .field("cert_der", &self.cert_der.len())
+            .field("key_der", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Generate the host's self-signed certificate: valid 10 years from today (UTC), CN = the host's
