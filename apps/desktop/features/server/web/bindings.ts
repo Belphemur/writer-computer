@@ -155,6 +155,11 @@ export type HostRecord = {
 	container?: string | null,
 	/**  Named data volume (defaults to `writer-data`), for "Remove host" with volume deletion. */
 	dataVolume?: string | null,
+	/**
+	 *  Named vault volume (absent when the vault is a bind-mounted host folder), for "Remove
+	 *  host" with volume deletion.
+	 */
+	vaultVolume?: string | null,
 };
 
 export type ServerDevice = {

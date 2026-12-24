@@ -24,6 +24,14 @@ const BACKENDS: { id: Backend; label: string }[] = [
 
 const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");
 
+const LOCAL_BIND = "127.0.0.1";
+const REMOTE_BIND = "0.0.0.0";
+const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
+const isRemoteContext = (context: string) => {
+  const trimmed = context.trim();
+  return trimmed !== "" && trimmed !== "default";
+};
+
 export function ServerSetupDialog({
   onClose,
   onDone,
@@ -39,8 +47,10 @@ export function ServerSetupDialog({
   const [vaultPath, setVaultPath] = useState("");
   const [vaultVolume, setVaultVolume] = useState("writer-vault");
   const [port, setPort] = useState("8443");
-  const [bind, setBind] = useState("127.0.0.1");
-  const [hostAddress, setHostAddress] = useState("127.0.0.1:8443");
+  const [bind, setBind] = useState(LOCAL_BIND);
+  const [bindEdited, setBindEdited] = useState(false);
+  const [hostAddress, setHostAddress] = useState(localAddress("8443"));
+  const [addressEdited, setAddressEdited] = useState(false);
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
@@ -91,8 +101,8 @@ export function ServerSetupDialog({
     if (startBusy) return;
     const portNumber = Number(port) || 8443;
     const trimmedContext = context.trim();
-    const remoteContext = trimmedContext !== "" && trimmedContext !== "default";
-    const address = hostAddress.trim() || (remoteContext ? "" : `127.0.0.1:${portNumber}`);
+    const remoteContext = isRemoteContext(context);
+    const address = hostAddress.trim() || (remoteContext ? "" : localAddress(port));
     if (!address) {
       setStartError("Host address is required for a remote Docker context");
       return;
@@ -108,7 +118,7 @@ export function ServerSetupDialog({
         vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
         dataVolume: null,
         port: portNumber,
-        bind: bind.trim() || "127.0.0.1",
+        bind: bind.trim() || (remoteContext ? REMOTE_BIND : LOCAL_BIND),
         address,
         image: image.trim() || null,
       });
@@ -140,9 +150,17 @@ export function ServerSetupDialog({
   };
 
   const changePort = (value: string) => {
-    const previousDefault = `127.0.0.1:${port}`;
-    setHostAddress((a) => (a === previousDefault ? `127.0.0.1:${value || "8443"}` : a));
     setPort(value);
+    if (!addressEdited) {
+      setHostAddress(isRemoteContext(context) ? "" : localAddress(value));
+    }
+  };
+
+  const changeContext = (next: string) => {
+    setContext(next);
+    const remote = isRemoteContext(next);
+    if (!addressEdited) setHostAddress(remote ? "" : localAddress(port));
+    if (!bindEdited) setBind(remote ? REMOTE_BIND : LOCAL_BIND);
   };
 
   const install = async (backend: Backend, update: boolean) => {
@@ -223,7 +241,7 @@ export function ServerSetupDialog({
                     { value: "", label: "Default" },
                     ...docker.contexts.map((c) => ({ value: c.name, label: c.name })),
                   ]}
-                  onChange={setContext}
+                  onChange={changeContext}
                   ariaLabel="Docker context"
                   className={`${DROPDOWN_SETTINGS_CLASS} w-full max-w-none`}
                 />
@@ -273,7 +291,10 @@ export function ServerSetupDialog({
                   <input
                     className={INPUT}
                     value={bind}
-                    onChange={(e) => setBind(e.target.value)}
+                    onChange={(e) => {
+                      setBindEdited(true);
+                      setBind(e.target.value);
+                    }}
                     data-test="server-bind"
                   />
                 </label>
@@ -283,8 +304,13 @@ export function ServerSetupDialog({
                 <input
                   className={INPUT}
                   value={hostAddress}
-                  placeholder={`127.0.0.1:${port || "8443"}`}
-                  onChange={(e) => setHostAddress(e.target.value)}
+                  placeholder={
+                    isRemoteContext(context) ? `remote-host:${port || "8443"}` : localAddress(port)
+                  }
+                  onChange={(e) => {
+                    setAddressEdited(true);
+                    setHostAddress(e.target.value);
+                  }}
                   data-test="server-host-address"
                 />
               </label>

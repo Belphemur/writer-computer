@@ -1068,7 +1068,10 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     )
     .unwrap();
     std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::serve::agents::import_opencode_auth(&identity, "{}").unwrap();
+    let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
+        crate::plugin_secrets::MemoryBackend::default(),
+    ));
+    crate::serve::agents::import_opencode_auth(&identity, &store, "{}").unwrap();
     check(
         &std::fs::read_to_string(&olog).unwrap(),
         "opencode auth import",

@@ -1,0 +1,697 @@
+#!/bin/sh
+# Verifies the writer-server image's privilege boundary and vault contract
+# (SPECs/server-mode-spec.md §5.1, §5.4, §8) against a built image: the host's uid/gid and exact
+# capability sets, the entrypoint's /data layout, no file capabilities, the protected data dir,
+# pairing-file ownership/mode, agent spawns with cleared capabilities and a refused setuid(1001),
+# launcher/skills access, stable identity across a container recreate, and the vault group-write
+# contract through verify-vault-group-write.sh.
+#
+# Every docker exec names a non-root --user (writer-host:writer-agent for host commands,
+# writer-agent:writer-agent for agent children); a bare `docker exec` never runs as root.
+#
+# Usage: packaging/docker/verify-container.sh [image]
+#        packaging/docker/verify-container.sh --self-check
+set -eu
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+ok() {
+  echo "OK: $*"
+}
+
+# The value of one `Cap*:`/`Uid:`/`Gid:` field of a /proc/PID/status text.
+status_values() {
+  printf '%s\n' "$1" | awk -v k="$2:" '$1 == k { for (i = 2; i <= NF; i++) printf "%s%s", (i > 2 ? " " : ""), $i; exit }'
+}
+
+# The host process runs as writer-host (uid 1001) in writer-agent (gid 1000) with exactly
+# CAP_SETUID+CAP_SETGID (bits 7 and 8 -> 0xc0) in every capability set.
+assert_host_status() {
+  text="$1"
+  [ "$(status_values "$text" Uid)" = "1001 1001 1001 1001" ] ||
+    fail "host Uid is '$(status_values "$text" Uid)', expected 1001"
+  [ "$(status_values "$text" Gid)" = "1000 1000 1000 1000" ] ||
+    fail "host Gid is '$(status_values "$text" Gid)', expected 1000"
+  for cap in CapInh CapPrm CapEff CapBnd CapAmb; do
+    value=$(status_values "$text" "$cap")
+    [ "$value" = "00000000000000c0" ] ||
+      fail "host $cap is '$value', expected exact 00000000000000c0 (CAP_SETUID+CAP_SETGID)"
+  done
+}
+
+# One `key=value` field of an agent probe line (written by the fake CLIs).
+agent_field() {
+  printf '%s\n' "$1" | awk -v k="$2=" '{
+    for (i = 1; i <= NF; i++)
+      if (index($i, k) == 1) { print substr($i, length(k) + 1); exit }
+  }'
+}
+
+# Every agent probe line: uid/gid 1000, capability sets zeroed, setuid(1001) refused, /data/writer
+# EACCES, launcher and skills readable; OpenCode never sees the Claude token and at least one
+# Claude probe saw the stored token.
+assert_agent_reports() {
+  log_text="$1"
+  printf '%s\n' "$log_text" | grep -q '^name=' || fail "no agent probes ran"
+  nl='
+'
+  remaining="$log_text"
+  while [ -n "$remaining" ]; do
+    case "$remaining" in
+      *"$nl"*)
+        line="${remaining%%$nl*}"
+        remaining="${remaining#*$nl}"
+        ;;
+      *)
+        line="$remaining"
+        remaining=""
+        ;;
+    esac
+    case "$line" in name=*) ;; *) continue ;; esac
+    name=$(agent_field "$line" name)
+    [ "$(agent_field "$line" uid)" = "1000" ] || fail "$name ran as uid $(agent_field "$line" uid), expected 1000"
+    [ "$(agent_field "$line" gid)" = "1000" ] || fail "$name ran as gid $(agent_field "$line" gid), expected 1000"
+    for cap in inh prm eff amb; do
+      value=$(agent_field "$line" "$cap")
+      [ "$value" = "0000000000000000" ] ||
+        fail "$name $cap is '$value', expected zero after exec"
+    done
+    [ "$(agent_field "$line" setuid)" = "EPERM" ] ||
+      fail "$name setuid(1001) probe returned '$(agent_field "$line" setuid)', expected EPERM"
+    [ "$(agent_field "$line" eacces)" = "EACCES" ] ||
+      fail "$name /data/writer probe returned '$(agent_field "$line" eacces)', expected EACCES"
+    [ "$(agent_field "$line" launcher)" = "ok" ] ||
+      fail "$name could not execute /data/agents/bin/writer"
+    [ "$(agent_field "$line" skills)" = "ok" ] ||
+      fail "$name could not read a SKILL.md under /data/agents/skills"
+    case "$name" in
+      claude) ;;
+      opencode)
+        [ "$(agent_field "$line" claude_token)" = "absent" ] ||
+          fail "opencode received CLAUDE_CODE_OAUTH_TOKEN"
+        ;;
+      *) fail "unknown agent probe '$name'" ;;
+    esac
+  done
+  printf '%s\n' "$log_text" | grep -q '^name=claude .*claude_token=present' ||
+    fail "Claude's probe never received the stored token"
+  ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
+}
+
+if [ "${1:-}" = "--self-check" ]; then
+  good_host='Name:	writer
+Uid:	1001	1001	1001	1001
+Gid:	1000	1000	1000	1000
+CapInh:	00000000000000c0
+CapPrm:	00000000000000c0
+CapEff:	00000000000000c0
+CapBnd:	00000000000000c0
+CapAmb:	00000000000000c0'
+  assert_host_status "$good_host"
+  if (assert_host_status "$(printf '%s\n' "$good_host" | sed 's/^Uid:.*/Uid:\t1000\t1000\t1000\t1000/')") 2>/dev/null; then
+    fail "self-check: a wrong host uid passed"
+  fi
+  if (assert_host_status "$(printf '%s\n' "$good_host" | sed 's/^CapEff:.*/CapEff:\t0000000000000000/')") 2>/dev/null; then
+    fail "self-check: a wrong host CapEff passed"
+  fi
+  if (assert_host_status "$(printf '%s\n' "$good_host" | sed 's/^CapBnd:.*/CapBnd:\t0000000000000000/')") 2>/dev/null; then
+    fail "self-check: a wrong host CapBnd passed"
+  fi
+  good_claude='name=claude uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 setuid=EPERM eacces=EACCES launcher=ok skills=ok claude_token=present'
+  good_opencode='name=opencode uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 setuid=EPERM eacces=EACCES launcher=ok skills=ok claude_token=absent'
+  good_log="$good_claude
+$good_opencode"
+  assert_agent_reports "$good_log" >/dev/null
+  broken_agent() {
+    printf '%s\n%s\n' "$(printf '%s\n' "$good_claude" | sed "$1")" "$good_opencode"
+  }
+  for edit in \
+    's/uid=1000/uid=1001/' \
+    's/gid=1000/gid=0/' \
+    's/eff=0000000000000000/eff=00000000000000c0/' \
+    's/amb=0000000000000000/amb=00000000000000c0/' \
+    's/setuid=EPERM/setuid=OK/' \
+    's/eacces=EACCES/eacces=OK/' \
+    's/launcher=ok/launcher=FAIL/' \
+    's/skills=ok/skills=FAIL/'; do
+    if (assert_agent_reports "$(broken_agent "$edit")") 2>/dev/null; then
+      fail "self-check: broken agent fixture '$edit' passed"
+    fi
+  done
+  if (assert_agent_reports "$(printf '%s\n%s\n' "$good_claude" "$(printf '%s\n' "$good_opencode" | sed 's/claude_token=absent/claude_token=present/')")") 2>/dev/null; then
+    fail "self-check: OpenCode receiving the Claude token passed"
+  fi
+  if (assert_agent_reports "$(printf '%s\n' "$good_opencode")") 2>/dev/null; then
+    fail "self-check: a log without a Claude token probe passed"
+  fi
+  echo "OK: verify-container self-check"
+  exit 0
+fi
+
+image="${1:-writer-server:test}"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+command -v docker >/dev/null 2>&1 || fail "docker is required"
+docker info >/dev/null 2>&1 || fail "no reachable Docker daemon"
+
+tmp=$(mktemp -d)
+container=""
+cleanup() {
+  if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
+  if [ -d "$tmp" ]; then
+    docker run --rm --entrypoint sh -v "$tmp:/cleanup" "$image" -c 'rm -rf /cleanup/*' >/dev/null 2>&1 || true
+  fi
+  rm -rf "$tmp" 2>/dev/null || true
+}
+trap cleanup EXIT
+mkdir -p "$tmp/vault" "$tmp/data"
+
+start_container() {
+  container="writer-verify-$$-$1"
+  docker run -d \
+    --name "$container" \
+    --hostname writer-server \
+    -p 127.0.0.1::8443 \
+    -v "$tmp/vault:/data/vault" \
+    -v "$tmp/data:/data/writer" \
+    "$image" >/dev/null
+}
+
+wait_healthy() {
+  tries=0
+  until docker exec --user writer-host:writer-agent "$container" \
+    writer serve health --data-dir /data/writer >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 90 ]; then
+      docker logs "$container" >&2 || true
+      fail "writer serve did not become healthy"
+    fi
+    sleep 1
+  done
+}
+
+host_exec() {
+  docker exec --user writer-host:writer-agent "$container" "$@"
+}
+
+agent_exec() {
+  docker exec --user writer-agent:writer-agent "$container" "$@"
+}
+
+# ----- first container: privilege boundary, layout, pairing, agent spawns, control -----
+start_container one
+wait_healthy
+echo "container healthy: $container"
+
+# 1. The host process identity and exact capability sets.
+host_status=$(host_exec cat /proc/1/status)
+assert_host_status "$host_status"
+host_id_line=$(host_exec id)
+printf '%s\n' "$host_id_line" | grep -q 'uid=1001(writer-host) gid=1000(writer-agent)' ||
+  fail "host process id is '$host_id_line'"
+ok "host process: uid 1001, gid 1000, exact CAP_SETUID+CAP_SETGID sets"
+
+# 2. No file capabilities anywhere in the shipped binaries or agent directory.
+if ! caps=$(host_exec getcap -r /usr/local/bin /data/agents); then
+  fail "getcap failed"
+fi
+[ -z "$caps" ] || fail "file capabilities present: $caps"
+ok "no file capabilities on writer binaries or /data/agents"
+
+# 3. The vault is shared group-writable; later the vault script re-checks after a fresh run.
+[ "$(host_exec stat -c '%u %g %a' /data/writer)" = "1001 1000 700" ] ||
+  fail "/data/writer ownership/mode is $(host_exec stat -c '%u %g %a' /data/writer)"
+[ "$(host_exec stat -c '%u %g %a' /data/vault)" = "1001 1000 770" ] ||
+  fail "/data/vault ownership/mode is $(host_exec stat -c '%u %g %a' /data/vault)"
+[ "$(host_exec stat -c '%u %g %a' /data/agents/bin)" = "1000 1000 775" ] ||
+  fail "/data/agents/bin ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/bin)"
+[ "$(host_exec stat -c '%u %g %a' /data/agents/skills)" = "1001 1000 755" ] ||
+  fail "/data/agents/skills ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/skills)"
+ok "/data layout: host 0700, vault 0770, agent bin 0775, skills 0755"
+
+# 4. /data/writer is untraversable by writer-agent (EACCES, not just an absent file).
+if out=$(agent_exec sh -c 'ls /data/writer' 2>&1); then
+  fail "writer-agent can list /data/writer"
+fi
+printf '%s\n' "$out" | grep -qi 'permission denied' ||
+  fail "expected EACCES listing /data/writer as writer-agent, got: $out"
+ok "/data/writer returns EACCES to writer-agent"
+
+# 5. The skills bundle is written for the agent uid and the launcher resolves.
+tries=0
+until agent_exec sh -c 'find /data/agents/skills -name SKILL.md -readable | grep -q .' >/dev/null 2>&1; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 30 ]; then fail "the skills bundle never became readable by writer-agent"; fi
+  sleep 1
+done
+agent_exec sh -c 'test -x /data/agents/bin/writer' || fail "/data/agents/bin/writer is not executable by writer-agent"
+ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer"
+
+# 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/token for every spawn.
+docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/claude && chmod 0755 /data/agents/bin/claude' <<'CLAUDE'
+#!/bin/sh
+LOG=/data/vault/agent-probe.log
+probe() {
+  name="$1"
+  if python3 -c 'import os; os.setuid(1001)' 2>/dev/null; then
+    setuid=OK
+  else
+    setuid=$(python3 -c 'import os
+try:
+    os.setuid(1001)
+    print("EPERM")
+except PermissionError:
+    print("EPERM")
+except Exception:
+    print("ERR")' 2>/dev/null)
+  fi
+  eacces=$(python3 -c 'import os
+try:
+    os.listdir("/data/writer")
+    print("OK")
+except PermissionError:
+    print("EACCES")
+except Exception:
+    print("ERR")' 2>/dev/null)
+  launcher=FAIL
+  if [ -x /data/agents/bin/writer ]; then launcher=ok; fi
+  skills=FAIL
+  if find /data/agents/skills -name SKILL.md -readable -print -quit 2>/dev/null | grep -q .; then skills=ok; fi
+  token=absent
+  if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
+  inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)
+  prm=$(sed -n 's/^CapPrm:[[:space:]]*//p' /proc/self/status)
+  eff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
+  amb=$(sed -n 's/^CapAmb:[[:space:]]*//p' /proc/self/status)
+  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s setuid=%s eacces=%s launcher=%s skills=%s claude_token=%s\n' \
+    "$name" "$(id -u)" "$(id -g)" "$inh" "$prm" "$eff" "$amb" "$setuid" "$eacces" "$launcher" "$skills" "$token" >> "$LOG"
+}
+if [ "$1" = "--version" ]; then
+  probe claude
+  echo '2.1.325 (Claude Code)'
+  exit 0
+fi
+if [ "$1" = "auth" ]; then
+  probe claude
+  if [ "$2" = "status" ]; then
+    if [ "${CLAUDE_CODE_OAUTH_TOKEN:-}" = "sk-ant-container-verify-token" ]; then
+      echo '{"loggedIn":true,"authMethod":"apiKey"}'
+    else
+      echo '{"loggedIn":false,"authMethod":"none"}'
+    fi
+  else
+    echo '{"loggedIn":true}'
+  fi
+  exit 0
+fi
+if [ "$1" = "install" ]; then
+  probe claude
+  exit 0
+fi
+probe claude
+echo '2.1.325 (Claude Code)'
+CLAUDE
+
+docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/opencode && chmod 0755 /data/agents/bin/opencode' <<'OPENCODE'
+#!/bin/sh
+LOG=/data/vault/agent-probe.log
+probe() {
+  name="$1"
+  if python3 -c 'import os; os.setuid(1001)' 2>/dev/null; then
+    setuid=OK
+  else
+    setuid=$(python3 -c 'import os
+try:
+    os.setuid(1001)
+    print("EPERM")
+except PermissionError:
+    print("EPERM")
+except Exception:
+    print("ERR")' 2>/dev/null)
+  fi
+  eacces=$(python3 -c 'import os
+try:
+    os.listdir("/data/writer")
+    print("OK")
+except PermissionError:
+    print("EACCES")
+except Exception:
+    print("ERR")' 2>/dev/null)
+  launcher=FAIL
+  if [ -x /data/agents/bin/writer ]; then launcher=ok; fi
+  skills=FAIL
+  if find /data/agents/skills -name SKILL.md -readable -print -quit 2>/dev/null | grep -q .; then skills=ok; fi
+  token=absent
+  if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
+  inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)
+  prm=$(sed -n 's/^CapPrm:[[:space:]]*//p' /proc/self/status)
+  eff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
+  amb=$(sed -n 's/^CapAmb:[[:space:]]*//p' /proc/self/status)
+  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s setuid=%s eacces=%s launcher=%s skills=%s claude_token=%s\n' \
+    "$name" "$(id -u)" "$(id -g)" "$inh" "$prm" "$eff" "$amb" "$setuid" "$eacces" "$launcher" "$skills" "$token" >> "$LOG"
+}
+if [ "$1 $2" = "auth import" ]; then
+  probe opencode
+  cat >/dev/null
+  exit 0
+fi
+if [ "$1" = "upgrade" ]; then
+  probe opencode
+  exit 0
+fi
+probe opencode
+echo '2.6.4'
+OPENCODE
+
+# 7. Pairing: pairing.json is owned by the serving uid (1001:1000, 0600).
+pair_line=$(host_exec writer serve pair --data-dir /data/writer)
+host_id=$(printf '%s\n' "$pair_line" | awk '{print $1}')
+pin=$(printf '%s\n' "$pair_line" | awk '{print $2}')
+code=$(printf '%s\n' "$pair_line" | awk '{print $3}')
+[ -n "$host_id" ] && [ -n "$pin" ] && [ -n "$code" ] || fail "writer serve pair printed '$pair_line'"
+pair_stat=$(host_exec stat -c '%u %g %a' /data/writer/control/pairing.json)
+[ "$pair_stat" = "1001 1000 600" ] || fail "pairing.json is '$pair_stat', expected 1001 1000 600"
+ok "pairing file owned 1001:1000 mode 0600"
+
+# 8. Drive the real control channel: host.info probes, credentials.put (import), status,
+# agents.update and agents.install all spawn agent children through the host identity seam.
+cat > "$tmp/control.py" <<'PY'
+import hashlib
+import socket
+import ssl
+import struct
+import sys
+
+
+def pack(value):
+    if value is None:
+        return b"\xc0"
+    if value is True:
+        return b"\xc3"
+    if value is False:
+        return b"\xc2"
+    if isinstance(value, int):
+        if 0 <= value <= 127:
+            return bytes([value])
+        if 0 <= value <= 0xFF:
+            return b"\xcc" + struct.pack(">B", value)
+        if 0 <= value <= 0xFFFF:
+            return b"\xcd" + struct.pack(">H", value)
+        if 0 <= value <= 0xFFFFFFFF:
+            return b"\xce" + struct.pack(">I", value)
+        return b"\xcf" + struct.pack(">Q", value)
+    if isinstance(value, str):
+        data = value.encode("utf-8")
+        n = len(data)
+        if n <= 31:
+            return bytes([0xA0 | n]) + data
+        if n <= 0xFF:
+            return b"\xd9" + bytes([n]) + data
+        if n <= 0xFFFF:
+            return b"\xda" + struct.pack(">H", n) + data
+        return b"\xdb" + struct.pack(">I", n) + data
+    if isinstance(value, list):
+        n = len(value)
+        head = bytes([0x90 | n]) if n <= 15 else b"\xdc" + struct.pack(">H", n)
+        return head + b"".join(pack(v) for v in value)
+    if isinstance(value, dict):
+        n = len(value)
+        head = bytes([0x80 | n]) if n <= 15 else b"\xde" + struct.pack(">H", n)
+        return head + b"".join(pack(k) + pack(v) for k, v in value.items())
+    raise TypeError(type(value))
+
+
+def need(buf, pos, n):
+    if pos + n > len(buf):
+        raise ValueError("truncated msgpack")
+    return buf[pos : pos + n], pos + n
+
+
+def unpack(buf, pos=0):
+    b = buf[pos]
+    pos += 1
+    if b <= 0x7F:
+        return b, pos
+    if b >= 0xE0:
+        return b - 0x100, pos
+    if 0x80 <= b <= 0x8F:
+        return unpack_map(buf, pos, b & 0x0F)
+    if 0x90 <= b <= 0x9F:
+        return unpack_array(buf, pos, b & 0x0F)
+    if 0xA0 <= b <= 0xBF:
+        return unpack_str(buf, pos, b & 0x1F)
+    if b == 0xC0:
+        return None, pos
+    if b == 0xC2:
+        return False, pos
+    if b == 0xC3:
+        return True, pos
+    if b == 0xCA:
+        raw, pos = need(buf, pos, 4)
+        return struct.unpack(">f", raw)[0], pos
+    if b == 0xCB:
+        raw, pos = need(buf, pos, 8)
+        return struct.unpack(">d", raw)[0], pos
+    if b == 0xCC:
+        raw, pos = need(buf, pos, 1)
+        return raw[0], pos
+    if b == 0xCD:
+        raw, pos = need(buf, pos, 2)
+        return struct.unpack(">H", raw)[0], pos
+    if b == 0xCE:
+        raw, pos = need(buf, pos, 4)
+        return struct.unpack(">I", raw)[0], pos
+    if b == 0xCF:
+        raw, pos = need(buf, pos, 8)
+        return struct.unpack(">Q", raw)[0], pos
+    if b == 0xD0:
+        raw, pos = need(buf, pos, 1)
+        return struct.unpack(">b", raw)[0], pos
+    if b == 0xD1:
+        raw, pos = need(buf, pos, 2)
+        return struct.unpack(">h", raw)[0], pos
+    if b == 0xD2:
+        raw, pos = need(buf, pos, 4)
+        return struct.unpack(">i", raw)[0], pos
+    if b == 0xD3:
+        raw, pos = need(buf, pos, 8)
+        return struct.unpack(">q", raw)[0], pos
+    if b == 0xD9:
+        raw, pos = need(buf, pos, 1)
+        return unpack_str(buf, pos, raw[0])
+    if b == 0xDA:
+        raw, pos = need(buf, pos, 2)
+        return unpack_str(buf, pos, struct.unpack(">H", raw)[0])
+    if b == 0xDB:
+        raw, pos = need(buf, pos, 4)
+        return unpack_str(buf, pos, struct.unpack(">I", raw)[0])
+    if b == 0xDC:
+        raw, pos = need(buf, pos, 2)
+        return unpack_array(buf, pos, struct.unpack(">H", raw)[0])
+    if b == 0xDD:
+        raw, pos = need(buf, pos, 4)
+        return unpack_array(buf, pos, struct.unpack(">I", raw)[0])
+    if b == 0xDE:
+        raw, pos = need(buf, pos, 2)
+        return unpack_map(buf, pos, struct.unpack(">H", raw)[0])
+    if b == 0xDF:
+        raw, pos = need(buf, pos, 4)
+        return unpack_map(buf, pos, struct.unpack(">I", raw)[0])
+    raise ValueError(f"unsupported msgpack byte {b:#x}")
+
+
+def unpack_str(buf, pos, n):
+    raw, pos = need(buf, pos, n)
+    return raw.decode("utf-8"), pos
+
+
+def unpack_array(buf, pos, n):
+    out = []
+    for _ in range(n):
+        v, pos = unpack(buf, pos)
+        out.append(v)
+    return out, pos
+
+
+def unpack_map(buf, pos, n):
+    out = {}
+    for _ in range(n):
+        k, pos = unpack(buf, pos)
+        v, pos = unpack(buf, pos)
+        out[k] = v
+    return out, pos
+
+
+def recv_exact(conn, n):
+    data = b""
+    while len(data) < n:
+        chunk = conn.recv(n - len(data))
+        if not chunk:
+            raise RuntimeError("connection closed")
+        data += chunk
+    return data
+
+
+def send_frame(conn, frame):
+    payload = pack(frame)
+    conn.sendall(struct.pack("<I", len(payload)) + payload)
+
+
+def recv_frame(conn):
+    header = recv_exact(conn, 4)
+    (length,) = struct.unpack("<I", header)
+    if length > 4 * 1024 * 1024:
+        raise RuntimeError("frame too large")
+    payload = recv_exact(conn, length)
+    value, pos = unpack(payload)
+    if pos != len(payload):
+        raise RuntimeError("trailing bytes in frame")
+    return value
+
+
+def call(conn, req_id, cmd, args):
+    send_frame(conn, {"frame": "call", "id": req_id, "cmd": cmd, "args": args})
+    while True:
+        frame = recv_frame(conn)
+        if frame.get("frame") == "ping":
+            send_frame(conn, {"frame": "pong", "nonce": frame["nonce"]})
+            continue
+        if frame.get("frame") == "reply" and frame.get("id") == req_id:
+            outcome = frame.get("outcome", {})
+            if "Ok" in outcome:
+                return outcome["Ok"]
+            raise RuntimeError(f"{cmd} failed: {outcome.get('Err')}")
+
+
+def main():
+    pin = sys.argv[1].lower()
+    port = int(sys.argv[2])
+    mode = sys.argv[3]
+    auth = sys.argv[4]
+    expected_host = sys.argv[5] if len(sys.argv) > 5 else ""
+    expected_device = sys.argv[6] if len(sys.argv) > 6 else ""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw = socket.create_connection(("127.0.0.1", port), timeout=20)
+    conn = ctx.wrap_socket(raw, server_hostname="writer-host")
+    der = conn.getpeercert(binary_form=True)
+    if hashlib.sha256(der).hexdigest() != pin:
+        raise RuntimeError("certificate pin mismatch")
+    if mode == "pair":
+        send_frame(
+            conn,
+            {
+                "frame": "hello",
+                "v": 1,
+                "device_id": "container-verify",
+                "device_name": "Container Verify",
+                "pair_code": auth,
+            },
+        )
+        frame = recv_frame(conn)
+        if frame.get("frame") != "pair_issued":
+            raise RuntimeError(f"expected pair_issued, got {frame}")
+        token = frame["token"]
+        print("ISSUED_TOKEN=" + token)
+    else:
+        send_frame(
+            conn,
+            {
+                "frame": "hello",
+                "v": 1,
+                "device_id": "container-verify",
+                "device_name": "Container Verify",
+                "token": auth,
+            },
+        )
+        frame = recv_frame(conn)
+        if frame.get("frame") != "welcome":
+            raise RuntimeError(f"expected welcome, got {frame}")
+
+    info = call(conn, 1, "host.info", {})
+    if info.get("hostId") != expected_host:
+        raise RuntimeError(f"host.info hostId {info.get('hostId')} != {expected_host}")
+    if expected_device and info.get("deviceId") != expected_device:
+        raise RuntimeError(f"host.info deviceId {info.get('deviceId')} != {expected_device}")
+    if mode == "token":
+        print("TOKEN_OK")
+        return
+    agents = {a["backend"]: a for a in info.get("agents", [])}
+    if not agents.get("claude", {}).get("installed"):
+        raise RuntimeError(f"claude not detected: {agents}")
+    if not agents.get("opencode", {}).get("installed"):
+        raise RuntimeError(f"opencode not detected: {agents}")
+
+    call(conn, 2, "credentials.put", {
+        "backend": "claude",
+        "kind": "oauth-token",
+        "value": "sk-ant-container-verify-token",
+    })
+    info = call(conn, 3, "host.info", {})
+    claude = [a for a in info.get("agents", []) if a["backend"] == "claude"][0]
+    if claude.get("ok") is not True:
+        raise RuntimeError(f"claude login probe not ok after credentials.put: {claude}")
+
+    call(conn, 4, "credentials.put", {
+        "backend": "opencode",
+        "kind": "auth-export",
+        "value": "{\"providers\":{}}",
+    })
+    status = call(conn, 5, "credentials.status", {"backend": "opencode"})
+    if status.get("configured") is not True:
+        raise RuntimeError(f"opencode not configured after import: {status}")
+
+    updated = call(conn, 6, "agents.update", {"backend": "opencode"})
+    if updated.get("version") != "2.6.4":
+        raise RuntimeError(f"agents.update opencode version {updated}")
+    installed = call(conn, 7, "agents.install", {"backend": "claude"})
+    if installed.get("version") != "2.1.325":
+        raise RuntimeError(f"agents.install claude version {installed}")
+    print("CONTROL_OK")
+
+
+main()
+PY
+
+mapped=$(docker port "$container" 8443/tcp | head -1)
+port="${mapped##*:}"
+if ! python3 "$tmp/control.py" "$pin" "$port" pair "$code" "$host_id" > "$tmp/control.out"; then
+  fail "the control-channel verification failed"
+fi
+grep -q '^CONTROL_OK$' "$tmp/control.out" || fail "control verification did not complete"
+token=$(sed -n 's/^ISSUED_TOKEN=//p' "$tmp/control.out")
+[ -n "$token" ] || fail "pairing issued no device token"
+ok "control channel: probes, credentials.put import, credentials.status, agents.update/install"
+
+# 9. Every agent spawn (probes, install/update, auth import) kept the uid split, cleared all
+# capability sets, failed setuid(1001), got EACCES on /data/writer and never leaked the Claude token.
+probe_log=$(host_exec cat /data/vault/agent-probe.log)
+assert_agent_reports "$probe_log"
+
+# 10. Identity is stable across a container recreate with the same volumes and hostname.
+device_id=$(host_exec cat /data/writer/device-id | tr -d '\r\n')
+[ -n "$device_id" ] || fail "the host wrote no device-id"
+if [ -n "$(host_exec sh -c 'find /home -mindepth 1 | head -1')" ]; then
+  fail "the host wrote under /home"
+fi
+docker rm -f "$container" >/dev/null
+start_container two
+wait_healthy
+device_id2=$(host_exec cat /data/writer/device-id | tr -d '\r\n')
+[ "$device_id2" = "$device_id" ] ||
+  fail "device-id changed across recreate: '$device_id' -> '$device_id2'"
+mapped=$(docker port "$container" 8443/tcp | head -1)
+port="${mapped##*:}"
+if ! python3 "$tmp/control.py" "$pin" "$port" token "$token" "$host_id" "$device_id" > "$tmp/recreate.out"; then
+  fail "the control channel failed on the recreated container"
+fi
+grep -q '^TOKEN_OK$' "$tmp/recreate.out" || fail "recreated container did not keep identity/auth"
+ok "identity and pairing stable across a container recreate"
+
+# 11. The vault group-write contract on a fresh container from the same image.
+sh "$script_dir/verify-vault-group-write.sh" "$image"
+
+echo "OK: container privilege and vault verification passed"

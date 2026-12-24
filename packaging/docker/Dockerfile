@@ -25,6 +25,7 @@ RUN apt-get update \
         librsvg2-2 \
         libxdo3 \
         libssl3t64 \
+        libcap2-bin \
         util-linux \
     && rm -rf /var/lib/apt/lists/*
 

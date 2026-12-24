@@ -126,6 +126,9 @@ fn validate_host_record(record: &HostRecord) -> Result<(), String> {
     if let Some(volume) = &record.data_volume {
         validate_volume_name(volume)?;
     }
+    if let Some(volume) = &record.vault_volume {
+        validate_volume_name(volume)?;
+    }
     Ok(())
 }
 
@@ -298,21 +301,18 @@ pub async fn server_host_add<R: Runtime>(
                 ))
             }
         };
-        let existed = store::find(&data, &host.id).map_err(io_err)?.is_some();
-        // upsert (and its host-count check) runs before the keychain write; a failed secret
-        // store rolls back a newly added record so no orphan stays behind
-        let record = store::upsert(&data, host).map_err(io_err)?;
-        if let (Some(token), Some(pin)) = (token, pin) {
-            if let Err(e) =
-                store::store_host_secret(&*secrets_of(&app)?, &record.host_id, token, pin)
-            {
-                if !existed {
-                    let _ = store::remove(&data, &record.id);
-                }
-                return Err(io_err(e));
-            }
-        }
-        Ok(record)
+        let secrets = secrets_of(&app)?;
+        let secret = match (token, pin) {
+            (Some(token), Some(pin)) => Some((token, pin)),
+            _ => None,
+        };
+        store::save_host_and_secret(
+            &data,
+            &*secrets,
+            host,
+            secret.as_ref().map(|(t, p)| (*t, *p)),
+        )
+        .map_err(io_err)
     })
     .await
 }
@@ -357,11 +357,8 @@ pub async fn server_host_remove<R: Runtime>(
 ) -> Result<(), AppError> {
     blocking(move || {
         let data = app_data(&app)?;
-        let host = store::find(&data, &id).map_err(io_err)?;
-        if let Some(host) = host {
-            store::remove_host_secret(&*secrets_of(&app)?, &host.host_id).map_err(io_err)?;
-        }
-        store::remove(&data, &id).map_err(io_err)
+        let secrets = secrets_of(&app)?;
+        store::remove_host_and_secret(&data, &*secrets, &id).map_err(io_err)
     })
     .await
 }
@@ -473,6 +470,7 @@ fn pair_and_store<R: Runtime>(
     context: Option<String>,
     container: Option<String>,
     data_volume: Option<String>,
+    vault_volume: Option<String>,
 ) -> Result<HostRecord, String> {
     let (device_id, device_name) = device_identity(app).map_err(|e| e.to_string())?;
     let paired = control::pair(&address, &pin, &device_id, &device_name, &code, HOST_INFO)?;
@@ -480,7 +478,6 @@ fn pair_and_store<R: Runtime>(
         return Err("the host identity did not match the pairing output".into());
     }
     let secrets = secrets_of(app).map_err(|e| e.to_string())?;
-    store::store_host_secret(&secrets, &paired.host_id, &paired.token, &pin)?;
     let data = app_data(app).map_err(|e| e.to_string())?;
     let record = HostRecord {
         id: paired.host_id.clone(),
@@ -493,8 +490,9 @@ fn pair_and_store<R: Runtime>(
         context,
         container,
         data_volume,
+        vault_volume,
     };
-    store::upsert(&data, record)
+    store::save_host_and_secret(&data, &*secrets, record, Some((&paired.token, &pin)))
 }
 
 #[tauri::command]
@@ -520,6 +518,7 @@ pub async fn server_pair<R: Runtime>(
             pin.trim().to_string(),
             host_id,
             code,
+            None,
             None,
             None,
             None,
@@ -553,15 +552,41 @@ pub async fn server_logs_tail<R: Runtime>(
     .await
 }
 
+pub(crate) fn docker_logs_args(container: &str, lines: Option<u32>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["logs".into()];
+    if let Some(n) = lines {
+        args.push("--tail".into());
+        args.push(n.to_string());
+    }
+    args.push(container.to_string());
+    args
+}
+
+fn combined_log_text(mut text: String, stderr: &str) -> String {
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(stderr);
+    }
+    let cap = 64 * 1024;
+    if text.len() > cap {
+        text.truncate(cap);
+    }
+    text
+}
+
 #[tauri::command]
-pub async fn server_container_logs(
+pub async fn server_container_logs<R: Runtime>(
     container: String,
     context: Option<String>,
     lines: Option<u32>,
+    app: tauri::AppHandle<R>,
 ) -> Result<String, AppError> {
     blocking(move || {
         validate_container_name(&container).map_err(AppError::Refused)?;
-        if let Some(ctx) = context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let context_norm = context.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        if let Some(ctx) = context_norm {
             validate_context(ctx).map_err(AppError::Refused)?;
         }
         if let Some(n) = lines {
@@ -569,26 +594,25 @@ pub async fn server_container_logs(
                 return Err(AppError::Refused("the log line count is invalid".into()));
             }
         }
-        let mut args: Vec<String> = vec!["logs".into()];
-        if let Some(n) = lines {
-            args.push("--tail".into());
-            args.push(n.to_string());
-        }
-        args.push(container);
-        let out = docker_run(context.as_deref(), &args, Duration::from_secs(30))?;
-        let mut text = out.stdout;
-        if !out.stderr.trim().is_empty() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
+        let args = docker_logs_args(&container, lines);
+        let live = docker_run(context_norm, &args, Duration::from_secs(30));
+        if let Ok(out) = &live {
+            if out.ok() {
+                return Ok(combined_log_text(out.stdout.clone(), &out.stderr));
             }
-            text.push_str(&out.stderr);
         }
-        // bounded reply
-        let cap = 64 * 1024;
-        if text.len() > cap {
-            text.truncate(cap);
+        // the failed-start container was removed: fall back to the logs captured before removal
+        if let Ok(data) = app_data(&app) {
+            if let Ok(Some(text)) = store::failed_logs(&data, &container, context_norm) {
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+            }
         }
-        Ok(text)
+        match live {
+            Ok(out) => Ok(combined_log_text(out.stdout, &out.stderr)),
+            Err(e) => Err(e),
+        }
     })
     .await
 }
@@ -851,10 +875,33 @@ pub(crate) static DOCKER_PROGRAM_OVERRIDE: std::sync::Mutex<Option<PathBuf>> =
 pub(crate) static DOCKER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+pub(crate) static DOCKER_TIMEOUT_CAP: std::sync::Mutex<Option<Duration>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
 pub(crate) fn set_docker_program_for_tests(path: Option<PathBuf>) {
     *DOCKER_PROGRAM_OVERRIDE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+#[cfg(test)]
+pub(crate) fn set_docker_timeout_cap_for_tests(cap: Option<Duration>) {
+    *DOCKER_TIMEOUT_CAP.lock().unwrap_or_else(|e| e.into_inner()) = cap;
+}
+
+fn docker_timeout(timeout: Duration) -> Duration {
+    #[cfg(test)]
+    {
+        DOCKER_TIMEOUT_CAP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(timeout, |cap| timeout.min(cap))
+    }
+    #[cfg(not(test))]
+    {
+        timeout
+    }
 }
 
 /// The `docker run` argv for one server container: named `writer-server`, restart unless stopped,
@@ -1002,8 +1049,8 @@ fn docker_run(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let opts = crate::process_run::RunOptions::new(timeout).max_out(256 * 1024);
-    let out = crate::process_run::run_to_end(
+    let opts = crate::process_run::RunOptions::new(docker_timeout(timeout)).max_out(256 * 1024);
+    let finished = crate::process_run::run_to_end(
         &crate::features::scope::Spawner::detached(),
         cmd,
         &opts,
@@ -1017,7 +1064,10 @@ fn docker_run(
         crate::process_run::RunError::Cancelled => AppError::Refused("Docker was stopped".into()),
         crate::process_run::RunError::Io(_) => AppError::Refused("Docker could not start".into()),
     })?;
-    Ok(out.output)
+    if finished.timed_out {
+        return Err(AppError::Refused("Docker did not answer in time".into()));
+    }
+    Ok(finished.output)
 }
 
 #[tauri::command]
@@ -1081,6 +1131,33 @@ pub async fn server_docker_info() -> Result<DockerInfo, AppError> {
     .await
 }
 
+/// The vault mount source and the named volume to remember (bind-mounted vault paths have no
+/// volume; a blank path uses the named vault volume, default `writer-vault`).
+pub(crate) fn vault_target(
+    vault_path: Option<String>,
+    vault_volume: Option<String>,
+) -> Result<(String, Option<String>), String> {
+    let path = vault_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match path {
+        Some(path) => {
+            if !path.starts_with('/') || path.len() > 1024 || path.chars().any(char::is_control) {
+                return Err("the vault path is invalid".into());
+            }
+            Ok((path, None))
+        }
+        None => {
+            let volume = vault_volume
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "writer-vault".into());
+            validate_volume_name(&volume)?;
+            Ok((volume.clone(), Some(volume)))
+        }
+    }
+}
+
 pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String), String> {
     let line = stdout
         .lines()
@@ -1118,28 +1195,8 @@ pub async fn server_start_and_pair<R: Runtime>(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "writer-data".into());
         validate_volume_name(&data_volume).map_err(AppError::Refused)?;
-        let vault_path = input
-            .vault_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let vault_source = match vault_path {
-            Some(path) => {
-                if !path.starts_with('/') || path.len() > 1024 || path.chars().any(char::is_control)
-                {
-                    return Err(AppError::Refused("the vault path is invalid".into()));
-                }
-                path
-            }
-            None => {
-                let volume = input
-                    .vault_volume
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "writer-vault".into());
-                validate_volume_name(&volume).map_err(AppError::Refused)?;
-                volume
-            }
-        };
+        let (vault_source, vault_volume) =
+            vault_target(input.vault_path, input.vault_volume).map_err(AppError::Refused)?;
         if input.port == 0 {
             return Err(AppError::Refused(
                 "the port must be between 1 and 65535".into(),
@@ -1182,6 +1239,8 @@ pub async fn server_start_and_pair<R: Runtime>(
                 ));
             }
         }
+        let data = app_data(&app)?;
+        let _ = store::set_failed_logs(&data, None);
         let run_args =
             docker_run_args(&container, &data_volume, &vault_source, &bind, port, &image);
         let started = docker_run(context.as_deref(), &run_args, Duration::from_secs(60))?;
@@ -1190,92 +1249,107 @@ pub async fn server_start_and_pair<R: Runtime>(
                 "the server container could not start".into(),
             ));
         }
-        let cleanup = |context: Option<&str>| {
-            if let Err(e) = docker_run(
-                context,
-                &docker_remove_args(&container),
+        // The whole post-run sequence has one exit: any Err captures the container's bounded logs
+        // (so "Show logs" still has the diagnosis after the container is gone) and removes it.
+        let outcome = (|| -> Result<HostRecord, AppError> {
+            // wait until it reports running and answers the in-container health check (bounded)
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut running = false;
+            while Instant::now() < deadline {
+                let out = docker_run(
+                    context.as_deref(),
+                    &[
+                        "inspect".into(),
+                        "-f".into(),
+                        "{{.State.Running}}".into(),
+                        container.clone(),
+                    ],
+                    Duration::from_secs(10),
+                )?;
+                if out.ok() && out.stdout.trim() == "true" {
+                    running = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !running {
+                return Err(AppError::Refused(
+                    "the server container did not start".into(),
+                ));
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut healthy = false;
+            while Instant::now() < deadline {
+                let out = docker_run(
+                    context.as_deref(),
+                    &docker_health_args(&container),
+                    Duration::from_secs(10),
+                )?;
+                if out.ok() {
+                    healthy = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !healthy {
+                return Err(AppError::Refused(
+                    "the server did not become healthy".into(),
+                ));
+            }
+            // Every docker exec names --user writer-host:writer-agent (a bare exec would be root).
+            let pair_out = docker_run(
+                context.as_deref(),
+                &docker_pair_args(&container),
                 Duration::from_secs(30),
-            ) {
-                log::warn!(target: "server", "cleaning up the failed server container failed: {e}");
-            }
-        };
-        // wait until it reports running and answers the in-container health check (bounded)
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut running = false;
-        while Instant::now() < deadline {
-            let out = docker_run(
-                context.as_deref(),
-                &[
-                    "inspect".into(),
-                    "-f".into(),
-                    "{{.State.Running}}".into(),
-                    container.clone(),
-                ],
-                Duration::from_secs(10),
             )?;
-            if out.ok() && out.stdout.trim() == "true" {
-                running = true;
-                break;
+            if !pair_out.ok() {
+                return Err(AppError::Refused("pairing the server failed".into()));
             }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        if !running {
-            cleanup(context.as_deref());
-            return Err(AppError::Refused(
-                "the server container did not start".into(),
-            ));
-        }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut healthy = false;
-        while Instant::now() < deadline {
-            let out = docker_run(
-                context.as_deref(),
-                &docker_health_args(&container),
-                Duration::from_secs(10),
-            )?;
-            if out.ok() {
-                healthy = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        if !healthy {
-            cleanup(context.as_deref());
-            return Err(AppError::Refused(
-                "the server did not become healthy".into(),
-            ));
-        }
-        // Every docker exec names --user writer-host:writer-agent (a bare exec would be root).
-        let pair_out = docker_run(
-            context.as_deref(),
-            &docker_pair_args(&container),
-            Duration::from_secs(30),
-        )?;
-        if !pair_out.ok() {
-            cleanup(context.as_deref());
-            return Err(AppError::Refused("pairing the server failed".into()));
-        }
-        let Some((host_id, pin, code)) = parse_pair_output(&pair_out.stdout).ok() else {
-            cleanup(context.as_deref());
-            return Err(AppError::Refused(
-                "the pairing output was not understood".into(),
-            ));
-        };
-        match pair_and_store(
-            &app,
-            name,
-            address,
-            pin,
-            host_id,
-            code,
-            context.clone(),
-            Some(container.clone()),
-            Some(data_volume),
-        ) {
+            let Some((host_id, pin, code)) = parse_pair_output(&pair_out.stdout).ok() else {
+                return Err(AppError::Refused(
+                    "the pairing output was not understood".into(),
+                ));
+            };
+            pair_and_store(
+                &app,
+                name,
+                address,
+                pin,
+                host_id,
+                code,
+                context.clone(),
+                Some(container.clone()),
+                Some(data_volume),
+                vault_volume,
+            )
+            .map_err(AppError::Refused)
+        })();
+        match outcome {
             Ok(record) => Ok(record),
             Err(e) => {
-                cleanup(context.as_deref());
-                Err(AppError::Refused(e))
+                if let Ok(logs) = docker_run(
+                    context.as_deref(),
+                    &docker_logs_args(&container, Some(200)),
+                    Duration::from_secs(10),
+                ) {
+                    let text = combined_log_text(logs.stdout, &logs.stderr);
+                    let _ = store::set_failed_logs(
+                        &data,
+                        Some(store::FailedContainerLogs {
+                            container: container.clone(),
+                            context: context.clone(),
+                            text,
+                        }),
+                    );
+                }
+                if let Err(ce) = docker_run(
+                    context.as_deref(),
+                    &docker_remove_args(&container),
+                    Duration::from_secs(30),
+                ) {
+                    log::warn!(target: "server", "cleaning up the failed server container failed: {ce}");
+                }
+                Err(e)
             }
         }
     })
@@ -1323,38 +1397,57 @@ pub(crate) fn remove_host_in(
     delete_volumes: bool,
 ) -> Result<(), AppError> {
     let host = store::find(data, id).map_err(io_err)?;
-    if let Some(host) = &host {
-        // Docker is touched only when this record carries the Docker metadata it names: a
-        // manually added host must never run `docker rm` against a default container name.
-        if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
+    let Some(host) = host else {
+        return store::remove(data, id).map_err(io_err);
+    };
+    // Docker is touched only when this record carries the Docker metadata it names: a
+    // manually added host must never run `docker rm` against a default container name.
+    if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
+        let out = docker_run(
+            host.context.as_deref(),
+            &docker_remove_args(container),
+            Duration::from_secs(60),
+        )?;
+        if !out.ok() {
+            return Err(AppError::Refused(
+                "the server container could not be removed".into(),
+            ));
+        }
+    }
+    if delete_volumes {
+        let mut volumes: Vec<(&str, &str)> = Vec::new();
+        if let Some(volume) = host
+            .data_volume
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            volumes.push((volume, "data"));
+        }
+        if let Some(volume) = host
+            .vault_volume
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if volumes.iter().all(|(seen, _)| *seen != volume) {
+                volumes.push((volume, "vault"));
+            }
+        }
+        for (volume, what) in volumes {
             let out = docker_run(
                 host.context.as_deref(),
-                &docker_remove_args(container),
-                Duration::from_secs(60),
+                &docker_volume_rm_args(volume),
+                Duration::from_secs(30),
             )?;
             if !out.ok() {
-                return Err(AppError::Refused(
-                    "the server container could not be removed".into(),
-                ));
+                return Err(AppError::Refused(format!(
+                    "the server {what} volume could not be removed"
+                )));
             }
         }
-        if delete_volumes {
-            if let Some(volume) = host.data_volume.as_deref().filter(|v| !v.trim().is_empty()) {
-                let out = docker_run(
-                    host.context.as_deref(),
-                    &docker_volume_rm_args(volume),
-                    Duration::from_secs(30),
-                )?;
-                if !out.ok() {
-                    return Err(AppError::Refused(
-                        "the server data volume could not be removed".into(),
-                    ));
-                }
-            }
-        }
-        store::remove_host_secret(secrets, &host.host_id).map_err(io_err)?;
     }
-    store::remove(data, id).map_err(io_err)
+    store::remove_host_and_secret(data, secrets, id).map_err(io_err)
 }
 
 #[tauri::command]

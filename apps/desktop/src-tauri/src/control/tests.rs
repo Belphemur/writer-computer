@@ -2721,3 +2721,98 @@ fn credentials_put_validates_values_before_storing() {
         setup.shutdown().await;
     });
 }
+
+/// An OpenCode auth import that exits non-zero is an error on `credentials.put` and
+/// `agents.update`, and `credentials.status` stays unconfigured until an import succeeds.
+#[test]
+fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
+    use crate::spawn_identity::SpawnIdentity;
+    use std::os::unix::fs::PermissionsExt;
+    rt().block_on(async {
+        let setup = setup().await;
+        let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
+        for d in [
+            &identity.home,
+            &identity.claude_dir,
+            &identity.opencode_dir,
+            &identity.tmp_dir,
+            &identity.bin_dir,
+            &identity.skills_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let flag = setup.data_dir.join("import-fails");
+        std::fs::write(&flag, b"fail").unwrap();
+        let opencode = identity.bin_dir.join("opencode");
+        std::fs::write(
+            &opencode,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  cat >/dev/null\n  if [ -e '{}' ]; then exit 1; fi\n  exit 0\nfi\nif [ \"$1\" = \"upgrade\" ]; then exit 0; fi\necho '2.6.4'\n",
+                flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let put = || {
+            dispatch_endpoint(
+                commands::find("credentials.put").unwrap(),
+                &setup.host,
+                "desk-42",
+                map_args(vec![
+                    ("backend", rmpv::Value::String("opencode".into())),
+                    ("kind", rmpv::Value::String("auth-export".into())),
+                    ("value", rmpv::Value::String("{\"providers\":{}}".into())),
+                ]),
+                Duration::from_secs(5),
+            )
+        };
+        let status = || async {
+            let reply = dispatch_endpoint(
+                commands::find("credentials.status").unwrap(),
+                &setup.host,
+                "desk-42",
+                map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            to_json(reply)["configured"].as_bool().unwrap()
+        };
+        let err = put().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal, "{}", err.message);
+        assert!(err.message.contains("auth import failed"), "{}", err.message);
+        assert!(!status().await, "stored but not imported is not configured");
+
+        std::fs::remove_file(&flag).unwrap();
+        put().await.unwrap();
+        assert!(status().await, "a successful import is configured");
+
+        std::fs::write(&flag, b"fail").unwrap();
+        let err = dispatch_endpoint(
+            commands::find("agents.update").unwrap(),
+            &setup.host,
+            "desk-42",
+            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal, "{}", err.message);
+        assert!(err.message.contains("could not be imported"), "{}", err.message);
+        assert!(!status().await, "a failed re-import clears configured");
+
+        std::fs::remove_file(&flag).unwrap();
+        let reply = dispatch_endpoint(
+            commands::find("agents.update").unwrap(),
+            &setup.host,
+            "desk-42",
+            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(reply)["version"], "2.6.4");
+        assert!(status().await);
+        setup.shutdown().await;
+    });
+}

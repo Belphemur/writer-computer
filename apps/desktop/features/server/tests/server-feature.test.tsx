@@ -237,7 +237,7 @@ describe("server feature", () => {
     });
   };
 
-  it("sends the host address default and requires an explicit address for a remote context", async () => {
+  it("treats untouched loopback defaults as unset for a remote context and restores them", async () => {
     ipc.dockerInfo.mockResolvedValue({
       found: true,
       contexts: [
@@ -248,7 +248,7 @@ describe("server feature", () => {
     ipc.startAndPair.mockResolvedValue({
       id: "h1",
       name: "Writer server",
-      address: "127.0.0.1:8443",
+      address: "192.168.1.10:9000",
       hostId: "host-1",
       deviceId: "dev-1",
       version: "0.16.0",
@@ -262,41 +262,83 @@ describe("server feature", () => {
       agents: [],
       gateway: { state: "off" },
     });
+    const pickContext = async (value: string) => {
+      act(() =>
+        document
+          .querySelector<HTMLButtonElement>('[data-dropdown-trigger="Docker context"]')!
+          .click(),
+      );
+      await flush();
+      act(() => document.querySelector<HTMLElement>(`[data-dropdown-option="${value}"]`)!.click());
+      await flush();
+    };
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
     await flush();
-    const addressInput = container.querySelector<HTMLInputElement>(
-      "[data-test=server-host-address]",
-    )!;
-    expect(addressInput.value).toBe("127.0.0.1:8443");
-    // pick the remote context, clear the address: Start is refused before any IPC call
-    act(() =>
-      document
-        .querySelector<HTMLButtonElement>('[data-dropdown-trigger="Docker context"]')!
-        .click(),
-    );
-    await flush();
-    act(() =>
-      document.querySelector<HTMLElement>('[data-dropdown-option="ssh://builder"]')!.click(),
-    );
-    await flush();
-    setInput(addressInput, "");
+    const addressInput = () =>
+      container.querySelector<HTMLInputElement>("[data-test=server-host-address]")!;
+    const bindInput = () => container.querySelector<HTMLInputElement>("[data-test=server-bind]")!;
+    expect(addressInput().value).toBe("127.0.0.1:8443");
+    expect(bindInput().value).toBe("127.0.0.1");
+    // untouched fields under a remote context: the loopback address is cleared and bind
+    // defaults to 0.0.0.0
+    await pickContext("ssh://builder");
+    expect(addressInput().value).toBe("");
+    expect(bindInput().value).toBe("0.0.0.0");
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
     expect(ipc.startAndPair).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Host address is required");
+    // typing only the host address proceeds with bind 0.0.0.0
     const back = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent === "Back",
     )!;
     act(() => back.click());
-    const again = container.querySelector<HTMLInputElement>("[data-test=server-host-address]")!;
-    setInput(again, "192.168.1.10:9000");
+    setInput(addressInput(), "192.168.1.10:9000");
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    expect(ipc.startAndPair).toHaveBeenCalledTimes(1);
     const startArg = ipc.startAndPair.mock.calls[0]![0] as Record<string, unknown>;
     expect(startArg.address).toBe("192.168.1.10:9000");
+    expect(startArg.bind).toBe("0.0.0.0");
     expect(startArg.context).toBe("ssh://builder");
+  });
+
+  it("switching back to the local context restores the untouched local defaults", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [
+        { name: "default", current: true },
+        { name: "ssh://builder", current: false },
+      ],
+    });
+    const pickContext = async (value: string) => {
+      act(() =>
+        document
+          .querySelector<HTMLButtonElement>('[data-dropdown-trigger="Docker context"]')!
+          .click(),
+      );
+      await flush();
+      act(() => document.querySelector<HTMLElement>(`[data-dropdown-option="${value}"]`)!.click());
+      await flush();
+    };
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await pickContext("ssh://builder");
+    expect(
+      container.querySelector<HTMLInputElement>("[data-test=server-host-address]")!.value,
+    ).toBe("");
+    expect(container.querySelector<HTMLInputElement>("[data-test=server-bind]")!.value).toBe(
+      "0.0.0.0",
+    );
+    await pickContext("");
+    expect(
+      container.querySelector<HTMLInputElement>("[data-test=server-host-address]")!.value,
+    ).toBe("127.0.0.1:8443");
+    expect(container.querySelector<HTMLInputElement>("[data-test=server-bind]")!.value).toBe(
+      "127.0.0.1",
+    );
   });
 
   it("Done shows vault agents gateway and never claims Connected after host.info fails", async () => {

@@ -241,6 +241,12 @@ jobs:
             exit 1
           fi
           echo "Image runtime libraries and writer serve health verified"
+      - name: Verify the container privilege boundary and vault contract
+        # Required gate before the push: the host's uid/capability split, agent spawns with
+        # cleared capabilities and a refused setuid(1001), /data/writer EACCES, pairing-file
+        # ownership/mode, no file capabilities, identity across a container recreate, and the
+        # vault group-write contract (packaging/docker/verify-container.sh).
+        run: bash packaging/docker/verify-container.sh "ghcr.io/belphemur/writer-server:${GITHUB_REF_NAME#v}"
       - name: Push the version-pinned image
         run: |
           version="${GITHUB_REF_NAME#v}"

@@ -17,7 +17,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_info::<Wry>,
             commands::server_pair::<Wry>,
             commands::server_logs_tail::<Wry>,
-            commands::server_container_logs,
+            commands::server_container_logs::<Wry>,
             commands::server_devices_list::<Wry>,
             commands::server_devices_revoke::<Wry>,
             commands::server_agents_install::<Wry>,

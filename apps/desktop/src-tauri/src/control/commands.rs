@@ -716,13 +716,20 @@ impl Rpc for CredentialsPutCmd {
                 })?;
                 if key == CREDENTIAL_OPENCODE_KEY {
                     // Import the stored export on stdin when OpenCode is already installed; an
-                    // export stored before the install is imported on agents.install/update.
+                    // export stored before the install is imported on agents.install/update. A
+                    // failed import is reported (the stored export stays for a later retry) and
+                    // `credentials.status` stays unconfigured until an import succeeds.
                     let identity =
                         crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
-                    if let Err(e) =
-                        crate::serve::agents::import_opencode_auth(&identity, value.expose())
-                    {
-                        log::warn!(target: "serve", "{e}");
+                    if let Err(e) = crate::serve::agents::import_opencode_auth(
+                        &identity,
+                        secrets,
+                        value.expose(),
+                    ) {
+                        return Err(IpcError::new(
+                            ErrorCode::Internal,
+                            format!("{e}; the stored export is kept for retry"),
+                        ));
                     }
                 }
                 Ok(EmptyReply {})
@@ -776,10 +783,15 @@ impl Rpc for CredentialsStatusCmd {
             let host = ctx.host.clone();
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                let configured = secrets
-                    .feature_get(key)
-                    .map_err(|_| secret_store_error())?
-                    .is_some_and(|v| !v.is_empty());
+                let configured = if key == CREDENTIAL_OPENCODE_KEY {
+                    crate::serve::agents::opencode_configured(secrets)
+                        .map_err(|_| secret_store_error())?
+                } else {
+                    secrets
+                        .feature_get(key)
+                        .map_err(|_| secret_store_error())?
+                        .is_some_and(|v| !v.is_empty())
+                };
                 Ok(CredentialsStatusReply { configured })
             })
             .await

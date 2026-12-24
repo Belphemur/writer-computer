@@ -39,6 +39,21 @@ pub struct HostRecord {
     /// Named data volume (defaults to `writer-data`), for "Remove host" with volume deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_volume: Option<String>,
+    /// Named vault volume (absent when the vault is a bind-mounted host folder), for "Remove
+    /// host" with volume deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_volume: Option<String>,
+}
+
+/// Bounded logs of the last failed Docker start, captured before the failed container was
+/// removed so "Show logs" can still show the startup/pairing failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedContainerLogs {
+    pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -46,6 +61,10 @@ pub struct HostRecord {
 pub struct HostsFile {
     #[serde(default)]
     pub hosts: Vec<HostRecord>,
+    /// Kept in the same metadata file (never a secret): the failed-start logs of the Docker
+    /// target, bounded at capture time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_container_logs: Option<FailedContainerLogs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,24 +79,22 @@ pub fn path(data_dir: &Path) -> PathBuf {
     data_dir.join(SERVERS_FILE)
 }
 
-pub fn load(data_dir: &Path) -> Result<Vec<HostRecord>, String> {
+fn read_file(data_dir: &Path) -> Result<HostsFile, String> {
     crate::plugins::require_plain_dir(data_dir)
         .map_err(|_| "the app data folder is not a plain directory".to_string())?;
     match crate::plugins::plain_file_present(&path(data_dir)) {
-        Ok(false) => Ok(Vec::new()),
+        Ok(false) => Ok(HostsFile::default()),
         Ok(true) => {
             let raw = std::fs::read(path(data_dir))
                 .map_err(|_| "servers.json is unreadable".to_string())?;
-            let file: HostsFile = serde_json::from_slice(&raw)
-                .map_err(|_| "servers.json is unreadable".to_string())?;
-            Ok(file.hosts)
+            serde_json::from_slice(&raw).map_err(|_| "servers.json is unreadable".to_string())
         }
         Err(_) => Err("servers.json is not a plain file".to_string()),
     }
 }
 
-pub fn save(data_dir: &Path, hosts: &[HostRecord]) -> Result<(), String> {
-    if hosts.len() > MAX_HOSTS {
+fn write_file(data_dir: &Path, file: &HostsFile) -> Result<(), String> {
+    if file.hosts.len() > MAX_HOSTS {
         return Err(format!("at most {MAX_HOSTS} hosts are kept"));
     }
     crate::plugins::ensure_plain_dir(data_dir)
@@ -86,33 +103,114 @@ pub fn save(data_dir: &Path, hosts: &[HostRecord]) -> Result<(), String> {
         .map_err(|_| "the app data folder could not be restricted to its owner".to_string())?;
     crate::plugins::plain_file_present(&path(data_dir))
         .map_err(|_| "servers.json is not a plain file".to_string())?;
-    let file = HostsFile {
-        hosts: hosts.to_vec(),
-    };
     let bytes =
-        serde_json::to_vec(&file).map_err(|_| "servers.json could not be encoded".to_string())?;
+        serde_json::to_vec(file).map_err(|_| "servers.json could not be encoded".to_string())?;
     crate::plugins::write_atomic_private(data_dir, SERVERS_FILE, &bytes, 0o600)
 }
 
+pub fn load(data_dir: &Path) -> Result<Vec<HostRecord>, String> {
+    Ok(read_file(data_dir)?.hosts)
+}
+
+pub fn save(data_dir: &Path, hosts: &[HostRecord]) -> Result<(), String> {
+    let mut file = read_file(data_dir)?;
+    file.hosts = hosts.to_vec();
+    write_file(data_dir, &file)
+}
+
 pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
-    let mut hosts = load(data_dir)?;
-    match hosts.iter_mut().find(|h| h.id == record.id) {
+    let mut file = read_file(data_dir)?;
+    match file.hosts.iter_mut().find(|h| h.id == record.id) {
         Some(existing) => *existing = record.clone(),
         None => {
-            if hosts.len() >= MAX_HOSTS {
+            if file.hosts.len() >= MAX_HOSTS {
                 return Err(format!("at most {MAX_HOSTS} hosts are supported"));
             }
-            hosts.push(record.clone());
+            file.hosts.push(record.clone());
         }
     }
-    save(data_dir, &hosts)?;
+    write_file(data_dir, &file)?;
     Ok(record)
 }
 
 pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
-    let mut hosts = load(data_dir)?;
-    hosts.retain(|h| h.id != id);
-    save(data_dir, &hosts)
+    let mut file = read_file(data_dir)?;
+    file.hosts.retain(|h| h.id != id);
+    write_file(data_dir, &file)
+}
+
+/// Store the bounded logs of a failed container start; `None` clears them (a fresh start).
+pub fn set_failed_logs(data_dir: &Path, logs: Option<FailedContainerLogs>) -> Result<(), String> {
+    let mut file = read_file(data_dir)?;
+    file.failed_container_logs = logs;
+    write_file(data_dir, &file)
+}
+
+/// The captured failed-start logs for the named container/context, when one was stored.
+pub fn failed_logs(
+    data_dir: &Path,
+    container: &str,
+    context: Option<&str>,
+) -> Result<Option<String>, String> {
+    let file = read_file(data_dir)?;
+    Ok(file
+        .failed_container_logs
+        .filter(|logs| logs.container == container && logs.context.as_deref() == context)
+        .map(|logs| logs.text))
+}
+
+/// Save a host record and its device secret as one failure-atomic step: the record goes first
+/// (a failed save never touches the keychain); if the secret write fails, the previous record is
+/// restored (or the new record removed). On success, a replaced host id's old secret is dropped.
+pub fn save_host_and_secret(
+    data_dir: &Path,
+    secrets: &PluginSecrets,
+    record: HostRecord,
+    secret: Option<(&str, &str)>,
+) -> Result<HostRecord, String> {
+    let previous = find(data_dir, &record.id)?;
+    let saved = upsert(data_dir, record)?;
+    if let Some((token, pin)) = secret {
+        if let Err(e) = store_host_secret(secrets, &saved.host_id, token, pin) {
+            let rollback = match previous {
+                Some(old) => upsert(data_dir, old).map(|_| ()),
+                None => remove(data_dir, &saved.id),
+            };
+            if let Err(r) = rollback {
+                log::warn!(target: "server", "rolling back the host record failed: {r}");
+            }
+            return Err(e);
+        }
+        if let Some(old) = previous {
+            if old.host_id != saved.host_id {
+                if let Err(e) = remove_host_secret(secrets, &old.host_id) {
+                    log::warn!(target: "server", "removing the replaced host token failed: {e}");
+                }
+            }
+        }
+    }
+    Ok(saved)
+}
+
+/// Remove a host record and its device secret as one failure-atomic step: the record goes first
+/// (a failed save leaves the secret intact); if the secret removal fails the record is restored,
+/// so neither an orphan secret nor a credential-less record is left behind.
+pub fn remove_host_and_secret(
+    data_dir: &Path,
+    secrets: &PluginSecrets,
+    id: &str,
+) -> Result<(), String> {
+    let Some(host) = find(data_dir, id)? else {
+        return remove(data_dir, id);
+    };
+    remove(data_dir, id)?;
+    if let Err(e) = remove_host_secret(secrets, &host.host_id) {
+        if let Err(r) = upsert(data_dir, host) {
+            log::warn!(target: "server", "restoring the host record failed: {r}");
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn find(data_dir: &Path, id: &str) -> Result<Option<HostRecord>, String> {
@@ -208,6 +306,7 @@ mod tests {
             context: None,
             container: None,
             data_volume: None,
+            vault_volume: None,
         }
     }
 
@@ -280,6 +379,124 @@ mod tests {
         assert_eq!(
             broken.feature_get(HOST_TOKENS_KEY).unwrap().as_deref(),
             Some("{not json")
+        );
+    }
+
+    #[test]
+    fn save_host_and_secret_rolls_back_the_record_when_the_secret_write_fails() {
+        use crate::plugin_secrets::Flaky;
+        let dir = tempfile::tempdir().unwrap();
+        let flaky = Flaky::default();
+        let secrets = PluginSecrets::new(Box::new(flaky.clone()));
+        let old = record("host-1");
+        save_host_and_secret(dir.path(), &secrets, old.clone(), Some(("tok1", "pin1"))).unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        let mut replacement = old.clone();
+        replacement.name = "Renamed".into();
+        let err = save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok2", "pin2")))
+            .unwrap_err();
+        assert!(err.contains("keychain"), "{err}");
+        *flaky.fail.lock() = None;
+        assert_eq!(load(dir.path()).unwrap(), vec![old.clone()]);
+        assert_eq!(host_secret(&secrets, "h1").unwrap().token, "tok1");
+
+        // a brand new host's record is removed again when its secret cannot be written
+        let fresh_dir = tempfile::tempdir().unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        let err = save_host_and_secret(
+            fresh_dir.path(),
+            &secrets,
+            record("host-2"),
+            Some(("tok", "pin")),
+        )
+        .unwrap_err();
+        assert!(err.contains("keychain"), "{err}");
+        *flaky.fail.lock() = None;
+        assert!(load(fresh_dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pair_upsert_failure_leaves_no_orphan_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        for i in 0..MAX_HOSTS {
+            let mut r = record(&format!("host-{i}"));
+            r.host_id = format!("h{i}");
+            upsert(dir.path(), r).unwrap();
+        }
+        let mut extra = record("host-extra");
+        extra.host_id = "h-extra".into();
+        let err =
+            save_host_and_secret(dir.path(), &secrets, extra, Some(("tok", "pin"))).unwrap_err();
+        assert!(err.contains("at most 10 hosts"), "{err}");
+        assert!(secrets.feature_get(HOST_TOKENS_KEY).unwrap().is_none());
+    }
+
+    #[test]
+    fn remove_host_and_secret_restores_the_record_when_the_secret_delete_fails() {
+        use crate::plugin_secrets::Flaky;
+        let dir = tempfile::tempdir().unwrap();
+        let flaky = Flaky::default();
+        let secrets = PluginSecrets::new(Box::new(flaky.clone()));
+        let rec = record("host-1");
+        save_host_and_secret(dir.path(), &secrets, rec.clone(), Some(("tok", "pin"))).unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        assert!(remove_host_and_secret(dir.path(), &secrets, "host-1").is_err());
+        *flaky.fail.lock() = None;
+        assert_eq!(load(dir.path()).unwrap(), vec![rec]);
+        assert_eq!(host_secret(&secrets, "h1").unwrap().token, "tok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_host_and_secret_keeps_the_secret_when_the_record_save_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        let rec = record("host-1");
+        save_host_and_secret(dir.path(), &secrets, rec, Some(("tok", "pin"))).unwrap();
+        // a read-only folder makes the atomic rewrite fail while the existing file still loads
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = remove_host_and_secret(dir.path(), &secrets, "host-1");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if result.is_ok() {
+            // running as root bypasses directory permissions
+            return;
+        }
+        assert_eq!(load(dir.path()).unwrap().len(), 1);
+        assert_eq!(host_secret(&secrets, "h1").unwrap().token, "tok");
+    }
+
+    #[test]
+    fn failed_container_logs_round_trip_in_the_host_file_and_survive_host_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = FailedContainerLogs {
+            container: "writer-server".into(),
+            context: Some("ssh://builder".into()),
+            text: "boom".into(),
+        };
+        set_failed_logs(dir.path(), Some(logs.clone())).unwrap();
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", Some("ssh://builder")).unwrap(),
+            Some("boom".into())
+        );
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", None).unwrap(),
+            None
+        );
+        assert_eq!(
+            failed_logs(dir.path(), "other", Some("ssh://builder")).unwrap(),
+            None
+        );
+        upsert(dir.path(), record("host-1")).unwrap();
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", Some("ssh://builder")).unwrap(),
+            Some("boom".into())
+        );
+        set_failed_logs(dir.path(), None).unwrap();
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", Some("ssh://builder")).unwrap(),
+            None
         );
     }
 }

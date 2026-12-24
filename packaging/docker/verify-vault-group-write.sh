@@ -19,7 +19,10 @@ tmp=$(mktemp -d)
 container=""
 cleanup() {
   if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
-  rm -rf "$tmp"
+  if [ -d "$tmp" ]; then
+    docker run --rm --entrypoint sh -v "$tmp:/cleanup" "$image" -c 'rm -rf /cleanup/*' >/dev/null 2>&1 || true
+  fi
+  rm -rf "$tmp" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -53,7 +56,7 @@ until docker exec --user writer-host:writer-agent "$container" \
 done
 
 # Every file and folder in the vault must be group-writable (and folders group-traversable).
-bad=$(docker exec "$container" sh -c 'find /data/vault -type f ! -perm -g+w; find /data/vault -type d ! -perm -g+rwx')
+bad=$(docker exec --user writer-host:writer-agent "$container" sh -c 'find /data/vault -type f ! -perm -g+w; find /data/vault -type d ! -perm -g+rwx')
 if [ -n "$bad" ]; then
   echo "FAIL: vault entries not group-writable after entrypoint:" >&2
   echo "$bad" >&2

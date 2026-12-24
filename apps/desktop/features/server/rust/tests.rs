@@ -13,12 +13,14 @@ fn manifest() -> Manifest {
     serde_json::from_str(include_str!("../feature.json")).unwrap()
 }
 
-fn app() -> tauri::App<MockRuntime> {
+fn app_with_secrets(
+    backend: Box<dyn crate::plugin_secrets::SecretBackend>,
+) -> tauri::App<MockRuntime> {
     let dir = tempfile::tempdir().unwrap();
     let settings = crate::features::tests::settings_with(dir.path(), &[]);
     let mut app = mock_builder()
         .setup(move |app| {
-            app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
+            app.manage(PluginSecrets::new(backend));
             install_features(app.handle(), vec![&Server], &settings);
             Ok(())
         })
@@ -28,6 +30,16 @@ fn app() -> tauri::App<MockRuntime> {
     app.run_iteration(|_, _| {});
     with_main_window(&app);
     app
+}
+
+fn app() -> tauri::App<MockRuntime> {
+    app_with_secrets(Box::new(MemoryBackend::default()))
+}
+
+static APP_DATA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn app_lock() -> std::sync::MutexGuard<'static, ()> {
+    APP_DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn call(
@@ -64,6 +76,7 @@ fn manifest_matches_the_commands_and_contract() {
 
 #[test]
 fn hosts_list_and_remove_work_through_the_real_acl() {
+    let _g = app_lock();
     let app = app();
     let listed = call(&app, "server_hosts_list", json!({})).unwrap();
     assert_eq!(listed, json!([]));
@@ -169,11 +182,18 @@ impl DockerOverrideGuard {
         super::commands::set_docker_program_for_tests(Some(script.to_path_buf()));
         Self { _lock: lock }
     }
+
+    fn with_timeout_cap(script: &Path, cap: std::time::Duration) -> Self {
+        let guard = Self::new(script);
+        super::commands::set_docker_timeout_cap_for_tests(Some(cap));
+        guard
+    }
 }
 
 impl Drop for DockerOverrideGuard {
     fn drop(&mut self) {
         super::commands::set_docker_program_for_tests(None);
+        super::commands::set_docker_timeout_cap_for_tests(None);
     }
 }
 
@@ -195,6 +215,7 @@ fn record_with(id: &str, container: Option<&str>, data_volume: Option<&str>) -> 
         context: None,
         container: container.map(str::to_string),
         data_volume: data_volume.map(str::to_string),
+        vault_volume: None,
     }
 }
 
@@ -348,6 +369,7 @@ fn pair_output_and_login_parsing_reject_stray_text() {
 
 #[test]
 fn server_commands_reject_invalid_host_and_docker_arguments() {
+    let _g = app_lock();
     let app = app();
     let invalid_host = |host: serde_json::Value| {
         call(
@@ -454,6 +476,7 @@ exit 0
     .unwrap();
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
     let app = app();
     let err = call(
         &app,
@@ -646,4 +669,280 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
     assert!(err.contains("did not answer in time"), "{err}");
     let _ = tx.send(());
     join.join().unwrap();
+}
+
+#[test]
+fn vault_target_keeps_a_bind_path_and_names_a_volume_for_a_blank_path() {
+    assert_eq!(
+        commands::vault_target(None, None).unwrap(),
+        ("writer-vault".into(), Some("writer-vault".into()))
+    );
+    assert_eq!(
+        commands::vault_target(Some("  ".into()), Some("my-vault".into())).unwrap(),
+        ("my-vault".into(), Some("my-vault".into()))
+    );
+    assert_eq!(
+        commands::vault_target(Some("/srv/vault".into()), Some("ignored".into())).unwrap(),
+        ("/srv/vault".into(), None)
+    );
+    assert!(commands::vault_target(Some("relative".into()), None).is_err());
+    assert!(commands::vault_target(None, Some("-bad".into())).is_err());
+}
+
+#[test]
+fn remove_with_delete_volumes_removes_both_named_volumes_but_no_bind_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let (data, secrets) = temp_hosts();
+    let mut rec = record_with("host-1", Some("writer-server"), Some("writer-data"));
+    rec.vault_volume = Some("writer-vault".into());
+    store::store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
+    store::upsert(data.path(), rec).unwrap();
+    commands::remove_host_in(data.path(), &secrets, "host-1", true).unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("volume rm writer-data"), "{logged}");
+    assert!(logged.contains("volume rm writer-vault"), "{logged}");
+    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    assert!(store::load(data.path()).unwrap().is_empty());
+
+    // a bind-mounted vault has no named vault volume to remove
+    let log2 = dir.path().join("docker2.log");
+    let docker2 = dir.path().join("fake-docker-2");
+    std::fs::write(
+        &docker2,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log2.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (data2, secrets2) = temp_hosts();
+    let rec2 = record_with("host-2", Some("writer-server"), Some("writer-data"));
+    store::store_host_secret(&secrets2, &rec2.host_id, "tok", "pin").unwrap();
+    store::upsert(data2.path(), rec2).unwrap();
+    // call with the second fake docker via the same static override
+    super::commands::set_docker_program_for_tests(Some(docker2.clone()));
+    commands::remove_host_in(data2.path(), &secrets2, "host-2", true).unwrap();
+    let logged2 = std::fs::read_to_string(&log2).unwrap();
+    assert!(logged2.contains("volume rm writer-data"), "{logged2}");
+    assert!(!logged2.contains("writer-vault"), "{logged2}");
+}
+
+#[test]
+fn failed_pair_captures_bounded_logs_before_cleanup_and_show_logs_reads_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let removed = dir.path().join("removed.marker");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "run" ]; then exit 0; fi
+if [ "$1" = "inspect" ]; then echo true; exit 0; fi
+case "$*" in
+  *"serve health"*) exit 0;;
+  *"serve pair"*) exit 1;;
+  *"logs --tail"*)
+    if [ -e '{removed}' ]; then echo "Error: No such container" >&2; exit 1; fi
+    echo "startup log sentinel"; exit 0;;
+esac
+if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            removed = removed.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let err = call(
+        &app,
+        "server_start_and_pair",
+        json!({
+            "input": {
+                "name": "Studio",
+                "context": null,
+                "vaultPath": null,
+                "vaultVolume": "writer-vault",
+                "dataVolume": null,
+                "port": 18443,
+                "bind": "127.0.0.1",
+                "address": "127.0.0.1:9",
+                "image": "test:1"
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("pairing the server failed"), "{err}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("logs --tail 200 writer-server"), "{logged}");
+    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    assert!(
+        removed.exists(),
+        "container removed after logs were captured"
+    );
+    // after removal docker logs fails; Show logs still shows the captured startup failure
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    assert_eq!(shown, json!("startup log sentinel\n"));
+    if let Ok(data) = app.path().app_data_dir() {
+        let _ = store::set_failed_logs(&data, None);
+    }
+}
+
+#[test]
+fn a_docker_timeout_during_the_health_wait_still_removes_the_container() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "run" ]; then exit 0; fi
+if [ "$1" = "inspect" ]; then echo true; exit 0; fi
+case "$*" in
+  *"serve health"*) sleep 5; exit 0;;
+esac
+if [ "$1" = "logs" ]; then echo "captured"; exit 0; fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard =
+        DockerOverrideGuard::with_timeout_cap(&docker, std::time::Duration::from_millis(150));
+    let _app_guard = app_lock();
+    let app = app();
+    let err = call(
+        &app,
+        "server_start_and_pair",
+        json!({
+            "input": {
+                "name": "Studio",
+                "context": null,
+                "vaultPath": null,
+                "vaultVolume": "writer-vault",
+                "dataVolume": "writer-data",
+                "port": 18444,
+                "bind": "127.0.0.1",
+                "address": "127.0.0.1:9",
+                "image": "test:1"
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("did not answer in time"), "{err}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    if let Ok(data) = app.path().app_data_dir() {
+        let _ = store::set_failed_logs(&data, None);
+    }
+}
+
+#[test]
+fn server_host_add_replacing_a_host_rolls_back_metadata_when_the_keychain_fails() {
+    let _app_guard = app_lock();
+    let flaky = crate::plugin_secrets::Flaky::default();
+    let app = app_with_secrets(Box::new(flaky.clone()));
+    let host = json!({
+        "id": "host-rollback",
+        "name": "Studio",
+        "address": "127.0.0.1:8443",
+        "hostId": "h-rollback",
+        "deviceId": "d1"
+    });
+    call(
+        &app,
+        "server_host_add",
+        json!({"host": host, "token": "tok1", "pin": "pin1"}),
+    )
+    .unwrap();
+    *flaky.fail.lock() = Some("keychain locked".into());
+    let renamed = json!({
+        "id": "host-rollback",
+        "name": "Renamed",
+        "address": "127.0.0.1:8443",
+        "hostId": "h-rollback",
+        "deviceId": "d1"
+    });
+    let err = call(
+        &app,
+        "server_host_add",
+        json!({"host": renamed, "token": "tok2", "pin": "pin2"}),
+    );
+    assert!(err.is_err(), "the failed keychain write is reported");
+    *flaky.fail.lock() = None;
+    let listed = call(&app, "server_hosts_list", json!({})).unwrap();
+    assert_eq!(
+        listed[0]["name"], "Studio",
+        "replacement metadata rolled back"
+    );
+    let secrets = app.state::<PluginSecrets>();
+    assert_eq!(
+        store::host_secret(&secrets, "h-rollback").unwrap().token,
+        "tok1"
+    );
+    call(&app, "server_host_remove", json!({"id": "host-rollback"})).unwrap();
+}
+
+#[test]
+fn removing_a_host_rolls_back_the_record_when_the_keychain_delete_fails() {
+    let _app_guard = app_lock();
+    let flaky = crate::plugin_secrets::Flaky::default();
+    let app = app_with_secrets(Box::new(flaky.clone()));
+    let host = json!({
+        "id": "host-remove",
+        "name": "Studio",
+        "address": "127.0.0.1:8443",
+        "hostId": "h-remove",
+        "deviceId": "d1"
+    });
+    call(
+        &app,
+        "server_host_add",
+        json!({"host": host, "token": "tok1", "pin": "pin1"}),
+    )
+    .unwrap();
+    *flaky.fail.lock() = Some("keychain locked".into());
+    let err = call(&app, "server_host_remove", json!({"id": "host-remove"}));
+    assert!(err.is_err());
+    *flaky.fail.lock() = None;
+    let listed = call(&app, "server_hosts_list", json!({})).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1, "record restored");
+    let secrets = app.state::<PluginSecrets>();
+    assert_eq!(
+        store::host_secret(&secrets, "h-remove").unwrap().token,
+        "tok1"
+    );
+    call(&app, "server_host_remove", json!({"id": "host-remove"})).unwrap();
 }

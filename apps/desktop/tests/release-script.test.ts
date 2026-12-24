@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
 // scripts/release.mjs is the release workflow's logic (ADR 2026-11-23): the tag/version check,
@@ -426,5 +427,44 @@ describe("CI: which pull requests build the Linux bundles", () => {
 
   test("a moved file is seen at its old path", () => {
     expect(ci).toContain("git diff --no-renames --name-only");
+  });
+});
+
+describe("server image container verification", () => {
+  const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
+
+  test("release.yml runs the container verification script before pushing the image", () => {
+    const workflow = read(".github/workflows/release.yml");
+    const verify = workflow.indexOf("packaging/docker/verify-container.sh");
+    const push = workflow.indexOf("docker push");
+    expect(verify).toBeGreaterThan(-1);
+    expect(push).toBeGreaterThan(verify);
+  });
+
+  test("every docker exec names a non-root --user", () => {
+    const files = [
+      ".github/workflows/release.yml",
+      "packaging/docker/verify-container.sh",
+      "packaging/docker/verify-vault-group-write.sh",
+    ];
+    for (const file of files) {
+      const lines: string[] = read(file).split("\n");
+      const offenders = lines
+        .filter((line: string) => !line.trimStart().startsWith("#"))
+        .filter((line: string) => /docker exec\b/.test(line) && !/--user\b/.test(line));
+      expect(offenders, file).toEqual([]);
+    }
+  });
+
+  test("the raw docker exec scan catches a bare exec", () => {
+    const bare = "docker exec writer-server true";
+    expect(/docker exec\b/.test(bare) && !/--user\b/.test(bare)).toBe(true);
+  });
+
+  test("the container script self-check passes (and fails on broken fixtures)", () => {
+    const script = join(ROOT, "packaging/docker/verify-container.sh");
+    expect(execFileSync("sh", [script, "--self-check"], { encoding: "utf8" })).toContain(
+      "verify-container self-check",
+    );
   });
 });

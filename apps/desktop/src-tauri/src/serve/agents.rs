@@ -35,6 +35,11 @@ pub const INSTALL_CALL_TIMEOUT: Duration = Duration::from_secs(700);
 pub const BACKEND_CLAUDE: &str = "claude";
 pub const BACKEND_OPENCODE: &str = "opencode";
 
+/// The host secret-store account recording the digest of the last OpenCode auth export that
+/// `opencode auth import` accepted (never the export itself): `credentials.status` and
+/// `host.info` report OpenCode configured only while the stored export matches it.
+pub const CREDENTIAL_OPENCODE_IMPORTED_KEY: &str = "features.credentials.opencode.imported";
+
 /// The OpenCode program descriptor: the binary and the installer's own folder (relative home).
 pub const OPENCODE: Program = Program {
     name: "opencode",
@@ -91,6 +96,28 @@ fn program_for(backend: &str) -> Option<&'static Program> {
         BACKEND_OPENCODE => Some(&OPENCODE),
         _ => None,
     }
+}
+
+/// Is a matching OpenCode login stored and imported? A stored-but-not-imported export is not
+/// configured. A read failure of the secret store is an explicit error.
+pub fn opencode_configured(secrets: &PluginSecrets) -> Result<bool, String> {
+    let Some(export) = secrets
+        .feature_get(CREDENTIAL_OPENCODE_KEY)
+        .map_err(|_| "the stored OpenCode login could not be read".to_string())?
+    else {
+        return Ok(false);
+    };
+    if export.is_empty() {
+        return Ok(false);
+    }
+    let imported = secrets
+        .feature_get(CREDENTIAL_OPENCODE_IMPORTED_KEY)
+        .map_err(|_| "the OpenCode login import state could not be read".to_string())?;
+    Ok(imported.as_deref() == Some(export_digest(&export).as_str()))
+}
+
+fn export_digest(export: &str) -> String {
+    crate::control::sha256_hex(export.as_bytes())
 }
 
 /// Validate a forwarded credential value for its kind before storing or forwarding it: a Claude
@@ -191,9 +218,7 @@ pub fn statuses(identity: &SpawnIdentity, secrets: Option<&PluginSecrets>) -> Ve
                     "Not supported yet".to_string()
                 }
             });
-        let ok = secrets
-            .and_then(|s| s.feature_get(CREDENTIAL_OPENCODE_KEY).ok().flatten())
-            .is_some_and(|v| !v.is_empty());
+        let ok = secrets.is_some_and(|s| opencode_configured(s).unwrap_or(false));
         out.push(HostAgentStatus {
             backend: BACKEND_OPENCODE.to_string(),
             installed: info.found,
@@ -352,11 +377,27 @@ pub fn install_or_update(
         .and_then(|i| i.version)
         .or_else(|| find_program(identity, backend).map(|_| "unknown".to_string()))
         .ok_or_else(|| "the program was not found after install".to_string())?;
-    // an OpenCode install/update re-imports the stored auth export when one is stored
+    // an OpenCode install/update re-imports the stored auth export when one is stored; a failed
+    // import is reported (the installer is not reported installed+logged-in)
     if backend == BACKEND_OPENCODE {
         if let Some(secrets) = secrets {
-            if let Ok(Some(export)) = secrets.feature_get(CREDENTIAL_OPENCODE_KEY) {
-                let _ = import_opencode_auth(identity, &export);
+            match secrets.feature_get(CREDENTIAL_OPENCODE_KEY) {
+                Ok(Some(export)) if !export.is_empty() => {
+                    match import_opencode_auth(identity, secrets, &export) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(
+                                "the OpenCode login could not be imported: OpenCode was not found"
+                                    .into(),
+                            )
+                        }
+                        Err(e) => {
+                            return Err(format!("the OpenCode login could not be imported ({e})"))
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return Err("the stored OpenCode login could not be read".into()),
             }
         }
     }
@@ -364,9 +405,14 @@ pub fn install_or_update(
 }
 
 /// Import an OpenCode auth export (`opencode auth import`) reading the JSON on **stdin** (never
-/// argv, a vault file or a log). Returns `Ok(true)` when imported, `Ok(false)` when OpenCode is
-/// not installed yet (the export stays stored for a later install/update).
-pub fn import_opencode_auth(identity: &SpawnIdentity, export: &str) -> Result<bool, String> {
+/// argv, a vault file or a log) and record the imported export's digest on success, clearing it
+/// on a failed import. Returns `Ok(true)` when imported, `Ok(false)` when OpenCode is not
+/// installed yet (the export stays stored for a later install/update).
+pub fn import_opencode_auth(
+    identity: &SpawnIdentity,
+    secrets: &PluginSecrets,
+    export: &str,
+) -> Result<bool, String> {
     let Some(program) = find_program(identity, BACKEND_OPENCODE) else {
         return Ok(false);
     };
@@ -387,13 +433,31 @@ pub fn import_opencode_auth(identity: &SpawnIdentity, export: &str) -> Result<bo
     let opts = crate::process_run::RunOptions::new(AUTH_IMPORT_TIMEOUT)
         .max_out(16 * 1024)
         .stdin(export);
-    let out = crate::process_run::run_to_end(&spawner, cmd, &opts, crate::process_run::Keep::Ends)
-        .map_err(|_| "opencode auth import could not run".to_string())?;
+    let out = match crate::process_run::run_to_end(
+        &spawner,
+        cmd,
+        &opts,
+        crate::process_run::Keep::Ends,
+    ) {
+        Ok(out) => out,
+        Err(_) => {
+            clear_opencode_imported(secrets);
+            return Err("opencode auth import could not run".into());
+        }
+    };
     if !out.output.ok() {
         log::warn!(target: "serve", "opencode auth import failed");
+        clear_opencode_imported(secrets);
         return Err("opencode auth import failed".into());
     }
+    secrets
+        .feature_set(CREDENTIAL_OPENCODE_IMPORTED_KEY, &export_digest(export))
+        .map_err(|_| "the OpenCode login import state could not be stored".to_string())?;
     Ok(true)
+}
+
+fn clear_opencode_imported(secrets: &PluginSecrets) {
+    let _ = secrets.feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY);
 }
 
 /// OpenCode version refusal text for the control `agents.install` reply and status.
@@ -461,7 +525,10 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let export = "{\"providers\":{\"x\":{\"token\":\"sentinel-not-logged\"}}}";
-        assert!(import_opencode_auth(&id, export).unwrap());
+        let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
+            crate::plugin_secrets::MemoryBackend::default(),
+        ));
+        assert!(import_opencode_auth(&id, &store, export).unwrap());
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("args=auth import uid=1000"), "{text}");
         assert!(text.contains(export), "stdin carries the export");
