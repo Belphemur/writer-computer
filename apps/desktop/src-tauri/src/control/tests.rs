@@ -1489,16 +1489,12 @@ fn control_descriptors_cover_their_handlers_internal_bounds() {
 /// 30 s bound and its 40 s descriptor) finishes with a normal reply, never a mid-work timeout.
 #[test]
 fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
-    use crate::spawn_identity::SpawnIdentity;
     use std::os::unix::fs::PermissionsExt;
-    if !crate::spawn_identity::tests_support::skip_unless_host_ids(
-        "credentials_put_waits_for_a_slow_auth_import_within_its_deadline",
-    ) {
-        return;
-    }
+
     rt().block_on(async {
         let setup = setup().await;
-        let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
+        let identity =
+            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let opencode = identity.bin_dir.join("opencode");
@@ -2647,14 +2643,10 @@ fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
 #[test]
 fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
     use std::os::unix::fs::PermissionsExt;
-    if !crate::spawn_identity::tests_support::skip_unless_host_ids(
-        "host_info_reports_installed_agent_versions_from_fixture_binaries",
-    ) {
-        return;
-    }
+
     rt().block_on(async {
         let setup = setup().await;
-        let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&setup.data_dir);
+        let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let claude = identity.bin_dir.join("claude");
@@ -2787,16 +2779,12 @@ fn credentials_put_validates_values_before_storing() {
 /// `agents.update`, and `credentials.status` stays unconfigured until an import succeeds.
 #[test]
 fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
-    use crate::spawn_identity::SpawnIdentity;
     use std::os::unix::fs::PermissionsExt;
-    if !crate::spawn_identity::tests_support::skip_unless_host_ids(
-        "opencode_import_failures_are_errors_and_status_stays_unconfigured",
-    ) {
-        return;
-    }
+
     rt().block_on(async {
         let setup = setup().await;
-        let identity = SpawnIdentity::for_host_data_dir(&setup.data_dir);
+        let identity =
+            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let flag = setup.data_dir.join("import-fails");

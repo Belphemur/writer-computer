@@ -293,6 +293,36 @@ pub(crate) mod tests_support {
     pub(crate) const CAP_SETGID_BIT: u64 = 1 << 6;
     pub(crate) const CAP_SETUID_BIT: u64 = 1 << 7;
 
+    /// Tests whose subject IS the uid/gid-1000 transition (they assert `uid=1000 gid=1000` or
+    /// cleared capability sets). The guard may skip only these, and the scan test below keeps
+    /// this list equal to every `skip_unless_host_ids` call in the source.
+    pub(crate) const TRANSITION_TESTS: &[&str] = &[
+        "apply_sets_the_uid_gid_and_clears_every_capability_set",
+        "host_spawn_seams_run_as_writer_agent_with_cleared_capabilities",
+        "claude_install_finds_the_host_program_and_runs_as_the_agent_uid",
+    ];
+
+    /// A host identity that runs the test child as the current uid/gid (only the capability
+    /// clearing still applies). Tests whose subject is not the uid transition use this so they
+    /// run on any uid (a uid-1001 CI runner included).
+    pub(crate) fn identity_for_current_user(data_dir: &Path) -> SpawnIdentity {
+        let mut identity = SpawnIdentity::for_host_data_dir(data_dir);
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid/getegid are always-safe libc calls.
+            identity.uid = unsafe { libc::geteuid() };
+            identity.gid = unsafe { libc::getegid() };
+        }
+        identity
+    }
+
+    /// Write a line straight to stderr, bypassing libtest's per-test capture so it shows in a
+    /// normal `cargo test` run.
+    fn visible_stderr(line: &str) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
     /// Can this process make the uid/gid-1000 transition (or is it already at the target ids)?
     /// Root can; uid/gid 1000 skips the transition and only clears capabilities; the image's
     /// writer-host (uid 1001, gid 1000) can only with CAP_SETUID+CAP_SETGID in its effective set.
@@ -335,9 +365,15 @@ pub(crate) mod tests_support {
         }
     }
 
-    /// Guard for every test that spawns an identity-applying child: returns `true` when the test
-    /// may run, else prints a visible SKIP line (never a silent pass).
+    /// Guard reserved for the uid/gid-1000 transition tests (listed in [`TRANSITION_TESTS`]):
+    /// returns `true` when the test may run, else prints a visible SKIP line (straight to stderr,
+    /// so a normal `cargo test` run shows it, never a silent pass).
     pub(crate) fn skip_unless_host_ids(test: &str) -> bool {
+        assert!(
+            TRANSITION_TESTS.contains(&test),
+            "{test} is guarded by skip_unless_host_ids but not in TRANSITION_TESTS; only tests \
+             asserting the uid=1000/caps transition may skip, others use identity_for_current_user"
+        );
         if host_ids_reachable() {
             return true;
         }
@@ -345,14 +381,16 @@ pub(crate) mod tests_support {
         {
             let euid = unsafe { libc::geteuid() };
             let egid = unsafe { libc::getegid() };
-            eprintln!(
+            visible_stderr(&format!(
                 "SKIP {test}: needs root, uid/gid 1000, or writer-host uid 1001 gid 1000 \
                  with CAP_SETUID+CAP_SETGID to transition (running as uid {euid} gid {egid})"
-            );
+            ));
         }
         #[cfg(not(target_os = "linux"))]
         {
-            eprintln!("SKIP {test}: the host spawn identity is Linux-only");
+            visible_stderr(&format!(
+                "SKIP {test}: the host spawn identity is Linux-only"
+            ));
         }
         false
     }
@@ -414,6 +452,68 @@ pub(crate) mod tests_support {
             1000,
             CAP_SETUID_BIT | CAP_SETGID_BIT
         ));
+        // a standard GitHub runner is 1001:1001 with no caps: still unreachable
+        assert!(!host_ids_reachable_for(1001, 1001, 0));
+    }
+
+    fn guarded_names(source: &str) -> Vec<String> {
+        let needle = concat!("skip_unless_host_ids", "(");
+        let mut names = Vec::new();
+        let mut rest = source;
+        while let Some(pos) = rest.find(needle) {
+            rest = &rest[pos + needle.len()..];
+            let trimmed = rest.trim_start();
+            let Some(after_quote) = trimmed.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end) = after_quote.find('"') else {
+                continue;
+            };
+            names.push(after_quote[..end].to_string());
+        }
+        names
+    }
+
+    /// The guarded-test allowlist must equal every guarded test name passed to the guard in the
+    /// source, so a newly guarded (silently skipping) test fails CI until it is either listed as
+    /// a real transition test or switched to `identity_for_current_user`. The message is printed
+    /// straight to stderr so a normal `cargo test` run shows which tests skip, and why.
+    #[test]
+    fn host_identity_guarded_tests_match_the_transition_allowlist() {
+        let sources = [
+            ("spawn_identity.rs", include_str!("spawn_identity.rs")),
+            ("serve/tests.rs", include_str!("serve/tests.rs")),
+            ("serve/agents.rs", include_str!("serve/agents.rs")),
+            ("control/tests.rs", include_str!("control/tests.rs")),
+        ];
+        let mut found: Vec<String> = Vec::new();
+        for (_, source) in sources {
+            found.extend(guarded_names(source));
+        }
+        found.sort();
+        found.dedup();
+        let mut allowed: Vec<String> = TRANSITION_TESTS.iter().map(|s| s.to_string()).collect();
+        allowed.sort();
+        assert_eq!(
+            found, allowed,
+            "every skip_unless_host_ids call must be a listed transition test"
+        );
+        #[cfg(target_os = "linux")]
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        #[cfg(not(target_os = "linux"))]
+        let (euid, egid) = (0, 0);
+        if host_ids_reachable() {
+            visible_stderr(&format!(
+                "host-identity transition tests: running {} (process uid {euid} gid {egid})",
+                allowed.join(", ")
+            ));
+        } else {
+            visible_stderr(&format!(
+                "SKIP host-identity transition tests (needs root, uid/gid 1000, or writer-host \
+                 1001:1000 with CAP_SETUID+CAP_SETGID; running uid {euid} gid {egid}): {}",
+                allowed.join(", ")
+            ));
+        }
     }
 }
 

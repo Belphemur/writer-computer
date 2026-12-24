@@ -713,15 +713,10 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     use crate::control::protocol::SecretWire;
     use crate::ipc::registry::{Call, Origin, Rpc};
     use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
+        host_identity_dirs, host_test_tempdir, identity_for_current_user,
     };
     use std::os::unix::fs::PermissionsExt;
 
-    if !skip_unless_host_ids(
-        "host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe",
-    ) {
-        return;
-    }
     let tmp = host_test_tempdir();
     let data = tmp.path().join("writer");
     std::fs::create_dir_all(&data).unwrap();
@@ -732,7 +727,7 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
         crate::serve::secrets::FileBackend::new(data.join(crate::serve::secrets::SECRETS_FILE)),
     ));
     let host = ServeHost::with_secrets(data.clone(), root.clone(), settings, store).unwrap();
-    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
+    let identity = identity_for_current_user(&data);
     host_identity_dirs(&identity).unwrap();
     let sentinel = "sk-ant-sentinel-claude-oauth-p5-Zq93";
     let fake = identity.bin_dir.join("claude");
@@ -804,18 +799,14 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
 #[test]
 fn host_backend_ops_discover_with_the_host_identity_and_pass_injected_credentials() {
     use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
+        host_identity_dirs, host_test_tempdir, identity_for_current_user,
     };
     use std::os::unix::fs::PermissionsExt;
-    if !skip_unless_host_ids(
-        "host_backend_ops_discover_with_the_host_identity_and_pass_injected_credentials",
-    ) {
-        return;
-    }
+
     let tmp = host_test_tempdir();
     let data = tmp.path().join("writer");
     std::fs::create_dir_all(&data).unwrap();
-    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
+    let identity = identity_for_current_user(&data);
     host_identity_dirs(&identity).unwrap();
     let sentinel = "sentinel-p5-h2-oauth";
     let token_log = tmp.path().join("token.log");
