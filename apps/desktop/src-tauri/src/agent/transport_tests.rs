@@ -2936,6 +2936,10 @@ fn a_message_sent_during_the_hook_waits_behind_the_one_that_announced() {
     fa.events(vec![finished_event(TurnFinishReason::Completed)]);
     wait_for("then B", || sent(&fa) == ["A", "B"]);
     fa.events(vec![finished_event(TurnFinishReason::Completed)]);
-    wait_for("the finish", || seen.lock().len() >= 2);
-    assert_eq!(*seen.lock(), vec![("started", 1), ("finished", 1)]);
+    // B's turn was never announced (it joined the queue); its end still names its number
+    wait_for("both finishes", || seen.lock().len() >= 3);
+    assert_eq!(
+        *seen.lock(),
+        vec![("started", 1), ("finished", 1), ("finished", 2)]
+    );
 }

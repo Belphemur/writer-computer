@@ -1688,6 +1688,86 @@ describe("the not-sent mark follows what the backend says", () => {
     expect(marks(saves)).toEqual([["in flight", false]]);
   });
 
+  it("a send answered after the chat was reopened clears the card's mark and its error", async () => {
+    const { send, sent, read } = await reopened();
+    await read();
+    expect(chat().error?.message).toBe("Not sent");
+    send.answer(handOff());
+    await sent;
+    expect(chat().turns[0]!.user?.unsent).toBeFalsy();
+    expect(chat().turns[0]!.status).toBe("completed");
+    expect(chat().error).toBeNull();
+    expect(chat().state).toBe("idle");
+  });
+
+  it("a steer answered after the chat was reopened clears its card's mark", async () => {
+    const load = deferredLoad();
+    let take!: () => void;
+    const steer = vi.fn(() => new Promise<HandOff>((r) => (take = () => r(handOff()))));
+    const { send, sent, saves } = await inFlight({ steer }, { load: load.load });
+    send.answer(handOff());
+    await sent;
+    const id = get().activeChatId!;
+    useAgentStore.setState((s) => ({
+      chats: { ...s.chats, [id]: { ...s.chats[id]!, state: "running" } },
+    }));
+    const steered = get().sendMessage("and this", { steer: true });
+    await vi.waitFor(() => expect(steer).toHaveBeenCalled());
+    get().closeChat(id);
+    await vi.waitFor(() =>
+      expect(marks(saves)).toEqual([
+        ["in flight", false],
+        ["and this", true],
+      ]),
+    );
+    const markdown = saves.at(-1)!.markdown;
+    const opening = get().openSavedChat(id);
+    load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown });
+    await opening;
+    const card = () => chat().turns[0]!.blocks.find((b) => b.kind === "steer");
+    expect(card()).toMatchObject({ undelivered: true });
+    take();
+    await steered;
+    expect(card()).not.toHaveProperty("undelivered");
+  });
+
+  it("a chat reopened before its close-time save landed keeps the message", async () => {
+    // the disk: a read gets the last save that landed, and a save can be held
+    let disk = serializeChatNote(NOTE_DOC());
+    let holding = false;
+    const held: (() => void)[] = [];
+    const { client } = fakeHistory({
+      load: async () => ({ summary: SUMMARY, markdown: disk }),
+      save: async (a) => {
+        if (holding) await new Promise<void>((done) => held.push(done));
+        disk = a.markdown;
+        return SUMMARY;
+      },
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests({
+      ...createMockAgentClient({ goldens: g }),
+      start: async () => ({ chatId: SUMMARY.chatId, sessionId: "s" }),
+      send: async () => handOff(),
+      close: async () => handOff(),
+    });
+    get().openPane();
+    await get().openSavedChat(SUMMARY.chatId);
+    holding = true;
+    await get().sendMessage("written just before closing");
+    get().closeChat(SUMMARY.chatId);
+    await vi.waitFor(() => expect(held).not.toHaveLength(0));
+    const opening = get().openSavedChat(SUMMARY.chatId);
+    await settle(10);
+    holding = false;
+    held.forEach((done) => done());
+    await opening;
+    expect(chat().turns.at(-1)!.user?.text).toBe("written just before closing");
+    await flushAgentChats();
+    await settle(10);
+    expect(parseChatNote(disk).messages.at(-1)!.text).toBe("written just before closing");
+  });
+
   it("closing the reopened tab while it loads keeps what the answer still has to say", async () => {
     const { send, sent, saves, id } = await reopened();
     get().closeChat(id);

@@ -14,9 +14,13 @@ const fields = (v: DateValue) => [
 ];
 
 describe("plugin DateValue", () => {
+  /** A stored date as a query sends it (the Rust side asserts the form). */
+  const sent = (stored: string) =>
+    toValue({ type: "date", ...vectors.wire[stored as keyof typeof vectors.wire] }) as DateValue;
+
   it.each(vectors.vectors)("$a equals $b: $equal", ({ a, b, equal }) => {
-    expect(date(a).equals(date(b))).toBe(equal);
-    expect(date(b).equals(date(a))).toBe(equal);
+    expect(sent(a).equals(sent(b))).toBe(equal);
+    expect(sent(b).equals(sent(a))).toBe(equal);
   });
 
   // a repeated hour: one wall clock, two instants
@@ -48,6 +52,12 @@ describe("plugin DateValue", () => {
     value.date.setHours(0, 0, 0, 0);
     expect(value.equals(date("2026-01-15T00:00:00+01:00"))).toBe(true);
     expect(value.equals(date("2026-01-15T10:30:00+01:00"))).toBe(false);
+  });
+
+  it("drops the written instant once a plugin changes a date of a repeated hour", () => {
+    const value = date(late);
+    value.date.setHours(0, 0, 0, 0);
+    expect(value.equals(date("2026-10-25T00:00:00+02:00"))).toBe(true);
   });
 
   it("a date a plugin builds itself compares by its wall clock", () => {

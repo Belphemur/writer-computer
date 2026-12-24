@@ -448,6 +448,45 @@ fn a_nearly_spent_budget_starts_no_signer() {
     assert_eq!(d.head(), before, "no commit");
 }
 
+/// The user's files and the chat notes are two commits: the budget running out before the second
+/// does not turn the first into "nothing was committed".
+#[test]
+fn a_budget_spent_after_the_users_commit_still_reports_that_commit() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    let before = d.head();
+    let slow = w.home.join("sign-slow");
+    std::fs::write(
+        &slow,
+        "#!/bin/sh\nfor last; do :; done\nsleep 3.5\nprintf -- '-----BEGIN SSH SIGNATURE-----\\nZmFrZQ==\\n-----END SSH SIGNATURE-----\\n' > \"$last.sig\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sign_with(&d, &slow);
+    d.write("Plan.md", "2\n");
+    d.write(".chats/talk.md", "hello\n");
+    // enough for one signature, too little left to start the next
+    let exec = Exec::new(Spawner::detached())
+        .with_env(w.env())
+        .with_deadline(Instant::now() + Duration::from_secs(5));
+    TEST_EXEC.with(|e| *e.borrow_mut() = Some(exec));
+    let made = commit_user(&d);
+    TEST_EXEC.with(|e| *e.borrow_mut() = None);
+    let made = made.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_ne!(d.head(), before, "the user's commit");
+    assert_eq!(made, Some(d.head()));
+    let repo = Repo::open(&d.root).unwrap().unwrap();
+    let pending = repo.changes().unwrap();
+    assert_eq!(pending.len(), 1, "the chat note waits: {pending:?}");
+}
+
 #[test]
 fn a_signer_that_does_not_answer_is_killed_and_makes_no_commit() {
     need_git!();

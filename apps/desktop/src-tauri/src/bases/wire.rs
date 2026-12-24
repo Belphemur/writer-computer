@@ -39,6 +39,11 @@ pub enum CellValueWire {
     Date {
         value: String,
         has_time: bool,
+        /// A time written with no offset: the one in `value` is the offset in force here, so the
+        /// value does not name an exact instant (`DateValue::same_as`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[specta(optional)]
+        zoneless: Option<bool>,
     },
     Duration {
         value: DurationWire,

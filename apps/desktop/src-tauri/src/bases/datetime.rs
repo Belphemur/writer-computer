@@ -936,12 +936,18 @@ mod tests {
             serde_json::from_str(include_str!("../../../shared/date-equality-vectors.json"))
                 .unwrap();
         let read = |v: &serde_json::Value, zone: Zone| {
-            let p = place_date(v.as_str().unwrap(), zone).unwrap();
-            crate::bases::value::DateValue {
+            let stored = v.as_str().unwrap();
+            let p = place_date(stored, zone).unwrap();
+            let date = crate::bases::value::DateValue {
                 ms: p.ms,
                 has_time: p.has_time,
                 utc_ms: p.utc_ms,
-            }
+            };
+            // the form a query sends it in, which the plugin shim reads
+            let mut sent = crate::bases::value::Value::Date(date).to_json_in(zone);
+            sent.as_object_mut().unwrap().remove("type");
+            assert_eq!(sent, doc["wire"][stored], "{stored}");
+            date
         };
         let mut wrong = Vec::new();
         for v in doc["vectors"].as_array().unwrap() {

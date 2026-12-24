@@ -103,8 +103,8 @@ export class LinkValue extends StringValue {
 }
 
 export class DateValue extends Value {
-  /** Instant minus `date.getTime()`, so a plugin that mutates `date` moves the instant with it. */
-  private skew: number | null;
+  /** `date.getTime()` as built: a plugin that mutates `date` leaves the written instant behind. */
+  private readonly builtAt: number;
 
   constructor(
     public date: Date,
@@ -113,10 +113,10 @@ export class DateValue extends Value {
     private display?: string,
     /** UTC milliseconds of a value the engine wrote with an offset. `date` holds the wall clock
      *  only, which names two instants in the hour a daylight-saving change repeats. */
-    instant: number | null = null,
+    private readonly instant: number | null = null,
   ) {
     super();
-    this.skew = instant === null ? null : instant - date.getTime();
+    this.builtAt = date.getTime();
   }
   toString(): string {
     return (
@@ -124,13 +124,16 @@ export class DateValue extends Value {
     );
   }
   /** The engine's rule (`DateValue::same_as`): by instant when both are known, else by the wall
-   *  clock. Except a zone-less time, which the wire sends with an offset: it compares by instant
-   *  here, by the wall clock in the engine (see `TODOS.md`). */
+   *  clock. */
   equals(other: Value): boolean {
     if (!(other instanceof DateValue)) return false;
-    if (this.skew !== null && other.skew !== null)
-      return this.date.getTime() + this.skew === other.date.getTime() + other.skew;
+    const [a, b] = [this.knownInstant(), other.knownInstant()];
+    if (a !== null && b !== null) return a === b;
     return other.date.getTime() === this.date.getTime();
+  }
+  /** The written instant, while `date` is still the wall clock it was written with. */
+  private knownInstant(): number | null {
+    return this.date.getTime() === this.builtAt ? this.instant : null;
   }
 }
 
@@ -258,12 +261,15 @@ export class ErrorValue extends Value {
 }
 
 /** The engine's ISO string as a `DateValue`: `date` is the local-naive wall clock as written (Rust
- *  printed the local time already), the offset is kept as the instant for equality only. */
-function toDateValue(iso: string, hasTime: boolean, display?: string): DateValue {
+ *  printed the local time already), a written offset is kept as the instant for equality only. */
+function toDateValue(
+  { value: iso, hasTime, zoneless }: Extract<CellValue, { type: "date" }>,
+  display?: string,
+): DateValue {
   const d = parseStoredDate(iso);
   if (!d) return new DateValue(new Date(iso), hasTime, display);
   const wall = new Date(d.year, d.month - 1, d.day, d.hour, d.minute, d.second, d.millis);
-  const instant = d.offsetMinutes === null ? null : instantOf(d).getTime();
+  const instant = zoneless || d.offsetMinutes === null ? null : instantOf(d).getTime();
   return new DateValue(wall, hasTime, display, instant);
 }
 
@@ -286,7 +292,7 @@ export function toValue(cell: CellValue & { display?: string }): Value {
     case "icon":
       return new IconValue(cell.value, d);
     case "date":
-      return toDateValue(cell.value, cell.hasTime, d);
+      return toDateValue(cell, d);
     case "duration":
       return new DurationValue(cell.value.months, cell.value.millis, d);
     case "list":

@@ -52,6 +52,7 @@ import {
   NOT_SENT,
   reduceEvents,
   reopenStopped,
+  markTaken,
   takeBackTurn,
   withCardWaits,
 } from "@features/agent/web/lib/reduce";
@@ -1393,6 +1394,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
       lap("backend took the message");
       flight.taken = true;
       updateNote(chatId, (note) => markDelivered(note, messageId));
+      // a tab closed and reopened meanwhile read the message as not sent
+      set((s) => {
+        const chat = s.chats[chatId];
+        if (!chat || chat.opening) return s;
+        const taken = markTaken(chat, messageId);
+        return taken === chat ? s : withChat(s, chatId, taken);
+      });
       if (tabsBlock !== null && sendText.includes(tabsBlock))
         lastOpenTabsSent.set(chatId, tabsBlock);
       repeatStop(messageId, flight);
@@ -2611,6 +2619,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
   async function loadOpeningChat(chatId: ChatId, began: number): Promise<void> {
     const id = shortId(chatId);
     try {
+      // closed a moment ago: the note is read once the save that closing started has landed, or
+      // the chat would come back without its latest messages and save over them
+      await persistence.saver().flush(chatId);
       const { summary, markdown } = await traceIpc("load chat", persistence.history.load(chatId));
       logger.log(
         "info",
