@@ -437,6 +437,22 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_control_directory_is_refused_on_verify_and_issue() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let issued = issue(outside.path(), now()).unwrap();
+        let outside_control = outside.path().join("control");
+        let real_control = dir.path().join("control");
+        symlink(&outside_control, &real_control).unwrap();
+        let err = verify_and_consume(dir.path(), &issued.code, now()).unwrap_err();
+        assert!(err.contains("not a plain directory"), "{err}");
+        assert!(outside_control.join(PAIRING_FILE).exists());
+        assert!(issue(dir.path(), now()).is_err());
+    }
+
     #[test]
     fn a_new_code_issued_while_an_old_code_is_claimed_survives_commit_and_restore() {
         let dir = tempfile::tempdir().unwrap();

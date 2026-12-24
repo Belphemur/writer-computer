@@ -215,6 +215,36 @@ fn symlinked_control_files_are_refused_without_touching_the_target() {
     assert_eq!(mode(&outside), 0o644);
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_control_or_tls_directories_are_refused_on_read() {
+    use std::os::unix::fs::symlink;
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    identity::load_or_create(dir.path()).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let real_control = dir.path().join("control");
+    let moved_control = outside.path().join("control");
+    std::fs::rename(&real_control, &moved_control).unwrap();
+    symlink(&moved_control, &real_control).unwrap();
+    let err = identity::load(dir.path()).unwrap_err();
+    assert!(err.contains("not a plain directory"), "{err}");
+    assert!(!err.contains(&dir.path().to_string_lossy().to_string()));
+    assert!(identity::load_or_create(dir.path()).is_err());
+    assert!(moved_control.join("identity.json").exists());
+
+    std::fs::remove_file(&real_control).unwrap();
+    std::fs::rename(&moved_control, &real_control).unwrap();
+    let real_tls = real_control.join("tls");
+    let moved_tls = outside.path().join("tls");
+    std::fs::rename(&real_tls, &moved_tls).unwrap();
+    symlink(&moved_tls, &real_tls).unwrap();
+    let err = identity::load(dir.path()).unwrap_err();
+    assert!(err.contains("not a plain directory"), "{err}");
+    assert!(identity::load_or_create(dir.path()).is_err());
+    assert!(moved_tls.join("cert.pem").exists());
+}
+
 #[test]
 fn pem_decode_refuses_other_blocks_and_garbage() {
     let dir = tempfile::tempdir().unwrap();
@@ -553,10 +583,7 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         let setup = setup().await;
         let now = setup.now();
         let issued = pairing::issue(&setup.data_dir, now).unwrap();
-        let Connected::PairIssued {
-            mut client,
-            issued: pair_issued,
-        } = ControlClient::connect(
+        let connected = ControlClient::connect(
             setup.addr,
             &setup.identity.pin,
             &setup.identity.host_id,
@@ -564,11 +591,21 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
             Duration::from_secs(3),
         )
         .await
-        .unwrap()
+        .unwrap();
+        let connected_debug = format!("{connected:?}");
+        let Connected::PairIssued {
+            mut client,
+            issued: pair_issued,
+        } = connected
         else {
             panic!("expected PairIssued");
         };
         assert_eq!(pair_issued.token.len(), 64);
+        assert!(
+            !connected_debug.contains(&pair_issued.token),
+            "Connected Debug redacts the issued token"
+        );
+        assert!(connected_debug.contains("<redacted>"), "{connected_debug}");
         let host_device_id = crate::device::existing_id(&setup.data_dir).unwrap();
         assert_eq!(pair_issued.device_id, host_device_id);
         // pairing is single use
@@ -680,9 +717,10 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(welcome.device_id, host_device_id);
         client2.ping().await.unwrap();
 
-        // subscriptions have no topic in this phase: refused explicitly
+        // subscriptions have no topic in this phase: refused explicitly with a fixed message
         let err = client2.subscribe("follow", empty_args()).await.unwrap_err();
         assert_eq!(err.code, ControlErrorCode::UnknownCommand);
+        assert_eq!(err.message, "no subscription topic");
 
         // revoke is idempotent: an unknown or already-revoked device still returns {}
         // while the calling device stays paired and its calls keep working
@@ -1795,5 +1833,80 @@ fn revoking_a_device_ends_its_live_session_and_other_paired_devices_keep_working
             .unwrap();
         assert_eq!(to_json(again), serde_json::json!({}));
         setup.shutdown().await;
+    });
+}
+
+#[test]
+fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
+    rt().block_on(async {
+        for method in ["call", "ping", "subscribe"] {
+            let dir = tempfile::tempdir().unwrap();
+            let id = identity::load_or_create(dir.path()).unwrap();
+            let server_cfg = tls::server_config(&id.cert_der, &id.key_der).unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let host_id = id.host_id.clone();
+            let server_host_id = host_id.clone();
+            let pin = id.pin.clone();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let stream = acceptor.accept(tcp).await.unwrap();
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                let _hello = protocol::read_frame(&mut rd, MAX_CONTROL_FRAME_BYTES)
+                    .await
+                    .unwrap();
+                protocol::write_frame(
+                    &mut wr,
+                    &ControlFrame::Welcome(super::protocol::Welcome {
+                        v: super::PROTOCOL_VERSION,
+                        host_id: server_host_id,
+                        host_name: "Flood".into(),
+                        host_version: "0".into(),
+                        device_id: "host-device".into(),
+                        paired: true,
+                    }),
+                )
+                .await
+                .unwrap();
+                let mut nonce = 1u64;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    if protocol::write_frame(&mut wr, &ControlFrame::Ping(Ping { nonce }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    nonce += 1;
+                }
+            });
+            let timeout = Duration::from_millis(250);
+            let Connected::Welcome { mut client, .. } = ControlClient::connect(
+                addr,
+                &pin,
+                &host_id,
+                Hello::with_token("d", "D", "t"),
+                timeout,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Welcome");
+            };
+            let started = std::time::Instant::now();
+            let error = match method {
+                "call" => client.call_empty("host.info").await.unwrap_err(),
+                "ping" => client.ping().await.unwrap_err(),
+                "subscribe" => client.subscribe("follow", empty_args()).await.unwrap_err(),
+                _ => unreachable!(),
+            };
+            assert_eq!(error.code, ControlErrorCode::Timeout, "{method}: {error:?}");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
+                "{method}: the overall deadline fired at {elapsed:?}"
+            );
+            server.abort();
+        }
     });
 }

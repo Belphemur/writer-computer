@@ -35,6 +35,13 @@ impl FileBackend {
     }
 
     fn load(&self) -> Result<Store, String> {
+        let dir = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "the host secret store has no folder".to_string())?;
+        crate::plugins::require_plain_dir(dir)
+            .map_err(|_| "the host secret store folder is not a plain directory".to_string())?;
         match crate::plugins::plain_file_present(&self.path) {
             Ok(false) => Ok(Store::new()),
             Ok(true) => {
@@ -196,5 +203,24 @@ mod tests {
             dir.path().join(SECRETS_FILE),
         )));
         assert_eq!(after.feature_get("features.test.token").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_store_directory_is_refused_on_read() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_backend = FileBackend::new(outside.path().join(SECRETS_FILE));
+        outside_backend.set("acct", "value").unwrap();
+        let linked = root.path().join("data");
+        symlink(outside.path(), &linked).unwrap();
+        let backend = FileBackend::new(linked.join(SECRETS_FILE));
+        let err = backend.get("acct").unwrap_err();
+        assert!(err.contains("not a plain directory"), "{err}");
+        assert_eq!(
+            outside_backend.get("acct").unwrap().as_deref(),
+            Some("value")
+        );
     }
 }

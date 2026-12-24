@@ -175,14 +175,23 @@ impl std::fmt::Debug for SecretWire {
 
 /// How a connection authenticates in its `Hello`: exactly one of a paired device token or a
 /// one-time pairing code.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum HelloAuth<'a> {
     Token(&'a str),
     PairCode(&'a str),
 }
 
+impl std::fmt::Debug for HelloAuth<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token(_) => f.write_str("Token(<redacted>)"),
+            Self::PairCode(_) => f.write_str("PairCode(<redacted>)"),
+        }
+    }
+}
+
 /// The first frame a connection must send (`SPECs/server-mode-spec.md` §4.1–4.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub v: u32,
@@ -192,6 +201,18 @@ pub struct Hello {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_code: Option<String>,
+}
+
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("v", &self.v)
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("pair_code", &self.pair_code.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Hello {
@@ -223,7 +244,7 @@ impl Hello {
         }
     }
 
-    /// The one credential set: both set, neither set or an empty value is refused as `bad_request`.
+    /// The one credential set: both set, neither set or an empty value is refused as `invalid_args`.
     pub fn auth(&self) -> Result<HelloAuth<'_>, ControlError> {
         const BOTH: &str = "a Hello carries exactly one of token or pair_code";
         match (
@@ -232,7 +253,7 @@ impl Hello {
         ) {
             (Some(token), None) => Ok(HelloAuth::Token(token)),
             (None, Some(code)) => Ok(HelloAuth::PairCode(code)),
-            (Some(_), Some(_)) | (None, None) => Err(ControlError::bad_request(BOTH)),
+            (Some(_), Some(_)) | (None, None) => Err(ControlError::invalid_args(BOTH)),
         }
     }
 }
@@ -250,11 +271,20 @@ pub struct Welcome {
 }
 
 /// The answer to a pairing `Hello`: the device token (returned once) and the host's `deviceId`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairIssued {
     pub token: String,
     pub device_id: String,
+}
+
+impl std::fmt::Debug for PairIssued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairIssued")
+            .field("token", &"<redacted>")
+            .field("device_id", &self.device_id)
+            .finish()
+    }
 }
 
 /// Which request a `Reply` answers. Both sides allocate `u64` ids independently, so `to` is the
@@ -266,7 +296,7 @@ pub enum ReplyTo {
     Ask,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
     pub id: u64,
@@ -275,7 +305,17 @@ pub struct Call {
     pub args: rmpv::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Call")
+            .field("id", &self.id)
+            .field("cmd", &self.cmd)
+            .field("args", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
     pub id: u64,
@@ -283,7 +323,21 @@ pub struct Reply {
     pub outcome: Result<rmpv::Value, ControlError>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let outcome = match &self.outcome {
+            Ok(_) => "Ok(<redacted>)".to_string(),
+            Err(error) => format!("Err({}, {:?})", error.code.as_str(), error.message),
+        };
+        f.debug_struct("Reply")
+            .field("id", &self.id)
+            .field("to", &self.to)
+            .field("outcome", &outcome)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ask {
     pub id: u64,
@@ -292,13 +346,33 @@ pub struct Ask {
     pub args: rmpv::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl std::fmt::Debug for Ask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ask")
+            .field("id", &self.id)
+            .field("cmd", &self.cmd)
+            .field("args", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Subscribe {
     pub id: u64,
     pub topic: String,
     #[serde(default = "empty_args")]
     pub args: rmpv::Value,
+}
+
+impl std::fmt::Debug for Subscribe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscribe")
+            .field("id", &self.id)
+            .field("topic", &self.topic)
+            .field("args", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -612,7 +686,7 @@ mod tests {
         assert_eq!(code.auth().unwrap(), HelloAuth::PairCode("ABCD-EFGH"));
         let mut both = token.clone();
         both.pair_code = Some("x".into());
-        assert_eq!(both.auth().unwrap_err().code, ControlErrorCode::BadRequest);
+        assert_eq!(both.auth().unwrap_err().code, ControlErrorCode::InvalidArgs);
         let none = Hello {
             v: 1,
             device_id: "d".into(),
@@ -620,7 +694,7 @@ mod tests {
             token: None,
             pair_code: None,
         };
-        assert_eq!(none.auth().unwrap_err().code, ControlErrorCode::BadRequest);
+        assert_eq!(none.auth().unwrap_err().code, ControlErrorCode::InvalidArgs);
         let empty = Hello {
             v: 1,
             device_id: "d".into(),
@@ -628,7 +702,71 @@ mod tests {
             token: Some(String::new()),
             pair_code: None,
         };
-        assert_eq!(empty.auth().unwrap_err().code, ControlErrorCode::BadRequest);
+        assert_eq!(
+            empty.auth().unwrap_err().code,
+            ControlErrorCode::InvalidArgs
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_credentials_and_arguments() {
+        let sentinel = "sentinel-Zq93-secret";
+        let hello_token = Hello::with_token("d", "Desk", sentinel);
+        let debug = format!("{hello_token:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let hello_code = Hello::with_pair_code("d", "Desk", sentinel);
+        let debug = format!("{hello_code:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        let auth = hello_token.auth().unwrap();
+        assert!(!format!("{auth:?}").contains(sentinel));
+        let issued = PairIssued {
+            token: sentinel.into(),
+            device_id: "host".into(),
+        };
+        let debug = format!("{issued:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let call = Call {
+            id: 1,
+            cmd: "host.info".into(),
+            args: rmpv::Value::String(sentinel.into()),
+        };
+        let debug = format!("{call:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let ask = Ask {
+            id: 2,
+            cmd: "ownership.request".into(),
+            args: rmpv::Value::String(sentinel.into()),
+        };
+        let debug = format!("{ask:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let ok_reply = Reply {
+            id: 1,
+            to: ReplyTo::Call,
+            outcome: Ok(rmpv::Value::String(sentinel.into())),
+        };
+        let debug = format!("{ok_reply:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let err_reply = Reply {
+            id: 1,
+            to: ReplyTo::Call,
+            outcome: Err(ControlError::unauthorized()),
+        };
+        let debug = format!("{err_reply:?}");
+        assert!(debug.contains("unauthorized"), "{debug}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        let sub = Subscribe {
+            id: 3,
+            topic: "follow".into(),
+            args: rmpv::Value::String(sentinel.into()),
+        };
+        let debug = format!("{sub:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]

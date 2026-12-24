@@ -103,6 +103,8 @@ fn ensure_tls_dir(data_dir: &Path) -> Result<PathBuf, String> {
 
 /// Read the identity and TLS pair; never creates or repairs anything.
 pub fn load(data_dir: &Path) -> Result<ControlIdentity, String> {
+    crate::plugins::require_plain_dir(data_dir)
+        .map_err(|_| "the data directory is not a plain directory".to_string())?;
     let dir = control_dir(data_dir);
     crate::plugins::require_plain_dir(&dir)
         .map_err(|_| "the control directory is not a plain directory".to_string())?;
@@ -297,6 +299,8 @@ pub fn load_or_create(data_dir: &Path) -> Result<ControlIdentity, String> {
     if !data_dir.is_dir() {
         return Err("the data directory does not exist".into());
     }
+    crate::plugins::require_plain_dir(data_dir)
+        .map_err(|_| "the data directory is not a plain directory".to_string())?;
     let dir = control_dir(data_dir);
     let lock_path = dir.join(IDENTITY_LOCK_FILE);
     match read_existing(data_dir)? {

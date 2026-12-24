@@ -58,6 +58,9 @@ pub fn new_token() -> String {
 }
 
 fn load_doc(data_dir: &Path) -> Result<DevicesDoc, String> {
+    let dir = super::identity::control_dir(data_dir);
+    crate::plugins::require_plain_dir(&dir)
+        .map_err(|_| "the control directory is not a plain directory".to_string())?;
     let path = devices_path(data_dir);
     match crate::plugins::plain_file_present(&path) {
         Ok(false) => return Ok(DevicesDoc::default()),
@@ -249,5 +252,21 @@ mod tests {
             assert!(add(dir.path(), "x", "n", "t", 1).is_err());
             assert_eq!(std::fs::read(&outside).unwrap(), b"{}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_control_directory_is_refused_on_read() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        add(outside.path(), "d1", "Desk", "tok", 1).unwrap();
+        let outside_control = outside.path().join("control");
+        let real_control = dir.path().join("control");
+        symlink(&outside_control, &real_control).unwrap();
+        assert!(list(dir.path()).is_err());
+        assert!(authenticate(dir.path(), "tok").is_err());
+        assert!(has_device(dir.path(), "d1").is_err());
+        assert!(outside_control.join(DEVICES_FILE).exists());
     }
 }

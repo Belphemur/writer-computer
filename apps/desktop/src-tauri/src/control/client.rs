@@ -21,7 +21,6 @@ use tokio_rustls::TlsConnector;
 
 /// The first frame's answer: an authenticated token session (`Welcome`) or a successful pairing
 /// (`PairIssued`). The connection continues on the wrapped [`ControlClient`].
-#[derive(Debug)]
 pub enum Connected {
     Welcome {
         client: ControlClient,
@@ -31,6 +30,23 @@ pub enum Connected {
         client: ControlClient,
         issued: PairIssued,
     },
+}
+
+impl std::fmt::Debug for Connected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Welcome { client, welcome } => f
+                .debug_struct("Connected::Welcome")
+                .field("client", client)
+                .field("welcome", welcome)
+                .finish(),
+            Self::PairIssued { client, issued } => f
+                .debug_struct("Connected::PairIssued")
+                .field("client", client)
+                .field("issued", issued)
+                .finish(),
+        }
+    }
 }
 
 pub struct ControlClient {
@@ -140,42 +156,49 @@ impl ControlClient {
         }
     }
 
-    /// Send a `Call` and wait for its reply (`Reply { to: call, id }`).
+    /// Send a `Call` and wait for its reply (`Reply { to: call, id }`), all under one overall
+    /// deadline.
     pub async fn call(
         &mut self,
         cmd: &str,
         args: rmpv::Value,
     ) -> Result<rmpv::Value, ControlError> {
         let id = self.allocate_id();
-        self.write(ControlFrame::Call(Call {
-            id,
-            cmd: cmd.to_string(),
-            args,
-        }))
-        .await?;
-        loop {
-            let frame = self
-                .read()
-                .await?
-                .ok_or_else(|| ControlError::unavailable("the host closed the connection"))?;
-            match frame {
-                ControlFrame::Reply(Reply {
-                    id: rid,
-                    to: ReplyTo::Call,
-                    outcome,
-                }) if rid == id => return outcome,
-                ControlFrame::Ping(Ping { nonce }) => {
-                    self.write(ControlFrame::Pong(Pong { nonce })).await?;
+        let timeout = self.timeout;
+        with_deadline(timeout, async {
+            self.write(ControlFrame::Call(Call {
+                id,
+                cmd: cmd.to_string(),
+                args,
+            }))
+            .await?;
+            loop {
+                let frame = self
+                    .read()
+                    .await?
+                    .ok_or_else(|| ControlError::unavailable("the host closed the connection"))?;
+                match frame {
+                    ControlFrame::Reply(Reply {
+                        id: rid,
+                        to: ReplyTo::Call,
+                        outcome,
+                    }) if rid == id => return outcome,
+                    ControlFrame::Ping(Ping { nonce }) => {
+                        self.write(ControlFrame::Pong(Pong { nonce })).await?;
+                    }
+                    ControlFrame::Reply(_)
+                    | ControlFrame::Subscribed(_)
+                    | ControlFrame::Event(_) => {}
+                    ControlFrame::Ask(_) => {
+                        return Err(ControlError::unavailable(
+                            "the host asked the client, which this client does not answer",
+                        ));
+                    }
+                    _ => return Err(ControlError::bad_request("unexpected frame from the host")),
                 }
-                ControlFrame::Reply(_) | ControlFrame::Subscribed(_) | ControlFrame::Event(_) => {}
-                ControlFrame::Ask(_) => {
-                    return Err(ControlError::unavailable(
-                        "the host asked the client, which this client does not answer",
-                    ));
-                }
-                _ => return Err(ControlError::bad_request("unexpected frame from the host")),
             }
-        }
+        })
+        .await
     }
 
     /// Send a `Call` with typed arguments (encoded as a named map).
@@ -193,75 +216,88 @@ impl ControlClient {
         self.call(cmd, rmpv::Value::Map(Vec::new())).await
     }
 
-    /// `Ping` / `Pong` liveness check.
+    /// `Ping` / `Pong` liveness check, under one overall deadline.
     pub async fn ping(&mut self) -> Result<(), ControlError> {
         let nonce = self.allocate_id();
-        self.write(ControlFrame::Ping(Ping { nonce })).await?;
-        loop {
-            let frame = self
-                .read()
-                .await?
-                .ok_or_else(|| ControlError::unavailable("the host closed the connection"))?;
-            match frame {
-                ControlFrame::Pong(Pong { nonce: got }) if got == nonce => return Ok(()),
-                ControlFrame::Ping(Ping { nonce }) => {
-                    self.write(ControlFrame::Pong(Pong { nonce })).await?;
+        let timeout = self.timeout;
+        with_deadline(timeout, async {
+            self.write(ControlFrame::Ping(Ping { nonce })).await?;
+            loop {
+                let frame = self
+                    .read()
+                    .await?
+                    .ok_or_else(|| ControlError::unavailable("the host closed the connection"))?;
+                match frame {
+                    ControlFrame::Pong(Pong { nonce: got }) if got == nonce => return Ok(()),
+                    ControlFrame::Ping(Ping { nonce }) => {
+                        self.write(ControlFrame::Pong(Pong { nonce })).await?;
+                    }
+                    ControlFrame::Reply(_)
+                    | ControlFrame::Subscribed(_)
+                    | ControlFrame::Event(_) => {}
+                    ControlFrame::Ask(_) => {
+                        return Err(ControlError::unavailable(
+                            "the host asked the client, which this client does not answer",
+                        ));
+                    }
+                    _ => return Err(ControlError::bad_request("unexpected frame from the host")),
                 }
-                ControlFrame::Reply(_) | ControlFrame::Subscribed(_) | ControlFrame::Event(_) => {}
-                ControlFrame::Ask(_) => {
-                    return Err(ControlError::unavailable(
-                        "the host asked the client, which this client does not answer",
-                    ));
-                }
-                _ => return Err(ControlError::bad_request("unexpected frame from the host")),
             }
-        }
+        })
+        .await
     }
 
-    /// Subscribe to `topic` and wait for `Subscribed` (or an error `Reply` for that id).
+    /// Subscribe to `topic` and wait for `Subscribed` (or an error `Reply` for that id), under
+    /// one overall deadline.
     pub async fn subscribe(
         &mut self,
         topic: &str,
         args: rmpv::Value,
     ) -> Result<(u64, rmpv::Value), ControlError> {
         let id = self.allocate_id();
-        self.write(ControlFrame::Subscribe(Subscribe {
-            id,
-            topic: topic.to_string(),
-            args,
-        }))
-        .await?;
-        loop {
-            let frame = self
-                .read()
-                .await?
-                .ok_or_else(|| ControlError::unavailable("the host closed the connection"))?;
-            match frame {
-                ControlFrame::Subscribed(Subscribed { id: rid, snapshot }) if rid == id => {
-                    return Ok((id, snapshot))
-                }
-                ControlFrame::Reply(Reply {
-                    id: rid,
-                    to: ReplyTo::Call,
-                    outcome,
-                }) if rid == id => match outcome {
-                    Err(error) => return Err(error),
-                    Ok(_) => {
-                        return Err(ControlError::bad_request("unexpected answer to Subscribe"))
+        let timeout = self.timeout;
+        with_deadline(timeout, async {
+            self.write(ControlFrame::Subscribe(Subscribe {
+                id,
+                topic: topic.to_string(),
+                args,
+            }))
+            .await?;
+            loop {
+                let frame = self
+                    .read()
+                    .await?
+                    .ok_or_else(|| ControlError::unavailable("the host closed the connection"))?;
+                match frame {
+                    ControlFrame::Subscribed(Subscribed { id: rid, snapshot }) if rid == id => {
+                        return Ok((id, snapshot))
                     }
-                },
-                ControlFrame::Ping(Ping { nonce }) => {
-                    self.write(ControlFrame::Pong(Pong { nonce })).await?;
+                    ControlFrame::Reply(Reply {
+                        id: rid,
+                        to: ReplyTo::Call,
+                        outcome,
+                    }) if rid == id => match outcome {
+                        Err(error) => return Err(error),
+                        Ok(_) => {
+                            return Err(ControlError::bad_request("unexpected answer to Subscribe"))
+                        }
+                    },
+                    ControlFrame::Ping(Ping { nonce }) => {
+                        self.write(ControlFrame::Pong(Pong { nonce })).await?;
+                    }
+                    ControlFrame::Reply(_)
+                    | ControlFrame::Subscribed(_)
+                    | ControlFrame::Event(_) => {}
+                    ControlFrame::Ask(_) => {
+                        return Err(ControlError::unavailable(
+                            "the host asked the client, which this client does not answer",
+                        ));
+                    }
+                    _ => return Err(ControlError::bad_request("unexpected frame from the host")),
                 }
-                ControlFrame::Reply(_) | ControlFrame::Subscribed(_) | ControlFrame::Event(_) => {}
-                ControlFrame::Ask(_) => {
-                    return Err(ControlError::unavailable(
-                        "the host asked the client, which this client does not answer",
-                    ));
-                }
-                _ => return Err(ControlError::bad_request("unexpected frame from the host")),
             }
-        }
+        })
+        .await
     }
 
     /// Send an `Unsubscribe` frame (no answer frame exists).
@@ -273,6 +309,16 @@ impl ControlClient {
     /// Read the next frame from the host (bounded by the client timeout).
     pub async fn next_frame(&mut self) -> Result<Option<ControlFrame>, ControlError> {
         self.read().await
+    }
+}
+
+async fn with_deadline<T>(
+    timeout: Duration,
+    fut: impl std::future::Future<Output = Result<T, ControlError>>,
+) -> Result<T, ControlError> {
+    match tokio::time::timeout(timeout, fut).await {
+        Err(_) => Err(timed_out()),
+        Ok(result) => result,
     }
 }
 

@@ -576,15 +576,15 @@ async fn session(
                     break;
                 }
             }
-            ControlFrame::Subscribe(Subscribe { id, topic, .. }) => {
+            ControlFrame::Subscribe(Subscribe { id, .. }) => {
                 // No subscription topics exist until the follow command lands: refuse explicitly
-                // on the same reply channel so a client waiting for `Subscribed` gets a reason.
+                // on the same reply channel with a fixed message (never echoing the client topic).
                 let reply = ControlFrame::Reply(Reply {
                     id,
                     to: ReplyTo::Call,
                     outcome: Err(ControlError::new(
                         ControlErrorCode::UnknownCommand,
-                        format!("no subscription topic: {topic}"),
+                        "no subscription topic",
                     )),
                 });
                 if super::protocol::write_frame(&mut stream, &reply)
