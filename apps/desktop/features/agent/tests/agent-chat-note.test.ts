@@ -793,6 +793,7 @@ describe("malformed note fields follow the shared strict rules", () => {
       "bom-note",
       "tool-roundtrip",
       "reordered-changes",
+      "whitespace-edges",
     ]) {
       const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
       const parsed = parseChatNote(text);
@@ -958,11 +959,29 @@ describe("malformed note fields follow the shared strict rules", () => {
   it("normalises unicode whitespace and lone CR edge lines like Rust", () => {
     expect(normalizeText("\u00A0\nhello\n\u00A0")).toBe("hello");
     expect(normalizeText("hello\n\r")).toBe("hello");
+    // Unicode White_Space plus U+FEFF (JS \s plus U+0085), twin of Rust `note_ws`
+    expect(normalizeText("   ")).toBe("");
+    expect(normalizeText("  \n  ")).toBe("");
+    expect(normalizeText("\uFEFF\nhello")).toBe("hello");
+    expect(normalizeText("\u0085\nhello")).toBe("hello");
+    expect(normalizeText("hello\n\uFEFF")).toBe("hello");
+    expect(previewOf("a\uFEFFb")).toBe("a b");
+    expect(previewOf("a\u0085b")).toBe("a b");
+    expect(titleFromMessage("a\uFEFFb")).toBe("a b");
+    const header = parseChatNote(
+      `---\nwriter-chat-id: ${ID}\n---\n\n## user · \uFEFF2026-11-17 09:12\n\nhi\n`,
+    );
+    expect(header.messages[0]!.at).toBe(Date.UTC(2026, 10, 17, 9, 12));
     const doc = base();
     doc.messages = [{ role: "user", id: "m1", at: T0, text: "\u00A0\nhello\n\u00A0" }];
     expect(serializeChatNote(doc)).toContain("\n\nhello");
     doc.messages[0]!.text = "hello\n\r";
     expect(serializeChatNote(doc)).toContain("\n\nhello");
+    doc.messages[0]!.text = "   ";
+    expect(serializeChatNote(doc)).not.toContain("\n\n   \n");
+    doc.messages[0]!.text = "hi";
+    doc.messages[0]!.context = "a\uFEFFb";
+    expect(serializeChatNote(doc)).toContain("> context: a b");
   });
 
   it("drops unknown handoff comment keys like the Rust struct", () => {

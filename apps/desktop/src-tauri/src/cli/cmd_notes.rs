@@ -264,11 +264,7 @@ fn relocate(
     // the lexical spelling still decides whether the path is chat-shaped for the no-links fence)
     let typed_from = args.get("path").unwrap_or(&from.rel);
     crate::relocate::prepare(&root, typed_from)?;
-    let device = ctx
-        .env
-        .app_data_dir
-        .as_deref()
-        .and_then(crate::device::existing_id);
+    let device = ctx.env.device_id();
     let plan = crate::relocate::plan_for_device(
         &root,
         ctx.index()?,
@@ -429,11 +425,7 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
     }
     let root = ctx.root()?.to_path_buf();
     let dry = args.flag("dry-run");
-    let device = ctx
-        .env
-        .app_data_dir
-        .as_deref()
-        .and_then(crate::device::existing_id);
+    let device = ctx.env.device_id();
     let r = crate::relocate::retitle::plan(
         &root,
         ctx.index()?,

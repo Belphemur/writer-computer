@@ -259,6 +259,11 @@ fn system_stdin() -> std::io::Result<String> {
     Ok(text)
 }
 
+/// Serialises tests that set `WRITER_INDEX_DIR` (process-global): the CLI device tests and
+/// the index test share it.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 impl Env {
     pub fn system() -> Env {
         Env {
@@ -349,6 +354,16 @@ impl Env {
             Some(d) => Ok(d.clone()),
             None => crate::index::cli_app_data_dir().map_err(CliError::Fail),
         }
+    }
+
+    /// This process's device id, read from the app data folder ([`Self::data_dir`], so
+    /// `WRITER_INDEX_DIR` or the platform default when no folder was injected): what `writer
+    /// move`/`rename`, `writer title` and `writer project:archive` act as. Reading never mints
+    /// an id.
+    pub fn device_id(&self) -> Option<String> {
+        self.data_dir()
+            .ok()
+            .and_then(|d| crate::device::existing_id(&d))
     }
 }
 

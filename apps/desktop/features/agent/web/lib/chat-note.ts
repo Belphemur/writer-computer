@@ -337,6 +337,17 @@ export const emptyMeta = (
 
 const STRUCTURAL = /^(## user ·|## assistant ·|> context:|<!-- writer:)/;
 
+/** The note whitespace set: JS `\s` plus U+0085 (Unicode `White_Space` plus U+FEFF), the twin
+ *  of Rust `chat_fold::note_ws`. Used for edge-line trimming, context collapse, title/preview
+ *  and header times so both twins agree on U+FEFF and U+0085. */
+const NOTE_WS_BLANK = /^[\s\u0085]*$/;
+const NOTE_WS_COLLAPSE = /[\s\u0085]+/g;
+const NOTE_WS_EDGES = /^[\s\u0085]+|[\s\u0085]+$/g;
+
+function trimNoteWs(s: string): string {
+  return s.replace(NOTE_WS_EDGES, "");
+}
+
 /** Prefix every line that would read as note structure with a zero-width space. */
 export function escapeText(text: string): string {
   return text
@@ -351,12 +362,15 @@ export function unescapeLine(line: string): string {
     : line;
 }
 
-/** Message text as stored: LF endings, no leading or trailing blank lines. */
+/** Message text as stored: LF endings, no leading or trailing blank lines (an all-blank body
+ *  becomes the empty string, like Rust `normalize_text`). */
 export function normalizeText(text: string): string {
-  return text
-    .replace(/\r\n/g, "\n")
-    .replace(/^(?:[^\S\n]*\n)+/, "")
-    .replace(/(?:\n[^\S\n]*)+$/, "");
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let a = 0;
+  let b = lines.length;
+  while (a < b && NOTE_WS_BLANK.test(lines[a])) a++;
+  while (b > a && NOTE_WS_BLANK.test(lines[b - 1])) b--;
+  return lines.slice(a, b).join("\n");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -590,7 +604,7 @@ function serializeMessage(m: ChatNoteMessage): string {
   const text = normalizeText(m.text);
   if (text) blocks.push(escapeText(text));
   if (m.context) {
-    const one = m.context.replace(/\s+/g, " ").trim();
+    const one = trimNoteWs(m.context.replace(NOTE_WS_COLLAPSE, " "));
     if (one) blocks.push(`> context: ${one}`);
   }
   const tools = (m.tools ?? [])
@@ -740,8 +754,8 @@ function jsonOr<T>(s: string | null): T | null {
 function trimEdges(lines: string[]): string[] {
   let a = 0;
   let b = lines.length;
-  while (a < b && lines[a].trim() === "") a++;
-  while (b > a && lines[b - 1].trim() === "") b--;
+  while (a < b && NOTE_WS_BLANK.test(lines[a])) a++;
+  while (b > a && NOTE_WS_BLANK.test(lines[b - 1])) b--;
   return lines.slice(a, b);
 }
 
@@ -1027,7 +1041,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   }
   let context: string | undefined;
   if (rest.length > 0 && rest[rest.length - 1].startsWith("> context: ")) {
-    context = rest[rest.length - 1].slice("> context: ".length).trim();
+    context = trimNoteWs(rest[rest.length - 1].slice("> context: ".length));
     rest = trimEdges(rest.slice(0, -1));
   }
   const message: ChatNoteMessage = { role, id, at, text: rest.map(unescapeLine).join("\n") };
@@ -1080,7 +1094,7 @@ export function parseBody(body: string): {
   for (const line of lines) {
     const h = /^## (user|assistant) ·(.*)$/.exec(line);
     if (h) {
-      sections.push({ role: h[1] as "user" | "assistant", when: h[2].trim(), lines: [] });
+      sections.push({ role: h[1] as "user" | "assistant", when: trimNoteWs(h[2]), lines: [] });
     } else if (sections.length > 0) {
       sections[sections.length - 1].lines.push(line);
     } else {
@@ -1206,7 +1220,7 @@ export function takeUtf16(text: string, max: number): string {
 }
 
 export function previewOf(text: string): string {
-  const one = stripQuotes(text).replace(/\s+/g, " ").trim();
+  const one = trimNoteWs(stripQuotes(text).replace(NOTE_WS_COLLAPSE, " "));
   return one.length > 160 ? `${takeUtf16(one, 159)}…` : one;
 }
 
@@ -1218,7 +1232,7 @@ export function titleSourceOf(meta: Pick<ChatNoteMeta, "titleRenamed" | "titleAu
 /** Default title: the first user message cut to 60 characters (spec section 9). */
 export function titleFromMessage(text: string): string {
   const one = previewOf(text);
-  return one.length > 60 ? `${takeUtf16(one, 59).trimEnd()}…` : one || "New chat";
+  return one.length > 60 ? `${trimNoteWs(takeUtf16(one, 59))}…` : one || "New chat";
 }
 
 export type AssistantFold = {
@@ -1323,7 +1337,7 @@ export function foldAssistantEvents(
     }
   }
   return {
-    text: [...blocks.values()].filter((t) => t.trim() !== "").join("\n\n"),
+    text: [...blocks.values()].filter((t) => trimNoteWs(t) !== "").join("\n\n"),
     tools: [...tools.values()],
     reason,
     usage,
@@ -1369,7 +1383,7 @@ export function replaySeed(
   const picked: string[] = [];
   let used = 0;
   for (const m of [...messages].reverse()) {
-    if (m.unsent || m.text.trim() === "") continue;
+    if (m.unsent || trimNoteWs(m.text) === "") continue;
     const chars = Array.from(m.text);
     const body =
       chars.length > perMessage ? `${chars.slice(0, perMessage).join("")} [cut]` : m.text;

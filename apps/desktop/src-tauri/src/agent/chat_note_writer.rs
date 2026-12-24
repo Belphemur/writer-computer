@@ -291,10 +291,17 @@ impl ChatNoteWriter {
             )),
             _ => None,
         };
+        // a resolved `message-received` appends the user message (the TS store schedules a
+        // save for it too); an unresolved one changed nothing
+        let resolved_receipt = matches!(
+            event,
+            AgentEvent::MessageReceived { message_id }
+                if lines.is_some_and(|f| f(message_id).is_some())
+        );
         let note = std::mem::take(&mut slot.note);
         let res = chat_fold::record_events(note, std::slice::from_ref(event), now, lines);
         let mut next = res.note;
-        let mut dirty = res.finished;
+        let mut dirty = res.finished || resolved_receipt;
         if let AgentEvent::SessionStarted {
             session_id,
             cli_version,

@@ -689,10 +689,10 @@ fn comment_payload<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 fn trim_blank_edges<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
     let mut a = 0;
     let mut b = lines.len();
-    while a < b && lines[a].trim().is_empty() {
+    while a < b && super::chat_fold::trim_note_ws(lines[a]).is_empty() {
         a += 1;
     }
-    while b > a && lines[b - 1].trim().is_empty() {
+    while b > a && super::chat_fold::trim_note_ws(lines[b - 1]).is_empty() {
         b -= 1;
     }
     &lines[a..b]
@@ -721,7 +721,7 @@ pub fn parse_body(body: &str) -> ParsedBody {
         if let Some(role) = header_role(line) {
             let when = line
                 .split_once('·')
-                .map(|(_, t)| t.trim())
+                .map(|(_, t)| super::chat_fold::trim_note_ws(t))
                 .unwrap_or_default();
             sections.push((role, when, Vec::new()));
         } else if let Some(cur) = sections.last_mut() {
@@ -831,7 +831,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut context = None;
     if let Some(last) = rest.last() {
         if let Some(c) = last.strip_prefix("> context: ") {
-            context = Some(c.trim().to_string());
+            context = Some(super::chat_fold::trim_note_ws(c).to_string());
             rest = trim_blank_edges(&rest[..rest.len() - 1]);
         }
     }
@@ -2948,7 +2948,7 @@ pub fn replay_of(turns: &[Turn], max_tokens: usize, intro: &str) -> ReplaySeed {
     let mut picked: Vec<String> = Vec::new();
     let mut used = 0usize;
     for t in turns.iter().rev() {
-        if t.unsent || t.text.trim().is_empty() {
+        if t.unsent || super::chat_fold::trim_note_ws(&t.text).is_empty() {
             continue;
         }
         let mut text: String = t.text.chars().take(per_message_chars).collect();

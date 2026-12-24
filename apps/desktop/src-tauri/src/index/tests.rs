@@ -1101,6 +1101,7 @@ fn cancelled_scan_stops_and_reports() {
 
 #[test]
 fn cli_resolves_app_data_dir_from_env_override() {
+    let _env = crate::cli::ENV_LOCK.lock();
     let fx = build_fixture();
     let dir = TempDir::new().unwrap();
     std::env::set_var(INDEX_DIR_ENV, dir.path());

@@ -717,3 +717,94 @@ fn a_writer_identity_for_another_device_refuses_and_drops_the_slot() {
         "nothing was marked written"
     );
 }
+
+#[test]
+fn a_resolved_message_received_schedules_one_debounced_write() {
+    let (_d, root) = vault();
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    let lookup = |id: &str| match id {
+        "m-u1" => Some(chat_fold::SentLine {
+            text: "Accepted one.".into(),
+            context: Vec::new(),
+        }),
+        "m-u2" => Some(chat_fold::SentLine {
+            text: "Accepted two.".into(),
+            context: Vec::new(),
+        }),
+        _ => None,
+    };
+    assert!(writer.event(
+        ID,
+        &AgentEvent::MessageReceived {
+            message_id: "m-u1".into()
+        },
+        T0 + 100,
+        Some(&lookup),
+    ));
+    assert!(writer.event(
+        ID,
+        &AgentEvent::MessageReceived {
+            message_id: "m-u2".into()
+        },
+        T0 + 150,
+        Some(&lookup),
+    ));
+    assert_eq!(
+        writer.note(ID).unwrap().messages.len(),
+        2,
+        "both accepted messages are in the in-memory note"
+    );
+    writer.flush(ID);
+    let paths = rec.paths.lock().unwrap().clone();
+    assert_eq!(paths.len(), 1, "one coalesced debounced write: {paths:?}");
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(
+        md.contains("Accepted one.") && md.contains("Accepted two."),
+        "{md}"
+    );
+}
+
+#[test]
+fn an_unresolved_receipt_or_undelivered_steer_writes_nothing() {
+    let (_d, root) = vault();
+    let (rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_secs(30),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    let none = |_: &str| None::<chat_fold::SentLine>;
+    assert!(writer.event(
+        ID,
+        &AgentEvent::MessageReceived {
+            message_id: "unknown".into()
+        },
+        T0 + 100,
+        Some(&none),
+    ));
+    assert!(writer.event(
+        ID,
+        &AgentEvent::SteerUndelivered {
+            message_id: "unknown".into()
+        },
+        T0 + 150,
+        None,
+    ));
+    writer.flush(ID);
+    assert!(
+        rec.paths.lock().unwrap().is_empty(),
+        "no note change schedules no write"
+    );
+    assert!(chat_store::find(&root, ID).unwrap().is_none());
+}

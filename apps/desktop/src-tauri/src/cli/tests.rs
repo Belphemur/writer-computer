@@ -3342,3 +3342,126 @@ fn move_and_title_refuse_a_chat_note_through_a_folder_alias() {
     assert_eq!(t.read(".writer/chats/foreign.md"), foreign);
     assert!(!t.exists("moved.md"));
 }
+
+#[test]
+fn env_device_id_reads_the_data_dir_id_without_minting_one() {
+    let _env = ENV_LOCK.lock();
+    let dir = TempDir::new().unwrap();
+    let env = Env::for_tests(Some(dir.path().to_path_buf()));
+    assert_eq!(env.device_id(), None);
+    assert!(
+        !dir.path().join("device-id").exists(),
+        "reading never mints an id"
+    );
+    fs::write(dir.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    assert_eq!(env.device_id().as_deref(), Some("dev-a"));
+    // no app_data_dir: the CLI's own directory (WRITER_INDEX_DIR) is read, never minted either
+    let cli = TempDir::new().unwrap();
+    fs::write(cli.path().join("device-id"), "dev-c\nhost\n").unwrap();
+    std::env::set_var(crate::index::paths::INDEX_DIR_ENV, cli.path());
+    let via_dir = Env::for_tests(None).device_id();
+    std::env::remove_var(crate::index::paths::INDEX_DIR_ENV);
+    assert_eq!(via_dir.as_deref(), Some("dev-c"));
+}
+
+#[test]
+fn cli_commands_read_the_device_id_from_the_cli_data_dir() {
+    let _env = ENV_LOCK.lock();
+    let t = T::new();
+    let cli = TempDir::new().unwrap();
+    fs::write(cli.path().join("device-id"), "dev-a\nhost\n").unwrap();
+    fs::write(
+        cli.path().join("config"),
+        "files.archive-folder = Archive\n",
+    )
+    .unwrap();
+    let env = Env {
+        app_data_dir: None,
+        ..t.env(false)
+    };
+    std::env::set_var(crate::index::paths::INDEX_DIR_ENV, cli.path());
+    let run = |line: &[&str]| {
+        let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
+        execute(&argv, t.vault.path(), &env)
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // an own chat note and its own referrer move; a foreign note is still refused
+        let own_path = ".writer/chats/2026-01-01-own-22222222.md";
+        let ref_path = ".writer/chats/2026-01-02-own-ref-44444444.md";
+        let foreign_path = ".writer/chats/2026-01-01-foreign-11111111.md";
+        let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[2026-01-01-own-22222222]]\n";
+        let own_ref = "---\nwriter-chat-id: 44444444-4444-4444-8444-444444444444\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[2026-01-01-own-22222222]]\n";
+        let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[2026-01-01-own-22222222]]\n";
+        t.write(own_path, own);
+        t.write(ref_path, own_ref);
+        t.write(foreign_path, foreign);
+        let o = run(&[
+            "move",
+            &format!("path={own_path}"),
+            "to=.writer/chats/2026-01-03-moved-22222222.md",
+        ]);
+        assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+        let new_stem = "2026-01-03-moved-22222222";
+        assert_eq!(
+            t.read(ref_path),
+            own_ref.replace("2026-01-01-own-22222222", new_stem),
+            "the own referrer follows the move"
+        );
+        assert_eq!(
+            t.read(foreign_path),
+            foreign,
+            "the foreign note is not rewritten"
+        );
+        let o = run(&[
+            "move",
+            &format!("path={foreign_path}"),
+            "to=.writer/chats/2026-01-04-x-11111111.md",
+        ]);
+        assert_ne!(o.code, EXIT_OK, "{}", o.stdout);
+        assert!(
+            o.stderr
+                .contains(crate::agent::chat_store::ownership_refused_message()),
+            "{}",
+            o.stderr
+        );
+        assert_eq!(t.read(foreign_path), foreign);
+
+        // retitling an own chat note reads the same device id
+        let own_title = "---\nwriter-chat-id: 55555555-5555-4555-8555-555555555555\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\nBody.\n";
+        let own_title_path = ".writer/chats/2026-01-05-own-title-55555555.md";
+        t.write(own_title_path, own_title);
+        let o = run(&["title", &format!("path={own_title_path}"), "set=Own title"]);
+        assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+        assert!(t.read(own_title_path).contains("title: Own title"));
+
+        // project:archive rewrites an own chat note inside the project
+        let project = "Work/Demo";
+        t.write(
+            &format!("{project}/project.md"),
+            "---\ncopilot-project-id: p9\ncopilot-project-name: Demo\n---\nbody\n",
+        );
+        t.write(&format!("{project}/Note.md"), "# Note\n");
+        let own_chat = "---\nwriter-chat-id: 66666666-6666-4666-8666-666666666666\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[Work/Demo/Note]]\n";
+        let foreign_chat = "---\nwriter-chat-id: 77777777-7777-4777-8777-777777777777\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Work/Demo/Note]]\n";
+        let own_chat_path = format!("{project}/.chats/2026-01-06-own-66666666.md");
+        let foreign_chat_path = format!("{project}/.chats/2026-01-07-foreign-77777777.md");
+        t.write(&own_chat_path, own_chat);
+        t.write(&foreign_chat_path, foreign_chat);
+        let o = run(&["project:archive", &format!("path={project}")]);
+        assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+        assert_eq!(
+            t.read("Archive/Projects/Demo/.chats/2026-01-06-own-66666666.md"),
+            own_chat.replace("Work/Demo/Note", "Archive/Projects/Demo/Note"),
+            "the own chat note's link follows the archived project"
+        );
+        assert_eq!(
+            t.read("Archive/Projects/Demo/.chats/2026-01-07-foreign-77777777.md"),
+            foreign_chat,
+            "the foreign chat note is untouched"
+        );
+    }));
+    std::env::remove_var(crate::index::paths::INDEX_DIR_ENV);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}

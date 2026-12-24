@@ -483,6 +483,7 @@ fn malformed_fields_match_the_ts_projection() {
         "bom-note",
         "tool-roundtrip",
         "reordered-changes",
+        "whitespace-edges",
     ] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(
@@ -819,6 +820,36 @@ fn handoff_comment_unknown_keys_are_dropped_like_ts() {
 fn normalize_text_matches_ts_for_unicode_whitespace_and_lone_cr_edge_lines() {
     assert_eq!(super::normalize_text("\u{00a0}\nhello\n\u{00a0}"), "hello");
     assert_eq!(super::normalize_text("hello\n\r"), "hello");
+    // the shared whitespace set: Unicode White_Space plus U+FEFF (JS \s plus U+0085)
+    assert_eq!(super::normalize_text("   "), "");
+    assert_eq!(super::normalize_text("  \n  "), "");
+    assert_eq!(super::normalize_text("\u{FEFF}\nhello"), "hello");
+    assert_eq!(super::normalize_text("\u{0085}\nhello"), "hello");
+    assert_eq!(super::normalize_text("hello\n\u{FEFF}"), "hello");
+    assert_eq!(super::preview_of("a\u{FEFF}b"), "a b");
+    assert_eq!(super::preview_of("a\u{0085}b"), "a b");
+    assert_eq!(super::title_from_message("a\u{FEFF}b"), "a b");
+    let header = format!(
+        "---\nwriter-chat-id: {DEFAULT_CHAT_ID}\n---\n\n## user · \u{FEFF}2026-11-17 09:12\n\nhi\n"
+    );
+    let (_, parsed) = chat_store::parse_note(&header).unwrap();
+    assert_eq!(parsed.turns[0].at, 1_794_906_720_000);
+    let ctx_msg = ChatNoteMessage {
+        role: Role::User,
+        id: "m1".into(),
+        at: 0,
+        reason: None,
+        text: "hi".into(),
+        context: Some("a\u{FEFF}b".into()),
+        selections: None,
+        summaries: None,
+        images: None,
+        steer: false,
+        unsent: false,
+        tools: None,
+        changes: None,
+    };
+    assert!(serialize_message(&ctx_msg).contains("> context: a b"));
     for text in ["\u{00a0}\nhello\n\u{00a0}", "hello\n\r"] {
         let msg = ChatNoteMessage {
             role: Role::User,

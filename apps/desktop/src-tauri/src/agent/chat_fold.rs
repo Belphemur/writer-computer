@@ -954,9 +954,21 @@ pub fn note_state_from_doc(doc: ChatNoteDoc) -> NoteState {
     }
 }
 
+/// The note whitespace set: Unicode `White_Space` plus U+FEFF, the twin of the TS
+/// `NOTE_WS_*` classes (JS `\s` plus U+0085). Used wherever both folds trim or collapse
+/// whitespace so U+FEFF and U+0085 behave the same on both sides.
+pub(crate) fn note_ws(c: char) -> bool {
+    c.is_whitespace() || c == '\u{FEFF}'
+}
+
+pub(crate) fn trim_note_ws(s: &str) -> &str {
+    s.trim_matches(note_ws)
+}
+
 fn preview_of(text: &str) -> String {
     let one = super::title::without_quotes(text)
-        .split_whitespace()
+        .split(note_ws)
+        .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
     if utf16_len(&one) > 160 {
@@ -969,7 +981,7 @@ fn preview_of(text: &str) -> String {
 fn title_from_message(text: &str) -> String {
     let one = preview_of(text);
     if utf16_len(&one) > 60 {
-        format!("{}…", take_utf16(&one, 59).trim_end())
+        format!("{}…", take_utf16(&one, 59).trim_end_matches(note_ws))
     } else if one.is_empty() {
         "New chat".into()
     } else {
@@ -1450,7 +1462,7 @@ fn tools_of(events: &[AgentEvent], written: &[ChatNoteMessage]) -> AssistantFold
     let text = blocks
         .into_iter()
         .map(|(_, t)| t)
-        .filter(|t| !t.trim().is_empty())
+        .filter(|t| !trim_note_ws(t).is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
     AssistantFold {
@@ -2013,7 +2025,11 @@ fn serialize_message(m: &ChatNoteMessage) -> String {
         blocks.push(chat_store::escape_text(&text));
     }
     if let Some(context) = &m.context {
-        let one = context.split_whitespace().collect::<Vec<_>>().join(" ");
+        let one = context
+            .split(note_ws)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         if !one.is_empty() {
             blocks.push(format!("> context: {one}"));
         }
@@ -2045,10 +2061,10 @@ fn normalize_text(text: &str) -> String {
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut a = 0;
     let mut b = lines.len();
-    while a < b && lines[a].trim().is_empty() {
+    while a < b && trim_note_ws(lines[a]).is_empty() {
         a += 1;
     }
-    while b > a && lines[b - 1].trim().is_empty() {
+    while b > a && trim_note_ws(lines[b - 1]).is_empty() {
         b -= 1;
     }
     lines[a..b].join("\n")
