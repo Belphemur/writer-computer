@@ -1259,8 +1259,9 @@ describe("agent store: failures", () => {
     await get().retry();
     await base.idle(id);
     await settle();
-    expect(chat().turns).toHaveLength(2);
-    expect(chat().turns[1]!.user?.text).toBe("try me");
-    expect(chat().turns[1]!.status).toBe("completed");
+    // the card of the message that never went out is replaced, not doubled
+    expect(chat().turns).toHaveLength(1);
+    expect(chat().turns[0]!.user?.text).toBe("try me");
+    expect(chat().turns[0]!.status).toBe("completed");
   });
 });

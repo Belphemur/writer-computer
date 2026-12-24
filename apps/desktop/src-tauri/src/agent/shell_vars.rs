@@ -20,39 +20,8 @@
 //! an `&&` before it is forgotten at the next `;`, line break or `||` (the command before it may
 //! have failed and left it unset).
 
-use super::bash_rules::{is_assignment, Segment};
-use super::shell_gate::{between, first_command, program_index, raw_word, KEYWORDS};
-
-/// How two commands of a line are joined: the part of the operator the rules need.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Joint {
-    /// The start or the end of the line.
-    Edge,
-    /// `&&`: the next runs only when this one succeeded.
-    And,
-    /// `||`.
-    Or,
-    /// `;` or a line break (also the break after a here-document's opening line, a comment).
-    Seq,
-    /// A pipe, `&`, or text the scanner leaves unclassified: a subshell or a background job.
-    Other,
-}
-
-fn joint(text: Option<&str>) -> Joint {
-    let Some(text) = text else {
-        return Joint::Other;
-    };
-    let t = text.trim_start_matches([' ', '\t']);
-    if t.starts_with("&&") {
-        Joint::And
-    } else if t.starts_with("||") {
-        Joint::Or
-    } else if t.starts_with([';', '\n', '\r', '#']) {
-        Joint::Seq
-    } else {
-        Joint::Other
-    }
-}
+use super::bash_rules::{is_assignment, Joint, Segment};
+use super::shell_gate::{first_command, program_index, raw_word, KEYWORDS};
 
 /// A variable the line assigned a literal.
 struct Known {
@@ -165,7 +134,7 @@ pub(super) fn resolve_literals(mut segments: Vec<Segment>, whole: &str) -> Vec<S
         let before = if i == 0 {
             Joint::Edge
         } else {
-            joint(between(&segments[i - 1], &segments[i], whole))
+            segments[i - 1].next
         };
         match before {
             Joint::And => chained = true,
@@ -174,17 +143,24 @@ pub(super) fn resolve_literals(mut segments: Vec<Segment>, whole: &str) -> Vec<S
                 known.retain(|k| !k.conditional);
             }
             Joint::Or => known.retain(|k| !k.conditional),
-            Joint::Edge | Joint::Other => {}
+            // `&` backgrounds the whole and-or list before it, so none of its assignments is
+            // this shell's
+            Joint::Background => {
+                chained = false;
+                known.clear();
+            }
+            Joint::Edge | Joint::Pipe => {}
         }
-        let after = match segments.get(i + 1) {
-            Some(next) => joint(between(&segments[i], next, whole)),
-            None => Joint::Edge,
+        let after = if i + 1 < segments.len() {
+            segments[i].next
+        } else {
+            Joint::Edge
         };
         let seg = &mut segments[i];
         // the reads first: an assignment of this very command applies after them
         for w in program_index(seg) + 1..seg.words.len() {
             if seg.word_live[w] {
-                if let Some(value) = value_of(raw_word(seg, w, whole), &known) {
+                if let Some(value) = value_of(&raw_word(seg, w, whole), &known) {
                     seg.words[w] = value.to_string();
                     seg.word_live[w] = false;
                 }
@@ -342,6 +318,38 @@ mod tests {
         assert_eq!(last("f=a; f=b true; ls $f"), words(&["ls", "$f"]));
         // the read in the same command sees the old value
         assert_eq!(last("f=a; f=b echo $f"), words(&["f=b", "echo", "a"]));
+    }
+
+    /// The joins are the scanner's, so a continuation inside an operator or a read changes
+    /// nothing.
+    #[test]
+    fn a_continued_operator_or_read_is_read_as_the_shell_reads_it() {
+        assert_eq!(last("f=a &\\\n& ls $f"), words(&["ls", "a"]));
+        assert_eq!(last("true &\\\n& f=a && ls $f"), words(&["ls", "a"]));
+        assert_eq!(last("f=a; ls \"$f\"\\\n; pwd >x"), words(&["pwd"]));
+        assert_eq!(resolved("f=a; ls \"$f\"\\\n; pwd")[1], words(&["ls", "a"]));
+        assert_eq!(resolved("f=a; ls $\\\nf")[1], words(&["ls", "a"]));
+        // `||`: an assignment that depended on an earlier `&&` is forgotten, as on one line
+        for line in [
+            "true && f=a || ls $f",
+            "true && f=a |\\\n| ls $f",
+            "true && f=a \\\n|| ls $f",
+        ] {
+            assert_eq!(last(line), words(&["ls", "$f"]), "{line:?}");
+        }
+        // an operator inside quotes joins nothing
+        assert_eq!(
+            last("f='|\\\n|'; g=\"&\\\n&\"; h=a; ls $h"),
+            words(&["ls", "a"])
+        );
+    }
+
+    #[test]
+    fn a_backgrounded_list_leaves_nothing_known() {
+        for line in ["f=x; f=a && true & ls $f", "f=x; f=a || true & ls $f"] {
+            assert_eq!(last(line), words(&["ls", "$f"]), "{line:?}");
+        }
+        assert_eq!(last("f=a && true | cat; ls $f"), words(&["ls", "a"]));
     }
 
     #[test]

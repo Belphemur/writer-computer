@@ -40,6 +40,7 @@ export type {
   Effort,
   FileChange,
   FileChangeSummary,
+  HandOff,
   McpServerStatus,
   PermissionPersist,
   PermissionResolution,

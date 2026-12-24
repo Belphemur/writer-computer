@@ -176,6 +176,12 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
     });
   };
 
+  /** The demo backend takes every message and drops none. */
+  const taken = async (sent: Promise<void>) => {
+    await sent;
+    return { stopped: false, dropped: [] };
+  };
+
   return {
     detectBinary: async () => ({
       found: true,
@@ -189,12 +195,12 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
       minVersion: null,
     }),
     start: async ({ chatId }) => ({ chatId, sessionId: "00000000-0000-4000-8000-000000000001" }),
-    send: (a) => send(a),
+    send: (a) => taken(send(a)),
     // The demo has no live turn to join: a steer plays as a message that follows the running one.
-    steer: (a) => send(a),
+    steer: (a) => taken(send(a)),
     queue: (a) => {
       waiting.set(a.messageId, a.chatId);
-      return send(a, a.messageId);
+      return taken(send(a, a.messageId));
     },
     // true while the line still waits behind the running turn
     unqueue: async ({ messageId }) => waiting.delete(messageId),
@@ -213,7 +219,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
         for (const w of m.values()) w("cancelled");
         m.clear();
       }
-      return found;
+      return { stopped: found, dropped: [] };
     },
     permission: async ({ chatId, requestId, decision }) => {
       const w = waiters.get(chatId)?.get(requestId);
@@ -257,6 +263,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
     close: async ({ chatId }) => {
       cancelled.add(chatId);
       emit(chatId, { type: "session-ended", reason: "closed", exitCode: null, signal: null });
+      return { stopped: false, dropped: [] };
     },
     // the demo backend keeps no snapshots: the card shows "no longer available"
     turnChanges: async () => null,

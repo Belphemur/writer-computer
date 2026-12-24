@@ -4,7 +4,7 @@
 // `ErrorValue`, ...). Plugins receive instances from `BasesEntry.getValue(id)`; they are built
 // here from the engine's tagged values (`CellValue`), so plugin code and the built-in views read
 // one model: the display text is the engine's, never recomputed.
-import { parseStoredDate } from "@/lib/stored-date";
+import { instantOf, parseStoredDate } from "@/lib/stored-date";
 import type { CellValue } from "@features/bases/web/api";
 
 export abstract class Value {
@@ -103,21 +103,37 @@ export class LinkValue extends StringValue {
 }
 
 export class DateValue extends Value {
+  /** `date.getTime()` as built: a plugin that mutates `date` leaves the written instant behind. */
+  private readonly builtAt: number;
+
   constructor(
     public date: Date,
     /** The value carries a time of day. */
     public time: boolean,
     private display?: string,
+    /** UTC milliseconds of a value the engine wrote with an offset. `date` holds the wall clock
+     *  only, which names two instants in the hour a daylight-saving change repeats. */
+    private readonly instant: number | null = null,
   ) {
     super();
+    this.builtAt = date.getTime();
   }
   toString(): string {
     return (
       this.display ?? (this.time ? this.date.toISOString() : this.date.toISOString().slice(0, 10))
     );
   }
+  /** The engine's rule (`DateValue::same_as`): by instant when both are known, else by the wall
+   *  clock. */
   equals(other: Value): boolean {
-    return other instanceof DateValue && other.date.getTime() === this.date.getTime();
+    if (!(other instanceof DateValue)) return false;
+    const [a, b] = [this.knownInstant(), other.knownInstant()];
+    if (a !== null && b !== null) return a === b;
+    return other.date.getTime() === this.date.getTime();
+  }
+  /** The written instant, while `date` is still the wall clock it was written with. */
+  private knownInstant(): number | null {
+    return this.date.getTime() === this.builtAt ? this.instant : null;
   }
 }
 
@@ -146,12 +162,30 @@ export class RegExpValue extends Value {
   }
 }
 
+/** A `Value` for a raw JS member a plugin put in a list or object; a `Value` is returned as is. */
+function asValue(raw: unknown): Value {
+  if (raw instanceof Value) return raw;
+  if (raw === null || raw === undefined) return NullValue.value;
+  if (typeof raw === "boolean") return new BooleanValue(raw);
+  if (typeof raw === "number") return new NumberValue(raw);
+  if (Array.isArray(raw)) return new ListValue(raw);
+  if (typeof raw === "object") {
+    const proto: unknown = Object.getPrototypeOf(raw);
+    if (proto === Object.prototype || proto === null)
+      return new ObjectValue(raw as Record<string, unknown>);
+  }
+  return new StringValue((raw as { toString(): string }).toString());
+}
+
 export class ListValue extends Value {
+  value: Value[];
+
   constructor(
-    public value: Value[],
+    value: unknown[],
     private display?: string,
   ) {
     super();
+    this.value = value.map(asValue);
   }
   length(): number {
     return this.value.length;
@@ -175,17 +209,31 @@ export class ListValue extends Value {
 }
 
 export class ObjectValue extends Value {
+  value: Record<string, Value>;
+
   constructor(
-    public value: Record<string, Value>,
+    value: Record<string, unknown>,
     private display?: string,
   ) {
     super();
+    this.value = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, asValue(v)]));
   }
   get(key: string): Value {
     return this.value[key] ?? NullValue.value;
   }
   keys(): string[] {
     return Object.keys(this.value);
+  }
+  /** Key by key, as the engine does: the text of two values can match while they differ. */
+  equals(other: Value): boolean {
+    return (
+      other instanceof ObjectValue &&
+      other.keys().length === this.keys().length &&
+      this.keys().every(
+        (k) =>
+          Object.prototype.hasOwnProperty.call(other.value, k) && this.get(k).equals(other.get(k)),
+      )
+    );
   }
   toString(): string {
     return (
@@ -212,12 +260,17 @@ export class ErrorValue extends Value {
   }
 }
 
-/** Local-naive date from the engine's ISO string: the wall clock as written, the offset suffix
- *  ignored (Rust printed the local time already). */
-function parseLocalDate(iso: string): Date {
+/** The engine's ISO string as a `DateValue`: `date` is the local-naive wall clock as written (Rust
+ *  printed the local time already), a written offset is kept as the instant for equality only. */
+function toDateValue(
+  { value: iso, hasTime, zoneless }: Extract<CellValue, { type: "date" }>,
+  display?: string,
+): DateValue {
   const d = parseStoredDate(iso);
-  if (!d) return new Date(iso);
-  return new Date(d.year, d.month - 1, d.day, d.hour, d.minute, d.second, d.millis);
+  if (!d) return new DateValue(new Date(iso), hasTime, display);
+  const wall = new Date(d.year, d.month - 1, d.day, d.hour, d.minute, d.second, d.millis);
+  const instant = zoneless || d.offsetMinutes === null ? null : instantOf(d).getTime();
+  return new DateValue(wall, hasTime, display, instant);
 }
 
 /** The plugin-facing `Value` of an engine value; `display` is the engine's display string. */
@@ -239,7 +292,7 @@ export function toValue(cell: CellValue & { display?: string }): Value {
     case "icon":
       return new IconValue(cell.value, d);
     case "date":
-      return new DateValue(parseLocalDate(cell.value), cell.hasTime, d);
+      return toDateValue(cell, d);
     case "duration":
       return new DurationValue(cell.value.months, cell.value.millis, d);
     case "list":

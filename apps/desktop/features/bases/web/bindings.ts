@@ -123,7 +123,12 @@ export type CellValueWire = { type: "null" } | { type: "boolean"; value: boolean
  *  An ISO string: `YYYY-MM-DD`, or the local time with its offset in force,
  *  `YYYY-MM-DDTHH:mm:ss[.SSS]+HH:mm`.
  */
-{ type: "date"; value: string; hasTime: boolean } | { type: "duration"; value: DurationWire } | { type: "list"; value: CellValueWire[] } | { type: "object"; value: { [key in string]: CellValueWire } } | { type: "link"; value: LinkWire } | 
+{ type: "date"; value: string; hasTime: boolean; 
+/**
+ *  A time written with no offset: the one in `value` is the offset in force here, so the
+ *  value does not name an exact instant (`DateValue::same_as`).
+ */
+zoneless?: boolean | null } | { type: "duration"; value: DurationWire } | { type: "list"; value: CellValueWire[] } | { type: "object"; value: { [key in string]: CellValueWire } } | { type: "link"; value: LinkWire } | 
 /**  A vault-relative path. */
 { type: "file"; value: string } | { type: "regexp"; value: RegexpWire } | { type: "error"; value: ErrorWire };
 

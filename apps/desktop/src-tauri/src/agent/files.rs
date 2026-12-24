@@ -109,6 +109,9 @@ pub struct FilePart {
 pub struct Outgoing {
     pub text: String,
     pub files: Vec<FilePart>,
+    /// The id the pane knows the message by, named when it is dropped unwritten (`HandOff`);
+    /// `None` for a message of Writer's own (the answer to a card).
+    pub message_id: Option<String>,
     /// Written as a plain line carrying this `uuid`, so the CLI's echo of it is the receipt (a
     /// message sent while a turn ran, `Session::queue_line`; it keeps the id through a replay).
     pub receipt: Option<String>,
@@ -126,6 +129,7 @@ impl Outgoing {
         Self {
             text: text.into(),
             files: Vec::new(),
+            message_id: None,
             receipt: None,
             start: None,
             notes: Vec::new(),

@@ -35,6 +35,10 @@ pub enum Error {
     /// `details` is the signer's sanitized message, for the log and "Details".
     #[error("Signing failed: unlock your key")]
     Signing { details: String },
+    /// The commit's time budget ran out before it was made: nothing was committed and no signer
+    /// was asked. Not a failure of the signer.
+    #[error("The save ran out of time")]
+    OutOfTime,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -1329,6 +1333,14 @@ impl Repo {
             Ok(())
         })?;
         let tree = editor.write().map_err(git)?;
+        // asked here, after every file was read: a budget the reading spent (or left too little
+        // of to sign in) is not a signer that failed, and what was read after a cutoff is not
+        // committed
+        if signer.as_ref().is_some_and(Exec::too_short_to_sign)
+            || self.exec.as_ref().is_some_and(Exec::past_cutoff)
+        {
+            return Err(Error::OutOfTime);
+        }
         let id = match signer {
             // the signed commit object is written whole; the branch then moves only if nobody
             // moved it

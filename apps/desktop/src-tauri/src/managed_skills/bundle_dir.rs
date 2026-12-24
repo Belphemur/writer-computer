@@ -608,6 +608,8 @@ mod tests {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // rewrites the writer has finished: the reader waits on it, not on a fixed open count
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // opens the reader has finished: the writer waits on it between two rewrites
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // Stops and joins the writer on every exit, a failed assertion included, before `data`
         // (declared earlier, dropped later) removes the folder it writes into.
         struct Writer {
@@ -632,6 +634,7 @@ mod tests {
             stop: stop.clone(),
             handle: Some({
                 let (dir, stop, done) = (dir.clone(), stop.clone(), done.clone());
+                let opened = opened.clone();
                 std::thread::spawn(move || {
                     let sets: [&[&BundledSkill]; 3] = [&[&A], &[&A, &B2], &[&A, &B]];
                     let mut n = 0;
@@ -639,6 +642,14 @@ mod tests {
                         ensure(&dir, sets[n % 3], Sweep::Keep).unwrap();
                         n += 1;
                         done.store(n, Ordering::Release);
+                        // the lock is unfair: a writer that takes it again at once can starve
+                        // the reader, so one more open must finish before the next rewrite
+                        let seen = opened.load(Ordering::Acquire);
+                        while opened.load(Ordering::Acquire) == seen
+                            && !stop.load(Ordering::Relaxed)
+                        {
+                            std::thread::yield_now();
+                        }
                     }
                     n
                 })
@@ -656,6 +667,7 @@ mod tests {
             let b = Bundle::open(&dir).expect("a bundle is always there");
             assert!(b.skills_dir().join("alpha/SKILL.md").is_file());
             opens += 1;
+            opened.store(opens, Ordering::Release);
         }
         assert!(writer.finish() > 3, "the writer ran");
         // the folder of the first bundle is still readable after all those switches ...

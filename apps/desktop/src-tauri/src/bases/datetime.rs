@@ -928,6 +928,44 @@ mod tests {
         assert!(parse_date("2024-01-05x", 0).is_none());
     }
 
+    /// When two dates are equal, as `shared/date-equality-vectors.json` pins it (the plugin
+    /// shim's `DateValue.equals` reads the same).
+    #[test]
+    fn date_equality_matches_the_shared_vectors() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/date-equality-vectors.json"))
+                .unwrap();
+        let read = |v: &serde_json::Value, zone: Zone| {
+            let stored = v.as_str().unwrap();
+            let p = place_date(stored, zone).unwrap();
+            let date = crate::bases::value::DateValue {
+                ms: p.ms,
+                has_time: p.has_time,
+                utc_ms: p.utc_ms,
+            };
+            // the form a query sends it in, which the plugin shim reads
+            let mut sent = crate::bases::value::Value::Date(date).to_json_in(zone);
+            sent.as_object_mut().unwrap().remove("type");
+            assert_eq!(sent, doc["wire"][stored], "{stored}");
+            date
+        };
+        let mut wrong = Vec::new();
+        for v in doc["vectors"].as_array().unwrap() {
+            // a fixed-offset zone would map wall clock and instant one to one
+            let zone = match v["zone"].as_str() {
+                Some("PARIS") => crate::local_time::fixtures::PARIS,
+                Some("NEW_YORK") => crate::local_time::fixtures::NEW_YORK,
+                other => panic!("unknown zone {other:?} in {v}"),
+            };
+            let (a, b) = (read(&v["a"], zone), read(&v["b"], zone));
+            let equal = v["equal"].as_bool().unwrap();
+            if a.same_as(&b) != equal || b.same_as(&a) != equal {
+                wrong.push(v.to_string());
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
     /// The one grammar, as `shared/date-vectors.json` pins it (the TypeScript side reads the same).
     #[test]
     fn the_shared_date_vectors() {

@@ -423,6 +423,11 @@ fn the_skills_of_two_live_chats_share_one_config_and_a_released_chat_leaves_it()
     );
     h.server.set_chat_skills(a, chat("/data/user-a/skills"));
     h.server.apply_config(&base).unwrap();
+    // the user's config may name a `shell`, which would run past the wrapper
+    assert_eq!(
+        written_doc(&file)["shell"],
+        json!(h.dir.path().join("opencode/writer-shell"))
+    );
     assert_eq!(
         written_doc(&file)["skills"],
         json!(["/v/.claude/skills", "/data/user-a/skills", bundle])
@@ -1247,6 +1252,36 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
         0o700
     );
     h3.server.shutdown();
+}
+
+/// The gate judged the command as a POSIX shell reads it: only such a shell of the user's runs it.
+#[cfg(unix)]
+#[test]
+fn the_wrapper_runs_the_users_shell_only_when_it_reads_posix() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let executable = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let wrapper = executable("writer-shell", &shell_wrapper());
+    let ran = |shell: &str| {
+        let stub = executable(shell, "#!/bin/sh\necho stub\n");
+        let out = std::process::Command::new(&wrapper)
+            .args(["-c", "echo $SHELL"])
+            .env_clear()
+            .env("WRITER_USER_SHELL", stub)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(ran("zsh"), "stub");
+    assert_eq!(ran("bash"), "stub");
+    for other in ["fish", "tcsh", "nu"] {
+        assert_eq!(ran(other), "/bin/sh", "{other}");
+    }
 }
 
 /// A server started from a shell that is the wrapper itself would run the wrapper for ever: the

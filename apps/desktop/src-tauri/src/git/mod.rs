@@ -431,7 +431,12 @@ pub fn commit_user_with(
         // a fresh repository: the first commit moved the branch and the index
         let repo = configured(Repo::open(root)?.ok_or(Error::NotARepo)?, lfs, exec);
         let message = Message::chat(&chat_refs(root, &repo, &notes), device);
-        made = Some(repo.commit(&notes, &message)?);
+        match repo.commit(&notes, &message) {
+            Ok(id) => made = Some(id),
+            // the user's files are committed: that is the answer, the notes stay pending
+            Err(Error::OutOfTime) if made.is_some() => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(made)
 }

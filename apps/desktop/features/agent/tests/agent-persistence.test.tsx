@@ -37,11 +37,12 @@ import {
   isSessionMissing,
   newNoteState,
   recordEvents,
+  markDelivered,
   recordSend,
   recordSteer,
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
-import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
+import type { AgentEvent, ChatSummary, HandOff } from "@features/agent/web/lib/events";
 import { canStop, reduceEvent } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
@@ -62,6 +63,7 @@ import {
 } from "@features/agent/web/hooks/agent-api";
 import { useSettingsStore } from "@/stores/settings-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
+import { handOff } from "@features/agent/tests/helpers/hand-off";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const g = goldens as unknown as Goldens;
@@ -78,6 +80,7 @@ describe("chat-persist: what the note holds", () => {
       context: [{ kind: "note", path: "Plan.md" }],
       ts: 1_000,
     });
+    note = markDelivered(note, "m1");
     const r = recordEvents(note, goldens["permission-allow"]!, 2_000);
     expect(r.finished).toBe(true);
     note = r.note;
@@ -440,6 +443,17 @@ describe("chat saver", () => {
 // ---------------------------------------------------------------------------------------------
 const settle = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
+/** A note read the test answers itself. */
+function deferredLoad() {
+  let resolve!: (v: Awaited<ReturnType<ChatHistoryClient["load"]>>) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<Awaited<ReturnType<ChatHistoryClient["load"]>>>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { load: vi.fn(() => promise), resolve, reject };
+}
+
 function fakeHistory(over: Partial<ChatHistoryClient> = {}) {
   const saves: { chatId: string; markdown: string; titleHint?: string }[] = [];
   const client: ChatHistoryClient = {
@@ -575,7 +589,7 @@ describe("Stop that finds nothing to stop", () => {
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     const mock = createMockAgentClient({ goldens: g });
     vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
-    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "send").mockResolvedValue(handOff());
     vi.spyOn(mock, "cancel").mockImplementation(cancel);
     configureAgentRuntimeForTests(mock);
     get().openPane();
@@ -584,7 +598,8 @@ describe("Stop that finds nothing to stop", () => {
   }
 
   it("leaves Stopping and shows the unsent message as not sent", async () => {
-    await lostMessage(async () => false);
+    // the send answered, the message still waited in Writer: the Stop names it
+    await lostMessage(async () => handOff(false, [chat().turns[0]!.user!.messageId]));
     await get().stop();
     expect(chat().state).toBe("error");
     expect(chat().error?.message).toBe("Not sent");
@@ -602,8 +617,8 @@ describe("Stop that finds nothing to stop", () => {
       await held;
       return { chatId: "x", sessionId: "s" };
     });
-    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
-    vi.spyOn(mock, "cancel").mockResolvedValue(false);
+    const send = vi.spyOn(mock, "send").mockResolvedValue(handOff());
+    vi.spyOn(mock, "cancel").mockResolvedValue(handOff(false));
     configureAgentRuntimeForTests(mock);
     get().openPane();
     const sending = get().sendMessage("hi");
@@ -634,7 +649,7 @@ describe("Stop that finds nothing to stop", () => {
       await held;
       return { chatId: "x", sessionId: "s" };
     });
-    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    const send = vi.spyOn(mock, "send").mockResolvedValue(handOff());
     vi.spyOn(mock, "cancel").mockRejectedValue(new Error("no such chat: start it first"));
     configureAgentRuntimeForTests(mock);
     get().openPane();
@@ -660,9 +675,10 @@ describe("Stop that finds nothing to stop", () => {
       order.push("start returned");
       return { chatId: "x", sessionId: "s" };
     });
-    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    const send = vi.spyOn(mock, "send").mockResolvedValue(handOff());
     vi.spyOn(mock, "close").mockImplementation(async () => {
       order.push("close");
+      return handOff();
     });
     configureAgentRuntimeForTests(mock);
     get().openPane();
@@ -682,9 +698,9 @@ describe("Stop that finds nothing to stop", () => {
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     const mock = createMockAgentClient({ goldens: g });
     vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
-    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
-    const queue = vi.spyOn(mock, "queue").mockResolvedValue(undefined);
-    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    const send = vi.spyOn(mock, "send").mockResolvedValue(handOff());
+    const queue = vi.spyOn(mock, "queue").mockResolvedValue(handOff());
+    vi.spyOn(mock, "cancel").mockResolvedValue(handOff(true));
     configureAgentRuntimeForTests(mock);
     get().openPane();
     await get().sendMessage("first");
@@ -720,9 +736,9 @@ describe("Stop that finds nothing to stop", () => {
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     const mock = createMockAgentClient({ goldens: g });
     vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
-    vi.spyOn(mock, "send").mockResolvedValue(undefined);
-    const steer = vi.spyOn(mock, "steer").mockResolvedValue(undefined);
-    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    vi.spyOn(mock, "send").mockResolvedValue(handOff());
+    const steer = vi.spyOn(mock, "steer").mockResolvedValue(handOff());
+    vi.spyOn(mock, "cancel").mockResolvedValue(handOff(true));
     configureAgentRuntimeForTests(mock);
     get().openPane();
     await get().sendMessage("first");
@@ -791,8 +807,8 @@ describe("Stop that finds nothing to stop", () => {
       await held;
       return { chatId: "x", sessionId: "s" };
     });
-    const send = vi.spyOn(mock, "send").mockResolvedValue(undefined);
-    vi.spyOn(mock, "cancel").mockResolvedValue(false);
+    const send = vi.spyOn(mock, "send").mockResolvedValue(handOff());
+    vi.spyOn(mock, "cancel").mockResolvedValue(handOff(false));
     configureAgentRuntimeForTests(mock);
     get().openPane();
     const sending = get().sendMessage(text);
@@ -870,9 +886,9 @@ describe("Stop that finds nothing to stop", () => {
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     const mock = createMockAgentClient({ goldens: g });
     vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
-    vi.spyOn(mock, "send").mockResolvedValue(undefined);
+    vi.spyOn(mock, "send").mockResolvedValue(handOff());
     let takeSecond!: () => void;
-    const second = new Promise<void>((r) => (takeSecond = r));
+    const second = new Promise<HandOff>((r) => (takeSecond = () => r(handOff())));
     let calls = 0;
     vi.spyOn(mock, "steer").mockImplementation(() =>
       ++calls === 1 ? new Promise(() => {}) : second,
@@ -933,9 +949,9 @@ describe("Stop that finds nothing to stop", () => {
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     const mock = createMockAgentClient({ goldens: g });
     vi.spyOn(mock, "start").mockResolvedValue({ chatId: "x", sessionId: "s" });
-    vi.spyOn(mock, "send").mockResolvedValue(undefined);
-    vi.spyOn(mock, "steer").mockResolvedValue(undefined);
-    vi.spyOn(mock, "cancel").mockResolvedValue(true);
+    vi.spyOn(mock, "send").mockResolvedValue(handOff());
+    vi.spyOn(mock, "steer").mockResolvedValue(handOff());
+    vi.spyOn(mock, "cancel").mockResolvedValue(handOff(true));
     configureAgentRuntimeForTests(mock);
     get().openPane();
     await get().sendMessage("first");
@@ -982,7 +998,7 @@ describe("Stop that finds nothing to stop", () => {
   });
 
   it("a turn that got backend events only leaves Stopping", async () => {
-    await lostMessage(async () => false);
+    await lostMessage(async () => handOff());
     useAgentStore.setState((s) => {
       const c = s.chats[s.activeChatId!]!;
       const turns = c.turns.slice();
@@ -999,7 +1015,7 @@ describe("Stop that finds nothing to stop", () => {
   });
 
   it("a stop the backend answers true waits for its events", async () => {
-    await lostMessage(async () => true);
+    await lostMessage(async () => handOff(true));
     await get().stop();
     expect(chat().state).toBe("cancelling");
   });
@@ -1028,15 +1044,6 @@ describe("openSavedChat", () => {
   });
 
   /** A `load` the test settles itself: the wait the user sees. */
-  function deferredLoad() {
-    let resolve!: (v: Awaited<ReturnType<ChatHistoryClient["load"]>>) => void;
-    let reject!: (e: unknown) => void;
-    const promise = new Promise<Awaited<ReturnType<ChatHistoryClient["load"]>>>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { load: vi.fn(() => promise), resolve, reject };
-  }
 
   it("shows the tab, its title and a loading state at once, before the note is read", async () => {
     const d = deferredLoad();
@@ -1086,8 +1093,8 @@ describe("openSavedChat", () => {
       await held;
       return { chatId: "x", sessionId: "s" };
     });
-    vi.spyOn(mock, "send").mockResolvedValue(undefined);
-    const close = vi.spyOn(mock, "close").mockResolvedValue(undefined);
+    vi.spyOn(mock, "send").mockResolvedValue(handOff());
+    const close = vi.spyOn(mock, "close").mockResolvedValue(handOff());
     configureAgentRuntimeForTests(mock);
     get().openPane();
     const sending = get().sendMessage("hello");
@@ -1329,6 +1336,7 @@ describe("openSavedChat", () => {
       ...mock,
       send: async (a: Parameters<AgentClient["send"]>[0]) => {
         sends.push(a.text);
+        return handOff();
       },
     });
     get().openPane();
@@ -1581,5 +1589,274 @@ describe("history and project home in the pane", () => {
     await act(async () => root.render(<ProjectRecentChats projectPath="Q" client={bad} />));
     await flush();
     expect(container.querySelector("[role=alert]")!.textContent).toContain("nope");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// What the backend took and what it dropped (`HandOff`): the note's "not sent" mark is exact
+
+describe("the not-sent mark follows what the backend says", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  type Held = { id: string; answer: (reply: HandOff) => void };
+
+  /** A chat whose next send stays in flight until the test answers it. */
+  async function inFlight(
+    over: Partial<AgentClient> = {},
+    history: Parameters<typeof fakeHistory>[0] = {},
+  ) {
+    const { client, saves } = fakeHistory(history);
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    const held: Held[] = [];
+    configureAgentRuntimeForTests({
+      ...mock,
+      start: async () => ({ chatId: "x", sessionId: "s" }),
+      send: (a: Parameters<AgentClient["send"]>[0]) =>
+        new Promise<HandOff>((answer) => held.push({ id: a.messageId, answer })),
+      cancel: async () => handOff(),
+      close: async () => handOff(),
+      ...over,
+    });
+    get().openPane();
+    const sent = get().sendMessage("in flight");
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    return { send: held[0]!, sent, saves };
+  }
+
+  const marks = (saves: { markdown: string }[]) =>
+    parseChatNote(saves[saves.length - 1]!.markdown).messages.map((m) => [m.text, !!m.unsent]);
+
+  it("a send that answers its message as dropped keeps the mark", async () => {
+    const { send, sent, saves } = await inFlight();
+    send.answer(handOff(false, [send.id]));
+    await sent;
+    await flushAgentChats();
+    expect(marks(saves)).toEqual([["in flight", true]]);
+  });
+
+  it("a drop named by another command is final, whichever answer comes last", async () => {
+    let id = "";
+    const { send, sent, saves } = await inFlight({
+      cancel: async () => handOff(true, [id]),
+    });
+    id = send.id;
+    await get().stop();
+    // the send's own answer, late, says nothing was dropped
+    send.answer(handOff());
+    await sent;
+    await flushAgentChats();
+    expect(marks(saves)).toEqual([["in flight", true]]);
+  });
+
+  it("a tab closed before the send answered still saves the cleared mark", async () => {
+    const { send, sent, saves } = await inFlight();
+    get().closeChat(get().activeChatId!);
+    await settle(10);
+    expect(marks(saves)).toEqual([["in flight", true]]);
+    send.answer(handOff());
+    await sent;
+    await vi.waitFor(() => expect(marks(saves)).toEqual([["in flight", false]]));
+  });
+
+  /** Closes the tab of the send in flight and reopens it, the note's read held. */
+  async function reopened() {
+    const load = deferredLoad();
+    const held = await inFlight({}, { load: load.load });
+    const id = get().activeChatId!;
+    get().closeChat(id);
+    await vi.waitFor(() => expect(held.saves).not.toHaveLength(0));
+    const markdown = held.saves.at(-1)!.markdown;
+    const opening = get().openSavedChat(id);
+    const read = async () => {
+      load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown });
+      await opening;
+    };
+    return { ...held, id, read };
+  }
+
+  it("a chat reopened while its send is in flight keeps the cleared mark", async () => {
+    const { send, sent, saves, read } = await reopened();
+    // the answer comes while the reopened tab is still loading
+    send.answer(handOff());
+    await sent;
+    await read();
+    expect(chat().turns[0]!.user?.unsent).toBeFalsy();
+    await flushAgentChats();
+    expect(marks(saves)).toEqual([["in flight", false]]);
+  });
+
+  it("a send answered after the chat was reopened clears the card's mark and its error", async () => {
+    const { send, sent, read } = await reopened();
+    await read();
+    expect(chat().error?.message).toBe("Not sent");
+    send.answer(handOff());
+    await sent;
+    expect(chat().turns[0]!.user?.unsent).toBeFalsy();
+    expect(chat().turns[0]!.status).toBe("completed");
+    expect(chat().error).toBeNull();
+    expect(chat().state).toBe("idle");
+  });
+
+  it("a steer answered after the chat was reopened clears its card's mark", async () => {
+    const load = deferredLoad();
+    let take!: () => void;
+    const steer = vi.fn(() => new Promise<HandOff>((r) => (take = () => r(handOff()))));
+    const { send, sent, saves } = await inFlight({ steer }, { load: load.load });
+    send.answer(handOff());
+    await sent;
+    const id = get().activeChatId!;
+    useAgentStore.setState((s) => ({
+      chats: { ...s.chats, [id]: { ...s.chats[id]!, state: "running" } },
+    }));
+    const steered = get().sendMessage("and this", { steer: true });
+    await vi.waitFor(() => expect(steer).toHaveBeenCalled());
+    get().closeChat(id);
+    await vi.waitFor(() =>
+      expect(marks(saves)).toEqual([
+        ["in flight", false],
+        ["and this", true],
+      ]),
+    );
+    const markdown = saves.at(-1)!.markdown;
+    const opening = get().openSavedChat(id);
+    load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown });
+    await opening;
+    const card = () => chat().turns[0]!.blocks.find((b) => b.kind === "steer");
+    expect(card()).toMatchObject({ undelivered: true });
+    take();
+    await steered;
+    expect(card()).not.toHaveProperty("undelivered");
+  });
+
+  it("a chat reopened before its close-time save landed keeps the message", async () => {
+    // the disk: a read gets the last save that landed, and a save can be held
+    let disk = serializeChatNote(NOTE_DOC());
+    let holding = false;
+    const held: (() => void)[] = [];
+    const { client } = fakeHistory({
+      load: async () => ({ summary: SUMMARY, markdown: disk }),
+      save: async (a) => {
+        if (holding) await new Promise<void>((done) => held.push(done));
+        disk = a.markdown;
+        return SUMMARY;
+      },
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests({
+      ...createMockAgentClient({ goldens: g }),
+      start: async () => ({ chatId: SUMMARY.chatId, sessionId: "s" }),
+      send: async () => handOff(),
+      close: async () => handOff(),
+    });
+    get().openPane();
+    await get().openSavedChat(SUMMARY.chatId);
+    holding = true;
+    await get().sendMessage("written just before closing");
+    get().closeChat(SUMMARY.chatId);
+    await vi.waitFor(() => expect(held).not.toHaveLength(0));
+    const opening = get().openSavedChat(SUMMARY.chatId);
+    await settle(10);
+    holding = false;
+    held.forEach((done) => done());
+    await opening;
+    expect(chat().turns.at(-1)!.user?.text).toBe("written just before closing");
+    await flushAgentChats();
+    await settle(10);
+    expect(parseChatNote(disk).messages.at(-1)!.text).toBe("written just before closing");
+  });
+
+  it("closing the reopened tab while it loads keeps what the answer still has to say", async () => {
+    const { send, sent, saves, id } = await reopened();
+    get().closeChat(id);
+    send.answer(handOff());
+    await sent;
+    await vi.waitFor(() => expect(marks(saves)).toEqual([["in flight", false]]));
+  });
+
+  it("a close that dropped the message keeps the mark", async () => {
+    let id = "";
+    const { send, sent, saves } = await inFlight({ close: async () => handOff(false, [id]) });
+    id = send.id;
+    get().closeChat(get().activeChatId!);
+    await settle(10);
+    send.answer(handOff());
+    await sent;
+    await settle(10);
+    expect(marks(saves)).toEqual([["in flight", true]]);
+  });
+
+  it("a Stop that found nothing is repeated once the message turns out taken", async () => {
+    const cancel = vi.fn(async () => handOff(cancel.mock.calls.length > 1));
+    const { send, sent, saves } = await inFlight({ cancel });
+    await get().stop();
+    expect(chat().error?.message).toBe("Not sent");
+    send.answer(handOff());
+    await sent;
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(2));
+    expect(chat().error).toBeNull();
+    expect(chat().state).toBe("cancelling");
+    expect(chat().turns).toHaveLength(1);
+    await flushAgentChats();
+    expect(marks(saves)).toEqual([["in flight", false]]);
+  });
+
+  it("a message refused after it was taken is marked again", async () => {
+    const { send, sent, saves } = await inFlight();
+    send.answer(handOff());
+    await sent;
+    get().ingest(get().activeChatId!, [{ type: "steer-undelivered", messageId: send.id }], 1);
+    await flushAgentChats();
+    expect(marks(saves)).toEqual([["in flight", true]]);
+  });
+
+  it("a steer waiting for its turn's end is in the saved note", () => {
+    let note = markDelivered(
+      recordSend(newNoteState("c1", null, 0), { messageId: "m1", text: "go", context: [], ts: 1 }),
+      "m1",
+    );
+    note = recordSteer(note, { messageId: "m2", text: "also this", context: [], ts: 2 });
+    const chatLike = {
+      chatId: "c1",
+      title: "x",
+      projectPath: null,
+      session: null,
+      resumeSessionId: null,
+    };
+    const saved = parseChatNote(buildNote(chatLike, note, 3).markdown);
+    expect(saved.messages.map((m) => [m.text, m.steer ?? false, m.unsent ?? false])).toEqual([
+      ["go", false, false],
+      ["also this", true, true],
+    ]);
+    // neither counted nor previewed while the backend has not taken it
+    expect(saved.meta).toMatchObject({ turns: 1, preview: "go" });
+    // the turn's end writes it once
+    const ended = recordEvents(note, goldens["permission-allow"]!, 4).note;
+    expect(
+      parseChatNote(buildNote(chatLike, ended, 5).markdown).messages.filter((m) => m.id === "m2"),
+    ).toHaveLength(1);
+  });
+
+  it("a reopened chat marks every message never taken, the last one not sent", () => {
+    let note = newNoteState("c1", null, 0);
+    note = recordSend(note, { messageId: "m1", text: "first", context: [], ts: 1 });
+    note = recordSend(note, { messageId: "m2", text: "second", context: [], ts: 2 });
+    const chatLike = {
+      chatId: "c1",
+      title: "x",
+      projectPath: null,
+      session: null,
+      resumeSessionId: null,
+    };
+    const doc = parseChatNote(buildNote(chatLike, note, 3).markdown);
+    expect(doc.meta).toMatchObject({ turns: 0, preview: null });
+    const reopened = chatFromNote(doc, { projectPath: null });
+    expect(reopened.turns.map((t) => [t.status, t.user?.unsent])).toEqual([
+      ["error", true],
+      ["error", true],
+    ]);
+    expect(reopened.error?.message).toBe("Not sent");
   });
 });

@@ -30,25 +30,25 @@ export const commands = {
 	 */
 	agentListModels: (backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentModel[]>("plugin:agent|agent_list_models", { backend }, options),
 	agentStart: (chatId: string, projectPath: string | null, resumeSessionId: string | null, settings: AgentSettings, appendSystemPrompt: string | null, backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<StartedIds>("plugin:agent|agent_start", { chatId, projectPath, resumeSessionId, settings, appendSystemPrompt, backend }, options),
-	agentSend: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_send", { chatId, messageId, text, context }, options),
+	agentSend: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_send", { chatId, messageId, text, context }, options),
 	/**
 	 * A steer: like `agent_send`, but forced into the running turn at once (`priority:"now"`: the
 	 * running tool or text is aborted) instead of queued after it (spec 3.13). `message_id` is the
 	 * receipt id the CLI echoes. With no running turn it is an ordinary send.
 	 */
-	agentSteer: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_steer", { chatId, messageId, text, context }, options),
+	agentSteer: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_steer", { chatId, messageId, text, context }, options),
 	/**
 	 * A message sent with Enter while a turn runs: written to the CLI at once as a plain line, which
 	 * it injects after the next tool result or runs after the turn (spec 3.13). `message_id` is the
 	 * receipt id the CLI echoes (`message-received`). Where no turn can take it, an ordinary send.
 	 */
-	agentQueue: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_queue", { chatId, messageId, text, context }, options),
+	agentQueue: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_queue", { chatId, messageId, text, context }, options),
 	/**
 	 * Takes a message written by `agent_queue` back before the CLI took it: `true` when it was still
 	 * waiting and will never run, `false` when the CLI already took it.
 	 */
 	agentUnqueue: (chatId: string, messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:agent|agent_unqueue", { chatId, messageId }, options),
-	agentCancel: (chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:agent|agent_cancel", { chatId }, options),
+	agentCancel: (chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_cancel", { chatId }, options),
 	agentPermission: (chatId: string, requestId: string, decision: PermissionDecision, persist: PermissionPersist | null, rules: string[] | null, message: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_permission", { chatId, requestId, decision, persist, rules, message }, options),
 	/** Answers an open question card; `answers` `None` declines it. */
 	agentAnswerQuestion: (chatId: string, requestId: string, answers: QuestionAnswer[] | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_answer_question", { chatId, requestId, answers }, options),
@@ -91,7 +91,7 @@ export const commands = {
 	 * servers and settings. `busy` (nothing done) while a turn or a permission card is open.
 	 */
 	agentReload: (chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ReloadOutcome>("plugin:agent|agent_reload", { chatId }, options),
-	agentClose: (chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_close", { chatId }, options),
+	agentClose: (chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_close", { chatId }, options),
 	/**
 	 * Rebind an open chat to another CLI session; the next spawn `--resume`s it. (Opening a saved
 	 * chat normally passes `resumeSessionId` to `agent_start` instead.)
@@ -468,8 +468,9 @@ delayMs?: number | null; cause: RetryCause }) & { allowances?: never; answers?: 
 /**
  *  Runner-originated: the CLI never acknowledged a steer within `Timing::steer_ack` (its
  *  `message_id` is the one `agent_steer` was given), or a message written with `agent_queue`
- *  is gone from the CLI's queue (never echoed, its turn failed, the user stopped). The
- *  message was not delivered.
+ *  is gone from the CLI's queue (never echoed, its turn failed, the user stopped), or a
+ *  message Writer still held was dropped with no command to answer (the backend failed to
+ *  start or kept exiting, `HandOff`). The message was not delivered.
  */
 ({ type: "steer-undelivered"; messageId: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
 /**
@@ -976,6 +977,20 @@ export type FolderInspection = {
 	hasProjectMd: boolean,
 	hasAgentsMd: boolean,
 	hasClaudeMd: boolean,
+};
+
+/**
+ *  What the backend took and what it dropped: the answer of `send`, `steer`, `queue`, `cancel` and
+ *  `close`. A message Writer handed to the backend, or still holds to hand over, is taken; `dropped`
+ *  names the ones Writer held and will never write (`close` also the written ones the backend never
+ *  acknowledged), so the pane marks exactly those "not sent". A drop that happens with no command to
+ *  answer is told as `steer-undelivered`.
+ */
+export type HandOff = {
+	/**  `cancel` only: it found a turn to stop (the pane hears it with events). */
+	stopped: boolean,
+	/**  The `message_id`s of the messages Writer will never write. */
+	dropped: string[],
 };
 
 export type ImportReport = {

@@ -111,7 +111,7 @@ export function parseStoredDate(value: string): StoredDate | null {
 }
 
 /** The UTC instant of a value written with an offset. */
-function instantOf(d: StoredDate): Date {
+export function instantOf(d: StoredDate): Date {
   const at = new Date(0);
   // setUTCFullYear: `Date.UTC` reads the years 0 to 99 as 1900 to 1999
   at.setUTCFullYear(d.year, d.month - 1, d.day);

@@ -382,6 +382,30 @@ fn a_busy_repository_does_not_hold_the_start_of_a_turn_up() {
     assert_eq!(subjects(&root).len(), 1);
 }
 
+/// The turn's message goes out once the budget is spent: a save that had not read the files by
+/// then commits nothing, since what it read may hold the agent's first edits. No failure is
+/// recorded and no baseline is noted.
+#[test]
+fn a_save_that_outlives_its_budget_commits_nothing_and_records_no_failure() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    write(&root, "a.md", "2");
+    vaults.written("main", &root, &[root.join("a.md")], Instant::now());
+    runtime::turn_started_within(app.handle(), &started(&root), Duration::ZERO);
+    assert_eq!(subjects(&root).len(), 1, "no commit");
+    assert!(vaults.failure_of("main").is_none(), "nothing failed");
+    assert!(
+        vaults.turn_starts.lock().is_empty(),
+        "no baseline was noted"
+    );
+    assert!(vaults.turn_running("main"), "the turn goes on");
+}
+
 /// A signer that records its pid (one line per call) and never answers, as 1Password does while
 /// it is locked; the vault's commits are signed by it.
 fn hung_signer(root: &Path, dir: &Path) -> std::path::PathBuf {

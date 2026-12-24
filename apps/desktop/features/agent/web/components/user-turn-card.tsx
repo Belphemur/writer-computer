@@ -138,6 +138,9 @@ export function UserTurnCard({
           </button>
         </span>
       )}
+      {message.unsent && (
+        <span className="mb-1 ml-1.5 inline-block text-[11px] text-text-muted">not sent</span>
+      )}
       {selections.length > 0 && (
         // Each selection the message carried, quoted as it was sent (one look, the transcript's
         // quote style), the typed message under them. Derived from the refs, so a reopened chat
@@ -181,7 +184,7 @@ export function UserTurnCard({
             {message.contextLabel}
           </span>
         )}
-        {chatId && !steer && !undelivered && (
+        {chatId && !steer && !undelivered && !message.unsent && (
           <BranchHereMenu
             chatId={chatId}
             userMessageId={message.messageId}
