@@ -471,7 +471,7 @@ impl HandoffComment {
     /// Bound the untrusted fields: `from`/`to` are single-line device ids cut to the shared cap and
     /// stripped of control characters; an empty, control-carrying or oversized display name is
     /// omitted (the seed falls back to the device id); `summary` is cut to the branch summary cap
-    /// and `reason` to [`MAX_HANDOFF_REASON_CHARS`], both at a character boundary with `…` when
+    /// and `reason` to [`max_handoff_reason_chars()`], both at a character boundary with `…` when
     /// shortened.
     pub fn sanitized(mut self) -> Self {
         self.from = clean_handoff_id(&self.from);

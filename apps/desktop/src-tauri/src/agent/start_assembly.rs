@@ -1,4 +1,4 @@
-//! The shared launch assembly (spec `SPECs/server-mode-spec.md` 2.6): Tauri-free construction of
+//! The shared launch assembly (spec `SPECs/server-mode-spec.md` §2.2 and §3.5): Tauri-free construction of
 //! `StartParams` used by both the desktop `agent_start` command and tests, installing the
 //! desktop `ChatPort` on the sessions' ports.
 

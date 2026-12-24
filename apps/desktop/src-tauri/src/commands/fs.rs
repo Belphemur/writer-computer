@@ -1088,9 +1088,9 @@ fn local_device_id<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<Strin
         .and_then(|dir| crate::device::existing_id(&dir))
 }
 
-/// [`relocate_in`] with the link pass admitting `edits`: the chat rename passes the acting device
-/// (`LinkEdits::All(device)`), while a caller that deliberately skips chat-note referrers passes
-/// `LinkEdits::ExceptChatNotes`.
+/// [`relocate_in`] with the link pass admitting `edits`: production callers pass the acting
+/// device (`LinkEdits::All(device)`); `LinkEdits::ExceptChatNotes` is the test-only skip-all
+/// policy that leaves every chat-note referrer untouched.
 pub(crate) fn relocate_in_filtered(
     root: &Path,
     index: Option<&crate::index::Index>,
