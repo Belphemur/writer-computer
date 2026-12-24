@@ -329,6 +329,19 @@ fn adopt_owned_handoff_validates_and_writes_exact_bytes() {
         "the local copy is older than the handoff snapshot"
     );
     assert_ne!(local_disk, final_md);
+    // same owner/epoch with different bytes refuses even when the local stamp is behind
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(load(&root, ID).unwrap().1, local_disk);
+
+    // a lower disk epoch is the pre-handoff state and is advanced by the adopt
+    let path = find(&root, ID).unwrap().unwrap();
+    let pre = patch::set_property(&final_md, K_OWNER, &json!("dev-a"), None).unwrap();
+    let pre = patch::set_property(&pre, K_OWNER_EPOCH, &json!(1), None).unwrap();
+    std::fs::write(&path, &pre).unwrap();
     let seen = std::sync::Mutex::new(Vec::new());
     let adopted = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &|p: &Path| {
         seen.lock().unwrap().push(p.to_path_buf())
@@ -336,7 +349,6 @@ fn adopt_owned_handoff_validates_and_writes_exact_bytes() {
     .unwrap();
     assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
     assert_eq!(load(&root, ID).unwrap().1, final_md, "byte exact");
-    let path = find(&root, ID).unwrap().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
         vec![path],
@@ -2281,6 +2293,22 @@ fn adopt_owned_handoff_same_epoch_requires_the_same_owner_and_no_rewind() {
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), local);
 
+    // same owner/epoch, different bytes with a LOWER stamp (a clock behind): still refused
+    let local_behind = patch::set_property(
+        &final_md.replace("Plan the Q4 review", "Local behind"),
+        K_UPDATED,
+        &json!(4000),
+        None,
+    )
+    .unwrap();
+    std::fs::write(&path, &local_behind).unwrap();
+    let err = adopt_owned_handoff(&root, ID, "dev-b", &final_md, epoch, &Quiet).unwrap_err();
+    assert!(
+        matches!(err, ChatStoreError::OwnershipChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), local_behind);
+
     // same epoch but a different owner: the fence is not ours
     let foreign_same_epoch =
         patch::set_property(&final_md, K_OWNER, &json!("dev-c"), None).unwrap();
@@ -2525,4 +2553,60 @@ fn ownership_writers_and_checks_require_a_real_device_id_shape() {
     assert_eq!(adopted.owner.as_deref(), Some("dev-b"));
     assert_eq!(max_handoff_device_id_chars(), 120);
     assert!(valid_owner_id("dev-a") && valid_owner_id("dev-b"));
+}
+
+#[test]
+fn handoff_refuses_a_malformed_expected_owner_without_writing() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    // hand-edit the note into a malformed owner that every other writer refuses
+    let disk = load(&root, ID).unwrap().1;
+    let malformed = patch::set_property(&disk, K_OWNER, &json!("dev a"), None).unwrap();
+    let path = find(&root, ID).unwrap().unwrap();
+    std::fs::write(&path, &malformed).unwrap();
+    let huge = format!("dev-{}", "a".repeat(200));
+    for bad in ["dev a", "", "dev/b", huge.as_str()] {
+        let expected = ExpectedWriter::at(Some(bad.to_string()), Some(1));
+        let err = handoff(
+            &root,
+            ID,
+            &expected,
+            "dev-b",
+            comment("dev-b", "Goal"),
+            5000,
+            &Quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ChatStoreError::Invalid(_)),
+            "{bad:?}: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            malformed,
+            "nothing written for {bad:?}"
+        );
+    }
+    // restore a valid owner and confirm the stored comment carries the validated ids
+    std::fs::write(&path, &disk).unwrap();
+    let meta = meta_from_text(&disk).unwrap().unwrap();
+    let (final_md, _) = handoff(
+        &root,
+        ID,
+        &ExpectedWriter::from_meta(&meta),
+        "dev-b",
+        HandoffComment {
+            from: "wrong-from".into(),
+            to: "wrong-to".into(),
+            ..comment("dev-b", "Goal")
+        },
+        5000,
+        &Quiet,
+    )
+    .unwrap();
+    let (_, body) = parse_note(&final_md).unwrap();
+    let c = body.handoff.expect("handoff comment");
+    assert_eq!(c.from, "dev-a");
+    assert_eq!(c.to, "dev-b");
 }

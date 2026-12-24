@@ -1708,17 +1708,28 @@ pub fn handoff(
     let text = read_whole(&abs)?;
     let meta = meta_from_text(&text)?
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    // the expected owner is the `from` of the handoff comment and must itself be a real device
+    // id: a hand-edited note naming a malformed owner (or a caller passing one) is refused
+    // before the exact comparison
+    if !expected.owner.as_deref().is_some_and(valid_owner_id) {
+        return Err(ChatStoreError::Invalid(
+            "the expected owner id is not a valid device id".into(),
+        ));
+    }
     check_exact(&meta, expected)?;
     let new_epoch = meta
         .owner_epoch
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| ChatStoreError::Invalid("the chat owner epoch is at its maximum".into()))?;
-    let mut c = comment.sanitized();
+    // assign the validated ids before sanitizing so the stored comment is always exactly the
+    // validated `from`/`to`
+    let mut c = comment;
     c.from = expected.owner.clone().unwrap_or_default();
     c.to = target.clone();
     c.epoch = new_epoch;
     c.at = now;
+    let c = c.sanitized();
     let mut t = set(&text, K_OWNER, &json!(target))?;
     t = set(&t, K_OWNER_EPOCH, &json!(new_epoch))?;
     t = set(&t, K_OWNER_AT, &json!(now))?;
@@ -1781,9 +1792,10 @@ pub fn adopt_owned_handoff(
             let owned = disk_meta.owner.is_some();
             // one fence advance per handoff: a lower disk epoch is the pre-handoff state
             // (even when another owner wrote it, or legacy/unowned at epoch 0) and is
-            // overwritten; a higher epoch moved past this handoff and refuses; the same
-            // epoch is the same owner's content, so an exact replay is a no-op and
-            // newer/equal-stamped different bytes refuse rather than rewind.
+            // overwritten; a higher epoch moved past this handoff and refuses; at the same
+            // epoch only an exact replay is an idempotent no-op: same-owner different bytes
+            // refuse whatever the wall-clock `updated_at` says (it may skew), never rewind a
+            // local edit.
             let disk_epoch = disk_meta.owner_epoch.unwrap_or(0);
             if disk_epoch > expected_epoch {
                 return Err(ownership_changed(&disk_meta));
@@ -1798,11 +1810,9 @@ pub fn adopt_owned_handoff(
                         remember(root, chat_id, &a);
                         return finish(root, &a);
                     }
-                    // the note moved on since the handoff snapshot (same owner/epoch but newer or
-                    // equal-stamped different content): refuse instead of rewinding it
-                    if disk_meta.updated_at >= meta.updated_at {
-                        return Err(ownership_changed(&disk_meta));
-                    }
+                    // same owner and epoch with different bytes: the local note moved on (or
+                    // another adopter wrote it); equal epoch is never a safe overwrite
+                    return Err(ownership_changed(&disk_meta));
                 }
             }
             a

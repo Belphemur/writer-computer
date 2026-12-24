@@ -42,8 +42,8 @@
           "id": "toolu_ex",
           "tool": "Agent",
           "input": {
-            "subagent_type": "writer-explorer",
-            "description": "Find notes about pricing"
+            "description": "Find notes about pricing",
+            "subagent_type": "writer-explorer"
           },
           "outcome": "ok",
           "sub": {
@@ -57,8 +57,8 @@
           "id": "toolu_wk",
           "tool": "Agent",
           "input": {
-            "subagent_type": "writer-worker",
-            "description": "Fix the typo in Plan"
+            "description": "Fix the typo in Plan",
+            "subagent_type": "writer-worker"
           },
           "outcome": "ok",
           "sub": {

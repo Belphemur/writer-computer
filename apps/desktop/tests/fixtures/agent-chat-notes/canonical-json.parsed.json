@@ -1,0 +1,62 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Canonical JSON",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": null,
+    "sessionId": null,
+    "project": null,
+    "projectPath": null,
+    "cliVersion": null,
+    "model": null,
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 10,
+      "outputTokens": 5,
+      "costUsd": 1e-7
+    },
+    "preview": null
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "assistant",
+      "id": "m1",
+      "at": 1794906720000,
+      "text": "Done.",
+      "reason": "completed",
+      "tools": [
+        {
+          "id": "t1",
+          "tool": "X",
+          "input": {
+            "b": 2,
+            "n": 1,
+            "z": [
+              1e-7,
+              100000000000000000000,
+              0.5
+            ]
+          },
+          "outcome": "ok",
+          "writerCommand": {
+            "command": "create",
+            "input": {
+              "a": 2,
+              "b": 1
+            },
+            "streamed": [
+              "x"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Canonical JSON\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\nwriter-chat-usage:\n  inputTokens: 10\n  outputTokens: 5\n  costUsd: 1e-7\n---\n\n## assistant · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m1\",\"at\":1794906720000,\"reason\":\"completed\"} -->\n\nDone.\n\n<!-- writer:tools [{\"id\":\"t1\",\"tool\":\"X\",\"input\":{\"b\":2,\"n\":1,\"z\":[1e-7,100000000000000000000,0.5]},\"outcome\":\"ok\",\"writerCommand\":{\"command\":\"create\",\"input\":{\"a\":2,\"b\":1},\"streamed\":[\"x\"]}}] -->\n"
+}

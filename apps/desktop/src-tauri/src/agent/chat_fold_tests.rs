@@ -484,6 +484,7 @@ fn malformed_fields_match_the_ts_projection() {
         "tool-roundtrip",
         "reordered-changes",
         "whitespace-edges",
+        "canonical-json",
     ] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(
@@ -869,4 +870,30 @@ fn normalize_text_matches_ts_for_unicode_whitespace_and_lone_cr_edge_lines() {
         let serialized = serialize_message(&msg);
         assert!(serialized.ends_with("\n\nhello"), "{serialized:?}");
     }
+}
+
+#[test]
+fn js_number_and_json_writer_match_ecmascript() {
+    // expectations from node `String(x)` / `JSON.stringify(x)` for the same values
+    for (x, want) in [
+        (1.0, "1"),
+        (1e20, "100000000000000000000"),
+        (1e-7, "1e-7"),
+        (-0.0, "0"),
+        (0.5, "0.5"),
+        (100000.0, "100000"),
+        (1e21, "1e+21"),
+        (1e-6, "0.000001"),
+        (1.5e-7, "1.5e-7"),
+    ] {
+        assert_eq!(super::format_js_number(x), want, "{x}");
+    }
+    let value: Value = serde_json::from_str(
+        r#"{"n":1.0,"b":2,"z":[1e-7,1e20,0.5],"s":"a<b>","u":null,"big":9007199254740992}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        super::js_json(&value),
+        r#"{"b":2,"big":9007199254740992,"n":1,"s":"a<b>","u":null,"z":[1e-7,100000000000000000000,0.5]}"#
+    );
 }

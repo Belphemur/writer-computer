@@ -409,7 +409,7 @@ function fmLines(meta: ChatNoteMeta): string[] {
     out.push("writer-chat-usage:");
     out.push(`  inputTokens: ${meta.usage.inputTokens}`);
     out.push(`  outputTokens: ${meta.usage.outputTokens}`);
-    out.push(`  costUsd: ${meta.usage.costUsd}`);
+    out.push(`  costUsd: ${canonicalJsonStringify(meta.usage.costUsd)}`);
   }
   str("writer-chat-preview", meta.preview);
   str("writer-chat-owner", meta.owner ?? null);
@@ -468,6 +468,45 @@ function parseHeaderTime(s: string): number {
 /** JSON that is safe inside an HTML comment: `<` and `>` become unicode escapes. */
 function commentJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+/** Compare two strings by Unicode code point (the twin of Rust's UTF-8 byte / code-point order). */
+function compareCodePoints(a: string, b: string): number {
+  const aa = Array.from(a);
+  const bb = Array.from(b);
+  const n = Math.min(aa.length, bb.length);
+  for (let i = 0; i < n; i++) {
+    const ca = aa[i]!.codePointAt(0)!;
+    const cb = bb[i]!.codePointAt(0)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+  }
+  return aa.length - bb.length;
+}
+
+/** Canonical raw JSON: compact, object keys sorted by Unicode code point, arrays in order,
+ *  strings/numbers handled by `JSON.stringify` (JS number spelling is the reference), non-finite
+ *  numbers as `null`. The twin of Rust `chat_fold::write_js_json`. */
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJsonStringify(v)).join(",")}]`;
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec)
+    .filter((k) => rec[k] !== undefined)
+    .sort(compareCodePoints);
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonStringify(rec[k])}`).join(",")}}`;
+}
+
+/** The same canonical shape as a JS value (object keys in code-point order) so that
+ *  `JSON.stringify` of a note payload emits the canonical raw-JSON order. */
+function canonicalizeJson(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => (v === undefined ? null : canonicalizeJson(v)));
+  const rec = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(rec).sort(compareCodePoints)) {
+    if (rec[key] !== undefined) out[key] = canonicalizeJson(rec[key]);
+  }
+  return out;
 }
 
 function clampChars(s: string, max: number): string {
@@ -958,9 +997,14 @@ function normalizeSummaryQuote(v: unknown): ChatNoteSummary | null {
 function normalizeToolEntry(v: unknown): ChatNoteTool | null {
   if (!isToolEntry(v)) return null;
   const out: ChatNoteTool = { ...v };
+  if ("input" in v) out.input = canonicalizeJson(v.input);
   if (v.writerCommand !== null && v.writerCommand !== undefined) {
     const w = v.writerCommand;
-    out.writerCommand = { command: w.command, input: w.input, streamed: w.streamed };
+    out.writerCommand = {
+      command: w.command,
+      input: canonicalizeJson(w.input),
+      streamed: w.streamed,
+    };
     if (typeof w.vault === "string") out.writerCommand.vault = w.vault;
   }
   if (v.ask !== null && v.ask !== undefined) {

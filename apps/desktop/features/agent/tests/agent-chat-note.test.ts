@@ -7,6 +7,7 @@ import {
   ESCAPE,
   MAX_HANDOFF_FROM_NAME_CHARS,
   MAX_HANDOFF_REASON_CHARS,
+  canonicalJsonStringify,
   capToolInput,
   contextLine,
   emptyMeta,
@@ -476,6 +477,18 @@ describe("helpers", () => {
     ).toBe("[[Plan]], #client, Clients/, selection of [[A]] (lines 3-9), project sources (1)");
   });
 
+  it("spells raw JSON numbers and keys like the Rust canonical writer", () => {
+    for (const x of [1.0, 1e20, 1e-7, -0, 0.5, 100000, 1e21, 1e-6, 1.5e-7]) {
+      expect(canonicalJsonStringify(x), String(x)).toBe(String(x));
+    }
+    expect(canonicalJsonStringify({ n: 1.0, b: 2, z: [1e-7, 1e20, 0.5] })).toBe(
+      '{"b":2,"n":1,"z":[1e-7,100000000000000000000,0.5]}',
+    );
+    expect(canonicalJsonStringify({ "\u{1F600}": 1, "\uFFFF": 2, a: 3 })).toBe(
+      '{"a":3,"\uFFFF":2,"\u{1F600}":1}',
+    );
+  });
+
   it("derives titles from the first message", () => {
     expect(titleFromMessage("  hello\n world ")).toBe("hello world");
     expect(titleFromMessage("x".repeat(100)).length).toBe(60);
@@ -794,6 +807,7 @@ describe("malformed note fields follow the shared strict rules", () => {
       "tool-roundtrip",
       "reordered-changes",
       "whitespace-edges",
+      "canonical-json",
     ]) {
       const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
       const parsed = parseChatNote(text);

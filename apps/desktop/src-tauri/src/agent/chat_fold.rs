@@ -522,6 +522,7 @@ pub struct Ask {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WriterCommandNote {
     pub command: String,
+    #[serde(deserialize_with = "de_js_value")]
     pub input: Value,
     pub streamed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -574,7 +575,7 @@ impl<'de> Deserialize<'de> for Tool {
                             t.order.push("tool");
                         }
                         "input" => {
-                            t.input = map.next_value()?;
+                            t.input = js_value(map.next_value()?);
                             t.order.push("input");
                         }
                         "outcome" => {
@@ -629,6 +630,9 @@ pub(crate) fn filter_tool_entries(value: &Value) -> Option<Value> {
             .filter_map(|item| {
                 let tool: Tool = serde_json::from_value(item.clone()).ok()?;
                 let mut obj = item.as_object()?.clone();
+                if obj.contains_key("input") {
+                    obj.insert("input".into(), serde_json::to_value(&tool.input).ok()?);
+                }
                 if let Some(w) = &tool.writer_command {
                     obj.insert("writerCommand".into(), serde_json::to_value(w).ok()?);
                 }
@@ -1729,6 +1733,174 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
+fn de_js_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    Value::deserialize(d).map(js_value)
+}
+
+/// A raw JSON value in JS number semantics: an integral finite number becomes an integer
+/// (`JSON.parse("1.0")` is `1` in JS), non-integral stays f64, and object keys are sorted by
+/// Unicode code point like the canonical writer. The TS twin canonicalizes the same way.
+fn js_value(v: Value) -> Value {
+    match v {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if n.as_i64().is_none() && n.as_u64().is_none() && f.is_finite() {
+                    if f == 0.0 {
+                        return Value::Number(serde_json::Number::from(0i64));
+                    }
+                    if f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9223372036854775808.0 {
+                        return Value::Number(serde_json::Number::from(f as i64));
+                    }
+                    if f.fract() == 0.0 && f > 0.0 && f < 18446744073709551616.0 {
+                        return Value::Number(serde_json::Number::from(f as u64));
+                    }
+                }
+                Value::Number(n)
+            } else {
+                Value::Number(n)
+            }
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(js_value).collect()),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::new();
+            for k in keys {
+                if let Some(val) = map.get(k) {
+                    sorted.insert(k.clone(), js_value(val.clone()));
+                }
+            }
+            Value::Object(sorted)
+        }
+        other => other,
+    }
+}
+
+/// The ECMAScript `Number::toString` spelling of a finite number (the twin of JS `String(x)` and
+/// `JSON.stringify(x)`): plain decimal within the shortest-decimal range, exponent notation
+/// outside it. Rust's `{:e}` gives the same shortest round-trip digits, which this formats by
+/// the ECMA-262 rules.
+pub(crate) fn format_js_number(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x == 0.0 {
+        return "0".into();
+    }
+    if x.is_infinite() {
+        return if x < 0.0 {
+            "-Infinity".into()
+        } else {
+            "Infinity".into()
+        };
+    }
+    let neg = x < 0.0;
+    let ax = x.abs();
+    let sci = format!("{:e}", ax);
+    let Some((mant, exp)) = sci.split_once('e') else {
+        return sci;
+    };
+    let Ok(exp) = exp.parse::<i32>() else {
+        return sci;
+    };
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let digits = digits.trim_end_matches('0');
+    let k = digits.len() as i32;
+    let n = exp + 1;
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if k <= n && n <= 21 {
+        out.push_str(digits);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    } else if k == 1 {
+        out.push_str(digits);
+        out.push('e');
+        out.push(if n > 0 { '+' } else { '-' });
+        out.push_str(&(n - 1).abs().to_string());
+    } else {
+        out.push_str(&digits[..1]);
+        out.push('.');
+        out.push_str(&digits[1..]);
+        out.push('e');
+        out.push(if n > 0 { '+' } else { '-' });
+        out.push_str(&(n - 1).abs().to_string());
+    }
+    out
+}
+
+/// One canonical raw-JSON value: compact, object keys sorted by Unicode code point (serde_json's
+/// map order), JS number spelling, and non-finite numbers as `null` (the twin of TS
+/// `canonicalJsonStringify`).
+pub(crate) fn write_js_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() {
+                    out.push_str(&format_js_number(f));
+                } else {
+                    out.push_str("null");
+                }
+            } else {
+                out.push_str("null");
+            }
+        }
+        Value::String(s) => out.push_str(&json_str(s)),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, item) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_js_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_str(key));
+                out.push(':');
+                if let Some(item) = map.get(key) {
+                    write_js_json(item, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn js_json(v: &Value) -> String {
+    let mut out = String::new();
+    write_js_json(v, &mut out);
+    out
+}
+
 fn finish_reason_str(r: TurnFinishReason) -> &'static str {
     match r {
         TurnFinishReason::Completed => "completed",
@@ -1816,7 +1988,7 @@ fn fm_lines(meta: &NoteMeta) -> Vec<String> {
         out.push("writer-chat-usage:".into());
         out.push(format!("  inputTokens: {}", u.input_tokens));
         out.push(format!("  outputTokens: {}", u.output_tokens));
-        out.push(format!("  costUsd: {}", u.cost_usd));
+        out.push(format!("  costUsd: {}", format_js_number(u.cost_usd)));
     }
     push_fm_str(&mut out, "writer-chat-preview", meta.preview.as_deref());
     push_fm_str(&mut out, "writer-chat-owner", meta.owner.as_deref());
@@ -1896,13 +2068,32 @@ fn serialize_sub(sub: &Sub) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
+fn serialize_writer_command(w: &WriterCommandNote) -> String {
+    let mut parts = vec![
+        format!("\"command\":{}", json_str(&w.command)),
+        format!("\"input\":{}", js_json(&w.input)),
+        format!(
+            "\"streamed\":[{}]",
+            w.streamed
+                .iter()
+                .map(|s| json_str(s))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ];
+    if let Some(v) = &w.vault {
+        parts.push(format!("\"vault\":{}", json_str(v)));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
 fn serialize_tool(t: &Tool) -> String {
     let mut parts: Vec<String> = Vec::new();
     for key in &t.order {
         let value = match *key {
             "id" => json_str(&t.id),
             "tool" => json_str(&t.tool),
-            "input" => serde_json::to_string(&t.input).unwrap_or_else(|_| "null".into()),
+            "input" => js_json(&t.input),
             "outcome" => {
                 serde_json::to_string(&t.outcome).unwrap_or_else(|_| "\"rejected\"".into())
             }
@@ -1916,7 +2107,7 @@ fn serialize_tool(t: &Tool) -> String {
                 None => "null".into(),
             },
             "writerCommand" => match &t.writer_command {
-                Some(w) => serde_json::to_string(w).unwrap_or_else(|_| "null".into()),
+                Some(w) => serialize_writer_command(w),
                 None => "null".into(),
             },
             "ask" => match &t.ask {

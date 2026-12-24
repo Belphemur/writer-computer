@@ -58,6 +58,7 @@ fn golden_notes_parse_to_the_shared_json() {
         "queued",
         "unsent",
         "branched",
+        "canonical-json",
     ] {
         let (meta, body) = parse_note(&fixture(&format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(&fixture(&format!("{name}.parsed.json"))).unwrap();
