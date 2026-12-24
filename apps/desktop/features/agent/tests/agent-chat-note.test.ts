@@ -421,6 +421,12 @@ describe("chat note golden files", () => {
     expect(() => parseChatNote(`---\nwriter-chat-id: ${ID}\ncustom: 1\n...\n`)).toThrow(
       /frontmatter/,
     );
+    // the shared fixtures the Rust store also rejects at its chat-note boundary
+    for (const name of ["frontmatter-dots-close.md", "frontmatter-opening-spaces.md"]) {
+      expect(() => parseChatNote(readFileSync(join(FIXTURES, name), "utf8")), name).toThrow(
+        /a chat note needs frontmatter/,
+      );
+    }
   });
 });
 
@@ -826,6 +832,8 @@ describe("malformed note fields follow the shared strict rules", () => {
       "reordered-changes",
       "whitespace-edges",
       "canonical-json",
+      "frontmatter-crlf",
+      "frontmatter-dots-then-fence",
     ]) {
       const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
       const parsed = parseChatNote(text);

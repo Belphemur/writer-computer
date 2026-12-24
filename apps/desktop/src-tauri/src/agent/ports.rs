@@ -20,7 +20,6 @@ use super::skills_wiring::SkillsAdapter;
 use super::tool_route::Route;
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
-use crate::index::frontmatter;
 use crate::state::WorkspaceState;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -333,7 +332,7 @@ impl ChatPort for DesktopChats {
             FreshStart::NoSession => {
                 let (_, markdown) = chat_store::load(root, chat_id).ok()?;
                 let meta = chat_store::meta_from_text(&markdown).ok()??;
-                let body_start = frontmatter::split(&markdown).body_start;
+                let body_start = chat_store::chat_frontmatter(&markdown)?.body_start;
                 let comment = chat_store::parse_body(&markdown[body_start..]).handoff?;
                 let device = (self.device_id)()?;
                 if meta.owner.as_deref() != Some(device.as_str())

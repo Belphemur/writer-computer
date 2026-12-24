@@ -2320,31 +2320,113 @@ pub fn serialize_note(doc: &ChatNoteDoc) -> String {
 // ---------------------------------------------------------------------------------------------
 // Parse (mirror of `parseChatNote`, for reloads from disk)
 
+/// The key of one frontmatter line under the TS `splitBlocks` shape (`chat-note.ts`): a quoted
+/// double or single key, or a key starting with a character that is not note whitespace, `#`,
+/// `:` or `-`; the colon comes after optional note whitespace and must be followed by note
+/// whitespace or the end of the line. One leading and one trailing quote are removed. The
+/// whitespace classes use the shared note whitespace set (`note_ws`, twin `[\s\u0085]`).
+fn block_key(line: &str) -> Option<String> {
+    if line.starts_with('"') {
+        if let Some(end) = double_quoted_end(line) {
+            return key_before_colon(line, end).map(unquote_key);
+        }
+    } else if line.starts_with('\'') {
+        if let Some(end) = single_quoted_end(line) {
+            return key_before_colon(line, end).map(unquote_key);
+        }
+    }
+    let first = line.chars().next()?;
+    if note_ws(first) || matches!(first, '#' | ':' | '-') {
+        return None;
+    }
+    let colon = line.find(':')?;
+    let key = trim_note_ws_end(&line[..colon]);
+    if key.is_empty() {
+        return None;
+    }
+    let after = &line[colon + 1..];
+    if !after.is_empty() && !note_ws(after.chars().next()?) {
+        return None;
+    }
+    Some(unquote_key(key))
+}
+
+fn double_quoted_end(line: &str) -> Option<usize> {
+    let mut i = 1;
+    while i < line.len() {
+        let c = line[i..].chars().next()?;
+        if c == '\\' {
+            let j = i + c.len_utf8();
+            let next = line[j..].chars().next()?;
+            i = j + next.len_utf8();
+        } else if c == '"' {
+            return Some(i + 1);
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    None
+}
+
+fn single_quoted_end(line: &str) -> Option<usize> {
+    let mut i = 1;
+    while i < line.len() {
+        let c = line[i..].chars().next()?;
+        if c == '\'' {
+            let j = i + 1;
+            if line[j..].starts_with('\'') {
+                i = j + 1;
+            } else {
+                return Some(j);
+            }
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    None
+}
+
+fn key_before_colon(line: &str, key_end: usize) -> Option<&str> {
+    let mut i = key_end;
+    loop {
+        let c = line[i..].chars().next()?;
+        if c == ':' {
+            let after = &line[i + 1..];
+            if !after.is_empty() && !note_ws(after.chars().next()?) {
+                return None;
+            }
+            return Some(&line[..key_end]);
+        }
+        if !note_ws(c) {
+            return None;
+        }
+        i += c.len_utf8();
+    }
+}
+
+fn trim_note_ws_end(s: &str) -> &str {
+    s.trim_end_matches(note_ws)
+}
+
+fn unquote_key(key: &str) -> String {
+    let mut k = key;
+    if k.starts_with(['"', '\'']) {
+        k = &k[1..];
+    }
+    if k.ends_with(['"', '\'']) {
+        k = &k[..k.len() - 1];
+    }
+    k.to_string()
+}
+
 fn parse_extra_frontmatter(text: &str) -> String {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let normalized = text.replace("\r\n", "\n");
-    let Some(rest) = normalized.strip_prefix("---\n") else {
+    let Some(chat) = chat_store::chat_frontmatter(text) else {
         return String::new();
     };
-    // the closing fence is the TS `FM_RE` line rule (`---` + optional spaces/tabs, `...` never
-    // closes): a `---`-prefixed line inside a value or key stays part of the block
-    let Some(end) = crate::index::frontmatter::ts_closing_fence_end(rest) else {
-        return String::new();
-    };
-    let fm = &rest[..end];
+    let fm: &str = &chat.fm;
     let mut blocks: Vec<(String, String)> = Vec::new();
     for line in fm.split('\n') {
-        let continuation = line.chars().next().is_some_and(|c| c.is_whitespace())
-            || line.trim_start().starts_with('-')
-            || line.trim_start().starts_with('#');
-        let key = if continuation {
-            None
-        } else {
-            line.split_once(':')
-                .map(|(k, _)| k.trim().trim_matches('"').trim_matches('\'').to_string())
-                .filter(|k| !k.is_empty())
-        };
-        if let Some(k) = key {
+        if let Some(k) = block_key(line) {
             blocks.push((k, line.to_string()));
         } else if let Some(last) = blocks.last_mut() {
             last.1.push('\n');
@@ -2360,7 +2442,7 @@ fn parse_extra_frontmatter(text: &str) -> String {
 }
 
 fn parse_session_changes(text: &str) -> Option<Vec<FileChangeSummary>> {
-    let body_start = crate::index::frontmatter::split(text).body_start;
+    let body_start = chat_store::chat_frontmatter(text).map_or(0, |c| c.body_start);
     // the last valid block before the first message wins, like the TS `parseBody`
     let mut found = None;
     for line in text[body_start..].lines() {
@@ -2388,8 +2470,8 @@ fn parse_session_changes(text: &str) -> Option<Vec<FileChangeSummary>> {
 /// Parse a chat note into the fold's state (the Rust twin of `parseChatNote`).
 pub fn parse_note(text: &str) -> Result<NoteState, String> {
     let (meta, body) = chat_store::parse_note(text).map_err(|e| e.to_string())?;
-    let model_default = crate::index::patch::read_properties(text)
-        .ok()
+    let model_default = chat_store::chat_frontmatter(text)
+        .and_then(|c| crate::index::patch::properties_from_fm(c.fm.as_ref()).ok())
         .and_then(|props| {
             props
                 .into_iter()

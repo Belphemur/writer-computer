@@ -107,13 +107,11 @@ pub struct NoteProperty {
     pub vtype: &'static str,
 }
 
-/// Frontmatter properties in file order. No frontmatter gives an empty list;
-/// unparsable frontmatter is an error.
-pub fn read_properties(text: &str) -> Result<Vec<NoteProperty>, PatchError> {
-    let Some(span) = fm_span(text) else {
-        return Ok(Vec::new());
-    };
-    let data = frontmatter::parse_frontmatter(&text[span.fm_start..span.fm_end]);
+/// Properties of one frontmatter block's text (the bytes between the fences), in file order.
+/// `read_properties` slices the block with the index fence rule and calls this; the chat store
+/// passes its own TS-rule slice so both note kinds share the one YAML parse.
+pub fn properties_from_fm(fm: &str) -> Result<Vec<NoteProperty>, PatchError> {
+    let data = frontmatter::parse_frontmatter(fm);
     if let Some(e) = data.error {
         return Err(PatchError::Unparsable(e));
     }
@@ -130,6 +128,15 @@ pub fn read_properties(text: &str) -> Result<Vec<NoteProperty>, PatchError> {
             vtype: p.vtype,
         })
         .collect())
+}
+
+/// Frontmatter properties in file order. No frontmatter gives an empty list;
+/// unparsable frontmatter is an error.
+pub fn read_properties(text: &str) -> Result<Vec<NoteProperty>, PatchError> {
+    let Some(span) = fm_span(text) else {
+        return Ok(Vec::new());
+    };
+    properties_from_fm(&text[span.fm_start..span.fm_end])
 }
 
 /// The map property a dotted set or remove addresses, if any (`metadata.version` -> `metadata`):

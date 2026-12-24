@@ -1323,7 +1323,7 @@ fn cli_move(root: &Path, index: &crate::index::Index, from: &str, to: &str) {
 
 fn body_text(root: &Path) -> String {
     let t = load(root, ID).unwrap().1;
-    t[frontmatter::split(&t).body_start..].to_string()
+    t[crate::index::frontmatter::split(&t).body_start..].to_string()
 }
 
 #[test]

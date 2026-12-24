@@ -54,7 +54,6 @@
 use super::events::{
     ChatSummary, FileChangeSummary, TitleSource, TurnChangesSummary, TurnFinishReason,
 };
-use crate::index::frontmatter::{self, fm_span};
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::vault_ops::{self, VaultOpError};
 use parking_lot::Mutex;
@@ -1035,52 +1034,130 @@ fn prop_bool(props: &[NoteProperty], name: &str) -> bool {
     }
 }
 
+/// The TS chat-note frontmatter rule (`chat-note.ts` `FM_RE`): a leading BOM is skipped and
+/// CRLF line endings read as LF; line 1 must be exactly `---`, and the block closes on a line
+/// that is `---` followed only by spaces or tabs (never `...`), which must itself follow a
+/// newline (an empty block is `---\n\n---`). `fm` is the block text with LF line endings, and
+/// `body_start` the byte offset after the closing fence line (or `text.len()` when the fence ends
+/// the file). `None` when no such block opens and closes.
+pub struct ChatFrontmatter<'a> {
+    pub fm: std::borrow::Cow<'a, str>,
+    pub body_start: usize,
+}
+
+pub(crate) fn chat_frontmatter(text: &str) -> Option<ChatFrontmatter<'_>> {
+    let bom = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let after = &text[bom..];
+    let open_nl = after.find('\n')?;
+    let open_raw = &after[..open_nl];
+    let open_line = open_raw.strip_suffix('\r').unwrap_or(open_raw);
+    if open_line != "---" {
+        return None;
+    }
+    let fm_start = bom + open_nl + 1;
+    let tail = &text[fm_start..];
+    if !tail.contains('\r') {
+        let end = crate::index::frontmatter::ts_closing_fence_end(tail)?;
+        let close_start = end + 1;
+        let body_start = match tail[close_start..].find('\n') {
+            Some(i) => fm_start + close_start + i + 1,
+            None => text.len(),
+        };
+        return Some(ChatFrontmatter {
+            fm: std::borrow::Cow::Borrowed(&tail[..end]),
+            body_start,
+        });
+    }
+    let mut line_start = fm_start;
+    let mut first = true;
+    loop {
+        let rest = &text[line_start..];
+        let rel_nl = rest.find('\n');
+        let line_raw = match rel_nl {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        let line = match rel_nl {
+            Some(_) => line_raw.strip_suffix('\r').unwrap_or(line_raw),
+            None => line_raw,
+        };
+        if !first && line.trim_end_matches([' ', '\t']) == "---" {
+            let fm_raw = &text[fm_start..line_start - 1];
+            let fm_raw = fm_raw.strip_suffix('\r').unwrap_or(fm_raw);
+            let fm = if fm_raw.contains("\r\n") {
+                std::borrow::Cow::Owned(fm_raw.replace("\r\n", "\n"))
+            } else {
+                std::borrow::Cow::Borrowed(fm_raw)
+            };
+            let body_start = rel_nl.map_or(text.len(), |i| line_start + i + 1);
+            return Some(ChatFrontmatter { fm, body_start });
+        }
+        line_start += rel_nl? + 1;
+        first = false;
+    }
+}
+
+/// The properties of a chat note's frontmatter under the TS fence rule (empty when absent).
+fn chat_properties(text: &str) -> Result<Vec<NoteProperty>> {
+    match chat_frontmatter(text) {
+        Some(c) => Ok(patch::properties_from_fm(c.fm.as_ref())?),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// The chat metadata of a note, or `None` when it has no `writer-chat-id` (not a chat note).
 pub fn meta_from_text(text: &str) -> Result<Option<ChatMeta>> {
-    let props = patch::read_properties(text)?;
-    let Some(chat_id) = prop_str(&props, K_ID) else {
-        return Ok(None);
-    };
-    let usage = match prop(&props, K_USAGE) {
+    Ok(meta_from_props(&chat_properties(text)?))
+}
+
+fn meta_from_props(props: &[NoteProperty]) -> Option<ChatMeta> {
+    let chat_id = prop_str(props, K_ID)?;
+    let usage = match prop(props, K_USAGE) {
         Some(v @ Value::Object(m)) if !m.is_empty() => super::chat_fold::normalize_note_usage(v),
         _ => None,
     };
-    Ok(Some(ChatMeta {
-        title: prop_str(&props, K_TITLE).unwrap_or_else(|| "New chat".into()),
-        title_renamed: prop_bool(&props, K_RENAMED),
-        title_auto: prop_bool(&props, K_TITLE_AUTO),
-        backend: prop_str(&props, K_BACKEND),
-        session_id: prop_str(&props, K_SESSION),
-        project: prop_str(&props, K_PROJECT),
-        project_path: prop_str(&props, K_PROJECT_PATH),
-        cli_version: prop_str(&props, K_CLI_VERSION),
-        model: prop_str(&props, K_MODEL),
-        created_at: prop_i64(&props, K_CREATED).unwrap_or(0),
-        updated_at: prop_i64(&props, K_UPDATED).unwrap_or(0),
-        turns: prop_i64(&props, K_TURNS)
+    Some(ChatMeta {
+        title: prop_str(props, K_TITLE).unwrap_or_else(|| "New chat".into()),
+        title_renamed: prop_bool(props, K_RENAMED),
+        title_auto: prop_bool(props, K_TITLE_AUTO),
+        backend: prop_str(props, K_BACKEND),
+        session_id: prop_str(props, K_SESSION),
+        project: prop_str(props, K_PROJECT),
+        project_path: prop_str(props, K_PROJECT_PATH),
+        cli_version: prop_str(props, K_CLI_VERSION),
+        model: prop_str(props, K_MODEL),
+        created_at: prop_i64(props, K_CREATED).unwrap_or(0),
+        updated_at: prop_i64(props, K_UPDATED).unwrap_or(0),
+        turns: prop_i64(props, K_TURNS)
             .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
             .unwrap_or(0),
-        pinned: prop_bool(&props, K_PINNED),
-        archived_at: prop_i64(&props, K_ARCHIVED_AT),
+        pinned: prop_bool(props, K_PINNED),
+        archived_at: prop_i64(props, K_ARCHIVED_AT),
         usage,
-        preview: prop_str(&props, K_PREVIEW),
-        parent_id: prop_str(&props, K_PARENT).filter(|p| is_valid_chat_id(p)),
-        branch_message: prop_str(&props, K_BRANCH_MESSAGE),
-        branched_at: prop_i64(&props, K_BRANCHED_AT),
-        owner: prop_str(&props, K_OWNER),
-        owner_epoch: prop_i64(&props, K_OWNER_EPOCH)
+        preview: prop_str(props, K_PREVIEW),
+        parent_id: prop_str(props, K_PARENT).filter(|p| is_valid_chat_id(p)),
+        branch_message: prop_str(props, K_BRANCH_MESSAGE),
+        branched_at: prop_i64(props, K_BRANCHED_AT),
+        owner: prop_str(props, K_OWNER),
+        owner_epoch: prop_i64(props, K_OWNER_EPOCH)
             .filter(|n| *n >= 1)
             .and_then(|n| u32::try_from(n).ok()),
-        owner_at: prop_i64(&props, K_OWNER_AT),
+        owner_at: prop_i64(props, K_OWNER_AT),
         chat_id,
-    }))
+    })
 }
 
 /// A whole note: metadata plus transcript.
 pub fn parse_note(text: &str) -> Result<(ChatMeta, ParsedBody)> {
-    let meta = meta_from_text(text)?
+    let Some(chat) = chat_frontmatter(text) else {
+        return Err(ChatStoreError::Invalid(
+            "a chat note needs frontmatter".into(),
+        ));
+    };
+    let props = patch::properties_from_fm(chat.fm.as_ref())?;
+    let meta = meta_from_props(&props)
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
-    let body = &text[frontmatter::split(text).body_start..];
+    let body = &text[chat.body_start..];
     Ok((meta, parse_body(body)))
 }
 
@@ -1349,7 +1426,7 @@ fn read_whole(path: &Path) -> Result<String> {
 /// Metadata of the note at `abs` reading only its head when the frontmatter fits.
 fn read_meta(abs: &Path) -> Result<Option<ChatMeta>> {
     let head = read_head(abs, HEAD_BYTES)?;
-    if fm_span(&head).is_some() {
+    if chat_frontmatter(&head).is_some() {
         return meta_from_text(&head);
     }
     meta_from_text(&read_whole(abs)?)
@@ -1848,7 +1925,7 @@ pub fn adopt_owned_handoff(
             a
         }
         None => {
-            let props = patch::read_properties(markdown)?;
+            let props = chat_properties(markdown)?;
             let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
             if let Some(dir) = abs.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -1890,7 +1967,7 @@ const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
 /// The byte offset where a trailing handoff comment line starts, if the note ends with one.
 /// Only body lines count: frontmatter is never scanned for handoff comments.
 fn trailing_handoff_start(text: &str) -> Option<usize> {
-    let body_start = frontmatter::split(text).body_start;
+    let body_start = chat_frontmatter(text).map_or(0, |c| c.body_start);
     let end = text.trim_end().len();
     if end <= body_start {
         return None;
@@ -1908,7 +1985,7 @@ fn trailing_handoff_start(text: &str) -> Option<usize> {
 /// inside a YAML block scalar is user frontmatter, kept byte-identical. A trailing comment keeps
 /// the store's single-final-newline form.
 pub fn strip_handoff_comment(text: &str) -> String {
-    let body_start = frontmatter::split(text).body_start;
+    let body_start = chat_frontmatter(text).map_or(0, |c| c.body_start);
     let head = &text[..body_start];
     let body = &text[body_start..];
     if !body.lines().any(is_handoff_comment_line) {
@@ -1944,7 +2021,7 @@ pub fn strip_handoff_comment(text: &str) -> String {
 pub fn with_handoff_comment(text: &str, comment: &HandoffComment) -> String {
     let base = strip_handoff_comment(text);
     let line = comment.comment_line();
-    let body_start = frontmatter::split(&base).body_start;
+    let body_start = chat_frontmatter(&base).map_or(0, |c| c.body_start);
     let head = &base[..body_start];
     let body = base[body_start..].trim_end_matches('\n');
     let mut out = String::new();
@@ -2001,7 +2078,7 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
 
 /// [`bound_note`] on a note whose trailing handoff comment (if any) was already split off.
 fn bound_core(text: &str, max: usize) -> Result<String> {
-    let body_start = frontmatter::split(text).body_start;
+    let body_start = chat_frontmatter(text).map_or(0, |c| c.body_start);
     let head = &text[..body_start];
     if head.len() + TRUNCATED_TAIL.len() > max {
         return Err(front_matter_too_large());
@@ -2095,7 +2172,7 @@ fn front_matter_too_large() -> ChatStoreError {
 /// A bounded chat note without a message header would replay nothing: refuse it like oversized
 /// front matter (moving the cut forward cannot invent a header that is not there).
 fn answer_bounded(text: String) -> Result<String> {
-    let body_start = frontmatter::split(&text).body_start;
+    let body_start = chat_frontmatter(&text).map_or(0, |c| c.body_start);
     if text[body_start..].lines().any(|l| header_role(l).is_some()) {
         Ok(text)
     } else {
@@ -2310,12 +2387,12 @@ pub fn save_with(
     }
     // one text for the carry, the baseline and the disk's note: the note ends in one `\n`
     let markdown = finish_newline(&markdown.replace("\r\n", "\n"));
-    if fm_span(&markdown).is_none() {
+    if chat_frontmatter(&markdown).is_none() {
         return Err(ChatStoreError::Invalid(
             "a chat note needs frontmatter".into(),
         ));
     }
-    let incoming = patch::read_properties(&markdown)?;
+    let incoming = chat_properties(&markdown)?;
     match prop_str(&incoming, K_ID) {
         Some(id) if id.eq_ignore_ascii_case(chat_id) => {}
         _ => {
@@ -2381,7 +2458,7 @@ pub fn save_with(
     let abs = match existing {
         Some(a) => a,
         None => {
-            let props = patch::read_properties(&text)?;
+            let props = chat_properties(&text)?;
             let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
             if let Some(dir) = abs.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -2410,7 +2487,7 @@ pub fn save_with(
 /// The note's text with the two owned timestamp lines taken out, `None` when its front matter
 /// cannot be read.
 fn timestamp_free(text: &str) -> Option<String> {
-    let props = patch::read_properties(text).ok()?;
+    let props = chat_properties(text).ok()?;
     let has_key = props
         .iter()
         .any(|p| crate::note_stamp::is_stamp_key(&p.name));
@@ -2435,7 +2512,7 @@ fn keep_unchanged_stamp(abs: &Path, bounded: String) -> String {
 }
 
 fn body_of(text: &str) -> &str {
-    &text[frontmatter::split(text).body_start..]
+    &text[chat_frontmatter(text).map_or(0, |c| c.body_start)..]
 }
 
 /// What each window's pane last held of a chat's body: the body it last SENT (the store's save
@@ -2498,7 +2575,7 @@ fn carry_outside_link_changes(
     if disk_body == base {
         return None;
     }
-    let start = frontmatter::split(pane).body_start;
+    let start = chat_frontmatter(pane).map_or(0, |c| c.body_start);
     let body = crate::relocate::linkfix::retarget_links(&pane[start..], &base, disk_body)?;
     Some(format!("{}{body}", &pane[..start]))
 }
@@ -2540,7 +2617,7 @@ fn with_parent_link(root: &Path, text: &str) -> Result<String> {
     let Some(link) = find(root, &parent_id)?.and_then(|p| link_to(&p)) else {
         return Ok(text.to_string());
     };
-    let current = patch::read_properties(text)?;
+    let current = chat_properties(text)?;
     if prop_str(&current, PROP_BRANCHED_FROM).as_deref() == Some(link.as_str()) {
         return Ok(text.to_string());
     }
@@ -2566,11 +2643,11 @@ fn merge_into_existing(
     incoming: &[NoteProperty],
     keep_disk: &[&str],
 ) -> Result<String> {
-    let current = patch::read_properties(existing)?;
+    let current = chat_properties(existing)?;
     // a title chosen by the user or by the automatic titler is never overwritten by a save
     let title_locked = prop_bool(&current, K_RENAMED) || prop_bool(&current, K_TITLE_AUTO);
     let mut t = existing.to_string();
-    if fm_span(&t).is_none() {
+    if chat_frontmatter(&t).is_none() {
         // A chat note whose frontmatter the user deleted: start over from the pane's copy.
         return Ok(incoming_text.to_string());
     }
@@ -2600,8 +2677,8 @@ fn merge_into_existing(
             t = set(&t, &p.name, &p.value)?;
         }
     }
-    let head = &t[..frontmatter::split(&t).body_start];
-    let body = &incoming_text[frontmatter::split(incoming_text).body_start..];
+    let head = &t[..chat_frontmatter(&t).map_or(0, |c| c.body_start)];
+    let body = &incoming_text[chat_frontmatter(incoming_text).map_or(0, |c| c.body_start)..];
     Ok(format!("{head}{body}"))
 }
 
@@ -2896,7 +2973,7 @@ fn relink_children(
             }
             let right = read_whole(&path)
                 .ok()
-                .and_then(|t| patch::read_properties(&t).ok())
+                .and_then(|t| chat_properties(&t).ok())
                 .is_some_and(|props| {
                     prop_str(&props, PROP_BRANCHED_FROM).as_deref() == Some(link.as_str())
                 });
@@ -2967,7 +3044,7 @@ pub fn replay_intro_last_sentence() -> &'static str {
 
 /// The messages of a whole chat note (frontmatter skipped).
 pub fn turns_of(markdown: &str) -> Vec<Turn> {
-    parse_body(&markdown[frontmatter::split(markdown).body_start..]).turns
+    parse_body(&markdown[chat_frontmatter(markdown).map_or(0, |c| c.body_start)..]).turns
 }
 
 /// A capped replay of the note's user and assistant text: the most recent messages that fit

@@ -757,7 +757,7 @@ fn a_handoff_comment_is_never_message_text_even_mid_body() {
         "---\nwriter-chat-id: {ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"m1\",\"at\":1}} -->\n\n<!-- writer:handoff {{\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\"}} -->\n\nAfter the comment.\n"
     );
     // the comment line sits between the message header and its text
-    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let body = parse_body(&note[crate::index::frontmatter::split(&note).body_start..]);
     assert!(body.handoff.is_some(), "parsed anywhere in the body");
     assert!(
         body.turns
@@ -1539,7 +1539,7 @@ fn an_untrusted_handoff_comment_is_bounded_on_parse() {
     let note = format!(
         "---\nwriter-chat-id: {ID}\n---\n\n<!-- writer:handoff {{\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":1,\"at\":5,\"source\":\"agent\",\"reason\":\"{reason}\",\"summary\":\"{huge}\"}} -->\n"
     );
-    let parsed = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let parsed = parse_body(&note[crate::index::frontmatter::split(&note).body_start..]);
     let h = parsed.handoff.expect("parsed");
     assert!(h.summary.chars().count() <= crate::agent::branch::max_summary_chars());
     assert!(h.summary.ends_with('…'));
@@ -1554,7 +1554,7 @@ fn an_untrusted_handoff_comment_is_bounded_on_parse() {
     let note = format!(
         "---\nwriter-chat-id: {ID}\n---\n\n<!-- writer:handoff {{\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":1,\"at\":5,\"source\":\"agent\",\"summary\":\"{multibyte}\"}} -->\n"
     );
-    let h = parse_body(&note[frontmatter::split(&note).body_start..])
+    let h = parse_body(&note[crate::index::frontmatter::split(&note).body_start..])
         .handoff
         .expect("parsed");
     assert!(h.summary.chars().count() <= crate::agent::branch::max_summary_chars());
@@ -1565,7 +1565,7 @@ fn an_untrusted_handoff_comment_is_bounded_on_parse() {
     let short = comment("dev-b", "Goal");
     let line = short.comment_line();
     let note = format!("---\nwriter-chat-id: {ID}\n---\n\n{line}\n");
-    let h = parse_body(&note[frontmatter::split(&note).body_start..])
+    let h = parse_body(&note[crate::index::frontmatter::split(&note).body_start..])
         .handoff
         .expect("parsed");
     assert_eq!(h.summary, "Goal");
@@ -1944,7 +1944,7 @@ fn handoff_sanitization_trims_the_shared_note_whitespace_including_feff() {
     // through a hand-edited note comment: both fields are trimmed exactly like the TS twin
     let line = "<!-- writer:handoff {\"from\":\"\\uFEFFdev-a\\uFEFF\",\"to\":\"dev-b\\uFEFF\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"fromName\":\"\\uFEFF\",\"summary\":\"Goal\"} -->";
     let note = format!("---\nwriter-chat-id: {ID}\n---\n\n{line}\n");
-    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let body = parse_body(&note[crate::index::frontmatter::split(&note).body_start..]);
     let parsed = body.handoff.expect("handoff comment");
     assert_eq!(parsed.from, "dev-a");
     assert_eq!(parsed.to, "dev-b");
@@ -1974,7 +1974,7 @@ fn handoff_sanitized_bounds_ids_and_strips_control_characters() {
     let line = c.comment_line();
     assert_eq!(line.matches('\n').count(), 0);
     let note = format!("---\nwriter-chat-id: {ID}\n---\n\n{line}\n");
-    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let body = parse_body(&note[crate::index::frontmatter::split(&note).body_start..]);
     let parsed = body.handoff.expect("handoff comment");
     assert_eq!(parsed, clean);
 }
@@ -1985,7 +1985,7 @@ fn an_indented_handoff_marker_is_message_text_not_a_comment() {
     let note = format!(
         "---\nwriter-chat-id: {ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"m1\",\"at\":1}} -->\n\nDiscussing:\n{indented}\n\nDone.\n"
     );
-    let body = parse_body(&note[frontmatter::split(&note).body_start..]);
+    let body = parse_body(&note[crate::index::frontmatter::split(&note).body_start..]);
     assert!(
         body.handoff.is_none(),
         "an indented marker is not a comment"

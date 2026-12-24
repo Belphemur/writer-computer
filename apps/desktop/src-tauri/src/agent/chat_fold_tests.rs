@@ -485,6 +485,8 @@ fn malformed_fields_match_the_ts_projection() {
         "reordered-changes",
         "whitespace-edges",
         "canonical-json",
+        "frontmatter-crlf",
+        "frontmatter-dots-then-fence",
     ] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(
@@ -906,12 +908,29 @@ fn frontmatter_end_is_the_ts_fence_line_not_any_dash_prefixed_line() {
         state.extra_frontmatter,
         "custom: first\n---note: second\ntags:\n  - keep"
     );
-    // a `...` closing is not a TS fence: the note store still accepts it, the fold extracts none
+    // a `...` closing is not a TS fence: the note store and the fold both reject it
     let dots = "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\ncustom: 1\n...\n\n## user · 2026-11-17 09:12\n\nhi\n";
-    let (meta, body) = chat_store::parse_note(dots).unwrap();
-    assert_eq!(meta.chat_id, "5328964b-5fe4-4e06-8843-5cf92bdc9e7c");
-    assert_eq!(body.turns.len(), 1);
-    assert_eq!(parse_note(dots).unwrap().extra_frontmatter, "");
+    assert!(matches!(
+        chat_store::parse_note(dots),
+        Err(chat_store::ChatStoreError::Invalid(ref m)) if m.contains("frontmatter")
+    ));
+    assert!(parse_note(dots).is_err());
+    // the shared fixtures the TS twin rejects: `...` close, and trailing spaces on the opening fence
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes");
+    for name in ["frontmatter-dots-close.md", "frontmatter-opening-spaces.md"] {
+        let md = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert!(
+            matches!(
+                chat_store::parse_note(&md),
+                Err(chat_store::ChatStoreError::Invalid(ref m)) if m.contains("frontmatter")
+            ),
+            "{name}: chat_store::parse_note must reject it"
+        );
+        assert!(
+            parse_note(&md).is_err(),
+            "{name}: fold parse_note must reject it"
+        );
+    }
 }
 
 #[test]
