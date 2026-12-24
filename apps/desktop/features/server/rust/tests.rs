@@ -744,6 +744,75 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
     join.join().unwrap();
 }
 
+/// LOW 4: `server_pair` validates trimmed input and forwards the trimmed `host_id`/`code`.
+#[test]
+fn server_pair_trims_the_host_id_and_pairing_code_before_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_data = dir.path().join("host-data");
+    std::fs::create_dir_all(&host_data).unwrap();
+    let vault = dir.path().join("host-vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let (identity, issued) = {
+        let _g = crate::device::lock_globals();
+        crate::device::identity_pinned(&host_data).unwrap();
+        let identity = crate::control::identity::load_or_create(&host_data).unwrap();
+        let issued =
+            crate::control::pairing::issue(&host_data, crate::features::recovery::now_ms())
+                .unwrap();
+        (identity, issued)
+    };
+    let inner: std::sync::Arc<dyn crate::ipc::host::Host> = std::sync::Arc::new(DelayedHost {
+        delay: std::time::Duration::ZERO,
+    });
+    let server = crate::control::server::ControlServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        std::sync::Arc::new(crate::control::commands::ControlHost::new(
+            inner,
+            host_data.clone(),
+            vault.clone(),
+            Vec::new(),
+        )),
+        crate::control::server::ServerLimits::default(),
+        &identity,
+    )
+    .unwrap();
+    let address = server.local_addr().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(server.run(async move {
+            let _ = rx.await;
+        }))
+        .unwrap();
+    });
+    let _g = app_lock();
+    let app = app();
+    let record = call(
+        &app,
+        "server_pair",
+        json!({
+            "name": "Studio",
+            "address": format!("  {address}  "),
+            "pin": format!("  {}  ", identity.pin),
+            "hostId": format!("  {}  ", identity.host_id),
+            "code": format!("  {}  ", issued.code),
+        }),
+    )
+    .unwrap();
+    assert_eq!(record["id"], identity.host_id.as_str());
+    assert_eq!(record["hostId"], identity.host_id.as_str());
+    assert_eq!(record["address"], address.as_str());
+    let stored = call(&app, "server_hosts_list", json!({})).unwrap();
+    assert_eq!(stored[0]["id"], identity.host_id.as_str());
+    assert_eq!(stored[0]["hostId"], identity.host_id.as_str());
+    call(&app, "server_host_remove", json!({"id": identity.host_id})).unwrap();
+    let _ = tx.send(());
+    join.join().unwrap();
+}
+
 #[test]
 fn vault_target_keeps_a_bind_path_and_names_a_volume_for_a_blank_path() {
     assert_eq!(

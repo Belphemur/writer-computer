@@ -2,9 +2,13 @@
 //! commands adapted by `ipc::registry::Adapted<T>` over the one `Call`/`Ctx` context, never the
 //! local IPC/CLI registry.
 //!
-//! Phase 1 rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list`,
-//! `devices.revoke` (the secret rows live in the host secret store phase). Anything else is
-//! refused as `unknown_command`; later phases add rows to [`table`] without touching the server.
+//! Rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list` /
+//! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
+//! `credentials.status` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
+//! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`), and
+//! `agents.install` / `agents.update`. Anything else is refused as `unknown_command`. The reply
+//! shapes shared with the desktop `server` feature are `HostInfo`, `GatewayStatus`, `HostAgent`,
+//! `CredentialsStatusReply` and `AgentsInstallReply` (no second copy).
 
 use super::devices;
 use super::identity;

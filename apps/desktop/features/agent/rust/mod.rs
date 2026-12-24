@@ -77,6 +77,7 @@ impl<R: Runtime> crate::agent::shell_gate::GateSource for AppGateData<R> {
         let source = crate::agent::gate_source::DiskGateSource {
             data_dir: self.0.path().app_data_dir().ok(),
             host_identity: None,
+            protect_data_dir: false,
         };
         crate::agent::shell_gate::GateSource::data(&source, root)
     }

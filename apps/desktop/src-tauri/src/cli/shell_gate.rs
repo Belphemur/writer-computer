@@ -51,6 +51,7 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
         Arc::new(DiskGateSource {
             data_dir,
             host_identity: None,
+            protect_data_dir: false,
         }),
         root,
         cwd,

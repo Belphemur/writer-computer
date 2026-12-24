@@ -306,7 +306,6 @@ pub fn statuses(
 pub struct HostCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
-    pub stdin: Option<String>,
     /// Extra environment variables for the installer (the vendor script's install target).
     pub env: Vec<(String, String)>,
 }
@@ -388,7 +387,6 @@ pub fn install_command(
                 return Ok(HostCommand {
                     program,
                     args: vec!["install".into()],
-                    stdin: None,
                     env,
                 });
             }
@@ -400,7 +398,6 @@ pub fn install_command(
                     "-c".into(),
                     "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash".into(),
                 ],
-                stdin: None,
                 env,
             })
         }
@@ -409,7 +406,6 @@ pub fn install_command(
                 return Ok(HostCommand {
                     program,
                     args: vec!["upgrade".into()],
-                    stdin: None,
                     env,
                 });
             }
@@ -423,7 +419,6 @@ pub fn install_command(
                     "-c".into(),
                     "set -o pipefail; curl -fsSL https://opencode.ai/install | bash".into(),
                 ],
-                stdin: None,
                 env,
             })
         }
@@ -463,13 +458,7 @@ pub fn install_or_update(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    if spec.stdin.is_some() {
-        cmd.stdin(std::process::Stdio::piped());
-    }
-    let mut opts = crate::process_run::RunOptions::new(INSTALL_TIMEOUT).max_out(64 * 1024);
-    if let Some(text) = spec.stdin {
-        opts = opts.stdin(text);
-    }
+    let opts = crate::process_run::RunOptions::new(INSTALL_TIMEOUT).max_out(64 * 1024);
     let out = crate::process_run::run_to_end(&spawner, cmd, &opts, crate::process_run::Keep::Ends)
         .map_err(|e| match e {
             crate::process_run::RunError::Absent => {

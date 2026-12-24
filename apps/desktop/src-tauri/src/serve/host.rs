@@ -137,15 +137,15 @@ impl ServeHost {
         ))
     }
 
-    /// The shell gate source of the host: container mode protects the data dir and uses the
-    /// child HOME `/data/agents/home`; a bare-machine host keeps the desktop-like gate.
+    /// The shell gate source of the host: both modes protect the data dir (`SPECs/server-mode-
+    /// spec.md` §5.4); container mode also uses the child HOME `/data/agents/home` and the
+    /// agent bin dir, while a bare-machine host keeps the desktop HOME and has no agent bin dir.
     pub fn gate_source(&self) -> Arc<dyn crate::agent::shell_gate::GateSource> {
         let source = match &self.inner.identity {
             Some(identity) => crate::agent::gate_source::DiskGateSource::for_host(identity.clone()),
-            None => crate::agent::gate_source::DiskGateSource {
-                data_dir: Some(self.inner.data_dir.clone()),
-                host_identity: None,
-            },
+            None => crate::agent::gate_source::DiskGateSource::for_bare_host(
+                self.inner.data_dir.clone(),
+            ),
         };
         Arc::new(source)
     }

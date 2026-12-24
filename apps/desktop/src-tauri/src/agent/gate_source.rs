@@ -12,9 +12,12 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default)]
 pub struct DiskGateSource {
     pub data_dir: Option<PathBuf>,
-    /// Host mode: the host spawn identity; the gate protects its whole data dir and resolves the
-    /// child's `HOME` to `/data/agents/home` (SPECs/server-mode-spec.md §5.4).
+    /// Host mode: the host spawn identity; the gate resolves the child's `HOME` to
+    /// `/data/agents/home` and adds the agent bin dir (SPECs/server-mode-spec.md §5.4).
     pub host_identity: Option<crate::spawn_identity::SpawnIdentity>,
+    /// Host mode: protect the whole `data_dir` as a protected path, read-only commands
+    /// included. Set on every host `ServeHost` (container and bare machine alike).
+    pub protect_data_dir: bool,
 }
 
 impl DiskGateSource {
@@ -22,6 +25,17 @@ impl DiskGateSource {
         Self {
             data_dir: Some(identity.data_dir.clone()),
             host_identity: Some(identity),
+            protect_data_dir: true,
+        }
+    }
+
+    /// A bare-machine host (`ServeHost` with no spawn identity): the data dir is still the
+    /// protected host path, while HOME and agent bin dir stay the desktop's / absent.
+    pub fn for_bare_host(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+            host_identity: None,
+            protect_data_dir: true,
         }
     }
 }
@@ -38,7 +52,7 @@ impl GateSource for DiskGateSource {
             .as_ref()
             .map(|i| Some(i.home.clone()))
             .unwrap_or_else(crate::plugin_env::home_dir);
-        let protected_data_dir = self.host_identity.is_some();
+        let protected_data_dir = self.protect_data_dir;
         let network_on = data_dir.as_deref().is_some_and(|d| {
             crate::pysandbox::app_run::online_refusal(
                 crate::pysandbox::settings_from_config(d).network,
@@ -92,5 +106,27 @@ impl GateSource for DiskGateSource {
                 .as_ref()
                 .map(|identity| identity.bin_dir.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::shell_gate::GateSource;
+
+    #[test]
+    fn desktop_disk_source_leaves_the_data_dir_unprotected() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let source = DiskGateSource {
+            data_dir: Some(data.path().to_path_buf()),
+            host_identity: None,
+            protect_data_dir: false,
+        };
+        let got = source.data(&root);
+        assert!(!got.protected_data_dir);
+        assert!(got.agent_bin_dir.is_none());
+        assert_eq!(got.data_dir.as_deref(), Some(data.path()));
     }
 }

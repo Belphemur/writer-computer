@@ -1113,7 +1113,8 @@ fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
 }
 
 /// M7: a bare-machine `ServeHost` resolves no identity, so its spawner runs a probe with the
-/// caller's identity (no setresuid attempt) and its gate does not protect the data dir.
+/// caller's identity (no setresuid attempt), while its gate still protects the host data dir
+/// (§5.4 has no container-only qualifier) and keeps `~/...` and `writer help` allowed.
 #[test]
 fn bare_serve_host_spawns_probes_with_the_callers_identity() {
     let (data, _vault, root) = host_dirs();
@@ -1160,4 +1161,24 @@ fn bare_serve_host_spawns_probes_with_the_callers_identity() {
         }
     };
     assert_eq!(out, expected, "the probe kept the caller's uid");
+
+    use crate::agent::shell_gate::{Decision, ShellGate};
+    let gate = ShellGate::new(
+        host.gate_source(),
+        root.clone(),
+        root.clone(),
+        false,
+        Vec::new(),
+    );
+    let data_str = data.path().to_string_lossy().into_owned();
+    assert!(matches!(
+        gate.decide(&format!("cat {data_str}/secrets.json")),
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        gate.decide(&format!("cat {data_str}/control/tls/key.pem")),
+        Decision::Deny { .. }
+    ));
+    assert_eq!(gate.decide("cat ~/notes/x.md"), Decision::Allow);
+    assert_eq!(gate.decide("writer help"), Decision::Allow);
 }
