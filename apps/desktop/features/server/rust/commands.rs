@@ -13,6 +13,7 @@ use crate::commands::blocking;
 use crate::error::AppError;
 use crate::plugin_secrets::PluginSecrets;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1218,8 +1219,27 @@ fn is_local_context(context: Option<&str>) -> bool {
     context.is_none_or(|c| c.trim().is_empty() || c.trim() == "default")
 }
 
-/// The host address to pair with: an explicit address (validated) or the local loopback default
-/// for a local context; a remote context requires an explicit address.
+/// Whether an explicit address already carries a port, following `control::parse_addr`'s rules: a
+/// `SocketAddr` literal has one, a bracketed host only after `]:`, and any other string with a
+/// colon is already treated by `parse_addr` as `host:port`.
+fn address_has_port(address: &str) -> bool {
+    let trimmed = address
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    if trimmed.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    if trimmed.starts_with('[') {
+        trimmed.contains("]:")
+    } else {
+        trimmed.contains(':')
+    }
+}
+
+/// The host address to pair with: an explicit address (validated; a missing port gets the chosen
+/// `port`) or the local loopback default for a local context; a remote context requires an
+/// explicit address.
 pub fn resolve_host_address(
     context: Option<&str>,
     address: Option<&str>,
@@ -1227,7 +1247,8 @@ pub fn resolve_host_address(
 ) -> Result<String, String> {
     let trimmed = address.map(str::trim).filter(|a| !a.is_empty());
     let resolved = match trimmed {
-        Some(a) => a.to_string(),
+        Some(a) if address_has_port(a) => a.to_string(),
+        Some(a) => format!("{a}:{port}"),
         None if is_local_context(context) => format!("127.0.0.1:{port}"),
         None => return Err("the host address is required for a remote Docker context".into()),
     };
@@ -1391,15 +1412,19 @@ pub(crate) fn cleanup_failed_start(data: &Path, context: Option<&str>, container
     ) {
         if logs.ok() {
             let text = combined_log_text(logs.stdout, &logs.stderr);
-            let _ = store::set_failed_logs(
-                data,
-                Some(store::FailedContainerLogs {
-                    container: container.to_string(),
-                    context: context.map(str::to_string),
-                    text,
-                }),
-            );
-            captured = true;
+            // A `created` container's `docker logs` exits 0 with no output: that is not a capture,
+            // it must not displace the bounded start reason with an empty document.
+            if !text.trim().is_empty() {
+                let _ = store::set_failed_logs(
+                    data,
+                    Some(store::FailedContainerLogs {
+                        container: container.to_string(),
+                        context: context.map(str::to_string),
+                        text,
+                    }),
+                );
+                captured = true;
+            }
         }
     }
     match docker_run(

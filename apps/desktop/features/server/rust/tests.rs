@@ -164,6 +164,22 @@ fn host_address_defaults_locally_and_is_required_for_a_remote_context() {
             .unwrap(),
         "192.168.1.10:9000"
     );
+    // an explicit address without a port gets the chosen port, IPv4 and bracketed IPv6
+    assert_eq!(
+        commands::resolve_host_address(Some("local"), Some("127.0.0.1"), 9443).unwrap(),
+        "127.0.0.1:9443"
+    );
+    assert_eq!(
+        commands::resolve_host_address(None, Some("192.168.1.10"), 9443).unwrap(),
+        "192.168.1.10:9443"
+    );
+    assert_eq!(
+        commands::resolve_host_address(None, Some("[::1]"), 9443).unwrap(),
+        "[::1]:9443"
+    );
+    // a bare IPv6 without brackets follows `parse_addr`'s existing rule (colon = host:port) and fails
+    assert!(commands::resolve_host_address(None, Some("::1"), 9443).is_err());
+    assert!(control::parse_addr("::1").is_err());
     assert!(
         commands::resolve_host_address(Some("ssh://builder"), Some("not an address"), 8443)
             .is_err()
@@ -1208,6 +1224,71 @@ exit 0
     assert!(!stored.contains("No such container"), "{stored}");
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("rm -f writer-server"), "{logged}");
+    let _ = store::set_failed_logs(&data, None);
+}
+
+/// A `created` container whose `docker logs` exits 0 with empty output is not a capture: the
+/// bounded start reason is stored and Show logs returns it, never a post-removal `No such
+/// container` error.
+#[test]
+fn an_empty_docker_logs_keeps_the_bounded_start_reason_for_show_logs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let container = dir.path().join("container.exists");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+if [ "$1" = "run" ]; then
+  touch '{container}'
+  echo 'docker: Error response from daemon: bind: address already in use' >&2
+  exit 125
+fi
+if [ "$1" = "logs" ]; then
+  if [ -e '{container}' ]; then exit 0; fi
+  echo 'Error response from daemon: No such container: writer-server' >&2
+  exit 1
+fi
+if [ "$1 $2" = "rm -f" ]; then
+  rm -f '{container}'
+  exit 0
+fi
+exit 0
+"#,
+            log = log.display(),
+            container = container.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let _ = store::set_failed_logs(&data, None);
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("bind: address already in use"), "{err}");
+    assert!(!err.contains("No such container"), "{err}");
+    assert!(!container.exists(), "the failed container was removed");
+    let stored = store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .expect("the bounded start reason is stored when container logs are empty");
+    assert!(stored.contains("bind: address already in use"), "{stored}");
+    assert!(!stored.contains("No such container"), "{stored}");
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    let shown = shown.as_str().unwrap();
+    assert!(shown.contains("bind: address already in use"), "{shown}");
+    assert!(!shown.contains("No such container"), "{shown}");
     let _ = store::set_failed_logs(&data, None);
 }
 
