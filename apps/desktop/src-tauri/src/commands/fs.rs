@@ -1080,12 +1080,13 @@ pub(crate) fn relocate_in(
     )
 }
 
-/// This device's id read from the app data folder (never created here).
+/// This device's id resolved from the app data folder (minted once, rotated when the host name
+/// changed): the one identity the link-rewriting commands act as.
 fn local_device_id<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
     app.path()
         .app_data_dir()
         .ok()
-        .and_then(|dir| crate::device::existing_id(&dir))
+        .and_then(|dir| crate::device::desktop_id(&dir))
 }
 
 /// [`relocate_in`] with the link pass admitting `edits`: production callers pass the acting

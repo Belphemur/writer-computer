@@ -144,7 +144,7 @@ pub async fn agent_archive_project<R: Runtime>(
             .path()
             .app_data_dir()
             .ok()
-            .and_then(|dir| crate::device::existing_id(&dir));
+            .and_then(|dir| crate::device::desktop_id(&dir));
         project::archive(
             &root,
             index.as_deref(),

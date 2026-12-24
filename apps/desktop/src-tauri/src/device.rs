@@ -201,6 +201,16 @@ pub fn id(app_dir: &Path) -> std::io::Result<String> {
     identity(app_dir).map(|i| i.id)
 }
 
+/// The desktop's identity: resolved once through [`id`] — minted on the first run and rotated
+/// once when the stored host name is not this host (the pinned headless host keeps it). Every
+/// desktop Tauri path (the agent commands, the desktop chat port, relocate/retitle) resolves its
+/// id here so a note is claimed, fenced and written by the one id this device acts as. Read-only
+/// consumers (the CLI, `device_tabs` reads and `remove_own`) and the host keep
+/// [`existing_id`]/[`identity_pinned`].
+pub(crate) fn desktop_id(app_dir: &Path) -> Option<String> {
+    id(app_dir).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +309,26 @@ mod tests {
         let rotated = identity_on(app.path(), "a-different-host").unwrap();
         assert_ne!(rotated.id, "host-id-1");
         assert_eq!(rotated.previous.as_deref(), Some("host-id-1"));
+    }
+
+    #[test]
+    fn the_desktop_identity_resolves_and_rotates_once() {
+        let _g = lock_globals();
+        let app = TempDir::new().unwrap();
+        let other_host = format!("other-host-{}", hostname().unwrap_or_default());
+        let old = identity_on(app.path(), &other_host).unwrap();
+        let resolved = desktop_id(app.path()).expect("the desktop resolves an identity");
+        assert_ne!(resolved, old.id, "a different host rotates once");
+        assert_eq!(existing_id(app.path()), Some(resolved.clone()));
+        assert_eq!(desktop_id(app.path()), Some(resolved.clone()));
+        // an id kept on this host is stable
+        let stable = identity_on(app.path(), &hostname().unwrap_or_default()).unwrap();
+        assert_eq!(stable.id, resolved);
+        // a fresh app data folder mints one
+        let fresh = TempDir::new().unwrap();
+        let minted = desktop_id(fresh.path()).expect("minted");
+        assert!(valid_id(&minted));
+        assert_eq!(existing_id(fresh.path()), Some(minted));
     }
 
     #[test]

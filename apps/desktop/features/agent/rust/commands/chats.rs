@@ -43,12 +43,13 @@ pub fn chat_ownership_refused() -> &'static str {
     chat_store::ownership_refused_message()
 }
 
-/// This device's id read from the app data folder (never created here).
+/// This device's id resolved from the app data folder (minted once, rotated when the host name
+/// changed): the one identity every chat write and check acts as.
 fn device_id<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
     app.path()
         .app_data_dir()
         .ok()
-        .and_then(|dir| crate::device::existing_id(&dir))
+        .and_then(|dir| crate::device::desktop_id(&dir))
 }
 
 /// Claim a legacy (unowned) note when it is opened on this device (spec 3.1). A note owned by
@@ -284,12 +285,9 @@ pub async fn agent_load_chat<R: Runtime>(
     let window = webview.label().to_string();
     blocking(move || {
         log::debug!(target: "agent", "agent: load chat {short} started on the blocking pool after {}ms", entered.elapsed().as_millis());
-        // device::id may create the app data folder and write the id: keep it on the blocking pool
-        let device = app
-            .path()
-            .app_data_dir()
-            .ok()
-            .and_then(|dir| crate::device::id(&dir).ok());
+        // resolving the device id may create the app data folder and write the id: it stays on
+        // the blocking pool, and it is the same resolver every chat command uses
+        let device = device_id(&app);
         let own = WindowWrites::new(&app, &webview, device.as_deref());
         claim_on_open(&root, &chat_id, device.as_deref(), &own);
         let loaded = chat_store::load_for_pane(&root, &chat_id, &window)

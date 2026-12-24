@@ -220,8 +220,8 @@ impl Feature for Agent {
 }
 
 /// The desktop chat port for this app: the window's own-write `WorkspaceState` and the device id
-/// from the app data folder (read, never created). Tauri glue; `DesktopChats` itself is free of
-/// Tauri types.
+/// from the app data folder (resolved through `device::desktop_id`: minted once, rotated once on
+/// a host-name change). Tauri glue; `DesktopChats` itself is free of Tauri types.
 pub(crate) fn desktop_chats<R: Runtime>(app: &AppHandle<R>) -> DesktopChats {
     let app_state = app.clone();
     let app_data = app.path().app_data_dir().ok();

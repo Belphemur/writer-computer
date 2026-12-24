@@ -242,7 +242,7 @@ pub async fn agent_start<R: Runtime>(
             .path()
             .app_data_dir()
             .ok()
-            .and_then(|dir| crate::device::existing_id(&dir));
+            .and_then(|dir| crate::device::desktop_id(&dir));
         super::chats::check_note_owner(&root, &request.chat_id, device.as_deref())?;
         let (user_skills, denied_skills) =
             user_skills(&app, &root, project.as_deref(), backend_id.as_deref());

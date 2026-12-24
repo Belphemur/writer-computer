@@ -192,7 +192,8 @@ pub fn handoff_seed_text(comment: &HandoffComment) -> String {
 /// Looks up a window label's `WorkspaceState` (the app injects its `AppState` lookup; tests a
 /// fixture).
 pub type StateLookup = Arc<dyn Fn(&str) -> Option<Arc<WorkspaceState>> + Send + Sync>;
-/// Reads this device's id without creating one.
+/// Resolves this device's id (the desktop resolver mints it once, and rotates it once when the
+/// host name changed): the one identity the chat port acts as.
 pub type DeviceIdLookup = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// The desktop's [`ChatPort`] (spec 3.5): a Tauri-free port over the window's `WorkspaceState`
@@ -210,9 +211,10 @@ impl DesktopChats {
         }
     }
 
-    /// Build with the device id read (never created) from the app data folder.
+    /// Build with the device id resolved (minted once, rotated when the host name changed) from
+    /// the app data folder, through the same [`crate::device::desktop_id`] the Tauri commands use.
     pub fn for_app_data(state_for: StateLookup, app_data: Option<PathBuf>) -> Self {
-        let device_id = Arc::new(move || app_data.as_deref().and_then(crate::device::existing_id));
+        let device_id = Arc::new(move || app_data.as_deref().and_then(crate::device::desktop_id));
         Self::new(state_for, device_id)
     }
 
@@ -1145,5 +1147,82 @@ mod tests {
             body.turns.len(),
             chat_store::parse_note(&before).unwrap().1.turns.len()
         );
+    }
+
+    #[test]
+    fn desktop_chats_for_app_data_resolves_and_rotates_the_desktop_id() {
+        let _g = crate::device::lock_globals();
+        let (_d, root) = owner_vault();
+        let app = tempfile::tempdir().unwrap();
+        let other_host = format!(
+            "other-host-{}",
+            crate::device::hostname().unwrap_or_default()
+        );
+        let old = crate::device::identity_on(app.path(), &other_host).unwrap();
+        let note = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/agent-chat-notes/basic.md"),
+        )
+        .unwrap();
+        // a note owned by the pre-rotation id is not this desktop's once it resolves its id
+        chat_store::save(&root, OWNER_ID, &note, None).unwrap();
+        chat_store::claim_if_unowned(&root, OWNER_ID, &old.id, 1000, &chat_store::Quiet).unwrap();
+        let before = chat_store::load(&root, OWNER_ID).unwrap().1;
+        let chats = DesktopChats::for_app_data(Arc::new(|_| None), Some(app.path().to_path_buf()));
+        chats.session_started(&root, "main", &session_info("ses-rotated"));
+        let rotated = crate::device::existing_id(app.path()).expect("the port resolved an id");
+        assert_ne!(rotated, old.id, "a host-name change rotates once");
+        assert_eq!(
+            before,
+            chat_store::load(&root, OWNER_ID).unwrap().1,
+            "the port does not write the replaced id's note"
+        );
+        // a note owned by the resolved id is this device's: the port writes its session field
+        const OTHER_ID: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+        let other_note = note.replace(OWNER_ID, OTHER_ID);
+        chat_store::save(&root, OTHER_ID, &other_note, None).unwrap();
+        chat_store::claim_if_unowned(&root, OTHER_ID, &rotated, 1000, &chat_store::Quiet).unwrap();
+        let info = ChatSessionInfo {
+            chat_id: OTHER_ID.into(),
+            ..session_info("ses-own")
+        };
+        chats.session_started(&root, "main", &info);
+        let (meta, _) =
+            chat_store::parse_note(&chat_store::load(&root, OTHER_ID).unwrap().1).unwrap();
+        assert_eq!(meta.session_id.as_deref(), Some("ses-own"));
+        assert_eq!(meta.owner.as_deref(), Some(rotated.as_str()));
+        assert_eq!(
+            crate::device::desktop_id(app.path()).as_deref(),
+            Some(rotated.as_str())
+        );
+    }
+
+    #[test]
+    fn desktop_chats_for_app_data_mints_on_a_fresh_dir_and_claims_new_chats_with_it() {
+        let _g = crate::device::lock_globals();
+        let (_d, root) = owner_vault();
+        let app = tempfile::tempdir().unwrap();
+        assert_eq!(crate::device::existing_id(app.path()), None);
+        let note = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/agent-chat-notes/basic.md"),
+        )
+        .unwrap();
+        chat_store::save(&root, OWNER_ID, &note, None).unwrap();
+        let chats = DesktopChats::for_app_data(Arc::new(|_| None), Some(app.path().to_path_buf()));
+        chats.session_started(&root, "main", &session_info("ses-fresh"));
+        let minted = crate::device::existing_id(app.path()).expect("the port minted an id");
+        assert!(crate::device::valid_id(&minted));
+        // a chat claimed the way the desktop chat commands claim it keeps that id as owner
+        let resolved = crate::device::desktop_id(app.path()).unwrap();
+        assert_eq!(resolved, minted);
+        const OTHER_ID: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+        let other_note = note.replace(OWNER_ID, OTHER_ID);
+        chat_store::save(&root, OTHER_ID, &other_note, None).unwrap();
+        chat_store::claim_if_unowned(&root, OTHER_ID, &resolved, 1000, &chat_store::Quiet).unwrap();
+        let (meta, body) =
+            chat_store::parse_note(&chat_store::load(&root, OTHER_ID).unwrap().1).unwrap();
+        assert_eq!(meta.owner.as_deref(), Some(minted.as_str()));
+        assert!(body.handoff.is_none());
     }
 }
