@@ -218,7 +218,10 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           image="ghcr.io/belphemur/writer-server"
-          missing=$(docker run --rm --entrypoint ldd "${image}:${version}" /usr/local/bin/writer-desktop | grep 'not found' || true)
+          # Capture ldd's output and exit status separately: a failing docker run/ldd must fail
+          # the step, never be masked into an empty "missing" list.
+          ldd_out=$(docker run --rm --entrypoint ldd "${image}:${version}" /usr/local/bin/writer-desktop)
+          missing=$(printf '%s\n' "$ldd_out" | grep 'not found' || true)
           if [ -n "$missing" ]; then
             echo "::error::the server image is missing runtime libraries: $missing"
             exit 1

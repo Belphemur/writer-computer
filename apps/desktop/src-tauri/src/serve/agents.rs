@@ -120,9 +120,10 @@ fn export_digest(export: &str) -> String {
     crate::control::sha256_hex(export.as_bytes())
 }
 
-/// Validate a forwarded credential value for its kind before storing or forwarding it: a Claude
-/// OAuth token must have the `sk-ant-…` shape and an OpenCode auth export must be a JSON object.
-pub fn validate_credential(kind: &str, value: &str) -> Result<(), String> {
+/// Validate and normalise a forwarded credential value for its kind: a Claude OAuth token is
+/// returned trimmed (surrounding whitespace is not part of the token; whitespace inside or
+/// control characters are still refused) and an OpenCode auth export must be a JSON object.
+pub fn normalize_credential(kind: &str, value: &str) -> Result<String, String> {
     match kind {
         "oauth-token" => {
             let token = value.trim();
@@ -132,6 +133,7 @@ pub fn validate_credential(kind: &str, value: &str) -> Result<(), String> {
             {
                 return Err("the Claude token is not in the sk-ant-… format".into());
             }
+            Ok(token.to_string())
         }
         "auth-export" => {
             let parsed: serde_json::Value = serde_json::from_str(value)
@@ -139,10 +141,10 @@ pub fn validate_credential(kind: &str, value: &str) -> Result<(), String> {
             if !parsed.is_object() {
                 return Err("the OpenCode auth export must be a JSON object".into());
             }
+            Ok(value.to_string())
         }
-        _ => return Err("unknown credential".into()),
+        _ => Err("unknown credential".into()),
     }
-    Ok(())
 }
 
 /// Find a backend program with the host's directories (`/data/agents/bin` + home).
@@ -628,22 +630,34 @@ printf 'exit 0\n'
     }
 
     #[test]
-    fn credential_values_are_validated_for_their_kind() {
-        assert!(validate_credential("oauth-token", "sk-ant-oat01-abc123").is_ok());
+    fn credential_values_are_validated_and_normalised_for_their_kind() {
+        assert_eq!(
+            normalize_credential("oauth-token", "sk-ant-oat01-abc123").unwrap(),
+            "sk-ant-oat01-abc123"
+        );
+        assert_eq!(
+            normalize_credential("oauth-token", "  sk-ant-oat01-abc123 \n").unwrap(),
+            "sk-ant-oat01-abc123"
+        );
         for bad in [
             "",
+            "   ",
+            "\n\t",
             "token",
             "sk-ant-",
             "sk-ant-has space",
             "Bearer sk-ant-x",
         ] {
-            assert!(validate_credential("oauth-token", bad).is_err(), "{bad:?}");
+            assert!(normalize_credential("oauth-token", bad).is_err(), "{bad:?}");
         }
-        assert!(validate_credential("auth-export", "{\"providers\":{}}").is_ok());
+        assert_eq!(
+            normalize_credential("auth-export", "{\"providers\":{}}").unwrap(),
+            "{\"providers\":{}}"
+        );
         for bad in ["", "not json", "[]", "\"string\"", "null", "42"] {
-            assert!(validate_credential("auth-export", bad).is_err(), "{bad:?}");
+            assert!(normalize_credential("auth-export", bad).is_err(), "{bad:?}");
         }
-        assert!(validate_credential("other", "x").is_err());
+        assert!(normalize_credential("other", "x").is_err());
     }
 
     #[test]

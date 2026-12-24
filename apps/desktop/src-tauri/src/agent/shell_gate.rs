@@ -1448,6 +1448,21 @@ fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
     })
 }
 
+/// Host mode: could an unresolved relative word (the shell moved somewhere the gate cannot
+/// follow) lead into the protected host data dir? Its components must name the data dir's own
+/// leaf (`/data/writer` -> `writer`), so a plain `notes.md` still falls through to the normal
+/// review while `../writer/secrets.json` is refused.
+fn unresolved_relative_into_data(word: &str, data: &Path) -> bool {
+    if word.is_empty() || word.contains('\0') || word.starts_with('/') || word.starts_with('~') {
+        return false;
+    }
+    let Some(leaf) = data.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let leaf = fold(leaf);
+    word.split('/').any(|component| fold(component) == leaf)
+}
+
 /// Host mode: does a word, resolved from `cwd`, lead into the protected host data dir
 /// (`/data/writer`, read-only commands included)?
 fn word_in_protected_data(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
@@ -1458,10 +1473,11 @@ fn word_in_protected_data(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
         return false;
     };
     let value = word.split_once('=').map_or(word, |(_, v)| v);
-    [word, value].iter().any(|w| {
-        resolve(w, cwd, ctx).is_some_and(|p| {
+    [word, value].iter().any(|w| match resolve(w, cwd, ctx) {
+        Some(p) => {
             Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&data.to_string_lossy()))
-        })
+        }
+        None => cwd.is_none() && unresolved_relative_into_data(w, data),
     })
 }
 
@@ -2648,12 +2664,20 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
         if program.is_none() {
             program = name.clone();
         }
+        let prog_index = program_index(seg);
         let words_in_ipc = seg
             .words
             .iter()
-            .chain(seg.redirects.iter().map(|r| &r.target))
-            .any(|w| {
-                word_in_ipc(w, at.as_deref(), ctx) || word_in_protected_data(w, at.as_deref(), ctx)
+            .enumerate()
+            .map(|(i, w)| (w, i == prog_index))
+            .chain(seg.redirects.iter().map(|r| (&r.target, false)))
+            .any(|(w, is_program)| {
+                // a bare program name (no path separator) is the CLI on PATH, not a literal
+                // path for the protected-data check; argument words like `writer/secrets.json`
+                // are still checked
+                word_in_ipc(w, at.as_deref(), ctx)
+                    || (!(is_program && !w.contains('/'))
+                        && word_in_protected_data(w, at.as_deref(), ctx))
             });
         let program_live = seg
             .word_live
@@ -2822,9 +2846,16 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     }
     // on the host the plain `writer` CLI on PATH is the documented shell route, allowed as a
     // command of its own (the CLI checks its arguments; data-dir accesses were already denied)
+    // even after a `cd` outside the vault (the PATH-vs-data-dir split does not depend on cwd)
     let host_writer_cli = ctx.protected_data_dir
-        && rest != Rest::Ask
-        && segments.iter().any(|s| is_writer(s, command, ctx));
+        && segments.iter().any(|s| is_writer(s, command, ctx))
+        && segments.iter().all(|s| {
+            is_writer(s, command, ctx)
+                || is_cd(s)
+                || segment_text(s, command).is_some_and(|t| {
+                    shell_readonly::is_read_only_with_home(t, Some(&ctx.root), ctx.home.as_deref())
+                })
+        });
     if !asks
         && (host_writer_cli
             || shell_readonly::is_read_only_with_home(

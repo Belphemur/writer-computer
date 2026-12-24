@@ -308,7 +308,7 @@ pub async fn server_host_add<R: Runtime>(
         };
         store::save_host_and_secret(
             &data,
-            &*secrets,
+            &secrets,
             host,
             secret.as_ref().map(|(t, p)| (*t, *p)),
         )
@@ -358,7 +358,7 @@ pub async fn server_host_remove<R: Runtime>(
     blocking(move || {
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
-        store::remove_host_and_secret(&data, &*secrets, &id).map_err(io_err)
+        store::remove_host_and_secret(&data, &secrets, &id).map_err(io_err)
     })
     .await
 }
@@ -371,7 +371,9 @@ fn stored_connection<R: Runtime>(
     let host = store::find(&data, id)
         .map_err(io_err)?
         .ok_or_else(|| AppError::NotFound("host".into()))?;
-    let secret = store::host_secret(&*secrets_of(app)?, &host.host_id).map_err(io_err)?;
+    let secret = store::host_secret(&*secrets_of(app)?, &host.host_id)
+        .map_err(io_err)?
+        .ok_or_else(|| AppError::Refused("this host has no stored device token".into()))?;
     let (device_id, device_name) = device_identity(app)?;
     Ok((host, secret.token, secret.pin, device_id, device_name))
 }
@@ -382,7 +384,25 @@ pub async fn server_test_connection<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<HostCheck, AppError> {
     blocking(move || {
-        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
+        let data = app_data(&app)?;
+        let host = store::find(&data, &id)
+            .map_err(io_err)?
+            .ok_or_else(|| AppError::NotFound("host".into()))?;
+        // a missing token is "not paired"; a malformed secret store stays an explicit error
+        let secret = store::host_secret(&*secrets_of(&app)?, &host.host_id).map_err(io_err)?;
+        let Some(secret) = secret else {
+            return Ok(HostCheck {
+                status: "not-paired".into(),
+                version: None,
+                host_name: None,
+                vault: None,
+                error: Some("this host has no stored device token".into()),
+                agents: Vec::new(),
+                gateway: GatewayStatus::default(),
+            });
+        };
+        let (device_id, device_name) = device_identity(&app)?;
+        let (token, pin) = (secret.token, secret.pin);
         match control::call::<HostInfo, ()>(
             &host.address,
             &pin,
@@ -492,7 +512,7 @@ fn pair_and_store<R: Runtime>(
         data_volume,
         vault_volume,
     };
-    store::save_host_and_secret(&data, &*secrets, record, Some((&paired.token, &pin)))
+    store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))
 }
 
 #[tauri::command]
@@ -738,7 +758,7 @@ fn put_credential<R: Runtime>(
     if kind != expected_kind {
         return Err("unknown credential".into());
     }
-    crate::serve::agents::validate_credential(kind, value)?;
+    let value = crate::serve::agents::normalize_credential(kind, value)?;
     let (host, token, pin, device_id, device_name) =
         stored_connection(app, id).map_err(|e| e.to_string())?;
     let _: serde_json::Value = control::call(
@@ -752,10 +772,10 @@ fn put_credential<R: Runtime>(
         Some(&CredentialsPutArgs {
             backend: backend.to_string(),
             kind: kind.to_string(),
-            value: value.to_string(),
+            value: value.clone(),
         }),
     )?;
-    crate::features::secrets::set_secret(app, "server", secret_key, value)
+    crate::features::secrets::set_secret(app, "server", secret_key, &value)
         .map_err(|_| "the login could not be kept in the keychain".to_string())?;
     Ok(())
 }
@@ -814,8 +834,8 @@ pub(crate) fn claude_token_from_stdout(stdout: &str) -> Option<String> {
         let line = line.trim();
         if let Some(word) = line.split_whitespace().find(|w| w.starts_with("sk-ant-")) {
             let token = word.trim_end_matches([',', ';', '.']);
-            if crate::serve::agents::validate_credential("oauth-token", token).is_ok() {
-                return Some(token.to_string());
+            if let Ok(token) = crate::serve::agents::normalize_credential("oauth-token", token) {
+                return Some(token);
             }
         }
     }
@@ -857,8 +877,7 @@ pub async fn server_forward_login<R: Runtime>(
                 .ok_or_else(|| AppError::Refused("no sk-ant- login token was produced".into()))?
         } else {
             let json = stdout.trim().to_string();
-            crate::serve::agents::validate_credential(kind, &json).map_err(AppError::Refused)?;
-            json
+            crate::serve::agents::normalize_credential(kind, &json).map_err(AppError::Refused)?
         };
         put_credential(&app, &id, &backend, kind, &value, secret_key).map_err(AppError::Refused)
     })

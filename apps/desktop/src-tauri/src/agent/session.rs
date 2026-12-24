@@ -1781,8 +1781,10 @@ mod tests {
         }
     }
 
+    type SeenInjected = Vec<Vec<(String, String)>>;
+
     struct RecordingOps {
-        seen: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+        seen: Arc<Mutex<SeenInjected>>,
     }
 
     impl crate::agent::backend::BackendOps for RecordingOps {
@@ -1893,22 +1895,26 @@ mod tests {
         let ops = RecordingOps {
             seen: Arc::clone(&seen),
         };
-        let opencode = Backend::new(
-            "opencode",
+        let other = Backend::new(
+            "other",
             &crate::agent::claude_adapter::ClaudeAdapter,
             Arc::new(ops),
         );
-        let (opencode_config, _) = sessions
+        let (other_config, _) = sessions
             .config_for(
-                &opencode,
+                &other,
                 &params("6328964b-5fe4-4e06-8843-5cf92bdc9e7c"),
                 &root,
             )
             .unwrap();
-        assert!(opencode_config.injected_env.is_empty());
+        assert!(other_config.injected_env.is_empty());
         let calls = seen.lock();
         assert_eq!(calls.len(), 1);
-        assert!(calls[0].is_empty(), "OpenCode's detect got {:?}", calls[0]);
+        assert!(
+            calls[0].is_empty(),
+            "the other backend's detect got {:?}",
+            calls[0]
+        );
     }
 
     #[test]

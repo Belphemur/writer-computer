@@ -230,11 +230,13 @@ pub fn load_secrets(secrets: &PluginSecrets) -> Result<HostSecrets, String> {
         .map_err(|_| "the stored host tokens are unreadable".to_string())
 }
 
-pub fn host_secret(secrets: &PluginSecrets, host_id: &str) -> Result<HostSecret, String> {
-    load_secrets(secrets)?
+/// The stored `{ token, pin }` for a host: `Ok(None)` when the host has no token (or an unusable
+/// empty one), an explicit error when the stored document is malformed.
+pub fn host_secret(secrets: &PluginSecrets, host_id: &str) -> Result<Option<HostSecret>, String> {
+    Ok(load_secrets(secrets)?
         .get(host_id)
-        .cloned()
-        .ok_or_else(|| "this host has no stored device token".to_string())
+        .filter(|secret| !secret.token.is_empty() && !secret.pin.is_empty())
+        .cloned())
 }
 
 fn encode_secrets(map: &HostSecrets) -> Result<String, String> {
@@ -336,7 +338,7 @@ mod tests {
     fn host_tokens_live_only_in_the_secret_store_as_host_id_map() {
         let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
         store_host_secret(&secrets, "host-1", "tok-sentinel", "pin-1").unwrap();
-        let got = host_secret(&secrets, "host-1").unwrap();
+        let got = host_secret(&secrets, "host-1").unwrap().unwrap();
         assert_eq!(got.token, "tok-sentinel");
         assert_eq!(got.pin, "pin-1");
         let raw = secrets.feature_get(HOST_TOKENS_KEY).unwrap().unwrap();
@@ -375,6 +377,14 @@ mod tests {
         broken.feature_set(HOST_TOKENS_KEY, "{not json").unwrap();
         assert!(load_secrets(&broken).is_err());
         assert!(host_secret(&broken, "h1").is_err());
+        assert_eq!(host_secret(&secrets, "missing").unwrap(), None);
+        secrets
+            .feature_set(
+                HOST_TOKENS_KEY,
+                "{\"empty\":{\"token\":\"\",\"pin\":\"pin\"}}",
+            )
+            .unwrap();
+        assert_eq!(host_secret(&secrets, "empty").unwrap(), None);
         assert!(store_host_secret(&broken, "h1", "tok", "pin").is_err());
         assert_eq!(
             broken.feature_get(HOST_TOKENS_KEY).unwrap().as_deref(),
@@ -398,7 +408,7 @@ mod tests {
         assert!(err.contains("keychain"), "{err}");
         *flaky.fail.lock() = None;
         assert_eq!(load(dir.path()).unwrap(), vec![old.clone()]);
-        assert_eq!(host_secret(&secrets, "h1").unwrap().token, "tok1");
+        assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok1");
 
         // a brand new host's record is removed again when its secret cannot be written
         let fresh_dir = tempfile::tempdir().unwrap();
@@ -444,7 +454,7 @@ mod tests {
         assert!(remove_host_and_secret(dir.path(), &secrets, "host-1").is_err());
         *flaky.fail.lock() = None;
         assert_eq!(load(dir.path()).unwrap(), vec![rec]);
-        assert_eq!(host_secret(&secrets, "h1").unwrap().token, "tok");
+        assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok");
     }
 
     #[cfg(unix)]
@@ -464,7 +474,7 @@ mod tests {
             return;
         }
         assert_eq!(load(dir.path()).unwrap().len(), 1);
-        assert_eq!(host_secret(&secrets, "h1").unwrap().token, "tok");
+        assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok");
     }
 
     #[test]

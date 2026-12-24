@@ -701,17 +701,13 @@ impl Rpc for CredentialsPutCmd {
             let Some(key) = credential_key(&args.backend, &args.kind) else {
                 return Err(IpcError::invalid_args("unknown credential"));
             };
-            if let Err(e) =
-                crate::serve::agents::validate_credential(&args.kind, args.value.expose())
-            {
-                return Err(IpcError::invalid_args(e));
-            }
+            let value = crate::serve::agents::normalize_credential(&args.kind, args.value.expose())
+                .map_err(IpcError::invalid_args)?;
             let data_dir = call_data_dir(&ctx)?;
             let host = ctx.host.clone();
-            let value = args.value;
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                secrets.feature_set(key, value.expose()).map_err(|_| {
+                secrets.feature_set(key, &value).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the credential could not be stored")
                 })?;
                 if key == CREDENTIAL_OPENCODE_KEY {
@@ -721,11 +717,9 @@ impl Rpc for CredentialsPutCmd {
                     // `credentials.status` stays unconfigured until an import succeeds.
                     let identity =
                         crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data_dir);
-                    if let Err(e) = crate::serve::agents::import_opencode_auth(
-                        &identity,
-                        secrets,
-                        value.expose(),
-                    ) {
+                    if let Err(e) =
+                        crate::serve::agents::import_opencode_auth(&identity, secrets, &value)
+                    {
                         return Err(IpcError::new(
                             ErrorCode::Internal,
                             format!("{e}; the stored export is kept for retry"),

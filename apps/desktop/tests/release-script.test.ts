@@ -456,6 +456,17 @@ describe("server image container verification", () => {
     }
   });
 
+  test("the ldd check captures its output so a failed docker run or ldd fails the step", () => {
+    const workflow = read(".github/workflows/release.yml");
+    expect(workflow).toContain(
+      'ldd_out=$(docker run --rm --entrypoint ldd "${image}:${version}" /usr/local/bin/writer-desktop)',
+    );
+    expect(workflow).not.toMatch(/missing=\$\(docker run[^\n]*\|\| true/);
+    expect(workflow).toMatch(
+      /missing=\$\(printf '%s\\n' "\$ldd_out" \| grep 'not found' \|\| true\)/,
+    );
+  });
+
   test("the raw docker exec scan catches a bare exec", () => {
     const bare = "docker exec writer-server true";
     expect(/docker exec\b/.test(bare) && !/--user\b/.test(bare)).toBe(true);

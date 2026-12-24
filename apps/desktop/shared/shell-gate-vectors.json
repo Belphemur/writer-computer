@@ -4071,6 +4071,21 @@
       "expect": {
         "kind": "allow"
       }
+    },
+    {
+      "name": "host: writer help after cd /data is the CLI on PATH",
+      "input": "cd /data && writer help",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: an unresolved relative word into writer/ after an unknown cd is denied",
+      "input": "cd \"$D\" && cat ../writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
     }
   ]
 }

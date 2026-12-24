@@ -1816,6 +1816,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             )
             .await
             .unwrap();
+        // stored-but-not-imported is not configured: no OpenCode is installed in this test host
         assert_eq!(
             to_json(
                 client
@@ -1826,7 +1827,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                     .await
                     .unwrap()
             ),
-            serde_json::json!({"configured": true})
+            serde_json::json!({"configured": false})
         );
         // wrong kind and unknown backend are invalid_args, never echoing the value
         let error = client
@@ -2680,6 +2681,8 @@ fn credentials_put_validates_values_before_storing() {
             ("claude", "oauth-token", "stray output line"),
             ("claude", "oauth-token", "sk-ant-"),
             ("claude", "oauth-token", "sk-ant-has space"),
+            ("claude", "oauth-token", "   "),
+            ("claude", "oauth-token", "\n\t"),
         ];
         for (backend, kind, value) in invalid {
             let err = put(backend, kind, value).await.unwrap_err();
@@ -2717,6 +2720,17 @@ fn credentials_put_validates_values_before_storing() {
                 .unwrap()
                 .as_deref(),
             Some("sk-ant-oat01-abc")
+        );
+        // surrounding whitespace is trimmed before storing, never injected as part of the token
+        put("claude", "oauth-token", "  sk-ant-oat01-ws \n")
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets
+                .feature_get(commands::CREDENTIAL_CLAUDE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("sk-ant-oat01-ws")
         );
         setup.shutdown().await;
     });

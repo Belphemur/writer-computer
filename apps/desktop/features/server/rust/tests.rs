@@ -245,7 +245,7 @@ fn stop_failure_keeps_the_host_record_and_surfaces_the_error() {
     assert!(logged.contains("stop writer-server"), "{logged}");
     // the record and its secret are kept on failure
     assert_eq!(store::load(data.path()).unwrap().len(), 1);
-    assert!(store::host_secret(&secrets, "h-host-1").is_ok());
+    assert!(store::host_secret(&secrets, "h-host-1").unwrap().is_some());
 }
 
 #[test]
@@ -274,7 +274,7 @@ fn remove_without_docker_metadata_never_invokes_docker() {
         "docker was never invoked for an unmanaged host"
     );
     assert!(store::load(data.path()).unwrap().is_empty());
-    assert!(store::host_secret(&secrets, "h-host-2").is_err());
+    assert!(store::host_secret(&secrets, "h-host-2").unwrap().is_none());
 }
 
 #[test]
@@ -363,8 +363,20 @@ fn pair_output_and_login_parsing_reject_stray_text() {
         commands::claude_token_from_stdout("error: please log in first\n"),
         None
     );
-    assert!(crate::serve::agents::validate_credential("auth-export", "{\"providers\":{}}").is_ok());
-    assert!(crate::serve::agents::validate_credential("auth-export", "[]").is_err());
+    assert!(
+        crate::serve::agents::normalize_credential("auth-export", "{\"providers\":{}}").is_ok()
+    );
+    assert!(crate::serve::agents::normalize_credential("auth-export", "[]").is_err());
+    assert_eq!(
+        crate::serve::agents::normalize_credential("oauth-token", "  sk-ant-oat01-abc \n").unwrap(),
+        "sk-ant-oat01-abc"
+    );
+    for bad in ["", "   ", "\n\t", " sk-ant- "] {
+        assert!(
+            crate::serve::agents::normalize_credential("oauth-token", bad).is_err(),
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -909,7 +921,10 @@ fn server_host_add_replacing_a_host_rolls_back_metadata_when_the_keychain_fails(
     );
     let secrets = app.state::<PluginSecrets>();
     assert_eq!(
-        store::host_secret(&secrets, "h-rollback").unwrap().token,
+        store::host_secret(&secrets, "h-rollback")
+            .unwrap()
+            .unwrap()
+            .token,
         "tok1"
     );
     call(&app, "server_host_remove", json!({"id": "host-rollback"})).unwrap();
@@ -941,8 +956,45 @@ fn removing_a_host_rolls_back_the_record_when_the_keychain_delete_fails() {
     assert_eq!(listed.as_array().unwrap().len(), 1, "record restored");
     let secrets = app.state::<PluginSecrets>();
     assert_eq!(
-        store::host_secret(&secrets, "h-remove").unwrap().token,
+        store::host_secret(&secrets, "h-remove")
+            .unwrap()
+            .unwrap()
+            .token,
         "tok1"
     );
     call(&app, "server_host_remove", json!({"id": "host-remove"})).unwrap();
+}
+
+#[test]
+fn test_connection_reports_not_paired_without_a_token_and_errors_on_malformed_store() {
+    let _g = app_lock();
+    let app = app();
+    let host = json!({
+        "id": "host-nopair",
+        "name": "Studio",
+        "address": "127.0.0.1:8443",
+        "hostId": "h-nopair",
+        "deviceId": "d1"
+    });
+    call(&app, "server_host_add", json!({"host": host})).unwrap();
+    let check = call(&app, "server_test_connection", json!({"id": "host-nopair"})).unwrap();
+    assert_eq!(check["status"], "not-paired");
+    // a malformed secret document is still an explicit error, never silently "not paired"
+    {
+        let secrets = app.state::<PluginSecrets>();
+        secrets
+            .feature_set(store::HOST_TOKENS_KEY, "{not json")
+            .unwrap();
+    }
+    let err = call(&app, "server_test_connection", json!({"id": "host-nopair"}));
+    assert!(err.is_err());
+    assert!(
+        err.unwrap_err().contains("unreadable"),
+        "the malformed secret store error is explicit"
+    );
+    {
+        let secrets = app.state::<PluginSecrets>();
+        let _ = secrets.feature_delete(store::HOST_TOKENS_KEY);
+    }
+    call(&app, "server_host_remove", json!({"id": "host-nopair"})).unwrap();
 }
