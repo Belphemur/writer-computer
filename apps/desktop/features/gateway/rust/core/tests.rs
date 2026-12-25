@@ -1548,6 +1548,84 @@ fn a_finished_turns_changes_excerpt_is_never_flushed_early_by_the_next_turns_tex
 }
 
 #[test]
+fn a_second_turn_finished_while_the_first_waits_for_its_excerpt_posts_both_in_order() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.agent
+        .set_excerpt(&chat_id, vec!["+added".into(), "-removed".into()]);
+    // one drain: A finishes and its excerpt is pending when B finishes
+    h.agent.notify(&chat_id, rf_text("alpha"));
+    h.agent.notify(&chat_id, rf_finished(false));
+    h.agent.notify(
+        &chat_id,
+        AgentNotification::TurnChanges {
+            turn_id: "turn-a".into(),
+            files: vec![ChangeEntry {
+                path: "Notes/a.md".into(),
+                added: 1,
+                removed: 1,
+            }],
+        },
+    );
+    h.agent.notify(&chat_id, rf_text("beta"));
+    h.agent.notify(&chat_id, rf_finished(false));
+    h.drain(T + 1);
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("alpha"), "{:?}", sent[0]);
+    assert!(sent[0].contains("Changed 1 notes"), "{:?}", sent[0]);
+    assert!(sent[0].contains("+added"), "{:?}", sent[0]);
+    h.tick(T + 1 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(
+        sent_in(&h, &room),
+        vec![
+            sent[0].clone(),
+            "beta".to_string()
+        ],
+        "both turns are delivered in order"
+    );
+    assert_eq!(h.agent.excerpt_calls(), ["turn-a"]);
+
+    // a queue of excerpt-pending turns drains in order as each excerpt lands
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.agent
+        .set_excerpt(&chat_id, vec!["+added".into(), "-removed".into()]);
+    h.agent.notify(&chat_id, rf_text("alpha"));
+    h.agent.notify(&chat_id, rf_finished(false));
+    h.agent.notify(
+        &chat_id,
+        AgentNotification::TurnChanges {
+            turn_id: "turn-a".into(),
+            files: vec![ChangeEntry {
+                path: "Notes/a.md".into(),
+                added: 1,
+                removed: 1,
+            }],
+        },
+    );
+    h.agent.notify(&chat_id, rf_text("beta"));
+    h.agent.notify(&chat_id, rf_finished(false));
+    h.agent.notify(
+        &chat_id,
+        AgentNotification::TurnChanges {
+            turn_id: "turn-b".into(),
+            files: vec![ChangeEntry {
+                path: "Notes/b.md".into(),
+                added: 1,
+                removed: 1,
+            }],
+        },
+    );
+    h.drain(T + 1);
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].contains("alpha") && sent[0].contains("+added"), "{:?}", sent[0]);
+    assert!(sent[1].contains("beta") && sent[1].contains("+added"), "{:?}", sent[1]);
+    assert_eq!(h.agent.excerpt_calls(), ["turn-a", "turn-b"]);
+}
+
+#[test]
 fn a_shell_request_is_denied_without_a_card_when_command_approvals_are_off() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");

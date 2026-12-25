@@ -572,7 +572,7 @@ pub struct Engine {
     /// Requests resolved before their card delivery was applied (G20): request id -> allowed.
     resolved_approvals: HashMap<String, bool>,
     resolved_questions: HashMap<String, bool>,
-    pending_turns: HashMap<String, PendingTurn>,
+    pending_turns: HashMap<String, VecDeque<PendingTurn>>,
     /// Open chats by id to their canonical project path (the agent's grant scope).
     opened: HashMap<String, String>,
     outbox: VecDeque<EngineAction>,
@@ -1274,12 +1274,18 @@ impl Engine {
             | (EngineAction::SettingStrings { .. }, _)
             | (EngineAction::SettingList { .. }, _) => {}
             (EngineAction::FetchExcerpt { chat_id, turn_id }, ActionResult::Excerpt(excerpt)) => {
-                if let Some(turn) = self.pending_turns.get_mut(&chat_id) {
-                    if turn.changes.as_ref().is_some_and(|c| c.turn_id == turn_id) {
-                        turn.excerpt = excerpt;
-                        turn.excerpt_pending = false;
-                        self.flush_turn(&chat_id);
-                    }
+                let matched = self
+                    .pending_turns
+                    .get_mut(&chat_id)
+                    .and_then(|turns| {
+                        turns
+                            .iter_mut()
+                            .find(|turn| turn.changes.as_ref().is_some_and(|c| c.turn_id == turn_id))
+                    });
+                if let Some(turn) = matched {
+                    turn.excerpt = excerpt;
+                    turn.excerpt_pending = false;
+                    self.flush_turn(&chat_id);
                 }
             }
             (EngineAction::Deliver { .. }, _) => {}
@@ -1997,7 +2003,11 @@ impl Engine {
         let due: Vec<String> = self
             .pending_turns
             .iter()
-            .filter(|(_, p)| !p.excerpt_pending && now >= p.flush_at)
+            .filter(|(_, turns)| {
+                turns
+                    .front()
+                    .is_some_and(|p| !p.excerpt_pending && now >= p.flush_at)
+            })
             .map(|(c, _)| c.clone())
             .collect();
         for chat_id in due {
@@ -3366,9 +3376,10 @@ impl Engine {
                         })
                         .or_else(|| result.filter(|r| !r.trim().is_empty()))
                         .unwrap_or_else(|| "The agent reported an error.".into());
-                    self.pending_turns.insert(
-                        chat_id.to_string(),
-                        PendingTurn {
+                    self.pending_turns
+                        .entry(chat_id.to_string())
+                        .or_default()
+                        .push_back(PendingTurn {
                             chat_id: chat_id.to_string(),
                             room_id: room,
                             text: err_text,
@@ -3376,13 +3387,13 @@ impl Engine {
                             excerpt: None,
                             excerpt_pending: false,
                             flush_at: now.saturating_add(TURN_FLUSH_MS),
-                        },
-                    );
+                        });
                 } else {
                     self.turn_error.remove(chat_id);
-                    self.pending_turns.insert(
-                        chat_id.to_string(),
-                        PendingTurn {
+                    self.pending_turns
+                        .entry(chat_id.to_string())
+                        .or_default()
+                        .push_back(PendingTurn {
                             chat_id: chat_id.to_string(),
                             room_id: room,
                             text,
@@ -3390,8 +3401,7 @@ impl Engine {
                             excerpt: None,
                             excerpt_pending: false,
                             flush_at: now.saturating_add(TURN_FLUSH_MS),
-                        },
-                    );
+                        });
                 }
             }
             AgentNotification::TurnChanges { turn_id, files } => {
@@ -3406,31 +3416,31 @@ impl Engine {
                     .sum();
                 let needs_excerpt =
                     !changes.files.is_empty() && total <= render::CHANGES_EXCERPT_LIMIT;
-                let pending = self.pending_turns.contains_key(chat_id);
-                if pending {
-                    let same_turn = self.pending_turns.get(chat_id).is_some_and(|turn| {
-                        turn.changes.as_ref().is_none_or(|c| c.turn_id == turn_id)
-                    });
-                    if same_turn {
-                        if let Some(turn) = self.pending_turns.get_mut(chat_id) {
-                            turn.changes = Some(changes);
-                            turn.excerpt = None;
-                            turn.excerpt_pending = needs_excerpt;
-                        }
-                        if needs_excerpt {
-                            self.outbox.push_back(EngineAction::FetchExcerpt {
-                                chat_id: chat_id.to_string(),
-                                turn_id,
-                            });
-                        } else {
-                            self.flush_turn(chat_id);
-                        }
+                let matched = self.pending_turns.get_mut(chat_id).and_then(|turns| {
+                    turns.iter_mut().find(|turn| {
+                        turn.changes
+                            .as_ref()
+                            .is_none_or(|c| c.turn_id == turn_id)
+                    })
+                });
+                if let Some(turn) = matched {
+                    turn.changes = Some(changes);
+                    turn.excerpt = None;
+                    turn.excerpt_pending = needs_excerpt;
+                    if needs_excerpt {
+                        self.outbox.push_back(EngineAction::FetchExcerpt {
+                            chat_id: chat_id.to_string(),
+                            turn_id,
+                        });
+                    } else {
+                        self.flush_turn(chat_id);
                     }
                 } else if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
-                    // the Changes block landed after the turn's flush: post it on its own (G11)
-                    self.pending_turns.insert(
-                        chat_id.to_string(),
-                        PendingTurn {
+                    // the Changes block landed after its turn flushed: post it on its own (G11)
+                    self.pending_turns
+                        .entry(chat_id.to_string())
+                        .or_default()
+                        .push_back(PendingTurn {
                             chat_id: chat_id.to_string(),
                             room_id: room,
                             text: String::new(),
@@ -3438,8 +3448,7 @@ impl Engine {
                             excerpt: None,
                             excerpt_pending: needs_excerpt,
                             flush_at: now,
-                        },
-                    );
+                        });
                     if needs_excerpt {
                         self.outbox.push_back(EngineAction::FetchExcerpt {
                             chat_id: chat_id.to_string(),
@@ -3594,17 +3603,29 @@ impl Engine {
 
     fn flush_turn(&mut self, chat_id: &str) {
         // A finished turn waiting for its changes excerpt is never flushed early: the Excerpt
-        // apply clears the flag and flushes it (the tick skips it too).
+        // apply clears the flag and flushes it (the tick skips it too). Turns flush in order.
         if self
             .pending_turns
             .get(chat_id)
+            .and_then(|turns| turns.front())
             .is_none_or(|turn| turn.excerpt_pending)
         {
             return;
         }
-        let Some(turn) = self.pending_turns.remove(chat_id) else {
+        let Some(turn) = self
+            .pending_turns
+            .get_mut(chat_id)
+            .and_then(|turns| turns.pop_front())
+        else {
             return;
         };
+        if self
+            .pending_turns
+            .get(chat_id)
+            .is_some_and(|turns| turns.is_empty())
+        {
+            self.pending_turns.remove(chat_id);
+        }
         let mut body = turn.text;
         if let Some(changes) = &turn.changes {
             if let Some(block) = render::changes_text(changes, turn.excerpt.as_deref()) {
