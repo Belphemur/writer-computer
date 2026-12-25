@@ -374,6 +374,8 @@ mod tests {
                 decimals: [1, 2, 3],
                 emoji_line: "🐶".into(),
                 description_line: "Dog".into(),
+                user_id: Some("@alice:m.example".into()),
+                device_id: Some("USERDEV".into()),
             }),
             allowlist: vec!["@a:m.example".into()],
             rooms: 2,

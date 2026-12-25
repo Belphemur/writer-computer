@@ -409,15 +409,9 @@ pub async fn agent_chat_action<R: Runtime>(
         check_note_owner(&root, &chat_id, device.as_deref())?;
         let sessions = super::super::sessions(&app).ok();
         let app_data = app.path().app_data_dir().ok();
-        // the backends a feature brings: a feature that extends `agent.backends` is the backend
-        // of its own id (the id a chat note names it by)
-        let known: Vec<String> = features::registry()
-            .iter()
-            .copied()
-            .filter_map(|f| f.manifest().ok())
-            .filter(|m| m.extends.iter().any(|p| p == "agent.backends"))
-            .map(|m| m.id)
-            .collect();
+        // the backends a feature brings: the one registered list (Claude plus every feature
+        // extending `agent.backends`), the same list the gateway host agent offers
+        let known: Vec<String> = features::registered_agent_backends();
         chat_action_in(
             sessions.as_deref(),
             (app_data.as_deref(), &known),

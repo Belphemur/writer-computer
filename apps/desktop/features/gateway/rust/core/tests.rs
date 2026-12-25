@@ -224,6 +224,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
     // Paired once, allowlist updated, pairing file consumed, mode becomes Full
     assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired.".to_string()]);
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+    assert_eq!(h.transport.allowlist(), vec![ALICE]);
     assert_eq!(h.transport.mode(), ConnectionMode::Full);
     assert!(h.engine.state().control_room_of(ALICE) == Some("!ctrl"));
     {
@@ -1192,6 +1193,51 @@ fn model_command_in_chat_sets_and_resets_and_lists() {
         T + 3,
     );
     assert_eq!(h.agent.models().last(), Some(&(chat_id.clone(), None)));
+}
+
+#[test]
+fn status_uses_the_spec_vocabulary_unconfigured_off_pairing_connecting_connected() {
+    // unconfigured
+    let mut h = Harness::new(GatewayConfig::default());
+    assert_eq!(h.engine.status(T).state, "unconfigured");
+    // configured with an allowlist, not logged in yet: off
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    assert_eq!(h.engine.status(T).state, "off");
+    // logged in, no sync pass yet: connecting; after one successful sync: connected
+    h.login();
+    assert_eq!(h.transport.allowlist(), vec![ALICE]);
+    assert_eq!(h.engine.status(T + 1).state, "connecting");
+    assert!(h.engine.sync(T + 2));
+    assert_eq!(h.engine.status(T + 3).state, "connected");
+    // configured with no allowlist and an outstanding code: pairing
+    let mut h = Harness::configured();
+    h.login();
+    assert_eq!(h.engine.status(T).state, "off");
+    h.engine.issue_pairing_code(T + 1).unwrap();
+    assert_eq!(h.engine.status(T + 2).state, "pairing");
+    // a sync failure after connected reads connecting again
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    h.login();
+    h.engine.sync(T);
+    assert_eq!(h.engine.status(T + 1).state, "connected");
+    h.engine.apply_sync(
+        Err(super::transport::TransportError::new(
+            super::transport::TransportErrorKind::Network,
+            "sync failed",
+        )),
+        T + 2,
+    );
+    assert_eq!(h.engine.status(T + 3).state, "connecting");
 }
 
 #[test]

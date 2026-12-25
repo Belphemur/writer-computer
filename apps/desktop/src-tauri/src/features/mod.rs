@@ -1232,6 +1232,62 @@ pub fn agent_guidance(data_dir: &Path, find: &guidance::Finder<'_>) -> guidance:
     agent_guidance_of(registry(), data_dir, find, HostKind::Desktop)
 }
 
+/// Backend ids a chat may name: Claude plus every registered feature extending
+/// `agent.backends` (the desktop's list; independent of which features are live on a host).
+pub fn registered_agent_backends() -> Vec<String> {
+    let mut out = vec![crate::agent::api::BACKEND_CLAUDE.to_string()];
+    for f in registry() {
+        let Ok(m) = f.manifest() else { continue };
+        if m.extends.iter().any(|p| p == "agent.backends") && !out.contains(&m.id) {
+            out.push(m.id);
+        }
+    }
+    out
+}
+
+/// Backend ids usable on `host`: Claude plus every registered `agent.backends` feature that is
+/// live on `host` and answers the point.
+pub fn live_agent_backends(
+    host: &dyn Host,
+    points: &crate::features::points::Points,
+) -> Vec<String> {
+    let mut out = vec![crate::agent::api::BACKEND_CLAUDE.to_string()];
+    for f in registry() {
+        let Ok(m) = f.manifest() else { continue };
+        if !m.extends.iter().any(|p| p == "agent.backends") {
+            continue;
+        }
+        if !is_live_host(host, &m.id) {
+            continue;
+        }
+        if points.ask(&crate::agent::api::BACKENDS, &m.id).is_some() && !out.contains(&m.id) {
+            out.push(m.id);
+        }
+    }
+    out
+}
+
+/// The default agent backend for a host chat: `agent.default-backend` when it is a live
+/// backend, else Claude (the twin of the web picker's `resolveDefaultBackend`).
+pub fn default_agent_backend(
+    host: &dyn Host,
+    points: Option<&crate::features::points::Points>,
+) -> String {
+    let live = match points {
+        Some(points) => live_agent_backends(host, points),
+        None => vec![crate::agent::api::BACKEND_CLAUDE.to_string()],
+    };
+    let wanted = host
+        .global_setting("agent.default-backend")
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .unwrap_or_default();
+    if !wanted.is_empty() && live.iter().any(|id| id == &wanted) {
+        wanted
+    } else {
+        crate::agent::api::BACKEND_CLAUDE.to_string()
+    }
+}
+
 /// [`agent_guidance`] for a headless host (`HostKind::Host`), over the live registry: what the
 /// host's agent sessions tell the agent about the features' tools.
 pub fn agent_guidance_host(host: &dyn Host) -> guidance::Guidance {

@@ -41,6 +41,7 @@ struct FakeTransportState {
     mode_history: Vec<ConnectionMode>,
     sync_calls: u32,
     sync_gate: Option<Arc<SyncGate>>,
+    allowlist: Vec<String>,
 }
 
 /// A barrier a test can park `sync_once` on (to prove the engine lock is not held across it).
@@ -185,6 +186,10 @@ impl FakeTransport {
         self.inner.lock().login_requests.clone()
     }
 
+    pub fn allowlist(&self) -> Vec<String> {
+        self.inner.lock().allowlist.clone()
+    }
+
     pub fn verification(&self) -> (u32, u32) {
         let g = self.inner.lock();
         (g.verification_accepted, g.verification_rejected)
@@ -308,6 +313,10 @@ impl GatewayTransport for FakeTransport {
 
     fn pending_sas(&self) -> Option<SasInfo> {
         self.inner.lock().pending_sas.clone()
+    }
+
+    fn set_allowlist(&self, users: &[String]) {
+        self.inner.lock().allowlist = users.to_vec();
     }
 
     fn accept_verification(&self) -> Result<(), TransportError> {
@@ -694,6 +703,8 @@ pub fn sample_sas() -> SasInfo {
         decimals: [1, 2, 3],
         emoji_line: "🐶".into(),
         description_line: "Dog".into(),
+        user_id: Some("@alice:m.example".into()),
+        device_id: Some("USERDEV".into()),
     }
 }
 

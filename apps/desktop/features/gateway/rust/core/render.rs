@@ -200,6 +200,15 @@ fn fence_marker(line: &str) -> Option<String> {
     None
 }
 
+/// Does `line` close a fence opened with `open`? CommonMark: only a line that is the same
+/// character repeated at least as many times, followed by whitespace alone (no info string).
+fn fence_close(open: &str, line: &str) -> bool {
+    let trimmed = line.trim();
+    let ch = open.chars().next().unwrap_or('`');
+    let n = trimmed.chars().take_while(|c| *c == ch).count();
+    n >= open.chars().count() && trimmed[n..].trim().is_empty()
+}
+
 /// Split into paragraph blocks, never on blank lines inside a code fence. Blocks keep their own
 /// trailing newlines when present.
 fn split_blocks(text: &str) -> Vec<String> {
@@ -212,9 +221,7 @@ fn split_blocks(text: &str) -> Vec<String> {
         if let Some(marker) = fence_marker(stripped) {
             match &fence {
                 None => fence = Some(marker),
-                Some(open) if marker.starts_with(open.as_str()) && trimmed.starts_with(open) => {
-                    fence = None
-                }
+                Some(open) if fence_close(open, stripped) => fence = None,
                 Some(_) => {}
             }
         }
@@ -244,12 +251,9 @@ fn split_block_lines(block: &str, budget: usize, bodies: &mut Vec<String>, curre
     for line in block.split_inclusive('\n') {
         let stripped = line.trim_end_matches(['\n', '\r']);
         let opens = fence_marker(stripped);
-        let is_fence_toggle = match (&fence, &opens) {
-            (None, Some(_)) => true,
-            (Some(open), Some(m)) => {
-                m.starts_with(open.as_str()) && stripped.trim().starts_with(open)
-            }
-            _ => false,
+        let is_fence_toggle = match &fence {
+            None => opens.is_some(),
+            Some(open) => fence_close(open, stripped),
         };
         let line_len = line.len();
         // How much room is left in the current body, reserving a closing fence if one is open.
@@ -393,6 +397,34 @@ mod tests {
                 assert!(!para.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_fence_line_with_an_info_string_never_closes_the_fence_on_split() {
+        let line = "x".repeat(60);
+        let body = (0..8).map(|_| line.as_str()).collect::<Vec<_>>().join("\n");
+        let text = format!("```md\n{body}\n```rust\n{body}\n```\n");
+        let parts = split_message(&text, 400);
+        assert!(
+            parts.len() > 2,
+            "test needs multiple parts: {}",
+            parts.len()
+        );
+        for part in &parts {
+            let mut open: Option<String> = None;
+            for line in part.lines() {
+                if let Some(marker) = fence_marker(line) {
+                    match &open {
+                        None => open = Some(marker),
+                        Some(open_marker) if fence_close(open_marker, line) => open = None,
+                        Some(_) => {}
+                    }
+                }
+            }
+            assert!(open.is_none(), "unbalanced fences in part: {part:?}");
+        }
+        let with_info: Vec<_> = parts.iter().filter(|p| p.contains("```rust")).collect();
+        assert_eq!(with_info.len(), 1, "the info line stays in one part");
     }
 
     #[test]

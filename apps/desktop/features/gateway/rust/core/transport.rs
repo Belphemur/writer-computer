@@ -179,6 +179,11 @@ pub struct SasInfo {
     pub emoji_line: String,
     #[serde(default)]
     pub description_line: String,
+    /// The user and device this verification flow is with (never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 /// The Matrix operations the gateway uses. Implementations keep the SDK client inside the
@@ -220,6 +225,10 @@ pub trait GatewayTransport: Send + Sync {
 
     /// Set or clear a room tag (`m.tag`). Used for the bot's own room bookkeeping only.
     fn set_room_tag(&self, room_id: &str, tag: &str, on: bool) -> Result<(), TransportError>;
+
+    /// The Matrix user ids allowed to talk to the bot (the flow gates verification requests
+    /// on it too).
+    fn set_allowlist(&self, _users: &[String]) {}
 
     /// The pending SAS emoji, if a device verification is in progress.
     fn pending_sas(&self) -> Option<SasInfo>;

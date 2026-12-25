@@ -4947,6 +4947,12 @@ impl Session {
         self.transport.set_permission_mode(mode);
     }
 
+    /// The session's configured effort (tests: `/model` keeps the host's `agent.effort`).
+    #[cfg(test)]
+    pub(crate) fn effort(&self) -> Option<Effort> {
+        self.inner.lock().launch.settings.effort
+    }
+
     /// Live model switch where the backend can do it. A changed effort is a spawn flag for the
     /// CLI, so it (or a refused or impossible request) restarts with `--resume` at the next idle
     /// moment.

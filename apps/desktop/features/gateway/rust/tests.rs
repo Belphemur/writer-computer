@@ -336,6 +336,18 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
             crate::config::ConfigValue::String(wrapper.to_string_lossy().into_owned()),
         )
         .unwrap();
+    settings
+        .set_global(
+            "agent.effort",
+            crate::config::ConfigValue::String("high".into()),
+        )
+        .unwrap();
+    settings
+        .set_global(
+            "agent.default-backend",
+            crate::config::ConfigValue::String("opencode".into()),
+        )
+        .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
     let features = Arc::new(crate::features::Features::new(
@@ -441,8 +453,16 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
     assert!(meta.updated_at > 0);
     assert_eq!(meta.session_id.as_deref(), Some(chat_id.as_str()));
+    // the default backend is opencode on this host, but opencode is not live: /new used claude
+    assert_eq!(meta.backend.as_deref(), Some("claude"));
     assert!(text.contains("hello"));
     assert!(text.contains("FAKE-CLAUDE-REPLY: hello"));
+    // /model sets the chat's model but keeps the host's configured effort (high)
+    engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model m2"), 6);
+    assert_eq!(
+        host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
+        Some(Some(crate::agent::events::Effort::High))
+    );
 
     // a second HostAgent over the same vault resumes the session recorded in the note
     let host_agent2 = Arc::new(HostAgent::new(
@@ -608,7 +628,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(status["state"], "idle");
+    assert_eq!(status["state"], "off");
     assert_eq!(status["allowlist"], serde_json::json!(["@alice:m.example"]));
 
     // the control command endpoints reach the same feature through the registry
@@ -654,7 +674,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
                 .call(call, crate::control::commands::NoArgs {}),
         )
         .unwrap();
-    assert_eq!(status.state, "idle");
+    assert_eq!(status.state, "off");
     assert_eq!(status.allowlist, vec!["@alice:m.example".to_string()]);
 
     // bad args are invalid_args; it does not disturb the feature
@@ -714,6 +734,14 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
 /// A bare host with the feature registry installed and the vault open (no gateway feature
 /// started): the host port the runtime tests drive.
 fn bare_host(data: &std::path::Path, root: &std::path::Path) -> crate::serve::ServeHost {
+    bare_host_with(data, root, &[])
+}
+
+fn bare_host_with(
+    data: &std::path::Path,
+    root: &std::path::Path,
+    extra: &[(&str, crate::config::ConfigValue)],
+) -> crate::serve::ServeHost {
     let mut settings = crate::config::Settings::new_with_schema(
         data.to_path_buf(),
         crate::features::HostKind::Host,
@@ -725,6 +753,9 @@ fn bare_host(data: &std::path::Path, root: &std::path::Path) -> crate::serve::Se
             crate::config::ConfigValue::String("writer-server".into()),
         )
         .unwrap();
+    for (key, value) in extra {
+        settings.set_global(key, value.clone()).unwrap();
+    }
     let host =
         crate::serve::ServeHost::new(data.to_path_buf(), root.to_path_buf(), settings).unwrap();
     let features = Arc::new(crate::features::Features::new(
@@ -1153,4 +1184,47 @@ fn a_failed_gateway_refuses_config_set_and_still_answers_status() {
         crate::close::Limit::until(until),
     );
     crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
+    use super::core::agent::AgentPort;
+    use super::host_agent::{agent_settings_from, host_agent_settings};
+    use crate::agent::events::{AgentMemory, AgentPermissionMode};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    // the schema defaults are the one source: the empty lookup and the host settings agree
+    let defaults = agent_settings_from(|_| None);
+    assert_eq!(defaults.effort, None);
+    assert_eq!(defaults.permission_mode, AgentPermissionMode::Manual);
+    assert_eq!(defaults.memory, AgentMemory::Vault);
+    assert!(defaults.orchestrate && defaults.show_thinking && defaults.auto_reload);
+    assert!(defaults
+        .allowed_tools
+        .contains(&"Bash(writer bases)".to_string()));
+    assert!(defaults.disallowed_tools.is_empty());
+    assert_eq!(host_agent_settings(&host), defaults);
+    // the live backend list on a host with no feature started is Claude; the desktop list of
+    // registered manifests includes opencode (which is not live here)
+    let points = host.points().unwrap();
+    assert_eq!(
+        crate::features::live_agent_backends(&host, &points),
+        vec!["claude".to_string()]
+    );
+    assert_eq!(
+        super::host_agent::HostAgent::new(host.clone_host(), Spawner::detached(), points.clone())
+            .list_agents(),
+        vec!["claude".to_string()]
+    );
+    let registered = crate::features::registered_agent_backends();
+    assert!(registered.contains(&"claude".to_string()));
+    assert!(registered.contains(&"opencode".to_string()));
+    assert_eq!(host_agent_settings(&host).effort, None);
+    let _ = root;
 }

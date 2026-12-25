@@ -295,19 +295,18 @@ impl HostAgent {
                 }),
             },
         );
+        // the start request already carries `open.model`; a second set_model would clear the
+        // configured effort (a spawn flag) and is never needed here
         sessions.start(params).map_err(|e| e.0)?;
-        if let Some(model) = open.model.as_deref().filter(|m| !m.trim().is_empty()) {
-            if let Ok(session) = sessions.get(&open.label, &open.chat_id) {
-                if let Err(e) =
-                    sessions.set_model(&open.label, &open.chat_id, Some(model.to_string()), None)
-                {
-                    let _ = session;
-                    let _ = e;
-                    log::warn!(target: "gateway", "gateway: model could not be set");
-                }
-            }
-        }
         Ok(())
+    }
+
+    /// The live session's effort for a chat (tests of `/model` keeping the configured effort).
+    #[cfg(test)]
+    pub fn session_effort(&self, label: &str, chat_id: &str) -> Option<Option<Effort>> {
+        let sessions = self.sessions.lock().clone()?;
+        let session = sessions.get(label, chat_id).ok()?;
+        Some(session.effort())
     }
 }
 
@@ -405,8 +404,10 @@ impl AgentPort for HostAgent {
             return Ok(());
         }
         let label = self.label(chat_id);
+        // keep the host's configured effort: a set_model with `None` effort would clear it
+        let effort = host_agent_settings(&*self.host).effort;
         sessions
-            .set_model(&label, chat_id, model.map(str::to_string), None)
+            .set_model(&label, chat_id, model.map(str::to_string), effort)
             .map_err(|e| e.0)
     }
 
@@ -432,30 +433,11 @@ impl AgentPort for HostAgent {
     }
 
     fn default_agent(&self) -> String {
-        host_string(&*self.host, "agent.default-backend")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "claude".to_string())
+        crate::features::default_agent_backend(&*self.host, Some(&self.points))
     }
 
     fn list_agents(&self) -> Vec<String> {
-        let mut out = vec!["claude".to_string()];
-        let Some(points) = self.host.points() else {
-            return out;
-        };
-        for f in crate::features::registry() {
-            let Ok(m) = f.manifest() else { continue };
-            if !m.extends.iter().any(|p| p == "agent.backends") {
-                continue;
-            }
-            if !crate::features::is_live_host(&*self.host, &m.id) {
-                continue;
-            }
-            if points.ask(&crate::agent::api::BACKENDS, &m.id).is_some() && !out.contains(&m.id) {
-                out.push(m.id.clone());
-            }
-        }
-        out
+        crate::features::live_agent_backends(&*self.host, &self.points)
     }
 
     fn list_models(&self, backend: Option<&str>) -> Vec<String> {
@@ -471,28 +453,43 @@ impl AgentPort for HostAgent {
     }
 }
 
-fn host_string(host: &dyn Host, key: &str) -> Option<String> {
+/// One agent setting from the host, falling back to the agent feature's schema default (the one
+/// source of defaults for a host that reads agent settings without a settings layer).
+fn host_setting(host: &dyn Host, key: &str) -> Option<crate::config::ConfigValue> {
     host.global_setting(key)
-        .and_then(|v| v.as_str().map(str::to_string))
+        .or_else(|| crate::agent::events::agent_schema_default(key))
+}
+
+fn host_string(host: &dyn Host, key: &str) -> Option<String> {
+    host_setting(host, key).and_then(|v| v.as_str().map(str::to_string))
 }
 
 fn host_list(host: &dyn Host, key: &str) -> Vec<String> {
-    match host.global_setting(key) {
+    match host_setting(host, key) {
         Some(crate::config::ConfigValue::List(list)) => list,
         _ => Vec::new(),
     }
 }
 
-fn host_bool(host: &dyn Host, key: &str, default: bool) -> bool {
-    host.global_setting(key)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(default)
-}
-
 /// The host's `agent.*` settings as the agent core's `AgentSettings` (the same keys the desktop
 /// pane sends in `agent_start`). The gateway never overrides the host's permission mode.
 pub fn host_agent_settings(host: &dyn Host) -> AgentSettings {
-    let effort = host_string(host, "agent.effort").and_then(|s| match s.trim() {
+    agent_settings_from(|key| host.global_setting(key))
+}
+
+/// Build [`AgentSettings`] from a settings lookup; every absent key falls back to the agent
+/// feature's schema default, so the host view and the schema spell the same defaults once.
+pub fn agent_settings_from(
+    get: impl Fn(&str) -> Option<crate::config::ConfigValue>,
+) -> AgentSettings {
+    let setting = |key: &str| get(key).or_else(|| crate::agent::events::agent_schema_default(key));
+    let string = |key: &str| setting(key).and_then(|v| v.as_str().map(str::to_string));
+    let list = |key: &str| match setting(key) {
+        Some(crate::config::ConfigValue::List(list)) => list,
+        _ => Vec::new(),
+    };
+    let boolean = |key: &str| setting(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let effort = string("agent.effort").and_then(|s| match s.trim() {
         "low" => Some(Effort::Low),
         "medium" => Some(Effort::Medium),
         "high" => Some(Effort::High),
@@ -500,32 +497,32 @@ pub fn host_agent_settings(host: &dyn Host) -> AgentSettings {
         "max" => Some(Effort::Max),
         _ => None,
     });
-    let permission_mode = match host_string(host, "agent.permission-mode").as_deref() {
+    let permission_mode = match string("agent.permission-mode").as_deref() {
         Some("acceptEdits") => AgentPermissionMode::AcceptEdits,
         Some("plan") => AgentPermissionMode::Plan,
         Some("auto") => AgentPermissionMode::Auto,
         Some("dontAsk") => AgentPermissionMode::DontAsk,
         _ => AgentPermissionMode::Manual,
     };
-    let memory = match host_string(host, "agent.memory").as_deref() {
+    let memory = match string("agent.memory").as_deref() {
         Some("vault") => AgentMemory::Vault,
         Some("off") => AgentMemory::Off,
         _ => AgentMemory::Default,
     };
     AgentSettings {
-        binary_path: host_string(host, "agent.binary-path")
+        binary_path: string("agent.binary-path")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
-        model: host_string(host, "agent.model")
+        model: string("agent.model")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         effort,
         permission_mode,
-        allowed_tools: host_list(host, "agent.allowed-tools"),
-        disallowed_tools: host_list(host, "agent.disallowed-tools"),
-        orchestrate: host_bool(host, "agent.orchestrate", true),
-        show_thinking: host_bool(host, "agent.show-thinking", true),
-        auto_reload: host_bool(host, "agent.auto-reload", true),
+        allowed_tools: list("agent.allowed-tools"),
+        disallowed_tools: list("agent.disallowed-tools"),
+        orchestrate: boolean("agent.orchestrate"),
+        show_thinking: boolean("agent.show-thinking"),
+        auto_reload: boolean("agent.auto-reload"),
         memory,
         tier_models: Default::default(),
     }

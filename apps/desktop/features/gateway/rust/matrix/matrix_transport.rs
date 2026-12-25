@@ -55,6 +55,23 @@ struct VerificationState {
     tried_start: HashSet<String>,
     sas: Option<SasVerification>,
     info: Option<SasInfo>,
+    /// The flow id the pending SAS belongs to: accept/reject act only on that flow.
+    flow: Option<String>,
+}
+
+/// Is `user` in the gateway allowlist (verification requests are gated on it)?
+fn user_allowed(allowlist: &HashSet<String>, user: &str) -> bool {
+    allowlist.contains(user)
+}
+
+/// Clear the pending SAS only when it is still the flow `flow` (a newer flow is never wiped).
+fn clear_flow_if(v: &mut VerificationState, flow: &str) {
+    if v.flow.as_deref() == Some(flow) {
+        v.sas = None;
+        v.info = None;
+        v.flow = None;
+        v.tried_start.clear();
+    }
 }
 
 struct Inner {
@@ -68,6 +85,7 @@ struct Inner {
     mode: Mutex<ConnectionMode>,
     invite_ok: Mutex<HashMap<String, bool>>,
     pairing_room: Mutex<Option<String>>,
+    allowlist: Mutex<HashSet<String>>,
     verification: Mutex<VerificationState>,
 }
 
@@ -121,7 +139,43 @@ fn clear_error(inner: &Inner) {
     inner.status.lock().last_error = None;
 }
 
+/// Refuse any symlink among the Matrix store files (`homeserver`, `session.json` and everything
+/// under the sqlite store folder): the gateway never reads or writes through a link.
+fn refuse_matrix_store(inner: &Inner) -> Result<(), TransportError> {
+    let refuse = |path: &Path| {
+        crate::features::gateway::core::store::refuse_symlink(path).map_err(|_| {
+            err(
+                TransportErrorKind::Internal,
+                "the matrix store must not be a symlink",
+            )
+        })
+    };
+    refuse(&inner.homeserver_file)?;
+    refuse(&inner.session_file)?;
+    let mut stack = vec![inner.store_dir.clone()];
+    while let Some(path) = stack.pop() {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(err(
+                    TransportErrorKind::Internal,
+                    "the matrix store must not be a symlink",
+                ))
+            }
+            Ok(meta) if meta.is_dir() => {
+                for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                    stack.push(entry.path());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn read_homeserver(inner: &Inner) -> Option<String> {
+    if crate::features::gateway::core::store::refuse_symlink(&inner.homeserver_file).is_err() {
+        return None;
+    }
     std::fs::read_to_string(&inner.homeserver_file)
         .ok()
         .map(|s| s.trim().to_string())
@@ -301,8 +355,11 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
             async move {
                 if let AnyToDeviceEvent::KeyVerificationRequest(request) = ev {
                     let sender = request.sender;
-                    let flow = request.content.transaction_id.to_string();
-                    inner.verification.lock().incoming.push((sender, flow));
+                    // only an allowlisted user's verification request is considered
+                    if user_allowed(&inner.allowlist.lock(), &sender.to_string()) {
+                        let flow = request.content.transaction_id.to_string();
+                        inner.verification.lock().incoming.push((sender, flow));
+                    }
                 }
             }
         });
@@ -310,6 +367,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
 }
 
 async fn ensure_client(inner: &Arc<Inner>) -> Result<Client, TransportError> {
+    refuse_matrix_store(inner)?;
     if let Some(client) = inner.client.lock().clone() {
         return Ok(client);
     }
@@ -348,6 +406,7 @@ fn shape_sas(inner: &Inner) {
     {
         v.sas = None;
         v.info = None;
+        v.flow = None;
         v.requests.clear();
         v.incoming.clear();
         v.tried_start.clear();
@@ -355,7 +414,12 @@ fn shape_sas(inner: &Inner) {
     }
     if let Some(sas) = &v.sas {
         if let (Some(emojis), Some(decimals)) = (sas.emoji(), sas.decimals()) {
-            v.info = Some(sas_info(emojis, decimals));
+            v.info = Some(sas_info(
+                emojis,
+                decimals,
+                Some(sas.other_user_id().to_string()),
+                Some(sas.other_device().device_id().to_string()),
+            ));
         }
     } else {
         v.info = None;
@@ -363,9 +427,13 @@ fn shape_sas(inner: &Inner) {
 }
 
 async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
+    let allowlist = inner.allowlist.lock().clone();
     let incoming: Vec<(OwnedUserId, String)> = {
         let mut v = inner.verification.lock();
         std::mem::take(&mut v.incoming)
+            .into_iter()
+            .filter(|(user, _)| user_allowed(&allowlist, &user.to_string()))
+            .collect()
     };
     let mut retry = Vec::new();
     for (user, flow) in incoming {
@@ -374,6 +442,9 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
             .get_verification_request(&user, &flow)
             .await
         {
+            if !user_allowed(&allowlist, &request.other_user_id().to_string()) {
+                continue;
+            }
             if matches!(request.state(), VerificationRequestState::Requested { .. }) {
                 let _ = request.accept().await;
             }
@@ -387,6 +458,11 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
     }
     if !retry.is_empty() {
         inner.verification.lock().incoming.extend(retry);
+    }
+    {
+        let mut v = inner.verification.lock();
+        v.requests
+            .retain(|r| user_allowed(&allowlist, &r.other_user_id().to_string()));
     }
     let requests = inner.verification.lock().requests.clone();
     for request in requests {
@@ -402,6 +478,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
                             v.sas = Some(sas);
+                            v.flow = Some(flow.clone());
                         }
                         v.requests.retain(|r| r.flow_id() != flow);
                     }
@@ -415,6 +492,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
                             v.sas = Some(sas);
+                            v.flow = Some(flow.clone());
                         }
                         v.requests.retain(|r| r.flow_id() != flow);
                     }
@@ -551,8 +629,13 @@ impl MatrixTransport {
             mode: Mutex::new(ConnectionMode::Idle),
             invite_ok: Mutex::new(HashMap::new()),
             pairing_room: Mutex::new(None),
+            allowlist: Mutex::new(HashSet::new()),
             verification: Mutex::new(VerificationState::default()),
         });
+        // a symlinked store file makes the adapter unusable rather than following it
+        if let Err(e) = refuse_matrix_store(&inner) {
+            return Err(format!("the matrix store is unusable ({})", e.kind.class()));
+        }
         // restore a persisted session eagerly, if any (no network): status reports logged-in
         if inner.session_file.exists() && read_homeserver(&inner).is_some() {
             let _ = rt.block_on(ensure_client(&inner));
@@ -606,6 +689,7 @@ impl GatewayTransport for MatrixTransport {
         let homeserver = request.homeserver.trim().to_string();
         let user = request.user.trim().to_string();
         self.rt.block_on(async move {
+            refuse_matrix_store(&inner)?;
             write_homeserver(&inner, &homeserver)?;
             // a fresh client on the persistent store (no stale restored session)
             *inner.client.lock() = None;
@@ -909,35 +993,39 @@ impl GatewayTransport for MatrixTransport {
         result
     }
 
+    fn set_allowlist(&self, users: &[String]) {
+        *self.inner.allowlist.lock() = users.iter().cloned().collect();
+    }
+
     fn pending_sas(&self) -> Option<SasInfo> {
         self.inner.verification.lock().info.clone()
     }
 
     fn accept_verification(&self) -> Result<(), TransportError> {
-        let sas = self.inner.verification.lock().sas.clone();
-        let Some(sas) = sas else {
-            return Ok(());
+        let (flow, sas) = {
+            let v = self.inner.verification.lock();
+            match (v.flow.clone(), v.sas.clone()) {
+                (Some(flow), Some(sas)) => (flow, sas),
+                _ => return Ok(()),
+            }
         };
         self.rt
             .block_on(async move { sas.confirm().await })
             .map_err(|e| map_sdk(&e))?;
-        let mut v = self.inner.verification.lock();
-        v.sas = None;
-        v.info = None;
-        v.tried_start.clear();
+        clear_flow_if(&mut self.inner.verification.lock(), &flow);
         Ok(())
     }
 
     fn reject_verification(&self) -> Result<(), TransportError> {
-        let sas = self.inner.verification.lock().sas.clone();
-        let Some(sas) = sas else {
-            return Ok(());
+        let (flow, sas) = {
+            let v = self.inner.verification.lock();
+            match (v.flow.clone(), v.sas.clone()) {
+                (Some(flow), Some(sas)) => (flow, sas),
+                _ => return Ok(()),
+            }
         };
         let _ = self.rt.block_on(async move { sas.cancel().await });
-        let mut v = self.inner.verification.lock();
-        v.sas = None;
-        v.info = None;
-        v.tried_start.clear();
+        clear_flow_if(&mut self.inner.verification.lock(), &flow);
         Ok(())
     }
 }
@@ -1151,6 +1239,68 @@ mod tests {
         let (sender, device) = attribution_fields(&fallback, Some(&info));
         assert_eq!(sender, "@alice:m.example");
         assert_eq!(device.map(|d| d.to_string()), Some("DEV".to_string()));
+    }
+
+    #[test]
+    fn verification_requests_are_gated_by_the_allowlist_and_only_the_current_flow_clears() {
+        let mut allowlist = HashSet::new();
+        allowlist.insert("@alice:m.example".to_string());
+        assert!(user_allowed(&allowlist, "@alice:m.example"));
+        assert!(!user_allowed(&allowlist, "@bob:m.example"));
+        let mut v = VerificationState::default();
+        v.flow = Some("flow-a".into());
+        v.info = Some(SasInfo {
+            emojis: Vec::new(),
+            decimals: [0, 0, 0],
+            emoji_line: String::new(),
+            description_line: String::new(),
+            user_id: Some("@alice:m.example".into()),
+            device_id: Some("DEV".into()),
+        });
+        // a newer/different flow's accept/reject never clears this flow's SAS
+        clear_flow_if(&mut v, "flow-b");
+        assert!(v.info.is_some());
+        assert_eq!(v.flow.as_deref(), Some("flow-a"));
+        clear_flow_if(&mut v, "flow-a");
+        assert!(v.info.is_none());
+        assert!(v.flow.is_none());
+    }
+
+    #[test]
+    fn set_allowlist_replaces_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        t.set_allowlist(&["@alice:m.example".into()]);
+        assert!(t.inner.allowlist.lock().contains("@alice:m.example"));
+        assert!(!t.inner.allowlist.lock().contains("@bob:m.example"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_matrix_store_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "b").unwrap();
+        let _ = std::fs::remove_file(&t.inner.homeserver_file);
+        std::os::unix::fs::symlink(&outside, &t.inner.homeserver_file).unwrap();
+        assert!(refuse_matrix_store(&t.inner).is_err());
+        // a symlinked session file is refused too
+        let dir2 = tempfile::tempdir().unwrap();
+        let t2 = MatrixTransport::new(dir2.path(), "writer-server".into()).unwrap();
+        let outside2 = dir2.path().join("outside2");
+        std::fs::write(&outside2, "s").unwrap();
+        let _ = std::fs::remove_file(&t2.inner.session_file);
+        std::os::unix::fs::symlink(&outside2, &t2.inner.session_file).unwrap();
+        assert!(refuse_matrix_store(&t2.inner).is_err());
+        // building the adapter over a symlinked store file is refused
+        let dir3 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir3.path().join("gateway/matrix")).unwrap();
+        let outside3 = dir3.path().join("outside3");
+        std::fs::write(&outside3, "h").unwrap();
+        std::os::unix::fs::symlink(&outside3, dir3.path().join("gateway/matrix/homeserver"))
+            .unwrap();
+        assert!(MatrixTransport::new(dir3.path(), "writer-server".into()).is_err());
     }
 
     #[test]

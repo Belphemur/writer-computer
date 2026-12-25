@@ -37,12 +37,27 @@ fn unix_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse a symlink at `path` (a missing file is fine): gateway state files are plain files and
+/// are never read or written through a link.
+pub fn refuse_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("the gateway file must not be a symlink".to_string())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("the gateway file is unreadable ({})", e.kind())),
+    }
+}
+
 /// Write `bytes` atomically with mode 0600 (temp file in the same folder, then rename).
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         unix_private_dir(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
+    refuse_symlink(path)?;
+    refuse_symlink(&tmp)?;
     std::fs::write(&tmp, bytes)
         .map_err(|e| format!("the gateway file could not be written ({})", e.kind()))?;
     #[cfg(unix)]
@@ -96,6 +111,7 @@ pub fn ensure_gateway_dir(gateway_dir: &Path) -> Result<(), String> {
 /// silently replaced).
 pub fn load_pairing(gateway_dir: &Path) -> Result<Option<PairingStore>, String> {
     let path = pairing_path(gateway_dir);
+    refuse_symlink(&path)?;
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -223,6 +239,7 @@ pub struct GatewayState {
 impl GatewayState {
     pub fn load(gateway_dir: &Path) -> Result<Self, String> {
         let path = state_path(gateway_dir);
+        refuse_symlink(&path)?;
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -383,6 +400,41 @@ mod tests {
         assert!(load_pairing(&gw).is_err());
         std::fs::write(state_path(&gw), "{bad").unwrap();
         assert!(GatewayState::load(&gw).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_state_files_are_refused_and_not_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let gw = dir.path().join("gateway");
+        ensure_gateway_dir(&gw).unwrap();
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&outside, "{\"code_hash\":\"x\",\"expires_at_ms\":0}").unwrap();
+        symlink(&outside, pairing_path(&gw)).unwrap();
+        assert!(
+            load_pairing(&gw).is_err(),
+            "a symlinked pairing.json is refused"
+        );
+        // writing a symlinked pairing file is refused too and the target stays untouched
+        assert!(save_pairing(
+            &gw,
+            &PairingStore {
+                code_hash: "y".into(),
+                expires_at_ms: 1
+            }
+        )
+        .is_err());
+        assert!(std::fs::read_to_string(&outside).unwrap().contains("\"x\""));
+        // state.json through a symlink is refused
+        symlink(&outside, state_path(&gw)).unwrap();
+        assert!(GatewayState::load(&gw).is_err());
+        // a symlinked temp path is refused before any write
+        std::fs::remove_file(pairing_path(&gw)).unwrap();
+        let tmp = pairing_path(&gw).with_extension("json.tmp");
+        symlink(&outside, &tmp).unwrap();
+        assert!(write_private(&pairing_path(&gw), b"{}").is_err());
+        assert!(std::fs::read_to_string(&outside).unwrap().contains("\"x\""));
     }
 
     #[test]

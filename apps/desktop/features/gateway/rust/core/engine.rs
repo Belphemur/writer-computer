@@ -166,6 +166,8 @@ pub struct Engine {
     pub counters: GatewayCounters,
     last_error: Option<String>,
     last_reconcile: u64,
+    /// Has a sync pass succeeded since the session started (status: connecting vs connected)?
+    synced: bool,
 }
 
 impl Engine {
@@ -187,6 +189,7 @@ impl Engine {
         let gateway_dir = data_dir.join("gateway");
         store::ensure_gateway_dir(&gateway_dir)?;
         let state = GatewayState::load(&gateway_dir)?;
+        transport.set_allowlist(&config.allowlist);
         Ok(Self {
             config,
             gateway_dir,
@@ -216,6 +219,7 @@ impl Engine {
             counters: GatewayCounters::default(),
             last_error: None,
             last_reconcile: 0,
+            synced: false,
         })
     }
 
@@ -318,6 +322,7 @@ impl Engine {
     /// Replace the configuration (a host settings write) and recompute the connection mode.
     pub fn set_config(&mut self, config: GatewayConfig, now: u64) {
         self.config = config;
+        self.transport.set_allowlist(&self.config.allowlist);
         self.sync_mode(now);
     }
 
@@ -435,6 +440,7 @@ impl Engine {
             }
         };
         self.clear_error();
+        self.synced = false;
         self.sync_mode(now);
         Ok(info)
     }
@@ -472,13 +478,15 @@ impl Engine {
             "unconfigured"
         } else {
             match self.mode {
-                ConnectionMode::Idle => "idle",
+                ConnectionMode::Idle => "off",
                 ConnectionMode::PairingOnly => "pairing",
                 ConnectionMode::Full => {
-                    if transport_status.logged_in {
+                    if !transport_status.logged_in {
+                        "off"
+                    } else if self.synced {
                         "connected"
                     } else {
-                        "idle"
+                        "connecting"
                     }
                 }
             }
@@ -529,11 +537,13 @@ impl Engine {
                 for event in events {
                     self.handle_transport_event(event, now);
                 }
+                self.synced = true;
                 true
             }
             Err(e) => {
                 log::warn!(target: "gateway", "gateway: sync failed ({})", e.kind.class());
                 self.last_error = Some(e.kind.class().to_string());
+                self.synced = false;
                 false
             }
         };
@@ -803,6 +813,7 @@ impl Engine {
         }
         self.counters.pairing_paired += 1;
         self.config.allow_once(&m.sender);
+        self.transport.set_allowlist(&self.config.allowlist);
         let allowlist = self.config.allowlist.clone();
         self.set_setting_list("gateway.allowlist", &allowlist);
         self.pairing_live = None;
@@ -1370,14 +1381,18 @@ impl Engine {
             },
             None => {
                 let def = self.config.default_agent.trim();
-                if def.is_empty() {
+                let candidate = if def.is_empty() {
                     self.agent.default_agent()
                 } else {
                     match self.match_agent(def) {
                         Some(id) => id,
                         None => self.agent.default_agent(),
                     }
-                }
+                };
+                // the resolved default must itself be a known backend, else the first message
+                // would fail; Claude is the core's own backend
+                self.match_agent(&candidate)
+                    .unwrap_or_else(|| "claude".to_string())
             }
         };
         let model = (!self.config.default_model.trim().is_empty())

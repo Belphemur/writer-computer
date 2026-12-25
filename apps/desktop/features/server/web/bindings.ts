@@ -217,6 +217,9 @@ export type SasInfo = {
 	decimals: [number, number, number],
 	emojiLine?: string,
 	descriptionLine?: string,
+	/**  The user and device this verification flow is with (never logged). */
+	userId?: string | null,
+	deviceId?: string | null,
 };
 
 export type ServerDevice = {
