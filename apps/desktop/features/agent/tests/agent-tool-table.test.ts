@@ -84,7 +84,7 @@ describe("the Claude tool table", () => {
       claude.tools.filter(pred).map((r) => r.name);
     expect(names((r) => r.kind === "edit")).toEqual(OLD_EDIT_TOOLS);
     expect(names((r) => "role" in r && r.role === "launch")).toEqual(OLD_LAUNCH_TOOLS);
-    expect(names((r) => "role" in r && r.role === "shell")).toEqual(["Bash"]);
+    expect(names((r) => "role" in r && r.role === "shell")).toEqual(["Bash", "Monitor"]);
     expect(names((r) => "role" in r && r.role === "handback")).toEqual(["SubagentHandback"]);
     expect(names((r) => "role" in r && r.role === "resume")).toEqual(["SendMessage"]);
     expect(toolNameOf("shell")).toBe("Bash");
