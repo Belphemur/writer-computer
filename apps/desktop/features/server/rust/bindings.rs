@@ -31,6 +31,13 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_start_and_pair::<Wry>,
             commands::server_stop_host::<Wry>,
             commands::server_remove_host::<Wry>,
+            commands::server_follow_subscribe::<Wry>,
+            commands::server_follow_unsubscribe::<Wry>,
+            commands::server_chat_read::<Wry>,
+            commands::server_chat_action::<Wry>,
+            commands::server_ownership_take::<Wry>,
+            commands::server_ownership_give::<Wry>,
+            commands::server_connection_status::<Wry>,
         ])
 }
 

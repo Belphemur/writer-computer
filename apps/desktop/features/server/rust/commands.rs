@@ -368,6 +368,9 @@ pub async fn server_host_remove<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
+        if let Ok(registry) = connections_of(&app) {
+            registry.remove(&id);
+        }
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
         store::remove_host_and_secret(&data, &secrets, &id).map_err(io_err)
@@ -2073,9 +2076,190 @@ pub async fn server_remove_host<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
+        if let Ok(registry) = connections_of(&app) {
+            registry.remove(&id);
+        }
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
         remove_host_in(&data, &secrets, &id, delete_volumes)
+    })
+    .await
+}
+
+// ----- persistent connection: follow, routed chat actions, handoff, gateway setup -----
+
+use super::connection::PersistentClient;
+use super::connections::ConnectionRegistry;
+use crate::control::protocol::{
+    ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, FollowSnapshot,
+    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeReply,
+};
+
+fn connections_of<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Arc<ConnectionRegistry>, AppError> {
+    crate::features::state_of::<R, ConnectionRegistry>(app, "server")
+        .ok_or_else(|| AppError::Refused("the server feature is not running".into()))
+}
+
+fn ensure_connection<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    id: &str,
+) -> Result<Arc<PersistentClient>, AppError> {
+    let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
+    let registry = connections_of(app)?;
+    let config = super::connection::PersistentConfig::production(
+        host.id.clone(),
+        host.address.clone(),
+        pin,
+        device_id,
+        device_name,
+        token,
+    );
+    registry
+        .get_or_start(app, config)
+        .map_err(AppError::Refused)
+}
+
+fn control_err(error: crate::control::protocol::ControlError) -> AppError {
+    AppError::Refused(error.message)
+}
+
+/// The `server_follow_subscribe` reply: the local subscription id and the host snapshot.
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowSubscribeReply {
+    pub subscription_id: u64,
+    pub snapshot: FollowSnapshot,
+}
+
+#[tauri::command]
+pub async fn server_follow_subscribe<R: Runtime>(
+    host_id: String,
+    chat_id: String,
+    after_seq: Option<u64>,
+    app: tauri::AppHandle<R>,
+) -> Result<FollowSubscribeReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        let (subscription_id, snapshot) =
+            client.subscribe(&chat_id, after_seq).map_err(control_err)?;
+        Ok(FollowSubscribeReply {
+            subscription_id,
+            snapshot,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_follow_unsubscribe<R: Runtime>(
+    host_id: String,
+    subscription_id: u64,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    blocking(move || {
+        let registry = connections_of(&app)?;
+        let Some(client) = registry.get(&host_id) else {
+            return Ok(());
+        };
+        client.unsubscribe(subscription_id).map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_chat_read<R: Runtime>(
+    host_id: String,
+    chat_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<ChatReadReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<ChatReadReply, _>("chat.read", Some(&ChatReadArgs { chat_id }), None)
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_chat_action<R: Runtime>(
+    host_id: String,
+    chat_id: String,
+    action: String,
+    title: Option<String>,
+    app: tauri::AppHandle<R>,
+) -> Result<ChatActionReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<ChatActionReply, _>(
+                "chat.action",
+                Some(&ChatActionArgs {
+                    chat_id,
+                    action,
+                    title,
+                }),
+                None,
+            )
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_ownership_take<R: Runtime>(
+    host_id: String,
+    chat_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<OwnershipTakeReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<OwnershipTakeReply, _>(
+                "ownership.take",
+                Some(&OwnershipTakeArgs { chat_id }),
+                Some(std::time::Duration::from_secs(205)),
+            )
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_ownership_give<R: Runtime>(
+    host_id: String,
+    chat_id: String,
+    markdown: String,
+    epoch: u32,
+    app: tauri::AppHandle<R>,
+) -> Result<OwnershipGiveReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<OwnershipGiveReply, _>(
+                "ownership.give",
+                Some(&OwnershipGiveArgs {
+                    chat_id,
+                    markdown,
+                    epoch,
+                }),
+                None,
+            )
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_connection_status<R: Runtime>(
+    host_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<bool, AppError> {
+    blocking(move || {
+        let registry = connections_of(&app)?;
+        Ok(registry.is_connected(&host_id))
     })
     .await
 }

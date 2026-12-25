@@ -1,0 +1,1186 @@
+//! The desktop's persistent control connection (`SPECs/server-mode-spec.md` §4.1, §4.4, §4.5):
+//! one background thread per configured host owns an authenticated, pinned-TLS connection and
+//! multiplexes typed calls, live follow subscriptions, pings and host `Ask`s (`ownership.request`).
+//! The codec and TLS pinning are the shared control primitives (`control::client`/`protocol`); no
+//! frame encoding is duplicated here.
+
+use crate::control::client::{Connected, ControlClient};
+use crate::control::protocol::{
+    self, Call, ControlError, ControlErrorCode, ControlFrame, Event as ControlEvent,
+    FollowSnapshot, FollowSubscribeArgs, Hello, Pong, Reply, ReplyTo, Subscribe, Unsubscribe,
+};
+use crate::control::{self, MAX_CONTROL_FRAME_BYTES};
+use crate::ipc::protocol::{to_wire, value_to_json};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+/// A pushed follow event (`server:follow-event` on the desktop).
+#[derive(Debug, Clone)]
+pub struct FollowEventNotice {
+    pub host_id: String,
+    pub subscription_id: u64,
+    pub seq: u64,
+    /// The exact `AgentEvent` JSON shape of the shared event contract.
+    pub event: serde_json::Value,
+}
+
+/// A resync snapshot (`server:follow-resync`): reconnect, a gap or a slow-follower drop. The
+/// desktop reads the note (`chat.read`) when `resync` is true and resumes from `after_seq`.
+#[derive(Debug, Clone)]
+pub struct FollowResyncNotice {
+    pub host_id: String,
+    pub subscription_id: u64,
+    pub snapshot: serde_json::Value,
+    pub resync: bool,
+}
+
+/// What the connection tells the feature layer; the Tauri glue turns these into events.
+pub trait ConnectionObserver: Send + Sync {
+    fn connected(&self, host_id: &str, host_name: &str);
+    fn disconnected(&self, host_id: &str);
+    fn event(&self, notice: FollowEventNotice);
+    fn resync(&self, notice: FollowResyncNotice);
+}
+
+/// Answers a host `Ask` (`ownership.request`): returns the JSON reply value.
+pub trait AskHandler: Send + Sync {
+    fn answer(
+        &self,
+        command: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, ControlError>;
+}
+
+/// The immutable connection target (secrets are never formatted by `Debug`).
+#[derive(Clone)]
+pub struct PersistentConfig {
+    pub host_id: String,
+    pub address: String,
+    pub pin: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub token: String,
+    pub connect_timeout: Duration,
+    pub call_timeout: Duration,
+    pub write_timeout: Duration,
+    pub ping_interval: Duration,
+    pub read_timeout: Duration,
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+}
+
+impl std::fmt::Debug for PersistentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentConfig")
+            .field("host_id", &self.host_id)
+            .field("address", &self.address)
+            .field("pin", &"<redacted>")
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PersistentConfig {
+    /// Production timings: reconnect backoff 1 s -> 60 s, ping every 30 s (90 s server idle),
+    /// bounded writes (10 s), 20 s default calls.
+    pub fn production(
+        host_id: impl Into<String>,
+        address: impl Into<String>,
+        pin: impl Into<String>,
+        device_id: impl Into<String>,
+        device_name: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        Self {
+            host_id: host_id.into(),
+            address: address.into(),
+            pin: pin.into(),
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            token: token.into(),
+            connect_timeout: Duration::from_secs(10),
+            call_timeout: Duration::from_secs(20),
+            write_timeout: Duration::from_secs(10),
+            ping_interval: Duration::from_secs(30),
+            // a host handoff call may legitimately keep the session busy for its 200 s handle;
+            // the connection must not reconnect under a reply that is still coming
+            read_timeout: Duration::from_secs(240),
+            backoff_base: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+        }
+    }
+}
+
+enum Command {
+    Call {
+        cmd: String,
+        args: rmpv::Value,
+        timeout: Duration,
+        reply: SyncSender<Result<rmpv::Value, ControlError>>,
+    },
+    Subscribe {
+        chat_id: String,
+        after_seq: Option<u64>,
+        reply: SyncSender<Result<(u64, rmpv::Value), ControlError>>,
+    },
+    Unsubscribe {
+        local_id: u64,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    Shutdown,
+}
+
+struct Subscription {
+    chat_id: String,
+    after_seq: u64,
+    wire_id: Option<u64>,
+}
+
+struct PendingCall {
+    reply: SyncSender<Result<rmpv::Value, ControlError>>,
+}
+
+enum PendingSubscribe {
+    Initial {
+        local_id: u64,
+        reply: SyncSender<Result<(u64, rmpv::Value), ControlError>>,
+    },
+    Resubscribe {
+        local_id: u64,
+    },
+}
+
+struct Conn {
+    reader: tokio::io::ReadHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    writer: tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    next_id: u64,
+    pending_calls: HashMap<u64, PendingCall>,
+    pending_subscribes: HashMap<u64, PendingSubscribe>,
+}
+
+impl Conn {
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+}
+
+/// One host's persistent connection. Methods are synchronous (called on blocking threads) and
+/// route to the background runtime thread; the connection reconnects with backoff and
+/// re-subscribes live follows from their last applied seq.
+pub struct PersistentClient {
+    host_id: String,
+    tx: UnboundedSender<Command>,
+    call_timeout: Duration,
+    connected: Arc<AtomicBool>,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for PersistentClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentClient")
+            .field("host_id", &self.host_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PersistentClient {
+    /// Spawn the background connection thread (lazy I/O starts at once; a failure reconnects).
+    pub fn start(
+        config: PersistentConfig,
+        observer: Arc<dyn ConnectionObserver>,
+        asker: Arc<dyn AskHandler>,
+    ) -> Result<Arc<Self>, String> {
+        if config.host_id.is_empty() || config.address.is_empty() {
+            return Err("the host connection needs an id and an address".into());
+        }
+        let (tx, rx) = unbounded_channel();
+        let host_id = config.host_id.clone();
+        let call_timeout = config.call_timeout;
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_bg = Arc::clone(&connected);
+        let thread = std::thread::Builder::new()
+            .name("server-control".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(run_connection(config, observer, asker, rx, connected_bg));
+            })
+            .map_err(|_| "the control connection thread did not start".to_string())?;
+        Ok(Arc::new(Self {
+            host_id,
+            tx,
+            call_timeout,
+            connected,
+            join: Mutex::new(Some(thread)),
+        }))
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Send one control call over the persistent connection and wait for its answer.
+    pub fn call(
+        &self,
+        cmd: &str,
+        args: rmpv::Value,
+        timeout: Option<Duration>,
+    ) -> Result<rmpv::Value, ControlError> {
+        let timeout = timeout.unwrap_or(self.call_timeout);
+        let (tx, rx) = sync_channel(1);
+        self.tx
+            .send(Command::Call {
+                cmd: cmd.to_string(),
+                args,
+                timeout,
+                reply: tx,
+            })
+            .map_err(|_| ControlError::unavailable("the control connection is closed"))?;
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ControlError::new(
+                ControlErrorCode::Timeout,
+                "the host did not answer in time",
+            )),
+            Err(_) => Err(ControlError::unavailable(
+                "the control connection is closed",
+            )),
+        }
+    }
+
+    /// Typed call helper.
+    pub fn call_typed<T: DeserializeOwned, A: Serialize>(
+        &self,
+        cmd: &str,
+        args: Option<&A>,
+        timeout: Option<Duration>,
+    ) -> Result<T, ControlError> {
+        let value = match args {
+            Some(args) => to_wire(args)?,
+            None => rmpv::Value::Map(Vec::new()),
+        };
+        let reply = self.call(cmd, value, timeout)?;
+        crate::features::server::control::decode_reply(reply).map_err(|_| {
+            ControlError::new(
+                ControlErrorCode::Internal,
+                "the host's answer could not be read",
+            )
+        })
+    }
+
+    /// Subscribe to a chat's live follow: returns the local subscription id and the snapshot.
+    pub fn subscribe(
+        &self,
+        chat_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<(u64, FollowSnapshot), ControlError> {
+        let (tx, rx) = sync_channel(1);
+        self.tx
+            .send(Command::Subscribe {
+                chat_id: chat_id.to_string(),
+                after_seq,
+                reply: tx,
+            })
+            .map_err(|_| ControlError::unavailable("the control connection is closed"))?;
+        match rx.recv_timeout(self.call_timeout) {
+            Ok(Ok((id, value))) => {
+                let snapshot: FollowSnapshot = crate::ipc::protocol::from_wire(value)
+                    .map_err(|_| ControlError::internal("the follow snapshot is invalid"))?;
+                Ok((id, snapshot))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ControlError::new(
+                ControlErrorCode::Timeout,
+                "the host did not answer in time",
+            )),
+            Err(_) => Err(ControlError::unavailable(
+                "the control connection is closed",
+            )),
+        }
+    }
+
+    /// Stop one live follow subscription.
+    pub fn unsubscribe(&self, local_id: u64) -> Result<(), ControlError> {
+        let (tx, rx) = sync_channel(1);
+        self.tx
+            .send(Command::Unsubscribe {
+                local_id,
+                reply: tx,
+            })
+            .map_err(|_| ControlError::unavailable("the control connection is closed"))?;
+        match rx.recv_timeout(self.call_timeout) {
+            Ok(result) => result,
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Close the connection thread (idempotent).
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(Command::Shutdown);
+        let handle = self.join.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PersistentClient {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Shutdown);
+    }
+}
+
+async fn write_frame(
+    writer: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    frame: &ControlFrame,
+    timeout: Duration,
+) -> Result<(), ControlError> {
+    protocol::with_deadline(timeout, protocol::write_frame(writer, frame)).await
+}
+
+fn fail_all_pending(
+    pending_calls: &mut HashMap<u64, PendingCall>,
+    pending_subscribes: &mut HashMap<u64, PendingSubscribe>,
+    message: &str,
+) {
+    for (_, p) in pending_calls.drain() {
+        let _ = p.reply.send(Err(ControlError::unavailable(message)));
+    }
+    for (_, p) in pending_subscribes.drain() {
+        if let PendingSubscribe::Initial { reply, .. } = p {
+            let _ = reply.send(Err(ControlError::unavailable(message)));
+        }
+    }
+}
+
+async fn connect_once(
+    config: &PersistentConfig,
+) -> Result<(Conn, protocol::Welcome), ControlError> {
+    let addrs = crate::features::server::control::parse_addrs(&config.address)
+        .map_err(ControlError::invalid_args)?;
+    let hello = Hello {
+        v: control::PROTOCOL_VERSION,
+        device_id: config.device_id.clone(),
+        device_name: config.device_name.clone(),
+        token: Some(config.token.clone()),
+        pair_code: None,
+    };
+    let deadline = tokio::time::Instant::now() + config.connect_timeout;
+    let connected =
+        crate::features::server::control::connect_any(&addrs, &config.pin, hello, deadline).await?;
+    let Connected::Welcome { client, welcome } = connected else {
+        return Err(ControlError::new(
+            ControlErrorCode::Unauthorized,
+            "the host did not accept the device token",
+        ));
+    };
+    let io = ControlClient::into_io(client);
+    Ok((
+        Conn {
+            reader: io.reader,
+            writer: io.writer,
+            next_id: 1,
+            pending_calls: HashMap::new(),
+            pending_subscribes: HashMap::new(),
+        },
+        welcome,
+    ))
+}
+
+fn snapshot_after_seq(snapshot: &rmpv::Value) -> Option<u64> {
+    value_to_json(snapshot).and_then(|json| json.get("afterSeq").and_then(|v| v.as_u64()))
+}
+
+fn snapshot_resync(snapshot: &rmpv::Value) -> bool {
+    value_to_json(snapshot)
+        .and_then(|json| json.get("resync").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+fn snapshot_json(snapshot: &rmpv::Value) -> serde_json::Value {
+    value_to_json(snapshot).unwrap_or(serde_json::Value::Null)
+}
+
+enum Ended {
+    Lost,
+    Shutdown,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connected_loop(
+    mut conn: Conn,
+    config: &PersistentConfig,
+    observer: &Arc<dyn ConnectionObserver>,
+    asker: &Arc<dyn AskHandler>,
+    rx: &mut UnboundedReceiver<Command>,
+    queued: &mut VecDeque<Command>,
+    subs: &mut HashMap<u64, Subscription>,
+    next_local: &mut u64,
+) -> Ended {
+    let host_id = config.host_id.clone();
+    let (ask_tx, mut ask_rx) = unbounded_channel::<ControlFrame>();
+    let mut ping = tokio::time::interval(config.ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // re-subscribe every live subscription from its last applied seq
+    for (local_id, sub) in subs.iter_mut() {
+        let wire_id = conn.alloc_id();
+        let args = match to_wire(&FollowSubscribeArgs {
+            chat_id: sub.chat_id.clone(),
+            after_seq: Some(sub.after_seq),
+        }) {
+            Ok(a) => a,
+            Err(_) => continue,
+        };
+        if write_frame(
+            &mut conn.writer,
+            &ControlFrame::Subscribe(Subscribe {
+                id: wire_id,
+                topic: "follow".into(),
+                args,
+            }),
+            config.write_timeout,
+        )
+        .await
+        .is_err()
+        {
+            fail_all_pending(
+                &mut conn.pending_calls,
+                &mut conn.pending_subscribes,
+                "the connection closed",
+            );
+            return Ended::Lost;
+        }
+        conn.pending_subscribes.insert(
+            wire_id,
+            PendingSubscribe::Resubscribe {
+                local_id: *local_id,
+            },
+        );
+        sub.wire_id = Some(wire_id);
+    }
+    loop {
+        // process queued commands before waiting for new ones
+        let queued_cmd = queued.pop_front();
+        let cmd = match queued_cmd {
+            Some(cmd) => cmd,
+            None => {
+                tokio::select! {
+                    maybe = rx.recv() => match maybe {
+                        Some(cmd) => cmd,
+                        None => return Ended::Shutdown,
+                    },
+                    maybe_frame = ask_rx.recv() => {
+                        if let Some(frame) = maybe_frame {
+                            if write_frame(&mut conn.writer, &frame, config.write_timeout).await.is_err() {
+                                fail_all_pending(&mut conn.pending_calls, &mut conn.pending_subscribes, "the connection closed");
+                                return Ended::Lost;
+                            }
+                        }
+                        continue;
+                    }
+                    _ = ping.tick() => {
+                        let id = conn.alloc_id();
+                        if write_frame(&mut conn.writer, &ControlFrame::Ping(protocol::Ping { nonce: id }), config.write_timeout).await.is_err() {
+                            fail_all_pending(&mut conn.pending_calls, &mut conn.pending_subscribes, "the connection closed");
+                            return Ended::Lost;
+                        }
+                        continue;
+                    }
+                    frame = tokio::time::timeout(
+                        config.read_timeout,
+                        protocol::read_frame(&mut conn.reader, MAX_CONTROL_FRAME_BYTES),
+                    ) => {
+                        let frame = match frame {
+                            Err(_) => {
+                                fail_all_pending(&mut conn.pending_calls, &mut conn.pending_subscribes, "the host stopped answering");
+                                return Ended::Lost;
+                            }
+                            Ok(Err(_)) => {
+                                fail_all_pending(&mut conn.pending_calls, &mut conn.pending_subscribes, "the connection closed");
+                                return Ended::Lost;
+                            }
+                            Ok(Ok(None)) => {
+                                fail_all_pending(&mut conn.pending_calls, &mut conn.pending_subscribes, "the connection closed");
+                                return Ended::Lost;
+                            }
+                            Ok(Ok(Some(frame))) => frame,
+                        };
+                        match frame {
+                            ControlFrame::Reply(Reply { id, to: ReplyTo::Call, outcome }) => {
+                                if let Some(p) = conn.pending_calls.remove(&id) {
+                                    let _ = p.reply.send(outcome);
+                                } else if let Some(p) = conn.pending_subscribes.remove(&id) {
+                                    if let PendingSubscribe::Initial { reply, .. } = p {
+                                        let _ = reply.send(outcome.map(|_| (0, rmpv::Value::Nil)).map_err(|e| e));
+                                    }
+                                }
+                            }
+                            ControlFrame::Reply(Reply { id, to: ReplyTo::Ask, outcome }) => {
+                                let _ = (id, outcome);
+                            }
+                            ControlFrame::Subscribed(protocol::Subscribed { id, snapshot }) => {
+                                let after = snapshot_after_seq(&snapshot).unwrap_or(0);
+                                match conn.pending_subscribes.remove(&id) {
+                                    Some(PendingSubscribe::Initial { local_id, reply }) => {
+                                        if let Some(sub) = subs.get_mut(&local_id) {
+                                            sub.after_seq = after;
+                                        }
+                                        let _ = reply.send(Ok((local_id, snapshot)));
+                                    }
+                                    Some(PendingSubscribe::Resubscribe { local_id }) => {
+                                        if let Some(sub) = subs.get_mut(&local_id) {
+                                            sub.after_seq = after;
+                                        }
+                                        let resync = snapshot_resync(&snapshot);
+                                        observer.resync(FollowResyncNotice {
+                                            host_id: host_id.clone(),
+                                            subscription_id: local_id,
+                                            snapshot: snapshot_json(&snapshot),
+                                            resync,
+                                        });
+                                    }
+                                    None => {}
+                                }
+                            }
+                            ControlFrame::Event(ControlEvent { id, seq, event }) => {
+                                // find the local subscription whose current wire id is `id`
+                                let local = subs
+                                    .iter()
+                                    .find(|(_, s)| s.wire_id == Some(id))
+                                    .map(|(local, _)| *local);
+                                if let Some(local_id) = local {
+                                    let gap = {
+                                        let sub = subs.get_mut(&local_id).unwrap();
+                                        let gap = seq > sub.after_seq.saturating_add(1);
+                                        if seq > sub.after_seq {
+                                            sub.after_seq = seq;
+                                        }
+                                        gap
+                                    };
+                                    if gap {
+                                        // request a fresh snapshot from the last applied seq: the
+                                        // next Subscribed answers resync (or the live tail)
+                                        if let Some(sub) = subs.get_mut(&local_id) {
+                                            let wire_id = conn.alloc_id();
+                                            if let Ok(args) = to_wire(&FollowSubscribeArgs {
+                                                chat_id: sub.chat_id.clone(),
+                                                after_seq: Some(sub.after_seq),
+                                            }) {
+                                                if write_frame(
+                                                    &mut conn.writer,
+                                                    &ControlFrame::Subscribe(Subscribe {
+                                                        id: wire_id,
+                                                        topic: "follow".into(),
+                                                        args,
+                                                    }),
+                                                    config.write_timeout,
+                                                )
+                                                .await
+                                                .is_ok()
+                                                {
+                                                    conn.pending_subscribes.insert(
+                                                        wire_id,
+                                                        PendingSubscribe::Resubscribe { local_id },
+                                                    );
+                                                    sub.wire_id = Some(wire_id);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        observer.event(FollowEventNotice {
+                                            host_id: host_id.clone(),
+                                            subscription_id: local_id,
+                                            seq,
+                                            event: value_to_json(&event)
+                                                .unwrap_or(serde_json::Value::Null),
+                                        });
+                                    }
+                                }
+                            }
+                            ControlFrame::Ping(protocol::Ping { nonce }) => {
+                                if write_frame(&mut conn.writer, &ControlFrame::Pong(Pong { nonce }), config.write_timeout).await.is_err() {
+                                    return Ended::Lost;
+                                }
+                            }
+                            ControlFrame::Ask(protocol::Ask { id, cmd, args }) => {
+                                let asker = Arc::clone(asker);
+                                let tx = ask_tx.clone();
+                                let args_json = value_to_json(&args).unwrap_or(serde_json::Value::Null);
+                                let timeout = config.call_timeout;
+                                std::thread::spawn(move || {
+                                    let outcome = asker.answer(&cmd, args_json).and_then(|value| {
+                                        to_wire(&value).map_err(ControlError::from)
+                                    });
+                                    let frame = ControlFrame::Reply(Reply {
+                                        id,
+                                        to: ReplyTo::Ask,
+                                        outcome,
+                                    });
+                                    let _ = timeout;
+                                    let _ = tx.send(frame);
+                                });
+                            }
+                            ControlFrame::Pong(_) => {}
+                            other => {
+                                log::debug!(target: "control", "ignoring stray control frame {}", other.tag());
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        match cmd {
+            Command::Shutdown => return Ended::Shutdown,
+            Command::Call {
+                cmd,
+                args,
+                timeout,
+                reply,
+            } => {
+                let _ = timeout;
+                let id = conn.alloc_id();
+                conn.pending_calls.insert(id, PendingCall { reply });
+                if write_frame(
+                    &mut conn.writer,
+                    &ControlFrame::Call(Call { id, cmd, args }),
+                    config.write_timeout,
+                )
+                .await
+                .is_err()
+                {
+                    fail_all_pending(
+                        &mut conn.pending_calls,
+                        &mut conn.pending_subscribes,
+                        "the connection closed",
+                    );
+                    return Ended::Lost;
+                }
+            }
+            Command::Subscribe {
+                chat_id,
+                after_seq,
+                reply,
+            } => {
+                *next_local = next_local.wrapping_add(1).max(1);
+                let local_id = *next_local;
+                let wire_id = conn.alloc_id();
+                let after = after_seq.unwrap_or(0);
+                let args = match to_wire(&FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq,
+                }) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = reply.send(Err(ControlError::from(e)));
+                        continue;
+                    }
+                };
+                subs.insert(
+                    local_id,
+                    Subscription {
+                        chat_id,
+                        after_seq: after,
+                        wire_id: Some(wire_id),
+                    },
+                );
+                conn.pending_subscribes
+                    .insert(wire_id, PendingSubscribe::Initial { local_id, reply });
+                if write_frame(
+                    &mut conn.writer,
+                    &ControlFrame::Subscribe(Subscribe {
+                        id: wire_id,
+                        topic: "follow".into(),
+                        args,
+                    }),
+                    config.write_timeout,
+                )
+                .await
+                .is_err()
+                {
+                    fail_all_pending(
+                        &mut conn.pending_calls,
+                        &mut conn.pending_subscribes,
+                        "the connection closed",
+                    );
+                    return Ended::Lost;
+                }
+            }
+            Command::Unsubscribe { local_id, reply } => {
+                let removed = subs.remove(&local_id);
+                if let Some(sub) = &removed {
+                    if let Some(wire) = sub.wire_id {
+                        if write_frame(
+                            &mut conn.writer,
+                            &ControlFrame::Unsubscribe(Unsubscribe { id: wire }),
+                            config.write_timeout,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let _ = reply.send(Ok(()));
+                            fail_all_pending(
+                                &mut conn.pending_calls,
+                                &mut conn.pending_subscribes,
+                                "the connection closed",
+                            );
+                            return Ended::Lost;
+                        }
+                    }
+                }
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+}
+
+async fn run_connection(
+    config: PersistentConfig,
+    observer: Arc<dyn ConnectionObserver>,
+    asker: Arc<dyn AskHandler>,
+    mut rx: UnboundedReceiver<Command>,
+    connected: Arc<AtomicBool>,
+) {
+    let host_id = config.host_id.clone();
+    let mut subs: HashMap<u64, Subscription> = HashMap::new();
+    let mut queue: VecDeque<Command> = VecDeque::new();
+    let mut next_local: u64 = 0;
+    let mut backoff = config.backoff_base;
+    let mut wake_at = tokio::time::Instant::now();
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= wake_at {
+            match connect_once(&config).await {
+                Ok((conn, welcome)) => {
+                    backoff = config.backoff_base;
+                    connected.store(true, Ordering::Release);
+                    observer.connected(&host_id, &welcome.host_name);
+                    let ended = connected_loop(
+                        conn,
+                        &config,
+                        &observer,
+                        &asker,
+                        &mut rx,
+                        &mut queue,
+                        &mut subs,
+                        &mut next_local,
+                    )
+                    .await;
+                    connected.store(false, Ordering::Release);
+                    observer.disconnected(&host_id);
+                    match ended {
+                        Ended::Shutdown => break,
+                        Ended::Lost => {
+                            // carry live subscriptions over; their wire id is cleared
+                            for sub in subs.values_mut() {
+                                sub.wire_id = None;
+                            }
+                            wake_at = tokio::time::Instant::now() + backoff;
+                            backoff = (backoff * 2).min(config.backoff_max);
+                        }
+                    }
+                }
+                Err(_) => {
+                    wake_at = tokio::time::Instant::now() + backoff;
+                    backoff = (backoff * 2).min(config.backoff_max);
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            cmd = rx.recv() => {
+                match cmd {
+                    Some(Command::Shutdown) => break,
+                    Some(Command::Unsubscribe { local_id, reply }) => {
+                        // remove queued subscriptions as well, no frame while offline
+                        queue.retain(|c| !matches!(c, Command::Unsubscribe { local_id: l, .. } if *l == local_id));
+                        subs.remove(&local_id);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Some(cmd) => {
+                        if queue.len() >= 256 {
+                            // bounded offline queue: refuse the oldest caller rather than grow
+                            if let Some(Command::Call { reply, .. }) = queue.pop_front() {
+                                let _ = reply.send(Err(ControlError::unavailable("the host is offline")));
+                            }
+                        }
+                        queue.push_back(cmd);
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep_until(wake_at) => {}
+        }
+    }
+    // wake anyone still waiting when the thread ends
+    for cmd in queue.drain(..) {
+        match cmd {
+            Command::Call { reply, .. } => {
+                let _ = reply.send(Err(ControlError::unavailable(
+                    "the control connection is closed",
+                )));
+            }
+            Command::Subscribe { reply, .. } => {
+                let _ = reply.send(Err(ControlError::unavailable(
+                    "the control connection is closed",
+                )));
+            }
+            Command::Unsubscribe { reply, .. } => {
+                let _ = reply.send(Ok(()));
+            }
+            Command::Shutdown => {}
+        }
+    }
+    connected.store(false, Ordering::Release);
+    observer.disconnected(&host_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct Recorder {
+        events: StdMutex<Vec<(u64, u64, serde_json::Value)>>,
+        resyncs: StdMutex<Vec<(u64, bool)>>,
+        connected: StdMutex<Vec<String>>,
+    }
+
+    impl ConnectionObserver for Recorder {
+        fn connected(&self, _host_id: &str, host_name: &str) {
+            self.connected.lock().unwrap().push(host_name.to_string());
+        }
+        fn disconnected(&self, _host_id: &str) {}
+        fn event(&self, notice: FollowEventNotice) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((notice.subscription_id, notice.seq, notice.event));
+        }
+        fn resync(&self, notice: FollowResyncNotice) {
+            self.resyncs
+                .lock()
+                .unwrap()
+                .push((notice.subscription_id, notice.resync));
+        }
+    }
+
+    struct EchoAsk;
+
+    impl AskHandler for EchoAsk {
+        fn answer(
+            &self,
+            command: &str,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, ControlError> {
+            if command == "ownership.request" {
+                Ok(serde_json::json!({
+                    "accepted": true,
+                    "markdown": "handed off",
+                    "epoch": 4,
+                    "argsSeen": args.get("chatId").cloned().unwrap_or(serde_json::Value::Null)
+                }))
+            } else {
+                Err(ControlError::unknown_command())
+            }
+        }
+    }
+
+    #[test]
+    fn config_debug_redacts_the_pin_and_token() {
+        let config = PersistentConfig::production(
+            "h1",
+            "127.0.0.1:1",
+            "PIN-SENTINEL",
+            "d1",
+            "Desk",
+            "TOKEN-SENTINEL",
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("PIN-SENTINEL"));
+        assert!(!debug.contains("TOKEN-SENTINEL"));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    /// A tiny in-process TLS control server driving the persistent client through its public
+    /// API: auth, a Call reply, Subscribe snapshot + pushed Event, Ask round-trip, reconnect, and
+    /// unsubscribe.
+    #[test]
+    fn persistent_client_multiplexes_calls_subscriptions_asks_and_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = {
+            let _g = crate::device::lock_globals();
+            crate::control::identity::load_or_create(dir.path()).unwrap()
+        };
+        let pin = identity.pin.clone();
+        let host_id = identity.host_id.clone();
+        let server_cfg =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let ask_reply = Arc::new(StdMutex::new(None::<serde_json::Value>));
+        let ask_reply_server = Arc::clone(&ask_reply);
+        let ask_reply_inside = Arc::clone(&ask_reply);
+        let server_host_id = host_id.clone();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                let mut conn_no = 0usize;
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let accepted =
+                        tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+                    let Ok(Ok((tcp, _))) = accepted else {
+                        continue;
+                    };
+                    conn_no += 1;
+                    let stream = acceptor.accept(tcp).await.unwrap();
+                    let (mut reader, mut writer) = tokio::io::split(stream);
+                    let first = protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let ControlFrame::Hello(hello) = first else {
+                        panic!("expected hello");
+                    };
+                    assert_eq!(hello.token.as_deref(), Some("test-token"));
+                    protocol::write_frame(
+                        &mut writer,
+                        &ControlFrame::Welcome(protocol::Welcome {
+                            v: control::PROTOCOL_VERSION,
+                            host_id: server_host_id.clone(),
+                            host_name: "Unit Host".into(),
+                            host_version: "1".into(),
+                            device_id: "host-device".into(),
+                            paired: true,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let mut conn_open = true;
+                    while conn_open {
+                        if shutdown_rx.try_recv().is_ok() {
+                            return;
+                        }
+                        let frame = match tokio::time::timeout(
+                            Duration::from_millis(200),
+                            protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+                        )
+                        .await
+                        {
+                            Err(_) => continue,
+                            Ok(Err(_)) => break,
+                            Ok(Ok(None)) => break,
+                            Ok(Ok(Some(frame))) => frame,
+                        };
+                        match frame {
+                            ControlFrame::Call(Call { id, cmd, args }) => {
+                                let reply = match cmd.as_str() {
+                                    "chat.read" => to_wire(&serde_json::json!({
+                                        "markdown": format!(
+                                            "read:{}",
+                                            crate::ipc::protocol::value_to_json(&args)
+                                                .and_then(|j| j
+                                                    .get("chatId")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::to_string))
+                                                .unwrap_or_default()
+                                        )
+                                    }))
+                                    .unwrap(),
+                                    _ => rmpv::Value::Map(vec![]),
+                                };
+                                protocol::write_frame(
+                                    &mut writer,
+                                    &ControlFrame::Reply(Reply {
+                                        id,
+                                        to: ReplyTo::Call,
+                                        outcome: Ok(reply),
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            ControlFrame::Subscribe(Subscribe { id, topic, args }) => {
+                                assert_eq!(topic, "follow");
+                                let parsed: FollowSubscribeArgs =
+                                    crate::ipc::protocol::from_value(args).unwrap();
+                                let after_seq = parsed.after_seq.unwrap_or(0);
+                                let snapshot = to_wire(&serde_json::json!({
+                                    "chatId": parsed.chat_id,
+                                    "ownerDeviceId": "host-device",
+                                    "ownerEpoch": 1,
+                                    "state": "idle",
+                                    "afterSeq": after_seq,
+                                    "events": [],
+                                    "resync": parsed.after_seq.is_some()
+                                }))
+                                .unwrap();
+                                protocol::write_frame(
+                                    &mut writer,
+                                    &ControlFrame::Subscribed(protocol::Subscribed {
+                                        id,
+                                        snapshot,
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                                let seq = after_seq + 1;
+                                let event = to_wire(&serde_json::json!({
+                                    "type": "notice",
+                                    "text": if conn_no == 1 { "pushed" } else { "after reconnect" },
+                                    "lasting": false
+                                }))
+                                .unwrap();
+                                protocol::write_frame(
+                                    &mut writer,
+                                    &ControlFrame::Event(ControlEvent { id, seq, event }),
+                                )
+                                .await
+                                .unwrap();
+                                if conn_no == 1 {
+                                    let ask = ControlFrame::Ask(protocol::Ask {
+                                        id: 77,
+                                        cmd: "ownership.request".into(),
+                                        args: rmpv::Value::Map(vec![(
+                                            rmpv::Value::String("chatId".into()),
+                                            rmpv::Value::String("chat-1".into()),
+                                        )]),
+                                    });
+                                    protocol::write_frame(&mut writer, &ask).await.unwrap();
+                                    // wait for the desktop's Ask reply before dropping the
+                                    // connection to force the reconnect path
+                                    loop {
+                                        match tokio::time::timeout(
+                                            Duration::from_millis(800),
+                                            protocol::read_frame(
+                                                &mut reader,
+                                                MAX_CONTROL_FRAME_BYTES,
+                                            ),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(Some(ControlFrame::Reply(Reply {
+                                                id: 77,
+                                                to: ReplyTo::Ask,
+                                                outcome,
+                                            })))) => {
+                                                let Ok(value) = outcome else {
+                                                    panic!("ask failed");
+                                                };
+                                                *ask_reply_server.lock().unwrap() =
+                                                    Some(value_to_json(&value).unwrap());
+                                                break;
+                                            }
+                                            Ok(Ok(Some(_))) => {}
+                                            _ => break,
+                                        }
+                                    }
+                                    conn_open = false;
+                                }
+                            }
+                            ControlFrame::Ping(protocol::Ping { nonce }) => {
+                                protocol::write_frame(
+                                    &mut writer,
+                                    &ControlFrame::Pong(Pong { nonce }),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            _ => {}
+                        }
+                        if conn_no >= 2 && ask_reply_inside.lock().unwrap().is_some() {
+                            // stay connected until the test shuts down
+                        }
+                    }
+                }
+            });
+        });
+
+        let recorder = Arc::new(Recorder::default());
+        let config = PersistentConfig {
+            host_id: host_id.clone(),
+            address: addr.to_string(),
+            pin: pin.clone(),
+            device_id: "desk-1".into(),
+            device_name: "Desk".into(),
+            token: "test-token".into(),
+            connect_timeout: Duration::from_secs(2),
+            call_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+            ping_interval: Duration::from_millis(60),
+            read_timeout: Duration::from_millis(200),
+            backoff_base: Duration::from_millis(40),
+            backoff_max: Duration::from_millis(120),
+        };
+        let observer: Arc<dyn ConnectionObserver> =
+            Arc::clone(&recorder) as Arc<dyn ConnectionObserver>;
+        let client = PersistentClient::start(config, observer, Arc::new(EchoAsk)).unwrap();
+
+        // typed call over the persistent connection
+        let read: serde_json::Value = client
+            .call_typed(
+                "chat.read",
+                Some(&serde_json::json!({"chatId": "chat-1"})),
+                None,
+            )
+            .unwrap();
+        assert_eq!(read["markdown"], "read:chat-1");
+
+        // subscribe: snapshot, pushed event and Ask reply; then reconnect resubscribes from last seq
+        let (sub_id, snapshot) = client.subscribe("chat-1", None).unwrap();
+        assert_eq!(snapshot.chat_id, "chat-1");
+        assert!(!snapshot.resync);
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            let events = recorder.events.lock().unwrap().clone();
+            let resyncs = recorder.resyncs.lock().unwrap().clone();
+            let ask = ask_reply.lock().unwrap().clone();
+            if events.len() >= 2 && !resyncs.is_empty() && ask.is_some() {
+                assert_eq!(events[0].0, sub_id);
+                assert_eq!(events[0].1, 1);
+                assert_eq!(events[0].2["type"], "notice");
+                // after reconnect a snapshot resync (afterSeq was 2) arrives
+                assert!(resyncs.iter().any(|(id, _)| *id == sub_id));
+                assert_eq!(ask.as_ref().unwrap()["accepted"], true);
+                assert_eq!(ask.as_ref().unwrap()["argsSeen"], "chat-1");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "events={events:?} resyncs={resyncs:?} ask={ask:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // unsubscribe stops the subscription and the server sees the frame
+        client.unsubscribe(sub_id).unwrap();
+        let _ = shutdown_tx.send(());
+        client.shutdown();
+        let _ = server.join();
+    }
+}

@@ -324,6 +324,19 @@ impl ControlClient {
     pub async fn next_frame(&mut self) -> Result<Option<ControlFrame>, ControlError> {
         self.read().await
     }
+
+    /// Split the authenticated stream into its read and write halves for a persistent client
+    /// that multiplexes replies, pushed events and host answers over one connection.
+    pub fn into_io(self) -> ClientIo {
+        let (reader, writer) = tokio::io::split(self.stream);
+        ClientIo { reader, writer }
+    }
+}
+
+/// The two halves of an authenticated control stream (see [`ControlClient::into_io`]).
+pub struct ClientIo {
+    pub reader: tokio::io::ReadHalf<TlsStream<TcpStream>>,
+    pub writer: tokio::io::WriteHalf<TlsStream<TcpStream>>,
 }
 
 pub(crate) use super::protocol::timed_out;

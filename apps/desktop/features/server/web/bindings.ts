@@ -43,6 +43,13 @@ export const commands = {
 	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_start_and_pair", { input }, options),
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
 	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
+	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq }, options),
+	serverFollowUnsubscribe: (hostId: string, subscriptionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_follow_unsubscribe", { hostId, subscriptionId }, options),
+	serverChatRead: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatReadReply>("plugin:server|server_chat_read", { hostId, chatId }, options),
+	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
+	serverOwnershipTake: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId }, options),
+	serverOwnershipGive: (hostId: string, chatId: string, markdown: string, epoch: number, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipGiveReply>("plugin:server|server_ownership_give", { hostId, chatId, markdown, epoch }, options),
+	serverConnectionStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_connection_status", { hostId }, options),
 };
 
 /** Built-in Tauri events */
@@ -82,12 +89,316 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type AgentErrorKind = "binary-not-found" | "spawn-denied" | "spawn-failed" | "auth" | "rate-limit" | "api" | "protocol" | "process-exited" | "timeout" | "unknown";
+
+/**  Backend -> UI. One JSON object per event, `type` is the discriminant. */
+export type AgentEvent = ({ type: "session-started"; sessionId: string; model?: string | null; cwd: string; permissionMode?: string | null; tools: string[]; slashCommands: string[]; 
+/**  Skills the CLI loaded (project, user and plugin), by name. */
+skills: string[]; 
+/**  The MCP servers the CLI reports with their connection state (`init.mcp_servers`). */
+mcpServers: McpServerStatus[]; cliVersion?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; message?: never; messageId?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; signal?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "text-delta"; messageId: string; blockIndex: number; text: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "text"; messageId: string; blockIndex: number; text: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "thinking"; messageId: string; blockIndex: number; phase: ThinkingPhase; text: string; estimatedTokens?: number | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "tool-call-started"; toolCallId: string; messageId: string; tool: string; parentToolCallId?: string | null; 
+/**
+ *  Named like a tool of Writer's server but not one of the tools Writer listed to this
+ *  process: another server's (ADR 2026-12-15, "Decided with the maintainer"). Set by the
+ *  session; the pane then shows it as any MCP tool, never as Writer's.
+ */
+foreign?: boolean }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "tool-call-input-delta"; toolCallId: string; partialJson: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "tool-call-input"; toolCallId: string; input: unknown; 
+/**
+ *  The Writer command a shell call runs when it is a bare `writer <command> ...` call (ADR
+ *  2026-12-02, D3): set by the session, which reads the command text once; the mappers
+ *  leave it out and the web side only renders it.
+ */
+writerCommand?: WriterShellCall | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never } | ({ type: "tool-call-finished"; toolCallId: string; output: string; isError: boolean; outcome: ToolOutcome; truncated: boolean }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "permission-request"; requestId: string; toolCallId?: string | null; tool: string; displayName?: string | null; input: unknown; description?: string | null; decisionReason?: string | null; suggestions: unknown[]; 
+/**
+ *  The sub-agent role asking (`worker`), set by the runner from the call's parent; absent:
+ *  the main agent. The card says who asks.
+ */
+by?: string | null; 
+/**
+ *  Named like a tool of Writer's server but not one of the tools Writer listed to this
+ *  process: another server's (ADR 2026-12-15, "Decided with the maintainer"). Set by the
+ *  session; the pane then shows it as any MCP tool, never as Writer's.
+ */
+foreign?: boolean }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; delayMs?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; text?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "permission-resolved"; requestId: string; resolution: PermissionResolution }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  The agent asks the user a question and waits (never a permission card, whatever the
+ *  permission mode). Answered by `agent_answer_question`.
+ */
+({ type: "question-request"; requestId: string; toolCallId?: string | null; questions: Question[]; 
+/**  The sub-agent role asking; absent: the main agent. */
+by?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "question-resolved"; requestId: string; toolCallId?: string | null; resolution: QuestionResolution; 
+/**  What the user answered; empty unless `answered`. */
+answers?: QuestionAnswer[] }) & { allowances?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  The agent asked the user to store secrets (`ask_user_for_secret`, ADR 2026-12-02 and its
+ *  addendum of 2026-12-03): one card, one row per secret, each naming it with the agent's reason
+ *  and hint, labelled as the agent's words. It carries no value, now or later: the value goes
+ *  from the card's entry window to the secrets store, never through this stream. Answered by
+ *  `agent_answer_secret`; each row stored is [`AgentEvent::SecretRowStored`], the card's end is
+ *  [`AgentEvent::SecretResolved`].
+ */
+({ type: "secret-request"; requestId: string; secrets: SecretRow[] }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  One row of the open request is stored (or an existing secret granted): the card shows it as
+ *  stored while the others are open.
+ */
+({ type: "secret-row-stored"; requestId: string; name: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  Writer asks the user to approve the secrets an online run uses (ADR 2026-12-02): decided in
+ *  the app, whatever the backend's permission mode. The run waits: its call returned at once and
+ *  the agent calls again after the answer. Answered by `agent_answer_secret_run`; closed by
+ *  [`AgentEvent::SecretResolved`].
+ */
+({ type: "secret-run-request"; requestId: string; secrets: string[]; 
+/**
+ *  The folders of the home folder the run reads (ADR 2026-12-04): the real folder, the
+ *  name it was asked for when that was a link, and the mode; sorted, one row each on the card.
+ */
+folders: Folder[]; 
+/**  The run has the network. False: a run of folders alone. */
+online: boolean; 
+/**
+ *  The call as the app observed it (`code`, `dependencies`, `files`, `timeout`,
+ *  `secrets`, in the tool's own shape): what the card shows, never taken from the client.
+ */
+input: unknown; 
+/**
+ *  The call came by the agent's shell (the `writer` command), not its own tool: "Always
+ *  allow" is not offered and is refused (ADR 2026-12-02, D4/D5).
+ */
+viaShell: boolean }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; foreign?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; waiting?: never; writerCommand?: never } | ({ type: "secret-resolved"; requestId: string; outcome: SecretOutcome }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  A call of the agent waits for the answer to the card `card_id` (ADR 2026-12-02, addendum
+ *  D8), or no longer does (`waiting: false`: it gave up after its bound, was stopped, or the
+ *  card closed). The card says "The agent is waiting for your answer" while one does. For a
+ *  card a feature raised (a skill's review) the pane also reads the card from this, so it is
+ *  pinned while the call has no result yet: `tool_call_id` names the call when the route knows
+ *  it (OpenCode's plugin call).
+ */
+({ type: "card-waiting"; cardId: string; waiting: boolean; 
+/**
+ *  A feature's card: the command of Writer's server the waiting call is (`skill_update`),
+ *  what the pane finds the card's contribution by.
+ */
+command?: string | null; toolCallId?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cause?: never; cliVersion?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; writerCommand?: never } | 
+/**
+ *  Every "Allow for this chat" the chat holds now (addendum D7), in the order they were given:
+ *  the whole list each time, so the latest event is the state (an empty list: none left).
+ */
+({ type: "chat-secret-allowances"; allowances: ChatAllowance[] }) & { answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  How many runs of the chat are in flight now (a Python run, a skill's script), the whole
+ *  count each time, so the latest event is the state. A run goes on after its call and after
+ *  the turn (a late run), so the pane shows Stop while this is above zero.
+ */
+({ type: "runs-in-flight"; count: number }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  A run that names `secrets` went ahead under one of those allowances, with no card: the
+ *  compact row under its tool call, so no use is silent.
+ */
+({ type: "secret-run-covered"; secrets: string[]; 
+/**
+ *  The tool call it covers, when the route knows it (OpenCode's plugin call id): the row
+ *  goes under that call. Absent, the pane shows a line of its own.
+ */
+toolCallId?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "usage"; scope: UsageScope; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; costUsd?: number | null; contextWindow?: number | null; 
+/**  Turn scope: the model that did the work, the `modelUsage` key with the most output. */
+model?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  The CLI refused a model switch (`restricted_by_org`) and kept `using`. Writer drops the
+ *  refused model for the chat instead of passing it again.
+ */
+({ type: "model-refused"; requested?: string | null; using?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "rate-limit"; status: string; resetsAt?: number | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "turn-finished"; reason: TurnFinishReason; durationMs: number; apiDurationMs?: number | null; numTurns?: number | null; isError: boolean; result?: string | null; sessionId?: string | null; errors: string[] }) & { allowances?: never; answers?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; retryable?: never; role?: never; scope?: never; secrets?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | ({ type: "error"; kind: AgentErrorKind; message: string; retryable: boolean }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  Runner-originated, right after `turn-finished`: the vault files the agent changed during
+ *  the turn (compact, no contents). Only sent when something changed. See `changes.rs`.
+ */
+{
+	type: "turn-changes",
+} & TurnChangesSummary | 
+/**
+ *  Runner-originated: every note this chat has changed so far (the row above the composer),
+ *  sent when an edit's tool call ends and at the end of a turn (only when the list changed). Never
+ *  stored in the transcript; the chat note keeps the list (paths and counts). See `changes.rs`.
+ */
+{
+	type: "session-changes",
+} & SessionChangesSummary | ({ type: "session-ended"; reason: SessionEndReason; exitCode?: number | null; signal?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  Runner-originated: the process was replaced (the user's `agent_reload`, or Writer after a
+ *  config change, `config_sync.rs`) so it re-reads skills, MCP servers, settings and
+ *  instruction files. Never stored in the chat
+ *  note; the UI shows a transient notice and forgets the old session lists.
+ */
+({ type: "session-reloaded"; 
+/**
+ *  What made Writer restart the process ("skill writer-graph changed", "MCP server
+ *  github connected"); `None` for the user's own "Reload session".
+ */
+reason?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  The backend is retrying a request after a failure it expects to get past. Transient: shown
+ *  as a small status line with a countdown, never as an error card, and never stored in the
+ *  chat note; the next event of the turn clears it, and if the retries run out the turn's
+ *  own `error` is the one card.
+ */
+({ type: "retrying"; attempt: number; 
+/**  The most tries, when the backend says. */
+maxAttempts?: number | null; 
+/**  Milliseconds until the next try, when the backend says. */
+delayMs?: number | null; cause: RetryCause }) & { allowances?: never; answers?: never; apiDurationMs?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  A backend's word on what a start is doing ("Loading your OpenCode config…"). Never stored
+ *  in the chat note. `lasting: false` is a banner the next activity clears; `true` stays as the
+ *  chat's notice (a start that went another way than the user set up).
+ */
+({ type: "notice"; text: string; lasting: boolean }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  Runner-originated: the CLI never acknowledged a steer within `Timing::steer_ack` (its
+ *  `message_id` is the one `agent_steer` was given), or a message written with `agent_queue`
+ *  is gone from the CLI's queue (never echoed, its turn failed, the user stopped), or a
+ *  message Writer still held was dropped with no command to answer (the backend failed to
+ *  start or kept exiting, `HandOff`). The message was not delivered.
+ */
+({ type: "steer-undelivered"; messageId: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  Runner-originated: the CLI took a message written with `agent_queue` (its echo, same
+ *  `message_id`): injected after a tool result of the running turn, or run as the next turn.
+ *  Where the card goes depends on whether a turn is running when this arrives.
+ */
+({ type: "message-received"; messageId: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  An API message made by a sub-agent, not by the main agent: its `text`, `thinking` and tool
+ *  events (the message ids it names) belong to the sub-agent run started by the `Agent`/`Task`
+ *  call `parent_tool_call_id`. Sent once, before the message's first block; never for the main
+ *  agent's own messages. Tool calls carry their own `parent_tool_call_id`.
+ */
+({ type: "subagent-message"; messageId: string; parentToolCallId: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; toolCallId?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  Runner-originated, when the `Agent`/`Task` call's input is complete: who the sub-agent is
+ *  and the model it runs, resolved from the role's tier through the backend adapter's tier
+ *  setting as it was when the process started (`subagents::resolve_launch`). The UI never
+ *  recomputes either.
+ */
+({ type: "subagent-started"; toolCallId: string; 
+/**
+ *  The registry role id (`explorer`, `worker`); `None` for a sub-agent type Writer does
+ *  not define (a user's own agent).
+ */
+role?: string | null; 
+/**  The sub-agent type as the call named it (`writer-worker`). */
+name: string; 
+/**  The model the sub-agent runs; a tier that inherits shows the chat's model. */
+model?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  The model a sub-agent run really runs on: `message.model` of its own messages, as the CLI
+ *  reports it (the launch's tier in `SubagentStarted` is only what was asked for, and a type
+ *  Writer does not define has none). Mapper-originated, sent when the run's model is first
+ *  seen and whenever it changes (a resumed run on another model); never the turn's model.
+ */
+({ type: "subagent-model"; toolCallId: string; model: string }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; report?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; status?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never } | 
+/**
+ *  A sub-agent run changed state. Decided in one place, `sub_tracker.rs`: `running` from the
+ *  launch; a foreground run ends with its launch call's result; a background run (its launch
+ *  result comes back at once and says nothing about the outcome) ends only with the CLI's
+ *  `task_notification`. `report` is the sub-agent's own final report, when there is one (a
+ *  final status can be repeated once to add it); the launch boilerplate is never a report.
+ */
+({ type: "subagent-status"; toolCallId: string; status: SubagentRunStatus; report?: string | null }) & { allowances?: never; answers?: never; apiDurationMs?: never; attempt?: never; blockIndex?: never; by?: never; cacheCreationTokens?: never; cacheReadTokens?: never; cardId?: never; cause?: never; cliVersion?: never; command?: never; contextWindow?: never; costUsd?: never; count?: never; cwd?: never; decisionReason?: never; delayMs?: never; description?: never; displayName?: never; durationMs?: never; errors?: never; estimatedTokens?: never; exitCode?: never; folders?: never; foreign?: never; input?: never; inputTokens?: never; isError?: never; kind?: never; lasting?: never; maxAttempts?: never; mcpServers?: never; message?: never; messageId?: never; model?: never; name?: never; numTurns?: never; online?: never; outcome?: never; output?: never; outputTokens?: never; parentToolCallId?: never; partialJson?: never; permissionMode?: never; phase?: never; questions?: never; reason?: never; requestId?: never; requested?: never; resetsAt?: never; resolution?: never; result?: never; retryable?: never; role?: never; scope?: never; secrets?: never; sessionId?: never; signal?: never; skills?: never; slashCommands?: never; suggestions?: never; text?: never; tool?: never; tools?: never; truncated?: never; using?: never; viaShell?: never; waiting?: never; writerCommand?: never };
+
+/**  Payload of the Tauri event `agent:event`. */
+export type AgentEventEnvelope = {
+	chatId: string,
+	seq: number,
+	event: AgentEvent,
+};
+
+export type AgentSessionState = "idle" | "starting" | "running" | "awaiting-permission" | "cancelling" | "reconnecting" | "error" | "ended";
+
 /**
  *  The one `agents.install`/`agents.update` reply shape shared by the host and the desktop
  *  `server` feature.
  */
 export type AgentsInstallReply = {
 	version: string,
+};
+
+/**  How a changed file got on the card, i.e. how far its "before" can be trusted. */
+export type ChangeOrigin = 
+/**  An `Edit`/`MultiEdit`/`Write`/`NotebookEdit` call: a trusted pre-image, a diff, Undo. */
+"edit" | 
+/**
+ *  Changed while a `Bash` call of the chat was running (seen by the file watcher): listed
+ *  only (`no_diff`), unless the Git history vouches for the file's text from before the turn
+ *  (`agent.turn-baseline`): then a diff, counts and Undo as for an edit, the mark staying.
+ */
+"command" | 
+/**
+ *  An edit call wrote the file, but the "before" could not be established (the tool ran
+ *  before its pre-image was read and the edit cannot be undone exactly): no diff, no Undo.
+ */
+"before-unknown";
+
+export type ChangeStatus = "added" | "modified" | "deleted" | "renamed";
+
+export type ChatActionReply = {
+	summary?: ChatSummary | null,
+};
+
+/**
+ *  One "Allow for this chat" of a run's secrets, as the chat line shows it: the sorted names, and
+ *  the id its Stop revokes by. Never a value.
+ */
+export type ChatAllowance = {
+	id: string,
+	/**  The secrets of a run allowed for this chat (empty for a shell rule). */
+	secrets: string[],
+	/**  The shell rule allowed for this chat, when it is one. */
+	shell?: string | null,
+	/**
+	 *  The skill whose script runs are allowed for this chat, when it is one (ADR 2026-12-09): its
+	 *  name; the secrets and folders are the skill's.
+	 */
+	skill?: string | null,
+	/**  The folders of the home folder the allowance covers: the real folder and its mode. */
+	folders: Folder[],
+};
+
+export type ChatReadReply = {
+	markdown: string,
+	summary: ChatSummary,
+};
+
+export type ChatSummary = {
+	chatId: string,
+	path: string,
+	title: string,
+	projectPath?: string | null,
+	sessionId?: string | null,
+	createdAt: number,
+	updatedAt: number,
+	turnCount: number,
+	archived: boolean,
+	pinned: boolean,
+	/**  First user message, one line, for the history list and its search. */
+	preview?: string | null,
+	titleSource?: TitleSource,
+	/**  The agent the chat runs on (`writer-chat-backend`); `None`: Claude, the core's own. */
+	backend?: string | null,
+	/**
+	 *  The chat this one branched from (`writer-chat-parent`), the message it branched after
+	 *  (`writer-chat-branch-message`, `None`: the end) and when (`writer-chat-branched-at`). The
+	 *  child stores the link; a parent's children are the summaries that name it.
+	 */
+	parentId?: string | null,
+	branchMessage?: string | null,
+	branchedAt?: number | null,
+	/**
+	 *  Ownership keys of the chat note (spec `SPECs/server-mode-spec.md` 3.1); absent on legacy
+	 *  notes and on notes the pane has not claimed.
+	 */
+	owner?: string | null,
+	ownerEpoch?: number | null,
 };
 
 export type DockerContext = {
@@ -109,6 +420,102 @@ export type DockerInfo = {
 export type EmojiEntry = {
 	symbol: string,
 	description: string,
+};
+
+/**  One changed file, as sent in `turn-changes` and stored in the chat note (paths and counts only). */
+export type FileChangeSummary = {
+	/**  Vault-relative, forward slashes. For a rename, the new path. */
+	path: string,
+	status: ChangeStatus,
+	added: number,
+	removed: number,
+	/**  Renames only: where the file came from. */
+	oldPath?: string | null,
+	/**  Not shown as a diff: binary, too large, or not safely readable. Counts are 0. */
+	noDiff?: boolean,
+	/**
+	 *  A `command` file whose text from before the turn is known (the Git history vouched for
+	 *  it): its counts and diff are real and Undo exists, `origin` stays `command`. Absent
+	 *  otherwise.
+	 */
+	beforeKnown?: boolean,
+	/**
+	 *  Absent: a normal edit. `before-unknown` files have no diff and no Undo, nor a `command`
+	 *  file with no vouched "before" (`no_diff` is set with them).
+	 */
+	origin?: ChangeOrigin,
+	/**
+	 *  The sub-agent role that made the edit (`worker`; another sub-agent type as it is named),
+	 *  shown as a small label on the card. Absent: the main agent. The first edit of the file in
+	 *  the turn decides (the card's first-snapshot-wins rule).
+	 */
+	by?: string | null,
+	/**
+	 *  The `Agent`/`Task` call of that sub-agent run (the id of its card in the transcript), so the
+	 *  card can link to it. Absent with `by`.
+	 */
+	byCall?: string | null,
+};
+
+/**
+ *  One folder of a run as an approval sees it (events, digests, chat keys, cards): the REAL
+ *  home-relative folder and its mode. `declared` is the name it was asked for when that was a
+ *  link to somewhere else, shown as "declared → real"; it is display only, never part of a key.
+ */
+export type Folder = {
+	folder: string,
+	declared?: string | null,
+	mode: Mode,
+	/**
+	 *  Read and write was asked for and is not allowed for this folder yet: the card offers
+	 *  "Allow writing here". Display only, never part of a key (allowing it changes nothing else).
+	 */
+	writePending: boolean,
+	/**
+	 *  The user allowed unix sockets for this folder now (display, and what a record keeps as its
+	 *  snapshot): never part of the key.
+	 */
+	sockets: boolean,
+	/**
+	 *  A unix socket file is inside it (display only, never part of a key): the card offers
+	 *  "Allow sockets" for it.
+	 */
+	hasSocket: boolean,
+	/**
+	 *  Names of credential files inside it that the run does not see ("`credentials` hidden: use
+	 *  a Writer secret"). Display only.
+	 */
+	hidden: string[],
+	/**
+	 *  Names of login-token folders inside it that the run does not see (they are granted by
+	 *  their own path only). Display only.
+	 */
+	loginTokens: string[],
+};
+
+/**
+ *  One live-follow snapshot (`SPECs/server-mode-spec.md` §4.4): the note identity and owner, the
+ *  host session state and ring tail after `after_seq`, and whether the asked seq was trimmed (or
+ *  the follower lagged) so the desktop reads the note and resumes from `after_seq`.
+ */
+export type FollowSnapshot = {
+	chatId: string,
+	/**  The host's `device.rs` id (equal to the note's `writer-chat-owner`), never `hostId`. */
+	ownerDeviceId: string,
+	ownerEpoch: number,
+	summary?: ChatSummary | null,
+	state: AgentSessionState,
+	sessionId?: string | null,
+	/**  Last `seq` carried in this snapshot (or the requested `after_seq` when no events). */
+	afterSeq: number,
+	events: AgentEventEnvelope[],
+	resync: boolean,
+};
+
+/**  The `server_follow_subscribe` reply: the local subscription id and the host snapshot. */
+export type FollowSubscribeReply = {
+	subscriptionId: number,
+	snapshot: FollowSnapshot,
 };
 
 /**  The `gateway.status` facts. */
@@ -216,6 +623,82 @@ export type LogLine = {
 	fields?: unknown | null,
 };
 
+/**  One entry of `init.mcp_servers` (or of a backend's own list): the server name and its state. */
+export type McpServerStatus = {
+	name: string,
+	status: McpState,
+	/**
+	 *  The backend says the server is served on its own channel by the host (Claude's `init`:
+	 *  `source: "sdk"`, mapped in `claude_stream`). Writer reads it only to tell its own in-process
+	 *  server from another server of the same name (ADR 2026-12-15, "Decided with the maintainer").
+	 */
+	in_process?: boolean,
+};
+
+/**
+ *  The connection state of an MCP server, one vocabulary for every backend (the status words of
+ *  Claude's `init.mcp_servers` and `claude mcp list`, and of OpenCode's `GET /api/mcp`, both
+ *  mapped by [`McpState::parse`]). Kebab-case on the wire (`needs-auth`); a state this build does
+ *  not know is `Unknown`, never an error.
+ */
+export type McpState = "connected" | "pending" | "failed" | "needs-auth" | "disconnected" | 
+/**  Switched off by the harness's own config (OpenCode's `disabled`). */
+"disabled" | string;
+
+/**  What a granted folder may be used for. On the wire (`read`, `readWrite`) the cards render it. */
+export type Mode = "read" | "readWrite";
+
+export type OwnershipGiveReply = {
+	accepted: boolean,
+};
+
+export type OwnershipTakeReply = {
+	markdown: string,
+	epoch: number,
+};
+
+export type PermissionResolution = "allowed" | "denied" | "cancelled";
+
+/**
+ *  A question the agent asks the user (backend-neutral: the Claude `AskUserQuestion` tool is one
+ *  source of it, see `claude_stream.rs`).
+ */
+export type Question = {
+	question: string,
+	/**  The short chip label. */
+	header: string,
+	multiSelect: boolean,
+	options: QuestionOption[],
+};
+
+/**
+ *  The user's answer to one question: the labels of the chosen options and, for "Other", the
+ *  typed text, each as one entry (several in a multi-select).
+ */
+export type QuestionAnswer = {
+	question: string,
+	answers: string[],
+};
+
+/**
+ *  One choice of a [`Question`]; `preview` is optional monospace content shown while the option
+ *  is focused.
+ */
+export type QuestionOption = {
+	label: string,
+	description?: string,
+	preview?: string | null,
+};
+
+/**
+ *  How a question card ended: `Skipped` is the user's decline, `Cancelled` the chat's (stop,
+ *  steer, process end, the CLI withdrawing the request).
+ */
+export type QuestionResolution = "answered" | "skipped" | "cancelled";
+
+/**  Why the backend is retrying a request, as a class (never the provider's own text). */
+export type RetryCause = "rate-limit" | "overloaded" | "network" | "provider";
+
 /**  The SAS payload surfaced to `gateway.status` while a device verification is in progress. */
 export type SasInfo = {
 	emojis: EmojiEntry[],
@@ -229,12 +712,51 @@ export type SasInfo = {
 	flowId?: string | null,
 };
 
+/**  How a secret request ended. */
+export type SecretOutcome = 
+/**  Stored and granted to the agent. */
+"saved" | 
+/**  An existing secret was granted to the agent. */
+"granted" | 
+/**  An existing secret got a new value and was granted. */
+"replaced" | 
+/**  "Not now", or a newer request replaced this one. */
+"declined" | 
+/**  The user allowed one online run that uses secrets (a one-shot ticket). */
+"approved" | 
+/**  The user denied the run's secrets. */
+"denied";
+
+/**  One secret a request card asks for: a name, the agent's own reason and hint, never a value. */
+export type SecretRow = {
+	name: string,
+	reason: string,
+	hint?: string | null,
+	/**  A secret of this name is already stored: the row offers to grant or replace it. */
+	exists: boolean,
+	/**
+	 *  The agent asks to replace the value of a secret it is already granted in this chat's
+	 *  project: the row offers Replace… only (no Grant), and the answer says "updated".
+	 */
+	update: boolean,
+};
+
 export type ServerDevice = {
 	deviceId: string,
 	name: string,
 	createdAt: number | null,
 	thisDevice: boolean,
 };
+
+/**
+ *  The whole chat's changed notes against their first-touch versions, in first-touch order.
+ *  Paths and counts only; the entries are [`FileChangeSummary`] (`by` is the first author).
+ */
+export type SessionChangesSummary = {
+	files: FileChangeSummary[],
+};
+
+export type SessionEndReason = "exit" | "killed" | "closed" | "vault-switched";
 
 export type StartServerInput = {
 	name: string,
@@ -246,6 +768,53 @@ export type StartServerInput = {
 	bind: string,
 	address?: string | null,
 	image?: string | null,
+};
+
+/**  The state of a sub-agent run as the CLI reports it. */
+export type SubagentRunStatus = "running" | "completed" | "failed" | 
+/**  Killed, cancelled or stopped. */
+"stopped" | 
+/**
+ *  Never reported its end and cannot any more (its process went away, or the chat was
+ *  restored from its note): neither done nor failed.
+ */
+"interrupted";
+
+export type ThinkingPhase = "start" | "delta" | "end";
+
+/**
+ *  Who chose a chat's title: nobody yet (the first message, cut), the automatic titler, or the
+ *  user (a rename always wins and is never overwritten).
+ */
+export type TitleSource = "none" | "auto" | "user";
+
+export type ToolOutcome = "ok" | "error" | "rejected";
+
+export type TurnChangesSummary = {
+	/**  Opaque; unique per app run, so a stored summary never matches a later snapshot by accident. */
+	turnId: string,
+	files: FileChangeSummary[],
+	/**  A shell command ran in the turn: its side effects are not tracked. */
+	bash?: boolean,
+};
+
+export type TurnFinishReason = "completed" | "interrupted" | "error" | "max-turns" | "budget";
+
+export type UsageScope = "message" | "turn";
+
+/**  The Writer command a shell call runs, as the tool event carries it. */
+export type WriterShellCall = {
+	/**  The command of Writer's registry (`skill_run`). */
+	command: string,
+	/**
+	 *  The arguments as the tool takes them: `key=value` pairs, a flag as `"true"`, and a `key=-`
+	 *  script as the heredoc that follows.
+	 */
+	input: { [key in string]: string },
+	/**  The keys written `key=-`: a script, never shown in a label. */
+	streamed: string[],
+	/**  The `vault=` the call names (it chooses the vault the command runs in), when it names one. */
+	vault?: string | null,
 };
 
 /* Tauri Specta runtime */

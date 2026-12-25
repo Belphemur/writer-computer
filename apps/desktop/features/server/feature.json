@@ -32,9 +32,22 @@
       "server_docker_info",
       "server_start_and_pair",
       "server_stop_host",
-      "server_remove_host"
+      "server_remove_host",
+      "server_follow_subscribe",
+      "server_follow_unsubscribe",
+      "server_chat_read",
+      "server_chat_action",
+      "server_ownership_take",
+      "server_ownership_give",
+      "server_connection_status"
     ],
-    "events": ["server:login-output", "server:login-finished"],
+    "events": [
+      "server:login-output",
+      "server:login-finished",
+      "server:follow-event",
+      "server:follow-resync",
+      "server:connection-status"
+    ],
     "hooks": ["start"]
   },
   "contributes": {

@@ -6,6 +6,8 @@
 
 mod bindings;
 mod commands;
+pub(crate) mod connection;
+pub(crate) mod connections;
 pub(crate) mod control;
 mod login;
 pub(crate) mod store;
@@ -27,6 +29,13 @@ impl Feature for Server {
         scope.on_stop(move || {
             if let Some(logins) = weak.upgrade() {
                 logins.kill_all();
+            }
+        });
+        let connections = scope.manage(connections::ConnectionRegistry::new());
+        let weak_connections = std::sync::Arc::downgrade(&connections);
+        scope.on_stop(move || {
+            if let Some(registry) = weak_connections.upgrade() {
+                registry.stop_all();
             }
         });
         Ok(())
