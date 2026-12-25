@@ -12,7 +12,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The targets a view may ask for. A feature with logs worth seeing adds its target here; the
 /// host logs (`serve`, `agent`, `gateway`, `control`) are read from `<data-dir>/logs` through the
@@ -33,8 +33,10 @@ pub fn watchable(target: &str) -> bool {
     WATCHABLE_TARGETS.contains(&target)
 }
 
-/// One log entry as a view shows it.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+/// One log entry as a view shows it. The one type the host `logs.tail` reply serializes and the
+/// desktop `server` feature's `server_logs_tail` command deserializes (re-exported through
+/// `features/server/rust/control.rs`): a field added or renamed here reaches both sides.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
 pub struct LogLine {
     /// RFC 3339 UTC, as written.
     pub ts: String,
@@ -42,8 +44,10 @@ pub struct LogLine {
     pub level: String,
     pub target: String,
     pub message: String,
-    /// The structured fields other than the message, when there are any.
+    /// The structured fields other than the message, when there are any. Free-form on the wire,
+    /// `unknown` in the generated TypeScript.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<specta_typescript::Unknown>)]
     pub fields: Option<serde_json::Value>,
 }
 

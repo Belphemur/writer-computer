@@ -574,8 +574,13 @@ mod tests {
         // re-add with another host_id and a new token: old removed, new stored
         let mut third = record("host-1");
         third.host_id = "c".into();
-        save_host_and_secret(dir.path(), &secrets, third.clone(), Some(("tok-c", "pin-c")))
-            .unwrap();
+        save_host_and_secret(
+            dir.path(),
+            &secrets,
+            third.clone(),
+            Some(("tok-c", "pin-c")),
+        )
+        .unwrap();
         assert_eq!(host_secret(&secrets, "b").unwrap(), None);
         assert_eq!(host_secret(&secrets, "c").unwrap().unwrap().token, "tok-c");
         assert_eq!(load(dir.path()).unwrap(), vec![third]);
@@ -593,9 +598,8 @@ mod tests {
         *flaky.fail.lock() = Some("locked".into());
         let mut replacement = record("host-1");
         replacement.host_id = "b".into();
-        let err =
-            save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok-b", "pin-b")))
-                .unwrap_err();
+        let err = save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok-b", "pin-b")))
+            .unwrap_err();
         assert!(err.contains("keychain"), "{err}");
         *flaky.fail.lock() = None;
         assert_eq!(load(dir.path()).unwrap(), vec![old]);

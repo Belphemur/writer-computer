@@ -5,7 +5,7 @@
 //! nothing logs a token, credential or pin.
 
 use super::control::{
-    self, AgentsInstallReply, CredentialsStatusReply, GatewayStatus, HostAgent, HostInfo,
+    self, AgentsInstallReply, CredentialsStatusReply, GatewayStatus, HostAgent, HostInfo, LogLine,
     CREDENTIALS_PUT, HOST_INFO, INSTALL, SHORT,
 };
 use super::store::{self, HostRecord};
@@ -206,15 +206,6 @@ pub struct HostCheck {
     pub agents: Vec<HostAgent>,
     #[serde(default)]
     pub gateway: GatewayStatus,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct HostLogLine {
-    pub ts: String,
-    pub level: String,
-    pub target: String,
-    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -570,10 +561,10 @@ pub async fn server_logs_tail<R: Runtime>(
     target: String,
     limit: Option<u32>,
     app: tauri::AppHandle<R>,
-) -> Result<Vec<HostLogLine>, AppError> {
+) -> Result<Vec<LogLine>, AppError> {
     blocking(move || {
         let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
-        control::call::<Vec<HostLogLine>, LogsTailArgs>(
+        control::call::<Vec<LogLine>, LogsTailArgs>(
             &host.address,
             &pin,
             &token,

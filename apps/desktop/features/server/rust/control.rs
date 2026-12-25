@@ -29,10 +29,18 @@ pub const INSTALL: Duration = crate::serve::agents::INSTALL_CALL_TIMEOUT;
 pub use crate::control::commands::{
     AgentsInstallReply, CredentialsStatusReply, GatewayStatus, HostInfo,
 };
+pub use crate::logging::tail::LogLine;
 pub use crate::serve::agents::HostAgent;
 
-/// Parse `host:port` (a bare host gets the default control port).
-pub fn parse_addr(address: &str) -> Result<SocketAddr, String> {
+/// Order a resolved host name's addresses so IPv4 comes first: a container published on
+/// `127.0.0.1` is reachable as `localhost` even when the name also resolves to `::1`. The
+/// resolver's order within a family is kept.
+pub(crate) fn order_addrs(addrs: &mut [SocketAddr]) {
+    addrs.sort_by_key(|addr| !addr.is_ipv4());
+}
+
+/// Parse `host:port` (a bare host gets the default control port) to every resolved address.
+pub fn parse_addrs(address: &str) -> Result<Vec<SocketAddr>, String> {
     let trimmed = address
         .trim()
         .trim_start_matches("http://")
@@ -41,7 +49,7 @@ pub fn parse_addr(address: &str) -> Result<SocketAddr, String> {
         return Err("the host address is empty".into());
     }
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(addr);
+        return Ok(vec![addr]);
     }
     let with_port = if trimmed.contains(':') && !trimmed.starts_with('[') {
         trimmed.to_string()
@@ -54,11 +62,46 @@ pub fn parse_addr(address: &str) -> Result<SocketAddr, String> {
     } else {
         format!("{trimmed}:{DEFAULT_PORT}")
     };
-    with_port
+    let mut addrs: Vec<SocketAddr> = with_port
         .to_socket_addrs()
         .map_err(|_| "the host address could not be resolved".to_string())?
+        .collect();
+    if addrs.is_empty() {
+        return Err("the host address could not be resolved".to_string());
+    }
+    order_addrs(&mut addrs);
+    Ok(addrs)
+}
+
+/// Parse `host:port` to its preferred address (the first of [`parse_addrs`]).
+pub fn parse_addr(address: &str) -> Result<SocketAddr, String> {
+    parse_addrs(address)?
+        .into_iter()
         .next()
         .ok_or_else(|| "the host address could not be resolved".to_string())
+}
+
+/// Connect to the first of `addrs` that accepts the pinned TLS connection and Hello; if every
+/// address fails, return the last error.
+pub(crate) async fn connect_any(
+    addrs: &[SocketAddr],
+    pin: &str,
+    hello: Hello,
+    timeout: Duration,
+) -> Result<Connected, ControlError> {
+    let mut last = None;
+    for &addr in addrs {
+        match ControlClient::connect(addr, pin, "writer-host", hello.clone(), timeout).await {
+            Ok(connected) => return Ok(connected),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        ControlError::new(
+            crate::control::protocol::ControlErrorCode::Unavailable,
+            "the host address could not be resolved",
+        )
+    }))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -118,7 +161,7 @@ where
     T: DeserializeOwned,
     A: Serialize,
 {
-    let addr = parse_addr(address).map_err(ControlError::invalid_args)?;
+    let addrs = parse_addrs(address).map_err(ControlError::invalid_args)?;
     let rt = runtime().map_err(ControlError::unavailable)?;
     rt.block_on(async move {
         let hello = Hello {
@@ -128,7 +171,7 @@ where
             token: Some(token.to_string()),
             pair_code: None,
         };
-        let connected = ControlClient::connect(addr, pin, "writer-host", hello, timeout).await?;
+        let connected = connect_any(&addrs, pin, hello, timeout).await?;
         let Connected::Welcome { mut client, .. } = connected else {
             return Err(ControlError::new(
                 crate::control::protocol::ControlErrorCode::Unauthorized,
@@ -147,13 +190,22 @@ where
             }
             None => client.call_empty(cmd).await?,
         };
-        from_value(reply).map_err(|_| {
+        decode_reply(reply).map_err(|_| {
             ControlError::new(
                 crate::control::protocol::ControlErrorCode::Internal,
                 "the host's answer could not be read",
             )
         })
     })
+}
+
+/// Decode one control reply: named maps through the IPC decoder, arrays (`logs.tail`,
+/// `devices.list`) through the dynamic decoder. Both reject a wrong shape.
+pub(crate) fn decode_reply<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
+    match value {
+        rmpv::Value::Map(_) => from_value(value),
+        other => rmpv::ext::from_value(other).map_err(|e| e.to_string()),
+    }
 }
 
 /// The result of pairing with a one-time code.
@@ -174,7 +226,7 @@ pub fn pair(
     code: &str,
     timeout: Duration,
 ) -> Result<Paired, String> {
-    let addr = parse_addr(address)?;
+    let addrs = parse_addrs(address)?;
     let rt = runtime()?;
     rt.block_on(async move {
         let hello = Hello {
@@ -184,7 +236,7 @@ pub fn pair(
             token: None,
             pair_code: Some(code.to_string()),
         };
-        let connected = ControlClient::connect(addr, pin, "writer-host", hello, timeout)
+        let connected = connect_any(&addrs, pin, hello, timeout)
             .await
             .map_err(error_text)?;
         let Connected::PairIssued { mut client, issued } = connected else {

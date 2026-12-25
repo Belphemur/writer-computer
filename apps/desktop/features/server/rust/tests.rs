@@ -128,7 +128,35 @@ fn control_address_parse_handles_hosts_default_port_and_ipv6() {
         control::parse_addr("http://127.0.0.1:9000").unwrap().port(),
         9000
     );
+    assert_eq!(
+        control::parse_addrs("[::1]:8443").unwrap(),
+        vec!["[::1]:8443".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    assert_eq!(
+        control::parse_addrs("127.0.0.1:8443").unwrap(),
+        vec!["127.0.0.1:8443".parse::<std::net::SocketAddr>().unwrap()]
+    );
     assert!(control::parse_addr("").is_err());
+    assert!(control::parse_addrs("").is_err());
+    assert!(control::parse_addrs("does-not-exist.invalid:8443").is_err());
+    // a name resolving to both loopback families lists IPv4 first, keeping the order within each
+    let mut addrs: Vec<std::net::SocketAddr> = vec![
+        "[::1]:1".parse().unwrap(),
+        "[::2]:2".parse().unwrap(),
+        "127.0.0.1:3".parse().unwrap(),
+    ];
+    control::order_addrs(&mut addrs);
+    assert_eq!(
+        addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        vec!["127.0.0.1:3", "[::1]:1", "[::2]:2"]
+    );
+    if let Ok(resolved) = control::parse_addrs("localhost:8443") {
+        let first_v6 = resolved.iter().position(|a| a.is_ipv6());
+        let last_v4 = resolved.iter().rposition(|a| a.is_ipv4());
+        if let (Some(v6), Some(v4)) = (first_v6, last_v4) {
+            assert!(v4 < v6, "IPv4 precedes IPv6: {resolved:?}");
+        }
+    }
 }
 
 #[test]
@@ -742,6 +770,44 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
     )
     .unwrap();
     assert_eq!(info.version, "9.9.9");
+    // LOW 6: a host name resolving to both loopback families reaches the service published only
+    // on 127.0.0.1 (the container's `-p 127.0.0.1:8443:8443`), trying the IPv4 address first.
+    let via_localhost = control::call::<control::HostInfo, ()>(
+        &format!("localhost:{}", addr.port()),
+        &identity.pin,
+        &token,
+        "desk-1",
+        "Desk",
+        control::HOST_INFO,
+        "host.info",
+        None,
+    )
+    .unwrap();
+    assert_eq!(via_localhost.version, "9.9.9");
+    // a refused first address falls through to the next resolved address
+    let hello = crate::control::protocol::Hello {
+        v: crate::control::PROTOCOL_VERSION,
+        device_id: "desk-1".into(),
+        device_name: "Desk".into(),
+        token: Some(token.clone()),
+        pair_code: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let connected = rt
+        .block_on(control::connect_any(
+            &["[::1]:9".parse().unwrap(), addr],
+            &identity.pin,
+            hello,
+            std::time::Duration::from_secs(5),
+        ))
+        .unwrap();
+    assert!(matches!(
+        connected,
+        crate::control::client::Connected::Welcome { .. }
+    ));
     // the same call under a budget shorter than the reply's wait times out: the passed duration
     // is the one overall deadline
     let err = control::call::<control::HostInfo, ()>(
@@ -1807,6 +1873,40 @@ fn host_record_and_start_input_refuse_unknown_fields_and_add_trims() {
     call(&app, "server_host_remove", json!({"id": "host-trim"})).unwrap();
 }
 
+/// LOW 5: the desktop `logs.tail` reply is the host's one `LogLine` type (re-exported through
+/// `control.rs`), so structured `fields` survive the control wire and a line without them has
+/// `None`; no second log-line struct exists to drift.
+#[test]
+fn logs_tail_reuses_the_host_log_line_and_keeps_structured_fields() {
+    assert_eq!(
+        std::any::TypeId::of::<control::LogLine>(),
+        std::any::TypeId::of::<crate::logging::tail::LogLine>()
+    );
+    let host_line = crate::logging::tail::parse_line(
+        r#"{"timestamp":"2026-01-02T03:04:05Z","level":"INFO","target":"serve","fields":{"message":"started","port":8443,"ok":true}}"#,
+    )
+    .expect("a host log line");
+    assert!(host_line.fields.is_some());
+    let wire = crate::ipc::protocol::to_wire(&vec![host_line]).unwrap();
+    let decoded: Vec<control::LogLine> = control::decode_reply(wire).unwrap();
+    assert_eq!(decoded.len(), 1);
+    let fields = decoded[0].fields.as_ref().expect("structured fields kept");
+    assert_eq!(fields["port"], 8443);
+    assert_eq!(fields["ok"], true);
+    assert_eq!(decoded[0].message, "started");
+    assert_eq!(decoded[0].target, "serve");
+
+    let without = crate::logging::tail::parse_line(
+        r#"{"timestamp":"2026-01-02T03:04:05Z","level":"info","target":"serve","fields":{"message":"only"}}"#,
+    )
+    .expect("a log line without structured fields");
+    assert_eq!(without.fields, None);
+    let wire = crate::ipc::protocol::to_wire(&vec![without]).unwrap();
+    let decoded: Vec<control::LogLine> = control::decode_reply(wire).unwrap();
+    assert_eq!(decoded[0].fields, None);
+    assert_eq!(decoded[0].message, "only");
+}
+
 /// L16: the shared host.info reply shape round-trips with an agents row and pins its camelCase
 /// field names (a rename in either side breaks this test).
 #[test]
@@ -2024,10 +2124,7 @@ fn claude_login_stream_keeps_a_multibyte_character_split_across_reads() {
         .filter_map(|v| v["text"].as_str())
         .collect::<Vec<_>>()
         .join("");
-    assert!(
-        text.contains(&format!("{}é", "a".repeat(4095))),
-        "{text}"
-    );
+    assert!(text.contains(&format!("{}é", "a".repeat(4095))), "{text}");
     assert!(
         !text.contains('\u{FFFD}'),
         "no replacement character: {text}"

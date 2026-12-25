@@ -30,7 +30,7 @@ export function ServerSection() {
   const [error, setError] = useState<string | null>(null);
   const [setup, setSetup] = useState(false);
   const [logsFor, setLogsFor] = useState<string | null>(null);
-  const [logs, setLogs] = useState<ipc.HostLogLine[]>([]);
+  const [logs, setLogs] = useState<ipc.LogLine[]>([]);
   const [containerLogs, setContainerLogs] = useState<string>("");
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);

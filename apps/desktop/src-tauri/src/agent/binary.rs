@@ -144,7 +144,7 @@ pub fn locate_program(
 }
 
 /// [`locate_program`] with extra absolute candidate directories (the host's `/data/agents/bin`,
-/// SPECs/server-mode-spec.md §5.3), searched after the known install folders.
+/// SPECs/server-mode-spec.md §5.3), searched before the known install folders.
 pub fn locate_program_with_dirs(
     program: &Program,
     override_path: Option<&str>,

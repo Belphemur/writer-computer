@@ -2674,9 +2674,8 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             && !s.word_live.iter().any(|live| *live)
             && writes_files(s, command) == Rest::Allow
     };
-    let plain_cd = |s: &Segment| {
-        is_cd(s) && s.redirects.is_empty() && !s.word_live.iter().any(|live| *live)
-    };
+    let plain_cd =
+        |s: &Segment| is_cd(s) && s.redirects.is_empty() && !s.word_live.iter().any(|live| *live);
     for (index, seg) in segments.iter().enumerate() {
         let start = first_command(seg);
         let name = seg.words.get(start).map(|w| basename(w).to_string());
@@ -2868,7 +2867,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     // command of its own (the CLI checks its arguments; data-dir accesses were already denied)
     // even after a `cd` outside the vault (the PATH-vs-data-dir split does not depend on cwd)
     let host_writer_cli = ctx.protected_data_dir
-        && segments.iter().any(|s| plain_writer(s))
+        && segments.iter().any(&plain_writer)
         && segments.iter().all(|s| {
             plain_writer(s)
                 || plain_cd(s)
