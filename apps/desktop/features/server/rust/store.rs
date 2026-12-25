@@ -12,9 +12,6 @@ use std::path::{Path, PathBuf};
 pub const SERVERS_FILE: &str = "servers.json";
 /// The declared keychain secret holding every host's `{ token, pin }`.
 pub const HOST_TOKENS_KEY: &str = "features.server.host-tokens";
-/// The declared keychain secrets holding Writer's forwarded login copies.
-pub const CLAUDE_TOKEN_KEY: &str = "features.server.claude-token";
-pub const OPENCODE_AUTH_KEY: &str = "features.server.opencode-auth";
 pub const MAX_HOSTS: usize = 10;
 
 /// One configured host record (metadata only, never the device token or the pin).

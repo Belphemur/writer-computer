@@ -80,14 +80,21 @@ export function ServerSection() {
     setContainerLogs("");
     setLogsError(null);
     try {
-      const [tail, container] = await Promise.all([
+      // host logs (control channel) and container logs (Docker) are independent: an offline
+      // server still shows its container logs and vice versa (B11)
+      const [tailResult, containerResult] = await Promise.allSettled([
         ipc.logsTail(host.id, "serve", 100),
         host.container
-          ? ipc.containerLogs(host.container, host.context ?? null, 100).catch(() => "")
+          ? ipc.containerLogs(host.container, host.context ?? null, 100)
           : Promise.resolve(""),
       ]);
-      setLogs(tail);
-      setContainerLogs(container);
+      const failed: unknown[] = [];
+      if (tailResult.status === "fulfilled") setLogs(tailResult.value);
+      else failed.push(tailResult.reason);
+      if (containerResult.status === "fulfilled") {
+        setContainerLogs(containerResult.value);
+      } else failed.push(containerResult.reason);
+      if (failed.length === 2) setLogsError(message(failed[0]));
     } catch (e) {
       setLogsError(message(e));
     } finally {
@@ -250,11 +257,15 @@ export function ServerSection() {
       </div>
       {setup && (
         <ServerSetupDialog
-          onClose={() => setSetup(false)}
+          onClose={() => {
+            setSetup(false);
+            void load();
+          }}
           onDone={() => {
             setSetup(false);
             void load();
           }}
+          onHostsChanged={() => void load()}
         />
       )}
     </div>

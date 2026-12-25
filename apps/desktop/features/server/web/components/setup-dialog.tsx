@@ -38,17 +38,15 @@ const bufferLoginEvent = (buffer: BufferedLoginEvent[], event: BufferedLoginEven
 const LOCAL_BIND = "127.0.0.1";
 const REMOTE_BIND = "0.0.0.0";
 const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
-const isRemoteContext = (context: string) => {
-  const trimmed = context.trim();
-  return trimmed !== "" && trimmed !== "default";
-};
 
 export function ServerSetupDialog({
   onClose,
   onDone,
+  onHostsChanged,
 }: {
   onClose: () => void;
   onDone: (host: ipc.HostRecord) => void;
+  onHostsChanged?: () => void;
 }) {
   const [step, setStep] = useState(0);
   const [docker, setDocker] = useState<ipc.DockerInfo | null>(null);
@@ -70,6 +68,7 @@ export function ServerSetupDialog({
   const [host, setHost] = useState<ipc.HostRecord | null>(null);
   const [info, setInfo] = useState<ipc.HostInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
   const [chosen, setChosen] = useState<Record<Backend, boolean>>({
     claude: true,
     opencode: true,
@@ -104,6 +103,13 @@ export function ServerSetupDialog({
       live = false;
     };
   }, []);
+
+  /** Locality comes from the Rust-computed endpoint flag on the listed context (B10). */
+  const contextLocal = (value: string) => {
+    const name = value.trim() || "default";
+    const hit = docker?.contexts.find((c) => c.name === name);
+    return hit ? hit.local : name === "default";
+  };
 
   const refreshInfo = useCallback(async (id: string) => {
     try {
@@ -152,8 +158,8 @@ export function ServerSetupDialog({
     if (startBusy) return;
     const portNumber = Number(port) || 8443;
     const trimmedContext = context.trim();
-    const remoteContext = isRemoteContext(context);
-    const address = hostAddress.trim() || (remoteContext ? "" : localAddress(port));
+    const local = contextLocal(context);
+    const address = hostAddress.trim() || (local ? localAddress(port) : "");
     if (!address) {
       setStartError("Host address is required for a remote Docker context");
       return;
@@ -164,21 +170,23 @@ export function ServerSetupDialog({
     try {
       const record = await ipc.startAndPair({
         name: name.trim() || "Writer server",
-        context: trimmedContext || null,
+        context: trimmedContext || "default",
         vaultPath: vaultPath.trim() || null,
         vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
         dataVolume: null,
         port: portNumber,
-        bind: bind.trim() || (remoteContext ? REMOTE_BIND : LOCAL_BIND),
+        bind: bind.trim() || (local ? LOCAL_BIND : REMOTE_BIND),
         address,
         image: image.trim() || null,
       });
       setHost(record);
       setStep(2);
+      onHostsChanged?.();
       await refreshInfo(record.id);
     } catch (e) {
       logger.warn("server", "starting the server failed");
       setStartError(message(e));
+      onHostsChanged?.();
     } finally {
       setStartBusy(false);
     }
@@ -203,25 +211,26 @@ export function ServerSetupDialog({
   const changePort = (value: string) => {
     setPort(value);
     if (!addressEdited) {
-      setHostAddress(isRemoteContext(context) ? "" : localAddress(value));
+      setHostAddress(contextLocal(context) ? localAddress(value) : "");
     }
   };
 
   const changeContext = (next: string) => {
     setContext(next);
-    const remote = isRemoteContext(next);
-    if (!addressEdited) setHostAddress(remote ? "" : localAddress(port));
-    if (!bindEdited) setBind(remote ? REMOTE_BIND : LOCAL_BIND);
+    const local = contextLocal(next);
+    if (!addressEdited) setHostAddress(local ? localAddress(port) : "");
+    if (!bindEdited) setBind(local ? LOCAL_BIND : REMOTE_BIND);
   };
 
   const install = async (backend: Backend, update: boolean) => {
     if (!host || agentBusy) return;
     setAgentBusy(backend);
+    setInstallError(null);
     try {
       await ipc.agentsInstall(host.id, backend, update);
       await refreshInfo(host.id);
     } catch (e) {
-      setInfoError(message(e));
+      setInstallError(message(e));
     } finally {
       setAgentBusy(null);
     }
@@ -430,6 +439,11 @@ export function ServerSetupDialog({
                   onChange={(e) => setVaultPath(e.target.value)}
                   data-test="server-vault-path"
                 />
+                {vaultPath.trim() && (
+                  <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
+                    Writer will set this folder's group to writer-agent and make it group-writable.
+                  </p>
+                )}
               </label>
               {!vaultPath.trim() && (
                 <label className="block space-y-1">
@@ -471,7 +485,7 @@ export function ServerSetupDialog({
                   className={INPUT}
                   value={hostAddress}
                   placeholder={
-                    isRemoteContext(context) ? `remote-host:${port || "8443"}` : localAddress(port)
+                    contextLocal(context) ? localAddress(port) : `remote-host:${port || "8443"}`
                   }
                   onChange={(e) => {
                     setAddressEdited(true);
@@ -573,6 +587,11 @@ export function ServerSetupDialog({
           {infoError && (
             <p role="alert" className="text-[13px]">
               {infoError}
+            </p>
+          )}
+          {installError && (
+            <p role="alert" className="text-[13px]" data-test="server-install-error">
+              {installError}
             </p>
           )}
           {BACKENDS.map((b) => {

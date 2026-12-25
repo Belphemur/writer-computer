@@ -384,6 +384,17 @@ fn serve_never_names_a_feature_id_literally() {
             "{} names a feature id: {found:?}",
             path.display()
         );
+        // and the wider module scan: `crate::features::<id>::` is a feature module import
+        for id in crate::features::registry().iter().filter_map(|f| {
+            f.manifest().ok().map(|m| m.id)
+        }) {
+            let needle = format!("crate::features::{id}::");
+            assert!(
+                !source.contains(&needle),
+                "{} reaches into a feature module: {needle}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -1181,4 +1192,16 @@ fn bare_serve_host_spawns_probes_with_the_callers_identity() {
     ));
     assert_eq!(gate.decide("cat ~/notes/x.md"), Decision::Allow);
     assert_eq!(gate.decide("writer help"), Decision::Allow);
+
+}
+
+#[test]
+fn one_host_per_data_dir_is_enforced_by_an_exclusive_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = super::cli::lock_data_dir(dir.path()).unwrap();
+    let err = super::cli::lock_data_dir(dir.path()).unwrap_err();
+    assert!(err.contains("another writer serve"), "{err}");
+    drop(first);
+    let second = super::cli::lock_data_dir(dir.path()).unwrap();
+    drop(second);
 }

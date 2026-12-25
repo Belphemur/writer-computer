@@ -710,15 +710,10 @@ async fn session(
                 }
             }
             ControlFrame::Call(Call { id, cmd, args }) => {
-                let outcome = tokio::select! {
-                    _ = watch.changed() => {
-                        log::debug!(target: "control", "connection closed: the device was revoked");
-                        let _ = send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
-                        shutdown_bounded(&mut stream, write_timeout).await;
-                        break;
-                    }
-                    outcome = dispatch_call(&host, &auth.device_id, &cmd, args) => outcome,
-                };
+                // a revocation during the call lets this call answer, then the loop's revoked
+                // check ends the session before the next frame (a client revoking itself still
+                // gets its reply; an unread reply is bounded by the write deadline above)
+                let outcome = dispatch_call(&host, &auth.device_id, &cmd, args).await;
                 let reply = ControlFrame::Reply(Reply {
                     id,
                     to: ReplyTo::Call,

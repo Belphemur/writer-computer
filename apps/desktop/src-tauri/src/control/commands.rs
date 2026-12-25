@@ -788,7 +788,7 @@ pub const CREDENTIAL_OPENCODE_KEY: &str = "features.credentials.opencode.auth-ex
 
 /// The one mapping of a credential backend: its fixed host secret-store account and the one
 /// accepted `kind`.
-fn backend_credential(backend: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn backend_credential(backend: &str) -> Option<(&'static str, &'static str)> {
     match backend {
         "claude" => Some((CREDENTIAL_CLAUDE_KEY, "oauth-token")),
         "opencode" => Some((CREDENTIAL_OPENCODE_KEY, "auth-export")),

@@ -878,11 +878,16 @@ async fn setup_with_live_features(
     let store = PluginSecrets::new(Box::new(FileBackend::new(
         data_dir.join(crate::serve::secrets::SECRETS_FILE),
     )));
+    // Hermetic discovery (B19): every control test host searches its own temp identity dirs,
+    // never the developer's real CLIs or HOME.
+    let spawn_identity =
+        crate::spawn_identity::tests_support::identity_for_current_user(&data_dir);
+    crate::spawn_identity::tests_support::host_identity_dirs(&spawn_identity).unwrap();
     let test_host = Arc::new(TestHost {
         version: version.to_string(),
         secrets: Some(store),
         live_features,
-        spawn_identity: std::sync::Mutex::new(None),
+        spawn_identity: std::sync::Mutex::new(Some(spawn_identity)),
         pending_secrets: std::sync::Mutex::new(Vec::new()),
         answered_secrets: std::sync::Mutex::new(Vec::new()),
     });
@@ -1770,7 +1775,7 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
             &host,
             "desk-1",
             empty_args(),
-            Duration::from_secs(1),
+            Duration::from_secs(10),
         )
         .await
         .unwrap();

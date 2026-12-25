@@ -60,6 +60,17 @@ pub(crate) fn drop_workspace_runtime_off_thread(runtime: WorkspaceRuntimeDrop) {
 /// bootstrap off the calling thread (watcher, ignore matcher, index open and scan, events).
 /// Returns the new epoch. `root` must already be canonical.
 pub fn open_host(host: &dyn Host, label: &str, root: &Path) -> Result<u64, AppError> {
+    open_host_tracked(host, label, root).map(|(epoch, _)| epoch)
+}
+
+/// [`open_host`] that also reports the background bootstrap's result (watcher, index open and
+/// scan, name mirror): the host health reporter waits for `Ok(())` before marking the vault open
+/// and leaves it closed on an `Err` (SPECs/server-mode-spec.md §2.1, B14).
+pub fn open_host_tracked(
+    host: &dyn Host,
+    label: &str,
+    root: &Path,
+) -> Result<(u64, std::sync::mpsc::Receiver<Result<(), String>>), AppError> {
     let state = host
         .ensure_workspace_state(label)
         .ok_or_else(|| AppError::Io(format!("the host has no workspace state for {label}")))?;
@@ -70,11 +81,14 @@ pub fn open_host(host: &dyn Host, label: &str, root: &Path) -> Result<u64, AppEr
     let host = host.clone_host();
     let label = label.to_string();
     let root = root.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("workspace-open".into())
-        .spawn(move || bootstrap(&*host, &label, &root, epoch, cancel))
+        .spawn(move || {
+            let _ = tx.send(bootstrap(&*host, &label, &root, epoch, cancel));
+        })
         .map_err(|e| AppError::Io(e.to_string()))?;
-    Ok(epoch)
+    Ok((epoch, rx))
 }
 
 /// Close `label`'s workspace on any host — the counterpart of [`open_host`]: the features'
@@ -99,14 +113,20 @@ pub fn close_host(host: &dyn Host, label: &str, root: &Path, limit: crate::close
 
 /// The background half of [`open_host`]: starts the watcher, loads the full gitignore matcher,
 /// opens the vault index and waits for its scan — each step guarded by `epoch`.
-fn bootstrap(host: &dyn Host, label: &str, root: &Path, epoch: u64, cancel: Arc<AtomicBool>) {
+fn bootstrap(
+    host: &dyn Host,
+    label: &str,
+    root: &Path,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
     let Some(state) = host.workspace_state(label) else {
-        return;
+        return Err("the host has no workspace state".into());
     };
     if !epoch_is_current(&state, epoch) {
-        return;
+        return Ok(());
     }
-
+    let mut failed: Option<String> = None;
     match crate::watcher::start_watcher(host, label.to_string(), root, epoch) {
         Ok(watcher) => {
             let mut watcher = Some(watcher);
@@ -116,13 +136,14 @@ fn bootstrap(host: &dyn Host, label: &str, root: &Path, epoch: u64, cancel: Arc<
                 })
                 .is_none()
             {
-                return;
+                return Ok(());
             }
         }
         Err(e) => {
             let message = crate::watcher::watch_failure_message(&e);
             log::error!("Failed to start file watcher: {e}");
             crate::watcher::emit_watch_failed(host, label, root, epoch, message);
+            failed = Some("the file watcher could not start".into());
         }
     }
 
@@ -133,7 +154,7 @@ fn bootstrap(host: &dyn Host, label: &str, root: &Path, epoch: u64, cancel: Arc<
         })
         .is_none()
     {
-        return;
+        return Ok(());
     }
     let root_string = root.to_string_lossy().into_owned();
     let directory_changed = crate::watcher::FileChangeEvent {
@@ -150,33 +171,38 @@ fn bootstrap(host: &dyn Host, label: &str, root: &Path, epoch: u64, cancel: Arc<
         serde_json::to_value(directory_changed).unwrap_or_default(),
     );
 
+    if failed.is_some() {
+        // the watcher failed: the vault is not usable as an open workspace even if a scan would
+        // read it, so report the failure instead of marking health open
+        return Err(failed.unwrap_or_default());
+    }
     let index = match crate::commands::index::ensure_index_with(host, label, &state, false) {
         Ok(index) => index,
         Err(e) => {
             log::error!("vault index open failed for window {label}: {e}");
             emit_index_failed(host, label, &root_string, epoch);
-            return;
+            return Err("the vault index could not be opened".into());
         }
     };
     if let Err(e) = index.refresh_blocking() {
         if cancel.load(Ordering::Relaxed) || matches!(e, crate::index::IndexError::Cancelled) {
-            return;
+            return Ok(());
         }
         log::error!("vault index scan failed for window {label}: {e}");
         if epoch_is_current(&state, epoch) {
             emit_index_failed(host, label, &root_string, epoch);
         }
-        return;
+        return Err("the vault index scan failed".into());
     }
     if !epoch_is_current(&state, epoch) {
-        return;
+        return Ok(());
     }
     let file_count = match state.names.sync() {
         Ok(_) => state.names.len(),
         Err(e) => {
             log::error!("file-name mirror load failed for window {label}: {e}");
             emit_index_failed(host, label, &root_string, epoch);
-            return;
+            return Err("the file-name mirror could not be loaded".into());
         }
     };
     let complete = IndexCompleteEvent {
@@ -191,6 +217,7 @@ fn bootstrap(host: &dyn Host, label: &str, root: &Path, epoch: u64, cancel: Arc<
         "index:complete",
         serde_json::to_value(complete).unwrap_or_default(),
     );
+    Ok(())
 }
 
 /// What the label's workspace state holds while its bootstrap runs (tests wait on an event or

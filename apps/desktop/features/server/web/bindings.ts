@@ -94,6 +94,11 @@ export type DockerContext = {
 	name: string,
 	current: boolean,
 	endpoint?: string | null,
+	/**
+	 *  Computed once in Rust from the context endpoint (`unix://`/`npipe://` is local); the
+	 *  setup dialog never re-derives locality from the context name.
+	 */
+	local: boolean,
 };
 
 export type DockerInfo = {

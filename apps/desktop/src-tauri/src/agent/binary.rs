@@ -182,6 +182,17 @@ pub fn locate_program_with_dirs(
             }
         }
     }
+    // Test builds never search the developer's real install dirs (B19): a test that needs a
+    // program puts a fake in its temp identity/home dir.
+    #[cfg(test)]
+    {
+        let real_home = plugin_env::home_dir();
+        dirs.retain(|d| {
+            d != Path::new("/usr/local/bin")
+                && d != Path::new("/opt/homebrew/bin")
+                && real_home.as_deref().is_none_or(|h| !d.starts_with(h))
+        });
+    }
     let hit = plugin_env::which_in(program.name, &dirs).ok().flatten();
     let Some(hit) = hit else {
         return (
@@ -893,4 +904,21 @@ mod tests {
             .iter()
             .any(|d| d.to_string_lossy().contains(".other-agent")));
     }
+    #[test]
+    fn test_discovery_never_searches_the_developers_real_install_dirs() {
+        let home = tempfile::tempdir().unwrap();
+        let id = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&home.path().join("writer"));
+        crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
+        let spawner = Spawner::for_host(std::sync::Arc::new(id));
+        let (found, searched) = locate_with(&spawner, &CLAUDE, None);
+        let searched_all: Vec<String> = searched.clone();
+        assert!(found.is_none(), "no claude in the temp host identity: {found:?}");
+        for d in searched_all {
+            assert!(
+                !d.starts_with("/usr/local/bin") && !d.starts_with("/opt/homebrew/bin"),
+                "a test build searched a real developer install dir: {d}"
+            );
+        }
+    }
+
 }

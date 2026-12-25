@@ -328,6 +328,35 @@ pub(crate) fn configure_host_identity(data_dir: &Path) -> Result<Settings, Strin
     Ok(settings)
 }
 
+/// The exclusive lock file guarding one host per `--data-dir` (`serve.lock`, flock non-blocking).
+pub(crate) fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, String> {
+    let path = data_dir.join("serve.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("the host lock file could not be opened ({})", e.kind()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `flock(2)` on an open file descriptor; no pointers.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err("another writer serve is already using this data directory".into());
+            }
+            return Err(format!(
+                "the host data directory could not be locked ({})",
+                err.kind()
+            ));
+        }
+    }
+    Ok(file)
+}
+
 fn serve(mut options: ServeOptions) -> ExitCode {
     let vault = match options.vault.canonicalize() {
         Ok(root) if root.is_dir() => root,
@@ -345,6 +374,15 @@ fn serve(mut options: ServeOptions) -> ExitCode {
     };
     options.vault = vault;
     options.data_dir = data_dir;
+    // One host per data dir (B13): an exclusive OS lock held for this process's lifetime.
+    // `writer serve pair` / `health` never take it, so they still work while the host runs.
+    let _data_lock = match lock_data_dir(&options.data_dir) {
+        Ok(lock) => lock,
+        Err(why) => {
+            eprintln!("writer serve: {why}");
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
     // The data dir is the host's private state (SPECs/server-mode-spec.md 2.1); best effort,
     // warned once the logger is installed.
     let private = crate::plugins::make_private_dir(&options.data_dir);
@@ -429,13 +467,16 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         }
     };
 
-    if crate::workspace::open_host(&host, SERVE_LABEL, vault).is_err() {
-        log::error!(target: "serve", "the vault could not be opened");
-        eprintln!("writer serve: the vault could not be opened");
-        let until = Instant::now() + crate::close::CLOSE_TOTAL;
-        crate::features::lifecycle::exit_until(&host, until);
-        return ExitCode::from(EXIT_FAIL);
-    }
+    let bootstrap_result = match crate::workspace::open_host_tracked(&host, SERVE_LABEL, vault) {
+        Ok((_, rx)) => rx,
+        Err(_) => {
+            log::error!(target: "serve", "the vault could not be opened");
+            eprintln!("writer serve: the vault could not be opened");
+            let until = Instant::now() + crate::close::CLOSE_TOTAL;
+            crate::features::lifecycle::exit_until(&host, until);
+            return ExitCode::from(EXIT_FAIL);
+        }
+    };
     // The host got far enough: reset the startup counter (`features::recovery`), as the
     // desktop's first finished page load does.
     crate::features::mark_ready_host(&host);
@@ -508,7 +549,20 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         vault.to_string_lossy().into_owned(),
         listen_addr.to_string(),
     );
-    reporter.open();
+    // vaultOpen means the workspace bootstrap succeeded (watcher, index open/scan and the name
+    // mirror), never merely "the open was started" (B14); a slow first scan keeps it false
+    // until the result arrives. Start the ticker closed now.
+    reporter.start();
+    {
+        let health = reporter.handle();
+        let _ = std::thread::Builder::new()
+            .name("serve-health-open".into())
+            .spawn(move || {
+                if let Ok(Ok(())) = bootstrap_result.recv() {
+                    health.set_vault_open(true);
+                }
+            });
+    }
     while !signals::requested() {
         std::thread::sleep(Duration::from_millis(50));
     }

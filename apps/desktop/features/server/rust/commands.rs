@@ -154,7 +154,12 @@ pub(crate) fn trim_record(host: &mut HostRecord) {
     {
         *value = value.trim().to_string();
     }
-    host.context = normalized_context(host.context.as_deref()).map(str::to_string);
+    host.context = host
+        .context
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
 }
 
 fn validate_host_patch(id: &str, patch: &HostPatch) -> Result<(), String> {
@@ -223,6 +228,9 @@ pub struct DockerContext {
     pub name: String,
     pub current: bool,
     pub endpoint: Option<String>,
+    /// Computed once in Rust from the context endpoint (`unix://`/`npipe://` is local); the
+    /// setup dialog never re-derives locality from the context name.
+    pub local: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -671,8 +679,18 @@ pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
     text
 }
 
-/// A Docker context as the server commands compare it: trimmed; blank and Docker's `"default"`
-/// alias are none (the alias names the same local target as no context).
+/// The pinned Docker context name for an operation: an explicit trimmed name or Docker's own
+/// `"default"` context (blank and the `"default"` alias are the same target). Every `docker`
+/// invocation passes it explicitly so the daemon's current context can never switch the target.
+pub(crate) fn pinned_context(context: Option<&str>) -> String {
+    context
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+/// A Docker context as the server commands compare it: blank and `"default"` fold to None.
 pub(crate) fn normalized_context(context: Option<&str>) -> Option<&str> {
     context
         .map(str::trim)
@@ -877,11 +895,7 @@ pub async fn server_credentials_status<R: Runtime>(
 }
 
 fn credential_secret_key(backend: &str) -> Option<(&'static str, &'static str)> {
-    match backend {
-        "claude" => Some((store::CLAUDE_TOKEN_KEY, "oauth-token")),
-        "opencode" => Some((store::OPENCODE_AUTH_KEY, "auth-export")),
-        _ => None,
-    }
+    crate::control::commands::backend_credential(backend)
 }
 
 fn put_credential<R: Runtime>(
@@ -890,7 +904,6 @@ fn put_credential<R: Runtime>(
     backend: &str,
     kind: &str,
     value: &str,
-    secret_key: &str,
 ) -> Result<(), String> {
     let Some((_, expected_kind)) = credential_secret_key(backend) else {
         return Err("unknown backend".into());
@@ -915,8 +928,18 @@ fn put_credential<R: Runtime>(
             value: value.clone(),
         }),
     )?;
-    crate::features::secrets::set_secret(app, "server", secret_key, &value)
-        .map_err(|_| "the login could not be kept in the keychain".to_string())?;
+    // No desktop copy is kept: the login lives on the host (B16; "use what the user already has,
+    // never a copy of it").
+    Ok(())
+}
+
+fn sort_credentials_checked(backend: &str, kind: &str) -> Result<(), AppError> {
+    let Some((_, expected_kind)) = crate::control::commands::backend_credential(backend) else {
+        return Err(AppError::Refused("unknown backend".into()));
+    };
+    if kind != expected_kind {
+        return Err(AppError::Refused("unknown credential".into()));
+    }
     Ok(())
 }
 
@@ -929,10 +952,8 @@ pub async fn server_credentials_put<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        let Some((secret_key, _)) = credential_secret_key(&backend) else {
-            return Err(AppError::Refused("unknown backend".into()));
-        };
-        put_credential(&app, &id, &backend, &kind, &value, secret_key).map_err(AppError::Refused)
+        sort_credentials_checked(&backend, &kind)?;
+        put_credential(&app, &id, &backend, &kind, &value).map_err(AppError::Refused)
     })
     .await
 }
@@ -1017,15 +1038,7 @@ pub async fn server_forward_login<R: Runtime>(
             .map_err(AppError::Refused)?;
         let value = crate::serve::agents::normalize_credential("auth-export", stdout.trim())
             .map_err(AppError::Refused)?;
-        put_credential(
-            &app,
-            &id,
-            "opencode",
-            "auth-export",
-            &value,
-            store::OPENCODE_AUTH_KEY,
-        )
-        .map_err(AppError::Refused)
+        put_credential(&app, &id, "opencode", "auth-export", &value).map_err(AppError::Refused)
     })
     .await
 }
@@ -1061,14 +1074,7 @@ pub async fn server_login_start<R: Runtime>(
         let host_id = id;
         let app_for_token = app.clone();
         let on_token: super::login::TokenHandler = Arc::new(move |token: &str| {
-            put_credential(
-                &app_for_token,
-                &host_id,
-                "claude",
-                "oauth-token",
-                token,
-                store::CLAUDE_TOKEN_KEY,
-            )
+            put_credential(&app_for_token, &host_id, "claude", "oauth-token", token)
         });
         registry
             .start(
@@ -1182,7 +1188,7 @@ pub(crate) fn docker_run_args(
     // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
     // (`close::CLOSE_TOTAL`): give the container at least the host budget to drain.
     let stop_timeout = docker_stop_timeout_secs().to_string();
-    [
+    let mut args: Vec<String> = [
         "run",
         "-d",
         "--name",
@@ -1197,13 +1203,22 @@ pub(crate) fn docker_run_args(
         &published,
         "-v",
         &format!("{data_volume}:/data"),
-        "-v",
-        &format!("{vault_source}:/data/vault"),
-        image,
     ]
     .into_iter()
     .map(str::to_string)
-    .collect()
+    .collect();
+    if vault_source.starts_with('/') {
+        // a bind mount errors on a missing source folder instead of creating it (B5)
+        args.push("--mount".into());
+        args.push(format!(
+            "type=bind,source={vault_source},target=/data/vault"
+        ));
+    } else {
+        args.push("-v".into());
+        args.push(format!("{vault_source}:/data/vault"));
+    }
+    args.push(image.to_string());
+    args
 }
 
 /// A `docker exec` argv naming `--user writer-host:writer-agent` (a bare exec would run as root).
@@ -1337,10 +1352,56 @@ fn build_version() -> &'static str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-/// A Docker context that runs on this machine (`None`/`default`/local). Any other context may be
-/// remote, so the host address cannot default to loopback.
-fn is_local_context(context: Option<&str>) -> bool {
-    normalized_context(context).is_none()
+/// Whether a Docker context endpoint is on this machine: `unix://` and `npipe://` are local;
+/// anything else (ssh/tcp/http) may be remote. A missing endpoint counts as remote, the safe side
+/// for the default host address (`"default"` itself is resolved separately when it is local).
+pub(crate) fn is_local_endpoint(endpoint: Option<&str>) -> bool {
+    matches!(endpoint, Some(e) if e.starts_with("unix://") || e.starts_with("npipe://"))
+}
+
+/// Resolve whether the pinned Docker context `context` is local, from its endpoint (Rust owns the
+/// one rule so the dialog's `local` flag and the start command agree).
+pub(crate) fn context_is_local(context: &str) -> bool {
+    let name = pinned_context(Some(context));
+    if name == "default" {
+        return true;
+    }
+    if name.starts_with("ssh://")
+        || name.starts_with("tcp://")
+        || name.starts_with("http://")
+        || name.starts_with("https://")
+    {
+        return false;
+    }
+    let Ok(program) = docker_program() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(program);
+    crate::host_env::apply(&mut cmd);
+    cmd.args([
+        "context",
+        "inspect",
+        &name,
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let opts = crate::process_run::RunOptions::new(docker_timeout(Duration::from_secs(10)))
+        .max_out(4096);
+    match crate::process_run::run_to_end(
+        &crate::features::scope::Spawner::detached(),
+        cmd,
+        &opts,
+        crate::process_run::Keep::Ends,
+    ) {
+        Ok(out) if out.output.ok() => {
+            let endpoint = out.output.stdout.lines().next().unwrap_or("").trim();
+            is_local_endpoint((!endpoint.is_empty()).then_some(endpoint))
+        }
+        _ => false,
+    }
 }
 
 /// Whether an explicit address already carries a port, following `control::parse_addr`'s rules: a
@@ -1365,7 +1426,7 @@ fn address_has_port(address: &str) -> bool {
 /// `port`) or the local loopback default for a local context; a remote context requires an
 /// explicit address.
 pub fn resolve_host_address(
-    context: Option<&str>,
+    local: bool,
     address: Option<&str>,
     port: u16,
 ) -> Result<String, String> {
@@ -1373,7 +1434,7 @@ pub fn resolve_host_address(
     let resolved = match trimmed {
         Some(a) if address_has_port(a) => a.to_string(),
         Some(a) => format!("{a}:{port}"),
-        None if is_local_context(context) => format!("127.0.0.1:{port}"),
+        None if local => format!("127.0.0.1:{port}"),
         None => return Err("the host address is required for a remote Docker context".into()),
     };
     control::parse_addr(&resolved)?;
@@ -1388,9 +1449,9 @@ fn docker_run(
     let program = docker_program()?;
     let mut cmd = std::process::Command::new(&program);
     crate::host_env::apply(&mut cmd);
-    if let Some(ctx) = normalized_context(context) {
-        cmd.arg("--context").arg(ctx);
-    }
+    // always pin the context, including Docker's "default": the ambient DOCKER_CONTEXT or a
+    // switched current context must never retarget Stop/Remove/Delete volumes (B3)
+    cmd.arg("--context").arg(pinned_context(context));
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1461,10 +1522,17 @@ pub async fn server_docker_info() -> Result<DockerInfo, AppError> {
                                 || v.as_str() == Some("true")
                                 || v.as_str() == Some("*")
                         });
+                    let endpoint = get(&["DockerEndpoint", "Endpoints", "endpoint"]);
+                    let local = if name == "default" && endpoint.is_none() {
+                        true
+                    } else {
+                        is_local_endpoint(endpoint.as_deref())
+                    };
                     contexts.push(DockerContext {
                         name,
                         current,
-                        endpoint: get(&["DockerEndpoint", "Endpoints", "endpoint"]),
+                        endpoint,
+                        local,
                     });
                 }
             }
@@ -1475,6 +1543,25 @@ pub async fn server_docker_info() -> Result<DockerInfo, AppError> {
         })
     })
     .await
+}
+
+/// Paths refused as a vault folder (B5): `/`, system roots and their immediate system dirs, and
+/// the home roots themselves (a home folder made group-writable would expose `.ssh` etc.).
+pub(crate) fn protected_vault_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let exact: &[&str] = &[
+        "/", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/usr", "/etc", "/boot", "/dev",
+        "/proc", "/sys", "/run", "/var", "/opt", "/private", "/System", "/Library",
+        "/Applications", "/Users", "/home", "/root",
+    ];
+    if exact.iter().any(|e| p == std::path::Path::new(e)) {
+        return true;
+    }
+    // a home folder itself (/home/<name> or /Users/<name>): files directly in it would be
+    // re-owned; folders below it are allowed
+    let depth = p.components().count();
+    let under_home = p.starts_with("/home") || p.starts_with("/Users");
+    under_home && depth <= 3
 }
 
 /// The vault mount source and the named volume to remember (bind-mounted vault paths have no
@@ -1488,8 +1575,17 @@ pub(crate) fn vault_target(
         .filter(|s| !s.is_empty());
     match path {
         Some(path) => {
-            if !path.starts_with('/') || path.len() > 1024 || path.chars().any(char::is_control) {
+            if !path.starts_with('/')
+                || path.len() > 1024
+                || path.chars().any(|c| c.is_control() || c == ',')
+            {
                 return Err("the vault path is invalid".into());
+            }
+            if protected_vault_path(&path) {
+                return Err(
+                    "the vault path must be a dedicated folder, not /, a system root or a home folder"
+                        .into(),
+                );
             }
             Ok((path, None))
         }
@@ -1580,7 +1676,9 @@ pub async fn server_start_and_pair<R: Runtime>(
         // before `docker run` (probe, image inspect/pull) never shows stale logs.
         let _ = store::set_failed_logs(&data, None);
         let name = text_field(&input.name, 128, "host name").map_err(AppError::Refused)?;
-        let context = normalized_context(input.context.as_deref()).map(str::to_string);
+        // pin the real context name, including Docker's "default": every operation on this host
+        // passes it explicitly (B3)
+        let context = Some(pinned_context(input.context.as_deref()));
         if let Some(ctx) = context.as_deref() {
             validate_context(ctx).map_err(AppError::Refused)?;
         }
@@ -1606,7 +1704,11 @@ pub async fn server_start_and_pair<R: Runtime>(
         if bind.parse::<std::net::IpAddr>().is_err() {
             return Err(AppError::Refused("the bind address is invalid".into()));
         }
-        let address = resolve_host_address(context.as_deref(), input.address.as_deref(), port)
+        let local = context
+            .as_deref()
+            .map(context_is_local)
+            .unwrap_or(true);
+        let address = resolve_host_address(local, input.address.as_deref(), port)
             .map_err(AppError::Refused)?;
         let image = input
             .image

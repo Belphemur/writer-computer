@@ -121,11 +121,7 @@ describe("server feature", () => {
       default: true,
       scope: "global",
     });
-    expect(manifest.contributes.secrets.map((s) => s.key)).toEqual([
-      "features.server.host-tokens",
-      "features.server.claude-token",
-      "features.server.opencode-auth",
-    ]);
+    expect(manifest.contributes.secrets.map((s) => s.key)).toEqual(["features.server.host-tokens"]);
     expect(server.contributes.settingsSection?.id).toBe("server");
     expect(server.contributes.settingsSection?.label).toBe("Server");
   });
@@ -209,7 +205,9 @@ describe("server feature", () => {
   it("runs Start and pair -> Agents install -> Logins forward -> Done", async () => {
     ipc.dockerInfo.mockResolvedValue({
       found: true,
-      contexts: [{ name: "default", current: true }],
+      contexts: [
+        { name: "default", current: true, endpoint: "unix:///var/run/docker.sock", local: true },
+      ],
     });
     ipc.startAndPair.mockResolvedValue({
       id: "h1",
@@ -616,8 +614,8 @@ describe("server feature", () => {
     ipc.dockerInfo.mockResolvedValue({
       found: true,
       contexts: [
-        { name: "default", current: true },
-        { name: "ssh://builder", current: false },
+        { name: "default", current: true, endpoint: "unix:///var/run/docker.sock", local: true },
+        { name: "ssh://builder", current: false, endpoint: "ssh://host", local: false },
       ],
     });
     ipc.startAndPair.mockResolvedValue({
@@ -684,8 +682,8 @@ describe("server feature", () => {
     ipc.dockerInfo.mockResolvedValue({
       found: true,
       contexts: [
-        { name: "default", current: true },
-        { name: "ssh://builder", current: false },
+        { name: "default", current: true, endpoint: "unix:///var/run/docker.sock", local: true },
+        { name: "ssh://builder", current: false, endpoint: "ssh://host", local: false },
       ],
     });
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
@@ -706,8 +704,8 @@ describe("server feature", () => {
     ipc.dockerInfo.mockResolvedValue({
       found: true,
       contexts: [
-        { name: "default", current: true },
-        { name: "ssh://builder", current: false },
+        { name: "default", current: true, endpoint: "unix:///var/run/docker.sock", local: true },
+        { name: "ssh://builder", current: false, endpoint: "ssh://host", local: false },
       ],
     });
     const pickContext = async (value: string) => {

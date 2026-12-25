@@ -152,6 +152,36 @@ pub struct HealthReporter {
     tick: Duration,
 }
 
+/// A cloneable handle to the running health record (the serve bootstrap reports the vault
+/// open only after its background bootstrap succeeds).
+#[derive(Clone)]
+pub struct HealthHandle {
+    data_dir: PathBuf,
+    record: Arc<Mutex<HealthRecord>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl HealthHandle {
+    /// Mark the vault open (written now, and the ticker keeps `lastTickMs` fresh) or closed. A
+    /// late report after [`HealthReporter::close`] never reopens the record.
+    pub fn set_vault_open(&self, open: bool) {
+        if open && self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let snapshot = {
+            let mut r = self.record.lock();
+            r.vault_open = open;
+            if open {
+                r.last_tick_ms = now_ms();
+            }
+            r.clone()
+        };
+        if let Err(e) = write_record(&self.data_dir, &snapshot) {
+            log::warn!(target: "serve", "health record could not be written: {e}");
+        }
+    }
+}
+
 impl HealthReporter {
     pub fn new(data_dir: PathBuf, vault: String, addr: String) -> Self {
         Self::with_tick(data_dir, vault, addr, TICK)
@@ -175,16 +205,29 @@ impl HealthReporter {
         }
     }
 
-    /// The vault is open: write the record now and tick every `tick` while it stays open.
-    pub fn open(&mut self) {
-        let snapshot = {
-            let mut r = self.record.lock();
-            r.vault_open = true;
-            r.last_tick_ms = now_ms();
-            r.clone()
-        };
+    /// A handle for another thread to report the vault's state.
+    pub fn handle(&self) -> HealthHandle {
+        HealthHandle {
+            data_dir: self.data_dir.clone(),
+            record: Arc::clone(&self.record),
+            stopped: Arc::clone(&self.stop),
+        }
+    }
+
+    /// Start the ticker with the record closed: the caller marks it open once the workspace
+    /// bootstrap succeeds, so `vaultOpen` is never "the open was started" (B14). The ticker
+    /// also checks the vault root still exists each tick.
+    pub fn start(&mut self) {
+        let snapshot = self.record.lock().clone();
         if let Err(e) = write_record(&self.data_dir, &snapshot) {
             log::warn!(target: "serve", "health record could not be written: {e}");
+        }
+        self.spawn_ticker();
+    }
+
+    fn spawn_ticker(&mut self) {
+        if self.thread.is_some() {
+            return;
         }
         let record = Arc::clone(&self.record);
         let stop = Arc::clone(&self.stop);
@@ -197,14 +240,22 @@ impl HealthReporter {
                 let mut next = std::time::Instant::now() + tick;
                 while !stop.load(Ordering::SeqCst) {
                     if std::time::Instant::now() >= next {
+                        let mut write = false;
                         let snapshot = {
                             let mut r = record.lock();
                             if r.vault_open {
-                                r.last_tick_ms = now_ms();
+                                if Path::new(&r.vault).is_dir() {
+                                    r.last_tick_ms = now_ms();
+                                    write = true;
+                                } else {
+                                    // the vault folder disappeared: report it closed
+                                    r.vault_open = false;
+                                    write = true;
+                                }
                             }
                             r.clone()
                         };
-                        if snapshot.vault_open {
+                        if write {
                             if let Err(e) = write_record(&data_dir, &snapshot) {
                                 log::warn!(
                                     target: "serve",
@@ -221,6 +272,20 @@ impl HealthReporter {
             Ok(handle) => self.thread = Some(handle),
             Err(e) => log::warn!(target: "serve", "health ticker did not start: {e}"),
         }
+    }
+
+    /// The vault is open: write the record now and tick every `tick` while it stays open.
+    pub fn open(&mut self) {
+        let snapshot = {
+            let mut r = self.record.lock();
+            r.vault_open = true;
+            r.last_tick_ms = now_ms();
+            r.clone()
+        };
+        if let Err(e) = write_record(&self.data_dir, &snapshot) {
+            log::warn!(target: "serve", "health record could not be written: {e}");
+        }
+        self.spawn_ticker();
     }
 
     /// The vault closed: stop the ticker, write `vaultOpen: false` without advancing
@@ -444,4 +509,48 @@ mod tests {
         drop(wildcard);
         let _ = addr;
     }
+    #[test]
+    fn start_reports_closed_until_the_bootstrap_opens_and_closes_when_the_root_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let mut reporter = HealthReporter::with_tick(
+            dir.path().to_path_buf(),
+            vault.to_string_lossy().into_owned(),
+            "127.0.0.1:8443".into(),
+            Duration::from_millis(30),
+        );
+        reporter.start();
+        let handle = reporter.handle();
+        let path = health_path(dir.path());
+        let record: HealthRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!record.vault_open, "start is closed until bootstrap succeeds");
+        handle.set_vault_open(true);
+        let record: HealthRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(record.vault_open);
+        std::fs::remove_dir_all(&vault).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let record: HealthRecord =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if !record.vault_open {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the ticker notices the vanished vault root"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // a late report after close never reopens it
+        let late = reporter.handle();
+        reporter.close();
+        late.set_vault_open(true);
+        let record: HealthRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!record.vault_open);
+    }
+
 }

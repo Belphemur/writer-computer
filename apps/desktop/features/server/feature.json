@@ -43,16 +43,6 @@
         "key": "features.server.host-tokens",
         "label": "Server host tokens",
         "description": "Per-host device tokens and pinned certificate fingerprints for the paired servers."
-      },
-      {
-        "key": "features.server.claude-token",
-        "label": "Claude Code token",
-        "description": "Writer's forwarded copy of the Claude Code login sent to your server."
-      },
-      {
-        "key": "features.server.opencode-auth",
-        "label": "OpenCode login",
-        "description": "Writer's forwarded copy of the OpenCode auth export sent to your server."
       }
     ]
   }
