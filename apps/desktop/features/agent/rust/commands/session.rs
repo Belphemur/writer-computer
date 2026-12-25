@@ -261,7 +261,8 @@ pub async fn agent_start<R: Runtime>(
             .app_data_dir()
             .ok()
             .and_then(|dir| crate::device::desktop_id(&dir));
-        super::chats::check_note_owner(&root, &request.chat_id, device.as_deref())?;
+        let note_exists =
+            super::chats::note_owner_gate(&root, &request.chat_id, device.as_deref())?;
         let (user_skills, denied_skills) =
             user_skills(&app, &root, project.as_deref(), backend_id.as_deref());
         // a project's sources resolve through the window's index, as the preview does
@@ -293,6 +294,7 @@ pub async fn agent_start<R: Runtime>(
                 sink,
                 origin: crate::agent::session::SessionOrigin::Desktop,
                 credentials: Arc::new(crate::agent::ports::NoCredentials),
+                note_exists: Some(note_exists),
             },
         );
         let started = sessions.start(params).map_err(AppError::from);

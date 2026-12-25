@@ -286,7 +286,7 @@ impl HostAgent {
                 .map(|(id, _)| id.clone())
                 .collect();
             for chat_id in chats {
-                writer.close(&chat_id);
+                let _ = writer.close(&chat_id);
             }
         }
     }
@@ -382,6 +382,7 @@ impl HostAgent {
                 credentials: Arc::new(HostCredentialsPort {
                     host: Arc::clone(&self.host),
                 }),
+                note_exists: None,
             },
         );
         // the start request already carries `open.model`; a second set_model would clear the
@@ -457,7 +458,7 @@ impl AgentPort for HostAgent {
             let _ = sessions.close(&label, chat_id);
         }
         if let Some(writer) = self.existing_writer() {
-            writer.close(chat_id);
+            let _ = writer.close(chat_id);
         }
         self.opens.lock().remove(chat_id);
         self.sinks.lock().remove(chat_id);

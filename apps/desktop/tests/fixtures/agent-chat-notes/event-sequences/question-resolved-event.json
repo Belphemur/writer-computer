@@ -1,0 +1,85 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "List the notes.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [
+    {
+      "ts": 1794906725223,
+      "event": {
+        "type": "question-request",
+        "requestId": "q1",
+        "toolCallId": null,
+        "questions": [
+          {
+            "question": "Which?",
+            "header": "Choice",
+            "multiSelect": false,
+            "options": [
+              {
+                "label": "A",
+                "description": "first"
+              },
+              {
+                "label": "B",
+                "description": "second"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ts": 1794906725323,
+      "event": {
+        "type": "question-resolved",
+        "requestId": "q1",
+        "toolCallId": null,
+        "resolution": "answered",
+        "answers": [
+          {
+            "question": "Which?",
+            "answers": [
+              "A"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "ts": 1794906726123,
+      "event": {
+        "type": "turn-finished",
+        "reason": "completed",
+        "durationMs": 1200,
+        "apiDurationMs": 900,
+        "numTurns": 1,
+        "isError": false,
+        "result": null,
+        "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "errors": []
+      }
+    }
+  ],
+  "steps": [],
+  "now": 1794906728123,
+  "owner": null
+}

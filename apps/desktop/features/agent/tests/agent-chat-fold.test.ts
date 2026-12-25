@@ -47,6 +47,7 @@ type SentLine = {
 
 type Step =
   | { kind: "sessionStarted"; info: ChatSessionInfo }
+  | { kind: "event"; ts: number; event: AgentEvent }
   | { kind: "markDelivered"; messageId: string }
   | { kind: "unrecordSend"; messageId: string }
   | { kind: "steer"; messageId: string; text: string; context: ContextRef[]; ts: number }
@@ -126,6 +127,9 @@ export function runSequence(input: SequenceInput): string {
       }
       case "dropLastExchange":
         note = dropLastExchange(note);
+        break;
+      case "event":
+        note = recordEvents(note, [step.event], step.ts, lineLookup).note;
         break;
     }
   }

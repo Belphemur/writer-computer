@@ -173,7 +173,7 @@ fn a_burst_of_streaming_deltas_saves_nothing() {
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Hello."));
-    writer.flush(ID);
+    let _ = writer.flush(ID);
     let baseline = rec.paths.lock().unwrap().len();
     assert_eq!(baseline, 1);
     chat_fold::reset_note_state_clones();
@@ -189,7 +189,7 @@ fn a_burst_of_streaming_deltas_saves_nothing() {
             None,
         );
     }
-    writer.flush(ID);
+    let _ = writer.flush(ID);
     assert_eq!(
         chat_fold::note_state_clones(),
         0,
@@ -461,7 +461,7 @@ fn close_flushes_and_drops_the_slot() {
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Hello."));
-    writer.close(ID);
+    let _ = writer.close(ID);
     assert!(writer.note(ID).is_none(), "the slot is removed");
     let (_, md) = chat_store::load(&root, ID).unwrap();
     assert!(md.contains("Hello."), "the pending write flushed first");
@@ -503,7 +503,7 @@ fn flush_and_shutdown_return_when_the_worker_failed_to_start() {
     );
     writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
     writer.send(ID, &msg("m-u1", "Never written."));
-    writer.flush(ID);
+    let _ = writer.flush(ID);
     writer.flush_all();
     writer.shutdown();
 }
@@ -614,7 +614,7 @@ fn close_refuses_new_sends_while_closing_and_flushes_every_accepted_one() {
         "the first save to enter the own-write mark",
     );
     let w2 = Arc::clone(&writer);
-    let closer = std::thread::spawn(move || w2.close(ID));
+    let closer = std::thread::spawn(move || { let _ = w2.close(ID); });
     let mut accepted = Vec::new();
     let refused = probe_until_refused(&writer, &mut accepted);
     release_blocking_write(&blocking);
@@ -645,7 +645,7 @@ fn after_shutdown_updates_are_refused_and_close_flush_are_harmless_no_ops() {
     );
     assert!(writer.open(ID, "main", chat_facts(true), fresh_state(), None, None));
     assert!(writer.send(ID, &msg("m-u1", "Saved.")));
-    writer.flush(ID);
+    let _ = writer.flush(ID);
     let writes_before = rec.paths.lock().unwrap().len();
     assert_eq!(writes_before, 1);
     let before = writer.note(ID).unwrap();
@@ -659,8 +659,8 @@ fn after_shutdown_updates_are_refused_and_close_flush_are_harmless_no_ops() {
     assert!(!writer.event(ID, &turn_finished(), T0 + 200, None));
     assert!(!writer.open(ID, "main", chat_facts(true), fresh_state(), None, None));
     // close/flush after shutdown are harmless no-ops
-    writer.close(ID);
-    writer.flush(ID);
+    let _ = writer.close(ID);
+    let _ = writer.flush(ID);
     writer.flush_all();
     assert_eq!(
         rec.paths.lock().unwrap().len(),
@@ -762,7 +762,7 @@ fn a_resolved_message_received_schedules_one_debounced_write() {
         2,
         "both accepted messages are in the in-memory note"
     );
-    writer.flush(ID);
+    let _ = writer.flush(ID);
     let paths = rec.paths.lock().unwrap().clone();
     assert_eq!(paths.len(), 1, "one coalesced debounced write: {paths:?}");
     let (_, md) = chat_store::load(&root, ID).unwrap();
@@ -801,10 +801,83 @@ fn an_unresolved_receipt_or_undelivered_steer_writes_nothing() {
         T0 + 150,
         None,
     ));
-    writer.flush(ID);
+    let _ = writer.flush(ID);
     assert!(
         rec.paths.lock().unwrap().is_empty(),
         "no note change schedules no write"
     );
     assert!(chat_store::find(&root, ID).unwrap().is_none());
+}
+
+#[test]
+fn a_failed_write_is_retried_after_the_obstacle_clears_and_reports_its_error() {
+    let (_d, root) = vault();
+    let (_rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    // make the chats folder a file so the first write fails
+    let folder = root.join("Projects/Demo/.chats");
+    std::fs::write(&folder, "blocked").unwrap();
+    writer.send(ID, &msg("m-u1", "Hello after retry."));
+    let first = writer.flush(ID);
+    assert!(first.is_some(), "the blocked write reports its error");
+    assert!(writer.last_error(ID).is_some(), "the error is kept");
+    std::fs::remove_file(&folder).unwrap();
+    // the failed write stays dirty and retries after the obstacle clears
+    let second = writer.flush(ID);
+    assert!(second.is_none(), "{second:?}");
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Hello after retry."), "{md}");
+}
+
+struct PanicOnceWrites {
+    calls: AtomicUsize,
+    window: String,
+}
+
+impl Writes for PanicOnceWrites {
+    fn wrote(&self, _path: &Path) {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("writes panic on the first write");
+        }
+    }
+    fn window(&self) -> &str {
+        &self.window
+    }
+}
+
+#[test]
+fn a_panicking_write_becomes_a_failed_write_and_the_worker_recovers() {
+    let (_d, root) = vault();
+    let recorder = Arc::new(PanicOnceWrites {
+        calls: AtomicUsize::new(0),
+        window: "main".into(),
+    });
+    let rec = Arc::clone(&recorder);
+    let writes: WritesFor = Arc::new(move |_label| {
+        let b: Arc<dyn Writes + Send + Sync> = rec.clone();
+        b
+    });
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    writer.send(ID, &msg("m-u1", "After the panic."));
+    let first = writer.flush(ID);
+    assert!(first.is_some(), "a panicking write is reported as failed");
+    let second = writer.flush(ID);
+    assert!(second.is_none(), "{second:?}");
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("After the panic."), "{md}");
+    let _ = writer.close(ID);
 }

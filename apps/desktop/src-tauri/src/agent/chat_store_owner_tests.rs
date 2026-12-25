@@ -2671,3 +2671,23 @@ fn handoff_refuses_a_malformed_expected_owner_without_writing() {
     assert_eq!(c.from, "dev-a");
     assert_eq!(c.to, "dev-b");
 }
+
+#[test]
+fn viewing_an_unowned_note_writes_nothing_and_claiming_keeps_updated_at() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let before = load(&root, ID).unwrap().1;
+    let meta_before = meta_from_text(&before).unwrap().unwrap();
+    // a read never writes and never advances updated_at
+    let _ = load(&root, ID).unwrap();
+    assert_eq!(load(&root, ID).unwrap().1, before);
+    // the claim on the first save is a mechanical write: owner keys only, updated_at unchanged
+    let st = claim_if_unowned(&root, ID, "dev-a", 1234567890, &Quiet).unwrap();
+    assert_eq!(st.owner.as_deref(), Some("dev-a"));
+    let after = load(&root, ID).unwrap().1;
+    let meta_after = meta_from_text(&after).unwrap().unwrap();
+    assert_eq!(
+        meta_after.updated_at, meta_before.updated_at,
+        "a claim never advances updated_at"
+    );
+}

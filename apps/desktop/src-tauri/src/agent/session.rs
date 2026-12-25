@@ -474,6 +474,9 @@ pub struct StartParams {
     pub sink: Sink,
     /// The desktop or a host chat (gateway/control): the shell gate's policy carrier.
     pub origin: SessionOrigin,
+    /// The start gate's answer whether the chat note exists (`Some(false)`: a new chat, so the
+    /// runner skips the fresh-start replay_seed walk; `None`: unknown).
+    pub note_exists: Option<bool>,
 }
 
 /// Is `name` a safe model name (the one predicate `set_model` and the spawn flags apply: no
@@ -1035,6 +1038,7 @@ impl AgentSessions {
                 project_path: None,
                 session_id: session_id.into(),
                 resume: false,
+                note_missing: false,
                 shared: Arc::downgrade(&self.shared),
                 sink,
                 backend,
@@ -1070,7 +1074,15 @@ impl AgentSessions {
     /// Create (or find) the chat's session and make sure its process runs. Blocking: login
     /// shell, version probe. Spawn-class failures are `error` events of the
     /// chat; only bad input is `Err`.
-    pub fn start(&self, p: StartParams) -> Result<StartedIds, Rejected> {
+    pub fn start(&self, mut p: StartParams) -> Result<StartedIds, Rejected> {
+        // C5: a pending handoff comment matching this device/epoch ignores the resume id the
+        // pane sent (its local session is the old owner's), giving the new owner a fresh
+        // NoSession start whose seed is the handoff summary.
+        if p.request.resume_session_id.is_some()
+            && self.shared.ports.chats().handoff_pending(&p.root, &p.request.chat_id)
+        {
+            p.request.resume_session_id = None;
+        }
         let req = &p.request;
         if !is_uuid(&req.chat_id) {
             return Err(Rejected("chat id must be a uuid".into()));
@@ -1191,6 +1203,7 @@ impl AgentSessions {
                     .clone()
                     .unwrap_or_else(|| req.chat_id.clone()),
                 resume: req.resume_session_id.is_some(),
+                note_missing: p.note_exists == Some(false),
                 shared: Arc::downgrade(&self.shared),
                 sink: Arc::clone(&p.sink),
                 backend: Arc::clone(backend),
@@ -1904,6 +1917,7 @@ mod tests {
             sources: None,
             sink: Arc::new(|_| {}),
             origin: SessionOrigin::Desktop,
+                    note_exists: None,
         };
         let claude = crate::agent::backend::claude();
         let (claude_config, _) = sessions

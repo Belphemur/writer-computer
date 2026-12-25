@@ -1891,6 +1891,19 @@ fn write_js_int(out: &mut String, n: i128) {
     }
 }
 
+/// A JavaScript canonical array-index key (ECMAScript `CanonicalNumericIndexString` for an
+/// array index): `0` or a decimal without a leading zero, at most `2^32 - 2`.
+fn js_array_index(key: &str) -> Option<u32> {
+    if key.is_empty() || key.len() > 10 || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    let value: u64 = key.parse().ok()?;
+    (value < u64::from(u32::MAX)).then_some(value as u32)
+}
+
 /// One raw-JSON value: compact, JS number spelling, and non-finite numbers as `null`. With
 /// `sort_keys`, object keys are sorted by Unicode code point (serde_json's map order): the twin
 /// of TS `canonicalJsonStringify`. Without it, object keys keep their insertion order: the twin
@@ -1924,10 +1937,26 @@ fn write_js_json_impl(v: &Value, out: &mut String, sort_keys: bool) {
         }
         Value::Object(map) => {
             out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            if sort_keys {
-                keys.sort();
+            // JavaScript's own object key order: canonical array-index keys ("0", "1", "10" …)
+            // first in ascending numeric order, then the remaining keys (sorted by code point
+            // with `sort_keys`, insertion order without).
+            let mut indexed: Vec<(u32, &String)> = Vec::new();
+            let mut others: Vec<&String> = Vec::new();
+            for key in map.keys() {
+                match js_array_index(key) {
+                    Some(index) => indexed.push((index, key)),
+                    None => others.push(key),
+                }
             }
+            indexed.sort_by_key(|(index, _)| *index);
+            if sort_keys {
+                others.sort();
+            }
+            let keys: Vec<&String> = indexed
+                .into_iter()
+                .map(|(_, key)| key)
+                .chain(others)
+                .collect();
             for (i, key) in keys.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');

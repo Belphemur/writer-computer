@@ -830,6 +830,28 @@ const persistence = {
         }),
       onSaved: (chatId, summary) => {
         const wasRefused = useAgentStore.getState().chats[chatId]?.ownershipRefused === true;
+        // a first save claims a new/legacy note for this device: adopt the claimed owner keys
+        // into the note so the next save sends the matching expectation (also into a tab closed
+        // while the first save was in flight: C6)
+        const adoptClaimed = (note: NoteState | undefined): NoteState | undefined =>
+          note &&
+          summary.owner != null &&
+          summary.ownerEpoch != null &&
+          (note.meta.owner !== summary.owner || note.meta.ownerEpoch !== summary.ownerEpoch)
+            ? {
+                ...note,
+                meta: {
+                  ...note.meta,
+                  owner: summary.owner,
+                  ownerEpoch: summary.ownerEpoch,
+                },
+              }
+            : note;
+        const closedEntry = closed.get(chatId);
+        if (closedEntry) {
+          const closedNote = adoptClaimed(closedEntry.note);
+          if (closedNote && closedNote !== closedEntry.note) closedEntry.note = closedNote;
+        }
         useAgentStore.setState((s) => {
           const chat = s.chats[chatId];
           const note = s.notes[chatId];
@@ -842,27 +864,13 @@ const persistence = {
                   ...(chat.noteMissing ? { noteMissing: false } : {}),
                 }
               : null;
-          // a first save claims a new/legacy note for this device: adopt the claimed owner keys
-          // into the note so the next save sends the matching expectation
-          const claimed =
-            note &&
-            summary.owner != null &&
-            summary.ownerEpoch != null &&
-            (note.meta.owner !== summary.owner || note.meta.ownerEpoch !== summary.ownerEpoch)
-              ? {
-                  ...note,
-                  meta: {
-                    ...note.meta,
-                    owner: summary.owner,
-                    ownerEpoch: summary.ownerEpoch,
-                  },
-                }
-              : null;
-          if (!clearError && !claimed) return s;
+          const claimed = adoptClaimed(note);
+          const changedClaim = claimed !== note;
+          if (!clearError && !changedClaim) return s;
           return {
             ...s,
             ...(clearError ? { chats: { ...s.chats, [chatId]: clearError } } : {}),
-            ...(claimed ? { notes: { ...s.notes, [chatId]: claimed } } : {}),
+            ...(changedClaim ? { notes: { ...s.notes, [chatId]: claimed! } } : {}),
           };
         });
         // the refusal marker cleared by a successful save reopens the saver for this chat

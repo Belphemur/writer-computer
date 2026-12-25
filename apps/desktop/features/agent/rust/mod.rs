@@ -687,6 +687,7 @@ mod tests {
             sources: None,
             sink,
             origin: crate::agent::session::SessionOrigin::Desktop,
+            note_exists: None,
         };
         sessions.start(params).unwrap();
     }

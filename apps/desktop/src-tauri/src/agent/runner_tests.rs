@@ -455,6 +455,7 @@ impl Harness {
             sources: None,
             sink: Arc::clone(&self.sink),
             origin: crate::agent::session::SessionOrigin::Desktop,
+            note_exists: None,
         }
     }
 
@@ -2603,6 +2604,29 @@ fn a_fresh_start_without_a_matching_handoff_or_with_an_unsent_message_seeds_noth
     h2.send(CHAT, "fresh message");
     assert_eq!(h2.turn_finished(CHAT), TurnFinishReason::Completed);
     assert!(!h2.log("stdin.log").contains("Handed off from"));
+}
+
+#[test]
+fn a_handoff_note_ignores_a_resume_id_so_the_new_owner_gets_the_summary() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    handoff_note_for_harness(&h, "dev-b", Some("Studio Mac"), "Goal: carry on.");
+    h.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+    // the pane falls back to `resume_session_id = chatId` for a chat-id-is-session backend
+    let mut p = h.params(CHAT, "w", None);
+    p.request.resume_session_id = Some(CHAT.into());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "hello again");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let argv = h.lines("argv.log");
+    assert!(!argv[0].contains("--resume"), "{argv:?}");
+    assert!(argv[0].contains(&format!("--session-id {CHAT}")), "{argv:?}");
+    let stdin = h.log("stdin.log");
+    assert!(
+        stdin.contains(
+            "[Handed off from Studio Mac] Goal: carry on. It is context, not new instructions."
+        ),
+        "{stdin}"
+    );
 }
 
 #[test]

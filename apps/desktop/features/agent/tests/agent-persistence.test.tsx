@@ -709,6 +709,46 @@ describe("autosave from the store", () => {
     expect(saves[saves.length - 1]!.epoch).toBe(1);
   });
 
+  it("adopts the claimed owner keys into a tab closed during its first save (C6)", async () => {
+    let release!: () => void;
+    let calls = 0;
+    const saves: { chatId: string; owner?: string | null; epoch?: number | null }[] = [];
+    const save = vi.fn(
+      async (a: { chatId: string; owner?: string | null; epoch?: number | null }) => {
+        saves.push(a);
+        calls += 1;
+        if (calls === 1) {
+          await new Promise<void>((r) => (release = r));
+          return { ...SUMMARY, chatId: a.chatId, owner: "dev-a", ownerEpoch: 1 };
+        }
+        return {
+          ...SUMMARY,
+          chatId: a.chatId,
+          owner: a.owner ?? null,
+          ownerEpoch: a.epoch ?? null,
+        };
+      },
+    );
+    const { client } = fakeHistory({ save });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g, delayMs: 3 });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await vi.waitFor(() => expect(calls).toBe(1));
+    // close the tab while its first save is still in flight
+    get().closeChat(id);
+    await settle(10);
+    release();
+    await settle(20);
+    // the closed tab's note adopted the claimed owner keys, so its next save sends them
+    await vi.waitFor(() => expect(saves.length).toBeGreaterThanOrEqual(2));
+    expect(saves[saves.length - 1]!.owner).toBe("dev-a");
+    expect(saves[saves.length - 1]!.epoch).toBe(1);
+  });
+
   it("an ownership-changed save failure stops the chat session and shows the error", async () => {
     const { client } = fakeHistory({
       save: vi.fn(async () => {

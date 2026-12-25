@@ -1084,4 +1084,14 @@ describe("malformed note fields follow the shared strict rules", () => {
       summary: "Goal",
     });
   });
+
+  it("serializes numeric tool input keys in JavaScript object order (C10)", () => {
+    const md = readFileSync(join(FIXTURES, "event-sequences/json-number-key-order.md"), "utf8");
+    const parsed = parseChatNote(md);
+    const again = serializeChatNote(parsed);
+    expect(again).toContain(
+      '"input":{"1":"one","2":"two","10":"ten","a":"ay","nested":{"1":0,"2":[1]}}',
+    );
+    expect(again).toBe(md);
+  });
 });

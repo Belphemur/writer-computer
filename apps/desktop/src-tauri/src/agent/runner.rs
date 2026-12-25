@@ -110,6 +110,8 @@ pub(crate) struct SessionInit {
     pub session_id: String,
     /// The first spawn resumes `session_id` instead of creating it.
     pub resume: bool,
+    /// The note does not exist yet (a new chat): no fresh-start seed can exist, skip the walk.
+    pub note_missing: bool,
     pub shared: Weak<Shared>,
     pub sink: Sink,
     /// The agent this chat runs on.
@@ -633,6 +635,10 @@ struct Inner {
     /// established (`SessionStarted`); a start that ends before init leaves it false so the next
     /// `NoSession` start asks again.
     fresh_seed_done: bool,
+    /// The note did not exist when the chat started (new chat): the first `session_started`
+    /// chat-port write is skipped (no note to update; the pane/host writer saves the session
+    /// id from the event), avoiding another vault walk (C8).
+    note_missing: bool,
     /// Why the shell is the route of Writer's tools in this chat: Claude's `init` said Writer's
     /// MCP server is not connected (`tool_route`, ADR 2026-12-02). `None` while MCP is the route,
     /// and the one answer to "may a `writer <tool>` command be served from the shell" (the app
@@ -986,7 +992,8 @@ impl Session {
                 unechoed: Vec::new(),
                 echo_hold: false,
                 seed: None,
-                fresh_seed_done: false,
+                fresh_seed_done: init.note_missing,
+                note_missing: init.note_missing,
                 shell_route: None,
                 route_note: None,
                 route_told: false,
@@ -1913,9 +1920,17 @@ impl Session {
             self.push_session_changes();
         }
         if let Some(info) = started {
-            self.ports
-                .chats()
-                .session_started(&self.root, &self.label, &info);
+            let skip = {
+                let mut g = self.inner.lock();
+                let skip = g.note_missing;
+                g.note_missing = false;
+                skip
+            };
+            if !skip {
+                self.ports
+                    .chats()
+                    .session_started(&self.root, &self.label, &info);
+            }
         }
         if resume {
             self.resume_with_notes();

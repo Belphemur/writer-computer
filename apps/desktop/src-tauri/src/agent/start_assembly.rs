@@ -26,6 +26,8 @@ pub struct StartInput {
     pub origin: crate::agent::session::SessionOrigin,
     /// Injected credential variables from the host's `CredentialsPort` (empty on desktop).
     pub credentials: Arc<dyn CredentialsPort>,
+    /// The gate's note-exists answer (skips the seed walk for a new chat; C8).
+    pub note_exists: Option<bool>,
 }
 
 /// Install the chat port and assemble the launch parameters.
@@ -48,6 +50,7 @@ pub fn assemble_start(
         sources: input.sources,
         sink: input.sink,
         origin: input.origin,
+        note_exists: input.note_exists,
     }
 }
 
@@ -138,6 +141,7 @@ mod tests {
                 sink: Arc::new(|_| {}),
                 origin: crate::agent::session::SessionOrigin::Desktop,
                 credentials: Arc::new(crate::agent::ports::NoCredentials),
+                note_exists: None,
             },
         );
         assert_eq!(params.label, "main");
@@ -201,6 +205,7 @@ mod tests {
                 sink: Arc::new(|_| {}),
                 origin: crate::agent::session::SessionOrigin::Desktop,
                 credentials: Arc::new(crate::agent::ports::NoCredentials),
+                note_exists: None,
             },
         );
         assert_eq!(

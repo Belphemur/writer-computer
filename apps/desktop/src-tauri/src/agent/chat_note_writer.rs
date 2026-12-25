@@ -41,6 +41,8 @@ struct Slot {
     writing: bool,
     due: Option<Instant>,
     last_error: Option<ChatStoreError>,
+    /// Consecutive failed writes (bounded retry back-off); reset on success.
+    failures: u32,
 }
 
 struct Inner {
@@ -163,7 +165,7 @@ impl ChatNoteWriter {
         drop(g);
         if exists {
             // a pending write of the slot being replaced lands first: dropping it would lose it
-            self.flush(chat_id);
+            let _ = self.flush(chat_id);
         }
         let mut g = self.shared.lock();
         if g.stop || g.worker_done {
@@ -184,6 +186,7 @@ impl ChatNoteWriter {
                 writing: false,
                 due: None,
                 last_error: None,
+                failures: 0,
             },
         );
         self.shared.cv.notify_all();
@@ -192,19 +195,20 @@ impl ChatNoteWriter {
 
     /// Flush any pending write and drop the chat's in-memory state (the host closes a chat's
     /// session or deletes it): the slot no longer grows the map or takes part in worker wakes.
-    pub fn close(&self, chat_id: &str) {
+    /// Returns the last write error (kept in `errors` after the slot is gone).
+    pub fn close(&self, chat_id: &str) -> Option<ChatStoreError> {
         {
             let mut g = self.shared.lock();
             if g.stop || g.worker_done {
-                return;
+                return g.errors.get(chat_id).cloned();
             }
             let Some(slot) = g.slots.get_mut(chat_id) else {
-                return;
+                return g.errors.get(chat_id).cloned();
             };
             // refuse new updates while the pending write flushes and the slot leaves
             slot.state = SlotState::Closing;
         }
-        self.flush(chat_id);
+        let err = self.flush(chat_id);
         let mut g = self.shared.lock();
         if g.slots
             .get(chat_id)
@@ -212,7 +216,11 @@ impl ChatNoteWriter {
         {
             g.slots.remove(chat_id);
         }
+        if let Some(e) = &err {
+            g.errors.insert(chat_id.to_string(), e.clone());
+        }
         self.shared.cv.notify_all();
+        err
     }
 
     /// The last failed save of a chat, when it has one not yet superseded by a successful write.
@@ -377,21 +385,29 @@ impl ChatNoteWriter {
         true
     }
 
-    /// Write now (ignoring the debounce) and wait until the chat has no pending write. Returns at
-    /// once when the worker never started (a failed spawn cannot write anything).
-    pub fn flush(&self, chat_id: &str) {
+    /// Write now (ignoring the debounce) and wait until the chat has no pending write. Returns
+    /// the last failed write, if the final attempt failed (also kept in `errors`); once when the
+    /// worker never started (a failed spawn cannot write anything).
+    pub fn flush(&self, chat_id: &str) -> Option<ChatStoreError> {
         let mut g = self.shared.lock();
+        let mut attempted = false;
         loop {
             if g.stop || g.worker_done {
-                return;
+                return g.errors.get(chat_id).cloned();
             }
             let Some(slot) = g.slots.get_mut(chat_id) else {
-                return;
+                return g.errors.get(chat_id).cloned();
             };
             if !slot.dirty && !slot.writing {
-                return;
+                return slot.last_error.clone();
             }
             if slot.dirty && !slot.writing {
+                // a forced write that failed returns its error now; the slot stays dirty with
+                // its backoff and a later flush retries (never spin on a persistent failure)
+                if attempted && slot.last_error.is_some() {
+                    return slot.last_error.clone();
+                }
+                attempted = true;
                 slot.due = Some(Instant::now());
                 self.shared.cv.notify_all();
             }
@@ -403,7 +419,7 @@ impl ChatNoteWriter {
     pub fn flush_all(&self) {
         let ids: Vec<String> = self.shared.lock().slots.keys().cloned().collect();
         for id in ids {
-            self.flush(&id);
+            let _ = self.flush(&id);
         }
     }
 
@@ -439,7 +455,23 @@ struct SaveJob {
     title_hint: String,
 }
 
+/// Sets `worker_done` and clears every slot's `writing` flag if the worker thread unwinds, so
+/// `flush`/`close`/`shutdown` never wait forever after a panic.
+struct WorkerGuard(Arc<Shared>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.worker_done = true;
+        for slot in g.slots.values_mut() {
+            slot.writing = false;
+        }
+        self.0.cv.notify_all();
+    }
+}
+
 fn worker(shared: Arc<Shared>) {
+    let _guard = WorkerGuard(Arc::clone(&shared));
     loop {
         let job = {
             let mut g = shared.lock();
@@ -491,38 +523,73 @@ fn worker(shared: Arc<Shared>) {
             }
         };
         if let Some(job) = job {
-            let writes = (shared.writes_for)(&job.label);
-            let marks: &dyn Writes = writes.as_ref();
-            let result = match chat_store::check_device_owner(
-                &shared.root,
-                &job.chat_id,
-                shared.device.as_deref(),
-            ) {
-                Ok(()) => chat_store::save_with(
+            // a panicking write becomes a failed write, not a dead worker leaving `writing` true
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let writes = (shared.writes_for)(&job.label);
+                let marks: &dyn Writes = writes.as_ref();
+                match chat_store::check_device_owner(
                     &shared.root,
                     &job.chat_id,
-                    &job.markdown,
-                    Some(job.title_hint.as_str()),
-                    &job.expected,
-                    marks,
-                ),
-                Err(e) => Err(e),
-            };
+                    shared.device.as_deref(),
+                ) {
+                    Ok(()) => chat_store::save_with(
+                        &shared.root,
+                        &job.chat_id,
+                        &job.markdown,
+                        Some(job.title_hint.as_str()),
+                        &job.expected,
+                        marks,
+                    ),
+                    Err(e) => Err(e),
+                }
+            }))
+            .unwrap_or_else(|_| {
+                log::error!(target: "agent", "agent: chat note write panicked");
+                Err(ChatStoreError::Io("the chat note write panicked".into()))
+            });
             if result.is_err() {
                 log::warn!(target: "agent", "agent: chat note write failed");
             }
             let mut g = shared.lock();
             let refused = matches!(&result, Err(ChatStoreError::OwnershipChanged { .. }));
             let err = result.err();
-            if let Some(slot) = g.slots.get_mut(&job.chat_id) {
-                slot.writing = false;
-                slot.last_error = err.clone();
-            }
             if refused {
                 // the note belongs to another device: drop the slot so nothing more lands in it
+                if let Some(slot) = g.slots.get_mut(&job.chat_id) {
+                    slot.writing = false;
+                    slot.last_error = err.clone();
+                }
                 g.slots.remove(&job.chat_id);
                 if let Some(e) = err {
                     g.errors.insert(job.chat_id.clone(), e);
+                }
+            } else {
+                let mut delay = None;
+                if let Some(slot) = g.slots.get_mut(&job.chat_id) {
+                    slot.writing = false;
+                    slot.last_error = err.clone();
+                    if err.is_some() {
+                        slot.failures = slot.failures.saturating_add(1);
+                        slot.dirty = true;
+                        let exp = slot.failures.saturating_sub(1).min(6);
+                        delay = Some(
+                            Duration::from_millis(50)
+                                .saturating_mul(1u32 << exp)
+                                .min(Duration::from_secs(2)),
+                        );
+                    } else {
+                        slot.failures = 0;
+                    }
+                }
+                if let Some(e) = &err {
+                    g.errors.insert(job.chat_id.clone(), e.clone());
+                } else {
+                    g.errors.remove(&job.chat_id);
+                }
+                if let Some(delay) = delay {
+                    if let Some(slot) = g.slots.get_mut(&job.chat_id) {
+                        slot.due = Some(Instant::now() + delay);
+                    }
                 }
             }
             shared.cv.notify_all();

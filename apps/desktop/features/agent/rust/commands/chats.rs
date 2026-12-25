@@ -52,14 +52,13 @@ fn device_id<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
         .and_then(|dir| crate::device::desktop_id(&dir))
 }
 
-/// Refuse a write/action when the note on disk is owned by another device, even if the caller
-/// passed that device's owner keys back from its load (spec 3.1). A missing note is left to the
-/// store (a save creates it).
-pub(crate) fn check_note_owner(
+/// The ownership gate of a read/start/action: refuses a note owned by another device (spec
+/// 3.1) and reports whether the note exists on disk (a missing note is left to the save, C8).
+pub(crate) fn note_owner_gate(
     root: &Path,
     chat_id: &str,
     device: Option<&str>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     if device.is_some_and(|d| !chat_store::valid_owner_id(d)) {
         return Err(store_err(ChatStoreError::Invalid(
             "the device id is not a valid one-line device id".into(),
@@ -67,13 +66,25 @@ pub(crate) fn check_note_owner(
     }
     let meta = match chat_store::load(root, chat_id) {
         Ok((_, markdown)) => chat_store::meta_from_text(&markdown).map_err(store_err)?,
-        Err(ChatStoreError::NotFound(_)) => return Ok(()),
+        Err(ChatStoreError::NotFound(_)) => {
+            chat_store::note_missing_hint(root, chat_id);
+            return Ok(false);
+        }
         Err(e) => return Err(store_err(e)),
     };
     if let Some(meta) = meta {
         chat_store::owner_allows(&meta, device).map_err(store_err)?;
     }
-    Ok(())
+    Ok(true)
+}
+
+/// [`note_owner_gate`] for callers that only need the refusal.
+pub(crate) fn check_note_owner(
+    root: &Path,
+    chat_id: &str,
+    device: Option<&str>,
+) -> Result<(), AppError> {
+    note_owner_gate(root, chat_id, device).map(|_| ())
 }
 
 /// The body of `agent_save_chat`: ownership refusal, then the store write.
@@ -95,9 +106,16 @@ pub(crate) fn save_chat_in(
             "the device id is not a valid one-line device id".into(),
         )));
     }
-    check_note_owner(root, chat_id, device)?;
-    let summary = chat_store::save_with(root, chat_id, markdown, title_hint, expected, on_write)
-        .map_err(store_err)?;
+    let summary = chat_store::save_with_device(
+        root,
+        chat_id,
+        markdown,
+        title_hint,
+        expected,
+        device,
+        on_write,
+    )
+    .map_err(store_err)?;
     // a new (or legacy) note is claimed for this device on its first save (spec 3.1): the
     // ownership write stays in `claim_if_unowned` alone
     if summary.owner.is_none() {

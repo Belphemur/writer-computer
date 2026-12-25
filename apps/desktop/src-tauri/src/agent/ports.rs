@@ -180,6 +180,13 @@ pub trait ChatPort: Send + Sync {
     fn replay_seed(&self, _root: &Path, _chat_id: &str, _reason: FreshStart) -> Option<String> {
         None
     }
+
+    /// Does the note carry a handoff comment addressed to this device and epoch? Then the next
+    /// start must be a fresh `NoSession` start (ignoring any resume id the pane sent), so the
+    /// new owner gets the handoff summary (C5).
+    fn handoff_pending(&self, _root: &Path, _chat_id: &str) -> bool {
+        false
+    }
 }
 
 /// The one bound on a fresh-start seed the runner prepends to a first message: the replay
@@ -269,7 +276,25 @@ fn warn_session_write() {
     log::warn!(target: "agent", "agent chats: session start write failed");
 }
 
+impl DesktopChats {
+    /// The role/epoch-matching handoff comment of the note, when this device owns it.
+    fn matching_handoff(&self, root: &Path, chat_id: &str) -> Option<chat_store::HandoffComment> {
+        let device = (self.device_id)()?;
+        let (_, markdown) = chat_store::load(root, chat_id).ok()?;
+        let meta = chat_store::meta_from_text(&markdown).ok()??;
+        let body_start = chat_store::chat_frontmatter(&markdown)?.body_start;
+        let comment = chat_store::parse_body(&markdown[body_start..]).handoff?;
+        let owner = meta.owner.as_deref()?;
+        let mine = owner == device || crate::device::is_own_replaced_id(&device, owner);
+        (mine && comment.to == owner && Some(comment.epoch) == meta.owner_epoch).then_some(comment)
+    }
+}
+
 impl ChatPort for DesktopChats {
+    fn handoff_pending(&self, root: &Path, chat_id: &str) -> bool {
+        self.matching_handoff(root, chat_id).is_some()
+    }
+
     fn session_started(&self, root: &Path, label: &str, info: &ChatSessionInfo) {
         let Ok((_, text)) = chat_store::load(root, &info.chat_id) else {
             return;
@@ -351,16 +376,7 @@ impl ChatPort for DesktopChats {
                 Some(chat_store::clamp_chars(&text, MAX_SEED_CHARS))
             }
             FreshStart::NoSession => {
-                let (_, markdown) = chat_store::load(root, chat_id).ok()?;
-                let meta = chat_store::meta_from_text(&markdown).ok()??;
-                let body_start = chat_store::chat_frontmatter(&markdown)?.body_start;
-                let comment = chat_store::parse_body(&markdown[body_start..]).handoff?;
-                let device = (self.device_id)()?;
-                let owner = meta.owner.as_deref()?;
-                let mine = owner == device || crate::device::is_own_replaced_id(&device, owner);
-                if !mine || comment.to != owner || Some(comment.epoch) != meta.owner_epoch {
-                    return None;
-                }
+                let comment = self.matching_handoff(root, chat_id)?;
                 Some(handoff_seed_text(&comment))
             }
         }

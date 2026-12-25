@@ -1398,6 +1398,9 @@ fn cache() -> &'static Mutex<HashMap<(PathBuf, String), PathBuf>> {
 }
 
 fn remember(root: &Path, id: &str, abs: &Path) {
+    if let Some(map) = MISSING_HINTS.lock().as_mut() {
+        map.remove(&(root.to_path_buf(), id.to_string()));
+    }
     cache()
         .lock()
         .insert((root.to_path_buf(), id.to_string()), abs.to_path_buf());
@@ -1586,6 +1589,31 @@ pub fn summary_of_path(root: &Path, rel: &str) -> Result<ChatSummary> {
     Ok(summary_of(root, &abs, &meta))
 }
 
+/// A start gate's "this note does not exist" answer, consumed by the first save so a brand-new
+/// chat is not looked up by a second full vault walk (C8). Expires after a minute and is dropped
+/// on any remember; a stale hint can never survive a successful lookup.
+static MISSING_HINTS: Mutex<Option<HashMap<(PathBuf, String), std::time::Instant>>> =
+    Mutex::new(None);
+const MISSING_HINT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn note_missing_hint(root: &Path, chat_id: &str) {
+    let mut guard = MISSING_HINTS.lock();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.retain(|_, at| at.elapsed() < MISSING_HINT_TTL);
+    map.insert(
+        (root.to_path_buf(), chat_id.to_string()),
+        std::time::Instant::now(),
+    );
+}
+
+fn take_missing_hint(root: &Path, chat_id: &str) -> bool {
+    MISSING_HINTS
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&(root.to_path_buf(), chat_id.to_string())))
+        .is_some_and(|at| at.elapsed() < MISSING_HINT_TTL)
+}
+
 /// The note of `chat_id`, or `None`. Uses the location cache, then the vault's own chats folder,
 /// then a walk; candidates are matched by the `-<id8>.md` suffix and confirmed by the id in the
 /// frontmatter.
@@ -1606,18 +1634,12 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
     }
     let began = std::time::Instant::now();
     let suffix = format!("-{}.md", id8(chat_id));
-    let dirs = all_chat_dirs(root);
-    log::debug!(
-        target: "agent",
-        "agent: chat {} not cached, looking in {} folder(s) ({}ms to list them)",
-        id8(chat_id),
-        dirs.len(),
-        began.elapsed().as_millis()
-    );
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+    // The vault's own chats folder first (cheap; a vault-root chat lives only there), then the
+    // project chats folders found by the walk (C8: no full vault walk for the common case).
+    let own = chats_dir(root, None)?;
+    log::debug!(target: "agent", "agent: chat {} not cached, trying the vault chats folder", id8(chat_id));
+    let scan = |dir: &Path| -> Option<PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name();
             if !name.to_str().is_some_and(|n| n.ends_with(&suffix)) {
@@ -1632,11 +1654,33 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
             };
             if let Ok(Some(meta)) = read_meta(&path) {
                 if meta.chat_id.eq_ignore_ascii_case(chat_id) {
-                    remember(root, chat_id, &path);
-                    log::debug!(target: "agent", "agent: chat {} found by the walk in {}ms", id8(chat_id), began.elapsed().as_millis());
-                    return Ok(Some(path));
+                    return Some(path);
                 }
             }
+        }
+        None
+    };
+    if let Some(path) = scan(&own) {
+        remember(root, chat_id, &path);
+        log::debug!(target: "agent", "agent: chat {} found in the vault chats folder in {}ms", id8(chat_id), began.elapsed().as_millis());
+        return Ok(Some(path));
+    }
+    let dirs: Vec<PathBuf> = all_chat_dirs(root)
+        .into_iter()
+        .filter(|d| *d != own)
+        .collect();
+    log::debug!(
+        target: "agent",
+        "agent: chat {} not in the vault folder, looking in {} project folder(s) ({}ms so far)",
+        id8(chat_id),
+        dirs.len(),
+        began.elapsed().as_millis()
+    );
+    for dir in dirs {
+        if let Some(path) = scan(&dir) {
+            remember(root, chat_id, &path);
+            log::debug!(target: "agent", "agent: chat {} found by the walk in {}ms", id8(chat_id), began.elapsed().as_millis());
+            return Ok(Some(path));
         }
     }
     Ok(None)
@@ -2469,13 +2513,16 @@ fn current_writer(root: &Path, chat_id: &str) -> Result<ExpectedWriter> {
         .map_or_else(ExpectedWriter::none, ExpectedWriter::from_meta))
 }
 
-/// [`save`] telling `on_write` of the file it wrote, as the writer `expected`.
-pub fn save_with(
+/// [`save_with`] that also enforces the acting `device` owns the note under the store's write
+/// lock (one check at the write path, no check-then-write gap; spec 3.1).
+#[allow(clippy::too_many_arguments)]
+pub fn save_with_device(
     root: &Path,
     chat_id: &str,
     markdown: &str,
     title_hint: Option<&str>,
     expected: &ExpectedWriter,
+    device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
@@ -2500,13 +2547,20 @@ pub fn save_with(
     }
     let now = now_ms();
     let _guard = write_lock().lock();
-    let existing = find(root, chat_id)?;
+    let existing = if take_missing_hint(root, chat_id) {
+        None
+    } else {
+        find(root, chat_id)?
+    };
     let window = on_write.window();
     let text = match &existing {
         Some(abs) => {
             let disk = read_whole(abs)?;
             let disk_meta = meta_from_text(&disk)?
                 .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+            if let Some(device) = device {
+                owner_allows(&disk_meta, Some(device))?;
+            }
             check_writer(&disk_meta, expected)?;
             // links someone else rewrote in the note since the pane last sent it (a `writer
             // move`, a rename in the sidebar or in Obsidian, git) are kept: the pane's text is
@@ -2583,6 +2637,21 @@ pub fn save_with(
     // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
     set_baseline(root, chat_id, window, body_of(&markdown));
     Ok(summary_of(root, &abs, &meta))
+}
+
+/// [`save_with_device`] without a device fence (callers that already fenced the write, tools
+/// and tests).
+pub fn save_with(
+    root: &Path,
+    chat_id: &str,
+    markdown: &str,
+    title_hint: Option<&str>,
+    expected: &ExpectedWriter,
+    on_write: OnWrite,
+) -> Result<ChatSummary> {
+    save_with_device(
+        root, chat_id, markdown, title_hint, expected, None, on_write,
+    )
 }
 
 /// Create a new host-owned chat note in one locked write, built through the shared fold

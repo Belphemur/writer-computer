@@ -81,6 +81,12 @@ enum Step {
         reason: Option<String>,
     },
     DropLastExchange,
+    /// An `AgentEvent` applied at this point in the step list (so a fixture can place an event
+    /// after a session start, steer or turn end).
+    Event {
+        ts: i64,
+        event: AgentEvent,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +213,9 @@ fn run(input: &Fixture) -> BuiltNote {
                 record_events(note, &[ev], *ts, Some(&lookup)).note
             }
             Step::DropLastExchange => drop_last_exchange(note),
+            Step::Event { ts, event } => {
+                record_events(note, std::slice::from_ref(event), *ts, Some(&lookup)).note
+            }
         };
     }
     if let Some(owner) = &input.owner {
@@ -1129,4 +1138,28 @@ fn serialize_note_writes_a_non_finite_usage_cost_as_null() {
 );
     let (meta, _) = chat_store::parse_note(&null_cost).unwrap();
     assert!(meta.usage.is_none());
+}
+
+#[test]
+fn js_object_key_order_puts_array_index_keys_first_numerically_in_both_modes() {
+    let value = serde_json::json!({
+        "2": "two",
+        "10": "ten",
+        "1": "one",
+        "a": "ay",
+        "0": "zero",
+        "01": "leading zero is not an index",
+        "4294967295": "not an array index",
+    });
+    let canonical = super::js_json(&value);
+    assert_eq!(
+        canonical,
+        r#"{"0":"zero","1":"one","2":"two","10":"ten","01":"leading zero is not an index","4294967295":"not an array index","a":"ay"}"#
+    );
+    let plain = super::js_json_plain(&value);
+    assert_eq!(
+        plain,
+        r#"{"0":"zero","1":"one","2":"two","10":"ten","a":"ay","01":"leading zero is not an index","4294967295":"not an array index"}"#,
+        "insertion order for non-index keys, array-index keys numerically first"
+    );
 }
