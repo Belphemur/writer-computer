@@ -588,11 +588,30 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
         }
     }
     // The shipped `host: true` set today is `code-files` (top-level, planned alone) and `python`,
-    // nested under `agent` whose manifest has no `host` flag. The parent-chain rule keeps the
-    // `host: true` child of a non-host parent out of the host plan, so the host plans only
-    // `code-files` until `agent` is marked `host` (hook extraction).
+    // nested under `agent` whose manifest has no `host` flag, plus the host-only `gateway` whose
+    // switch is off by default. The parent-chain rule keeps the `host: true` child of a non-host
+    // parent out of the host plan, so with the default settings the host plans only `code-files`.
     let host = ids(super::HostKind::Host);
     assert_eq!(host, ["code-files"]);
+    // With the gateway switch on, the host plans it last and the desktop still skips it.
+    let gateway_on = super::tests::settings_with(dir.path(), &[("features.gateway.enabled", true)]);
+    let host_on: Vec<String> = super::plan(registry(), &gateway_on, super::HostKind::Host)
+        .into_iter()
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    assert!(
+        host_on.contains(&"gateway".to_string()),
+        "the gateway is a host feature: {host_on:?}"
+    );
+    assert_eq!(host_on.last().map(String::as_str), Some("gateway"));
+    let desktop_on: Vec<String> = super::plan(registry(), &gateway_on, super::HostKind::Desktop)
+        .into_iter()
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    assert!(
+        !desktop_on.contains(&"gateway".to_string()),
+        "a hostOnly feature never loads on the desktop"
+    );
     let all: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
     let python = all.iter().find(|m| m.id == "python").unwrap();
     let agent = all.iter().find(|m| m.id == "agent").unwrap();

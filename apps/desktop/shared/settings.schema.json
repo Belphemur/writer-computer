@@ -756,6 +756,15 @@
       "type": "boolean",
       "default": true,
       "scope": "global"
+    },
+    {
+      "key": "features.gateway.enabled",
+      "label": "Matrix gateway",
+      "description": "Turns the Matrix gateway feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": false,
+      "scope": "global"
     }
   ]
 }

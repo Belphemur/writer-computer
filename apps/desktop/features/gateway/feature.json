@@ -1,0 +1,17 @@
+{
+  "id": "gateway",
+  "name": "Matrix gateway",
+  "version": "1.0.0",
+  "description": "Chat with Writer agents on this host from an allowlisted Matrix account over encrypted rooms.",
+  "enabledByDefault": false,
+  "host": true,
+  "hostOnly": true,
+  "activation": ["onStartup"],
+  "memory": {
+    "level": "medium",
+    "note": "While off, unconfigured or without an outstanding pairing code no connection or timer runs. When on, one sync connection serves the bot's encrypted rooms; no room process or agent starts until a user sends a message."
+  },
+  "rust": {
+    "hooks": ["start", "stop", "onWorkspaceOpen", "onWorkspaceClose", "onExit"]
+  }
+}

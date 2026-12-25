@@ -1261,3 +1261,55 @@ fn a_host_reporting_another_runtime_never_restarts_the_failing_feature() {
         }
     }
 }
+
+/// A host-only default-off shipped feature (the gateway): with its switch on the host starts and
+/// stops it twice, leaving nothing alive; the desktop never starts it.
+#[test]
+fn the_shipped_gateway_cycle_starts_and_stops_twice_on_the_host_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[("features.gateway.enabled", true)]);
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&super::gateway::Gateway],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &features,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&features)).with_data_dir(dir.path().to_path_buf());
+    host.set_window("serve", PathBuf::from("/vault"));
+    for _round in 1..=2 {
+        install_roots(&host, &features, &settings);
+        assert!(lifecycle::is_started(&features, "gateway"));
+        assert!(is_live_host(&host, "gateway"));
+        lifecycle::stop_feature(&features, &host, "gateway", true);
+        assert!(!lifecycle::is_started(&features, "gateway"));
+        assert_eq!(
+            features
+                .running
+                .scope("gateway")
+                .map(|s| s.live_counts())
+                .unwrap_or_default(),
+            Default::default()
+        );
+    }
+    let desktop = Arc::new(Features::new(
+        Boot::none(),
+        vec![&super::gateway::Gateway],
+        HostKind::Desktop,
+    ));
+    lifecycle::set_settle(
+        &desktop,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let dhost = TestHost::new(Arc::clone(&desktop));
+    install_roots(&dhost, &desktop, &settings);
+    assert!(!lifecycle::is_started(&desktop, "gateway"));
+}

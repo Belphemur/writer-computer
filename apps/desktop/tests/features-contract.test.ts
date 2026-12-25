@@ -247,3 +247,19 @@ describe("host and hostOnly manifest flags (SPECs/server-mode-spec.md 2.2)", () 
     }
   });
 });
+
+describe("gateway host-only feature (SPECs/server-mode-spec.md 6.1, 7)", () => {
+  it("has no desktop manifest, schema keys or settings section", () => {
+    expect(FEATURE_MANIFESTS.some((m) => m.id === "gateway" && m.hostOnly && m.host)).toBe(true);
+    expect(DESKTOP_MANIFESTS.some((m) => m.id === "gateway")).toBe(false);
+    expect(SETTINGS_SCHEMA.some((d) => d.key.startsWith("gateway."))).toBe(false);
+    expect(FEATURE_SETTINGS.gateway).toBeUndefined();
+  });
+
+  it("keeps its kill switch in the shared schema with a false default", async () => {
+    const { default: shared } = await import("../shared/settings.schema.json");
+    const entry = shared.settings.find((s) => s.key === "features.gateway.enabled");
+    expect(entry?.default).toBe(false);
+    expect(entry?.category).toBe("Features");
+  });
+});

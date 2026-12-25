@@ -1,0 +1,84 @@
+{
+  "settings": [
+    {
+      "key": "gateway.homeserver",
+      "label": "Homeserver",
+      "description": "Matrix homeserver URL of the bot account.",
+      "category": "Gateway",
+      "type": "string",
+      "scope": "global",
+      "default": "",
+      "normalize": "trim"
+    },
+    {
+      "key": "gateway.bot-user",
+      "label": "Bot user",
+      "description": "Matrix user id of the bot account.",
+      "category": "Gateway",
+      "type": "string",
+      "scope": "global",
+      "default": "",
+      "normalize": "trim"
+    },
+    {
+      "key": "gateway.allowlist",
+      "label": "Allowed Matrix users",
+      "description": "Matrix user ids allowed to talk to the bot.",
+      "category": "Gateway",
+      "type": "list",
+      "scope": "global",
+      "default": []
+    },
+    {
+      "key": "gateway.default-project",
+      "label": "Default project",
+      "description": "Project used by /new when none is named. Blank: the vault root.",
+      "category": "Gateway",
+      "type": "string",
+      "scope": "global",
+      "default": "",
+      "normalize": "trim"
+    },
+    {
+      "key": "gateway.default-agent",
+      "label": "Default agent",
+      "description": "Agent backend used by /new when none is named. Blank: the agent default.",
+      "category": "Gateway",
+      "type": "string",
+      "scope": "global",
+      "default": "",
+      "normalize": "trim"
+    },
+    {
+      "key": "gateway.default-model",
+      "label": "Default model",
+      "description": "Model used by new chats when set.",
+      "category": "Gateway",
+      "type": "string",
+      "scope": "global",
+      "default": "",
+      "normalize": "trim"
+    },
+    {
+      "key": "gateway.command-approvals",
+      "label": "Ask for shell approvals in chat",
+      "description": "Let shell commands raise an approval card in the chat. Off: they are denied before running.",
+      "category": "Gateway",
+      "type": "boolean",
+      "scope": "global",
+      "default": false
+    },
+    {
+      "key": "gateway.approval-timeout",
+      "label": "Approval timeout",
+      "description": "Seconds an unanswered approval or question waits before it is denied.",
+      "category": "Gateway",
+      "type": "number",
+      "scope": "global",
+      "default": 300,
+      "min": 10,
+      "max": 3600,
+      "step": 1
+    }
+  ]
+}

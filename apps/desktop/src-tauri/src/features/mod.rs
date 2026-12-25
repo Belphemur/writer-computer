@@ -194,6 +194,8 @@ pub(crate) mod code_files;
 mod dataview;
 #[path = "../../../features/excalidraw/rust/mod.rs"]
 mod excalidraw;
+#[path = "../../../features/gateway/rust/mod.rs"]
+mod gateway;
 #[path = "../../../features/git/rust/mod.rs"]
 pub(crate) mod git;
 #[path = "../../../features/graph/rust/mod.rs"]
@@ -516,6 +518,7 @@ static REGISTRY: &[&'static dyn Feature] = &[
     &skills::Skills,
     &spellcheck::Spellcheck,
     &tasks::Tasks,
+    &gateway::Gateway,
 ];
 
 /// Every registered first-party feature, in startup order (teardown runs reversed). A
