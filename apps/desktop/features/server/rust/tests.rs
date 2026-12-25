@@ -1293,6 +1293,169 @@ exit 0
     let _ = store::set_failed_logs(&data, None);
 }
 
+/// LOW 3 (1): a `docker run` that returns Err (timeout) before creating a container still stores
+/// the bounded error reason, and "Show logs" returns it instead of Docker's `No such container`.
+#[test]
+fn a_docker_run_error_without_a_container_stores_the_reason_for_show_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+if [ "$1" = "run" ]; then sleep 5; exit 0; fi
+if [ "$1" = "logs" ]; then
+  echo 'Error response from daemon: No such container: writer-server' >&2
+  exit 1
+fi
+if [ "$1 $2" = "rm -f" ]; then exit 0; fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    );
+    let _guard =
+        DockerOverrideGuard::with_timeout_cap(&docker, std::time::Duration::from_millis(150));
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("did not answer in time"), "{err}");
+    assert!(!err.contains("No such container"), "{err}");
+    let stored = store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .expect("the docker run error is stored for Show logs");
+    assert!(stored.contains("did not answer in time"), "{stored}");
+    assert!(!stored.contains("No such container"), "{stored}");
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    let shown = shown.as_str().unwrap();
+    assert!(shown.contains("did not answer in time"), "{shown}");
+    assert!(!shown.contains("No such container"), "{shown}");
+    let _ = store::set_failed_logs(&data, None);
+}
+
+/// LOW 3 (2): a post-run failure whose `docker logs` is empty stores the bounded error reason
+/// and "Show logs" returns it rather than a post-removal `No such container` error.
+#[test]
+fn a_post_run_failure_with_empty_docker_logs_stores_the_reason_for_show_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let container = dir.path().join("container.exists");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+if [ "$1" = "run" ]; then touch '{container}'; exit 0; fi
+if [ "$1" = "inspect" ]; then echo true; exit 0; fi
+case "$*" in
+  *"serve health"*) exit 0;;
+  *"serve pair"*) echo 'not a pairing line'; exit 0;;
+esac
+if [ "$1" = "logs" ]; then
+  if [ -e '{container}' ]; then exit 0; fi
+  echo 'Error response from daemon: No such container: writer-server' >&2
+  exit 1
+fi
+if [ "$1 $2" = "rm -f" ]; then rm -f '{container}'; exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            container = container.display()
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("pairing output"), "{err}");
+    assert!(!container.exists(), "the failed container was removed");
+    let stored = store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .expect("the post-run error is stored when docker logs is empty");
+    assert!(stored.contains("pairing output"), "{stored}");
+    assert!(!stored.contains("No such container"), "{stored}");
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    let shown = shown.as_str().unwrap();
+    assert!(shown.contains("pairing output"), "{shown}");
+    assert!(!shown.contains("No such container"), "{shown}");
+    let _ = store::set_failed_logs(&data, None);
+}
+
+/// LOW 3 (3): an earlier failed start's stored log is cleared when the next attempt fails at the
+/// image inspect/pull, so "Show logs" never returns the previous attempt's diagnosis.
+#[test]
+fn a_failed_start_at_pull_clears_the_previous_attempts_stored_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 1; fi
+if [ "$1" = "pull" ]; then echo 'pull access denied' >&2; exit 1; fi
+if [ "$1" = "logs" ]; then
+  echo 'Error response from daemon: No such container: writer-server' >&2
+  exit 1
+fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    store::set_failed_logs(
+        &data,
+        Some(store::FailedContainerLogs {
+            container: "writer-server".into(),
+            context: None,
+            text: "earlier diagnosis".into(),
+        }),
+    )
+    .unwrap();
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("could not be pulled"), "{err}");
+    assert_eq!(
+        store::failed_logs(&data, "writer-server", None).unwrap(),
+        None,
+        "the previous attempt's log is cleared before the probe/pull"
+    );
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    );
+    if let Ok(value) = shown {
+        let text = value.as_str().unwrap_or_default();
+        assert!(!text.contains("earlier diagnosis"), "{text}");
+        assert!(!text.contains("No such container"), "{text}");
+    }
+    let _ = store::set_failed_logs(&data, None);
+}
+
 /// A `created` container whose `docker logs` exits 0 with empty output is not a capture: the
 /// bounded start reason is stored and Show logs returns it, never a post-removal `No such
 /// container` error.
@@ -2031,6 +2194,38 @@ fn login_stream_scanner_redacts_and_captures_a_split_token() {
     let last = tail.finish();
     assert!(!last.contains("sk-ant-"));
     assert_eq!(tail.token(), Some("sk-ant-oat01-tail"));
+}
+
+/// LOW 2: a token word that crosses the >16 KiB overflow boundary is never emitted in pieces and
+/// never captured truncated; the rest of an over-cap word is discarded, not leaked as text.
+#[test]
+fn login_stream_scanner_overflow_never_emits_or_captures_a_partial_token() {
+    use super::login::LoginStreamScanner;
+    // a trailing token after an oversized unbroken prefix: the whole word exceeds the cap
+    let mut scanner = LoginStreamScanner::default();
+    let out = scanner.feed(&format!("{}sk-ant-oat01-", "a".repeat(16 * 1024)));
+    assert!(!out.contains("sk-ant-"), "{out}");
+    assert_eq!(scanner.token(), None);
+    let more = scanner.feed("live-secret-tail");
+    assert!(!more.contains("live-secret-tail"), "{more}");
+    assert_eq!(scanner.token(), None);
+    // the word ends at the newline; a complete token later on that line is still captured
+    let rest = scanner.feed("\nnormal sk-ant-oat01-complete-token\n");
+    assert!(!rest.contains("sk-ant-oat01-complete"), "{rest}");
+    assert!(rest.contains("[redacted]"), "{rest}");
+    assert_eq!(scanner.token(), Some("sk-ant-oat01-complete-token"));
+    assert_eq!(scanner.finish(), "");
+
+    // a token straddling the overflow boundary after a large safe prefix is held and completed
+    let mut straddle = LoginStreamScanner::default();
+    let mut emitted = String::new();
+    emitted.push_str(&straddle.feed(&format!("{}sk-ant-oat01-strad", "a ".repeat(9000))));
+    emitted.push_str(&straddle.feed("dled-token more\n"));
+    emitted.push_str(&straddle.finish());
+    assert!(!emitted.contains("sk-ant-"), "{emitted}");
+    assert!(!emitted.contains("straddled"), "{emitted}");
+    assert!(emitted.contains("[redacted]"), "{emitted}");
+    assert_eq!(straddle.token(), Some("sk-ant-oat01-straddled-token"));
 }
 
 /// LOW 2: the stream is decoded through a carry buffer, so a multibyte UTF-8 character split

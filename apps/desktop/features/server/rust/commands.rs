@@ -607,6 +607,23 @@ pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
     text
 }
 
+/// Store one failed start's bounded error reason when the container's own logs were not
+/// captured, so "Show logs" always tells the same truth as the error.
+fn store_failed_reason(data: &Path, context: Option<&str>, container: &str, reason: &str) {
+    let reason = bounded_tail(reason, 2048);
+    if reason.is_empty() {
+        return;
+    }
+    let _ = store::set_failed_logs(
+        data,
+        Some(store::FailedContainerLogs {
+            container: container.to_string(),
+            context: context.map(str::to_string),
+            text: reason.to_string(),
+        }),
+    );
+}
+
 /// The last `cap` bytes of `text`, trimmed, starting on a UTF-8 character boundary.
 pub(crate) fn bounded_tail(text: &str, cap: usize) -> &str {
     let text = text.trim();
@@ -654,7 +671,10 @@ pub async fn server_container_logs<R: Runtime>(
             }
         }
         match live {
-            Ok(out) => Ok(combined_log_text(out.stdout, &out.stderr)),
+            Ok(out) if out.ok() => Ok(combined_log_text(out.stdout, &out.stderr)),
+            Ok(_) => Err(AppError::Refused(
+                "the container logs are not available".into(),
+            )),
             Err(e) => Err(e),
         }
     })
@@ -1445,6 +1465,10 @@ pub async fn server_start_and_pair<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<HostRecord, AppError> {
     blocking(move || {
+        let data = app_data(&app)?;
+        // Every attempt clears the previous attempt's failed-start logs first, so a failure
+        // before `docker run` (probe, image inspect/pull) never shows stale logs.
+        let _ = store::set_failed_logs(&data, None);
         let name = text_field(&input.name, 128, "host name").map_err(AppError::Refused)?;
         let context = input
             .context
@@ -1509,15 +1533,18 @@ pub async fn server_start_and_pair<R: Runtime>(
                 ));
             }
         }
-        let data = app_data(&app)?;
-        let _ = store::set_failed_logs(&data, None);
         let run_args =
             docker_run_args(&container, &data_volume, &vault_source, &bind, port, &image);
         let started = match docker_run(context.as_deref(), &run_args, Duration::from_secs(60)) {
             Ok(out) => out,
             Err(e) => {
-                if !existed_before {
-                    cleanup_failed_start(&data, context.as_deref(), &container);
+                let captured = if !existed_before {
+                    cleanup_failed_start(&data, context.as_deref(), &container)
+                } else {
+                    false
+                };
+                if !captured {
+                    store_failed_reason(&data, context.as_deref(), &container, &e.to_string());
                 }
                 return Err(e);
             }
@@ -1536,15 +1563,8 @@ pub async fn server_start_and_pair<R: Runtime>(
             };
             // When Docker refused before creating a container there are no container logs to show:
             // store Docker's own reason (bounded) so "Show logs" tells the same truth as the error.
-            if !captured && !reason.is_empty() {
-                let _ = store::set_failed_logs(
-                    &data,
-                    Some(store::FailedContainerLogs {
-                        container: container.clone(),
-                        context: context.clone(),
-                        text: reason.to_string(),
-                    }),
-                );
+            if !captured {
+                store_failed_reason(&data, context.as_deref(), &container, &started.stderr);
             }
             let message = if reason.is_empty() {
                 "the server container could not start".to_string()
@@ -1631,7 +1651,10 @@ pub async fn server_start_and_pair<R: Runtime>(
         match outcome {
             Ok(record) => Ok(record),
             Err(e) => {
-                cleanup_failed_start(&data, context.as_deref(), &container);
+                let captured = cleanup_failed_start(&data, context.as_deref(), &container);
+                if !captured {
+                    store_failed_reason(&data, context.as_deref(), &container, &e.to_string());
+                }
                 Err(e)
             }
         }

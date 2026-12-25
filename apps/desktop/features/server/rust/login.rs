@@ -384,15 +384,35 @@ fn emit_text<R: Runtime>(
 pub(crate) struct LoginStreamScanner {
     held: String,
     token: Option<String>,
+    discarding_word: bool,
 }
 
 impl LoginStreamScanner {
     pub(crate) fn feed(&mut self, chunk: &str) -> String {
+        if self.discarding_word {
+            match chunk.find(char::is_whitespace) {
+                Some(idx) => {
+                    self.discarding_word = false;
+                    return self.feed(&chunk[idx..]);
+                }
+                None => return String::new(),
+            }
+        }
         let mut buf = std::mem::take(&mut self.held);
         buf.push_str(chunk);
         if buf.len() > MAX_HELD_BYTES {
-            let (redacted, token) = scan_redact(&buf);
+            // The trailing word may still be an incomplete token: flush only the safe prefix and
+            // hold the risky tail. A risky tail that alone exceeds the cap is replaced whole,
+            // without capturing a token, and the rest of that word is dropped as it arrives.
+            let split = risky_tail_start(&buf).unwrap_or(buf.len());
+            let (safe, tail) = buf.split_at(split);
+            let (redacted, token) = scan_redact(safe);
             remember_token(&mut self.token, token);
+            if tail.len() > MAX_HELD_BYTES {
+                self.discarding_word = true;
+                return format!("{redacted}{REDACTED}");
+            }
+            self.held = tail.to_string();
             return redacted;
         }
         let split = risky_tail_start(&buf).unwrap_or(buf.len());
@@ -404,6 +424,7 @@ impl LoginStreamScanner {
     }
 
     pub(crate) fn finish(&mut self) -> String {
+        self.discarding_word = false;
         let buf = std::mem::take(&mut self.held);
         let (redacted, token) = scan_redact(&buf);
         remember_token(&mut self.token, token);
