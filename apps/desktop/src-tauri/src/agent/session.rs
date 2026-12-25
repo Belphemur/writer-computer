@@ -17,6 +17,7 @@ use super::changes::ChangeStore;
 use super::config_sync::{self, CliMcpProbe, McpProbe, Msg, Worker};
 use super::events::*;
 use super::files::{self, Outgoing};
+use super::follow::FollowHub;
 use super::mcp_menu::McpCache;
 use super::mcp_wiring;
 use super::memory;
@@ -184,13 +185,32 @@ impl EventLog {
     }
 
     pub fn snapshot(&self, after_seq: u64) -> Vec<AgentEventEnvelope> {
+        self.snapshot_with_gap(after_seq).0
+    }
+
+    /// `(events after after_seq, resync)`: `resync` is true when the requested seq can no longer
+    /// be continued from the ring (trimmed past `after_seq + 1`), or the client is ahead of the
+    /// host's sequence. The ring holds the last [`RING_CAP`] events; the caller with no events
+    /// and a gap reads the note (`chat.read`) and resumes from the snapshot's `after_seq`.
+    pub fn snapshot_with_gap(&self, after_seq: u64) -> (Vec<AgentEventEnvelope>, bool) {
         let g = self.inner.lock();
-        g.ring
+        let events: Vec<AgentEventEnvelope> = g
+            .ring
             .iter()
             .chain(g.outbox.iter())
             .filter(|e| e.seq > after_seq)
             .cloned()
-            .collect()
+            .collect();
+        let gap = if after_seq == 0 {
+            false
+        } else if let Some(first) = events.first() {
+            first.seq != after_seq.saturating_add(1)
+        } else {
+            // nothing new: a client ahead of the host's next seq needs a resync, while one at
+            // the current head is caught up
+            after_seq.saturating_add(1) > g.next_seq
+        };
+        (events, gap)
     }
 
     fn pump(&self) {
@@ -246,6 +266,8 @@ pub(crate) struct Shared {
     pub probe: Arc<dyn McpProbe>,
     /// The model-list probe: one at a time in the agent, released with it (`model_cache.rs`).
     pub model_probes: Probes,
+    /// Live follow subscribers (`agent/follow.rs`), fed once by the wrapped session sink.
+    pub follow: Arc<FollowHub>,
 }
 
 impl Shared {
@@ -539,6 +561,7 @@ impl AgentSessions {
             mcp: McpCache::default(),
             probe: Arc::clone(&probe),
             model_probes: Probes::default(),
+            follow: Arc::new(FollowHub::new()),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
         let worker = Worker {
@@ -1076,7 +1099,34 @@ impl AgentSessions {
     /// Create (or find) the chat's session and make sure its process runs. Blocking: login
     /// shell, version probe. Spawn-class failures are `error` events of the
     /// chat; only bad input is `Err`.
+    /// The follow hub of this registry (`agent/follow.rs`): one hook on the session sink.
+    pub fn follow_hub(&self) -> Arc<FollowHub> {
+        Arc::clone(&self.shared.follow)
+    }
+
+    /// Snapshot for a live follower: `(state, events after seq, resync)`. The ring trimmed or a
+    /// client ahead of the host asks for a note read, never a silent gap.
+    pub fn follow_snapshot(
+        &self,
+        label: &str,
+        chat_id: &str,
+        after_seq: u64,
+    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool) {
+        match self.get(label, chat_id) {
+            Ok(s) => s.follow_snapshot(after_seq),
+            Err(_) => (AgentSessionState::Ended, Vec::new(), after_seq > 0),
+        }
+    }
+
     pub fn start(&self, mut p: StartParams) -> Result<StartedIds, Rejected> {
+        // The one follow hook: every envelope leaves the pump through the existing sink, so the
+        // hub sees the merged, seq-numbered stream in order.
+        let base_sink = Arc::clone(&p.sink);
+        let follow = Arc::clone(&self.shared.follow);
+        p.sink = Arc::new(move |env| {
+            follow.publish(&env);
+            base_sink(env);
+        });
         // C5: a pending handoff comment matching this device/epoch ignores the resume id the
         // pane sent (its local session is the old owner's), giving the new owner a fresh
         // NoSession start whose seed is the handoff summary.

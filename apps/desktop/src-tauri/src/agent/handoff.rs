@@ -1,0 +1,287 @@
+//! Ownership handoff orchestration (`SPECs/server-mode-spec.md` §3.3, §4.5): one place that
+//! summarizes a chat and moves its ownership. Reuses `chat_store::handoff`,
+//! `chat_store::adopt_owned_handoff`, `branch::summarize` and the existing one-shot `TitleAsker`;
+//! nothing here opens a session or writes a note outside the store's fenced functions.
+
+use super::branch::{self, BranchError, Fallback, SummarySource};
+use super::branch_notes;
+use super::chat_store::{
+    self, ChatStoreError, ExpectedWriter, HandoffComment, HandoffSource, OnWrite,
+};
+use super::session::AgentSessions;
+use super::title::TitleAsker;
+use crate::features::host::Host;
+use std::path::Path;
+
+/// What a handoff summary came from.
+#[derive(Debug, Clone)]
+pub struct HandoffSummary {
+    pub text: String,
+    pub source: HandoffSource,
+    pub reason: Option<String>,
+}
+
+impl HandoffSummary {
+    fn empty() -> Self {
+        Self {
+            text: String::new(),
+            source: HandoffSource::Agent,
+            reason: None,
+        }
+    }
+}
+
+/// The exact outcome of a host-side handoff: the final note bytes, the new epoch and what the
+/// summary was.
+#[derive(Debug, Clone)]
+pub struct HandoffOutcome {
+    pub markdown: String,
+    pub epoch: u32,
+    pub source: HandoffSource,
+}
+
+/// Summarize the chat with `asker` (or its replay fallback), exactly the branch summary path.
+/// A chat with no messages needs no summary (the empty comment). Store failures propagate.
+pub fn summarize_handoff(
+    root: &Path,
+    chat_id: &str,
+    asker: Result<&dyn TitleAsker, Fallback>,
+) -> Result<HandoffSummary, String> {
+    match branch::summarize(asker, root, chat_id, None, None, None, branch_notes_links()) {
+        Ok(summary) => Ok(HandoffSummary {
+            text: summary.text,
+            source: match summary.source {
+                SummarySource::Agent => HandoffSource::Agent,
+                SummarySource::Replay => HandoffSource::Replay,
+            },
+            reason: summary.reason.map(|r| format!("{r:?}")),
+        }),
+        Err(BranchError::Empty) => Ok(HandoffSummary::empty()),
+        Err(BranchError::Store(e)) => Err(match e {
+            ChatStoreError::NotFound(_) => "the chat note is missing".to_string(),
+            ChatStoreError::Io(_) => "the chat note could not be read".to_string(),
+            _ => "the chat note could not be read".to_string(),
+        }),
+        Err(BranchError::NoSuchMessage) => Err("no such message".to_string()),
+    }
+}
+
+fn branch_notes_links() -> branch_notes::Links<'static> {
+    branch_notes::Links::default()
+}
+
+/// Summarize a host chat with its own backend's one-shot asker when a live agent store is
+/// available; otherwise the replay stands in (a documented `SummarySource::Replay` with reason).
+pub fn summarize_host_chat(
+    host: Option<&dyn Host>,
+    sessions: Option<&AgentSessions>,
+    root: &Path,
+    chat_id: &str,
+) -> Result<HandoffSummary, String> {
+    let (_, markdown) = chat_store::load(root, chat_id).map_err(|e| match e {
+        ChatStoreError::NotFound(_) => "the chat note is missing".to_string(),
+        _ => "the chat note could not be read".to_string(),
+    })?;
+    let meta = chat_store::meta_from_text(&markdown)
+        .map_err(|_| "the chat note could not be read".to_string())?
+        .ok_or_else(|| "not a chat note".to_string())?;
+    let cwd = sessions
+        .and_then(|s| {
+            s.ports()
+                .project()
+                .resolve_cwd(root, meta.project_path.as_deref())
+                .ok()
+        })
+        .unwrap_or_else(|| root.to_path_buf());
+    let Some(host) = host else {
+        return summarize_handoff(root, chat_id, Err(Fallback::Unavailable));
+    };
+    let backend = sessions.and_then(|s| s.backend_for(meta.backend.as_deref()).ok());
+    let spawner = sessions.map(|s| s.spawner());
+    let label = crate::serve::SERVE_LABEL;
+    let program = match (backend.as_ref(), spawner.as_ref()) {
+        (Some(b), Some(spawner)) => {
+            let override_path = host
+                .global_setting(b.ops().binary_setting())
+                .and_then(|v| v.as_str().map(str::to_string));
+            b.ops().find(spawner, override_path.as_deref())
+        }
+        _ => None,
+    };
+    let injected: Vec<(String, String)> = match (backend.as_ref(), sessions) {
+        (Some(b), Some(s)) => s.ports().credentials().injected_env_for(b.id),
+        _ => Vec::new(),
+    };
+    let asker: Result<Box<dyn TitleAsker + '_>, Fallback> = match (&backend, &program, &spawner) {
+        (None, _, _) => Err(Fallback::Unavailable),
+        (Some(_), None, _) | (Some(_), _, None) => Err(Fallback::NoProgram),
+        (Some(b), Some(program), Some(spawner)) => {
+            let ctx = super::backend::HelperCtx {
+                spawner,
+                program,
+                cwd: &cwd,
+                label,
+                root,
+                injected_env: &injected,
+            };
+            b.ops().titler(&ctx).ok_or(Fallback::NoProgram)
+        }
+    };
+    let asker_ref: Result<&dyn TitleAsker, Fallback> = match &asker {
+        Ok(a) => Ok(&**a),
+        Err(f) => Err(*f),
+    };
+    summarize_handoff(root, chat_id, asker_ref)
+}
+
+/// Write the handoff note: bump epoch, set owner `to_device`, drop the machine-local session
+/// keys and append the handoff comment. The caller has already quiesced the chat.
+#[allow(clippy::too_many_arguments)]
+pub fn handoff_chat(
+    root: &Path,
+    chat_id: &str,
+    from_device: &str,
+    from_name: Option<String>,
+    to_device: &str,
+    summary: &HandoffSummary,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<HandoffOutcome, ChatStoreError> {
+    let (_, markdown) = chat_store::load(root, chat_id)?;
+    let meta = chat_store::meta_from_text(&markdown)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+    let expected = ExpectedWriter::from_meta(&meta);
+    let comment = HandoffComment {
+        from: from_device.to_string(),
+        from_name,
+        to: to_device.to_string(),
+        epoch: 0,
+        at: 0,
+        source: summary.source,
+        reason: summary.reason.clone(),
+        summary: summary.text.clone(),
+    };
+    let (markdown, epoch) =
+        chat_store::handoff(root, chat_id, &expected, to_device, comment, now, on_write)?;
+    Ok(HandoffOutcome {
+        markdown,
+        epoch,
+        source: summary.source,
+    })
+}
+
+/// The host takes ownership from a requesting paired desktop: validates host ownership, asks the
+/// host's own agent for a summary (falling back to the replay), writes the fenced handoff and
+/// closes the chat's host session before answering. `sessions` is `None` when no host agent has
+/// started; the replay summary stands in and there is no session to close.
+#[allow(clippy::too_many_arguments)]
+pub fn host_take_over(
+    host: Option<&dyn Host>,
+    sessions: Option<&AgentSessions>,
+    root: &Path,
+    chat_id: &str,
+    host_device: &str,
+    host_name: Option<&str>,
+    requester_device: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<HandoffOutcome, TakeOverError> {
+    let (_, markdown) = chat_store::load(root, chat_id).map_err(TakeOverError::Store)?;
+    let meta = chat_store::meta_from_text(&markdown)
+        .map_err(|_| TakeOverError::NotOwned)?
+        .ok_or(TakeOverError::NotOwned)?;
+    if meta.owner.as_deref() != Some(host_device) {
+        return Err(TakeOverError::NotOwned);
+    }
+    let label = crate::serve::SERVE_LABEL;
+    if let Some(s) = sessions {
+        let _ = s.cancel(label, chat_id);
+    }
+    let summary =
+        summarize_host_chat(host, sessions, root, chat_id).map_err(TakeOverError::SummaryFailed)?;
+    let outcome = handoff_chat(
+        root,
+        chat_id,
+        host_device,
+        host_name.map(str::to_string),
+        requester_device,
+        &summary,
+        now,
+        on_write,
+    )
+    .map_err(TakeOverError::Store)?;
+    // the host session for the chat is closed before the answer (spec 4.5)
+    if let Some(s) = sessions {
+        let _ = s.close(label, chat_id);
+    }
+    Ok(outcome)
+}
+
+/// Why a host take-over failed.
+#[derive(Debug)]
+pub enum TakeOverError {
+    NotOwned,
+    SummaryFailed(String),
+    Store(ChatStoreError),
+}
+
+/// Summarize on the desktop (the owner side of `ownership.request`): the replay stands in when
+/// no asker is available; the same handoff core writes the final note.
+#[allow(clippy::too_many_arguments)]
+pub fn desktop_handoff(
+    asker: Result<&dyn TitleAsker, Fallback>,
+    root: &Path,
+    chat_id: &str,
+    from_device: &str,
+    from_name: Option<String>,
+    to_device: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<HandoffOutcome, String> {
+    let (_, markdown) = chat_store::load(root, chat_id).map_err(|e| handoff_error_text(&e))?;
+    let meta = chat_store::meta_from_text(&markdown)
+        .map_err(|_| "the chat note could not be read".to_string())?
+        .ok_or_else(|| "not a chat note".to_string())?;
+    if chat_store::owner_allows(&meta, Some(from_device)).is_err() {
+        return Err("chat is not owned by this device".to_string());
+    }
+    let summary = summarize_handoff(root, chat_id, asker)?;
+    handoff_chat(
+        root,
+        chat_id,
+        from_device,
+        from_name,
+        to_device,
+        &summary,
+        now,
+        on_write,
+    )
+    .map_err(|e| handoff_error_text(&e))
+}
+
+fn handoff_error_text(e: &ChatStoreError) -> String {
+    match e {
+        ChatStoreError::NotFound(_) => "the chat note is missing".to_string(),
+        ChatStoreError::OwnershipChanged { .. } => "the chat ownership changed".to_string(),
+        ChatStoreError::Io(_) => "the chat note could not be written".to_string(),
+        ChatStoreError::Invalid(m) => m.clone(),
+    }
+}
+
+/// The host adopts the exact handoff note a desktop sent (`ownership.give`), validating owner
+/// and epoch through the store's one fenced function.
+pub fn host_adopt_give(
+    root: &Path,
+    chat_id: &str,
+    host_device: &str,
+    markdown: &str,
+    epoch: u32,
+    on_write: OnWrite,
+) -> Result<bool, String> {
+    match chat_store::adopt_owned_handoff(root, chat_id, host_device, markdown, epoch, on_write) {
+        Ok(_) => Ok(true),
+        Err(ChatStoreError::Invalid(_)) | Err(ChatStoreError::OwnershipChanged { .. }) => Ok(false),
+        Err(ChatStoreError::NotFound(_)) => Ok(false),
+        Err(ChatStoreError::Io(_)) => Err("the chat note could not be written".to_string()),
+    }
+}

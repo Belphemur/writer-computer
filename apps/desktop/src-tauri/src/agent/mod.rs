@@ -31,9 +31,11 @@ pub mod edit_inverse;
 pub mod env;
 pub mod events;
 pub mod files;
+pub mod follow;
 pub mod gate_source;
 #[cfg(test)]
 pub(crate) mod golden_tests;
+pub mod handoff;
 pub mod live_runs;
 pub mod mcp_menu;
 pub mod mcp_wiring;

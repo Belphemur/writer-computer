@@ -281,6 +281,120 @@ pub struct GatewayFlowArgs {
     pub flow_id: String,
 }
 
+/// One live-follow snapshot (`SPECs/server-mode-spec.md` §4.4): the note identity and owner, the
+/// host session state and ring tail after `after_seq`, and whether the asked seq was trimmed (or
+/// the follower lagged) so the desktop reads the note and resumes from `after_seq`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowSnapshot {
+    pub chat_id: String,
+    /// The host's `device.rs` id (equal to the note's `writer-chat-owner`), never `hostId`.
+    pub owner_device_id: String,
+    pub owner_epoch: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::agent::events::ChatSummary>,
+    pub state: crate::agent::events::AgentSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Last `seq` carried in this snapshot (or the requested `after_seq` when no events).
+    pub after_seq: u64,
+    pub events: Vec<crate::agent::events::AgentEventEnvelope>,
+    pub resync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FollowSubscribeArgs {
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FollowUnsubscribeArgs {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatReadArgs {
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReadReply {
+    pub markdown: String,
+    pub summary: crate::agent::events::ChatSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatActionArgs {
+    pub chat_id: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatActionReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::agent::events::ChatSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnershipTakeArgs {
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipTakeReply {
+    pub markdown: String,
+    pub epoch: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnershipGiveArgs {
+    pub chat_id: String,
+    pub markdown: String,
+    pub epoch: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipGiveReply {
+    pub accepted: bool,
+}
+
+/// The `ownership.request` Ask (`SPECs/server-mode-spec.md` §4.3–§4.5): the host asks the owning
+/// desktop to hand a chat to `host_device_id`. The reply is `accepted: true` with the final note
+/// and epoch, or `accepted: false` with a short reason.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnershipRequestArgs {
+    pub chat_id: String,
+    pub host_device_id: String,
+    pub requester: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipRequestReply {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// The arguments handed to the feature control seam: plain JSON for the config/status commands,
 /// a typed [`LoginArgs`] for the one secret-bearing command, a typed [`ConfigSet`] and a typed
 /// [`GatewayFlowArgs`].

@@ -14,7 +14,11 @@
 
 use super::devices;
 use super::identity;
-use super::protocol::{ConfigSet, ConfigView, ControlArgs, GatewayFlowArgs};
+use super::protocol::{
+    ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView,
+    ControlArgs, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs,
+    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeReply,
+};
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{
@@ -172,6 +176,23 @@ impl IpcHost for ControlHost {
     fn answer_agent_secret(&self, name: &str) -> bool {
         self.inner.answer_agent_secret(name)
     }
+
+    fn control_chat_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        self.inner.control_chat_sessions()
+    }
+
+    fn host_workspace_state(
+        &self,
+        label: &str,
+    ) -> Option<std::sync::Arc<crate::state::WorkspaceState>> {
+        self.inner.host_workspace_state(label)
+    }
+
+    fn feature_host(&self) -> Option<std::sync::Arc<dyn crate::features::host::Host>> {
+        self.inner.feature_host()
+    }
 }
 
 fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
@@ -218,7 +239,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 19] = [
+static TABLE: [&'static dyn Endpoint; 25] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
@@ -238,6 +259,12 @@ static TABLE: [&'static dyn Endpoint; 19] = [
     &GATEWAY_STATUS,
     &GATEWAY_VERIFICATION_ACCEPT,
     &GATEWAY_VERIFICATION_REJECT,
+    &FOLLOW_SUBSCRIBE,
+    &FOLLOW_UNSUBSCRIBE,
+    &CHAT_READ,
+    &CHAT_ACTION,
+    &OWNERSHIP_TAKE,
+    &OWNERSHIP_GIVE,
 ];
 
 pub fn table() -> &'static [&'static dyn Endpoint] {
@@ -1317,6 +1344,389 @@ static GATEWAY_VERIFICATION_REJECT: Adapted<GatewayVerificationCmd> = Adapted::n
     },
     CommandDescriptor {
         vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+// ----- follow.* / chat.* / ownership.* (SPECs/server-mode-spec.md §4.3–§4.5) -----
+
+fn host_device_id(data_dir: &Path) -> Result<String, IpcError> {
+    crate::device::existing_id(data_dir)
+        .ok_or_else(|| IpcError::new(ErrorCode::Internal, "the host identity is missing"))
+}
+
+fn map_chat_error(error: crate::agent::chat_store::ChatStoreError) -> IpcError {
+    use crate::agent::chat_store::ChatStoreError;
+    match error {
+        ChatStoreError::NotFound(_) => {
+            IpcError::new(ErrorCode::NotFound, "the chat note was not found")
+        }
+        ChatStoreError::OwnershipChanged { .. } => {
+            IpcError::new(ErrorCode::BadRequest, "the chat is not owned by this host")
+        }
+        ChatStoreError::Invalid(message) => IpcError::invalid_args(message),
+        ChatStoreError::Io(_) => {
+            IpcError::new(ErrorCode::Internal, "the chat note could not be written")
+        }
+    }
+}
+
+/// Load a chat note the host must own: a missing note is `not_found`, a note whose owner is
+/// another device (or legacy/unowned) is `bad_request` — the one read-only ownership check.
+fn load_host_owned_chat(
+    root: &Path,
+    chat_id: &str,
+    host_device: &str,
+) -> Result<(crate::agent::events::ChatSummary, String), IpcError> {
+    let (summary, markdown) =
+        crate::agent::chat_store::load(root, chat_id).map_err(map_chat_error)?;
+    if summary.owner.as_deref() != Some(host_device) {
+        return Err(IpcError::new(
+            ErrorCode::BadRequest,
+            "the chat is not owned by this host",
+        ));
+    }
+    Ok((summary, markdown))
+}
+
+fn host_writes(call: &Call) -> crate::agent::chat_store::WindowWrites {
+    let state = call.host.host_workspace_state(crate::serve::SERVE_LABEL);
+    crate::agent::chat_store::WindowWrites::for_state(crate::serve::SERVE_LABEL, state)
+}
+
+pub struct FollowSubscribeCmd;
+
+impl Rpc for FollowSubscribeCmd {
+    type Args = FollowSubscribeArgs;
+    type Reply = FollowSnapshot;
+
+    fn name(&self) -> &'static str {
+        "follow.subscribe"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: FollowSubscribeArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let host = ctx.host.clone();
+            let after = args.after_seq.unwrap_or(0);
+            let chat_id = args.chat_id;
+            blocking(move || {
+                let host_device = host_device_id(&data_dir)?;
+                let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
+                let meta = crate::agent::chat_store::meta_from_text(&markdown)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        IpcError::new(ErrorCode::Internal, "the chat note could not be read")
+                    })?;
+                let sessions = host.control_chat_sessions();
+                let (state, events, gap) = match &sessions {
+                    Some(sessions) => {
+                        sessions.follow_snapshot(crate::serve::SERVE_LABEL, &chat_id, after)
+                    }
+                    None => (
+                        crate::agent::events::AgentSessionState::Ended,
+                        Vec::new(),
+                        after > 0,
+                    ),
+                };
+                let lagged = sessions
+                    .as_ref()
+                    .is_some_and(|s| s.follow_hub().take_lagged(&chat_id));
+                let after_seq = events.last().map(|e| e.seq).unwrap_or(after);
+                Ok(FollowSnapshot {
+                    chat_id,
+                    owner_device_id: host_device,
+                    owner_epoch: meta.owner_epoch.unwrap_or(0),
+                    summary: Some(summary),
+                    state,
+                    session_id: meta.session_id,
+                    after_seq,
+                    events,
+                    resync: gap || lagged,
+                })
+            })
+            .await
+        })
+    }
+}
+
+static FOLLOW_SUBSCRIBE: Adapted<FollowSubscribeCmd> = Adapted::new(
+    FollowSubscribeCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct FollowUnsubscribeCmd;
+
+impl Rpc for FollowUnsubscribeCmd {
+    type Args = FollowUnsubscribeArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "follow.unsubscribe"
+    }
+
+    fn call(
+        &self,
+        _ctx: Call,
+        _args: FollowUnsubscribeArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        // The connection owns the subscription table; the server removes the subscription on
+        // the `Unsubscribe` frame (or on a successful call to this command).
+        Box::pin(async { Ok(EmptyReply {}) })
+    }
+}
+
+static FOLLOW_UNSUBSCRIBE: Adapted<FollowUnsubscribeCmd> = Adapted::new(
+    FollowUnsubscribeCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct ChatReadCmd;
+
+impl Rpc for ChatReadCmd {
+    type Args = ChatReadArgs;
+    type Reply = ChatReadReply;
+
+    fn name(&self) -> &'static str {
+        "chat.read"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatReadArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let chat_id = args.chat_id;
+            blocking(move || {
+                let host_device = host_device_id(&data_dir)?;
+                let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
+                Ok(ChatReadReply { markdown, summary })
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_READ: Adapted<ChatReadCmd> = Adapted::new(
+    ChatReadCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct ChatActionCmd;
+
+impl Rpc for ChatActionCmd {
+    type Args = ChatActionArgs;
+    type Reply = ChatActionReply;
+
+    fn name(&self) -> &'static str {
+        "chat.action"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatActionArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            use crate::agent::chat_store::ChatAction;
+            let action = match args.action.as_str() {
+                "rename" => ChatAction::Rename,
+                "pin" => ChatAction::Pin,
+                "unpin" => ChatAction::Unpin,
+                "archive" => ChatAction::Archive,
+                "unarchive" => ChatAction::Unarchive,
+                "delete" => ChatAction::Delete,
+                _ => return Err(IpcError::invalid_args("unknown chat action")),
+            };
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let chat_id = args.chat_id;
+            let title = args.title;
+            let writes = host_writes(&ctx);
+            blocking(move || {
+                let host_device = host_device_id(&data_dir)?;
+                let (_summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
+                let meta = crate::agent::chat_store::meta_from_text(&markdown)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        IpcError::new(ErrorCode::Internal, "the chat note could not be read")
+                    })?;
+                let expected = crate::agent::chat_store::ExpectedWriter::from_meta(&meta);
+                let summary = crate::agent::chat_store::action_with(
+                    &root,
+                    &chat_id,
+                    action,
+                    title.as_deref(),
+                    true,
+                    &expected,
+                    Some(&host_device),
+                    &writes,
+                )
+                .map_err(map_chat_error)?;
+                Ok(ChatActionReply { summary })
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_ACTION: Adapted<ChatActionCmd> = Adapted::new(
+    ChatActionCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+/// The long handoff deadline: the branch-summary budget (180 s) plus margin (spec §4.3).
+pub const OWNERSHIP_TAKE_TIMEOUT: Duration = Duration::from_secs(200);
+
+pub struct OwnershipTakeCmd;
+
+impl Rpc for OwnershipTakeCmd {
+    type Args = OwnershipTakeArgs;
+    type Reply = OwnershipTakeReply;
+
+    fn name(&self) -> &'static str {
+        "ownership.take"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: OwnershipTakeArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let requester = call_device_id(&ctx);
+            if requester.is_empty() {
+                return Err(IpcError::new(
+                    ErrorCode::Unauthorized,
+                    "the requesting device is unknown",
+                ));
+            }
+            let writes = host_writes(&ctx);
+            let host = ctx.host.clone();
+            let chat_id = args.chat_id;
+            blocking(move || {
+                let host_device = host_device_id(&data_dir)?;
+                let host_name = identity::load(&data_dir).ok().map(|i| i.name);
+                let feature_host = host.feature_host();
+                let sessions = host.control_chat_sessions();
+                let outcome = crate::agent::handoff::host_take_over(
+                    feature_host.as_deref(),
+                    sessions.as_deref(),
+                    &root,
+                    &chat_id,
+                    &host_device,
+                    host_name.as_deref(),
+                    &requester,
+                    crate::features::recovery::now_ms() as i64,
+                    &writes,
+                )
+                .map_err(|e| match e {
+                    crate::agent::handoff::TakeOverError::NotOwned => {
+                        IpcError::new(ErrorCode::BadRequest, "the chat is not owned by this host")
+                    }
+                    crate::agent::handoff::TakeOverError::SummaryFailed(_) => {
+                        IpcError::new(ErrorCode::Internal, "the handoff summary failed")
+                    }
+                    crate::agent::handoff::TakeOverError::Store(e) => map_chat_error(e),
+                })?;
+                Ok(OwnershipTakeReply {
+                    markdown: outcome.markdown,
+                    epoch: outcome.epoch,
+                })
+            })
+            .await
+        })
+    }
+}
+
+static OWNERSHIP_TAKE: Adapted<OwnershipTakeCmd> = Adapted::new(
+    OwnershipTakeCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: OWNERSHIP_TAKE_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct OwnershipGiveCmd;
+
+impl Rpc for OwnershipGiveCmd {
+    type Args = OwnershipGiveArgs;
+    type Reply = OwnershipGiveReply;
+
+    fn name(&self) -> &'static str {
+        "ownership.give"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: OwnershipGiveArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let writes = host_writes(&ctx);
+            let chat_id = args.chat_id;
+            let markdown = args.markdown;
+            let epoch = args.epoch;
+            blocking(move || {
+                let host_device = host_device_id(&data_dir)?;
+                let accepted = crate::agent::handoff::host_adopt_give(
+                    &root,
+                    &chat_id,
+                    &host_device,
+                    &markdown,
+                    epoch,
+                    &writes,
+                )
+                .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
+                Ok(OwnershipGiveReply { accepted })
+            })
+            .await
+        })
+    }
+}
+
+static OWNERSHIP_GIVE: Adapted<OwnershipGiveCmd> = Adapted::new(
+    OwnershipGiveCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
         timeout: DEFAULT_CALL_TIMEOUT,
         feature: None,
         tools: &[],

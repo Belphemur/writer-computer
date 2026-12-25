@@ -559,4 +559,16 @@ impl IpcHost for ServeHost {
     fn answer_agent_secret(&self, name: &str) -> bool {
         crate::features::answer_secret(self, name)
     }
+
+    fn control_chat_sessions(&self) -> Option<Arc<crate::agent::session::AgentSessions>> {
+        crate::features::control_chat_sessions(self)
+    }
+
+    fn host_workspace_state(&self, label: &str) -> Option<Arc<crate::state::WorkspaceState>> {
+        self.inner.state.get(label)
+    }
+
+    fn feature_host(&self) -> Option<Arc<dyn crate::features::host::Host>> {
+        Some(Arc::new(self.clone()))
+    }
 }

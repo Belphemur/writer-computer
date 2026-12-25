@@ -677,6 +677,8 @@ struct TestHost {
     /// (name, chat_id, request_id, project) pending agent secret targets.
     pending_secrets: std::sync::Mutex<Vec<(String, String, String, String)>>,
     answered_secrets: std::sync::Mutex<Vec<String>>,
+    chat_sessions: std::sync::Mutex<Option<std::sync::Arc<crate::agent::session::AgentSessions>>>,
+    workspace_state: Option<std::sync::Arc<crate::state::WorkspaceState>>,
 }
 
 impl TestHost {
@@ -731,6 +733,10 @@ impl TestHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn set_chat_sessions(&self, sessions: std::sync::Arc<crate::agent::session::AgentSessions>) {
+        *self.chat_sessions.lock().unwrap_or_else(|e| e.into_inner()) = Some(sessions);
     }
 }
 
@@ -818,6 +824,22 @@ impl IpcHost for TestHost {
         }
         had
     }
+
+    fn control_chat_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        self.chat_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn host_workspace_state(
+        &self,
+        _label: &str,
+    ) -> Option<std::sync::Arc<crate::state::WorkspaceState>> {
+        self.workspace_state.clone()
+    }
 }
 
 struct Setup {
@@ -891,6 +913,8 @@ async fn setup_with_live_features(
         spawn_identity: std::sync::Mutex::new(Some(spawn_identity)),
         pending_secrets: std::sync::Mutex::new(Vec::new()),
         answered_secrets: std::sync::Mutex::new(Vec::new()),
+        chat_sessions: std::sync::Mutex::new(None),
+        workspace_state: None,
     });
     let host = Arc::new(ControlHost::new(
         test_host.clone(),
@@ -3525,6 +3549,506 @@ fn an_unread_large_reply_releases_the_slot_within_the_write_deadline_and_on_revo
             "the unread reply kept the only session slot after revoke"
         );
         drop(blocked);
+        setup.shutdown().await;
+    });
+}
+
+// ----- server mode phase 8: follow / chat / ownership control rows -----
+
+fn fixture_note() -> (String, String) {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let meta = crate::agent::chat_store::meta_from_text(&text)
+        .unwrap()
+        .unwrap();
+    (meta.chat_id, text)
+}
+
+fn host_owned_note(setup: &Setup, owner: &str) -> String {
+    let (chat_id, text) = fixture_note();
+    std::fs::create_dir_all(setup._vault.join("Projects/Demo")).unwrap();
+    crate::agent::chat_store::save(&setup._vault, &chat_id, &text, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &setup._vault,
+        &chat_id,
+        owner,
+        setup.now() as i64,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    chat_id
+}
+
+fn wire<T: serde::Serialize>(args: &T) -> rmpv::Value {
+    crate::ipc::protocol::to_wire(args).unwrap()
+}
+
+async fn call_cmd(
+    setup: &Setup,
+    cmd: &str,
+    device: &str,
+    args: rmpv::Value,
+) -> Result<rmpv::Value, crate::ipc::protocol::IpcError> {
+    let endpoint = commands::find(cmd).unwrap();
+    dispatch_endpoint(
+        endpoint,
+        &setup.host,
+        device,
+        args,
+        endpoint.descriptor().timeout,
+    )
+    .await
+}
+
+#[test]
+fn ownership_and_follow_descriptors_cover_their_handlers() {
+    let timeout = |name: &str| commands::find(name).unwrap().descriptor().timeout;
+    for name in [
+        "follow.subscribe",
+        "follow.unsubscribe",
+        "chat.read",
+        "chat.action",
+        "ownership.take",
+        "ownership.give",
+    ] {
+        let endpoint = commands::find(name).unwrap_or_else(|| panic!("{name} missing"));
+        assert_eq!(endpoint.descriptor().feature, None);
+    }
+    assert!(timeout("ownership.take") >= std::time::Duration::from_secs(185));
+}
+
+#[test]
+fn follow_snapshot_shape_and_non_owner_refusals() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+
+        let reply = call_cmd(
+            &setup,
+            "follow.subscribe",
+            "desk-1",
+            wire(&super::protocol::FollowSubscribeArgs {
+                chat_id: chat_id.clone(),
+                after_seq: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let json = to_json(reply.clone());
+        assert_eq!(json["chatId"], chat_id);
+        assert_eq!(json["ownerDeviceId"], host_device);
+        assert_eq!(json["ownerEpoch"], 1);
+        assert!(json["summary"].is_object());
+        assert_eq!(json["state"], "ended");
+        assert_eq!(json["afterSeq"], 0);
+        assert_eq!(json["events"].as_array().unwrap().len(), 0);
+        assert_eq!(json["resync"], false);
+
+        // a follower ahead of an empty history asks for a resync
+        let ahead = call_cmd(
+            &setup,
+            "follow.subscribe",
+            "desk-1",
+            wire(&super::protocol::FollowSubscribeArgs {
+                chat_id: chat_id.clone(),
+                after_seq: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(ahead)["resync"], true);
+
+        // a non-host-owned chat is refused with bad_request
+        let (other_id, other_text) = fixture_note();
+        let other_id = other_id; // the same fixture id in another vault copy
+        let _ = other_id;
+        // create a second note in the same vault with another chat id by replacing the id
+        let other_chat = uuid::Uuid::new_v4().to_string();
+        let other_md = other_text.replace(
+            &format!("writer-chat-id: {}", chat_id),
+            &format!("writer-chat-id: {}", other_chat),
+        );
+        crate::agent::chat_store::save(&setup._vault, &other_chat, &other_md, None).unwrap();
+        crate::agent::chat_store::claim_if_unowned(
+            &setup._vault,
+            &other_chat,
+            "other-device",
+            setup.now() as i64,
+            &crate::agent::chat_store::Quiet,
+        )
+        .unwrap();
+        for cmd in ["follow.subscribe", "chat.read", "ownership.take"] {
+            let args = if cmd == "chat.read" {
+                wire(&super::protocol::ChatReadArgs {
+                    chat_id: other_chat.clone(),
+                })
+            } else if cmd == "ownership.take" {
+                wire(&super::protocol::OwnershipTakeArgs {
+                    chat_id: other_chat.clone(),
+                })
+            } else {
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: other_chat.clone(),
+                    after_seq: None,
+                })
+            };
+            let err = call_cmd(&setup, cmd, "desk-1", args).await.unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::ipc::protocol::ErrorCode::BadRequest,
+                "{cmd}: {err:?}"
+            );
+            assert!(err.message.contains("not owned"), "{cmd}: {}", err.message);
+        }
+        let err = call_cmd(
+            &setup,
+            "chat.action",
+            "desk-1",
+            wire(&super::protocol::ChatActionArgs {
+                chat_id: other_chat.clone(),
+                action: "archive".into(),
+                title: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::protocol::ErrorCode::BadRequest);
+
+        // a missing note is not_found
+        let missing = call_cmd(
+            &setup,
+            "chat.read",
+            "desk-1",
+            wire(&super::protocol::ChatReadArgs {
+                chat_id: uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code, crate::ipc::protocol::ErrorCode::NotFound);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn chat_read_and_actions_on_a_host_owned_chat() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+
+        let read = call_cmd(
+            &setup,
+            "chat.read",
+            "desk-1",
+            wire(&super::protocol::ChatReadArgs {
+                chat_id: chat_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let json = to_json(read);
+        assert!(json["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("writer-chat-id"));
+        assert_eq!(json["summary"]["owner"], host_device);
+
+        // rename, pin, archive, unarchive, delete
+        for (action, title, expect_title) in [
+            ("rename", Some("Renamed onsite"), Some("Renamed onsite")),
+            ("pin", None, None),
+            ("archive", None, None),
+            ("unarchive", None, None),
+        ] {
+            let reply = call_cmd(
+                &setup,
+                "chat.action",
+                "desk-1",
+                wire(&super::protocol::ChatActionArgs {
+                    chat_id: chat_id.clone(),
+                    action: action.into(),
+                    title: title.map(str::to_string),
+                }),
+            )
+            .await
+            .unwrap();
+            let json = to_json(reply);
+            if let Some(expected) = expect_title {
+                assert_eq!(json["summary"]["title"], expected);
+            }
+            if action == "archive" {
+                assert_eq!(json["summary"]["archived"], true);
+            }
+            if action == "unarchive" {
+                assert_eq!(json["summary"]["archived"], false);
+            }
+        }
+        let deleted = call_cmd(
+            &setup,
+            "chat.action",
+            "desk-1",
+            wire(&super::protocol::ChatActionArgs {
+                chat_id: chat_id.clone(),
+                action: "delete".into(),
+                title: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(to_json(deleted).get("summary").is_none());
+        assert!(crate::agent::chat_store::load(&setup._vault, &chat_id).is_err());
+        let unknown = call_cmd(
+            &setup,
+            "chat.action",
+            "desk-1",
+            wire(&super::protocol::ChatActionArgs {
+                chat_id: chat_id.clone(),
+                action: "explode".into(),
+                title: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+
+        let taken = call_cmd(
+            &setup,
+            "ownership.take",
+            "desk-1",
+            wire(&super::protocol::OwnershipTakeArgs {
+                chat_id: chat_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let json = to_json(taken.clone());
+        let markdown = json["markdown"].as_str().unwrap().to_string();
+        let epoch = json["epoch"].as_u64().unwrap() as u32;
+        assert_eq!(epoch, 2);
+        let meta = crate::agent::chat_store::meta_from_text(&markdown)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.owner.as_deref(), Some("desk-1"));
+        assert_eq!(meta.owner_epoch, Some(2));
+        assert!(markdown.contains("<!-- writer:handoff "));
+        assert!(markdown.contains("\"to\":\"desk-1\""));
+        // never a session id after a handoff
+        assert!(meta.session_id.is_none());
+        // the vault note is now desk-1 owned
+        let (summary, disk) = crate::agent::chat_store::load(&setup._vault, &chat_id).unwrap();
+        assert_eq!(summary.owner.as_deref(), Some("desk-1"));
+        assert_eq!(disk, markdown);
+
+        // desk-1 hands it back to the host: write a host-owned note from desk-1 and give it
+        let disk_meta = crate::agent::chat_store::meta_from_text(&disk)
+            .unwrap()
+            .unwrap();
+        let expected = crate::agent::chat_store::ExpectedWriter::from_meta(&disk_meta);
+        let (handed_back, epoch3) = crate::agent::chat_store::handoff(
+            &setup._vault,
+            &chat_id,
+            &expected,
+            &host_device,
+            crate::agent::chat_store::HandoffComment {
+                from: "desk-1".into(),
+                from_name: Some("Desk".into()),
+                to: host_device.clone(),
+                epoch: 0,
+                at: 0,
+                source: crate::agent::chat_store::HandoffSource::Replay,
+                reason: None,
+                summary: "summary".into(),
+            },
+            setup.now() as i64,
+            &crate::agent::chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(epoch3, 3);
+        // restore the disk copy to desk-1's state is not needed: adopt accepts a lower disk
+        // epoch fence (the disk is still desk-1/2) and writes host/3
+        let given = call_cmd(
+            &setup,
+            "ownership.give",
+            "desk-1",
+            wire(&super::protocol::OwnershipGiveArgs {
+                chat_id: chat_id.clone(),
+                markdown: handed_back.clone(),
+                epoch: epoch3,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(given)["accepted"], true);
+        let (after, after_disk) = crate::agent::chat_store::load(&setup._vault, &chat_id).unwrap();
+        assert_eq!(after.owner.as_deref(), Some(host_device.as_str()));
+        assert_eq!(after.owner_epoch, Some(3));
+        assert_eq!(after_disk, handed_back);
+
+        // idempotent same-epoch replay accepted; different bytes at the same epoch refused
+        let again = call_cmd(
+            &setup,
+            "ownership.give",
+            "desk-1",
+            wire(&super::protocol::OwnershipGiveArgs {
+                chat_id: chat_id.clone(),
+                markdown: handed_back.clone(),
+                epoch: epoch3,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(again)["accepted"], true);
+        let bad = call_cmd(
+            &setup,
+            "ownership.give",
+            "desk-1",
+            wire(&super::protocol::OwnershipGiveArgs {
+                chat_id: chat_id.clone(),
+                markdown: handed_back.replace("writer-chat-title:", "writer-chat-title: x"),
+                epoch: epoch3,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(bad)["accepted"], false);
+        // the host refuses to take a chat it does not own
+        // host owns it again after the give, and desk-2 can take it
+        let taken2 = call_cmd(
+            &setup,
+            "ownership.take",
+            "desk-2",
+            wire(&super::protocol::OwnershipTakeArgs {
+                chat_id: chat_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(taken2)["epoch"], 4);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = std::sync::Arc::new(crate::agent::session::AgentSessions::with_timing(
+            crate::agent::session::Timing::default(),
+        ));
+        setup
+            .test_host
+            .set_chat_sessions(std::sync::Arc::clone(&sessions));
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let Connected::Welcome { mut client, .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Welcome");
+        };
+        let (sub_id, snapshot) = client
+            .subscribe(
+                "follow",
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let snap = to_json(snapshot);
+        assert_eq!(snap["chatId"], chat_id);
+        assert_eq!(snap["ownerDeviceId"], host_device);
+        assert_eq!(snap["resync"], false);
+
+        let hub = sessions.follow_hub();
+        let env = |seq: u64| crate::agent::events::AgentEventEnvelope {
+            chat_id: chat_id.clone(),
+            seq,
+            event: crate::agent::events::AgentEvent::Notice {
+                text: format!("event {seq}"),
+                lasting: false,
+            },
+        };
+        hub.publish(&env(1));
+        let frame = tokio::time::timeout(Duration::from_secs(2), client.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match frame {
+            ControlFrame::Event(ev) => {
+                assert_eq!(ev.id, sub_id);
+                assert_eq!(ev.seq, 1);
+                assert_eq!(
+                    to_json(ev.event)["type"],
+                    "notice",
+                    "the event payload is the shared AgentEvent shape"
+                );
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+        hub.publish(&env(2));
+        let frame = tokio::time::timeout(Duration::from_secs(2), client.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match frame {
+            ControlFrame::Event(ev) => assert_eq!((ev.id, ev.seq), (sub_id, 2)),
+            other => panic!("expected Event, got {other:?}"),
+        }
+        client.unsubscribe(sub_id).await.unwrap();
+        // wait for the server to consume the Unsubscribe frame, then publish again; a ping
+        // answer must be the next frame (no stray event)
+        hub.publish(&env(3));
+        let _ = client.ping().await.unwrap();
+        // the subscription is gone from the hub (once the frame was handled)
+        let mut gone = false;
+        for _ in 0..40 {
+            if hub.subscriber_count(&chat_id) == 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gone, "the server removed the hub subscriber");
+
+        // a slow follower is marked lagged; its next subscribe answers resync true
+        hub.mark_lagged(&chat_id);
+        let (_id2, snapshot2) = client
+            .subscribe(
+                "follow",
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(snapshot2)["resync"], true);
         setup.shutdown().await;
     });
 }

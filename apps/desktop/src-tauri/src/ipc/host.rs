@@ -131,6 +131,26 @@ pub trait Host: Send + Sync + 'static {
     fn answer_agent_secret(&self, _name: &str) -> bool {
         false
     }
+    /// The host's chat session store for control follow/ownership/actions (`None` when no host
+    /// agent feature is live): the gateway's `AgentSessions`, ensured lazily on demand.
+    fn control_chat_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
+    /// The workspace state of window `label`, for the host control channel's own-write marks.
+    fn host_workspace_state(
+        &self,
+        _label: &str,
+    ) -> Option<std::sync::Arc<crate::state::WorkspaceState>> {
+        None
+    }
+    /// The composition-root host port (the `features::host::Host` of the headless host), for
+    /// control handoff summaries that ask the chat's backend for one-shot output. `None` on a
+    /// test host and on the desktop.
+    fn feature_host(&self) -> Option<std::sync::Arc<dyn crate::features::host::Host>> {
+        None
+    }
 }
 
 /// An online run that wants secrets, as the app observed it: what the approval card shows and what

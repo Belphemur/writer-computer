@@ -15,10 +15,13 @@ use super::devices;
 use super::identity::ControlIdentity;
 use super::pairing;
 use super::protocol::{
-    write_frame_within, Call, ControlError, ControlErrorCode, ControlFrame, PairIssued, Ping, Pong,
-    Reply, ReplyTo, Subscribe, Welcome,
+    write_frame_within, Call, ControlError, ControlErrorCode, ControlFrame, Event as ControlEvent,
+    FollowSubscribeArgs, FollowUnsubscribeArgs, PairIssued, Ping, Pong, Reply, ReplyTo, Subscribe,
+    Subscribed, Unsubscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
+use crate::agent::follow::FollowQueue;
+use crate::agent::session::Sink;
 use crate::ipc::host::Host as IpcHost;
 use crate::ipc::protocol::IpcError;
 use crate::ipc::registry::{Endpoint, Origin};
@@ -26,12 +29,14 @@ use crate::ipc::ErrorCode;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
 /// Server limits (SPECs/server-mode-spec.md §4.1); tests shrink them.
@@ -630,8 +635,56 @@ async fn authenticate(
     }
 }
 
+struct Subscription {
+    hub: Arc<crate::agent::follow::FollowHub>,
+    hub_id: u64,
+}
+
+enum Outbound {
+    Event {
+        frame: ControlFrame,
+        queue: Arc<FollowQueue>,
+    },
+    Lagged {
+        server_id: u64,
+        hub: Arc<crate::agent::follow::FollowHub>,
+        hub_id: u64,
+        chat_id: String,
+    },
+}
+
+fn remove_subscription(subs: &mut HashMap<u64, Subscription>, id: u64) {
+    if let Some(sub) = subs.remove(&id) {
+        sub.hub.unsubscribe(sub.hub_id);
+    }
+}
+
+async fn write_split_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &ControlFrame,
+    timeout: Duration,
+) -> bool {
+    crate::control::protocol::with_deadline(timeout, super::protocol::write_frame(writer, frame))
+        .await
+        .is_ok()
+}
+
+async fn send_split_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    id: u64,
+    error: ControlError,
+    timeout: Duration,
+) -> bool {
+    let reply = ControlFrame::Reply(Reply {
+        id,
+        to: ReplyTo::Call,
+        outcome: Err(error),
+    });
+    write_split_frame(writer, &reply, timeout).await
+}
+
 async fn session(
-    mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    stream: TlsStream<tokio::net::TcpStream>,
     host: Arc<ControlHost>,
     limits: ServerLimits,
     auth: SessionAuth,
@@ -639,23 +692,46 @@ async fn session(
     mut watch: devices::DeviceWatch,
 ) {
     let write_timeout = limits.write_timeout;
-    loop {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
+    let mut subs: HashMap<u64, Subscription> = HashMap::new();
+    'session: loop {
         if watch.is_revoked() {
             log::debug!(target: "control", "connection closed: the device was revoked");
-            let _ = send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
-            shutdown_bounded(&mut stream, write_timeout).await;
-            break;
+            let _ =
+                send_split_error(&mut writer, 0, ControlError::unauthorized(), write_timeout).await;
+            let _ = tokio::time::timeout(write_timeout, writer.shutdown()).await;
+            break 'session;
         }
         let read = tokio::select! {
             _ = watch.changed() => {
                 log::debug!(target: "control", "connection closed: the device was revoked");
-                let _ = send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
-                shutdown_bounded(&mut stream, write_timeout).await;
-                break;
+                let _ = send_split_error(&mut writer, 0, ControlError::unauthorized(), write_timeout).await;
+                let _ = tokio::time::timeout(write_timeout, writer.shutdown()).await;
+                break 'session;
+            }
+            out = out_rx.recv() => {
+                match out {
+                    Some(Outbound::Event { frame, queue }) => {
+                        let ok = write_split_frame(&mut writer, &frame, write_timeout).await;
+                        queue.done();
+                        if !ok {
+                            break 'session;
+                        }
+                    }
+                    Some(Outbound::Lagged { server_id, hub, hub_id, chat_id }) => {
+                        if subs.get(&server_id).is_some_and(|s| s.hub_id == hub_id) {
+                            remove_subscription(&mut subs, server_id);
+                            hub.mark_lagged(&chat_id);
+                        }
+                    }
+                    None => break 'session,
+                }
+                continue;
             }
             r = tokio::time::timeout(
                 limits.idle_timeout,
-                super::protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES),
+                super::protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
             ) => r,
         };
         let frame = match read {
@@ -664,7 +740,7 @@ async fn session(
                 break;
             }
             Ok(Err(error)) => {
-                let _ = send_error(&mut stream, 0, error, write_timeout).await;
+                let _ = send_split_error(&mut writer, 0, error, write_timeout).await;
                 break;
             }
             Ok(Ok(None)) => break,
@@ -684,28 +760,27 @@ async fn session(
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
                 let _ =
-                    send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
-                shutdown_bounded(&mut stream, write_timeout).await;
+                    send_split_error(&mut writer, 0, ControlError::unauthorized(), write_timeout)
+                        .await;
                 break;
             }
             _ => {
                 log::error!(target: "control", "the device store could not be read");
-                let _ = send_error(
-                    &mut stream,
+                let _ = send_split_error(
+                    &mut writer,
                     0,
                     ControlError::internal("the device store is unavailable"),
                     write_timeout,
                 )
                 .await;
-                shutdown_bounded(&mut stream, write_timeout).await;
                 break;
             }
         }
         let tag = frame.tag();
         match frame {
             ControlFrame::Ping(Ping { nonce }) => {
-                if !write_frame_within(
-                    &mut stream,
+                if !write_split_frame(
+                    &mut writer,
                     &ControlFrame::Pong(Pong { nonce }),
                     write_timeout,
                 )
@@ -716,46 +791,156 @@ async fn session(
             }
             ControlFrame::Call(Call { id, cmd, args }) => {
                 // a revocation during the call lets this call answer, then the loop's revoked
-                // check ends the session before the next frame (a client revoking itself still
-                // gets its reply; an unread reply is bounded by the write deadline above)
+                // check ends the session before the next frame
+                let unsub_id = if cmd == "follow.unsubscribe" {
+                    crate::ipc::protocol::from_value::<FollowUnsubscribeArgs>(args.clone())
+                        .ok()
+                        .map(|a| a.id)
+                } else {
+                    None
+                };
                 let outcome = dispatch_call(&host, &auth.device_id, &cmd, args).await;
+                if outcome.is_ok() {
+                    if let Some(unsub) = unsub_id {
+                        remove_subscription(&mut subs, unsub);
+                    }
+                }
                 let reply = ControlFrame::Reply(Reply {
                     id,
                     to: ReplyTo::Call,
                     outcome: outcome.map_err(ControlError::from),
                 });
-                if !write_frame_within(&mut stream, &reply, write_timeout).await {
+                if !write_split_frame(&mut writer, &reply, write_timeout).await {
                     break;
                 }
             }
-            ControlFrame::Subscribe(Subscribe { id, .. }) => {
-                // No subscription topics exist until the follow command lands: refuse explicitly
-                // on the same reply channel with a fixed message (never echoing the client topic).
-                let reply = ControlFrame::Reply(Reply {
+            ControlFrame::Subscribe(Subscribe { id, topic, args }) => {
+                if topic != "follow" {
+                    // Only follow exists; refuse explicitly on the same reply channel with a fixed
+                    // message (never echoing the client topic).
+                    let reply = ControlFrame::Reply(Reply {
+                        id,
+                        to: ReplyTo::Call,
+                        outcome: Err(ControlError::new(
+                            ControlErrorCode::UnknownCommand,
+                            "no subscription topic",
+                        )),
+                    });
+                    if !write_split_frame(&mut writer, &reply, write_timeout).await {
+                        break;
+                    }
+                    continue;
+                }
+                let chat_id =
+                    match crate::ipc::protocol::from_value::<FollowSubscribeArgs>(args.clone()) {
+                        Ok(a) => a.chat_id,
+                        Err(_) => {
+                            let reply = ControlFrame::Reply(Reply {
+                                id,
+                                to: ReplyTo::Call,
+                                outcome: Err(ControlError::invalid_args(
+                                    "invalid follow arguments",
+                                )),
+                            });
+                            if !write_split_frame(&mut writer, &reply, write_timeout).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                let snapshot_value =
+                    match dispatch_call(&host, &auth.device_id, "follow.subscribe", args).await {
+                        Ok(value) => value,
+                        Err(error) => {
+                            let reply = ControlFrame::Reply(Reply {
+                                id,
+                                to: ReplyTo::Call,
+                                outcome: Err(ControlError::from(error)),
+                            });
+                            if !write_split_frame(&mut writer, &reply, write_timeout).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                remove_subscription(&mut subs, id);
+                if let Some(sessions) = host.control_chat_sessions() {
+                    let hub = sessions.follow_hub();
+                    let queue = Arc::new(FollowQueue::default());
+                    let dropped = Arc::new(AtomicBool::new(false));
+                    let out_tx_sink = out_tx.clone();
+                    let hub_sink = Arc::clone(&hub);
+                    let queue_sink = Arc::clone(&queue);
+                    let dropped_sink = Arc::clone(&dropped);
+                    let chat_id_sink = chat_id.clone();
+                    // reserve a hub id lazily: the sink needs it for the lagged notice, so wrap it
+                    // in an Arc<AtomicU64> filled right after subscribe
+                    let hub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let hub_id_sink = Arc::clone(&hub_id_cell);
+                    let sink: Sink = Arc::new(move |env| {
+                        if dropped_sink.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if !queue_sink.try_push() {
+                            if !dropped_sink.swap(true, Ordering::AcqRel) {
+                                let _ = out_tx_sink.send(Outbound::Lagged {
+                                    server_id: id,
+                                    hub: Arc::clone(&hub_sink),
+                                    hub_id: hub_id_sink.load(Ordering::Acquire),
+                                    chat_id: chat_id_sink.clone(),
+                                });
+                            }
+                            return;
+                        }
+                        let event = match crate::ipc::protocol::to_wire(&env.event) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                queue_sink.done();
+                                return;
+                            }
+                        };
+                        let frame = ControlFrame::Event(ControlEvent {
+                            id,
+                            seq: env.seq,
+                            event,
+                        });
+                        if out_tx_sink
+                            .send(Outbound::Event {
+                                frame,
+                                queue: Arc::clone(&queue_sink),
+                            })
+                            .is_err()
+                        {
+                            queue_sink.done();
+                        }
+                    });
+                    let hub_id = hub.subscribe(&chat_id, sink);
+                    hub_id_cell.store(hub_id, Ordering::Release);
+                    subs.insert(id, Subscription { hub, hub_id });
+                }
+                let subscribed = ControlFrame::Subscribed(Subscribed {
                     id,
-                    to: ReplyTo::Call,
-                    outcome: Err(ControlError::new(
-                        ControlErrorCode::UnknownCommand,
-                        "no subscription topic",
-                    )),
+                    snapshot: snapshot_value,
                 });
-                if !write_frame_within(&mut stream, &reply, write_timeout).await {
+                if !write_split_frame(&mut writer, &subscribed, write_timeout).await {
                     break;
                 }
             }
-            ControlFrame::Unsubscribe(_)
-            | ControlFrame::Reply(_)
+            ControlFrame::Unsubscribe(Unsubscribe { id }) => {
+                remove_subscription(&mut subs, id);
+            }
+            ControlFrame::Reply(_)
             | ControlFrame::Pong(_)
             | ControlFrame::Event(_)
             | ControlFrame::Subscribed(_) => {
                 // Stray/answer frames from the client are harmless no-ops (symmetric with the
-                // client): no subscriptions are open in this phase and the host asked nothing.
+                // client).
                 log::debug!(target: "control", "ignored stray frame {tag}");
             }
             _ => {
                 log::debug!(target: "control", "unexpected frame {tag}");
-                let _ = send_error(
-                    &mut stream,
+                let _ = send_split_error(
+                    &mut writer,
                     0,
                     ControlError::bad_request("unexpected frame"),
                     write_timeout,
@@ -765,6 +950,10 @@ async fn session(
             }
         }
     }
+    for (_, sub) in subs.drain() {
+        sub.hub.unsubscribe(sub.hub_id);
+    }
+    let _ = tokio::time::timeout(write_timeout, writer.shutdown()).await;
 }
 
 async fn dispatch_call(

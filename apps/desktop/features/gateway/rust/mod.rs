@@ -919,6 +919,15 @@ impl Feature for Gateway {
         let agent = rt.inner.lock().host_agent.clone()?;
         agent.existing_sessions()
     }
+
+    fn control_chat_sessions(
+        &self,
+        host: &dyn Host,
+    ) -> Option<Arc<crate::agent::session::AgentSessions>> {
+        let rt = runtime(host)?;
+        let agent = rt.inner.lock().host_agent.clone()?;
+        agent.ensured_sessions()
+    }
 }
 
 #[cfg(test)]

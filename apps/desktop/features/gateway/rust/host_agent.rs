@@ -385,6 +385,12 @@ impl HostAgent {
         self.sessions.lock().clone()
     }
 
+    /// The session store, built lazily if needed (control follow/ownership only: a paired desktop
+    /// explicitly asked, unlike a tool lookup).
+    pub fn ensured_sessions(&self) -> Option<Arc<AgentSessions>> {
+        self.sessions().ok()
+    }
+
     /// Whether this host still holds a session for `chat_id` (removed when its process exits).
     #[cfg(test)]
     pub fn has_session(&self, chat_id: &str) -> bool {

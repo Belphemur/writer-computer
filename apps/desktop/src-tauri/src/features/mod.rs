@@ -452,6 +452,16 @@ pub trait Feature: Send + Sync {
         false
     }
 
+    /// The host's chat session store for control follow/ownership/actions, when this feature
+    /// owns one (the gateway's host agent). `None` for every other feature; the default keeps
+    /// the control channel free of feature names.
+    fn control_chat_sessions(
+        &self,
+        _host: &dyn Host,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
+
     /// Secret names an agent chat of this feature asked for and the host has not answered yet
     /// (names only, never values): the gateway's pending `SecretRequest`s for the control channel.
     fn pending_secret_names(&self, _host: &dyn Host) -> Vec<String> {
@@ -1715,6 +1725,24 @@ pub fn busy<R: Runtime>(app: &AppHandle<R>) -> Vec<Busy> {
 /// The agent feature's session store on any host (the one lookup that names the `agent` id).
 pub fn agent_sessions(features: &Features) -> Option<Arc<crate::agent::session::AgentSessions>> {
     lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")
+}
+
+/// The host chat session store for control follow/ownership/chat actions: the first live host
+/// feature that answers [`Feature::control_chat_sessions`]. Unlike [`host_chat_sessions`] this is
+/// not called on tool lookups, so a host agent feature may lazily ensure its sessions.
+pub fn control_chat_sessions(
+    host: &dyn Host,
+) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+    let features = host.features()?;
+    for f in registry() {
+        let id = f.manifest().ok()?.id;
+        if lifecycle::is_started(&features, &id) {
+            if let Some(sessions) = f.control_chat_sessions(host) {
+                return Some(sessions);
+            }
+        }
+    }
+    None
 }
 
 /// The chat session store for a host chat lookup: the agent feature's own, else the first live
