@@ -438,6 +438,36 @@ pub fn install_command(
 
 /// Run `agents.install`/`agents.update` as `writer-agent`, bounded to 10 minutes. Returns the
 /// installed version (probed after the run). Output is not logged (it can carry tokens).
+/// One host agent install/update at a time per backend (issue #120 A8): a second concurrent
+/// command is refused rather than racing the vendor installer into the same folder.
+static INSTALLING: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+pub struct InstallGuard {
+    backend: String,
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = INSTALLING.lock() {
+            if let Some(set) = guard.as_mut() {
+                set.remove(&self.backend);
+            }
+        }
+    }
+}
+
+pub fn try_begin_install(backend: &str) -> Option<InstallGuard> {
+    let mut guard = INSTALLING.lock().ok()?;
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if !set.insert(backend.to_string()) {
+        return None;
+    }
+    Some(InstallGuard {
+        backend: backend.to_string(),
+    })
+}
+
 pub fn install_or_update(
     identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
@@ -1171,5 +1201,18 @@ SCRIPT
             );
             assert_eq!(find_program(Some(&id), backend), None, "{backend}");
         }
+    }
+
+    #[test]
+    fn only_one_agent_install_runs_per_backend_at_a_time() {
+        let first = try_begin_install("fixture-a").unwrap();
+        assert!(
+            try_begin_install("fixture-a").is_none(),
+            "a concurrent install of the same backend is refused"
+        );
+        let other = try_begin_install("fixture-b").unwrap();
+        drop(first);
+        assert!(try_begin_install("fixture-a").is_some());
+        drop(other);
     }
 }

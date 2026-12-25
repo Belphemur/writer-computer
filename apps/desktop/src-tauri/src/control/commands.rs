@@ -981,7 +981,14 @@ impl Rpc for AgentsInstallCmd {
             }
             let host = ctx.host.clone();
             let backend = args.backend;
+            let guard = crate::serve::agents::try_begin_install(&backend).ok_or_else(|| {
+                IpcError::new(
+                    ErrorCode::Unavailable,
+                    "an agent install is already running for this backend",
+                )
+            })?;
             blocking(move || {
+                let _guard = guard;
                 let identity = host.spawn_identity();
                 let version = crate::serve::agents::install_or_update(
                     identity.as_ref(),
