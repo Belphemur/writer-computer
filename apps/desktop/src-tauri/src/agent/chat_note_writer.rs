@@ -224,17 +224,23 @@ impl ChatNoteWriter {
             .or_else(|| g.errors.get(chat_id).cloned())
     }
 
-    /// Set the chosen model (the composer's choice) for a chat's next writes.
+    /// Set the chosen model (the composer's or `/model`'s choice) for a chat's next writes and
+    /// schedule the debounced write that persists it.
     pub fn set_chosen_model(&self, chat_id: &str, chosen_model: Option<Option<String>>) {
         let mut g = self.shared.lock();
         if g.stop || g.worker_done {
             return;
         }
-        if let Some(slot) = g.slots.get_mut(chat_id) {
-            if slot.state == SlotState::Open {
-                slot.chosen_model = chosen_model;
-            }
+        let Some(slot) = g.slots.get_mut(chat_id) else {
+            return;
+        };
+        if slot.state != SlotState::Open || slot.chosen_model == chosen_model {
+            return;
         }
+        slot.chosen_model = chosen_model;
+        slot.dirty = true;
+        slot.due = Some(Instant::now() + self.shared.delay);
+        self.shared.cv.notify_all();
     }
 
     /// Record an accepted send: the note has the message at once (marked unsent) and a write is

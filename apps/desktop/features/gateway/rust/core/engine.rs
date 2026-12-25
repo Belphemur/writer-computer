@@ -2149,44 +2149,19 @@ impl Engine {
         model: Option<&str>,
         now: u64,
     ) -> Result<ChatMeta, String> {
-        let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
-        let mut md = String::from("---\n");
-        md.push_str(&format!("writer-chat-id: {}\n", q(chat_id)));
-        md.push_str(&format!("writer-chat-title: {}\n", q("New chat")));
-        if let Some(b) = backend {
-            md.push_str(&format!("writer-chat-backend: {}\n", q(b)));
-        }
-        if let Some(name) = project_name {
-            md.push_str(&format!("writer-chat-project: {}\n", q(name)));
-        }
-        if let Some(path) = project_path {
-            md.push_str(&format!("writer-chat-project-path: {}\n", q(path)));
-        }
-        if let Some(m) = model {
-            md.push_str(&format!("writer-chat-model: {}\n", q(m)));
-        }
-        md.push_str("---\n");
         let writes = self.writes();
-        let saved = chat_store::save_with(
+        chat_store::create_owned(
             &self.root,
             chat_id,
-            &md,
-            Some("New chat"),
-            &ExpectedWriter::none(),
+            project_name,
+            project_path,
+            backend,
+            model,
+            &self.device_id,
+            now as i64,
             &writes,
         )
-        .map_err(|_| "the chat note could not be created".to_string())?;
-        let _ = saved;
-        let claimed =
-            chat_store::claim_if_unowned(&self.root, chat_id, &self.device_id, now as i64, &writes)
-                .map_err(|_| "the chat note could not be claimed".to_string())?;
-        let _ = claimed;
-        let (_, text) = chat_store::load(&self.root, chat_id)
-            .map_err(|_| "the chat note could not be read".to_string())?;
-        chat_store::meta_from_text(&text)
-            .ok()
-            .flatten()
-            .ok_or_else(|| "the chat note is invalid".to_string())
+        .map_err(|_| "the chat note could not be created".to_string())
     }
 
     fn match_agent(&self, name: &str) -> Option<String> {

@@ -1567,3 +1567,61 @@ fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
         format!("[[{new_stem}]]")
     );
 }
+
+#[test]
+fn create_owned_folds_one_owned_note_in_one_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counting(AtomicUsize);
+    impl Writes for Counting {
+        fn wrote(&self, _: &Path) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn window(&self) -> &str {
+            "serve"
+        }
+    }
+    let (_d, root) = vault();
+    let writes = Counting(AtomicUsize::new(0));
+    let meta = create_owned(
+        &root,
+        ID,
+        Some("Demo"),
+        Some("Projects/Demo"),
+        Some("claude"),
+        Some("m2"),
+        "host-device-1",
+        1_000,
+        &writes,
+    )
+    .unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("host-device-1"));
+    assert_eq!(meta.owner_epoch, Some(1));
+    assert_eq!(meta.owner_at, Some(1_000));
+    assert_eq!(meta.backend.as_deref(), Some("claude"));
+    assert_eq!(meta.project_path.as_deref(), Some("Projects/Demo"));
+    assert_eq!(meta.model.as_deref(), Some("m2"));
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1, "one note write");
+    let (summary, text) = load(&root, ID).unwrap();
+    assert_eq!(summary.title, "New chat");
+    let parsed = meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(parsed.owner, meta.owner);
+    assert_eq!(parsed.owner_epoch, Some(1));
+    // keys the shared fold emits (never hand-written by the gateway)
+    assert!(text.contains("writer-chat-created: 1000"));
+    assert!(text.contains("writer-chat-turns: 0"));
+    assert!(text.contains("writer-chat-pinned: false"));
+    // creating the same id again is refused
+    assert!(create_owned(
+        &root,
+        ID,
+        None,
+        None,
+        Some("claude"),
+        None,
+        "host-device-1",
+        2_000,
+        &writes,
+    )
+    .is_err());
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1);
+}

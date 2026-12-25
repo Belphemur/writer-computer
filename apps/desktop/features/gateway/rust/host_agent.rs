@@ -465,8 +465,18 @@ impl AgentPort for HostAgent {
     }
 
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String> {
-        if let Some(open) = self.opens.lock().get_mut(chat_id) {
-            open.model = model.map(str::to_string);
+        let open = {
+            let mut opens = self.opens.lock();
+            opens.get_mut(chat_id).map(|open| {
+                open.model = model.map(str::to_string);
+                open.clone()
+            })
+        };
+        if let Some(open) = &open {
+            self.ensure_writer_slot(open);
+        }
+        if let Some(writer) = self.writer() {
+            writer.set_chosen_model(chat_id, Some(model.map(str::to_string)));
         }
         let Some(sessions) = self.sessions.lock().clone() else {
             return Ok(());

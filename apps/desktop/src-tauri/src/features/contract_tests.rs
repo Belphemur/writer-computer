@@ -1169,3 +1169,100 @@ fn every_parent_comes_before_its_children_in_the_registry() {
         }
     }
 }
+
+/// The shipped host-only gateway fragment, its schema defaults/bounds and its round trip through
+/// the host settings path (SPECs/server-mode-spec.md §8).
+#[test]
+fn gateway_host_only_fragment_schema_defaults_and_bounds_are_contract_pinned() {
+    use super::HostKind;
+    use crate::config::{ConfigValue, Settings};
+
+    let gateway = registry()
+        .iter()
+        .copied()
+        .find(|f| f.manifest().is_ok_and(|m| m.id == "gateway"))
+        .expect("gateway feature is registered");
+    let manifest = gateway.manifest().unwrap();
+    assert!(manifest.host && manifest.host_only);
+    let fragment = gateway
+        .settings_source()
+        .expect("gateway ships a settings fragment");
+    assert_eq!(
+        fragment,
+        include_str!("../../../features/gateway/settings.schema.json")
+    );
+    assert!(super::settings_fragments_of(registry(), HostKind::Host).contains(&fragment));
+    assert!(!super::settings_fragments_of(registry(), HostKind::Desktop).contains(&fragment));
+
+    let desktop = crate::config::settings_schema();
+    assert!(
+        desktop.iter().all(|d| !d.key.starts_with("gateway.")),
+        "no gateway key leaks into the desktop schema"
+    );
+    let host = crate::config::settings_schema_with(HostKind::Host);
+    let timeout = host
+        .iter()
+        .find(|d| d.key == "gateway.approval-timeout")
+        .expect("host schema carries the gateway timeout");
+    assert_eq!(timeout.default, ConfigValue::Number(300.0));
+    assert_eq!(timeout.min, Some(10.0));
+    assert_eq!(timeout.max, Some(3600.0));
+    let approvals = host
+        .iter()
+        .find(|d| d.key == "gateway.command-approvals")
+        .expect("host schema carries command approvals");
+    assert_eq!(approvals.default, ConfigValue::Bool(false));
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::new_with_schema(dir.path().to_path_buf(), HostKind::Host).unwrap();
+    assert_eq!(
+        settings.get_global_or_default("gateway.command-approvals"),
+        Some(&ConfigValue::Bool(false))
+    );
+    assert_eq!(
+        settings.get_global_or_default("gateway.approval-timeout"),
+        Some(&ConfigValue::Number(300.0))
+    );
+
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host_settings =
+        Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let serve_host =
+        crate::serve::ServeHost::new(data.path().to_path_buf(), root, host_settings).unwrap();
+    assert_eq!(
+        crate::features::host::Host::global_setting(&serve_host, "gateway.command-approvals"),
+        Some(ConfigValue::Bool(false))
+    );
+    crate::features::host::Host::write_global_setting(
+        &serve_host,
+        "gateway.command-approvals",
+        ConfigValue::Bool(true),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::features::host::Host::global_setting(&serve_host, "gateway.command-approvals"),
+        Some(ConfigValue::Bool(true))
+    );
+
+    // non-vacuity: a desktop view carrying the gateway key fails the exclusion assertion
+    let all: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
+    let own = fragment_entries(&manifest, fragment).unwrap();
+    let host_keys: Vec<String> = host.iter().map(|d| d.key.clone()).collect();
+    let desktop_with_leak: Vec<String> = desktop
+        .iter()
+        .map(|d| d.key.clone())
+        .chain(std::iter::once("gateway.homeserver".to_string()))
+        .collect();
+    let err = check_fragment_views(
+        &shared_schema(),
+        &manifest,
+        &own,
+        &desktop_with_leak,
+        &host_keys,
+        &all,
+    )
+    .unwrap_err();
+    assert!(err.contains("leaked into the desktop schema"), "{err}");
+}

@@ -457,6 +457,11 @@ fn new_creates_an_encrypted_room_owned_chat_note_and_binds_it() {
     assert_eq!(meta.backend.as_deref(), Some("opencode"));
     assert_eq!(meta.project_path.as_deref(), Some("Projects/Demo"));
     assert_eq!(summary.title, "New chat");
+    // the note was built through the shared fold (keys only build_note emits)
+    assert!(text.contains("writer-chat-created:"));
+    assert!(text.contains("writer-chat-turns:"));
+    assert!(text.contains("writer-chat-pinned: false"));
+    assert!(text.contains("writer-chat-owner-epoch: 1"));
     assert_eq!(
         h.engine.state().active_room_of(&chat_id),
         Some(room.as_str())
@@ -1574,4 +1579,64 @@ fn clearing_cards_denies_permissions_and_archive_delete_stop_the_turn() {
     assert!(h.agent.open_permissions().is_empty());
     assert_eq!(sent_in(&h, &room3).last().unwrap(), "Deleted.");
     let _ = room;
+}
+
+#[test]
+fn a_failed_login_keeps_the_working_session_settings_and_config() {
+    use super::transport::{GatewayTransport, LoginRequest};
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    h.login();
+    assert!(h.transport.status().logged_in);
+    let old_config = h.engine.config().clone();
+    let old_settings = h.settings.strings.lock().clone();
+    h.transport.set_login_fail(true);
+    let err = h
+        .engine
+        .login(
+            LoginRequest {
+                homeserver: "https://new.example".into(),
+                user: "@other:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            10,
+        )
+        .unwrap_err();
+    assert_eq!(err, "auth");
+    assert_eq!(h.engine.config(), &old_config);
+    assert_eq!(*h.settings.strings.lock(), old_settings);
+    assert!(h.transport.status().logged_in);
+    assert_eq!(h.engine.status(11).state, "connecting");
+    // the working session still syncs and reconnects
+    assert!(h.engine.sync(12));
+    assert_eq!(h.engine.status(13).state, "connected");
+    // a successful login swaps the config and persists the settings
+    h.transport.set_login_fail(false);
+    let info = h
+        .engine
+        .login(
+            LoginRequest {
+                homeserver: "https://new.example".into(),
+                user: "@other:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            20,
+        )
+        .unwrap();
+    assert_eq!(info.user_id, "@other:m.example");
+    assert_eq!(h.engine.config().homeserver, "https://new.example");
+    assert_eq!(h.engine.config().bot_user, "@other:m.example");
+    let strings = h.settings.strings.lock().clone();
+    assert!(strings
+        .iter()
+        .any(|(k, v)| k == "gateway.homeserver" && v == "https://new.example"));
+    assert!(strings
+        .iter()
+        .any(|(k, v)| k == "gateway.bot-user" && v == "@other:m.example"));
 }

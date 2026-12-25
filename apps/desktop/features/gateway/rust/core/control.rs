@@ -3,7 +3,7 @@
 //! shapes. The feature glue wires a host settings store and the running engine; the control
 //! command table reaches it only through the registry.
 
-use super::config::{GatewayConfig, APPROVAL_TIMEOUT_MAX_SECS, APPROVAL_TIMEOUT_MIN_SECS};
+use super::config::{approval_timeout_spec, GatewayConfig};
 use super::engine::GatewayStatusData;
 use super::store::IssuedPairingCode;
 use super::transport::LoginRequest;
@@ -33,37 +33,10 @@ pub struct ConfigView {
 }
 
 impl ConfigView {
+    /// The one reader: the same `GatewayConfig::from_lookup` parser the engine uses, plus the
+    /// feature switch. No key, default or clamp is spelled twice.
     pub fn read(io: &dyn SettingsIo) -> Self {
-        let config = GatewayConfig {
-            homeserver: string(io, "gateway.homeserver"),
-            bot_user: string(io, "gateway.bot-user"),
-            allowlist: match io.get("gateway.allowlist") {
-                Some(ConfigValue::List(l)) => l
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                _ => Vec::new(),
-            },
-            default_project: string(io, "gateway.default-project"),
-            default_agent: string(io, "gateway.default-agent"),
-            default_model: string(io, "gateway.default-model"),
-            command_approvals: io
-                .get("gateway.command-approvals")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            approval_timeout_secs: io
-                .get("gateway.approval-timeout")
-                .and_then(|v| v.as_f64())
-                .filter(|n| n.is_finite())
-                .map(|n| {
-                    n.clamp(
-                        APPROVAL_TIMEOUT_MIN_SECS as f64,
-                        APPROVAL_TIMEOUT_MAX_SECS as f64,
-                    ) as u64
-                })
-                .unwrap_or(super::config::DEFAULT_APPROVAL_TIMEOUT_SECS),
-        };
+        let config = GatewayConfig::from_lookup(|key| io.get(key));
         Self {
             enabled: io
                 .get("features.gateway.enabled")
@@ -79,12 +52,6 @@ impl ConfigView {
             approval_timeout: config.approval_timeout_secs,
         }
     }
-}
-
-fn string(io: &dyn SettingsIo, key: &str) -> String {
-    io.get(key)
-        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-        .unwrap_or_default()
 }
 
 pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
@@ -173,10 +140,11 @@ pub fn config_set_typed(io: &dyn SettingsIo, set: ConfigSet) -> Result<Value, St
         writes.push(("gateway.command-approvals".into(), ConfigValue::Bool(on)));
     }
     if let Some(n) = set.approval_timeout {
-        if !(APPROVAL_TIMEOUT_MIN_SECS..=APPROVAL_TIMEOUT_MAX_SECS).contains(&n) {
+        let spec = approval_timeout_spec();
+        if !(spec.min_secs..=spec.max_secs).contains(&n) {
             return Err(format!(
                 "approvalTimeout must be {}..{} seconds",
-                APPROVAL_TIMEOUT_MIN_SECS, APPROVAL_TIMEOUT_MAX_SECS
+                spec.min_secs, spec.max_secs
             ));
         }
         writes.push((
@@ -341,6 +309,30 @@ mod tests {
             "homeserver": "x", "user": "y", "password": "p", "z": 1
         }))
         .is_err());
+    }
+
+    #[test]
+    fn config_view_and_gateway_config_agree_including_a_comma_allowlist() {
+        let io = MemSettings::default();
+        io.set(
+            "gateway.allowlist",
+            ConfigValue::String(" @a:m.example , @b:m.example ,".into()),
+        )
+        .unwrap();
+        io.set(
+            "gateway.homeserver",
+            ConfigValue::String(" https://m.example ".into()),
+        )
+        .unwrap();
+        io.set("gateway.approval-timeout", ConfigValue::Number(90.0))
+            .unwrap();
+        let parsed = GatewayConfig::from_lookup(|k| io.get(k));
+        let view = ConfigView::read(&io);
+        assert_eq!(view.homeserver, parsed.homeserver);
+        assert_eq!(view.allowlist, parsed.allowlist);
+        assert_eq!(view.allowlist, vec!["@a:m.example", "@b:m.example"]);
+        assert_eq!(view.approval_timeout, parsed.approval_timeout_secs);
+        assert_eq!(view.command_approvals, parsed.command_approvals);
     }
 
     #[test]

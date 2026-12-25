@@ -191,11 +191,10 @@ fn write_homeserver(inner: &Inner, homeserver: &str) -> Result<(), TransportErro
     })
 }
 
-async fn build_client(inner: &Arc<Inner>, homeserver: &str) -> Result<Client, TransportError> {
-    let store = inner.store_dir.join("store");
+async fn build_client_at(store: &Path, homeserver: &str) -> Result<Client, TransportError> {
     Client::builder()
         .homeserver_url(homeserver)
-        .sqlite_store(&store, Some(STORE_PASSPHRASE))
+        .sqlite_store(store, Some(STORE_PASSPHRASE))
         .build()
         .await
         .map_err(|_| {
@@ -204,6 +203,10 @@ async fn build_client(inner: &Arc<Inner>, homeserver: &str) -> Result<Client, Tr
                 "client could not be built",
             )
         })
+}
+
+async fn build_client(inner: &Arc<Inner>, homeserver: &str) -> Result<Client, TransportError> {
+    build_client_at(&inner.store_dir.join("store"), homeserver).await
 }
 
 async fn room_is_encrypted(room: &Room) -> bool {
@@ -690,90 +693,172 @@ impl GatewayTransport for MatrixTransport {
         let user = request.user.trim().to_string();
         self.rt.block_on(async move {
             refuse_matrix_store(&inner)?;
-            write_homeserver(&inner, &homeserver)?;
-            // a fresh client on the persistent store (no stale restored session)
-            *inner.client.lock() = None;
-            let _ = std::fs::remove_file(&inner.session_file);
-            let client = build_client(&inner, &homeserver).await.inspect_err(|e| {
-                record_error(&inner, e);
-            })?;
-            let display_name = format!("Writer {}", inner.host_name);
-            let login_result: Result<(), TransportError> = if let Some(password) = &request.password
-            {
-                client
-                    .matrix_auth()
-                    .login_username(&user, password)
-                    .initial_device_display_name(&display_name)
-                    .send()
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| map_sdk(&e))
-            } else if let Some(token) = &request.access_token {
-                // access-token login needs the device id: ask the homeserver's whoami
-                let url = format!(
-                    "{}/_matrix/client/v3/account/whoami",
-                    homeserver.trim_end_matches('/')
-                );
-                let response = reqwest::Client::new()
-                    .get(url)
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|_| err(TransportErrorKind::Network, "whoami failed"))?;
-                if !response.status().is_success() {
-                    return Err(if matches!(response.status().as_u16(), 401 | 403) {
-                        err(TransportErrorKind::Auth, "token refused")
-                    } else {
-                        err(TransportErrorKind::Refused, "whoami refused")
-                    });
+            // A temporary client/store under <data-dir>/gateway/: the working client, the
+            // persistent store, session.json, the homeserver file and (through the engine) the
+            // settings are only replaced once the login really succeeded.
+            let gateway_dir = inner
+                .store_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| inner.store_dir.clone());
+            let temp_dir = gateway_dir.join(format!("matrix-login-{}", uuid::Uuid::new_v4()));
+            crate::features::gateway::core::store::ensure_gateway_dir(&temp_dir)
+                .map_err(|_| err(TransportErrorKind::Internal, "matrix login folder"))?;
+            let temp_store = temp_dir.join("store");
+            let login = async {
+                let client = build_client_at(&temp_store, &homeserver).await?;
+                let display_name = format!("Writer {}", inner.host_name);
+                if let Some(password) = &request.password {
+                    client
+                        .matrix_auth()
+                        .login_username(&user, password)
+                        .initial_device_display_name(&display_name)
+                        .send()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| map_sdk(&e))?;
+                } else if let Some(token) = &request.access_token {
+                    // access-token login needs the device id: ask the homeserver's whoami
+                    let url = format!(
+                        "{}/_matrix/client/v3/account/whoami",
+                        homeserver.trim_end_matches('/')
+                    );
+                    let response = reqwest::Client::new()
+                        .get(url)
+                        .bearer_auth(token)
+                        .send()
+                        .await
+                        .map_err(|_| err(TransportErrorKind::Network, "whoami failed"))?;
+                    if !response.status().is_success() {
+                        return Err(if matches!(response.status().as_u16(), 401 | 403) {
+                            err(TransportErrorKind::Auth, "token refused")
+                        } else {
+                            err(TransportErrorKind::Refused, "whoami refused")
+                        });
+                    }
+                    let body: serde_json::Value = response
+                        .json()
+                        .await
+                        .map_err(|_| err(TransportErrorKind::Internal, "whoami answer"))?;
+                    let user_id: OwnedUserId = body
+                        .get("user_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
+                        .parse()
+                        .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
+                    let device_id: OwnedDeviceId = body
+                        .get("device_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?
+                        .into();
+                    let session = MatrixSession {
+                        meta: matrix_sdk::SessionMeta { user_id, device_id },
+                        tokens: matrix_sdk::SessionTokens {
+                            access_token: token.clone(),
+                            refresh_token: None,
+                        },
+                    };
+                    client
+                        .restore_session(session)
+                        .await
+                        .map_err(|e| map_sdk(&e))?;
+                } else {
+                    return Err(err(TransportErrorKind::Refused, "missing credential"));
                 }
-                let body: serde_json::Value = response
-                    .json()
-                    .await
-                    .map_err(|_| err(TransportErrorKind::Internal, "whoami answer"))?;
-                let user_id: OwnedUserId = body
-                    .get("user_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
-                    .parse()
-                    .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
-                let device_id: OwnedDeviceId = body
-                    .get("device_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?
-                    .into();
-                let session = MatrixSession {
-                    meta: matrix_sdk::SessionMeta { user_id, device_id },
-                    tokens: matrix_sdk::SessionTokens {
-                        access_token: token.clone(),
-                        refresh_token: None,
-                    },
-                };
-                client
-                    .restore_session(session)
-                    .await
-                    .map_err(|e| map_sdk(&e))
-            } else {
-                Err(err(TransportErrorKind::Refused, "missing credential"))
+                let session = client
+                    .matrix_auth()
+                    .session()
+                    .ok_or_else(|| err(TransportErrorKind::Auth, "no session after login"))?;
+                let user_id = client
+                    .user_id()
+                    .map(|u| u.to_string())
+                    .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?;
+                let device_id = client
+                    .device_id()
+                    .map(|d| d.to_string())
+                    .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
+                drop(client);
+                Ok::<_, TransportError>((session, user_id, device_id))
+            }
+            .await;
+            let (session, user_id, device_id) = match login {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    // the working session and its status stay exactly as they were
+                    inner.status.lock().last_error = Some(e.kind.class().to_string());
+                    return Err(e);
+                }
             };
-            if let Err(e) = login_result {
-                record_error(&inner, &e);
-                return Err(e);
+            let session_bytes = serde_json::to_vec(&session)
+                .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
+            let real_store = inner.store_dir.join("store");
+            let backup = inner
+                .store_dir
+                .join(format!("store.prev-{}", uuid::Uuid::new_v4()));
+            let old_homeserver = std::fs::read(&inner.homeserver_file).ok();
+            let old_session = std::fs::read(&inner.session_file).ok();
+            let had_old_store = real_store.exists();
+            if had_old_store {
+                std::fs::rename(&real_store, &backup)
+                    .map_err(|_| err(TransportErrorKind::Internal, "matrix store swap"))?;
             }
+            if std::fs::rename(&temp_store, &real_store).is_err() {
+                if had_old_store {
+                    let _ = std::fs::rename(&backup, &real_store);
+                }
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                return Err(err(TransportErrorKind::Internal, "matrix store swap"));
+            }
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            let prepare = async {
+                write_homeserver(&inner, &homeserver)?;
+                write_private(&inner.session_file, &session_bytes)
+                    .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
+                let restore: MatrixSession = serde_json::from_slice(&session_bytes)
+                    .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
+                let client = build_client_at(&real_store, &homeserver).await?;
+                client
+                    .restore_session(restore)
+                    .await
+                    .map_err(|e| map_sdk(&e))?;
+                Ok::<_, TransportError>(client)
+            }
+            .await;
+            let client = match prepare {
+                Ok(client) => client,
+                Err(e) => {
+                    // roll the store, session and homeserver files back; the old client stayed
+                    let _ = std::fs::remove_dir_all(&real_store);
+                    if had_old_store {
+                        let _ = std::fs::rename(&backup, &real_store);
+                    }
+                    match old_homeserver {
+                        Some(bytes) => {
+                            let _ = write_private(&inner.homeserver_file, &bytes);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&inner.homeserver_file);
+                        }
+                    }
+                    match old_session {
+                        Some(bytes) => {
+                            let _ = write_private(&inner.session_file, &bytes);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&inner.session_file);
+                        }
+                    }
+                    inner.status.lock().last_error = Some(e.kind.class().to_string());
+                    return Err(e);
+                }
+            };
             register_handlers(&inner, &client);
-            *inner.client.lock() = Some(client.clone());
-            if let Err(e) = self_save_session(&inner, &client) {
-                record_error(&inner, &e);
-                return Err(e);
+            let old_client = inner.client.lock().replace(client);
+            drop(old_client);
+            if had_old_store {
+                let _ = std::fs::remove_dir_all(&backup);
             }
-            let user_id = client
-                .user_id()
-                .map(|u| u.to_string())
-                .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?;
-            let device_id = client
-                .device_id()
-                .map(|d| d.to_string())
-                .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
             {
                 let mut st = inner.status.lock();
                 st.logged_in = true;
@@ -1028,18 +1113,6 @@ impl GatewayTransport for MatrixTransport {
         clear_flow_if(&mut self.inner.verification.lock(), &flow);
         Ok(())
     }
-}
-
-fn self_save_session(inner: &Arc<Inner>, client: &Client) -> Result<(), TransportError> {
-    let session = client
-        .matrix_auth()
-        .session()
-        .ok_or_else(|| err(TransportErrorKind::Auth, "no session after login"))?;
-    let bytes = serde_json::to_vec(&session)
-        .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
-    write_private(&inner.session_file, &bytes)
-        .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1303,6 +1376,40 @@ mod tests {
         std::os::unix::fs::symlink(&outside3, dir3.path().join("gateway/matrix/homeserver"))
             .unwrap();
         assert!(MatrixTransport::new(dir3.path(), "writer-server".into()).is_err());
+    }
+
+    #[test]
+    fn a_failed_login_leaves_the_working_store_session_and_homeserver_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        std::fs::write(&t.inner.homeserver_file, b"https://old.example").unwrap();
+        std::fs::write(&t.inner.session_file, b"old-session-bytes").unwrap();
+        let before_status = t.status();
+        let err = t
+            .login(LoginRequest {
+                homeserver: "http://127.0.0.1:1".into(),
+                user: "@bot:old.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::Network);
+        assert_eq!(
+            std::fs::read(&t.inner.homeserver_file).unwrap(),
+            b"https://old.example"
+        );
+        assert_eq!(
+            std::fs::read(&t.inner.session_file).unwrap(),
+            b"old-session-bytes"
+        );
+        assert_eq!(t.status().logged_in, before_status.logged_in);
+        // the temporary login folder is cleaned up
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("gateway"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("matrix-login-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

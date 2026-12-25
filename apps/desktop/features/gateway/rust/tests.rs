@@ -461,9 +461,56 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     assert_eq!(meta.backend.as_deref(), Some("claude"));
     assert!(text.contains("hello"));
     assert!(text.contains("FAKE-CLAUDE-REPLY: hello"));
-    // /model sets the chat's model but keeps the host's configured effort (high)
+    // /model sets the chat's model (persisted to the note after the debounce) but keeps the
+    // host's configured effort (high)
     engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model m2"), 6);
     engine.pump_local(6);
+    assert_eq!(
+        host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
+        Some(Some(crate::agent::events::Effort::High))
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        text = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if chat_store::meta_from_text(&text)
+            .ok()
+            .flatten()
+            .and_then(|m| m.model)
+            .as_deref()
+            == Some("m2")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/model m2 never reached the chat note: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // /model default clears the model choice the way the shared fold writes it
+    engine.handle_transport_event(
+        FakeHarness::bound_message(&room, ALICE, "/model default"),
+        7,
+    );
+    engine.pump_local(7);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        text = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if text.contains("writer-chat-model: \"\"") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/model default never reached the chat note: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(meta.model, None);
     assert_eq!(
         host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
         Some(Some(crate::agent::events::Effort::High))

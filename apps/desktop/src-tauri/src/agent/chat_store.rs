@@ -2499,6 +2499,88 @@ pub fn save_with(
     Ok(summary_of(root, &abs, &meta))
 }
 
+/// Create a new host-owned chat note in one locked write, built through the shared fold
+/// (`chat_fold::build_note`) and already owned by `device_id` with epoch 1 (no unowned window and
+/// no hand-written frontmatter keys). `project_name` is the display name of the project folder
+/// `project_path`; `model` overrides the chat's model when set.
+#[allow(clippy::too_many_arguments)]
+pub fn create_owned(
+    root: &Path,
+    chat_id: &str,
+    project_name: Option<&str>,
+    project_path: Option<&str>,
+    backend: Option<&str>,
+    model: Option<&str>,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<ChatMeta> {
+    check_id(chat_id)?;
+    if !valid_owner_id(device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the owning device id is not a valid one-line device id".into(),
+        ));
+    }
+    let backend_id = backend
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or("claude");
+    let mut note = super::chat_fold::new_note_state(chat_id, project_path, now, backend_id);
+    note.meta.project = project_name
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    note.meta.owner = Some(device_id.to_string());
+    note.meta.owner_epoch = Some(1);
+    note.meta.owner_at = Some(now);
+    let chat = super::chat_fold::BuildChat {
+        title: "New chat".into(),
+        project_path: project_path.map(str::to_string),
+        backend_id: Some(backend_id.to_string()),
+        session: None,
+        resume_session_id: None,
+        reported_model: None,
+    };
+    let chosen = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| Some(m.to_string()));
+    let built = super::chat_fold::build_note(&chat, &note, now, chosen);
+    let markdown = finish_newline(&built.markdown.replace("\r\n", "\n"));
+    let _guard = write_lock().lock();
+    if find(root, chat_id)?.is_some() {
+        return Err(ChatStoreError::Invalid(
+            "a chat note with this id already exists".into(),
+        ));
+    }
+    let text = with_parent_link(root, &markdown)?;
+    let text = finish_newline(&text);
+    let meta =
+        meta_from_text(&text)?.ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+    if meta.owner.as_deref() != Some(device_id) || meta.owner_epoch != Some(1) {
+        return Err(ChatStoreError::Invalid(
+            "the new chat note is not owned by this device".into(),
+        ));
+    }
+    let props = chat_properties(&text)?;
+    let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
+    if let Some(dir) = abs.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let abs = confine_chat_abs(root, &abs)?;
+    let window = on_write.window();
+    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
+        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
+            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+        on_write.wrote(&abs);
+        Ok(bounded)
+    };
+    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
+    remember(root, chat_id, &abs);
+    set_baseline(root, chat_id, window, body_of(&markdown));
+    Ok(meta)
+}
+
 /// The note's text with the two owned timestamp lines taken out, `None` when its front matter
 /// cannot be read.
 fn timestamp_free(text: &str) -> Option<String> {

@@ -4,11 +4,48 @@
 use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
+/// The `gateway.approval-timeout` bounds and default, read once from the feature's settings
+/// schema fragment (the one source of defaults and bounds, shared with `ConfigSet` validation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalTimeoutSpec {
+    pub default_secs: u64,
+    pub min_secs: u64,
+    pub max_secs: u64,
+}
+
+pub fn approval_timeout_spec() -> ApprovalTimeoutSpec {
+    static SPEC: std::sync::OnceLock<ApprovalTimeoutSpec> = std::sync::OnceLock::new();
+    *SPEC.get_or_init(|| {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../settings.schema.json"))
+                .expect("gateway settings.schema.json is valid");
+        let entry = raw
+            .get("settings")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|list| {
+                list.iter().find(|e| {
+                    e.get("key").and_then(|k| k.as_str()) == Some("gateway.approval-timeout")
+                })
+            })
+            .expect("gateway settings schema declares gateway.approval-timeout");
+        let secs = |key: &str| {
+            entry
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| panic!("gateway.approval-timeout has a {key}"))
+        };
+        ApprovalTimeoutSpec {
+            default_secs: secs("default"),
+            min_secs: secs("min"),
+            max_secs: secs("max"),
+        }
+    })
+}
+
 /// Seconds an unanswered approval or question waits before it is denied (the schema default).
-pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
-/// The `gateway.approval-timeout` bounds (the settings schema's `min`/`max`).
-pub const APPROVAL_TIMEOUT_MIN_SECS: u64 = 10;
-pub const APPROVAL_TIMEOUT_MAX_SECS: u64 = 3600;
+pub fn default_approval_timeout_secs() -> u64 {
+    approval_timeout_spec().default_secs
+}
 
 /// Writes the host settings a Matrix command changes (`/project`, `/agent`, `/model`, `/pair`).
 /// The feature glue writes through the host's normal settings path; tests record the calls.
@@ -40,7 +77,7 @@ impl Default for GatewayConfig {
             default_agent: String::new(),
             default_model: String::new(),
             command_approvals: false,
-            approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
+            approval_timeout_secs: default_approval_timeout_secs(),
         }
     }
 }
@@ -54,17 +91,13 @@ impl GatewayConfig {
                 .unwrap_or_default()
         };
         let b = |key: &str| get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+        let timeout_spec = approval_timeout_spec();
         let n = |key: &str| {
             get(key)
                 .and_then(|v| v.as_f64())
                 .filter(|n| n.is_finite())
-                .map(|n| {
-                    n.clamp(
-                        APPROVAL_TIMEOUT_MIN_SECS as f64,
-                        APPROVAL_TIMEOUT_MAX_SECS as f64,
-                    ) as u64
-                })
-                .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS)
+                .map(|n| n.clamp(timeout_spec.min_secs as f64, timeout_spec.max_secs as f64) as u64)
+                .unwrap_or(timeout_spec.default_secs)
         };
         let allowlist = get("gateway.allowlist")
             .and_then(|v| match v {
@@ -136,7 +169,10 @@ mod tests {
         assert_eq!(c, GatewayConfig::default());
         assert!(!c.is_configured());
         assert!(!c.command_approvals);
-        assert_eq!(c.approval_timeout_secs, 300);
+        assert_eq!(
+            c.approval_timeout_secs,
+            approval_timeout_spec().default_secs
+        );
         assert!(c.allowlist.is_empty());
     }
 
@@ -188,5 +224,29 @@ mod tests {
         c.allow_once("@a:m");
         c.allow_once("@a:m");
         assert_eq!(c.allowlist, ["@a:m"]);
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn the_timeout_spec_matches_the_settings_schema_fragment() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../settings.schema.json")).unwrap();
+        let entry = raw["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == "gateway.approval-timeout")
+            .unwrap();
+        let spec = approval_timeout_spec();
+        assert_eq!(spec.default_secs, entry["default"].as_u64().unwrap());
+        assert_eq!(spec.min_secs, entry["min"].as_u64().unwrap());
+        assert_eq!(spec.max_secs, entry["max"].as_u64().unwrap());
+        assert_eq!(spec.default_secs, 300);
+        assert_eq!(spec.min_secs, 10);
+        assert_eq!(spec.max_secs, 3600);
     }
 }
