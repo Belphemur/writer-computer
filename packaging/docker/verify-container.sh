@@ -113,17 +113,16 @@ assert_agent_reports() {
   ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
 }
 
-# Run a writer-like target the way the agent probe does: ok only when it actually executes and
-# exits 0. The fake agent CLIs mirror this check inline inside the container.
-launcher_probe() {
-  if "$1" --version >/dev/null 2>&1; then echo ok; else echo FAIL; fi
-}
-
-# Read one byte of a SKILL.md under a skills dir: ok only when one exists and can be read.
-skills_probe() {
-  skill=$(find "$1" -name SKILL.md -print -quit 2>/dev/null || true)
-  if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then echo ok; else echo FAIL; fi
-}
+# The launcher and skills probe the fake agent CLIs run inside the container, and --self-check
+# exercises against this same definition (one source): `probe_agent_artifacts <writer> <skills>`
+# sets `launcher` and `skills` to ok/FAIL.
+PROBE_FN='probe_agent_artifacts() {
+  launcher=FAIL
+  if "$1" --version >/dev/null 2>&1; then launcher=ok; fi
+  skills=FAIL
+  skill=$(find "$2" -name SKILL.md -print -quit 2>/dev/null || true)
+  if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then skills=ok; fi
+}'
 
 # The skills bundle holds no group/other-writable entry and only 0644 files / 0755 dirs.
 # Usage: assert_skills_modes <dir> [runner...] (`host_exec` as runner checks inside the container).
@@ -223,31 +222,36 @@ $good_opencode"
   fi
   chmod 0755 "$skills_tmp/sub"
   assert_skills_modes "$skills_tmp"
-  # L7: the launcher probe executes the target (a crashing or non-executable target fails) and
-  # the skills probe reads one SKILL.md (an unreadable one fails).
+  # L7: the probe the fake agent CLIs run (`$PROBE_FN`, written into both scripts) executes the
+  # target (a crashing or non-executable target fails) and reads one SKILL.md (an unreadable or
+  # missing one fails). The fixtures call the exact snippet written into the container scripts.
+  eval "$PROBE_FN"
   printf '#!/bin/sh\nexit 0\n' > "$probe_tmp/good-writer"
   chmod 0755 "$probe_tmp/good-writer"
-  [ "$(launcher_probe "$probe_tmp/good-writer")" = "ok" ] ||
-    fail "self-check: an executable writer-like target failed the launcher probe"
-  printf '#!/bin/sh\nexit 1\n' > "$probe_tmp/crash-writer"
-  chmod 0755 "$probe_tmp/crash-writer"
-  [ "$(launcher_probe "$probe_tmp/crash-writer")" = "FAIL" ] ||
-    fail "self-check: a crashing writer-like target passed the launcher probe"
-  printf '#!/bin/sh\nexit 0\n' > "$probe_tmp/noexec-writer"
-  chmod 0644 "$probe_tmp/noexec-writer"
-  [ "$(launcher_probe "$probe_tmp/noexec-writer")" = "FAIL" ] ||
-    fail "self-check: a non-executable writer-like target passed the launcher probe"
   mkdir -p "$probe_tmp/skills-ok"
   printf 'skill\n' > "$probe_tmp/skills-ok/SKILL.md"
   chmod 0644 "$probe_tmp/skills-ok/SKILL.md"
-  [ "$(skills_probe "$probe_tmp/skills-ok")" = "ok" ] ||
-    fail "self-check: a readable SKILL.md failed the skills probe"
+  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-ok"
+  [ "$launcher" = "ok" ] && [ "$skills" = "ok" ] ||
+    fail "self-check: the readable launcher/skills fixture failed the probe"
+  printf '#!/bin/sh\nexit 1\n' > "$probe_tmp/crash-writer"
+  chmod 0755 "$probe_tmp/crash-writer"
+  probe_agent_artifacts "$probe_tmp/crash-writer" "$probe_tmp/skills-ok"
+  [ "$launcher" = "FAIL" ] ||
+    fail "self-check: a crashing writer-like target passed the launcher probe"
+  printf '#!/bin/sh\nexit 0\n' > "$probe_tmp/noexec-writer"
+  chmod 0644 "$probe_tmp/noexec-writer"
+  probe_agent_artifacts "$probe_tmp/noexec-writer" "$probe_tmp/skills-ok"
+  [ "$launcher" = "FAIL" ] ||
+    fail "self-check: a non-executable writer-like target passed the launcher probe"
   mkdir -p "$probe_tmp/skills-unreadable"
   ln -s /nonexistent "$probe_tmp/skills-unreadable/SKILL.md"
-  [ "$(skills_probe "$probe_tmp/skills-unreadable")" = "FAIL" ] ||
+  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-unreadable"
+  [ "$skills" = "FAIL" ] ||
     fail "self-check: an unreadable SKILL.md passed the skills probe"
   mkdir -p "$probe_tmp/skills-empty"
-  [ "$(skills_probe "$probe_tmp/skills-empty")" = "FAIL" ] ||
+  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-empty"
+  [ "$skills" = "FAIL" ] ||
     fail "self-check: a missing SKILL.md passed the skills probe"
   echo "OK: verify-container self-check"
   exit 0
@@ -354,8 +358,12 @@ assert_skills_modes /data/agents/skills host_exec
 ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
 
 # 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/token for every spawn.
-docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/claude && chmod 0755 /data/agents/bin/claude' <<'CLAUDE'
+{
+  cat <<'HEAD'
 #!/bin/sh
+HEAD
+  printf '%s\n' "$PROBE_FN"
+  cat <<'CLAUDE'
 LOG=/data/vault/agent-probe.log
 probe() {
   name="$1"
@@ -379,11 +387,7 @@ except PermissionError:
     print("EACCES")
 except Exception:
     print("ERR")' 2>/dev/null)
-  launcher=FAIL
-  if /data/agents/bin/writer --version >/dev/null 2>&1; then launcher=ok; fi
-  skills=FAIL
-  skill=$(find /data/agents/skills -name SKILL.md -print -quit 2>/dev/null || true)
-  if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then skills=ok; fi
+  probe_agent_artifacts /data/agents/bin/writer /data/agents/skills
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
   inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)
@@ -419,9 +423,14 @@ fi
 probe claude
 echo '2.1.325 (Claude Code)'
 CLAUDE
+} | docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/claude && chmod 0755 /data/agents/bin/claude'
 
-docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/opencode && chmod 0755 /data/agents/bin/opencode' <<'OPENCODE'
+{
+  cat <<'HEAD'
 #!/bin/sh
+HEAD
+  printf '%s\n' "$PROBE_FN"
+  cat <<'OPENCODE'
 LOG=/data/vault/agent-probe.log
 probe() {
   name="$1"
@@ -445,11 +454,7 @@ except PermissionError:
     print("EACCES")
 except Exception:
     print("ERR")' 2>/dev/null)
-  launcher=FAIL
-  if /data/agents/bin/writer --version >/dev/null 2>&1; then launcher=ok; fi
-  skills=FAIL
-  skill=$(find /data/agents/skills -name SKILL.md -print -quit 2>/dev/null || true)
-  if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then skills=ok; fi
+  probe_agent_artifacts /data/agents/bin/writer /data/agents/skills
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
   inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)
@@ -472,6 +477,7 @@ fi
 probe opencode
 echo '2.6.4'
 OPENCODE
+} | docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/opencode && chmod 0755 /data/agents/bin/opencode'
 
 # 7. Pairing: pairing.json is owned by the serving uid (1001:1000, 0600).
 pair_line=$(host_exec writer serve pair --data-dir /data/writer)

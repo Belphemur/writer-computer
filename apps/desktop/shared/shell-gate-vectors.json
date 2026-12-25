@@ -4114,16 +4114,14 @@
       "name": "host: a writer call with a command substitution is not the plain CLI",
       "input": "writer $(echo hi)",
       "expect": {
-        "kind": "deny",
-        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+        "kind": "ask"
       }
     },
     {
       "name": "host: a writer call with backticks is not the plain CLI",
       "input": "writer `echo hi`",
       "expect": {
-        "kind": "deny",
-        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+        "kind": "ask"
       }
     },
     {
@@ -4145,6 +4143,49 @@
       "input": "cd /tmp > /tmp/x && writer help",
       "expect": {
         "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a live home file whose name contains the leaf is not the data dir",
+      "input": "cat $HOME/notes/writer.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a live home file is allowed",
+      "input": "cat $HOME/notes/x.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a glob over vault names containing the leaf is not the data dir",
+      "input": "ls $PWD/*writer*",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a variable whose name contains the leaf is not the data dir",
+      "input": "echo $writer_notes",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: an unreadable line naming the word writer keeps the normal verdict",
+      "input": "echo writer $(unterminated",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a live home traversal into the data dir is denied",
+      "input": "cat $HOME/../writer",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
       }
     }
   ]

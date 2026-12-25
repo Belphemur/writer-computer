@@ -1265,6 +1265,43 @@ fn data_dir_leaf<'a>(ctx: &'a GateCtx) -> Option<&'a str> {
         .and_then(|n| n.to_str())
 }
 
+/// Does an unreadable line name the app data folder: its canonical path (or a home spelling),
+/// matched as a path, and on the desktop its leaf name too. On the host the leaf is the plain
+/// word `writer`, so only the full data-dir path counts.
+fn names_data_dir(text: &str, ctx: &GateCtx) -> bool {
+    let flat = fold(text);
+    data_dir_spellings(ctx)
+        .iter()
+        .any(|s| mentions_path(&flat, &fold(&s.text)))
+        || (!ctx.protected_data_dir
+            && data_dir_leaf(ctx).is_some_and(|leaf| mentions_path(&flat, &fold(leaf))))
+}
+
+/// Where the data-dir leaf ends in a folded shell word, matched at a path-component boundary
+/// (before: start or `/`; after: end, `/` or a glob wildcard). On the host the leaf `writer` is
+/// a plain word too, so it counts only on a path (a `/` before or after it): a bare word or a
+/// file named `writer.md` is not the data dir.
+fn data_leaf_end(word: &str, leaf: &str, host: bool) -> Option<usize> {
+    if leaf.is_empty() {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(rel) = word[from..].find(leaf) {
+        let at = from + rel;
+        let end = at + leaf.len();
+        let before = word[..at].chars().next_back();
+        let after = word[end..].chars().next();
+        let before_ok = before.is_none_or(|c| c == '/');
+        let after_ok = after.is_none_or(|c| c == '/' || matches!(c, '*' | '?' | '['));
+        let host_path = !host || before == Some('/') || after == Some('/');
+        if before_ok && after_ok && host_path {
+            return Some(end);
+        }
+        from = end;
+    }
+    None
+}
+
 /// One way a shell word spells the app data folder.
 struct Spelling {
     text: String,
@@ -1435,7 +1472,8 @@ fn live_word_in_data_dir(seg: &Segment, whole: &str, ctx: &Cx) -> Option<DataWor
         .filter(|(_, live)| *live)
         .find_map(|(w, _)| {
             let w = fold(w);
-            let rest = &w[w.find(&leaf)? + leaf.len()..];
+            let end = data_leaf_end(&w, &leaf, ctx.protected_data_dir)?;
+            let rest = &w[end..];
             Some(if rest.starts_with("/ip") {
                 DataWord::Ipc
             } else {
@@ -2636,7 +2674,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     // for the questions asked of the text itself, not of the scanner's words
     let joined = join_continued_lines(command);
     let Some(segments) = scan_gate(command) else {
-        return if data_dir_leaf(ctx).is_some_and(|l| fold(&joined).contains(&fold(l))) {
+        return if names_data_dir(&joined, ctx) {
             // a line the gate cannot read that names the data folder: not told from its token
             Verdict::new(Decision::deny(DATA_FOLDER_LIVE, None), "secrets", None)
         } else if names_gated(command, ctx) {
