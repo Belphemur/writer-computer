@@ -310,6 +310,6 @@ mod tests {
         assert_eq!(tools("read"), ["Read"]);
         assert_eq!(tools("edit"), ["Edit", "MultiEdit"]);
         assert_eq!(tools("write"), ["Write"]);
-        assert_eq!(tools("bash-limited"), ["Bash"]);
+        assert_eq!(tools("bash-limited"), ["Bash", "Monitor"]);
     }
 }
