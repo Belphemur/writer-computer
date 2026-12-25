@@ -2665,6 +2665,18 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     let mut program: Option<String> = None;
     let mut rule = "ask";
     let mut prev: Option<&Segment> = None;
+    // On the host a `writer` CLI call or a `cd` is a plain PATH step only when the shell adds
+    // nothing around it: no redirection and no live expansion (`writer $(cmd)`, `writer help >
+    // out`, `cd /tmp > out` are not the documented read-only route).
+    let plain_writer = |s: &Segment| {
+        is_writer(s, command, ctx)
+            && s.redirects.is_empty()
+            && !s.word_live.iter().any(|live| *live)
+            && writes_files(s, command) == Rest::Allow
+    };
+    let plain_cd = |s: &Segment| {
+        is_cd(s) && s.redirects.is_empty() && !s.word_live.iter().any(|live| *live)
+    };
     for (index, seg) in segments.iter().enumerate() {
         let start = first_command(seg);
         let name = seg.words.get(start).map(|w| basename(w).to_string());
@@ -2793,8 +2805,9 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             // a command the gate did not replace has to be read-only, or the line asks
             let readonly = if ctx.protected_data_dir && is_writer(seg, command, ctx) {
                 // on the host a plain `writer ...` call is the CLI on PATH, the documented shell
-                // route, not an access to the data dir (the CLI checks its own arguments)
-                true
+                // route, not an access to the data dir (the CLI checks its own arguments); a
+                // redirect or live expansion around it is not a plain call
+                plain_writer(seg)
             } else if let Some(to) = &moved {
                 // a `cd` reads nothing itself, but what follows runs where it went
                 cd_stays_inside(seg, to.as_deref(), &ctx.root)
@@ -2855,10 +2868,10 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     // command of its own (the CLI checks its arguments; data-dir accesses were already denied)
     // even after a `cd` outside the vault (the PATH-vs-data-dir split does not depend on cwd)
     let host_writer_cli = ctx.protected_data_dir
-        && segments.iter().any(|s| is_writer(s, command, ctx))
+        && segments.iter().any(|s| plain_writer(s))
         && segments.iter().all(|s| {
-            is_writer(s, command, ctx)
-                || is_cd(s)
+            plain_writer(s)
+                || plain_cd(s)
                 || segment_text(s, command).is_some_and(|t| {
                     shell_readonly::is_read_only_with_home(t, Some(&ctx.root), ctx.home.as_deref())
                 })

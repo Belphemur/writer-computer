@@ -138,7 +138,11 @@ fn child_env_on_with(
             if k == "HOME" {
                 home = Some(v.clone());
             }
-            if allowed(&k) {
+            // the host's operator-exported CLI credentials (CLAUDE_CODE_* / ANTHROPIC_* and the
+            // rest of the CLI's secret family) never reach a host child: the host's own secret
+            // store supplies them only through `injected` (SPECs/server-mode-spec.md §5.4)
+            let host_drops_cli_secret = identity.is_some() && cli_needs(&k);
+            if allowed(&k) && !host_drops_cli_secret {
                 out.push((k, v));
             }
         }
@@ -313,6 +317,79 @@ mod tests {
             assert!(n.contains(&kept), "{kept} missing");
         }
         assert_eq!(e.iter().find(|(k, _)| k == "TERM").unwrap().1, "dumb");
+    }
+
+    #[test]
+    fn host_children_never_inherit_operator_exported_cli_credentials() {
+        let identity = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        let vars = [
+            ("HOME", "/operator/home"),
+            ("LANG", "en_US.UTF-8"),
+            ("PATH", "/usr/bin"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-operator-secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-api-key"),
+            ("ANTHROPIC_AUTH_TOKEN", "auth-token"),
+            ("CLOUD_ML_REGION", "us-east5"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/g"),
+        ];
+        let env = |identity: Option<&SpawnIdentity>, injected: &[(&str, &str)]| {
+            let injected: Vec<(String, String)> = injected
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            child_env_on_with(
+                Os::Linux,
+                vars.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+                "/login/bin",
+                None,
+                identity,
+                &injected,
+            )
+        };
+        let host = env(Some(&identity), &[]);
+        let n = names(&host);
+        for dropped in [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLOUD_ML_REGION",
+            "AWS_SECRET_ACCESS_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(!n.contains(&dropped), "{dropped} reached a host child");
+        }
+        // the identity's own variables and the plain process environment still pass
+        assert_eq!(
+            host.iter().find(|(k, _)| k == "HOME").unwrap().1,
+            "/data/agents/home"
+        );
+        assert!(n.contains(&"LANG"));
+        // the explicit injected list is the one way a credential reaches a host child
+        let injected = env(
+            Some(&identity),
+            &[("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-injected")],
+        );
+        assert_eq!(
+            injected
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
+                .unwrap()
+                .1,
+            "sk-ant-injected"
+        );
+        assert!(!names(&injected).contains(&"ANTHROPIC_API_KEY"));
+        // the desktop (no identity) keeps its process environment as before
+        let desktop = env(None, &[]);
+        assert_eq!(
+            desktop
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
+                .unwrap()
+                .1,
+            "sk-ant-operator-secret"
+        );
+        assert!(names(&desktop).contains(&"ANTHROPIC_API_KEY"));
     }
 
     #[test]

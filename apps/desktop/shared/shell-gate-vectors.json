@@ -4102,6 +4102,50 @@
         "kind": "deny",
         "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
       }
+    },
+    {
+      "name": "host: a writer call with a file redirection is not the plain CLI",
+      "input": "writer help > /tmp/out",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a writer call with a command substitution is not the plain CLI",
+      "input": "writer $(echo hi)",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a writer call with backticks is not the plain CLI",
+      "input": "writer `echo hi`",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a writer call with a live variable word is not the plain CLI",
+      "input": "writer help $HOME",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a writer stdin read from a file is not the plain CLI",
+      "input": "writer run_python code=- < /etc/passwd",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a cd with a file redirection is not a plain cd",
+      "input": "cd /tmp > /tmp/x && writer help",
+      "expect": {
+        "kind": "ask"
+      }
     }
   ]
 }
