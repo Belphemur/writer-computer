@@ -15,6 +15,14 @@ use serde_json::{json, Value};
 pub trait SettingsIo {
     fn get(&self, key: &str) -> Option<ConfigValue>;
     fn set(&self, key: &str, value: ConfigValue) -> Result<(), String>;
+    /// Write several settings in one host mutation. The default writes them in order; a host
+    /// with a settings layer overrides it to write all at once.
+    fn set_many(&self, entries: &[(String, ConfigValue)]) -> Result<(), String> {
+        for (key, value) in entries {
+            self.set(key, value.clone())?;
+        }
+        Ok(())
+    }
 }
 
 impl ConfigView {
@@ -46,7 +54,7 @@ pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
 
 /// Apply a partial `gateway.config.set` object (camelCase fields; unknown fields refused).
 /// `features.gateway.enabled` is written last so the feature starts after its config is in
-/// place.
+/// place. Kept for tests; the control path calls [`config_set_typed`] directly.
 pub fn config_set(io: &dyn SettingsIo, value: &Value) -> Result<Value, String> {
     let set: ConfigSet = serde_json::from_value(value.clone())
         .map_err(|e| format!("invalid gateway config: {e}"))?;
@@ -112,11 +120,11 @@ pub fn config_set_typed(io: &dyn SettingsIo, set: ConfigSet) -> Result<Value, St
             ConfigValue::Number(n as f64),
         ));
     }
-    for (key, value) in writes {
-        io.set(&key, value)?;
-    }
     if let Some(on) = set.enabled {
-        io.set("features.gateway.enabled", ConfigValue::Bool(on))?;
+        writes.push(("features.gateway.enabled".into(), ConfigValue::Bool(on)));
+    }
+    if !writes.is_empty() {
+        io.set_many(&writes)?;
     }
     config_get(io)
 }
@@ -189,6 +197,7 @@ mod tests {
     #[derive(Default)]
     struct MemSettings {
         map: Mutex<HashMap<String, ConfigValue>>,
+        fail_key: Mutex<Option<String>>,
     }
 
     impl SettingsIo for MemSettings {
@@ -196,8 +205,22 @@ mod tests {
             self.map.lock().get(key).cloned()
         }
         fn set(&self, key: &str, value: ConfigValue) -> Result<(), String> {
+            if self.fail_key.lock().as_deref() == Some(key) {
+                return Err("settings write failed".into());
+            }
             let mut g = self.map.lock();
             g.insert(key.to_string(), value);
+            Ok(())
+        }
+        fn set_many(&self, entries: &[(String, ConfigValue)]) -> Result<(), String> {
+            let mut next = self.map.lock().clone();
+            for (key, value) in entries {
+                if self.fail_key.lock().as_deref() == Some(key.as_str()) {
+                    return Err("settings write failed".into());
+                }
+                next.insert(key.clone(), value.clone());
+            }
+            *self.map.lock() = next;
             Ok(())
         }
     }
@@ -238,6 +261,41 @@ mod tests {
             io.get("features.gateway.enabled"),
             Some(ConfigValue::Bool(true))
         );
+    }
+
+    #[test]
+    fn a_config_set_failing_midway_writes_no_key() {
+        let io = MemSettings::default();
+        let before = config_get(&io).unwrap();
+        *io.fail_key.lock() = Some("gateway.bot-user".into());
+        let err = config_set_typed(
+            &io,
+            ConfigSet {
+                enabled: Some(true),
+                homeserver: Some("https://m.example".into()),
+                bot_user: Some("@bot:m.example".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(config_get(&io).unwrap(), before, "nothing was written");
+        assert!(io.get("gateway.homeserver").is_none());
+        assert!(io.get("features.gateway.enabled").is_none());
+        *io.fail_key.lock() = None;
+        let ok = config_set_typed(
+            &io,
+            ConfigSet {
+                enabled: Some(true),
+                homeserver: Some("https://m.example".into()),
+                bot_user: Some("@bot:m.example".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ok["enabled"], true);
+        assert_eq!(ok["homeserver"], "https://m.example");
+        assert_eq!(ok["botUser"], "@bot:m.example");
     }
 
     #[test]

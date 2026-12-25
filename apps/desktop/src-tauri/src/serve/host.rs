@@ -421,6 +421,13 @@ impl Host for ServeHost {
     }
 
     fn write_global_setting(&self, key: &str, value: ConfigValue) -> Result<(), String> {
+        self.write_global_settings(&[(key.to_string(), value)])
+    }
+
+    fn write_global_settings(&self, entries: &[(String, ConfigValue)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let window = self
             .inner
             .state
@@ -432,7 +439,7 @@ impl Host for ServeHost {
                 .as_mut()
                 .ok_or_else(|| "the host settings are not loaded".to_string())?;
             settings
-                .set_global(key, value)
+                .set_globals(entries)
                 .map_err(|e| format!("the setting could not be written ({})", e.kind()))?;
         }
         // apply and reconcile outside the settings lock
@@ -442,7 +449,9 @@ impl Host for ServeHost {
             crate::features::apply_settings_host(&fresh);
         }
         if let Some(features) = self.features_arc() {
-            crate::features::lifecycle::settings_written(&features, self, key);
+            for (key, _) in entries {
+                crate::features::lifecycle::settings_written(&features, self, key);
+            }
         }
         Ok(())
     }

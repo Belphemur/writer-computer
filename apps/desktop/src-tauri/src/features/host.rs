@@ -153,6 +153,14 @@ pub trait Host: Send + Sync + Any {
     fn write_global_setting(&self, _key: &str, _value: ConfigValue) -> Result<(), String> {
         Err("settings are read-only on this host".into())
     }
+    /// Write several global settings in one host mutation, applying them once. The default
+    /// writes them one by one (a host with a settings layer overrides this atomically).
+    fn write_global_settings(&self, entries: &[(String, ConfigValue)]) -> Result<(), String> {
+        for (key, value) in entries {
+            self.write_global_setting(key, value.clone())?;
+        }
+        Ok(())
+    }
     /// The app-link port an agent session uses for Writer's in-process tools: the headless host
     /// serves them through its own `ipc::Host`/`Dispatcher` (`ServeHost`); `None` where the host
     /// has no such dispatcher (the desktop installs its own `AppDispatch`).

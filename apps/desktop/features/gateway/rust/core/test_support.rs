@@ -39,6 +39,7 @@ struct FakeTransportState {
     verification_rejected: u32,
     login_requests: Vec<LoginRequest>,
     login_fail: bool,
+    login_user: Option<String>,
     mode_history: Vec<ConnectionMode>,
     sync_calls: u32,
     sync_gate: Option<Arc<SyncGate>>,
@@ -137,6 +138,16 @@ impl FakeTransport {
 
     pub fn set_login_fail(&self, fail: bool) {
         self.inner.lock().login_fail = fail;
+    }
+
+    /// Make the transport report a different logged-in user than the requested one.
+    pub fn set_login_user(&self, user: &str) {
+        self.inner.lock().login_user = Some(user.to_string());
+    }
+
+    /// Toggle the logged-in status (reconcile/login gating).
+    pub fn set_logged_in(&self, logged_in: bool) {
+        self.inner.lock().status.logged_in = logged_in;
     }
 
     pub fn set_sas(&self, sas: Option<SasInfo>) {
@@ -272,8 +283,9 @@ impl GatewayTransport for FakeTransport {
                 "login refused",
             ));
         }
+        let user_id = g.login_user.clone().unwrap_or_else(|| request.user.clone());
         let info = LoginInfo {
-            user_id: request.user.clone(),
+            user_id: user_id.clone(),
             device_id: "BOTDEV".into(),
         };
         g.status.logged_in = true;

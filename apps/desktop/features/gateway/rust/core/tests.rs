@@ -382,6 +382,157 @@ fn take_is_refused_with_the_phase_two_line() {
 }
 
 #[test]
+fn login_persists_the_transports_user_id_not_the_requested_one() {
+    let mut h = Harness::configured();
+    h.transport.set_login_user("@real:m.example");
+    h.engine
+        .login(
+            super::transport::LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            T,
+        )
+        .unwrap();
+    assert_eq!(h.engine.config().bot_user, "@real:m.example");
+    let writes = h.settings.strings.lock().clone();
+    assert!(
+        writes
+            .iter()
+            .any(|(k, v)| k == "gateway.bot-user" && v == "@real:m.example"),
+        "{writes:?}"
+    );
+}
+
+#[test]
+fn reconcile_waits_for_login_and_retries_a_failed_notice() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let abs = chat_store::find(&h.root, &chat_id).unwrap().unwrap();
+    std::fs::remove_file(&abs).unwrap();
+    h.transport.set_logged_in(false);
+    h.engine.reconcile_chats(T + 50);
+    h.pump(T + 50);
+    assert!(h.engine.state().active_room_of(&chat_id).is_some());
+    assert!(sent_in(&h, &room).is_empty());
+    h.transport.set_logged_in(true);
+    h.engine.reconcile_chats(T + 60);
+    h.pump(T + 60);
+    assert_eq!(sent_in(&h, &room), vec!["Deleted."]);
+    assert!(h.transport.left().contains(&room));
+    assert!(h.engine.state().active_room_of(&chat_id).is_none());
+    h.engine.reconcile_chats(T + 70);
+    h.pump(T + 70);
+    assert_eq!(
+        sent_in(&h, &room)
+            .iter()
+            .filter(|body| *body == "Deleted.")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_failed_notice_keeps_the_binding_and_is_retried() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let meta = chat_store::meta_from_text(&chat_store::load(&h.root, &chat_id).unwrap().1)
+        .unwrap()
+        .unwrap();
+    chat_store::action_with(
+        &h.root,
+        &chat_id,
+        chat_store::ChatAction::Archive,
+        None,
+        true,
+        &ExpectedWriter::from_meta(&meta),
+        Some("host-device-1"),
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    h.transport.fail_next_sends(3);
+    h.engine.reconcile_chats(T + 60_000);
+    h.pump(T + 60_000);
+    assert!(
+        h.engine.state().active_room_of(&chat_id).is_some(),
+        "binding kept when the notice failed"
+    );
+    assert!(!sent_in(&h, &room).contains(&"Archived.".to_string()));
+    h.engine
+        .tick(T + 60_000 + super::engine::RECONCILE_INTERVAL_MS);
+    h.pump(T + 60_000 + super::engine::RECONCILE_INTERVAL_MS);
+    assert_eq!(
+        sent_in(&h, &room)
+            .iter()
+            .filter(|body| *body == "Archived.")
+            .count(),
+        1
+    );
+    assert!(h.transport.left().contains(&room));
+    assert!(h.engine.state().active_room_of(&chat_id).is_none());
+}
+
+#[test]
+fn vault_config_file_edits_are_denied_without_a_card() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    for (id, tool, input) in [
+        (
+            "vc1",
+            "Edit",
+            serde_json::json!({"file_path": ".obsidian/app.json"}),
+        ),
+        (
+            "vc2",
+            "Write",
+            serde_json::json!({"file_path": "vault/.git/config"}),
+        ),
+        (
+            "vc3",
+            "apply_patch",
+            serde_json::json!({"path": ".obsidian/plugins/x/main.js"}),
+        ),
+    ] {
+        h.notify(
+            &chat_id,
+            AgentNotification::PermissionRequest {
+                request_id: id.into(),
+                tool: tool.into(),
+                input,
+                description: None,
+                shell: false,
+            },
+            T + 1,
+        );
+        assert_eq!(
+            h.agent.permissions().last().unwrap().2,
+            PermissionDecision::Deny,
+            "{id}"
+        );
+    }
+    assert!(
+        sent_in(&h, &room).is_empty(),
+        "no approvable card for vault config edits"
+    );
+    // a normal edit still gets a card
+    h.notify(
+        &chat_id,
+        AgentNotification::PermissionRequest {
+            request_id: "ok".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "notes/a.md"}),
+            description: None,
+            shell: false,
+        },
+        T + 2,
+    );
+    assert!(!sent_in(&h, &room).is_empty());
+    assert!(h.agent.permissions().iter().all(|(_, id, _)| id != "ok"));
+}
+
+#[test]
 fn two_allowlisted_users_have_isolated_control_rooms() {
     let mut h = Harness::configured();
     h.login();
@@ -1348,10 +1499,10 @@ fn owned_by_another_device_is_not_driven() {
     .unwrap();
     h.push(Harness::bound_message(&room, ALICE, "hello"), T + 2);
     assert!(h.agent.sends().is_empty());
-    assert!(sent_in(&h, &room)
-        .last()
-        .unwrap()
-        .contains("Owned by other-device"));
+    assert_eq!(
+        sent_in(&h, &room).last().unwrap(),
+        "Owned by other-device — open it on that device."
+    );
 }
 
 #[test]

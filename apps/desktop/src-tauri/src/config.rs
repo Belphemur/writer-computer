@@ -875,10 +875,18 @@ impl Settings {
 
     /// Set a value at the global scope, writing to disk.
     pub fn set_global(&mut self, key: &str, value: ConfigValue) -> std::io::Result<()> {
+        self.set_globals(&[(key.to_string(), value)])
+    }
+
+    /// Set several global values in one settings mutation (one serialization and one file
+    /// write), so a multi-key update is applied all at once.
+    pub fn set_globals(&mut self, entries: &[(String, ConfigValue)]) -> std::io::Result<()> {
         self.reload_global()?;
-        let value = self.normalize_value(key, value);
         let mut current = parse_config_with_defaults(&self.global_raw, Some(&self.defaults));
-        current.insert(key.to_string(), value);
+        for (key, value) in entries {
+            let value = self.normalize_value(key, value.clone());
+            current.insert(key.clone(), value);
+        }
         let next_raw = serialize_config(&current, &self.global_raw);
         if let Some(parent) = self.global_path.parent() {
             std::fs::create_dir_all(parent)?;

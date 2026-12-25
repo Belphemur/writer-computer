@@ -430,11 +430,7 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
 
 /// Constant-time token comparison (the length of a token is not secret, its bytes are).
 pub fn token_matches(expected: &str, given: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), given.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::hash::constant_time_eq(expected.as_bytes(), given.as_bytes())
 }
 
 #[cfg(test)]

@@ -672,6 +672,18 @@ impl MatrixTransport {
     }
 }
 
+/// Does the access token's `/account/whoami` user name the bot the caller asked to log in as?
+/// Both must parse as Matrix user ids and be equal; anything else fails closed.
+fn token_user_matches(requested: &str, whoami: &str) -> bool {
+    match (
+        requested.trim().parse::<OwnedUserId>(),
+        whoami.trim().parse::<OwnedUserId>(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 impl GatewayTransport for MatrixTransport {
     fn status(&self) -> TransportStatus {
         self.inner.status.lock().clone()
@@ -748,6 +760,12 @@ impl GatewayTransport for MatrixTransport {
                         .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
                         .parse()
                         .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
+                    if !token_user_matches(&user, user_id.as_str()) {
+                        return Err(err(
+                            TransportErrorKind::Refused,
+                            "token belongs to another user",
+                        ));
+                    }
                     let device_id: OwnedDeviceId = body
                         .get("device_id")
                         .and_then(|v| v.as_str())
@@ -1358,6 +1376,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn token_login_checks_the_whoami_user_against_the_requested_one() {
+        assert!(token_user_matches("@bot:m.example", "@bot:m.example"));
+        assert!(token_user_matches(" @bot:m.example ", "@bot:m.example"));
+        assert!(!token_user_matches("@bot:m.example", "@other:m.example"));
+        assert!(!token_user_matches("not-a-user", "@bot:m.example"));
+        assert!(!token_user_matches("@bot:m.example", "not-a-user"));
+    }
+
     #[test]
     fn symlinked_matrix_store_files_are_refused() {
         let dir = tempfile::tempdir().unwrap();

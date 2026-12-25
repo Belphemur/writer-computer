@@ -397,6 +397,12 @@ fn unquote_shell_words(command: &str) -> String {
     out
 }
 
+/// Does any path segment of `word` name Writer's vault configuration (`.obsidian` or `.git`)?
+pub fn names_vault_config_path(word: &str) -> bool {
+    word.split(['/', '\\'])
+        .any(|part| part == ".obsidian" || part == ".git")
+}
+
 /// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by
 /// the gateway policy: an unattended shell call must not change them.
 fn names_vault_config(command: &str) -> bool {
@@ -404,10 +410,7 @@ fn names_vault_config(command: &str) -> bool {
         .split(|c: char| {
             c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '=')
         })
-        .any(|word| {
-            word.split('/')
-                .any(|part| part == ".obsidian" || part == ".git")
-        })
+        .any(names_vault_config_path)
 }
 
 /// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`.

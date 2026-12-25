@@ -234,7 +234,7 @@ impl GatewayRuntime {
             host_agent.set_note_writer_factory(factory);
         }
         let host_agent: Arc<dyn AgentPort> = host_agent;
-        let settings = Arc::new(HostSettingsWriter {
+        let settings = Arc::new(HostSettings {
             host: host.clone_host(),
         });
         let queue = Arc::clone(&self.queue);
@@ -482,11 +482,13 @@ impl GatewayRuntime {
     }
 }
 
-struct HostSettingsIo {
+/// One host-settings adapter for both the control commands (`SettingsIo`) and the engine
+/// (`SettingsWriter`), over the same host get/batch-write seam.
+struct HostSettings {
     host: Arc<dyn Host>,
 }
 
-impl core::control::SettingsIo for HostSettingsIo {
+impl core::control::SettingsIo for HostSettings {
     fn get(&self, key: &str) -> Option<ConfigValue> {
         self.host.global_setting(key)
     }
@@ -494,13 +496,13 @@ impl core::control::SettingsIo for HostSettingsIo {
     fn set(&self, key: &str, value: ConfigValue) -> Result<(), String> {
         self.host.write_global_setting(key, value)
     }
+
+    fn set_many(&self, entries: &[(String, ConfigValue)]) -> Result<(), String> {
+        self.host.write_global_settings(entries)
+    }
 }
 
-struct HostSettingsWriter {
-    host: Arc<dyn Host>,
-}
-
-impl SettingsWriter for HostSettingsWriter {
+impl SettingsWriter for HostSettings {
     fn set_string(&self, key: &str, value: &str) -> Result<(), String> {
         self.host
             .write_global_setting(key, ConfigValue::String(value.to_string()))
@@ -522,13 +524,6 @@ fn unavailable(msg: impl Into<String>) -> IpcError {
 
 fn internal(msg: impl Into<String>) -> IpcError {
     IpcError::new(ErrorCode::Internal, msg)
-}
-
-fn json_args(args: &ControlArgs) -> Result<&Value, IpcError> {
-    match args {
-        ControlArgs::Json(v) => Ok(v),
-        ControlArgs::Login(_) => Err(invalid("unexpected login arguments")),
-    }
 }
 
 fn handle_control(
@@ -560,7 +555,7 @@ fn handle_control_with(
     if !command.starts_with("gateway.") {
         return None;
     }
-    let io = HostSettingsIo {
+    let io = HostSettings {
         host: host.clone_host(),
     };
     let failed = host
@@ -574,13 +569,16 @@ fn handle_control_with(
     }
     let result: Result<Value, IpcError> = match command {
         "gateway.config.get" => core::control::config_get(&io).map_err(internal),
-        "gateway.config.set" => json_args(args)
-            .and_then(|v| core::control::config_set(&io, v).map_err(invalid))
-            .inspect(|_| {
-                if let Some(rt) = live.as_ref() {
-                    rt.apply_config(host);
-                }
-            }),
+        "gateway.config.set" => match args {
+            ControlArgs::Config(set) => core::control::config_set_typed(&io, set.clone())
+                .map_err(invalid)
+                .inspect(|_| {
+                    if let Some(rt) = live.as_ref() {
+                        rt.apply_config(host);
+                    }
+                }),
+            _ => Err(invalid("config arguments must be typed")),
+        },
         "gateway.status" => {
             if failed {
                 let mut status = core::control::off_status(&io);
@@ -613,7 +611,9 @@ fn handle_control_with(
             let _login_guard = live.as_ref().map(|rt| rt.login_lock.lock());
             let login = match args {
                 ControlArgs::Login(login) => login,
-                ControlArgs::Json(_) => return Err(invalid("login arguments must be typed")),
+                ControlArgs::Json(_) | ControlArgs::Config(_) => {
+                    return Err(invalid("login arguments must be typed"))
+                }
             };
             let request = core::control::parse_login(login).map_err(invalid)?;
             let (request, transport) = {

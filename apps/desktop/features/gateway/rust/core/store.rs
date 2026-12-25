@@ -2,7 +2,6 @@
 //! `pairing.json` (one outstanding pairing code's SHA-256 + expiry) and `state.json` (room
 //! bindings). Neither lives in the vault, Git or a log. Never stores message text or secrets.
 
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -64,28 +63,6 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .ok_or_else(|| "the gateway file name is invalid".to_string())?;
     crate::plugins::write_atomic_private(dir, name, bytes, 0o600)
         .map_err(|e| format!("the gateway file could not be written: {e}"))
-}
-
-pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// Constant-time comparison of two equal-length byte slices.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// The pairing file's path in the gateway folder.
@@ -161,7 +138,7 @@ pub fn issue_pairing(gateway_dir: &Path, now_ms: u64) -> Result<IssuedPairingCod
     let expires_at_ms =
         now_ms.saturating_add(crate::features::gateway::core::policy::PAIRING_TTL_MS);
     let store = PairingStore {
-        code_hash: sha256_hex_bytes(code.as_bytes()),
+        code_hash: crate::hash::sha256_hex(code.as_bytes()),
         expires_at_ms,
     };
     save_pairing(gateway_dir, &store)?;
@@ -200,8 +177,8 @@ pub fn consume_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<bo
     if !crate::features::gateway::core::policy::is_pairing_code_shape(&normalized) {
         return Ok(false);
     }
-    let submitted = sha256_hex_bytes(normalized.as_bytes());
-    if !constant_time_eq(submitted.as_bytes(), store.code_hash.as_bytes()) {
+    let submitted = crate::hash::sha256_hex(normalized.as_bytes());
+    if !crate::hash::constant_time_eq(submitted.as_bytes(), store.code_hash.as_bytes()) {
         return Ok(false);
     }
     clear_pairing(gateway_dir)?;

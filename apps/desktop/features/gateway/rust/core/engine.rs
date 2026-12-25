@@ -95,10 +95,45 @@ struct PendingSecret {
     project: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatNoticeKind {
+    Archived,
+    Deleted,
+}
+
+impl ChatNoticeKind {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Archived => "Archived.",
+            Self::Deleted => "Deleted.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeStage {
+    Deliver,
+    Leave,
+}
+
+#[derive(Debug, Clone)]
+struct PendingNotice {
+    chat_id: String,
+    room_id: String,
+    kind: ChatNoticeKind,
+    stage: NoticeStage,
+    in_flight: bool,
+}
+
 /// What a delivery's result means for the engine state (the one action type for every send).
 #[derive(Debug, Clone)]
 pub(crate) enum DeliverHook {
     Plain,
+    Notice {
+        chat_id: String,
+        room_id: String,
+        kind: ChatNoticeKind,
+    },
     ApprovalCard {
         chat_id: String,
         request_id: String,
@@ -169,6 +204,7 @@ pub(crate) enum EngineAction {
     },
     LeaveRoom {
         room: String,
+        notice: Option<String>,
     },
     DeclineInvite {
         room: String,
@@ -245,6 +281,7 @@ pub(crate) enum ActionResult {
     Room(Result<RoomId, TransportError>),
     Joined(Result<Vec<MessageEvent>, TransportError>),
     Edit(Result<(), TransportError>),
+    Leave(Result<(), TransportError>),
     Agent(Result<(), String>),
     Setting(Result<(), String>),
     Excerpt(Option<Vec<String>>),
@@ -267,9 +304,8 @@ impl EngineIo {
             EngineAction::JoinRoom { room, .. } => {
                 ActionResult::Joined(self.transport.join_room(room))
             }
-            EngineAction::LeaveRoom { room } => {
-                let _ = self.transport.leave_room(room);
-                ActionResult::Unit
+            EngineAction::LeaveRoom { room, .. } => {
+                ActionResult::Leave(self.transport.leave_room(room))
             }
             EngineAction::DeclineInvite { room } => {
                 let _ = self.transport.decline_invite(room);
@@ -447,6 +483,7 @@ pub struct Engine {
     card_approvals: HashMap<(String, String), String>,
     pending_questions: HashMap<String, PendingQuestion>,
     pending_secrets: HashMap<String, PendingSecret>,
+    pending_notices: HashMap<String, PendingNotice>,
     turn_text: HashMap<String, Vec<String>>,
     turn_error: HashMap<String, String>,
     pending_turns: HashMap<String, PendingTurn>,
@@ -504,6 +541,7 @@ impl Engine {
             card_approvals: HashMap::new(),
             pending_questions: HashMap::new(),
             pending_secrets: HashMap::new(),
+            pending_notices: HashMap::new(),
             turn_text: HashMap::new(),
             turn_error: HashMap::new(),
             pending_turns: HashMap::new(),
@@ -674,6 +712,14 @@ impl Engine {
     fn queue_leave(&mut self, room: &str) {
         self.outbox.push_back(EngineAction::LeaveRoom {
             room: room.to_string(),
+            notice: None,
+        });
+    }
+
+    fn queue_notice_leave(&mut self, chat_id: &str, room: &str) {
+        self.outbox.push_back(EngineAction::LeaveRoom {
+            room: room.to_string(),
+            notice: Some(chat_id.to_string()),
         });
     }
 
@@ -817,6 +863,24 @@ impl Engine {
                     self.clear_error();
                     match hook {
                         DeliverHook::Plain => {}
+                        DeliverHook::Notice {
+                            chat_id,
+                            room_id,
+                            kind,
+                        } => {
+                            let matched = self.pending_notices.get(&chat_id).is_some_and(|p| {
+                                p.room_id == room_id
+                                    && p.kind == kind
+                                    && p.stage == NoticeStage::Deliver
+                            });
+                            if matched {
+                                if let Some(p) = self.pending_notices.get_mut(&chat_id) {
+                                    p.stage = NoticeStage::Leave;
+                                    p.in_flight = true;
+                                }
+                                self.queue_notice_leave(&chat_id, &room_id);
+                            }
+                        }
                         DeliverHook::ApprovalCard {
                             chat_id,
                             request_id,
@@ -883,6 +947,20 @@ impl Engine {
                     self.counters.sends_failed += 1;
                     match hook {
                         DeliverHook::Plain => {}
+                        DeliverHook::Notice {
+                            chat_id,
+                            room_id,
+                            kind,
+                        } => {
+                            if let Some(p) = self.pending_notices.get_mut(&chat_id) {
+                                if p.room_id == room_id
+                                    && p.kind == kind
+                                    && p.stage == NoticeStage::Deliver
+                                {
+                                    p.in_flight = false;
+                                }
+                            }
+                        }
                         DeliverHook::ApprovalCard {
                             chat_id,
                             request_id,
@@ -905,8 +983,46 @@ impl Engine {
                 log::warn!(target: "gateway", "gateway: card edit failed ({})", e.kind.class());
             }
             (EngineAction::EditCard { .. }, _) => {}
-            (EngineAction::LeaveRoom { .. }, _) => {
+            (EngineAction::LeaveRoom { room, notice }, ActionResult::Leave(result)) => {
                 self.counters.rooms_left += 1;
+                match (notice, result) {
+                    (Some(chat_id), Ok(())) => {
+                        let matched = self
+                            .pending_notices
+                            .get(&chat_id)
+                            .is_some_and(|p| p.room_id == room && p.stage == NoticeStage::Leave);
+                        if matched {
+                            if let Some(p) = self.pending_notices.remove(&chat_id) {
+                                match p.kind {
+                                    ChatNoticeKind::Archived => {
+                                        self.state.archive_active_room(&chat_id);
+                                        self.counters.archived += 1;
+                                    }
+                                    ChatNoticeKind::Deleted => {
+                                        self.state.remove_chat(&chat_id);
+                                        self.counters.deleted += 1;
+                                    }
+                                }
+                                self.save_state();
+                                self.log_counter_deltas();
+                            }
+                        }
+                    }
+                    (Some(chat_id), Err(e)) => {
+                        self.last_error = Some(e.kind.class().to_string());
+                        log::warn!(
+                            target: "gateway",
+                            "gateway: notice leave failed ({})",
+                            e.kind.class()
+                        );
+                        if let Some(p) = self.pending_notices.get_mut(&chat_id) {
+                            if p.room_id == room && p.stage == NoticeStage::Leave {
+                                p.in_flight = false;
+                            }
+                        }
+                    }
+                    (None, _) => {}
+                }
             }
             (EngineAction::DeclineInvite { .. }, _) | (EngineAction::SetRoomTag { .. }, _) => {}
             (EngineAction::CreateRoom { hook, .. }, ActionResult::Room(result)) => match result {
@@ -1243,9 +1359,9 @@ impl Engine {
             self.config.homeserver = request.homeserver.clone();
             self.set_setting_string("gateway.homeserver", &request.homeserver);
         }
-        if request.user != self.config.bot_user {
-            self.config.bot_user = request.user.clone();
-            self.set_setting_string("gateway.bot-user", &request.user);
+        if info.user_id != self.config.bot_user {
+            self.config.bot_user = info.user_id.clone();
+            self.set_setting_string("gateway.bot-user", &info.user_id);
         }
         self.clear_error();
         self.synced = false;
@@ -1361,6 +1477,7 @@ impl Engine {
     /// flush, and the note reconcile (archive/delete).
     pub fn tick(&mut self, now: u64) {
         let _ = self.sync_mode(now);
+        self.retry_pending_notices();
         // pairing room timeout or code expiry
         if let Some(live) = &self.pairing_live {
             let expired = now >= live.timeout_at
@@ -1752,7 +1869,7 @@ impl Engine {
             let owner = meta.owner.as_deref().unwrap_or("another device");
             self.deliver(
                 room_id,
-                &format!("Owned by {owner} — /take moves it to this host."),
+                &format!("Owned by {owner} — open it on that device."),
             );
             return None;
         }
@@ -1911,8 +2028,8 @@ impl Engine {
                 self.deliver(&m.room_id, "That command works in the control room.");
             }
             Command::Unknown { .. } => {
-                let text = commands::help_text(false);
-                self.deliver(&m.room_id, &text);
+                // unknown commands get `/help` in the control room only; chat rooms stay silent
+                self.counters.ignored += 1;
             }
         }
     }
@@ -1994,11 +2111,53 @@ impl Engine {
         self.pending_secrets.retain(|_, p| p.chat_id != chat_id);
     }
 
-    fn archive_chat(&mut self, chat_id: &str, room_id: &str) {
-        self.deliver(room_id, "Archived.");
-        self.queue_leave(room_id);
-        self.state.archive_active_room(chat_id);
-        self.save_state();
+    /// Queue the one notice and, once delivered and left, advance the room binding. A failed
+    /// delivery or leave keeps the pending notice (and binding) to be retried on the next tick or
+    /// reconcile.
+    fn request_chat_notice(&mut self, chat_id: &str, room_id: &str, kind: ChatNoticeKind) {
+        if let Some(p) = self.pending_notices.get_mut(chat_id) {
+            if p.room_id == room_id && p.kind == kind {
+                if !p.in_flight {
+                    if p.stage == NoticeStage::Deliver {
+                        p.in_flight = true;
+                        let text = kind.text();
+                        self.outbox.push_back(EngineAction::Deliver {
+                            room: room_id.to_string(),
+                            text: text.to_string(),
+                            hook: DeliverHook::Notice {
+                                chat_id: chat_id.to_string(),
+                                room_id: room_id.to_string(),
+                                kind,
+                            },
+                        });
+                    } else {
+                        p.in_flight = true;
+                        self.queue_notice_leave(chat_id, room_id);
+                    }
+                }
+                return;
+            }
+        }
+        self.pending_notices.insert(
+            chat_id.to_string(),
+            PendingNotice {
+                chat_id: chat_id.to_string(),
+                room_id: room_id.to_string(),
+                kind,
+                stage: NoticeStage::Deliver,
+                in_flight: true,
+            },
+        );
+        let text = kind.text();
+        self.outbox.push_back(EngineAction::Deliver {
+            room: room_id.to_string(),
+            text: text.to_string(),
+            hook: DeliverHook::Notice {
+                chat_id: chat_id.to_string(),
+                room_id: room_id.to_string(),
+                kind,
+            },
+        });
         self.clear_chat_cards(chat_id);
         self.outbox.push_back(EngineAction::CloseChat {
             chat_id: chat_id.to_string(),
@@ -2006,24 +2165,55 @@ impl Engine {
         self.opened.remove(chat_id);
         self.pending_turns.remove(chat_id);
         self.turn_text.remove(chat_id);
-        self.counters.archived += 1;
-        self.log_counter_deltas();
+    }
+
+    fn archive_chat(&mut self, chat_id: &str, room_id: &str) {
+        self.request_chat_notice(chat_id, room_id, ChatNoticeKind::Archived);
     }
 
     fn deleted_chat(&mut self, chat_id: &str, room_id: &str) {
-        self.deliver(room_id, "Deleted.");
-        self.queue_leave(room_id);
-        self.state.remove_chat(chat_id);
-        self.save_state();
-        self.clear_chat_cards(chat_id);
-        self.outbox.push_back(EngineAction::CloseChat {
-            chat_id: chat_id.to_string(),
-        });
-        self.opened.remove(chat_id);
-        self.pending_turns.remove(chat_id);
-        self.turn_text.remove(chat_id);
-        self.counters.deleted += 1;
-        self.log_counter_deltas();
+        self.request_chat_notice(chat_id, room_id, ChatNoticeKind::Deleted);
+    }
+
+    fn retry_pending_notices(&mut self) {
+        if !self.transport.status().logged_in {
+            return;
+        }
+        let retries: Vec<(String, String, ChatNoticeKind, NoticeStage)> = self
+            .pending_notices
+            .values()
+            .filter(|p| !p.in_flight)
+            .map(|p| (p.chat_id.clone(), p.room_id.clone(), p.kind, p.stage))
+            .collect();
+        for (chat_id, room_id, kind, stage) in retries {
+            let Some(p) = self.pending_notices.get_mut(&chat_id) else {
+                continue;
+            };
+            if p.in_flight {
+                continue;
+            }
+            p.in_flight = true;
+            match stage {
+                NoticeStage::Deliver => {
+                    let text = kind.text();
+                    self.outbox.push_back(EngineAction::Deliver {
+                        room: room_id.clone(),
+                        text: text.to_string(),
+                        hook: DeliverHook::Notice {
+                            chat_id: chat_id.clone(),
+                            room_id: room_id.clone(),
+                            kind,
+                        },
+                    });
+                }
+                NoticeStage::Leave => {
+                    self.outbox.push_back(EngineAction::LeaveRoom {
+                        room: room_id.clone(),
+                        notice: Some(chat_id.clone()),
+                    });
+                }
+            }
+        }
     }
 
     // ---- control room ------------------------------------------------------------------
@@ -2282,7 +2472,7 @@ impl Engine {
             let owner = meta.owner.as_deref().unwrap_or("another device");
             self.deliver(
                 control_room,
-                &format!("Owned by {owner} — /take moves it to this host."),
+                &format!("Owned by {owner} — open it on that device."),
             );
             return;
         }
@@ -2530,6 +2720,11 @@ impl Engine {
                 if self.pending_approvals.contains_key(&request_id) {
                     return;
                 }
+                if policy::touches_vault_config(&input) {
+                    self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
+                    self.counters.approvals_denied += 1;
+                    return;
+                }
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
                     self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
                     return;
@@ -2664,6 +2859,9 @@ impl Engine {
     /// and removes the binding.
     pub fn reconcile_chats(&mut self, now: u64) {
         let _ = now;
+        if !self.transport.status().logged_in {
+            return;
+        }
         let bindings: Vec<(String, String)> = self
             .state
             .chats
@@ -2700,5 +2898,6 @@ impl Engine {
             || !self.pending_turns.is_empty()
             || !self.pending_approvals.is_empty()
             || !self.pending_questions.is_empty()
+            || !self.pending_notices.is_empty()
     }
 }

@@ -272,6 +272,7 @@ pub struct GatewayStatusData {
 pub enum ControlArgs {
     Json(serde_json::Value),
     Login(LoginArgs),
+    Config(ConfigSet),
 }
 
 /// How a connection authenticates in its `Hello`: exactly one of a paired device token or a

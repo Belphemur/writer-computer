@@ -23,6 +23,10 @@ fn sent_in(h: &Harness, room: &str) -> Vec<String> {
         .collect()
 }
 
+fn config_args(value: serde_json::Value) -> crate::control::protocol::ControlArgs {
+    crate::control::protocol::ControlArgs::Config(serde_json::from_value(value).unwrap())
+}
+
 fn new_chat(h: &mut Harness, now: u64) -> (String, String) {
     h.push(Harness::bound_message("!ctrl", ALICE, "/new"), now);
     let link = h
@@ -711,7 +715,7 @@ fn card_helpers_and_unknown_commands_are_scoped() {
         ),
         ApprovalOutcome::Card(_)
     ));
-    // unknown commands get the room's help, never an echo, and are scoped to their room kind
+    // unknown commands get help in the control room only; a chat room stays silent (no echo)
     let mut h = Harness::configured();
     let _ = pair_alice(&mut h, 1_000);
     h.push(
@@ -722,14 +726,14 @@ fn card_helpers_and_unknown_commands_are_scoped() {
     assert!(control_help.contains("/new"), "{control_help}");
     assert!(!control_help.contains("bogus-secret-command"));
     let (chat_id, room) = new_chat(&mut h, 1_002);
+    let before = sent_in(&h, &room);
+    let ignored = h.engine.counters.ignored;
     h.push(
         Harness::bound_message(&room, ALICE, "/bogus-secret-command"),
         1_003,
     );
-    let chat_help = sent_in(&h, &room).last().unwrap().clone();
-    assert!(chat_help.contains("/archive"), "{chat_help}");
-    assert!(!chat_help.contains("/new"), "{chat_help}");
-    assert!(!chat_help.contains("bogus-secret-command"));
+    assert_eq!(sent_in(&h, &room), before, "unknown chat command: no reply");
+    assert!(h.engine.counters.ignored > ignored);
     let _ = chat_id;
 }
 
@@ -801,7 +805,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     let set = crate::features::control_call(
         &host,
         "gateway.config.set",
-        &crate::control::protocol::ControlArgs::Json(serde_json::json!({
+        &config_args(serde_json::json!({
             "enabled": true,
             "homeserver": "https://m.example",
             "botUser": "@bot:m.example",
@@ -885,11 +889,18 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(status.state, "off");
     assert_eq!(status.allowlist, vec!["@alice:m.example".to_string()]);
 
-    // bad args are invalid_args; it does not disturb the feature
+    // unknown fields are refused when decoding the typed ConfigSet, and the seam requires typed
+    // arguments (a raw JSON value is invalid_args)
+    assert!(
+        serde_json::from_value::<crate::control::protocol::ConfigSet>(
+            serde_json::json!({"bogus": 1})
+        )
+        .is_err()
+    );
     let err = crate::features::control_call(
         &host,
         "gateway.config.set",
-        &crate::control::protocol::ControlArgs::Json(serde_json::json!({"bogus": 1})),
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({"enabled": true})),
     )
     .unwrap()
     .unwrap_err();
@@ -914,7 +925,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     let off = crate::features::control_call(
         &host,
         "gateway.config.set",
-        &crate::control::protocol::ControlArgs::Json(serde_json::json!({"enabled": false})),
+        &config_args(serde_json::json!({"enabled": false})),
     )
     .unwrap()
     .unwrap();
@@ -1082,7 +1093,7 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
             &host3,
             Some(rt3),
             "gateway.config.set",
-            &ControlArgs::Json(serde_json::json!({"homeserver": "https://m2.example"})),
+            &config_args(serde_json::json!({"homeserver": "https://m2.example"})),
         );
         let _ = tx.send((status.is_some(), set.is_some()));
     });
@@ -1352,7 +1363,7 @@ fn a_failed_gateway_refuses_config_set_and_still_answers_status() {
     let set = crate::features::control_call(
         &host,
         "gateway.config.set",
-        &ControlArgs::Json(serde_json::json!({
+        &config_args(serde_json::json!({
             "enabled": true,
             "homeserver": "https://m.example",
             "botUser": "@bot:m.example"
@@ -1366,7 +1377,7 @@ fn a_failed_gateway_refuses_config_set_and_still_answers_status() {
     let err = crate::features::control_call(
         &host,
         "gateway.config.set",
-        &ControlArgs::Json(serde_json::json!({"homeserver": "https://evil.example"})),
+        &config_args(serde_json::json!({"homeserver": "https://evil.example"})),
     )
     .unwrap()
     .unwrap_err();
@@ -1714,7 +1725,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
                 &host,
                 Some(rt),
                 "gateway.config.set",
-                &ControlArgs::Json(serde_json::json!({
+                &config_args(serde_json::json!({
                     "homeserver": "https://m.example",
                     "botUser": "@bot:m.example",
                     "allowlist": [ALICE]
@@ -2119,7 +2130,7 @@ fn a_corrupt_gateway_state_surfaces_the_init_error_and_clears_on_rebuild() {
     let set = crate::features::control_call(
         &host,
         "gateway.config.set",
-        &ControlArgs::Json(serde_json::json!({
+        &config_args(serde_json::json!({
             "enabled": true,
             "homeserver": "https://m.example",
             "botUser": "@bot:m.example"
@@ -2166,7 +2177,7 @@ fn a_corrupt_gateway_state_surfaces_the_init_error_and_clears_on_rebuild() {
     crate::features::control_call(
         &host,
         "gateway.config.set",
-        &ControlArgs::Json(serde_json::json!({"enabled": true})),
+        &config_args(serde_json::json!({"enabled": true})),
     )
     .unwrap()
     .unwrap();

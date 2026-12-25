@@ -79,6 +79,26 @@ impl WindowCounter {
     }
 }
 
+/// Does a permission request's tool input name a vault-config path (`.obsidian` or `.git`) in
+/// any path-shaped key (the file tools' `file_path`, `path`, `notebook_path`, nested lists)?
+pub fn touches_vault_config(input: &serde_json::Value) -> bool {
+    fn path_value(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => crate::agent::shell_gate::names_vault_config_path(s),
+            serde_json::Value::Array(items) => items.iter().any(path_value),
+            serde_json::Value::Object(map) => map.values().any(path_value),
+            _ => false,
+        }
+    }
+    match input {
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            let lower = key.to_ascii_lowercase();
+            (lower.contains("path") || lower == "file" || lower == "files") && path_value(value)
+        }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

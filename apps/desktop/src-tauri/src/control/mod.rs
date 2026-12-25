@@ -27,14 +27,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Lowercase hex SHA-256 of `bytes` (cert pins, pairing code hashes, device token hashes): one
 /// helper so every hash on the control channel has one spelling.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    crate::hash::sha256_hex(bytes)
 }
 
 #[cfg(test)]

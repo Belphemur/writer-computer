@@ -1085,11 +1085,8 @@ impl Rpc for GatewayConfigSetCmd {
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             let host = ctx.host.clone();
-            let value = serde_json::to_value(&args).map_err(|_| {
-                IpcError::new(ErrorCode::InvalidArgs, "the gateway config is invalid")
-            })?;
             blocking(move || {
-                let v = gateway_call(&*host, "gateway.config.set", &ControlArgs::Json(value))?;
+                let v = gateway_call(&*host, "gateway.config.set", &ControlArgs::Config(args))?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the gateway config reply was invalid")
                 })
