@@ -697,7 +697,46 @@ describe("server feature", () => {
     const labels = Array.from(document.querySelectorAll<HTMLElement>("[data-dropdown-option]")).map(
       (el) => el.textContent?.trim(),
     );
-    expect(labels).toEqual(["Default", "ssh://builder"]);
+    expect(labels).toEqual(["default", "ssh://builder"]);
+  });
+
+  it("preselects the current context name and sends it explicitly", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [
+        { name: "default", current: false, endpoint: "unix:///var/run/docker.sock", local: true },
+        {
+          name: "desktop-linux",
+          current: true,
+          endpoint: "unix:///home/u/.docker/run/docker.sock",
+          local: true,
+        },
+      ],
+    });
+    ipc.startAndPair.mockResolvedValue({
+      id: "h1",
+      name: "Writer server",
+      address: "127.0.0.1:8443",
+      hostId: "host-1",
+      deviceId: "dev-1",
+      version: "0.16.0",
+    });
+    ipc.hostInfo.mockResolvedValue({
+      version: "0.16.0",
+      hostId: "host-1",
+      hostName: "writer-server",
+      deviceId: "dev-1",
+      vault: "vault",
+      agents: [],
+      gateway: { state: "off" },
+    });
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
+    await flush();
+    const startArg = ipc.startAndPair.mock.calls[0]![0] as Record<string, unknown>;
+    expect(startArg.context).toBe("desktop-linux");
   });
 
   it("switching back to the local context restores the untouched local defaults", async () => {
@@ -727,7 +766,7 @@ describe("server feature", () => {
     expect(container.querySelector<HTMLInputElement>("[data-test=server-bind]")!.value).toBe(
       "0.0.0.0",
     );
-    await pickContext("");
+    await pickContext("default");
     expect(
       container.querySelector<HTMLInputElement>("[data-test=server-host-address]")!.value,
     ).toBe("127.0.0.1:8443");
@@ -848,7 +887,7 @@ describe("server feature", () => {
     await flush();
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-show-logs]")!.click());
     await flush();
-    expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", null, 80);
+    expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", "default", 80);
     expect(container.querySelector("[data-test=server-container-logs]")!.textContent).toBe(
       "the server image could not be pulled",
     );

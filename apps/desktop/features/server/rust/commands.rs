@@ -1374,6 +1374,7 @@ pub(crate) fn context_is_local(context: &str) -> bool {
     };
     let mut cmd = std::process::Command::new(program);
     crate::host_env::apply(&mut cmd);
+    cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
     cmd.args([
         "context",
         "inspect",
@@ -1437,6 +1438,24 @@ pub fn resolve_host_address(
     Ok(resolved)
 }
 
+/// The current Docker context's explicit name (`docker context show`), resolved once at setup
+/// so a new host record pins a real context name (issue #121 S2 / decision 4). Blank output
+/// falls back to Docker's own `default` context.
+pub(crate) fn resolve_current_context() -> Result<String, AppError> {
+    let out = docker_run(None, &["context".into(), "show".into()], Duration::from_secs(10))?;
+    let name = out.stdout.trim();
+    if name.is_empty() {
+        return Ok("default".into());
+    }
+    validate_context(name).map_err(AppError::Refused)?;
+    if !out.ok() {
+        return Err(AppError::Refused(
+            "the Docker context could not be resolved".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
 fn docker_run(
     context: Option<&str>,
     args: &[String],
@@ -1445,6 +1464,8 @@ fn docker_run(
     let program = docker_program()?;
     let mut cmd = std::process::Command::new(&program);
     crate::host_env::apply(&mut cmd);
+    // the pinned context is the only target: ambient Docker overrides never reach the CLI
+    cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
     // always pin the context, including Docker's "default": the ambient DOCKER_CONTEXT or a
     // switched current context must never retarget Stop/Remove/Delete volumes (B3)
     cmd.arg("--context").arg(pinned_context(context));
@@ -1484,6 +1505,7 @@ pub async fn server_docker_info() -> Result<DockerInfo, AppError> {
         };
         let mut cmd = std::process::Command::new(docker);
         crate::host_env::apply(&mut cmd);
+        cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
         cmd.args(["context", "ls", "--format", "{{json .}}"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1691,12 +1713,21 @@ pub async fn server_start_and_pair<R: Runtime>(
         // before `docker run` (probe, image inspect/pull) never shows stale logs.
         let _ = store::set_failed_logs(&data, None);
         let name = text_field(&input.name, 128, "host name").map_err(AppError::Refused)?;
-        // pin the real context name, including Docker's "default": every operation on this host
-        // passes it explicitly (B3)
-        let context = Some(pinned_context(input.context.as_deref()));
-        if let Some(ctx) = context.as_deref() {
-            validate_context(ctx).map_err(AppError::Refused)?;
-        }
+        // pin the real context name: an explicit choice as given, else the current context's
+        // name resolved once here, so every later operation names it explicitly (B3, decision 4)
+        let explicit = input
+            .context
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        let context = Some(match explicit {
+            Some(name) => {
+                validate_context(&name).map_err(AppError::Refused)?;
+                name
+            }
+            None => resolve_current_context()?,
+        });
         let data_volume = input
             .data_volume
             .map(|s| s.trim().to_string())
@@ -1960,6 +1991,19 @@ pub(crate) fn remove_host_in(
         }
     }
     if delete_volumes {
+        // an old record stored before contexts were pinned names no context: never guess the
+        // current one and delete volumes on another machine (issue #121 S2, decision 4)
+        if host
+            .context
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .is_none()
+        {
+            return Err(AppError::Refused(
+                "This host has no Docker context recorded; delete its volumes from the Docker CLI after choosing the right context.".into(),
+            ));
+        }
         let mut volumes: Vec<(&str, &str)> = Vec::new();
         if let Some(volume) = host
             .data_volume

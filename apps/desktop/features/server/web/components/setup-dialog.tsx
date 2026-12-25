@@ -97,7 +97,19 @@ export function ServerSetupDialog({
     let live = true;
     void ipc
       .dockerInfo()
-      .then((d) => live && setDocker(d))
+      .then((d) => {
+        if (!live) return;
+        setDocker(d);
+        if (!d.found) return;
+        // preselect the current context by name (default listed like any other context)
+        const current =
+          d.contexts.find((c) => c.current) ?? d.contexts.find((c) => c.name === "default");
+        const name = current?.name ?? "default";
+        setContext(name);
+        const local = current ? current.local : name === "default";
+        setHostAddress(local ? localAddress("8443") : "");
+        setBind(local ? LOCAL_BIND : REMOTE_BIND);
+      })
       .catch((e) => live && setDockerError(message(e)));
     return () => {
       live = false;
@@ -410,12 +422,11 @@ export function ServerSetupDialog({
                 <span className={MUTED}>Docker context</span>
                 <Dropdown
                   value={context}
-                  options={[
-                    { value: "", label: "Default" },
-                    ...docker.contexts
-                      .filter((c) => c.name !== "default")
-                      .map((c) => ({ value: c.name, label: c.name })),
-                  ]}
+                  options={
+                    docker.contexts.length
+                      ? docker.contexts.map((c) => ({ value: c.name, label: c.name }))
+                      : [{ value: "default", label: "default" }]
+                  }
                   onChange={changeContext}
                   ariaLabel="Docker context"
                   className={`${DROPDOWN_SETTINGS_CLASS} w-full max-w-none`}

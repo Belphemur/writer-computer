@@ -3339,7 +3339,7 @@ fn every_docker_operation_pins_the_stored_context_including_default() {
     store::upsert(data.path(), rec).unwrap();
     commands::stop_host_in(data.path(), &secrets, "host-1").unwrap();
     let mut rec2 = record_with("host-2", Some("writer-server-2"), Some("writer-data"));
-    rec2.context = None;
+    rec2.context = Some("default".into());
     store::store_host_secret(&secrets, &rec2.host_id, "tok", "pin").unwrap();
     store::upsert(data.path(), rec2).unwrap();
     commands::remove_host_in(data.path(), &secrets, "host-2", true).unwrap();
@@ -3362,3 +3362,55 @@ fn every_docker_operation_pins_the_stored_context_including_default() {
         );
     }
 }
+/// S2 (decision 4): a new host with no explicit context resolves the current context's name
+/// via `docker context show`, and every docker child clears ambient DOCKER_HOST/DOCKER_CONTEXT.
+#[test]
+fn setup_resolves_the_current_context_name_and_children_clear_docker_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$*\" \"${{DOCKER_HOST:-}}\" \"${{DOCKER_CONTEXT:-}}\" >> '{}'\ncase \"$*\" in *\"context show\"*) echo 'desk-local'; exit 0;; esac\nexit 0\n",
+            log.display()
+        ),
+    );
+    let guard = DockerOverrideGuard::new(&docker);
+    let ctx = commands::resolve_current_context().unwrap();
+    assert_eq!(ctx, "desk-local");
+    drop(guard);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("context show|"), "{logged}");
+    // the ambient variables are cleared in the child
+    assert!(logged.lines().all(|l| l.ends_with("||")), "{logged}");
+}
+
+/// S2 (decision 4): an old record that stored no context refuses Delete volumes instead of
+/// guessing the current context; dropping the row without touching volumes still works.
+#[test]
+fn removing_an_old_record_without_a_context_refuses_to_delete_volumes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = dir.path().join("fake-docker");
+    std::fs::write(
+        &docker,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = DockerOverrideGuard::new(&docker);
+    let (data, secrets) = temp_hosts();
+    let mut rec = record_with("old", Some("writer-server"), Some("writer-data"));
+    rec.context = None;
+    store::store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
+    store::upsert(data.path(), rec).unwrap();
+    let err = commands::remove_host_in(data.path(), &secrets, "old", true).unwrap_err();
+    assert!(err.to_string().contains("Docker context"), "{err}");
+    assert!(!log.exists() || !std::fs::read_to_string(&log).unwrap().contains("volume rm"));
+    assert!(store::find(data.path(), "old").unwrap().is_some());
+    commands::remove_host_in(data.path(), &secrets, "old", false).unwrap();
+    assert!(store::find(data.path(), "old").unwrap().is_none());
+}
+
