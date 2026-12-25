@@ -109,12 +109,12 @@ pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>
 /// Live-session watches: a revocation closes the device's authenticated sessions promptly, even
 /// one that stopped reading (the write deadline bounds it too).
 type WatchKey = (PathBuf, String);
-static WATCHERS: std::sync::OnceLock<
-    Mutex<HashMap<WatchKey, Vec<(u64, tokio::sync::watch::Sender<bool>)>>>,
-> = std::sync::OnceLock::new();
+type WatchSender = tokio::sync::watch::Sender<bool>;
+type Watchers = Mutex<HashMap<WatchKey, Vec<(u64, WatchSender)>>>;
+static WATCHERS: std::sync::OnceLock<Watchers> = std::sync::OnceLock::new();
 static NEXT_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn watchers() -> &'static Mutex<HashMap<WatchKey, Vec<(u64, tokio::sync::watch::Sender<bool>)>>> {
+fn watchers() -> &'static Watchers {
     WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

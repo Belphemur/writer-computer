@@ -381,12 +381,14 @@ async fn handle_connection(
     let Some((auth, session_permit)) = authenticate(
         &hello,
         &host,
-        &public,
         &mut stream,
-        peer_ip,
-        &throttle,
-        write_timeout,
-        &session_permits,
+        AuthEnv {
+            public: &public,
+            peer_ip,
+            throttle: &throttle,
+            write_timeout,
+            session_permits: &session_permits,
+        },
     )
     .await
     else {
@@ -412,16 +414,28 @@ enum PairFailure {
 /// write failures after a valid code stay distinct) and return `None`. Only pairing-code
 /// failures are counted by the per-peer throttle; a paired device with a valid token is never
 /// refused because its address made pairing mistakes.
+#[derive(Clone, Copy)]
+struct AuthEnv<'a> {
+    public: &'a HostPublic,
+    peer_ip: IpAddr,
+    throttle: &'a Arc<Mutex<Throttle>>,
+    write_timeout: Duration,
+    session_permits: &'a Arc<Semaphore>,
+}
+
 async fn authenticate(
     hello: &super::protocol::Hello,
     host: &Arc<ControlHost>,
-    public: &HostPublic,
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    peer_ip: IpAddr,
-    throttle: &Arc<Mutex<Throttle>>,
-    write_timeout: Duration,
-    session_permits: &Arc<Semaphore>,
+    env: AuthEnv<'_>,
 ) -> Option<(SessionAuth, OwnedSemaphorePermit)> {
+    let AuthEnv {
+        public,
+        peer_ip,
+        throttle,
+        write_timeout,
+        session_permits,
+    } = env;
     let data_dir = host.data_dir_path().to_path_buf();
     match hello.auth() {
         Err(error) => {

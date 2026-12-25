@@ -367,9 +367,12 @@ mod tests {
     fn reporter_writes_private_record_ticks_and_stops_advancing_when_closed() {
         assert_eq!(TICK, Duration::from_secs(5));
         let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault_str = vault.to_string_lossy().into_owned();
         let mut reporter = HealthReporter::with_tick(
             dir.path().to_path_buf(),
-            "/vault".into(),
+            vault_str.clone(),
             "127.0.0.1:8443".into(),
             Duration::from_millis(40),
         );
@@ -377,7 +380,7 @@ mod tests {
         let path = health_path(dir.path());
         let opened: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(opened.vault_open);
-        assert_eq!(opened.vault, "/vault");
+        assert_eq!(opened.vault, vault_str);
         assert_eq!(opened.pid, std::process::id());
         #[cfg(unix)]
         {

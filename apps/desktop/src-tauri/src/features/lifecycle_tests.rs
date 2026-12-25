@@ -689,7 +689,7 @@ fn a_bridged_feature_start_fails_closed_on_a_test_host() {
     struct Bridged;
     impl Feature for Bridged {
         fn manifest_source(&self) -> &'static str {
-            r#"{"id":"bridged","name":"Bridged","host":true}"#
+            r#"{"id":"bridged","name":"Bridged","host":true,"spawnsAgentChildren":false}"#
         }
         fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
             crate::features::with_tauri_app!(start, host, "bridged", _app => Ok(()))

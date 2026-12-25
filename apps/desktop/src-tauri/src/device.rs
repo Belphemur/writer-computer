@@ -160,8 +160,9 @@ fn read_id_file(app_dir: &Path) -> std::io::Result<Option<(Identity, String)>> {
     let text = match std::fs::read_to_string(app_dir.join(ID_FILE)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        // a read error (permissions, IO) is never a reason to mint/rotate a new identity
-        Err(e) => return Err(e),
+        // a read error (permissions, IO) is never a reason to mint/rotate a new identity; keep
+        // the file name (never the full path) and the OS cause for the startup error
+        Err(e) => return Err(std::io::Error::new(e.kind(), format!("{ID_FILE}: {e}"))),
     };
     let mut lines = text.lines().map(str::trim);
     let id = lines.next().unwrap_or_default().to_string();
@@ -401,9 +402,9 @@ mod tests {
         assert_eq!(stable.id, resolved);
         // the replaced id is kept in the full previous list, and a second rotation keeps both
         let first = existing_identity(app.path()).unwrap();
-        assert_eq!(first.previous, [old.id.clone()]);
+        assert_eq!(first.previous, vec![old.id.clone()]);
         let second = identity_on(app.path(), "a-third-host").unwrap();
-        assert_eq!(second.previous, [first.id.clone(), old.id.clone()]);
+        assert_eq!(second.previous, vec![first.id.clone(), old.id.clone()]);
         assert!(is_own_replaced_id(&second.id, &old.id));
         assert!(is_own_replaced_id(&second.id, &first.id));
         // a fresh app data folder mints one

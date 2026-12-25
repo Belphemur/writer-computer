@@ -1636,7 +1636,9 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
     let suffix = format!("-{}.md", id8(chat_id));
     // The vault's own chats folder first (cheap; a vault-root chat lives only there), then the
     // project chats folders found by the walk (C8: no full vault walk for the common case).
-    let own = chats_dir(root, None)?;
+    // A symlinked or unreadable vault chats folder is refused, not an error for the lookup:
+    // find keeps to the vault's own folder and the project folders the walk reaches safely.
+    let own = chats_dir(root, None).ok();
     log::debug!(target: "agent", "agent: chat {} not cached, trying the vault chats folder", id8(chat_id));
     let scan = |dir: &Path| -> Option<PathBuf> {
         let entries = std::fs::read_dir(dir).ok()?;
@@ -1660,14 +1662,16 @@ pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
         }
         None
     };
-    if let Some(path) = scan(&own) {
-        remember(root, chat_id, &path);
-        log::debug!(target: "agent", "agent: chat {} found in the vault chats folder in {}ms", id8(chat_id), began.elapsed().as_millis());
-        return Ok(Some(path));
+    if let Some(own) = &own {
+        if let Some(path) = scan(own) {
+            remember(root, chat_id, &path);
+            log::debug!(target: "agent", "agent: chat {} found in the vault chats folder in {}ms", id8(chat_id), began.elapsed().as_millis());
+            return Ok(Some(path));
+        }
     }
     let dirs: Vec<PathBuf> = all_chat_dirs(root)
         .into_iter()
-        .filter(|d| *d != own)
+        .filter(|d| Some(d) != own.as_ref())
         .collect();
     log::debug!(
         target: "agent",

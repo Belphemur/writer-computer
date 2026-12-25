@@ -229,13 +229,13 @@ pub fn lexical_rel(root: &Path, input: &str) -> Result<String, VaultOpError> {
     let p = Path::new(input);
     let owned: PathBuf;
     let rel: &Path = if p.is_absolute() {
-        if let Some(rel) = p.strip_prefix(root).ok() {
+        if let Ok(rel) = p.strip_prefix(root) {
             owned = rel.to_path_buf();
         } else {
             let canon = root
                 .canonicalize()
                 .map_err(|e| VaultOpError::Io(e.to_string()))?;
-            if let Some(rel) = p.strip_prefix(&canon).ok() {
+            if let Ok(rel) = p.strip_prefix(&canon) {
                 owned = rel.to_path_buf();
             } else {
                 // An absolute path spelled through a symlinked ancestor (macOS `/tmp` →

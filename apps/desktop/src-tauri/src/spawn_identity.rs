@@ -249,6 +249,7 @@ pub fn send_signal(
         other => return Err(format!("unsupported signal {other}")),
     };
     let mut cmd = std::process::Command::new("/bin/sh");
+    crate::host_env::apply(&mut cmd);
     cmd.arg("-c")
         .arg("kill -s \"$1\" -- \"$2\"")
         .arg("sh")

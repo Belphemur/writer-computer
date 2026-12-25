@@ -1294,7 +1294,7 @@ mod tests {
         let claimed = save_chat_in(
             &root,
             ID,
-            &before.replace("Plan the Q4 review", "Plan the Q4 review"),
+            &before,
             None,
             &chat_store::ExpectedWriter::none(),
             Some("dev-a"),
@@ -1987,9 +1987,9 @@ mod tests {
         let app = tempfile::tempdir().unwrap();
         let a = crate::device::identity_on(app.path(), "host-A").unwrap().id;
         let b = crate::device::identity_on(app.path(), "host-B").unwrap();
-        assert_eq!(b.previous, [a.clone()]);
+        assert_eq!(b.previous, vec![a.clone()]);
         let c = crate::device::identity_on(app.path(), "host-C").unwrap();
-        assert_eq!(c.previous, [b.id.clone(), a.clone()]);
+        assert_eq!(c.previous, vec![b.id.clone(), a.clone()]);
         chat_store::claim_if_unowned(&root, ID, &a, 1000, &chat_store::Quiet).unwrap();
         let before = chat_store::load(&root, ID).unwrap().1;
         // loading under C: the note owned by replaced id A is writable here (not read-only)
