@@ -18,17 +18,24 @@ fn app_with_secrets(
 ) -> tauri::App<MockRuntime> {
     let dir = tempfile::tempdir().unwrap();
     let settings = crate::features::tests::settings_with(dir.path(), &[]);
+    let appdata = dir.path().join("appdata");
+    std::fs::create_dir_all(&appdata).unwrap();
+    let mut context = test_context();
+    context.config_mut().app.app_directories_override =
+        Some(tauri::utils::config::AppDirectoriesOverride::Root(appdata));
     let mut app = mock_builder()
         .setup(move |app| {
             app.manage(PluginSecrets::new(backend));
             install_features(app.handle(), vec![&Server], &settings);
             Ok(())
         })
-        .build(test_context())
+        .build(context)
         .expect("the app builds");
     #[allow(deprecated)]
     app.run_iteration(|_, _| {});
     with_main_window(&app);
+    // keep the tempdir alive for the app's lifetime (its app data dir lives inside it)
+    app.manage(dir);
     app
 }
 
@@ -71,6 +78,19 @@ fn manifest_matches_the_commands_and_contract() {
             "features.server.claude-token",
             "features.server.opencode-auth"
         ]
+    );
+}
+
+#[test]
+fn app_data_dir_is_isolated_in_the_test_temp_folder() {
+    let _g = app_lock();
+    let app = app();
+    let dir = app.state::<tempfile::TempDir>();
+    let data = app.path().app_data_dir().unwrap();
+    assert!(data.starts_with(dir.path()), "{}", data.display());
+    assert_eq!(
+        call(&app, "server_hosts_list", json!({})).unwrap(),
+        json!([])
     );
 }
 

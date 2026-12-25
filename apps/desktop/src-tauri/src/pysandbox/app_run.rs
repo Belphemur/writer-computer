@@ -183,7 +183,8 @@ pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
     let dir = host
         .data_dir()
         .ok_or_else(|| IpcError::new(ErrorCode::Unavailable, "Writer has no data folder here"))?;
-    Engine::system(dir)
+    let identity = host.spawn_identity();
+    Engine::system(dir, identity.as_ref())
         .map(Arc::new)
         .map_err(|e| IpcError::new(ErrorCode::Unavailable, e.to_string()))
 }
@@ -230,7 +231,7 @@ pub fn layer_of(
     });
     let engine = match cached {
         Some(e) => e,
-        None => match Engine::system(dir.clone()) {
+        None => match Engine::system(dir.clone(), None) {
             Ok(e) => {
                 let e = Arc::new(e);
                 if let Ok(mut m) = SYSTEM.lock() {
