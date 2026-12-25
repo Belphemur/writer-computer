@@ -9183,6 +9183,7 @@ dependencies = [
  "indexmap 2.15.0",
  "js_int",
  "js_option",
+ "pulldown-cmark",
  "ruma-common",
  "ruma-macros",
  "serde",

@@ -1952,7 +1952,7 @@ mod tests {
     fn saved_shell_rules_have_a_byte_budget_that_leaves_room_for_secrets() {
         let (s, f) = secrets();
         s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
-        let long = |n: usize| format!("{}:*", "x".repeat(900) + &n.to_string());
+        let long = |n: usize| format!("{}:*", "x".repeat(900) + n.to_string().as_str());
         let mut saved = 0;
         let err = loop {
             match s.shell_rules_allow("/v/P", &[long(saved)]) {

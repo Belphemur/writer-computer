@@ -109,6 +109,7 @@ matrix-sdk = { version = "=0.21.0", features = [
   "sqlite",
   "bundled-sqlite",
   "rustls-aws-lc-rs",
+  "markdown",
 ] }
 
 [target.'cfg(unix)'.dependencies]

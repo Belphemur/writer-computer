@@ -2207,7 +2207,7 @@ fn handoff_refuses_an_unclean_target_device_id_without_writing() {
     let huge_newline = format!("{}\nX", "d".repeat(500));
     for bad in [
         huge_newline,
-        "dev b".to_string() + &"c".repeat(120),
+        "dev b".to_string() + "c".repeat(120).as_str(),
         "   ".to_string(),
         String::new(),
         " dev-b".to_string(),

@@ -1,0 +1,1016 @@
+//! The `matrix-sdk` 0.21 adapter behind the core's [`GatewayTransport`] seam
+//! (SPECs/server-mode-spec.md §6.2–§6.3, §6.10). This is the only module importing
+//! `matrix_sdk`; the core never sees the SDK types.
+//!
+//! One `MatrixTransport` owns a current-thread tokio runtime and the SDK client (persisted in
+//! the sqlite store + `session.json` under `<data-dir>/gateway/matrix/`, 0700/0600). Its
+//! synchronous trait methods `block_on` one SDK call each; the gateway worker thread calls them
+//! sequentially. Event handlers collect decrypted events in a queue that `sync_once` drains.
+//! Fail-closed attribution: an event is only marked `device_verified` after
+//! `EncryptionInfo.sender`/`sender_device` and `encryption().get_device(...).is_verified()`
+//! agree (never `verification_state`, which stayed Unverified after SAS in the phase-6 spike).
+
+use super::gate::{invite_encrypted, invite_sender};
+use super::sas::sas_info;
+use crate::features::gateway::core::store::write_private;
+use crate::features::gateway::core::transport::{
+    ConnectionMode, EventId, GatewayTransport, InviteEvent, LoginInfo, LoginRequest,
+    MembershipEvent, MessageEvent, ReactionEvent, RoomId, SasInfo, TransportError,
+    TransportErrorKind, TransportEvent, TransportStatus,
+};
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::config::{SyncSettings, SyncToken};
+use matrix_sdk::deserialized_responses::EncryptionInfo;
+use matrix_sdk::encryption::verification::{
+    SasVerification, VerificationRequest, VerificationRequestState,
+};
+use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{
+    Request as CreateRoomRequest, RoomPreset,
+};
+use matrix_sdk::ruma::events::reaction::ReactionEventContent;
+use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
+use matrix_sdk::ruma::events::room::message::{MessageType, SyncRoomMessageEvent};
+use matrix_sdk::ruma::events::{
+    room::encryption::RoomEncryptionEventContent, AnyStrippedStateEvent, AnyToDeviceEvent,
+    InitialStateEvent, SyncMessageLikeEvent,
+};
+use matrix_sdk::ruma::{OwnedDeviceId, OwnedEventId, OwnedUserId, UserId};
+use matrix_sdk::{Client, EncryptionState, Room, RoomState};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The sqlite store passphrase (store is inside the 0700 gateway folder; not a secret of its
+/// own — the host volume is the at-rest boundary).
+const STORE_PASSPHRASE: &str = "writer-gateway-store-v1";
+/// How long one sync pass long-polls; the gateway worker ticks every couple of hundred ms.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long `join_room` waits for the post-join sync's handlers before collecting newest events.
+const JOIN_SETTLE: Duration = Duration::from_millis(120);
+
+struct VerificationState {
+    incoming: Vec<(OwnedUserId, String)>,
+    requests: Vec<VerificationRequest>,
+    tried_start: HashSet<String>,
+    sas: Option<SasVerification>,
+    info: Option<SasInfo>,
+}
+
+impl Default for VerificationState {
+    fn default() -> Self {
+        Self {
+            incoming: Vec::new(),
+            requests: Vec::new(),
+            tried_start: HashSet::new(),
+            sas: None,
+            info: None,
+        }
+    }
+}
+
+struct Inner {
+    store_dir: PathBuf,
+    session_file: PathBuf,
+    homeserver_file: PathBuf,
+    host_name: String,
+    client: Mutex<Option<Client>>,
+    status: Mutex<TransportStatus>,
+    events: Mutex<VecDeque<TransportEvent>>,
+    mode: Mutex<ConnectionMode>,
+    invite_ok: Mutex<HashMap<String, bool>>,
+    invite_seen: Mutex<HashSet<String>>,
+    pairing_room: Mutex<Option<String>>,
+    verification: Mutex<VerificationState>,
+}
+
+pub struct MatrixTransport {
+    inner: Arc<Inner>,
+    rt: tokio::runtime::Runtime,
+}
+
+impl std::fmt::Debug for MatrixTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatrixTransport").finish_non_exhaustive()
+    }
+}
+
+fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
+    TransportError::new(kind, detail)
+}
+
+fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
+    if matches!(e, matrix_sdk::Error::AuthenticationRequired) {
+        return err(TransportErrorKind::Auth, "authentication required");
+    }
+    if let Some(api) = e.as_client_api_error() {
+        let code = api.status_code.as_u16();
+        return match code {
+            401 | 403 => err(TransportErrorKind::Auth, "authentication refused"),
+            429 => err(TransportErrorKind::RateLimited, "rate limited"),
+            400..=499 => err(TransportErrorKind::Refused, "request refused"),
+            _ => err(TransportErrorKind::Network, "homeserver error"),
+        };
+    }
+    match e {
+        matrix_sdk::Error::Timeout => err(TransportErrorKind::Network, "timed out"),
+        matrix_sdk::Error::Http(_) => err(TransportErrorKind::Network, "network"),
+        matrix_sdk::Error::Url(_) => {
+            err(TransportErrorKind::Unconfigured, "invalid homeserver url")
+        }
+        _ => err(TransportErrorKind::Internal, "sdk error"),
+    }
+}
+
+fn record_error(inner: &Inner, e: &TransportError) {
+    let mut st = inner.status.lock();
+    st.last_error = Some(e.kind.class().to_string());
+    if e.kind == TransportErrorKind::Auth {
+        st.logged_in = false;
+    }
+}
+
+fn clear_error(inner: &Inner) {
+    inner.status.lock().last_error = None;
+}
+
+fn read_homeserver(inner: &Inner) -> Option<String> {
+    std::fs::read_to_string(&inner.homeserver_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_homeserver(inner: &Inner, homeserver: &str) -> Result<(), TransportError> {
+    write_private(&inner.homeserver_file, homeserver.trim().as_bytes()).map_err(|_| {
+        err(
+            TransportErrorKind::Internal,
+            "homeserver could not be stored",
+        )
+    })
+}
+
+async fn build_client(inner: &Arc<Inner>, homeserver: &str) -> Result<Client, TransportError> {
+    let store = inner.store_dir.join("store");
+    Client::builder()
+        .homeserver_url(homeserver)
+        .sqlite_store(&store, Some(STORE_PASSPHRASE))
+        .build()
+        .await
+        .map_err(|_| {
+            err(
+                TransportErrorKind::Unconfigured,
+                "client could not be built",
+            )
+        })
+}
+
+async fn room_is_encrypted(room: &Room) -> bool {
+    match room.encryption_state() {
+        EncryptionState::Encrypted => true,
+        EncryptionState::NotEncrypted => false,
+        EncryptionState::Unknown => {
+            matches!(
+                room.latest_encryption_state().await,
+                Ok(EncryptionState::Encrypted)
+            )
+        }
+    }
+}
+
+async fn attribution(
+    client: &Client,
+    fallback_sender: &UserId,
+    info: Option<&EncryptionInfo>,
+) -> (String, Option<String>, bool) {
+    let (sender, device) = match info {
+        Some(info) => (info.sender.clone(), info.sender_device.clone()),
+        None => (fallback_sender.to_owned(), None),
+    };
+    let verified = match &device {
+        Some(device) => client
+            .encryption()
+            .get_device(&sender, device)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.is_verified()),
+        None => false,
+    };
+    (sender.to_string(), device.map(|d| d.to_string()), verified)
+}
+
+fn register_handlers(inner: &Arc<Inner>, client: &Client) {
+    // messages
+    {
+        let inner = Arc::clone(inner);
+        let client_c = client.clone();
+        client.add_event_handler(
+            move |ev: SyncRoomMessageEvent, info: Option<EncryptionInfo>, room: Room| {
+                let inner = Arc::clone(&inner);
+                let client = client_c.clone();
+                async move {
+                    let SyncRoomMessageEvent::Original(original) = ev else {
+                        return;
+                    };
+                    let body = match &original.content.msgtype {
+                        MessageType::Text(text) => text.body.clone(),
+                        _ => return,
+                    };
+                    if info.is_none() || !room_is_encrypted(&room).await {
+                        return;
+                    }
+                    let (sender, sender_device, device_verified) =
+                        attribution(&client, &original.sender, info.as_ref()).await;
+                    inner
+                        .events
+                        .lock()
+                        .push_back(TransportEvent::Message(MessageEvent {
+                            room_id: room.room_id().to_string(),
+                            event_id: original.event_id.to_string(),
+                            sender,
+                            sender_device,
+                            device_verified,
+                            encrypted: true,
+                            body,
+                        }));
+                }
+            },
+        );
+    }
+    // reactions
+    {
+        let inner = Arc::clone(inner);
+        let client_c = client.clone();
+        client.add_event_handler(
+            move |ev: SyncMessageLikeEvent<ReactionEventContent>,
+                  info: Option<EncryptionInfo>,
+                  room: Room| {
+                let inner = Arc::clone(&inner);
+                let client = client_c.clone();
+                async move {
+                    let SyncMessageLikeEvent::Original(original) = ev else {
+                        return;
+                    };
+                    if info.is_none() || !room_is_encrypted(&room).await {
+                        return;
+                    }
+                    let (sender, sender_device, device_verified) =
+                        attribution(&client, &original.sender, info.as_ref()).await;
+                    inner
+                        .events
+                        .lock()
+                        .push_back(TransportEvent::Reaction(ReactionEvent {
+                            room_id: room.room_id().to_string(),
+                            event_id: original.event_id.to_string(),
+                            target_event_id: original.content.relates_to.event_id.to_string(),
+                            sender,
+                            sender_device,
+                            device_verified,
+                            encrypted: true,
+                            key: original.content.relates_to.key,
+                        }));
+                }
+            },
+        );
+    }
+    // membership
+    {
+        let inner = Arc::clone(inner);
+        client.add_event_handler(move |ev: OriginalSyncRoomMemberEvent, room: Room| {
+            let inner = Arc::clone(&inner);
+            async move {
+                let encrypted = room_is_encrypted(&room).await;
+                let left = matches!(
+                    ev.content.membership,
+                    MembershipState::Leave | MembershipState::Ban
+                );
+                inner
+                    .events
+                    .lock()
+                    .push_back(TransportEvent::Membership(MembershipEvent {
+                        room_id: room.room_id().to_string(),
+                        user_id: ev.state_key.to_string(),
+                        left,
+                        sender: ev.sender.to_string(),
+                        sender_device: None,
+                        device_verified: false,
+                        encrypted,
+                    }));
+            }
+        });
+    }
+    // incoming verification requests (to-device)
+    {
+        let inner = Arc::clone(inner);
+        client.add_event_handler(move |ev: AnyToDeviceEvent| {
+            let inner = Arc::clone(&inner);
+            async move {
+                if let AnyToDeviceEvent::KeyVerificationRequest(request) = ev {
+                    let sender = request.sender;
+                    let flow = request.content.transaction_id.to_string();
+                    inner.verification.lock().incoming.push((sender, flow));
+                }
+            }
+        });
+    }
+}
+
+async fn ensure_client(inner: &Arc<Inner>) -> Result<Client, TransportError> {
+    if let Some(client) = inner.client.lock().clone() {
+        return Ok(client);
+    }
+    let homeserver = read_homeserver(inner)
+        .ok_or_else(|| err(TransportErrorKind::Unconfigured, "no homeserver configured"))?;
+    let client = build_client(inner, &homeserver).await?;
+    if inner.session_file.exists() {
+        let bytes = std::fs::read(&inner.session_file)
+            .map_err(|_| err(TransportErrorKind::Auth, "session could not be read"))?;
+        let session: MatrixSession = serde_json::from_slice(&bytes)
+            .map_err(|_| err(TransportErrorKind::Auth, "session is corrupt"))?;
+        client.restore_session(session).await.map_err(|e| {
+            let mapped = map_sdk(&e);
+            record_error(inner, &mapped);
+            mapped
+        })?;
+        {
+            let mut st = inner.status.lock();
+            st.logged_in = true;
+            st.user_id = client.user_id().map(|u| u.to_string());
+            st.device_id = client.device_id().map(|d| d.to_string());
+        }
+    } else {
+        // no saved session yet: an unconfigured client (login will create the session)
+    }
+    register_handlers(inner, &client);
+    *inner.client.lock() = Some(client.clone());
+    Ok(client)
+}
+
+fn shape_sas(inner: &Inner) {
+    let mut v = inner.verification.lock();
+    if v.sas
+        .as_ref()
+        .is_some_and(|s| s.is_done() || s.is_cancelled())
+    {
+        v.sas = None;
+        v.info = None;
+        v.requests.clear();
+        v.incoming.clear();
+        v.tried_start.clear();
+        return;
+    }
+    if let Some(sas) = &v.sas {
+        if let (Some(emojis), Some(decimals)) = (sas.emoji(), sas.decimals()) {
+            v.info = Some(sas_info(emojis, decimals));
+        }
+    } else {
+        v.info = None;
+    }
+}
+
+async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
+    let incoming: Vec<(OwnedUserId, String)> = {
+        let mut v = inner.verification.lock();
+        std::mem::take(&mut v.incoming)
+    };
+    let mut retry = Vec::new();
+    for (user, flow) in incoming {
+        if let Some(request) = client
+            .encryption()
+            .get_verification_request(&user, &flow)
+            .await
+        {
+            if matches!(request.state(), VerificationRequestState::Requested { .. }) {
+                let _ = request.accept().await;
+            }
+            let mut v = inner.verification.lock();
+            if !v.requests.iter().any(|r| r.flow_id() == flow) {
+                v.requests.push(request);
+            }
+        } else {
+            retry.push((user, flow));
+        }
+    }
+    if !retry.is_empty() {
+        inner.verification.lock().incoming.extend(retry);
+    }
+    let requests = inner.verification.lock().requests.clone();
+    for request in requests {
+        let flow = request.flow_id().to_string();
+        match request.state() {
+            VerificationRequestState::Ready { .. } => {
+                let first = {
+                    let mut v = inner.verification.lock();
+                    v.sas.is_none() && v.tried_start.insert(flow.clone())
+                };
+                if first {
+                    if let Ok(Some(sas)) = request.start_sas().await {
+                        let mut v = inner.verification.lock();
+                        if v.sas.is_none() {
+                            v.sas = Some(sas);
+                        }
+                        v.requests.retain(|r| r.flow_id() != flow);
+                    }
+                }
+            }
+            VerificationRequestState::Transitioned { verification } => {
+                let need = inner.verification.lock().sas.is_none();
+                if need {
+                    if let Some(sas) = verification.sas() {
+                        let _ = sas.accept().await;
+                        let mut v = inner.verification.lock();
+                        if v.sas.is_none() {
+                            v.sas = Some(sas);
+                        }
+                        v.requests.retain(|r| r.flow_id() != flow);
+                    }
+                } else {
+                    inner
+                        .verification
+                        .lock()
+                        .requests
+                        .retain(|r| r.flow_id() != flow);
+                }
+            }
+            VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => {
+                inner
+                    .verification
+                    .lock()
+                    .requests
+                    .retain(|r| r.flow_id() != flow);
+            }
+            _ => {}
+        }
+    }
+    shape_sas(inner);
+}
+
+async fn scan_invites(
+    inner: &Arc<Inner>,
+    client: &Client,
+    response: &matrix_sdk::sync::SyncResponse,
+) {
+    let bot = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    for (room_id, invited) in &response.rooms.invited {
+        let events: &[matrix_sdk::ruma::serde::Raw<AnyStrippedStateEvent>] =
+            &invited.invite_state.events;
+        let encrypted = invite_encrypted(events);
+        let sender = invite_sender(events, &bot);
+        inner
+            .invite_ok
+            .lock()
+            .insert(room_id.to_string(), encrypted);
+        let fresh = inner.invite_seen.lock().insert(room_id.to_string());
+        if fresh {
+            if let Some(sender) = sender {
+                inner
+                    .events
+                    .lock()
+                    .push_back(TransportEvent::Invite(InviteEvent {
+                        room_id: room_id.to_string(),
+                        sender,
+                        encrypted,
+                    }));
+            }
+        }
+    }
+}
+
+fn sync_settings() -> SyncSettings {
+    SyncSettings::new()
+        .timeout(SYNC_TIMEOUT)
+        .token(SyncToken::ReusePrevious)
+}
+
+async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
+    let client = ensure_client(inner).await?;
+    let response = client.sync_once(sync_settings()).await.map_err(|e| {
+        let mapped = map_sdk(&e);
+        record_error(inner, &mapped);
+        mapped
+    })?;
+    clear_error(inner);
+    scan_invites(inner, &client, &response).await;
+    drive_verification(inner, &client).await;
+    // let async event handlers run before the caller drains the queue
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    Ok(())
+}
+
+fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
+    let mode = *inner.mode.lock();
+    let pairing_room = inner.pairing_room.lock().clone();
+    let mut out = Vec::new();
+    let mut queue = inner.events.lock();
+    let events: Vec<TransportEvent> = queue.drain(..).collect();
+    for event in events {
+        let keep = match event {
+            TransportEvent::Invite(_) => true,
+            _ if mode == ConnectionMode::Full => true,
+            _ if mode == ConnectionMode::PairingOnly => {
+                let room = match &event {
+                    TransportEvent::Message(m) => Some(m.room_id.as_str()),
+                    TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
+                    TransportEvent::Membership(m) => Some(m.room_id.as_str()),
+                    TransportEvent::Invite(_) => None,
+                };
+                room.is_some() && pairing_room.as_deref() == room
+            }
+            _ => false,
+        };
+        if keep {
+            out.push(event);
+        }
+    }
+    out
+}
+
+impl MatrixTransport {
+    /// Build the adapter for one host data dir and host name. No connection is opened yet.
+    pub fn new(data_dir: &Path, host_name: String) -> Result<Self, String> {
+        let gateway_dir = data_dir.join("gateway");
+        crate::features::gateway::core::store::ensure_gateway_dir(&gateway_dir)?;
+        let store_dir = gateway_dir.join("matrix");
+        crate::features::gateway::core::store::ensure_gateway_dir(&store_dir)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_name("gateway-matrix")
+            .build()
+            .map_err(|_| "the matrix runtime could not be started".to_string())?;
+        let inner = Arc::new(Inner {
+            session_file: store_dir.join("session.json"),
+            homeserver_file: store_dir.join("homeserver"),
+            store_dir,
+            host_name,
+            client: Mutex::new(None),
+            status: Mutex::new(TransportStatus::default()),
+            events: Mutex::new(VecDeque::new()),
+            mode: Mutex::new(ConnectionMode::Idle),
+            invite_ok: Mutex::new(HashMap::new()),
+            invite_seen: Mutex::new(HashSet::new()),
+            pairing_room: Mutex::new(None),
+            verification: Mutex::new(VerificationState::default()),
+        });
+        // restore a persisted session eagerly, if any (no network): status reports logged-in
+        if inner.session_file.exists() && read_homeserver(&inner).is_some() {
+            let _ = rt.block_on(ensure_client(&inner));
+        }
+        Ok(Self { inner, rt })
+    }
+
+    fn save_session(&self, client: &Client) -> Result<(), TransportError> {
+        let session = client
+            .matrix_auth()
+            .session()
+            .ok_or_else(|| err(TransportErrorKind::Auth, "no session after login"))?;
+        let bytes = serde_json::to_vec(&session)
+            .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
+        write_private(&self.inner.session_file, &bytes)
+            .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
+        Ok(())
+    }
+
+    fn room(&self, room_id: &str) -> Result<Room, TransportError> {
+        let owner: matrix_sdk::ruma::OwnedRoomId = room_id
+            .parse()
+            .map_err(|_| err(TransportErrorKind::Refused, "invalid room id"))?;
+        let client = self
+            .inner
+            .client
+            .lock()
+            .clone()
+            .ok_or_else(|| err(TransportErrorKind::Unconfigured, "not logged in"))?;
+        client
+            .get_room(&owner)
+            .ok_or_else(|| err(TransportErrorKind::Refused, "unknown room"))
+    }
+
+    async fn require_room(&self, room_id: &str) -> Result<Room, TransportError> {
+        let room = self.room(room_id)?;
+        if !room_is_encrypted(&room).await {
+            return Err(err(TransportErrorKind::Refused, "unencrypted room"));
+        }
+        Ok(room)
+    }
+}
+
+impl GatewayTransport for MatrixTransport {
+    fn status(&self) -> TransportStatus {
+        self.inner.status.lock().clone()
+    }
+
+    fn set_mode(&self, mode: ConnectionMode) -> Result<(), TransportError> {
+        *self.inner.mode.lock() = mode;
+        if mode == ConnectionMode::Idle {
+            self.inner.events.lock().clear();
+            *self.inner.pairing_room.lock() = None;
+        }
+        if mode != ConnectionMode::PairingOnly {
+            *self.inner.pairing_room.lock() = None;
+        }
+        Ok(())
+    }
+
+    fn login(&self, request: LoginRequest) -> Result<LoginInfo, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let homeserver = request.homeserver.trim().to_string();
+        let user = request.user.trim().to_string();
+        self.rt.block_on(async move {
+            write_homeserver(&inner, &homeserver)?;
+            // a fresh client on the persistent store (no stale restored session)
+            *inner.client.lock() = None;
+            let _ = std::fs::remove_file(&inner.session_file);
+            let client = build_client(&inner, &homeserver).await.map_err(|e| {
+                record_error(&inner, &e);
+                e
+            })?;
+            let display_name = format!("Writer {}", inner.host_name);
+            let login_result: Result<(), TransportError> = if let Some(password) = &request.password
+            {
+                client
+                    .matrix_auth()
+                    .login_username(&user, password)
+                    .initial_device_display_name(&display_name)
+                    .send()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| map_sdk(&e))
+            } else if let Some(token) = &request.access_token {
+                // access-token login needs the device id: ask the homeserver's whoami
+                let url = format!(
+                    "{}/_matrix/client/v3/account/whoami",
+                    homeserver.trim_end_matches('/')
+                );
+                let response = reqwest::Client::new()
+                    .get(url)
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .map_err(|_| err(TransportErrorKind::Network, "whoami failed"))?;
+                if !response.status().is_success() {
+                    return Err(if matches!(response.status().as_u16(), 401 | 403) {
+                        err(TransportErrorKind::Auth, "token refused")
+                    } else {
+                        err(TransportErrorKind::Refused, "whoami refused")
+                    });
+                }
+                let body: serde_json::Value = response
+                    .json()
+                    .await
+                    .map_err(|_| err(TransportErrorKind::Internal, "whoami answer"))?;
+                let user_id: OwnedUserId = body
+                    .get("user_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
+                    .parse()
+                    .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
+                let device_id: OwnedDeviceId = body
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?
+                    .into();
+                let session = MatrixSession {
+                    meta: matrix_sdk::SessionMeta { user_id, device_id },
+                    tokens: matrix_sdk::SessionTokens {
+                        access_token: token.clone(),
+                        refresh_token: None,
+                    },
+                };
+                client
+                    .restore_session(session)
+                    .await
+                    .map_err(|e| map_sdk(&e))
+            } else {
+                Err(err(TransportErrorKind::Refused, "missing credential"))
+            };
+            if let Err(e) = login_result {
+                record_error(&inner, &e);
+                return Err(e);
+            }
+            register_handlers(&inner, &client);
+            *inner.client.lock() = Some(client.clone());
+            if let Err(e) = self_save_session(&inner, &client) {
+                record_error(&inner, &e);
+                return Err(e);
+            }
+            let user_id = client
+                .user_id()
+                .map(|u| u.to_string())
+                .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?;
+            let device_id = client
+                .device_id()
+                .map(|d| d.to_string())
+                .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
+            {
+                let mut st = inner.status.lock();
+                st.logged_in = true;
+                st.user_id = Some(user_id.clone());
+                st.device_id = Some(device_id.clone());
+                st.last_error = None;
+            }
+            Ok(LoginInfo { user_id, device_id })
+        })
+    }
+
+    fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        if *inner.mode.lock() == ConnectionMode::Idle {
+            return Ok(Vec::new());
+        }
+        if !inner.status.lock().logged_in {
+            return Err(err(TransportErrorKind::Auth, "not logged in"));
+        }
+        self.rt.block_on(async move { do_sync(&inner).await })?;
+        Ok(drain_filtered(&self.inner))
+    }
+
+    fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<RoomId, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let name = name.to_string();
+        let invite = invite.to_string();
+        self.rt.block_on(async move {
+            let client = ensure_client(&inner).await?;
+            let invite_user: OwnedUserId = invite
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+            let mut request = CreateRoomRequest::new();
+            request.initial_state = vec![InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any()];
+            request.invite = vec![invite_user];
+            request.preset = Some(RoomPreset::PrivateChat);
+            request.name = Some(name);
+            let room = client.create_room(request).await.map_err(|e| {
+                let mapped = map_sdk(&e);
+                record_error(&inner, &mapped);
+                mapped
+            })?;
+            if !matches!(
+                room.latest_encryption_state().await,
+                Ok(EncryptionState::Encrypted)
+            ) {
+                let _ = room.leave().await;
+                let _ = room.forget().await;
+                let e = err(TransportErrorKind::Refused, "encryption not enabled");
+                record_error(&inner, &e);
+                return Err(e);
+            }
+            Ok(room.room_id().to_string())
+        })
+    }
+
+    fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let room_id = room_id.to_string();
+        self.rt.block_on(async move {
+            let allowed = inner
+                .invite_ok
+                .lock()
+                .get(&room_id)
+                .copied()
+                .unwrap_or(false);
+            if !allowed {
+                return Err(err(
+                    TransportErrorKind::Refused,
+                    "invite was not an encrypted invite",
+                ));
+            }
+            let client = ensure_client(&inner).await?;
+            let rid: matrix_sdk::ruma::OwnedRoomId = room_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid room id"))?;
+            let room = client
+                .get_room(&rid)
+                .ok_or_else(|| err(TransportErrorKind::Refused, "unknown invite"))?;
+            if room.state() != RoomState::Joined {
+                room.join().await.map_err(|e| {
+                    let mapped = map_sdk(&e);
+                    record_error(&inner, &mapped);
+                    mapped
+                })?;
+            }
+            if *inner.mode.lock() == ConnectionMode::PairingOnly {
+                *inner.pairing_room.lock() = Some(room_id.clone());
+            }
+            let _ = do_sync(&inner).await;
+            // newest events after the join: collect this room's decrypted messages, keep the
+            // last 10, and push every other queued event back for the next sync drain
+            let events: Vec<TransportEvent> = inner.events.lock().drain(..).collect();
+            let mut keep: VecDeque<TransportEvent> = VecDeque::new();
+            let mut messages: Vec<MessageEvent> = Vec::new();
+            for event in events {
+                match event {
+                    TransportEvent::Message(ref m) if m.room_id == room_id && m.encrypted => {
+                        messages.push(m.clone());
+                    }
+                    other => keep.push_back(other),
+                }
+            }
+            let mut q = inner.events.lock();
+            while let Some(e) = keep.pop_back() {
+                q.push_front(e);
+            }
+            if messages.len() > 10 {
+                messages = messages.split_off(messages.len() - 10);
+            }
+            Ok(messages)
+        })
+    }
+
+    fn leave_room(&self, room_id: &str) -> Result<(), TransportError> {
+        let inner = Arc::clone(&self.inner);
+        if inner.pairing_room.lock().as_deref() == Some(room_id) {
+            *inner.pairing_room.lock() = None;
+        }
+        inner.invite_seen.lock().remove(room_id);
+        inner.invite_ok.lock().remove(room_id);
+        let room_id = room_id.to_string();
+        self.rt.block_on(async move {
+            let client = match inner.client.lock().clone() {
+                Some(c) => c,
+                None => return Ok(()),
+            };
+            let rid: matrix_sdk::ruma::OwnedRoomId = match room_id.parse() {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
+            };
+            let Some(room) = client.get_room(&rid) else {
+                return Ok(());
+            };
+            if room.state() == RoomState::Joined || room.state() == RoomState::Invited {
+                let _ = room.leave().await;
+            }
+            let _ = room.forget().await;
+            Ok(())
+        })
+    }
+
+    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let room_id = room_id.to_string();
+        let body = body.to_string();
+        self.rt.block_on(async move {
+            let room = self.require_room(&room_id).await?;
+            let sent = room
+                .send(
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(
+                        body,
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    let mapped = map_sdk(&e);
+                    record_error(&inner, &mapped);
+                    mapped
+                })?;
+            Ok(sent.response.event_id.to_string())
+        })
+    }
+
+    fn edit_message(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        body: &str,
+    ) -> Result<(), TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let room_id = room_id.to_string();
+        let event_id = event_id.to_string();
+        let body = body.to_string();
+        self.rt.block_on(async move {
+            let room = self.require_room(&room_id).await?;
+            let eid: OwnedEventId = event_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid event id"))?;
+            let content = room
+                .make_edit_event(
+                    &eid,
+                    matrix_sdk::room::edit::EditedContent::RoomMessage(
+                        matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(body).into(),
+                    ),
+                )
+                .await
+                .map_err(|_| err(TransportErrorKind::Refused, "edit refused"))?;
+            room.send(content).await.map_err(|e| {
+                let mapped = map_sdk(&e);
+                record_error(&inner, &mapped);
+                mapped
+            })?;
+            Ok(())
+        })
+    }
+
+    fn set_room_tag(&self, room_id: &str, tag: &str, on: bool) -> Result<(), TransportError> {
+        let result: Result<(), TransportError> = self.rt.block_on(async move {
+            let room = self.require_room(room_id).await?;
+            let user_tag: matrix_sdk::ruma::events::tag::UserTagName =
+                format!("u.{tag}")
+                    .parse()
+                    .map_err(|_| err(TransportErrorKind::Refused, "invalid tag"))?;
+            let name = matrix_sdk::ruma::events::tag::TagName::User(user_tag);
+            if on {
+                let _ = room
+                    .set_tag(name, matrix_sdk::ruma::events::tag::TagInfo::new())
+                    .await;
+            } else {
+                let _ = room.remove_tag(name).await;
+            }
+            Ok(())
+        });
+        result
+    }
+
+    fn pending_sas(&self) -> Option<SasInfo> {
+        self.inner.verification.lock().info.clone()
+    }
+
+    fn accept_verification(&self) -> Result<(), TransportError> {
+        let sas = self.inner.verification.lock().sas.clone();
+        let Some(sas) = sas else {
+            return Ok(());
+        };
+        self.rt
+            .block_on(async move { sas.confirm().await })
+            .map_err(|e| map_sdk(&e))?;
+        let mut v = self.inner.verification.lock();
+        v.sas = None;
+        v.info = None;
+        v.tried_start.clear();
+        Ok(())
+    }
+
+    fn reject_verification(&self) -> Result<(), TransportError> {
+        let sas = self.inner.verification.lock().sas.clone();
+        let Some(sas) = sas else {
+            return Ok(());
+        };
+        let _ = self.rt.block_on(async move { sas.cancel().await });
+        let mut v = self.inner.verification.lock();
+        v.sas = None;
+        v.info = None;
+        v.tried_start.clear();
+        Ok(())
+    }
+}
+
+fn self_save_session(inner: &Arc<Inner>, client: &Client) -> Result<(), TransportError> {
+    let session = client
+        .matrix_auth()
+        .session()
+        .ok_or_else(|| err(TransportErrorKind::Auth, "no session after login"))?;
+    let bytes = serde_json::to_vec(&session)
+        .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
+    write_private(&inner.session_file, &bytes)
+        .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
+    Ok(())
+}
+
+/// Keep `MessagesOptions` in the tree so the newest-window helper can use the SDK's paging type
+/// if a homeserver returns no timeline on the join sync.
+#[allow(dead_code)]
+fn _newest_options() -> MessagesOptions {
+    MessagesOptions::backward()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_sdk_classifies_errors_without_leaking_messages() {
+        let e = map_sdk(&matrix_sdk::Error::AuthenticationRequired);
+        assert_eq!(e.kind, TransportErrorKind::Auth);
+        let e = map_sdk(&matrix_sdk::Error::Timeout);
+        assert_eq!(e.kind, TransportErrorKind::Network);
+        let e = map_sdk(&matrix_sdk::Error::AuthenticationRequired);
+        assert_eq!(e.kind, TransportErrorKind::Auth);
+    }
+
+    #[test]
+    fn the_adapter_builds_offline_and_is_idle_until_a_session_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let store = dir.path().join("gateway").join("matrix");
+        assert!(store.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let st = t.status();
+        assert!(!st.logged_in);
+        assert!(st.last_error.is_none());
+        assert!(t.pending_sas().is_none());
+        t.set_mode(ConnectionMode::Idle).unwrap();
+        assert!(t.sync_once().unwrap().is_empty());
+        assert!(t.accept_verification().is_ok());
+        assert!(t.reject_verification().is_ok());
+    }
+}
