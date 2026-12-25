@@ -87,15 +87,59 @@ fn bounded_call<T>(
     })
 }
 
+/// One pending incoming verification request; unknown flows are retried up to the cap.
+#[derive(Debug, Clone)]
+struct IncomingVerification {
+    user: OwnedUserId,
+    flow: String,
+    attempts: u32,
+}
+
+/// Bounds on the incoming verification retry vector: deduped on (user, flow), capped and
+/// dropped after a few failed lookups so an attacker or stale request cannot grow it forever.
+const VERIFICATION_INCOMING_MAX: usize = 32;
+const VERIFICATION_INCOMING_MAX_ATTEMPTS: u32 = 4;
+
 #[derive(Default)]
 struct VerificationState {
-    incoming: Vec<(OwnedUserId, String)>,
+    incoming: Vec<IncomingVerification>,
     requests: Vec<VerificationRequest>,
     tried_start: HashSet<String>,
     sas: Option<SasVerification>,
     info: Option<SasInfo>,
     /// The flow id the pending SAS belongs to: accept/reject act only on that flow.
     flow: Option<String>,
+}
+
+impl VerificationState {
+    fn push_incoming(&mut self, user: OwnedUserId, flow: String, attempts: u32) {
+        if self
+            .incoming
+            .iter()
+            .any(|i| i.user == user && i.flow == flow)
+        {
+            return;
+        }
+        if self.incoming.len() >= VERIFICATION_INCOMING_MAX {
+            self.incoming.remove(0);
+        }
+        self.incoming.push(IncomingVerification {
+            user,
+            flow,
+            attempts,
+        });
+    }
+
+    fn queue_incoming(&mut self, user: OwnedUserId, flow: String) {
+        self.push_incoming(user, flow, 0);
+    }
+
+    /// Put a failed lookup back only while it is under the retry cap.
+    fn retry_incoming(&mut self, user: OwnedUserId, flow: String, attempts: u32) {
+        if attempts < VERIFICATION_INCOMING_MAX_ATTEMPTS {
+            self.push_incoming(user, flow, attempts);
+        }
+    }
 }
 
 /// Is `user` in the gateway allowlist (verification requests are gated on it)?
@@ -470,7 +514,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         if room_is_encrypted(&room).await
                             && user_allowed(&inner.allowlist.lock(), sender.as_ref())
                         {
-                            inner.verification.lock().incoming.push((sender, flow));
+                            inner.verification.lock().queue_incoming(sender, flow);
                         }
                         return;
                     }
@@ -603,7 +647,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     // only an allowlisted user's verification request is considered
                     if user_allowed(&inner.allowlist.lock(), sender.as_ref()) {
                         let flow = request.content.transaction_id.to_string();
-                        inner.verification.lock().incoming.push((sender, flow));
+                        inner.verification.lock().queue_incoming(sender, flow);
                     }
                 }
             }
@@ -682,15 +726,20 @@ fn shape_sas(inner: &Inner) {
 
 async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
     let allowlist = inner.allowlist.lock().clone();
-    let incoming: Vec<(OwnedUserId, String)> = {
+    let incoming: Vec<IncomingVerification> = {
         let mut v = inner.verification.lock();
         std::mem::take(&mut v.incoming)
             .into_iter()
-            .filter(|(user, _)| user_allowed(&allowlist, user.as_ref()))
+            .filter(|i| user_allowed(&allowlist, i.user.as_ref()))
             .collect()
     };
     let mut retry = Vec::new();
-    for (user, flow) in incoming {
+    for item in incoming {
+        let IncomingVerification {
+            user,
+            flow,
+            attempts,
+        } = item;
         if let Some(request) = client
             .encryption()
             .get_verification_request(&user, &flow)
@@ -707,11 +756,14 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                 v.requests.push(request);
             }
         } else {
-            retry.push((user, flow));
+            retry.push((user, flow, attempts + 1));
         }
     }
-    if !retry.is_empty() {
-        inner.verification.lock().incoming.extend(retry);
+    for (user, flow, attempts) in retry {
+        inner
+            .verification
+            .lock()
+            .retry_incoming(user, flow, attempts);
     }
     {
         let mut v = inner.verification.lock();
@@ -893,6 +945,8 @@ impl MatrixTransport {
             .build()
             .map_err(|_| "the matrix runtime could not be started".to_string())?;
         let replay_path = store_dir.join("replay.json");
+        crate::features::gateway::core::store::refuse_symlink(&replay_path)
+            .map_err(|_| "the matrix store must not be a symlink".to_string())?;
         let replay = if replay_path.exists() {
             let raw = std::fs::read(&replay_path)
                 .map_err(|_| "the replay store is unreadable".to_string())?;
@@ -1830,6 +1884,17 @@ mod tests {
         std::os::unix::fs::symlink(&outside3, dir3.path().join("gateway/matrix/homeserver"))
             .unwrap();
         assert!(MatrixTransport::new(dir3.path(), "writer-server".into()).is_err());
+        // a symlinked replay.json is refused before it is read (never "corrupt")
+        let dir4 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir4.path().join("gateway/matrix")).unwrap();
+        let outside4 = dir4.path().join("outside4");
+        std::fs::write(&outside4, "{bad").unwrap();
+        std::os::unix::fs::symlink(&outside4, dir4.path().join("gateway/matrix/replay.json"))
+            .unwrap();
+        let err = MatrixTransport::new(dir4.path(), "writer-server".into())
+            .expect_err("a symlinked replay.json is refused");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!err.contains("corrupt"), "{err}");
     }
 
     #[test]
@@ -1996,6 +2061,38 @@ mod tests {
             Some("flow-a"),
             "a mismatched flow never clears the pending one"
         );
+    }
+
+    #[test]
+    fn unknown_verification_flows_are_bounded_deduped_and_dropped_after_retries() {
+        let user: OwnedUserId = "@alice:m.example".parse().unwrap();
+        let mut v = VerificationState::default();
+        for _ in 0..100 {
+            v.queue_incoming(user.clone(), "flow-1".into());
+        }
+        assert_eq!(v.incoming.len(), 1, "same (user, flow) is deduped");
+        for i in 0..100 {
+            v.queue_incoming(user.clone(), format!("flow-{i}"));
+        }
+        assert_eq!(
+            v.incoming.len(),
+            VERIFICATION_INCOMING_MAX,
+            "distinct flows stay bounded"
+        );
+        // a flow that never resolves is dropped after the retry cap
+        let mut v = VerificationState::default();
+        v.queue_incoming(user.clone(), "stuck".into());
+        let mut attempts = 0;
+        while let Some(item) = v.incoming.pop() {
+            attempts = item.attempts + 1;
+            v.retry_incoming(item.user, item.flow, attempts);
+            if attempts > VERIFICATION_INCOMING_MAX_ATTEMPTS + 2 {
+                break;
+            }
+        }
+        assert!(v.incoming.is_empty(), "stuck flow was not dropped");
+        assert!(attempts <= VERIFICATION_INCOMING_MAX_ATTEMPTS + 1);
+        assert_eq!(attempts, VERIFICATION_INCOMING_MAX_ATTEMPTS);
     }
 
     #[test]

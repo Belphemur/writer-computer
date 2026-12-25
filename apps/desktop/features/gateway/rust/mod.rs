@@ -686,7 +686,7 @@ fn handle_control_with(
             };
             let login = match args {
                 ControlArgs::Login(login) => login,
-                ControlArgs::Json(_) | ControlArgs::Config(_) => {
+                ControlArgs::Json(_) | ControlArgs::Config(_) | ControlArgs::Flow(_) => {
                     return Err(invalid("login arguments must be typed"))
                 }
             };
@@ -736,15 +736,12 @@ fn handle_control_with(
             let accept = command == "gateway.verification.accept";
             (|| -> Result<Value, IpcError> {
                 let flow = match args {
-                    ControlArgs::Json(v) => v
-                        .get("flowId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    _ => None,
+                    ControlArgs::Flow(flow) => flow.flow_id.trim().to_string(),
+                    _ => return Err(invalid("verification arguments must be typed")),
+                };
+                if flow.is_empty() {
+                    return Err(invalid("flowId is required"));
                 }
-                .ok_or_else(|| invalid("flowId is required"))?;
                 let engine = control_engine(live.as_ref())?;
                 let transport = { engine.lock().transport() };
                 let result = if accept {

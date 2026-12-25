@@ -2275,6 +2275,16 @@ impl Engine {
             self.counters.ignored += 1;
             return;
         }
+        // a reaction only answers the chat's own bound user (when the binding names one)
+        let bound_user = self
+            .state
+            .chats
+            .get(&chat_id)
+            .and_then(|b| b.user_id.as_deref());
+        if bound_user.is_some_and(|user| user != r.sender) {
+            self.counters.ignored += 1;
+            return;
+        }
         let Some(decision) = policy::approval_reaction(&r.key) else {
             self.counters.ignored += 1;
             return;
@@ -2586,6 +2596,7 @@ impl Engine {
             }
         }
         self.pending_secrets.retain(|_, p| p.chat_id != chat_id);
+        self.turn_error.remove(chat_id);
     }
 
     /// Queue the one notice and, once delivered and left, advance the room binding. A failed
@@ -2613,6 +2624,23 @@ impl Engine {
                     }
                 }
                 return;
+            }
+        }
+        // a pending notice for another room is abandoned: leave that room (and record it when
+        // it was archived) so it is never orphaned
+        if let Some(prev) = self.pending_notices.remove(chat_id) {
+            if prev.room_id != room_id {
+                if prev.kind == ChatNoticeKind::Archived
+                    && self.state.active_room_of(chat_id) != Some(prev.room_id.as_str())
+                {
+                    if let Some(binding) = self.state.chats.get_mut(chat_id) {
+                        if !binding.archived_rooms.contains(&prev.room_id) {
+                            binding.archived_rooms.push(prev.room_id.clone());
+                        }
+                    }
+                    self.save_state();
+                }
+                self.queue_leave(&prev.room_id);
             }
         }
         self.pending_notices.insert(
@@ -2644,6 +2672,7 @@ impl Engine {
         self.opened.remove(chat_id);
         self.pending_turns.remove(chat_id);
         self.turn_text.remove(chat_id);
+        self.turn_error.remove(chat_id);
     }
 
     fn archive_chat(&mut self, chat_id: &str, room_id: &str) {
@@ -3255,6 +3284,11 @@ impl Engine {
                     self.turn_error.remove(chat_id);
                     return;
                 };
+                // a second completion inside the flush window flushes the first pending turn
+                // instead of overwriting it
+                if self.pending_turns.contains_key(chat_id) {
+                    self.flush_turn(chat_id);
+                }
                 let mut text = self
                     .turn_text
                     .remove(chat_id)
@@ -3288,6 +3322,7 @@ impl Engine {
                         },
                     );
                 } else {
+                    self.turn_error.remove(chat_id);
                     self.pending_turns.insert(
                         chat_id.to_string(),
                         PendingTurn {
@@ -3316,18 +3351,23 @@ impl Engine {
                     !changes.files.is_empty() && total <= render::CHANGES_EXCERPT_LIMIT;
                 let pending = self.pending_turns.contains_key(chat_id);
                 if pending {
-                    if let Some(turn) = self.pending_turns.get_mut(chat_id) {
-                        turn.changes = Some(changes);
-                        turn.excerpt = None;
-                        turn.excerpt_pending = needs_excerpt;
-                    }
-                    if needs_excerpt {
-                        self.outbox.push_back(EngineAction::FetchExcerpt {
-                            chat_id: chat_id.to_string(),
-                            turn_id,
-                        });
-                    } else {
-                        self.flush_turn(chat_id);
+                    let same_turn = self.pending_turns.get(chat_id).is_some_and(|turn| {
+                        turn.changes.as_ref().is_none_or(|c| c.turn_id == turn_id)
+                    });
+                    if same_turn {
+                        if let Some(turn) = self.pending_turns.get_mut(chat_id) {
+                            turn.changes = Some(changes);
+                            turn.excerpt = None;
+                            turn.excerpt_pending = needs_excerpt;
+                        }
+                        if needs_excerpt {
+                            self.outbox.push_back(EngineAction::FetchExcerpt {
+                                chat_id: chat_id.to_string(),
+                                turn_id,
+                            });
+                        } else {
+                            self.flush_turn(chat_id);
+                        }
                     }
                 } else if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
                     // the Changes block landed after the turn's flush: post it on its own (G11)

@@ -14,7 +14,7 @@
 
 use super::devices;
 use super::identity;
-use super::protocol::{ConfigSet, ConfigView, ControlArgs};
+use super::protocol::{ConfigSet, ConfigView, ControlArgs, GatewayFlowArgs};
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{
@@ -1265,14 +1265,6 @@ pub struct GatewayOkReply {
     pub ok: bool,
 }
 
-/// The flow-bound verification args (issue #121 M9): the SAS flow the desktop showed must be
-/// named, so a confirmation can never answer a flow the user did not see.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GatewayFlowArgs {
-    pub flow_id: String,
-}
-
 pub struct GatewayVerificationCmd {
     pub name: &'static str,
 }
@@ -1294,11 +1286,7 @@ impl Rpc for GatewayVerificationCmd {
         Box::pin(async move {
             let host = ctx.host.clone();
             blocking(move || {
-                let v = gateway_call(
-                    &*host,
-                    command,
-                    &ControlArgs::Json(serde_json::json!({ "flowId": args.flow_id })),
-                )?;
+                let v = gateway_call(&*host, command, &ControlArgs::Flow(args))?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(
                         ErrorCode::Internal,

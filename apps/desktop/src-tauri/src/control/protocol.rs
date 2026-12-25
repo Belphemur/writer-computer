@@ -273,12 +273,22 @@ pub struct GatewayStatusData {
     pub last_error: Option<String>,
 }
 
+/// The flow-bound verification args (issue #121 M9): the SAS flow the desktop showed must be
+/// named, so a confirmation can never answer a flow the user did not see.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GatewayFlowArgs {
+    pub flow_id: String,
+}
+
 /// The arguments handed to the feature control seam: plain JSON for the config/status commands,
-/// a typed [`LoginArgs`] for the one secret-bearing command.
+/// a typed [`LoginArgs`] for the one secret-bearing command, a typed [`ConfigSet`] and a typed
+/// [`GatewayFlowArgs`].
 pub enum ControlArgs {
     Json(serde_json::Value),
     Login(LoginArgs),
     Config(ConfigSet),
+    Flow(GatewayFlowArgs),
 }
 
 /// How a connection authenticates in its `Hello`: exactly one of a paired device token or a

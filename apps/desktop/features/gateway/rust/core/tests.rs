@@ -3241,3 +3241,132 @@ fn config_set_default_model_binds_its_backend_and_clears_both() {
     assert_eq!(opened.backend.as_deref(), Some("opencode"));
     assert_eq!(opened.model, None);
 }
+
+#[test]
+fn a_reaction_from_another_allowlisted_user_does_not_approve_a_chat_card() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let mut cfg = h.engine.config().clone();
+    cfg.allowlist.push(BOB.into());
+    h.engine.set_config(cfg, T + 1);
+    h.notify(
+        &chat_id,
+        rf_perm(
+            "req-bound",
+            "Edit",
+            serde_json::json!({"file_path": "a.md"}),
+            false,
+        ),
+        T + 2,
+    );
+    let card = h.transport.last_event_id().unwrap();
+    h.push(Harness::reaction_from(&room, &card, "✅", BOB), T + 3);
+    assert!(
+        h.agent.permissions().is_empty(),
+        "another allowlisted user must not answer this chat: {:?}",
+        h.agent.permissions()
+    );
+    h.push(Harness::reaction_from(&room, &card, "✅", ALICE), T + 4);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat_id, "req-bound".into(), PermissionDecision::Allow)]
+    );
+}
+
+#[test]
+fn a_successful_turn_clears_the_stale_error_for_a_later_error_turn() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(
+        &chat_id,
+        AgentNotification::Error {
+            message: "old".into(),
+        },
+        T + 1,
+    );
+    h.notify(&chat_id, rf_finished(false), T + 2);
+    h.tick(T + 1_000);
+    assert!(
+        !sent_in(&h, &room).iter().any(|b| b.contains("old")),
+        "{:?}",
+        sent_in(&h, &room)
+    );
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: true,
+            errors: vec!["new".into()],
+            result: None,
+        },
+        T + 1_001,
+    );
+    h.tick(T + 1_001 + super::engine::TURN_FLUSH_MS);
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent, vec!["new".to_string()]);
+}
+
+#[test]
+fn a_second_turn_finished_inside_the_flush_window_posts_both_turns_in_order() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(&chat_id, rf_text("first"), T + 1);
+    h.notify(&chat_id, rf_finished(false), T + 2);
+    assert!(sent_in(&h, &room).is_empty());
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: Some("second".into()),
+        },
+        T + 80,
+    );
+    assert_eq!(sent_in(&h, &room), vec!["first".to_string()]);
+    h.tick(T + 80 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["first".to_string(), "second".to_string()]
+    );
+}
+
+#[test]
+fn archiving_a_reopened_room_leaves_the_abandoned_old_room_and_records_it() {
+    let mut h = pair_and_ready();
+    let (chat_id, old_room) = new_chat(&mut h, T, "");
+    h.transport.fail_next_sends(3);
+    h.push(Harness::bound_message(&old_room, ALICE, "/archive"), T + 1);
+    assert_eq!(
+        h.engine.state().active_room_of(&chat_id),
+        Some(old_room.as_str())
+    );
+    let id8 = chat_store::id8(&chat_id);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, &format!("/open {id8}")),
+        T + 2,
+    );
+    let new_room = h
+        .engine
+        .state()
+        .active_room_of(&chat_id)
+        .unwrap()
+        .to_string();
+    assert_ne!(new_room, old_room);
+    h.push(Harness::bound_message(&new_room, ALICE, "/archive"), T + 3);
+    assert!(
+        h.transport.left().contains(&old_room),
+        "{:?}",
+        h.transport.left()
+    );
+    assert!(
+        h.transport.left().contains(&new_room),
+        "{:?}",
+        h.transport.left()
+    );
+    assert!(
+        h.engine.state().chats[&chat_id]
+            .archived_rooms
+            .contains(&old_room),
+        "{:?}",
+        h.engine.state().chats[&chat_id].archived_rooms
+    );
+}

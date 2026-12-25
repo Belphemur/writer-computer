@@ -1897,7 +1897,9 @@ fn every_transport_op_runs_outside_the_engine_lock() {
                 &host2,
                 Some(rt2),
                 "gateway.verification.accept",
-                &ControlArgs::Json(serde_json::json!({"flowId": "flow-1"})),
+                &ControlArgs::Flow(crate::control::protocol::GatewayFlowArgs {
+                    flow_id: "flow-1".into(),
+                }),
             );
             let _ = tx.send(verify.is_some_and(|r| r.is_ok()));
         });
@@ -2153,7 +2155,9 @@ fn every_transport_op_runs_outside_the_engine_lock() {
             &host2,
             Some(rt2),
             "gateway.verification.accept",
-            &ControlArgs::Json(serde_json::json!({"flowId": "flow-1"})),
+            &ControlArgs::Flow(crate::control::protocol::GatewayFlowArgs {
+                flow_id: "flow-1".into(),
+            }),
         )
     });
     gate.wait_entered();
@@ -2161,6 +2165,36 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     assert_login_answers(&rt, &host);
     gate.release();
     assert!(caller.join().unwrap().is_some());
+
+    // verification arguments are the typed Flow shape: a raw JSON value is invalid_args and a
+    // typed flow reaches the transport's flow-mismatch refusal
+    let err = super::handle_control_with(
+        &host,
+        Some(Arc::clone(&rt)),
+        "gateway.verification.accept",
+        &ControlArgs::Json(serde_json::json!({"flowId": "flow-1"})),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
+    let mut sas = super::core::test_support::sample_sas();
+    sas.flow_id = Some("flow-a".into());
+    transport.set_sas(Some(sas));
+    let before_verify = transport.verification();
+    let err = super::handle_control_with(
+        &host,
+        Some(Arc::clone(&rt)),
+        "gateway.verification.accept",
+        &ControlArgs::Flow(crate::control::protocol::GatewayFlowArgs {
+            flow_id: "flow-b".into(),
+        }),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::Unavailable);
+    assert!(err.message.contains("refused"), "{}", err.message);
+    assert_eq!(transport.verification(), before_verify);
+    transport.set_sas(None);
 
     // gateway.login is single-flight: a second login waits for the first to finish
     let before_logins = transport.login_requests().len();

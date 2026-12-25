@@ -257,13 +257,14 @@ pub fn parse_answers(
                 return Err(AnswerError::Syntax);
             }
             let rest: String = tok[digits.len()..].to_string();
+            let q = &questions[0];
             if !rest.is_empty()
-                && !(rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic()))
+                && (!q.multi_select
+                    || !(rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic())))
             {
                 return Err(AnswerError::Syntax);
             }
             let n: usize = digits.parse().map_err(|_| AnswerError::Syntax)?;
-            let q = &questions[0];
             if n == 0 || n > q.options.len() {
                 return Err(AnswerError::OutOfRange);
             }
@@ -452,6 +453,8 @@ mod tests {
         assert_eq!(parse_answers(&single, "1"), Ok(vec![(0, vec![0])]));
         assert_eq!(parse_answers(&single, "2"), Ok(vec![(0, vec![1])]));
         assert_eq!(parse_answers(&single, "3"), Err(AnswerError::OutOfRange));
+        assert_eq!(parse_answers(&single, "1b"), Err(AnswerError::Syntax));
+        assert_eq!(parse_answers(&single, "2z"), Err(AnswerError::Syntax));
         assert_eq!(
             parse_answers(&single, "free text"),
             Err(AnswerError::Syntax)
