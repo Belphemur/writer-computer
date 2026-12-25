@@ -340,6 +340,6 @@ async fn with_deadline<T>(
     }
 }
 
-fn timed_out() -> ControlError {
+pub(crate) fn timed_out() -> ControlError {
     ControlError::new(ControlErrorCode::Timeout, "the host did not answer in time")
 }

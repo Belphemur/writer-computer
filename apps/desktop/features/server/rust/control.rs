@@ -81,27 +81,63 @@ pub fn parse_addr(address: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| "the host address could not be resolved".to_string())
 }
 
+/// The one deadline for a whole control call: connect attempts, TLS/Hello and the Call all fit
+/// inside the timeout passed at entry.
+fn deadline_in(timeout: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() + timeout
+}
+
+/// The time left until `deadline`; an elapsed deadline is the timeout error at once, never a
+/// fresh wait.
+fn remaining(deadline: tokio::time::Instant) -> Result<Duration, ControlError> {
+    deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(crate::control::client::timed_out)
+}
+
+/// Run `fut` under the overall `deadline`; an elapsed deadline is `elapsed`.
+async fn until_deadline<T, E>(
+    deadline: tokio::time::Instant,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    elapsed: E,
+) -> Result<T, E> {
+    match tokio::time::timeout_at(deadline, fut).await {
+        Err(_) => Err(elapsed),
+        Ok(result) => result,
+    }
+}
+
 /// Connect to the first of `addrs` that accepts the pinned TLS connection and Hello; if every
-/// address fails, return the last error.
+/// address fails, return the last error. Every attempt only gets the time left until `deadline`.
 pub(crate) async fn connect_any(
     addrs: &[SocketAddr],
     pin: &str,
     hello: Hello,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<Connected, ControlError> {
-    let mut last = None;
-    for &addr in addrs {
-        match ControlClient::connect(addr, pin, "writer-host", hello.clone(), timeout).await {
-            Ok(connected) => return Ok(connected),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| {
-        ControlError::new(
-            crate::control::protocol::ControlErrorCode::Unavailable,
-            "the host address could not be resolved",
-        )
-    }))
+    remaining(deadline)?;
+    until_deadline(
+        deadline,
+        async {
+            let mut last = None;
+            for &addr in addrs {
+                let left = remaining(deadline)?;
+                match ControlClient::connect(addr, pin, "writer-host", hello.clone(), left).await {
+                    Ok(connected) => return Ok(connected),
+                    Err(e) => last = Some(e),
+                }
+            }
+            Err(last.unwrap_or_else(|| {
+                ControlError::new(
+                    crate::control::protocol::ControlErrorCode::Unavailable,
+                    "the host address could not be resolved",
+                )
+            }))
+        },
+        crate::control::client::timed_out(),
+    )
+    .await
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -164,38 +200,46 @@ where
     let addrs = parse_addrs(address).map_err(ControlError::invalid_args)?;
     let rt = runtime().map_err(ControlError::unavailable)?;
     rt.block_on(async move {
-        let hello = Hello {
-            v: crate::control::PROTOCOL_VERSION,
-            device_id: device_id.to_string(),
-            device_name: device_name.to_string(),
-            token: Some(token.to_string()),
-            pair_code: None,
-        };
-        let connected = connect_any(&addrs, pin, hello, timeout).await?;
-        let Connected::Welcome { mut client, .. } = connected else {
-            return Err(ControlError::new(
-                crate::control::protocol::ControlErrorCode::Unauthorized,
-                "the host did not accept the device token",
-            ));
-        };
-        let reply = match args {
-            Some(args) => {
-                let value = to_wire(args).map_err(|e| {
+        let deadline = deadline_in(timeout);
+        until_deadline(
+            deadline,
+            async {
+                let hello = Hello {
+                    v: crate::control::PROTOCOL_VERSION,
+                    device_id: device_id.to_string(),
+                    device_name: device_name.to_string(),
+                    token: Some(token.to_string()),
+                    pair_code: None,
+                };
+                let connected = connect_any(&addrs, pin, hello, deadline).await?;
+                let Connected::Welcome { mut client, .. } = connected else {
+                    return Err(ControlError::new(
+                        crate::control::protocol::ControlErrorCode::Unauthorized,
+                        "the host did not accept the device token",
+                    ));
+                };
+                let reply = match args {
+                    Some(args) => {
+                        let value = to_wire(args).map_err(|e| {
+                            ControlError::new(
+                                e.code.into(),
+                                format!("the request could not be encoded: {}", e.message),
+                            )
+                        })?;
+                        client.call(cmd, value).await?
+                    }
+                    None => client.call_empty(cmd).await?,
+                };
+                decode_reply(reply).map_err(|_| {
                     ControlError::new(
-                        e.code.into(),
-                        format!("the request could not be encoded: {}", e.message),
+                        crate::control::protocol::ControlErrorCode::Internal,
+                        "the host's answer could not be read",
                     )
-                })?;
-                client.call(cmd, value).await?
-            }
-            None => client.call_empty(cmd).await?,
-        };
-        decode_reply(reply).map_err(|_| {
-            ControlError::new(
-                crate::control::protocol::ControlErrorCode::Internal,
-                "the host's answer could not be read",
-            )
-        })
+                })
+            },
+            crate::control::client::timed_out(),
+        )
+        .await
     })
 }
 
@@ -229,28 +273,36 @@ pub fn pair(
     let addrs = parse_addrs(address)?;
     let rt = runtime()?;
     rt.block_on(async move {
-        let hello = Hello {
-            v: crate::control::PROTOCOL_VERSION,
-            device_id: device_id.to_string(),
-            device_name: device_name.to_string(),
-            token: None,
-            pair_code: Some(code.to_string()),
-        };
-        let connected = connect_any(&addrs, pin, hello, timeout)
-            .await
-            .map_err(error_text)?;
-        let Connected::PairIssued { mut client, issued } = connected else {
-            return Err("the host did not answer the pairing code".to_string());
-        };
-        let info_value = client.call_empty("host.info").await.map_err(error_text)?;
-        let info: HostInfo = from_value(info_value)
-            .map_err(|_| "the host's answer could not be read".to_string())?;
-        let token = issued.token;
-        Ok(Paired {
-            token,
-            host_device_id: issued.device_id,
-            host_id: info.host_id.clone(),
-            host_version: info.version,
-        })
+        let deadline = deadline_in(timeout);
+        until_deadline(
+            deadline,
+            async {
+                let hello = Hello {
+                    v: crate::control::PROTOCOL_VERSION,
+                    device_id: device_id.to_string(),
+                    device_name: device_name.to_string(),
+                    token: None,
+                    pair_code: Some(code.to_string()),
+                };
+                let connected = connect_any(&addrs, pin, hello, deadline)
+                    .await
+                    .map_err(error_text)?;
+                let Connected::PairIssued { mut client, issued } = connected else {
+                    return Err("the host did not answer the pairing code".to_string());
+                };
+                let info_value = client.call_empty("host.info").await.map_err(error_text)?;
+                let info: HostInfo = from_value(info_value)
+                    .map_err(|_| "the host's answer could not be read".to_string())?;
+                let token = issued.token;
+                Ok(Paired {
+                    token,
+                    host_device_id: issued.device_id,
+                    host_id: info.host_id.clone(),
+                    host_version: info.version,
+                })
+            },
+            error_text(crate::control::client::timed_out()),
+        )
+        .await
     })
 }

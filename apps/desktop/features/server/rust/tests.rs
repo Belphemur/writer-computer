@@ -911,7 +911,7 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
             &["[::1]:9".parse().unwrap(), addr],
             &identity.pin,
             hello,
-            std::time::Duration::from_secs(5),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
         ))
         .unwrap();
     assert!(matches!(
@@ -934,6 +934,168 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
     assert!(err.contains("did not answer in time"), "{err}");
     let _ = tx.send(());
     join.join().unwrap();
+}
+
+/// A peer that accepts TCP and holds the connection open without answering the TLS handshake,
+/// counting how many connections it accepted.
+struct StallingPeer {
+    addr: std::net::SocketAddr,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StallingPeer {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let counted = std::sync::Arc::clone(&accepted);
+        let flag = std::sync::Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !flag.load(Ordering::SeqCst) {
+                if let Ok((stream, _)) = listener.accept() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    held.push(stream);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(held);
+        });
+        Self {
+            addr,
+            accepted,
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for StallingPeer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// LOW 3: connect attempts, the TLS/Hello handshake and the Call fit one overall deadline; a
+/// partly consumed or elapsed deadline never starts a fresh full-timeout attempt.
+#[test]
+fn control_calls_time_out_near_the_one_overall_budget_against_a_stalled_handshake() {
+    use std::sync::atomic::Ordering;
+    let peer = StallingPeer::start();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hello = || crate::control::protocol::Hello {
+        v: crate::control::PROTOCOL_VERSION,
+        device_id: "desk-1".into(),
+        device_name: "Desk".into(),
+        token: Some("token".into()),
+        pair_code: None,
+    };
+    let pin = "0".repeat(64);
+    let budget = std::time::Duration::from_millis(300);
+
+    // one control call: the stalled TLS handshake is cut at the overall budget
+    let started = std::time::Instant::now();
+    let err = control::call_typed::<control::HostInfo, ()>(
+        &peer.addr.to_string(),
+        &pin,
+        "token",
+        "desk-1",
+        "Desk",
+        budget,
+        "host.info",
+        None,
+    )
+    .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        err.code,
+        crate::control::protocol::ControlErrorCode::Timeout,
+        "{err:?}"
+    );
+    assert!(err.message.contains("did not answer in time"), "{err:?}");
+    assert!(
+        elapsed >= budget / 2,
+        "returned before the budget: {elapsed:?}"
+    );
+    assert!(elapsed < budget * 2, "overran the one budget: {elapsed:?}");
+
+    // pairing shares that one deadline through connect and host.info
+    let started = std::time::Instant::now();
+    let err = match control::pair(
+        &peer.addr.to_string(),
+        &pin,
+        "desk-1",
+        "Desk",
+        "code",
+        budget,
+    ) {
+        Ok(_) => panic!("pairing a stalled handshake must time out"),
+        Err(err) => err,
+    };
+    let elapsed = started.elapsed();
+    assert!(err.contains("did not answer in time"), "{err}");
+    assert!(
+        elapsed >= budget / 2,
+        "returned before the budget: {elapsed:?}"
+    );
+    assert!(elapsed < budget * 2, "overran the one budget: {elapsed:?}");
+
+    // a partly consumed deadline leaves only the remainder to the connect attempt
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let started = std::time::Instant::now();
+    let err = rt
+        .block_on(control::connect_any(&[peer.addr], &pin, hello(), deadline))
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        err.code,
+        crate::control::protocol::ControlErrorCode::Timeout,
+        "{err:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(150),
+        "started a fresh full wait: {elapsed:?}"
+    );
+
+    // an elapsed deadline fails at once and never opens a connection
+    let accepted = peer.accepted.load(Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let err = rt
+        .block_on(control::connect_any(
+            &[peer.addr],
+            &pin,
+            hello(),
+            tokio::time::Instant::now() - std::time::Duration::from_secs(1),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        crate::control::protocol::ControlErrorCode::Timeout,
+        "{err:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "waited on an elapsed deadline: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        peer.accepted.load(Ordering::SeqCst),
+        accepted,
+        "an elapsed deadline started a fresh connect attempt"
+    );
 }
 
 /// LOW 4: `server_pair` validates trimmed input and forwards the trimmed `host_id`/`code`.
