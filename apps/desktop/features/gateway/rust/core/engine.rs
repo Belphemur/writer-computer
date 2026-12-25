@@ -34,6 +34,12 @@ pub const TURN_FLUSH_MS: u64 = 150;
 pub const RECONCILE_INTERVAL_MS: u64 = 30_000;
 /// The one line posted when a message could not be sent after retries.
 const SEND_FAILURE_LINE: &str = "That message could not be sent.";
+/// How long an Error notification waits for its TurnFinished before it is posted on its own (G4).
+const ERROR_FLUSH_MS: u64 = 150;
+/// Retry cap and base backoff for pending archive/delete notices (G13).
+const NOTICE_RETRY_MAX: u32 = 8;
+const NOTICE_BACKOFF_MS: u64 = 400;
+const NOTICE_BACKOFF_CAP_MS: u64 = 30_000;
 
 /// What `/archive` and `/open` write as the chat note's owner helper. The gateway acts as the
 /// host device id; a note owned by another device is not driven.
@@ -123,6 +129,8 @@ struct PendingNotice {
     kind: ChatNoticeKind,
     stage: NoticeStage,
     in_flight: bool,
+    attempts: u32,
+    next_at: u64,
 }
 
 /// What a delivery's result means for the engine state (the one action type for every send).
@@ -544,6 +552,11 @@ pub struct Engine {
     seen_event_order: VecDeque<(String, String)>,
     turn_text: HashMap<String, Vec<String>>,
     turn_error: HashMap<String, String>,
+    /// Unacknowledged Error notifications (text, deadline) posted if no TurnFinished follows (G4).
+    error_pending: HashMap<String, (String, u64)>,
+    /// Requests resolved before their card delivery was applied (G20): request id -> allowed.
+    resolved_approvals: HashMap<String, bool>,
+    resolved_questions: HashMap<String, bool>,
     pending_turns: HashMap<String, PendingTurn>,
     /// Open chats by id to their canonical project path (the agent's grant scope).
     opened: HashMap<String, String>,
@@ -575,9 +588,18 @@ impl Engine {
     ) -> Result<Self, String> {
         let gateway_dir = data_dir.join("gateway");
         store::ensure_gateway_dir(&gateway_dir)?;
-        let state = GatewayState::load(&gateway_dir)?;
+        let mut state = GatewayState::load(&gateway_dir)?;
         transport.set_allowlist(&config.allowlist);
-        Ok(Self {
+        let mut outbox = VecDeque::new();
+        let orphan_pairing_room = state.pairing_room.take();
+        if let Some(room) = &orphan_pairing_room {
+            // a restart mid-pairing leaves the bot in the old pairing room: leave it now (G21)
+            outbox.push_back(EngineAction::LeaveRoom {
+                room: room.clone(),
+                notice: None,
+            });
+        }
+        let mut engine = Self {
             config,
             gateway_dir,
             root,
@@ -606,16 +628,23 @@ impl Engine {
             seen_event_order: VecDeque::new(),
             turn_text: HashMap::new(),
             turn_error: HashMap::new(),
+            error_pending: HashMap::new(),
+            resolved_approvals: HashMap::new(),
+            resolved_questions: HashMap::new(),
             pending_turns: HashMap::new(),
             opened: HashMap::new(),
-            outbox: VecDeque::new(),
+            outbox,
             pending_control_joins: HashSet::new(),
             counters: GatewayCounters::default(),
             logged_counters: GatewayCounters::default(),
             last_error: None,
             last_reconcile: 0,
             synced: false,
-        })
+        };
+        if orphan_pairing_room.is_some() {
+            engine.save_state();
+        }
+        Ok(engine)
     }
 
     #[cfg(test)]
@@ -771,6 +800,7 @@ impl Engine {
                     self.fail(e);
                 }
                 self.pairing_live = None;
+                self.state.pairing_room = None;
                 if is_direct {
                     self.state.bind_control(&sender, &room_id);
                     self.save_state();
@@ -1057,7 +1087,17 @@ impl Engine {
                             body,
                             approvable,
                         } => {
-                            if let Some(card_event_id) = first_event {
+                            if let Some(allowed) = self.resolved_approvals.remove(&request_id) {
+                                // the request resolved before its card was sent (G20): close it
+                                if let Some(card_event_id) = first_event {
+                                    self.queue_edit_card(
+                                        &room,
+                                        &card_event_id,
+                                        &body,
+                                        if allowed { "Allowed" } else { "Denied" },
+                                    );
+                                }
+                            } else if let Some(card_event_id) = first_event {
                                 self.card_approvals.insert(
                                     (room.clone(), card_event_id.clone()),
                                     request_id.clone(),
@@ -1090,7 +1130,16 @@ impl Engine {
                             body,
                             questions,
                         } => {
-                            if let Some(card_event_id) = first_event {
+                            if let Some(answered) = self.resolved_questions.remove(&request_id) {
+                                if let Some(card_event_id) = first_event {
+                                    self.queue_edit_card(
+                                        &room,
+                                        &card_event_id,
+                                        &body,
+                                        if answered { "Answered" } else { "Skipped" },
+                                    );
+                                }
+                            } else if let Some(card_event_id) = first_event {
                                 self.pending_questions.insert(
                                     request_id.clone(),
                                     PendingQuestion {
@@ -1258,6 +1307,11 @@ impl Engine {
                             match created {
                                 Ok(meta) => {
                                     self.state.bind_chat(&chat_id, &room);
+                                    let user = self
+                                        .state
+                                        .control_user_of(&control_room)
+                                        .map(str::to_string);
+                                    self.state.set_chat_user(&chat_id, user);
                                     self.save_state();
                                     self.ensure_agent_open(&chat_id, &meta);
                                     self.queue_deliver(
@@ -1277,6 +1331,11 @@ impl Engine {
                             meta,
                         } => {
                             self.state.bind_chat(&chat_id, &room);
+                            let user = self
+                                .state
+                                .control_user_of(&control_room)
+                                .map(str::to_string);
+                            self.state.set_chat_user(&chat_id, user);
                             self.save_state();
                             self.ensure_agent_open(&chat_id, &meta);
                             self.queue_deliver(
@@ -1309,10 +1368,23 @@ impl Engine {
                     } => {
                         self.pending_control_joins.remove(&sender);
                         match result {
-                            Ok(_) => {
+                            Ok(messages) => {
                                 if is_direct {
+                                    // a new DM replaces the old control room: bind it, leave the
+                                    // old one, and feed the invite's first messages (G5, G19)
+                                    let previous = self
+                                        .state
+                                        .control_room_of(&sender)
+                                        .filter(|old| *old != room_id)
+                                        .map(str::to_string);
                                     self.state.bind_control(&sender, &room_id);
                                     self.save_state();
+                                    if let Some(old) = previous {
+                                        self.queue_leave(&old);
+                                    }
+                                    for msg in messages {
+                                        self.handle_message(msg, now);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1354,6 +1426,8 @@ impl Engine {
                             }
                             if wrong && self.pairing_live.is_some() {
                                 self.pairing_live = None;
+                                self.state.pairing_room = None;
+                                self.save_state();
                                 self.queue_leave(&room_id);
                                 let _ = self.sync_mode(now);
                             }
@@ -1367,6 +1441,8 @@ impl Engine {
                                 .is_some_and(|p| p.room_id == room)
                             {
                                 self.pairing_live = None;
+                                self.state.pairing_room = None;
+                                self.save_state();
                             }
                             self.queue_decline(&room_id);
                             let _ = is_direct;
@@ -1483,9 +1559,36 @@ impl Engine {
     }
 
     /// Replace the configuration (a host settings write) and recompute the connection mode.
+    /// Removing a user from the allowlist cancels their chats' turns, denies open cards and
+    /// detaches their rooms so no further output is delivered (issue #121 G9).
     pub fn set_config(&mut self, config: GatewayConfig, now: u64) {
         self.config = config;
         self.transport.set_allowlist(&self.config.allowlist);
+        let removed: Vec<String> = self
+            .state
+            .chats
+            .iter()
+            .filter_map(|(chat_id, binding)| {
+                let user = binding.user_id.as_deref()?;
+                (!self.config.allowed(user) && binding.active_room.is_some())
+                    .then(|| chat_id.clone())
+            })
+            .collect();
+        for chat_id in removed {
+            self.clear_chat_cards(&chat_id);
+            self.outbox.push_back(EngineAction::CancelAgent {
+                chat_id: chat_id.clone(),
+                error_room: None,
+            });
+            self.opened.remove(&chat_id);
+            self.pending_turns.remove(&chat_id);
+            self.pending_notices.remove(&chat_id);
+            self.error_pending.remove(&chat_id);
+            self.state.detach_chat_room(&chat_id);
+        }
+        if !self.state.chats.is_empty() {
+            self.save_state();
+        }
         self.sync_mode(now);
     }
 
@@ -1541,7 +1644,11 @@ impl Engine {
 
     /// Take the live pairing room (if any) so the caller can leave it outside the engine lock.
     pub fn begin_pairing_code(&mut self) -> Option<RoomId> {
-        self.pairing_live.take().map(|live| live.room_id)
+        let live = self.pairing_live.take().map(|live| live.room_id);
+        if self.state.pairing_room.take().is_some() {
+            self.save_state();
+        }
+        live
     }
 
     /// Issue the new pairing code and apply the connection mode.
@@ -1736,7 +1843,21 @@ impl Engine {
     /// flush, and the note reconcile (archive/delete).
     pub fn tick(&mut self, now: u64) {
         let _ = self.sync_mode(now);
-        self.retry_pending_notices();
+        self.retry_pending_notices(now);
+        // an Error that no TurnFinished followed is posted on its own (G4)
+        let errors: Vec<(String, String)> = self
+            .error_pending
+            .iter()
+            .filter(|(_, (_, at))| now >= *at)
+            .map(|(chat, (text, _))| (chat.clone(), text.clone()))
+            .collect();
+        for (chat_id, text) in errors {
+            self.error_pending.remove(&chat_id);
+            self.turn_error.remove(&chat_id);
+            if let Some(room) = self.state.active_room_of(&chat_id).map(str::to_string) {
+                self.deliver(&room, &text);
+            }
+        }
         // pairing room timeout or code expiry
         if let Some(live) = &self.pairing_live {
             let expired = now >= live.timeout_at
@@ -1744,6 +1865,8 @@ impl Engine {
             if expired {
                 let room = live.room_id.clone();
                 self.pairing_live = None;
+                self.state.pairing_room = None;
+                self.save_state();
                 self.queue_leave(&room);
             }
         }
@@ -1920,6 +2043,8 @@ impl Engine {
         if matches!(self.try_pair(m, &code, now), PairOutcome::Wrong) {
             // wrong or expired code: leave the room, allowlist unchanged, no reply
             if let Some(live) = self.pairing_live.take() {
+                self.state.pairing_room = None;
+                self.save_state();
                 self.queue_leave(&live.room_id);
                 let _ = self.sync_mode(now);
             }
@@ -1985,7 +2110,7 @@ impl Engine {
             // an allowlisted user's encrypted direct (DM) invite joins as their control room
             // when they have none yet and there is no join in flight; any other invite (including
             // an encrypted non-direct group room) is declined without joining
-            if self.state.control_room_of(&invite.sender).is_some()
+            if self.state.control_room_of(&invite.sender) == Some(invite.room_id.as_str())
                 || self.pending_control_joins.contains(&invite.sender)
                 || !invite.is_direct
             {
@@ -2045,6 +2170,8 @@ impl Engine {
             timeout_at,
             is_direct: invite.is_direct,
         });
+        self.state.pairing_room = Some(invite.room_id.clone());
+        self.save_state();
         self.outbox.push_back(EngineAction::JoinRoom {
             room: invite.room_id.clone(),
             hook: JoinHook::Pairing {
@@ -2064,6 +2191,24 @@ impl Engine {
             self.counters.refused_unencrypted += 1;
         }
         self.counters.ignored += 1;
+        let mut state_changed = false;
+        if m.left {
+            // the control user (or the bot being removed) unbinds the control room so a new DM
+            // invite is accepted again (issue #121 G5)
+            if self.state.control_room_of(&m.user_id) == Some(m.room_id.as_str()) {
+                self.state.unbind_control(&m.user_id);
+                state_changed = true;
+            }
+            if m.user_id == self.config.bot_user {
+                if let Some(user) = self.state.control_user_of(&m.room_id).map(str::to_string) {
+                    self.state.unbind_control(&user);
+                    state_changed = true;
+                }
+            }
+        }
+        if state_changed {
+            self.save_state();
+        }
         if self.state.chat_of_room(&m.room_id).is_some()
             || self.state.control_user_of(&m.room_id).is_some()
         {
@@ -2160,6 +2305,11 @@ impl Engine {
                 room_id,
                 &format!("Owned by {owner} — open it on that device."),
             );
+            return None;
+        }
+        if meta.archived_at.is_some() {
+            // an archived chat is not driven: run the archive notice (once) instead (G12b)
+            self.archive_chat(chat_id, room_id);
             return None;
         }
         let _ = now;
@@ -2433,6 +2583,8 @@ impl Engine {
                 kind,
                 stage: NoticeStage::Deliver,
                 in_flight: true,
+                attempts: 1,
+                next_at: 0,
             },
         );
         let text = kind.text();
@@ -2462,23 +2614,85 @@ impl Engine {
         self.request_chat_notice(chat_id, room_id, ChatNoticeKind::Deleted);
     }
 
-    fn retry_pending_notices(&mut self) {
+    /// Is a pending notice still wanted? Re-read the chat note so an unarchived chat cancels a
+    /// pending archive notice (and a re-created note cancels a delete) (G12b).
+    fn notice_still_wanted(&mut self, chat_id: &str, kind: ChatNoticeKind) -> bool {
+        let meta = chat_store::load(&self.root, chat_id)
+            .ok()
+            .and_then(|(_, text)| chat_store::meta_from_text(&text).ok().flatten());
+        match kind {
+            ChatNoticeKind::Archived => meta.is_some_and(|m| m.archived_at.is_some()),
+            ChatNoticeKind::Deleted => meta.is_none(),
+        }
+    }
+
+    /// Advance a notice that exhausted its retries without a leave succeeding (G13 cap).
+    fn finish_notice_given_up(&mut self, chat_id: &str, room_id: &str, kind: ChatNoticeKind) {
+        self.pending_notices.remove(chat_id);
+        match kind {
+            ChatNoticeKind::Archived => {
+                if self.state.active_room_of(chat_id) == Some(room_id) {
+                    self.state.archive_active_room(chat_id);
+                } else if let Some(binding) = self.state.chats.get_mut(chat_id) {
+                    if !binding.archived_rooms.iter().any(|r| r == room_id) {
+                        binding.archived_rooms.push(room_id.to_string());
+                    }
+                }
+                self.counters.archived += 1;
+            }
+            ChatNoticeKind::Deleted => {
+                if self.state.active_room_of(chat_id) == Some(room_id) {
+                    self.state.remove_chat(chat_id);
+                }
+                self.counters.deleted += 1;
+            }
+        }
+        self.save_state();
+    }
+
+    fn retry_pending_notices(&mut self, now: u64) {
         if !self.transport.status().logged_in {
             return;
         }
         let retries: Vec<(String, String, ChatNoticeKind, NoticeStage)> = self
             .pending_notices
             .values()
-            .filter(|p| !p.in_flight)
+            .filter(|p| !p.in_flight && now >= p.next_at)
             .map(|p| (p.chat_id.clone(), p.room_id.clone(), p.kind, p.stage))
             .collect();
         for (chat_id, room_id, kind, stage) in retries {
+            if !self.notice_still_wanted(&chat_id, kind) {
+                self.pending_notices.remove(&chat_id);
+                // the note was unarchived (or re-created): do not post the stale notice; leave
+                // an orphaned old room silently when a newer room is active (G12b)
+                if self.state.active_room_of(&chat_id) != Some(room_id.as_str()) {
+                    self.queue_leave(&room_id);
+                }
+                continue;
+            }
+            let exhausted = {
+                let Some(p) = self.pending_notices.get(&chat_id) else {
+                    continue;
+                };
+                p.attempts >= NOTICE_RETRY_MAX
+            };
+            if exhausted {
+                self.finish_notice_given_up(&chat_id, &room_id, kind);
+                continue;
+            }
             let Some(p) = self.pending_notices.get_mut(&chat_id) else {
                 continue;
             };
             if p.in_flight {
                 continue;
             }
+            p.attempts += 1;
+            let shift = p.attempts.saturating_sub(1).min(6);
+            p.next_at = now.saturating_add(
+                NOTICE_BACKOFF_MS
+                    .saturating_mul(1u64 << shift)
+                    .min(NOTICE_BACKOFF_CAP_MS),
+            );
             p.in_flight = true;
             match stage {
                 NoticeStage::Deliver => {
@@ -2988,6 +3202,7 @@ impl Engine {
                 errors,
                 result,
             } => {
+                self.error_pending.remove(chat_id);
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
                     self.turn_text.remove(chat_id);
                     self.turn_error.remove(chat_id);
@@ -3067,6 +3282,28 @@ impl Engine {
                     } else {
                         self.flush_turn(chat_id);
                     }
+                } else if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
+                    // the Changes block landed after the turn's flush: post it on its own (G11)
+                    self.pending_turns.insert(
+                        chat_id.to_string(),
+                        PendingTurn {
+                            chat_id: chat_id.to_string(),
+                            room_id: room,
+                            text: String::new(),
+                            changes: Some(changes),
+                            excerpt: None,
+                            excerpt_pending: needs_excerpt,
+                            flush_at: now,
+                        },
+                    );
+                    if needs_excerpt {
+                        self.outbox.push_back(EngineAction::FetchExcerpt {
+                            chat_id: chat_id.to_string(),
+                            turn_id,
+                        });
+                    } else {
+                        self.flush_turn(chat_id);
+                    }
                 }
             }
             AgentNotification::PermissionRequest {
@@ -3076,7 +3313,9 @@ impl Engine {
                 description,
                 shell,
             } => {
-                if self.pending_approvals.contains_key(&request_id) {
+                if self.pending_approvals.contains_key(&request_id)
+                    || self.resolved_approvals.remove(&request_id).is_some()
+                {
                     return;
                 }
                 // The shell gate normally denies these before any request is raised; if one
@@ -3128,13 +3367,17 @@ impl Engine {
                         &p.body,
                         if allowed { "Allowed" } else { "Denied" },
                     );
+                } else if self.resolved_approvals.len() < 1024 {
+                    self.resolved_approvals.insert(request_id, allowed);
                 }
             }
             AgentNotification::QuestionRequest {
                 request_id,
                 questions,
             } => {
-                if self.pending_questions.contains_key(&request_id) {
+                if self.pending_questions.contains_key(&request_id)
+                    || self.resolved_questions.remove(&request_id).is_some()
+                {
                     return;
                 }
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
@@ -3164,6 +3407,8 @@ impl Engine {
                         &p.body,
                         if answered { "Answered" } else { "Skipped" },
                     );
+                } else if self.resolved_questions.len() < 1024 {
+                    self.resolved_questions.insert(request_id, answered);
                 }
             }
             AgentNotification::SecretRequest { request_id, names } => {
@@ -3190,8 +3435,13 @@ impl Engine {
                 self.pending_secrets.remove(&request_id);
             }
             AgentNotification::Error { message } => {
-                if !message.trim().is_empty() {
-                    self.turn_error.insert(chat_id.to_string(), message);
+                let text = message.trim();
+                if !text.is_empty() {
+                    self.turn_error
+                        .insert(chat_id.to_string(), text.to_string());
+                    self.error_pending
+                        .entry(chat_id.to_string())
+                        .or_insert_with(|| (text.to_string(), now.saturating_add(ERROR_FLUSH_MS)));
                 }
             }
         }

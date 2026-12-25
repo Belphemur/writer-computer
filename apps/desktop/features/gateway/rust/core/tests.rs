@@ -13,6 +13,45 @@ const ALICE: &str = "@alice:m.example";
 const BOB: &str = "@bob:m.example";
 const T: u64 = 1_000;
 
+fn rf_finished(is_error: bool) -> AgentNotification {
+    AgentNotification::TurnFinished {
+        is_error,
+        errors: vec![],
+        result: None,
+    }
+}
+
+fn rf_text(t: &str) -> AgentNotification {
+    AgentNotification::Text { text: t.into() }
+}
+
+fn rf_perm(id: &str, tool: &str, input: serde_json::Value, shell: bool) -> AgentNotification {
+    AgentNotification::PermissionRequest {
+        request_id: id.into(),
+        tool: tool.into(),
+        input,
+        description: None,
+        shell,
+    }
+}
+
+fn rf_action(h: &Harness, chat: &str, action: chat_store::ChatAction) {
+    let meta = chat_store::meta_from_text(&chat_store::load(&h.root, chat).unwrap().1)
+        .unwrap()
+        .unwrap();
+    chat_store::action_with(
+        &h.root,
+        chat,
+        action,
+        None,
+        true,
+        &ExpectedWriter::from_meta(&meta),
+        Some("host-device-1"),
+        &chat_store::Quiet,
+    )
+    .unwrap();
+}
+
 fn sent_in(h: &Harness, room: &str) -> Vec<String> {
     h.transport
         .sent()
@@ -494,7 +533,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
     // a burst of invites beyond the per-sender cap: only the first joins
     h.push(Harness::invite("!ctrl", ALICE, true), T + 1);
     assert_eq!(h.transport.joined(), vec!["!ctrl"]);
-    h.push(Harness::invite("!second", ALICE, true), T + 2);
+    h.push(Harness::invite("!second", BOB, true), T + 2);
     assert_eq!(h.transport.joined(), vec!["!ctrl"]);
     // Paired once, allowlist updated, pairing file consumed, mode becomes Full
     assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired.".to_string()]);
@@ -1420,9 +1459,10 @@ fn open_while_an_archive_notice_is_pending_binds_a_new_room_and_keeps_it() {
         .to_string();
     assert_ne!(new_room, old_room);
     assert_eq!(link, format!("https://matrix.to/#/{new_room}"));
-    // the pending notice finishes on the old room; the new binding survives
+    // the chat was unarchived for the reopen: the stale archive notice is never posted, the
+    // orphaned old room is left silently and the new binding survives (G12b)
     h.tick(T + 3 + super::engine::RECONCILE_INTERVAL_MS);
-    assert!(sent_in(&h, &old_room).contains(&"Archived.".to_string()));
+    assert!(!sent_in(&h, &old_room).contains(&"Archived.".to_string()));
     assert!(h.transport.left().contains(&old_room));
     assert_eq!(
         h.engine.state().active_room_of(&chat_id),
@@ -2784,4 +2824,260 @@ fn a_replayed_event_id_is_ignored() {
         T + 2,
     );
     assert_eq!(h.agent.sends().len(), 1, "{:?}", h.agent.sends());
+}
+
+#[test]
+fn an_error_without_a_turn_finished_is_posted() {
+    let mut h = pair_and_ready();
+    let (_chat, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "hello"), T + 1);
+    h.notify(
+        &_chat,
+        AgentNotification::Error {
+            message: "Claude Code was not found.".into(),
+        },
+        T + 2,
+    );
+    h.tick(T + 60_000);
+    assert!(
+        sent_in(&h, &room).iter().any(|b| b.contains("not found")),
+        "no reply: {:?}",
+        sent_in(&h, &room)
+    );
+}
+
+#[test]
+fn leaving_the_control_dm_allows_a_new_dm_invite() {
+    let mut h = pair_and_ready();
+    h.push(
+        TransportEvent::Membership(crate::features::gateway::core::transport::MembershipEvent {
+            room_id: "!ctrl".into(),
+            user_id: ALICE.into(),
+            left: true,
+            sender: ALICE.into(),
+            sender_device: None,
+            device_verified: false,
+            encrypted: true,
+        }),
+        T + 1,
+    );
+    assert!(h.engine.state().control_room_of(ALICE).is_none());
+    h.push(Harness::invite("!dm2", ALICE, true), T + 2);
+    assert!(h.transport.joined().contains(&"!dm2".to_string()));
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!dm2"));
+}
+
+#[test]
+fn a_replacement_dm_invite_replaces_the_old_control_room() {
+    let mut h = pair_and_ready();
+    h.push(Harness::invite("!dm-new", ALICE, true), T + 1);
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!dm-new"));
+    assert!(h.transport.left().contains(&"!ctrl".to_string()));
+}
+
+#[test]
+fn the_first_message_after_the_initial_invite_is_answered() {
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    h.login();
+    h.transport.set_join_messages(
+        "!dm",
+        vec![MessageEvent {
+            room_id: "!dm".into(),
+            event_id: "$1".into(),
+            sender: ALICE.into(),
+            sender_device: Some("USERDEV".into()),
+            device_verified: true,
+            encrypted: true,
+            body: "/help".into(),
+        }],
+    );
+    h.push(Harness::invite("!dm", ALICE, true), T);
+    assert!(
+        !sent_in(&h, "!dm").is_empty(),
+        "the /help sent with the invite was dropped"
+    );
+}
+
+#[test]
+fn a_removed_user_gets_no_cards_or_output() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "one"), T + 1);
+    let mut c = h.engine.config().clone();
+    c.allowlist = vec![BOB.into()];
+    h.engine.set_config(c, T + 2);
+    h.notify(
+        &chat,
+        rf_perm(
+            "r",
+            "Edit",
+            serde_json::json!({"file_path": "private.md"}),
+            false,
+        ),
+        T + 3,
+    );
+    h.notify(&chat, rf_text("PRIVATE"), T + 4);
+    h.notify(&chat, rf_finished(false), T + 5);
+    h.tick(T + 1_000);
+    assert!(
+        sent_in(&h, &room).is_empty(),
+        "removed user still got output: {:?}",
+        sent_in(&h, &room)
+    );
+}
+
+#[test]
+fn a_request_resolved_before_its_card_is_sent_leaves_no_live_card() {
+    let mut h = pair_and_ready();
+    let (chat, _room) = new_chat(&mut h, T, "");
+    h.engine.on_agent_notification(
+        &chat,
+        rf_perm("r", "Edit", serde_json::json!({"file_path": "a.md"}), false),
+        T + 1,
+    );
+    h.engine.on_agent_notification(
+        &chat,
+        AgentNotification::PermissionResolved {
+            request_id: "r".into(),
+            allowed: false,
+        },
+        T + 1,
+    );
+    h.pump(T + 1);
+    assert!(!h.engine.has_live_state());
+}
+
+#[test]
+fn a_dead_question_card_never_swallows_the_next_message() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.engine.on_agent_notification(
+        &chat,
+        AgentNotification::QuestionRequest {
+            request_id: "q".into(),
+            questions: vec![sample_question()],
+        },
+        T + 1,
+    );
+    h.engine.on_agent_notification(
+        &chat,
+        AgentNotification::QuestionResolved {
+            request_id: "q".into(),
+            answered: false,
+        },
+        T + 1,
+    );
+    h.pump(T + 1);
+    h.push(
+        Harness::bound_message(&room, ALICE, "next instruction"),
+        T + 2,
+    );
+    assert_eq!(h.agent.sends().len(), 1);
+}
+
+#[test]
+fn a_late_changes_block_is_posted_even_after_the_turn_flushed() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.notify(&chat, rf_text("done"), T + 1);
+    h.notify(&chat, rf_finished(false), T + 2);
+    h.tick(T + 2 + 200);
+    h.notify(
+        &chat,
+        AgentNotification::TurnChanges {
+            turn_id: "t".into(),
+            files: vec![ChangeEntry {
+                path: "a.md".into(),
+                added: 70,
+                removed: 0,
+            }],
+        },
+        T + 2 + 200,
+    );
+    h.tick(T + 5_000);
+    assert!(
+        sent_in(&h, &room)
+            .iter()
+            .any(|b| b.contains("Changed 1 notes")),
+        "{:?}",
+        sent_in(&h, &room)
+    );
+}
+
+#[test]
+fn a_failing_notice_retries_with_backoff_and_a_cap() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.transport.fail_next_sends(usize::MAX / 2);
+    let before = h.transport.send_attempts();
+    h.push(Harness::bound_message(&room, ALICE, "/archive"), T + 1);
+    for i in 0..200 {
+        h.tick(T + 2 + i * 1_200);
+        if h.engine.state().active_room_of(&chat).is_none() {
+            break;
+        }
+    }
+    let n = h.transport.send_attempts() - before;
+    assert!(n <= 40, "attempts over 60 s: {n}");
+    // the cap finalizes the archive rather than retrying forever
+    assert!(h.engine.state().active_room_of(&chat).is_none());
+}
+
+#[test]
+fn an_archived_chat_is_not_driven() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    rf_action(&h, &chat, chat_store::ChatAction::Archive);
+    h.push(Harness::bound_message(&room, ALICE, "still here"), T + 1);
+    assert!(h.agent.sends().is_empty());
+}
+
+#[test]
+fn a_persisted_pairing_room_is_left_on_the_next_start() {
+    use super::config::GatewayConfig;
+    use super::engine::Engine;
+    use super::test_support::{FakeAgent, FakeTransport};
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(data.path().join("gateway")).unwrap();
+    std::fs::write(
+        data.path().join("gateway/state.json"),
+        serde_json::json!({
+            "chats": {},
+            "users": {},
+            "rooms": {},
+            "pairing_room": "!orphan"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let transport = std::sync::Arc::new(FakeTransport::new());
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root,
+        "serve".into(),
+        "dev-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        std::sync::Arc::new(FakeAgent::new()),
+        None,
+        std::sync::Arc::new(|_| {}),
+        std::sync::Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    engine.pump_local(1);
+    assert!(transport.left().contains(&"!orphan".to_string()));
+    assert!(engine.state().pairing_room.is_none());
 }

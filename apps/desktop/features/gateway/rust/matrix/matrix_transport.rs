@@ -413,8 +413,14 @@ async fn ensure_cross_signing(client: &Client, password: Option<&str>) {
     use matrix_sdk::ruma::api::client::uiaa::{AuthData, Password, UserIdentifier};
     let auth = password
         .zip(client.user_id().map(|u| u.to_owned()))
-        .map(|(pw, user)| AuthData::Password(Password::new(UserIdentifier::from(user), pw.to_string())));
-    match client.encryption().bootstrap_cross_signing_if_needed(auth).await {
+        .map(|(pw, user)| {
+            AuthData::Password(Password::new(UserIdentifier::from(user), pw.to_string()))
+        });
+    match client
+        .encryption()
+        .bootstrap_cross_signing_if_needed(auth)
+        .await
+    {
         Ok(()) => {}
         Err(e) => {
             let class = map_sdk(&e).kind.class();

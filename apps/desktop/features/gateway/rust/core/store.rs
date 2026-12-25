@@ -204,6 +204,10 @@ pub struct ChatBinding {
     pub active_room: Option<String>,
     #[serde(default)]
     pub archived_rooms: Vec<String>,
+    /// The allowlisted Matrix user this chat was opened for (issue #121 G9: output stops when
+    /// that user leaves the allowlist).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
 }
 
 /// `chat_id -> binds`, `user_id -> control room`, and the reverse `room_id -> chat_id` for chat
@@ -216,6 +220,10 @@ pub struct GatewayState {
     pub users: BTreeMap<String, String>,
     #[serde(default)]
     pub rooms: BTreeMap<String, String>,
+    /// A pairing room joined by the bot before a restart (issue #121 G21): left on the next
+    /// start so the bot never stays in an orphaned pairing room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_room: Option<String>,
 }
 
 impl GatewayState {
@@ -268,6 +276,25 @@ impl GatewayState {
 
     pub fn bind_control(&mut self, user_id: &str, room_id: &str) {
         self.users.insert(user_id.to_string(), room_id.to_string());
+    }
+
+    pub fn unbind_control(&mut self, user_id: &str) -> Option<String> {
+        self.users.remove(user_id)
+    }
+
+    pub fn set_chat_user(&mut self, chat_id: &str, user_id: Option<String>) {
+        if let Some(binding) = self.chats.get_mut(chat_id) {
+            binding.user_id = user_id;
+        }
+    }
+
+    /// Detach the chat's active room without archiving it (allowlist removal, G9): notifications
+    /// find no room and stop delivering there.
+    pub fn detach_chat_room(&mut self, chat_id: &str) -> Option<String> {
+        let binding = self.chats.get_mut(chat_id)?;
+        let room = binding.active_room.take()?;
+        self.rooms.remove(&room);
+        Some(room)
     }
 
     /// Move the chat's active room to `archived_rooms` and drop the reverse binding.
