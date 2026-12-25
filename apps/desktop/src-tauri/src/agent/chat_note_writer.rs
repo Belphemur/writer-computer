@@ -485,11 +485,7 @@ fn worker(shared: Arc<Shared>) {
                         g = g2;
                     }
                     None => {
-                        let (g2, _) = shared
-                            .cv
-                            .wait_timeout(g, Duration::from_millis(50))
-                            .unwrap_or_else(|e| e.into_inner());
-                        g = g2;
+                        g = shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
                 }
             }

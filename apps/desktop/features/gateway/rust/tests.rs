@@ -570,6 +570,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
 
 #[test]
 fn card_helpers_and_unknown_commands_are_scoped() {
+    use super::core::test_support::pair_alice;
     assert!(matches!(
         super::core::render::approval_card(
             "Edit",
@@ -579,6 +580,26 @@ fn card_helpers_and_unknown_commands_are_scoped() {
         ),
         ApprovalOutcome::Card(_)
     ));
+    // unknown commands get the room's help, never an echo, and are scoped to their room kind
+    let mut h = Harness::configured();
+    let _ = pair_alice(&mut h, 1_000);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/bogus-secret-command"),
+        1_001,
+    );
+    let control_help = sent_in(&h, "!ctrl").last().unwrap().clone();
+    assert!(control_help.contains("/new"), "{control_help}");
+    assert!(!control_help.contains("bogus-secret-command"));
+    let (chat_id, room) = new_chat(&mut h, 1_002);
+    h.push(
+        Harness::bound_message(&room, ALICE, "/bogus-secret-command"),
+        1_003,
+    );
+    let chat_help = sent_in(&h, &room).last().unwrap().clone();
+    assert!(chat_help.contains("/archive"), "{chat_help}");
+    assert!(!chat_help.contains("/new"), "{chat_help}");
+    assert!(!chat_help.contains("bogus-secret-command"));
+    let _ = chat_id;
 }
 
 #[test]
@@ -670,6 +691,10 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         assert_eq!(inner.init_error, None, "engine init failed");
         assert!(inner.engine.is_some(), "engine missing");
         assert_eq!(inner.root.as_deref(), Some(root.as_path()));
+        assert!(
+            !inner.host_agent.as_ref().expect("host agent").has_writer(),
+            "an unconfigured gateway starts no chat-note writer thread"
+        );
     } else {
         panic!("no runtime");
     }
@@ -891,12 +916,15 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
         spawner: Spawner::detached(),
         queue,
         reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(super::now_ms),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
         inner: Mutex::new(RuntimeInner {
             label: crate::serve::SERVE_LABEL.to_string(),
             root: Some(root.clone()),
             engine: Some(Arc::clone(&engine)),
             host_agent: None,
             worker_running: false,
+            worker_generation: 0,
             stopped: false,
             init_error: None,
         }),
@@ -1040,12 +1068,15 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         spawner: Spawner::detached(),
         queue,
         reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(super::now_ms),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
         inner: Mutex::new(RuntimeInner {
             label: crate::serve::SERVE_LABEL.to_string(),
             root: Some(root.clone()),
             engine: Some(Arc::clone(&engine)),
             host_agent: None,
             worker_running: false,
+            worker_generation: 0,
             stopped: false,
             init_error: None,
         }),
@@ -1212,7 +1243,10 @@ fn a_failed_gateway_refuses_config_set_and_still_answers_status() {
         &ControlArgs::Json(serde_json::json!({})),
     );
     // config.get is refused too while failed; the host setting itself is unchanged
-    assert!(view.is_some());
+    let err = view
+        .expect("the failed feature still answers the control call")
+        .unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::FeatureOff);
     let stored = host.global_setting("gateway.homeserver");
     assert_eq!(
         stored,
@@ -1666,23 +1700,31 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         (chat, room)
     };
     let engine = Arc::new(Mutex::new(engine));
+    let clock_val = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
     let rt = Arc::new(GatewayRuntime {
         host: host.clone_host(),
         spawner: Spawner::detached(),
         queue: Arc::clone(&queue),
         reconcile_pending: AtomicBool::new(false),
+        clock: {
+            let c = Arc::clone(&clock_val);
+            Arc::new(move || c.load(std::sync::atomic::Ordering::SeqCst))
+        },
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
         inner: Mutex::new(RuntimeInner {
             label: crate::serve::SERVE_LABEL.to_string(),
             root: Some(root.clone()),
             engine: Some(Arc::clone(&engine)),
             host_agent: None,
             worker_running: false,
+            worker_generation: 0,
             stopped: true,
             init_error: None,
         }),
     });
 
     // send_message parked: status/config.set and verification/login still answer
+    clock_val.store(1_000, std::sync::atomic::Ordering::SeqCst);
     let gate = transport.block_op(BlockedOp::SendMessage);
     queue.lock().push_back((
         chat_id.clone(),
@@ -1701,6 +1743,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     worker.join().unwrap();
 
     // create_encrypted_room parked
+    clock_val.store(2_000, std::sync::atomic::Ordering::SeqCst);
     let gate = transport.block_op(BlockedOp::CreateRoom);
     transport.queue_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"));
     let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
@@ -1711,6 +1754,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     worker.join().unwrap();
 
     // join_room parked
+    clock_val.store(2_500, std::sync::atomic::Ordering::SeqCst);
     let gate = transport.block_op(BlockedOp::JoinRoom);
     let issued = engine.lock().issue_pairing_code(2_500).unwrap();
     assert!(!issued.code.is_empty());
@@ -1733,8 +1777,10 @@ fn every_transport_op_runs_outside_the_engine_lock() {
             shell: false,
         },
     ));
+    clock_val.store(3_000, std::sync::atomic::Ordering::SeqCst);
     rt.sync_pass(&engine, 3_000);
     let timeout = engine.lock().config().approval_timeout_ms();
+    clock_val.store(3_000 + timeout + 1, std::sync::atomic::Ordering::SeqCst);
     let gate = transport.block_op(BlockedOp::EditMessage);
     let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
     let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 3_000 + timeout + 1));
@@ -1744,6 +1790,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     worker.join().unwrap();
 
     // leave_room parked: archiving posts "Archived." then parks on the leave
+    clock_val.store(400_000, std::sync::atomic::Ordering::SeqCst);
     let gate = transport.block_op(BlockedOp::LeaveRoom);
     transport.queue_event(FakeHarness::bound_message(&room, ALICE, "/archive"));
     let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
@@ -1778,4 +1825,440 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         crate::close::Limit::until(until),
     );
     crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn a_corrupt_gateway_state_surfaces_the_init_error_and_clears_on_rebuild() {
+    use crate::control::protocol::{ControlArgs, LoginArgs, SecretWire};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(data.path().join("gateway")).unwrap();
+    std::fs::write(data.path().join("gateway").join("state.json"), "{bad").unwrap();
+    let mut settings = crate::config::Settings::new_with_schema(
+        data.path().to_path_buf(),
+        crate::features::HostKind::Host,
+    )
+    .unwrap();
+    settings
+        .set_global(
+            "workspace.device-name",
+            crate::config::ConfigValue::String("writer-server".into()),
+        )
+        .unwrap();
+    let host =
+        crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let features = Arc::new(crate::features::Features::new(
+        crate::features::Boot::none(),
+        crate::features::registry().to_vec(),
+        crate::features::HostKind::Host,
+    ));
+    host.set_features(Arc::clone(&features));
+    host.with_settings(|s| {
+        crate::features::apply_settings_host(s);
+        crate::features::install_roots(&host, &features, s);
+    })
+    .unwrap();
+    crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
+    let set = crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &ControlArgs::Json(serde_json::json!({
+            "enabled": true,
+            "homeserver": "https://m.example",
+            "botUser": "@bot:m.example"
+        })),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(set["enabled"], true);
+    let status = crate::features::control_call(
+        &host,
+        "gateway.status",
+        &ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(status["state"], "failed");
+    let last = status["lastError"].as_str().unwrap_or_default();
+    assert!(last.contains("corrupt"), "{status}");
+    let err = crate::features::control_call(
+        &host,
+        "gateway.login",
+        &ControlArgs::Login(LoginArgs {
+            homeserver: "https://m.example".into(),
+            user: "@bot:m.example".into(),
+            password: Some(SecretWire::new("pw")),
+            access_token: None,
+        }),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.code,
+            crate::ipc::protocol::ErrorCode::Internal
+                | crate::ipc::protocol::ErrorCode::Unavailable
+        ),
+        "{err:?}"
+    );
+    assert!(err.message.contains("could not start"), "{}", err.message);
+    assert!(!err.message.contains("turned off"), "{}", err.message);
+
+    // repairing the state and writing config rebuilds the engine and clears the init error
+    std::fs::remove_file(data.path().join("gateway").join("state.json")).unwrap();
+    crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &ControlArgs::Json(serde_json::json!({"enabled": true})),
+    )
+    .unwrap()
+    .unwrap();
+    let status = crate::features::control_call(
+        &host,
+        "gateway.status",
+        &ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(status["state"], "off");
+    assert!(status.get("lastError").is_none(), "{status}");
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn a_permission_card_uses_the_post_sync_clock() {
+    use super::core::agent::AgentNotification;
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport, Harness as FakeHarness};
+    use super::core::transport::LoginRequest;
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::agent::events::PermissionDecision;
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = Arc::clone(&queue);
+    let notify = Arc::new(move |chat: String, n: AgentNotification| {
+        q2.lock().push_back((chat, n));
+    });
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            approval_timeout_secs: 10,
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent.clone(),
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    // pair Alice and create a chat
+    let issued = engine.issue_pairing_code(2).unwrap();
+    transport.set_join_messages(
+        "!ctrl",
+        vec![MessageEvent {
+            room_id: "!ctrl".into(),
+            event_id: "$pair".into(),
+            sender: ALICE.into(),
+            sender_device: None,
+            device_verified: false,
+            encrypted: true,
+            body: format!("/pair {}", issued.code),
+        }],
+    );
+    engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    engine.pump_local(3);
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    engine.pump_local(4);
+    let chat_id = engine
+        .state()
+        .chats
+        .keys()
+        .next()
+        .cloned()
+        .expect("chat created");
+    let engine = Arc::new(Mutex::new(engine));
+    let clock_val = Arc::new(AtomicU64::new(1_000));
+    let clock_for_rt = Arc::clone(&clock_val);
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue: Arc::clone(&queue),
+        reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(move || clock_for_rt.load(Ordering::SeqCst)),
+        worker_starts: AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: true,
+            init_error: None,
+        }),
+    });
+    // sync_once advances the fake clock 20 s past the 10 s approval timeout
+    transport.set_sync_hook({
+        let clock = Arc::clone(&clock_val);
+        Arc::new(move || clock.store(30_000, Ordering::SeqCst))
+    });
+    queue.lock().push_back((
+        chat_id.clone(),
+        AgentNotification::PermissionRequest {
+            request_id: "p-fresh".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "a.md"}),
+            description: None,
+            shell: false,
+        },
+    ));
+    rt.sync_pass(&engine, 1_000);
+    // expires_at is 30_000 + 10_000, never the pre-sync 1_000 + 10_000
+    {
+        let mut e = engine.lock();
+        e.tick(30_001);
+        e.pump_local(30_001);
+    }
+    assert!(
+        agent.permissions().is_empty(),
+        "the card must not be expired by the stale pre-sync time"
+    );
+    {
+        let mut e = engine.lock();
+        e.tick(40_000);
+        e.pump_local(40_000);
+    }
+    assert!(agent
+        .permissions()
+        .iter()
+        .any(|(c, r, d)| c == &chat_id && r == "p-fresh" && *d == PermissionDecision::Deny));
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn a_leaving_worker_never_clears_a_replacement_worker() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport};
+    use super::core::transport::LoginRequest;
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, super::core::agent::AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = Arc::clone(&queue);
+    let notify = Arc::new(
+        move |chat: String, n: super::core::agent::AgentNotification| {
+            q2.lock().push_back((chat, n));
+        },
+    );
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            allowlist: vec![ALICE.into()],
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(|| 1_000),
+        worker_starts: AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: true,
+            worker_generation: 1,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    // the old worker set worker_running=false as it left; a control call spawns replacement #2
+    rt.inner.lock().worker_running = false;
+    rt.ensure_worker();
+    assert_eq!(rt.worker_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(rt.inner.lock().worker_generation, 2);
+    assert!(rt.inner.lock().worker_running);
+    // the old worker's trailing clear must not clobber generation 2's flag
+    rt.finish_worker(1);
+    assert!(
+        rt.inner.lock().worker_running,
+        "old worker tail cleared the replacement's flag"
+    );
+    rt.ensure_worker();
+    assert_eq!(
+        rt.worker_starts.load(Ordering::SeqCst),
+        1,
+        "no second worker starts while the replacement is running"
+    );
+    rt.shutdown();
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn gateway_counters_log_counts_only_without_text_or_ids() {
+    use super::core::test_support::pair_alice;
+    use super::core::transport::{MessageEvent, TransportEvent};
+
+    let lines = crate::features::containment_tests::captured_log(|| {
+        let mut h = Harness::configured();
+        let _ = pair_alice(&mut h, 1_000);
+        let (_chat_id, room) = new_chat(&mut h, 1_001);
+        // an ignored message from an unknown room with a sentinel body/id/sender
+        h.push(
+            TransportEvent::Message(MessageEvent {
+                room_id: "!unknown-room-xyz".into(),
+                event_id: "$sentinel-event-id".into(),
+                sender: BOB.into(),
+                sender_device: Some("BOBDEV".into()),
+                device_verified: true,
+                encrypted: true,
+                body: "SENTINEL-TEXT-XYZ".into(),
+            }),
+            1_002,
+        );
+        // a pairing refusal
+        let issued = h.engine.issue_pairing_code(1_003).unwrap();
+        let wrong = if issued.code == "ABCDEFGH" {
+            "23ABCDEF".to_string()
+        } else {
+            "ABCDEFGH".to_string()
+        };
+        h.transport.set_join_messages(
+            "!wrong-room-xyz",
+            vec![MessageEvent {
+                room_id: "!wrong-room-xyz".into(),
+                event_id: "$pair".into(),
+                sender: BOB.into(),
+                sender_device: None,
+                device_verified: false,
+                encrypted: true,
+                body: format!("/pair {wrong}"),
+            }],
+        );
+        h.push(Harness::invite("!wrong-room-xyz", BOB, true), 1_004);
+        // an archive
+        h.push(Harness::bound_message(&room, ALICE, "/archive"), 1_005);
+    });
+    let count_lines: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("gateway: counts"))
+        .collect();
+    assert!(!count_lines.is_empty(), "{lines:?}");
+    let joined = count_lines
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("ignored="), "{joined}");
+    assert!(joined.contains("pairing_refused="), "{joined}");
+    assert!(joined.contains("archived="), "{joined}");
+    for forbidden in [
+        "SENTINEL-TEXT-XYZ",
+        "sentinel-event-id",
+        "unknown-room-xyz",
+        "wrong-room-xyz",
+        "@bob",
+        "@alice",
+        "!ctrl",
+    ] {
+        assert!(!joined.contains(forbidden), "{forbidden}: {joined}");
+    }
 }

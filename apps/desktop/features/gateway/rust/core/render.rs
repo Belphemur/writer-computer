@@ -18,6 +18,7 @@ pub const CHANGES_EXCERPT_LINES_MAX: usize = 24;
 
 pub const TOO_LONG_SHELL: &str = "Too long to approve from chat — run it on the desktop";
 pub const TRUNCATED_CARD: &str = "truncated — deny or use the desktop";
+pub const TRUNCATED_QUESTION: &str = "\n… (truncated)";
 pub const REVIEW_DESKTOP: &str = "Review the diff on the desktop.";
 pub const APPROVAL_ALLOW: &str = "✅";
 pub const APPROVAL_DENY: &str = "❌";
@@ -86,17 +87,26 @@ pub enum ApprovalOutcome {
     TooLongShell,
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+/// Cut `s` to at most `max_bytes` UTF-8 bytes, appending `…` when anything was dropped.
+fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
         return s.to_string();
     }
-    let head: String = s.chars().take(max).collect();
-    format!("{head}…")
+    let ellipsis = '…';
+    let budget = max_bytes.saturating_sub(ellipsis.len_utf8());
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    format!("{}{ellipsis}", &s[..end])
 }
 
 /// The approval card for a permission request. Shell tools are never truncated (over the cap is
 /// auto-denied); other tools over the cap show a bounded head marked truncated and take no
-/// approve reaction.
+/// approve reaction. Every card fits one Matrix message (`MAX_MESSAGE_BYTES` bytes).
 pub fn approval_card(
     tool: &str,
     description: Option<&str>,
@@ -112,34 +122,56 @@ pub fn approval_card(
         serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
     };
     let over = args_text.chars().count() > APPROVAL_CARD_MAX_CHARS;
-    if shell && over {
-        return ApprovalOutcome::TooLongShell;
-    }
-    let mut body = String::new();
-    body.push_str(&format!("Permission: {tool}\n"));
-    if let Some(d) = description.filter(|d| !d.trim().is_empty()) {
-        body.push_str(&format!("{}\n", d.trim()));
-    }
-    if over {
-        let head = truncate_chars(&args_text, APPROVAL_CARD_MAX_CHARS);
-        body.push_str(&head);
-        body.push_str(&format!(
-            "\n\n{TRUNCATED_CARD}\nReact {APPROVAL_DENY} to deny."
-        ));
+    let header = format!("Permission: {tool}\n");
+    let desc = description.map(str::trim).filter(|d| !d.trim().is_empty());
+    let desc_block = desc.map(|d| format!("{d}\n")).unwrap_or_default();
+    let normal_footer =
+        format!("\n\nReact {APPROVAL_ALLOW} to allow once, {APPROVAL_DENY} to deny.");
+    let normal_len = header.len() + desc_block.len() + args_text.len() + normal_footer.len();
+    if shell {
+        // shell commands are never truncated: over the character or byte cap is auto-denied
+        if over || normal_len > MAX_MESSAGE_BYTES {
+            return ApprovalOutcome::TooLongShell;
+        }
+        let mut body = header;
+        body.push_str(&desc_block);
+        body.push_str(&args_text);
+        body.push_str(&normal_footer);
         return ApprovalOutcome::Card(ApprovalCard {
             body,
-            approvable: false,
-            truncated: true,
+            approvable: true,
+            truncated: false,
         });
     }
-    body.push_str(&args_text);
-    body.push_str(&format!(
-        "\n\nReact {APPROVAL_ALLOW} to allow once, {APPROVAL_DENY} to deny."
-    ));
+    if !over && normal_len <= MAX_MESSAGE_BYTES {
+        let mut body = header;
+        body.push_str(&desc_block);
+        body.push_str(&args_text);
+        body.push_str(&normal_footer);
+        return ApprovalOutcome::Card(ApprovalCard {
+            body,
+            approvable: true,
+            truncated: false,
+        });
+    }
+    let truncated_footer = format!("\n\n{TRUNCATED_CARD}\nReact {APPROVAL_DENY} to deny.");
+    let safe_header = format!("Permission: {}\n", truncate_bytes(tool, 200));
+    let available = MAX_MESSAGE_BYTES.saturating_sub(safe_header.len() + truncated_footer.len());
+    let desc_budget = available.min(2048);
+    let desc_block = desc
+        .map(|d| format!("{}\n", truncate_bytes(d, desc_budget)))
+        .unwrap_or_default();
+    let args_budget = available.saturating_sub(desc_block.len());
+    let args_head = truncate_bytes(&args_text, args_budget);
+    let mut body = safe_header;
+    body.push_str(&desc_block);
+    body.push_str(&args_head);
+    body.push_str(&truncated_footer);
+    debug_assert!(body.len() <= MAX_MESSAGE_BYTES);
     ApprovalOutcome::Card(ApprovalCard {
         body,
-        approvable: true,
-        truncated: false,
+        approvable: false,
+        truncated: true,
     })
 }
 
@@ -175,6 +207,12 @@ pub fn question_card(questions: &[Question]) -> String {
             }
         }
         out.push_str("Reply with <question><letter> tokens (1a 2b). No free text.");
+    }
+    if out.len() > MAX_MESSAGE_BYTES {
+        let marker = TRUNCATED_QUESTION;
+        let budget = MAX_MESSAGE_BYTES.saturating_sub(marker.len());
+        let head = truncate_bytes(&out, budget);
+        return format!("{head}{marker}");
     }
     out
 }
@@ -597,5 +635,65 @@ mod tests {
             line,
             "Enter github-token on the desktop: Server → writer-server → Secrets."
         );
+    }
+
+    #[test]
+    fn cards_are_bounded_to_one_message_in_bytes() {
+        // 6000 emoji in the description and in a non-shell argument: both stay <= 16 KiB
+        let emoji_desc = "😀".repeat(6000);
+        let outcome = approval_card(
+            "Edit",
+            Some(&emoji_desc),
+            &json!({"file_path": "a.md"}),
+            false,
+        );
+        match outcome {
+            ApprovalOutcome::Card(card) => {
+                assert!(card.body.len() <= MAX_MESSAGE_BYTES, "{}", card.body.len());
+                assert!(!card.approvable && card.truncated);
+                assert!(card.body.contains(TRUNCATED_CARD));
+            }
+            other => panic!("expected truncated card: {other:?}"),
+        }
+        let emoji_args = "😀".repeat(6000);
+        match approval_card("Write", None, &json!({"content": emoji_args}), false) {
+            ApprovalOutcome::Card(card) => {
+                assert!(card.body.len() <= MAX_MESSAGE_BYTES, "{}", card.body.len());
+                assert!(!card.approvable && card.truncated);
+            }
+            other => panic!("expected truncated card: {other:?}"),
+        }
+        assert!(matches!(
+            approval_card(
+                "Edit",
+                None,
+                &json!({"file_path": "a.md"}),
+                false
+            ),
+            ApprovalOutcome::Card(card) if card.approvable && card.body.len() <= MAX_MESSAGE_BYTES
+        ));
+        // a shell command over the byte cap (but under the char cap) is still auto-denied
+        assert!(matches!(
+            approval_card("Bash", Some(&emoji_desc), &json!({"command": "ls"}), true),
+            ApprovalOutcome::TooLongShell
+        ));
+        assert!(matches!(
+            approval_card("Bash", None, &json!({"command": "😀".repeat(6000)}), true),
+            ApprovalOutcome::TooLongShell
+        ));
+        // a huge question card is one message too
+        let q = Question {
+            question: "Q".into(),
+            header: "H".into(),
+            multi_select: false,
+            options: vec![QuestionOption {
+                label: "😀".repeat(9000),
+                description: String::new(),
+                preview: None,
+            }],
+        };
+        let card = question_card(&[q]);
+        assert!(card.len() <= MAX_MESSAGE_BYTES, "{}", card.len());
+        assert!(card.ends_with(TRUNCATED_QUESTION));
     }
 }

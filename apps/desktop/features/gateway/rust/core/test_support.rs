@@ -41,6 +41,7 @@ struct FakeTransportState {
     mode_history: Vec<ConnectionMode>,
     sync_calls: u32,
     sync_gate: Option<Arc<SyncGate>>,
+    sync_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     op_gate: Option<(BlockedOp, Arc<SyncGate>)>,
     allowlist: Vec<String>,
 }
@@ -209,6 +210,12 @@ impl FakeTransport {
         self.inner.lock().events.push_back(event);
     }
 
+    /// Run `hook` inside every `sync_once` (a test advancing its fake clock while the pass is
+    /// long-polling).
+    pub fn set_sync_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.lock().sync_hook = Some(hook);
+    }
+
     fn park_op(&self, op: BlockedOp) {
         let gate = {
             let g = self.inner.lock();
@@ -268,9 +275,15 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError> {
-        let gate = self.inner.lock().sync_gate.clone();
+        let (gate, hook) = {
+            let g = self.inner.lock();
+            (g.sync_gate.clone(), g.sync_hook.clone())
+        };
         if let Some(gate) = gate {
             gate.park();
+        }
+        if let Some(hook) = hook {
+            hook();
         }
         let mut g = self.inner.lock();
         g.sync_calls += 1;

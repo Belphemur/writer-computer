@@ -1,7 +1,7 @@
 use super::agent::AgentNotification;
 use super::config::GatewayConfig;
 use super::policy::{PAIRING_ROOM_MAX_MS, PAIRING_TTL_MS};
-use super::render::{ChangeEntry, ChangesBlock};
+use super::render::ChangeEntry;
 use super::test_support::{pair_alice, sample_question, sample_sas, Harness};
 use super::transport::{
     ConnectionMode, MembershipEvent, MessageEvent, ReactionEvent, TransportEvent,
@@ -84,13 +84,16 @@ fn unlisted_and_unverified_are_ignored_and_unencrypted_refused() {
 }
 
 #[test]
-fn a_pending_invite_pairs_after_a_code_is_issued_and_a_join_failure_retries() {
+fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
     let mut h = Harness::configured();
     h.login();
-    // an encrypted invite seen before any code is declined; once a code is live the adapter's
-    // next sync re-emits the still-pending invite and it joins and pairs
+    // an encrypted invite seen before any code is declined AND forgotten (leave+forget clears
+    // the invite bookkeeping): it cannot pair later; the user must be invited again after a code
+    // exists
     h.push(Harness::invite("!pre", ALICE, true), T);
     assert!(h.transport.left().contains(&"!pre".to_string()));
+    assert!(h.transport.declined().contains(&"!pre".to_string()));
+    assert!(h.transport.joined().is_empty());
     let issued = h.engine.issue_pairing_code(T + 1).unwrap();
     let msg = MessageEvent {
         room_id: "!pre".into(),
@@ -1260,6 +1263,19 @@ fn status_uses_the_spec_vocabulary_unconfigured_off_pairing_connecting_connected
     assert_eq!(h.engine.status(T).state, "off");
     h.engine.issue_pairing_code(T + 1).unwrap();
     assert_eq!(h.engine.status(T + 2).state, "pairing");
+    // with a non-empty allowlist and an outstanding code the mode is Full (not pairing):
+    // the state is connecting/connected, never pairing
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    h.login();
+    h.engine.issue_pairing_code(T + 10).unwrap();
+    assert_eq!(h.engine.status(T + 11).state, "connecting");
+    assert!(h.engine.sync(T + 12));
+    assert_eq!(h.engine.status(T + 13).state, "connected");
     // a sync failure after connected reads connecting again
     let mut h = Harness::new(GatewayConfig {
         homeserver: "https://m.example".into(),
@@ -1437,20 +1453,6 @@ fn archive_and_delete_clear_open_cards_and_delete_is_seen_via_chat_action() {
     )
     .unwrap();
     assert!(!list.iter().any(|s| s.chat_id == chat_id));
-}
-
-#[test]
-fn split_turn_changes_helper_is_consistent_with_render() {
-    let changes = ChangesBlock {
-        turn_id: "t".into(),
-        files: vec![ChangeEntry {
-            path: "a.md".into(),
-            added: 1,
-            removed: 2,
-        }],
-    };
-    let text = super::render::changes_text(&changes, None).unwrap();
-    assert!(text.starts_with("Changed 1 notes"));
 }
 
 #[test]
@@ -1639,4 +1641,120 @@ fn a_failed_login_keeps_the_working_session_settings_and_config() {
     assert!(strings
         .iter()
         .any(|(k, v)| k == "gateway.bot-user" && v == "@other:m.example"));
+}
+
+#[test]
+fn last_error_clears_after_a_successful_sync_and_delivery() {
+    use super::transport::{TransportError, TransportErrorKind};
+    let mut h = pair_and_ready();
+    h.engine.apply_sync(
+        Err(TransportError::new(
+            TransportErrorKind::Network,
+            "sync failed",
+        )),
+        T,
+    );
+    assert_eq!(
+        h.engine.status(T + 1).last_error.as_deref(),
+        Some("network")
+    );
+    assert!(h.engine.apply_sync(Ok(Vec::new()), T + 2));
+    assert_eq!(h.engine.status(T + 3).last_error, None);
+
+    let (chat_id, room) = new_chat(&mut h, T + 4, "");
+    h.transport.fail_next_sends(4);
+    h.notify(
+        &chat_id,
+        AgentNotification::Text {
+            text: "will fail".into(),
+        },
+        T + 5,
+    );
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+        },
+        T + 6,
+    );
+    h.tick(T + 6 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(
+        h.engine.status(T + 7).last_error.as_deref(),
+        Some("network")
+    );
+    h.notify(
+        &chat_id,
+        AgentNotification::Text {
+            text: "works".into(),
+        },
+        T + 8,
+    );
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+        },
+        T + 9,
+    );
+    h.tick(T + 9 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(h.engine.status(T + 10).last_error, None);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "works");
+}
+
+#[test]
+fn an_allowlisted_users_encrypted_non_direct_invite_is_declined_without_joining() {
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    h.login();
+    h.push(Harness::invite_direct("!group", ALICE, true, false), T);
+    assert!(h.transport.joined().is_empty());
+    assert!(h.transport.declined().contains(&"!group".to_string()));
+    assert!(h.engine.state().control_room_of(ALICE).is_none());
+}
+
+#[test]
+fn reconcile_is_driven_by_the_interval_and_not_every_second() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    // archive the note directly (as another device would)
+    let meta = chat_store::meta_from_text(&chat_store::load(&h.root, &chat_id).unwrap().1)
+        .unwrap()
+        .unwrap();
+    chat_store::action_with(
+        &h.root,
+        &chat_id,
+        chat_store::ChatAction::Archive,
+        None,
+        true,
+        &ExpectedWriter::from_meta(&meta),
+        Some("host-device-1"),
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    // one second later nothing is reconciled (the old 1 s poll is gone)
+    h.tick(T + 1_000);
+    assert!(!sent_in(&h, &room).contains(&"Archived.".to_string()));
+    // the long fallback interval reconciles it
+    h.tick(T + super::engine::RECONCILE_INTERVAL_MS + 2_000);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "Archived.");
+}
+
+#[test]
+fn status_rooms_counts_only_active_bindings() {
+    let mut h = pair_and_ready();
+    let base = h.engine.status(T).rooms;
+    assert_eq!(base, 1, "the paired user's control room only");
+    let (chat_id, room) = new_chat(&mut h, T + 1, "");
+    assert_eq!(h.engine.status(T + 2).rooms, base + 1);
+    h.push(Harness::bound_message(&room, ALICE, "/archive"), T + 3);
+    assert_eq!(h.engine.status(T + 4).rooms, base);
+    let _ = chat_id;
 }

@@ -80,9 +80,11 @@ pub struct HostAgent {
     sessions: Mutex<Option<Arc<AgentSessions>>>,
     opens: Mutex<HashMap<String, AgentOpen>>,
     sinks: Mutex<HashMap<String, AgentSink>>,
-    /// The vault's chat-note writer (one per vault, one slot per chat), installed when the
-    /// workspace opens. `None` until then (and in tests that drive the port without notes).
+    /// The vault's chat-note writer (one per vault, one slot per chat), built lazily on the
+    /// first chat operation (or installed directly by tests). `None` until then.
     writer: Mutex<Option<Arc<ChatNoteWriter>>>,
+    /// Builds the writer on first use, so an idle/unconfigured gateway starts no writer thread.
+    writer_factory: Mutex<Option<Arc<dyn Fn() -> Arc<ChatNoteWriter> + Send + Sync>>>,
 }
 
 /// The own-write marks for the host's window label: the watcher records the gateway's note
@@ -124,19 +126,53 @@ impl HostAgent {
             opens: Mutex::new(HashMap::new()),
             sinks: Mutex::new(HashMap::new()),
             writer: Mutex::new(None),
+            writer_factory: Mutex::new(None),
         }
     }
 
-    /// Install the vault's chat-note writer (one per vault; the runtime builds it when the
-    /// workspace opens). Replaces any previous vault's writer after flushing it.
+    /// Install the vault's chat-note writer directly (tests). Replaces any previous writer after
+    /// flushing it.
+    #[cfg(test)]
     pub fn set_note_writer(&self, writer: Arc<ChatNoteWriter>) {
+        *self.writer_factory.lock() = None;
         if let Some(old) = self.writer.lock().replace(writer) {
             old.shutdown();
         }
     }
 
+    /// Install the factory that builds the vault's chat-note writer on first chat use: an idle
+    /// gateway starts no writer thread. Replaces any previous writer after flushing it.
+    pub fn set_note_writer_factory(
+        &self,
+        factory: Arc<dyn Fn() -> Arc<ChatNoteWriter> + Send + Sync>,
+    ) {
+        if let Some(old) = self.writer.lock().take() {
+            old.shutdown();
+        }
+        *self.writer_factory.lock() = Some(factory);
+    }
+
     fn writer(&self) -> Option<Arc<ChatNoteWriter>> {
+        if let Some(writer) = self.writer.lock().clone() {
+            return Some(writer);
+        }
+        let factory = self.writer_factory.lock().clone()?;
+        let created = factory();
+        let mut slot = self.writer.lock();
+        if let Some(existing) = slot.clone() {
+            return Some(existing);
+        }
+        *slot = Some(Arc::clone(&created));
+        Some(created)
+    }
+
+    fn existing_writer(&self) -> Option<Arc<ChatNoteWriter>> {
         self.writer.lock().clone()
+    }
+
+    #[cfg(test)]
+    pub fn has_writer(&self) -> bool {
+        self.writer.lock().is_some()
     }
 
     /// Open the chat's writer slot from the note on disk (lazy: the first send or session start
@@ -230,6 +266,7 @@ impl HostAgent {
         }
         self.opens.lock().clear();
         self.sinks.lock().clear();
+        *self.writer_factory.lock() = None;
         if let Some(writer) = self.writer.lock().take() {
             writer.shutdown();
         }
@@ -240,7 +277,7 @@ impl HostAgent {
         if let Some(sessions) = self.sessions.lock().clone() {
             sessions.kill_window(label);
         }
-        if let Some(writer) = self.writer() {
+        if let Some(writer) = self.existing_writer() {
             let chats: Vec<String> = self
                 .opens
                 .lock()
@@ -410,7 +447,7 @@ impl AgentPort for HostAgent {
             let label = self.label(chat_id);
             let _ = sessions.cancel(&label, chat_id);
         }
-        if let Some(writer) = self.writer() {
+        if let Some(writer) = self.existing_writer() {
             writer.close(chat_id);
         }
         self.opens.lock().remove(chat_id);

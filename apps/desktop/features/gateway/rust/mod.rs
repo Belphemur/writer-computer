@@ -23,6 +23,8 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,6 +41,9 @@ struct RuntimeInner {
     engine: Option<Arc<Mutex<Engine>>>,
     host_agent: Option<Arc<HostAgent>>,
     worker_running: bool,
+    /// Bumped whenever a worker is spawned; a leaving worker only clears `worker_running` while
+    /// its own generation is still the current one.
+    worker_generation: u64,
     stopped: bool,
     init_error: Option<String>,
 }
@@ -50,6 +55,9 @@ pub struct GatewayRuntime {
     /// Set by the watcher observer; the worker checks it (never the watcher thread locks the
     /// engine).
     reconcile_pending: AtomicBool,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    #[cfg(test)]
+    worker_starts: AtomicU64,
     inner: Mutex<RuntimeInner>,
 }
 
@@ -91,12 +99,16 @@ impl GatewayRuntime {
             spawner,
             queue: Arc::new(Mutex::new(VecDeque::new())),
             reconcile_pending: AtomicBool::new(false),
+            clock: Arc::new(now_ms),
+            #[cfg(test)]
+            worker_starts: AtomicU64::new(0),
             inner: Mutex::new(RuntimeInner {
                 label: crate::serve::SERVE_LABEL.to_string(),
                 root: None,
                 engine: None,
                 host_agent: Some(host_agent),
                 worker_running: false,
+                worker_generation: 0,
                 stopped: false,
                 init_error: None,
             }),
@@ -135,15 +147,22 @@ impl GatewayRuntime {
             }
         }
         if let Some(engine) = self.engine() {
-            let now = now_ms();
-            let mut eng = engine.lock();
-            eng.reconcile_chats(now);
+            let now = (self.clock)();
+            {
+                let mut eng = engine.lock();
+                eng.reconcile_chats(now);
+            }
+            pump_engine(&engine, now);
         }
         self.ensure_worker();
     }
 
     fn engine(&self) -> Option<Arc<Mutex<Engine>>> {
         self.inner.lock().engine.clone()
+    }
+
+    fn init_error(&self) -> Option<String> {
+        self.inner.lock().init_error.clone()
     }
 
     fn build_engine(
@@ -168,18 +187,26 @@ impl GatewayRuntime {
                 .clone()
                 .ok_or_else(|| "the gateway agent is not available".to_string())?
         };
-        // one chat-note writer per vault: the host chats' turns persist to the vault notes
-        let writer = Arc::new(
-            crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
-                self.spawner.clone(),
-                root.to_path_buf(),
-                Duration::from_millis(500),
-                host_agent::host_writes_for(host.clone_host()),
-                Arc::new(crate::agent::chat_store::now_ms),
-                Some(device_id.clone()),
-            ),
-        );
-        host_agent.set_note_writer(writer);
+        // one chat-note writer per vault, built lazily on the first chat operation: an idle or
+        // unconfigured gateway starts no writer thread
+        {
+            let spawner = self.spawner.clone();
+            let root = root.to_path_buf();
+            let host_for_writes = host.clone_host();
+            let device_id = device_id.clone();
+            host_agent.set_note_writer_factory(Arc::new(move || {
+                Arc::new(
+                    crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
+                        spawner.clone(),
+                        root.clone(),
+                        Duration::from_millis(500),
+                        host_agent::host_writes_for(host_for_writes.clone()),
+                        Arc::new(crate::agent::chat_store::now_ms),
+                        Some(device_id.clone()),
+                    ),
+                )
+            }));
+        }
         let host_agent: Arc<dyn AgentPort> = host_agent;
         let settings = Arc::new(HostSettingsWriter {
             host: host.clone_host(),
@@ -217,7 +244,7 @@ impl GatewayRuntime {
     }
 
     fn ensure_worker(self: &Arc<Self>) {
-        let (engine, spawner) = {
+        let (engine, spawner, generation) = {
             let mut inner = self.inner.lock();
             if inner.stopped || inner.worker_running {
                 return;
@@ -227,24 +254,26 @@ impl GatewayRuntime {
             };
             let active = {
                 let mut eng = engine.lock();
-                eng.wants_worker(now_ms())
+                eng.wants_worker((self.clock)())
             };
             if !active {
                 return;
             }
             inner.worker_running = true;
-            (engine, self.spawner.clone())
+            inner.worker_generation = inner.worker_generation.wrapping_add(1);
+            #[cfg(test)]
+            self.worker_starts.fetch_add(1, Ordering::SeqCst);
+            (engine, self.spawner.clone(), inner.worker_generation)
         };
         let weak = Arc::downgrade(self);
         let spawned = spawner.spawn("gateway-sync", move |token| {
             if let Some(rt) = weak.upgrade() {
-                rt.worker_loop(engine, token);
+                rt.worker_loop(engine, token, generation);
             }
         });
         if let Err(e) = spawned {
             log::warn!(target: "gateway", "gateway: worker did not start ({e})");
-            let mut inner = self.inner.lock();
-            inner.worker_running = false;
+            self.finish_worker(generation);
         }
     }
 
@@ -265,46 +294,63 @@ impl GatewayRuntime {
             q.drain(..).collect()
         };
         let reconcile = self.reconcile_pending.swap(false, Ordering::AcqRel);
+        // fresh timestamp after the long-poll: card expiry, pairing timers and rate windows
+        // never use the pre-sync time
+        let after = (self.clock)();
         let synced = {
             let mut eng = engine.lock();
             if reconcile {
-                eng.reconcile_chats(now);
+                eng.reconcile_chats(after);
             }
             let synced = match result {
-                Some(r) => eng.apply_sync(r, now),
+                Some(r) => eng.apply_sync(r, after),
                 None => {
-                    eng.tick(now);
+                    eng.tick(after);
                     true
                 }
             };
             for (chat, n) in items {
-                eng.on_agent_notification(&chat, n, now);
+                eng.on_agent_notification(&chat, n, after);
             }
             synced
         };
-        pump_engine(engine, now);
+        pump_engine(engine, after);
         synced
     }
 
-    fn worker_loop(&self, engine: Arc<Mutex<Engine>>, token: crate::features::scope::CancelToken) {
+    fn finish_worker(&self, generation: u64) {
+        let mut inner = self.inner.lock();
+        if inner.worker_generation == generation {
+            inner.worker_running = false;
+        }
+    }
+
+    fn worker_loop(
+        &self,
+        engine: Arc<Mutex<Engine>>,
+        token: crate::features::scope::CancelToken,
+        generation: u64,
+    ) {
         let mut failures: u32 = 0;
         loop {
             if token.is_cancelled() {
                 break;
             }
-            let now = now_ms();
+            let now = (self.clock)();
             let synced = self.sync_pass(&engine, now);
             let keep = {
                 let mut inner = self.inner.lock();
                 if inner.stopped {
-                    inner.worker_running = false;
+                    if inner.worker_generation == generation {
+                        inner.worker_running = false;
+                    }
                     false
                 } else {
                     let active = {
                         let mut eng = engine.lock();
                         eng.wants_worker(now)
                     };
-                    if !active {
+                    if !active && inner.worker_generation == generation {
                         inner.worker_running = false;
                     }
                     active
@@ -327,14 +373,30 @@ impl GatewayRuntime {
                 break;
             }
         }
-        let mut inner = self.inner.lock();
-        inner.worker_running = false;
+        self.finish_worker(generation);
     }
 
     fn apply_config(self: &Arc<Self>, host: &dyn Host) {
         let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
         if let Some(engine) = self.engine() {
-            engine.lock().set_config(config, now_ms());
+            engine.lock().set_config(config, (self.clock)());
+        } else {
+            // a failed engine init is retried when settings change (e.g. after the corrupt
+            // state file is repaired); a successful rebuild clears init_error
+            let target = {
+                let inner = self.inner.lock();
+                if inner.stopped {
+                    None
+                } else {
+                    inner.root.clone().map(|root| (inner.label.clone(), root))
+                }
+            };
+            if let Some((label, root)) = target {
+                if let Err(e) = self.build_engine(host, &label, &root) {
+                    log::warn!(target: "gateway", "gateway: engine could not start ({e})");
+                    self.inner.lock().init_error = Some(e);
+                }
+            }
         }
         self.ensure_worker();
     }
@@ -445,6 +507,18 @@ fn handle_control(
     handle_control_with(host, runtime(host), command, args)
 }
 
+/// The live engine for a control command, or the init error class when the feature is live but
+/// its engine could not start (never the generic "turned off" line).
+fn control_engine(live: Option<&Arc<GatewayRuntime>>) -> Result<Arc<Mutex<Engine>>, IpcError> {
+    if let Some(engine) = live.and_then(|rt| rt.engine()) {
+        return Ok(engine);
+    }
+    if let Some(err) = live.and_then(|rt| rt.init_error()) {
+        return Err(internal(format!("the gateway could not start: {err}")));
+    }
+    Err(unavailable("the gateway is turned off"))
+}
+
 fn handle_control_with(
     host: &dyn Host,
     live: Option<Arc<GatewayRuntime>>,
@@ -491,16 +565,19 @@ fn handle_control_with(
                         let status = engine.lock().status_with(now_ms(), tstatus, sas);
                         core::control::status_value(&status).map_err(internal)
                     }
-                    None => core::control::status_value(&core::control::off_status(&io))
-                        .map_err(internal),
+                    None => {
+                        let mut status = core::control::off_status(&io);
+                        if let Some(err) = live.as_ref().and_then(|rt| rt.init_error()) {
+                            status.state = "failed".to_string();
+                            status.last_error = Some(err);
+                        }
+                        core::control::status_value(&status).map_err(internal)
+                    }
                 }
             }
         }
         "gateway.login" => (|| -> Result<Value, IpcError> {
-            let engine = live
-                .as_ref()
-                .and_then(|rt| rt.engine())
-                .ok_or_else(|| unavailable("the gateway is turned off"))?;
+            let engine = control_engine(live.as_ref())?;
             let login = match args {
                 ControlArgs::Login(login) => login,
                 ControlArgs::Json(_) => return Err(invalid("login arguments must be typed")),
@@ -528,10 +605,7 @@ fn handle_control_with(
             }))
         })(),
         "gateway.pairing.code" => (|| -> Result<Value, IpcError> {
-            let engine = live
-                .as_ref()
-                .and_then(|rt| rt.engine())
-                .ok_or_else(|| unavailable("the gateway is turned off"))?;
+            let engine = control_engine(live.as_ref())?;
             let (room, transport) = {
                 let mut eng = engine.lock();
                 (eng.begin_pairing_code(), eng.transport())
@@ -549,8 +623,8 @@ fn handle_control_with(
             }
             Ok(core::control::pairing_reply(&issued))
         })(),
-        "gateway.verification.accept" => match live.as_ref().and_then(|rt| rt.engine()) {
-            Some(engine) => {
+        "gateway.verification.accept" => match control_engine(live.as_ref()) {
+            Ok(engine) => {
                 let transport = { engine.lock().transport() };
                 match transport.accept_verification() {
                     Ok(()) => Ok(core::control::ok_reply()),
@@ -561,10 +635,10 @@ fn handle_control_with(
                     }
                 }
             }
-            None => Err(unavailable("the gateway is turned off")),
+            Err(e) => Err(e),
         },
-        "gateway.verification.reject" => match live.as_ref().and_then(|rt| rt.engine()) {
-            Some(engine) => {
+        "gateway.verification.reject" => match control_engine(live.as_ref()) {
+            Ok(engine) => {
                 let transport = { engine.lock().transport() };
                 match transport.reject_verification() {
                     Ok(()) => Ok(core::control::ok_reply()),
@@ -575,7 +649,7 @@ fn handle_control_with(
                     }
                 }
             }
-            None => Err(unavailable("the gateway is turned off")),
+            Err(e) => Err(e),
         },
         _ => Err(invalid(format!("unknown gateway command: {command}"))),
     };

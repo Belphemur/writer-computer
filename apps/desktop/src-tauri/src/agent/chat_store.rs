@@ -2530,6 +2530,9 @@ pub fn create_owned(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_string);
+    // a brand-new chat has no session yet: the note carries no session id until the first
+    // SessionStarted writes it (a pre-seeded chat-id session id would be resumed on first start)
+    note.meta.session_id = None;
     note.meta.owner = Some(device_id.to_string());
     note.meta.owner_epoch = Some(1);
     note.meta.owner_at = Some(now);

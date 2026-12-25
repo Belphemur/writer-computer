@@ -357,22 +357,66 @@ impl<'b> std::ops::Deref for Cx<'_, 'b> {
     }
 }
 
+/// Remove shell quotes and backslash escapes so concatenated spellings (`.ob""sidian`,
+/// `'.obsidian'`, `.\obsidian`) read as the word the shell will execute.
+fn unquote_shell_words(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for n in chars.by_ref() {
+                    if n == '\'' {
+                        break;
+                    }
+                    out.push(n);
+                }
+            }
+            '"' => {
+                while let Some(n) = chars.next() {
+                    if n == '"' {
+                        break;
+                    }
+                    if n == '\\' {
+                        if let Some(esc) = chars.next() {
+                            out.push(esc);
+                        }
+                    } else {
+                        out.push(n);
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by
 /// the gateway policy: an unattended shell call must not change them.
 fn names_vault_config(command: &str) -> bool {
-    command
+    unquote_shell_words(command)
         .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    ';' | '&' | '|' | '(' | ')' | '<' | '>' | '"' | '\'' | '='
-                )
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '=')
         })
         .any(|word| {
             word.split('/')
                 .any(|part| part == ".obsidian" || part == ".git")
         })
 }
+
+/// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`.
+fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
+    !shell_readonly::is_read_only_with_home(command, Some(&ctx.root), ctx.home.as_deref())
+        && names_vault_config(command)
+}
+
+const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
 
 /// Decide what to do with the shell command `command`. Logs the rule and the program, never the
 /// text. The origin policy is composed on top of the normal gate: a hard `Deny` always wins,
@@ -398,23 +442,20 @@ pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
         } => match normal {
             // hard rules stay hard: the policy never turns a deny into an approvable card
             odd @ Decision::Deny { .. } => odd,
-            // a rewrite is still shown on the card, and every shell call asks
-            Decision::Rewrite { command, note, .. } => Decision::Rewrite {
-                command,
-                note,
-                rest: Rest::Ask,
-            },
-            _ if !shell_readonly::is_read_only_with_home(
-                command,
-                Some(&ctx.root),
-                ctx.home.as_deref(),
-            ) && names_vault_config(command) =>
-            {
-                Decision::deny(
-                    "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop",
-                    None,
-                )
+            // a rewrite yielding a vault-config write is denied too; other rewrites stay shown
+            // on the card, and every shell call asks
+            Decision::Rewrite { command, note, .. } => {
+                if changes_vault_config(&command, ctx) {
+                    Decision::deny(VAULT_CONFIG_DENY, None)
+                } else {
+                    Decision::Rewrite {
+                        command,
+                        note,
+                        rest: Rest::Ask,
+                    }
+                }
             }
+            _ if changes_vault_config(command, ctx) => Decision::deny(VAULT_CONFIG_DENY, None),
             _ => Decision::Ask,
         },
     };
@@ -3692,5 +3733,20 @@ mod tests {
             );
         }
         assert_eq!(gate.decide("ls"), Decision::Ask);
+        // quoted / concatenated / escaped spellings cannot slip past the vault-config deny
+        for command in [
+            "printf x > .ob\"\"sidian/app.json",
+            "printf x > '.obsidian/app.json'",
+            "printf x > .\\obsidian/app.json",
+            "printf x > .git/config",
+        ] {
+            assert!(
+                matches!(gate.decide(command), Decision::Deny { .. }),
+                "{command} must be denied under gateway approvals on"
+            );
+        }
+        // a rewrite whose resulting line writes vault config is denied, not offered as a card
+        let prompt = "python3 -c 'print(1)' > .ob\"\"sidian/app.json";
+        assert!(matches!(gate.decide(prompt), Decision::Deny { .. }));
     }
 }
