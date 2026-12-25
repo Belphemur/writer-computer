@@ -82,9 +82,9 @@ export function ServerSection() {
     try {
       const [tail, container] = await Promise.all([
         ipc.logsTail(host.id, "serve", 100),
-        ipc
-          .containerLogs(host.container ?? "writer-server", host.context ?? null, 100)
-          .catch(() => ""),
+        host.container
+          ? ipc.containerLogs(host.container, host.context ?? null, 100).catch(() => "")
+          : Promise.resolve(""),
       ]);
       setLogs(tail);
       setContainerLogs(container);

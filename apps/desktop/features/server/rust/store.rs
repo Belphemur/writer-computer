@@ -33,7 +33,8 @@ pub struct HostRecord {
     /// Docker context used to start/stop this host (optional; absent for a manually added host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
-    /// Docker container name (defaults to `writer-server` when absent).
+    /// Docker container name this desktop started for the host; absent means the record carries
+    /// no Docker metadata (a manually added host), never a default container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
     /// Named data volume (defaults to `writer-data`), for "Remove host" with volume deletion.

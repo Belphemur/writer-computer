@@ -150,13 +150,14 @@ fn control_address_parse_handles_hosts_default_port_and_ipv6() {
         addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
         vec!["127.0.0.1:3", "[::1]:1", "[::2]:2"]
     );
-    if let Ok(resolved) = control::parse_addrs("localhost:8443") {
-        let first_v6 = resolved.iter().position(|a| a.is_ipv6());
-        let last_v4 = resolved.iter().rposition(|a| a.is_ipv4());
-        if let (Some(v6), Some(v4)) = (first_v6, last_v4) {
-            assert!(v4 < v6, "IPv4 precedes IPv6: {resolved:?}");
-        }
-    }
+    let resolved = control::parse_addrs("localhost:8443").expect("localhost:8443 resolves");
+    assert!(!resolved.is_empty());
+    let first_v6 = resolved.iter().position(|a| a.is_ipv6());
+    let last_v4 = resolved.iter().rposition(|a| a.is_ipv4());
+    assert!(
+        first_v6.zip(last_v4).is_none_or(|(v6, v4)| v4 < v6),
+        "IPv4 precedes IPv6: {resolved:?}"
+    );
 }
 
 #[test]
@@ -1443,16 +1444,18 @@ exit 0
         None,
         "the previous attempt's log is cleared before the probe/pull"
     );
-    let shown = call(
+    let err = call(
         &app,
         "server_container_logs",
         json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .expect_err("docker logs failed and no stored log is left");
+    assert!(
+        err.contains("the container logs are not available"),
+        "{err}"
     );
-    if let Ok(value) = shown {
-        let text = value.as_str().unwrap_or_default();
-        assert!(!text.contains("earlier diagnosis"), "{text}");
-        assert!(!text.contains("No such container"), "{text}");
-    }
+    assert!(!err.contains("earlier diagnosis"), "{err}");
+    assert!(!err.contains("No such container"), "{err}");
     let _ = store::set_failed_logs(&data, None);
 }
 

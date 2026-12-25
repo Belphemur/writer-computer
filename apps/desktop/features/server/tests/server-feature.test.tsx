@@ -139,6 +139,7 @@ describe("server feature", () => {
         hostId: "host-1",
         deviceId: "dev-1",
         version: "0.16.0",
+        container: "writer-server",
       },
     ]);
     ipc.testConnection.mockResolvedValue({
@@ -170,6 +171,39 @@ describe("server feature", () => {
     expect(container.textContent).toContain("started");
     expect(container.textContent).toContain("container line");
     expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", null, 100);
+  });
+
+  it("Show logs skips container logs for a host without container metadata", async () => {
+    ipc.hostsList.mockResolvedValue([
+      {
+        id: "h2",
+        name: "Manual",
+        address: "192.168.1.20:8443",
+        hostId: "host-2",
+        deviceId: "dev-2",
+        version: "0.16.0",
+      },
+    ]);
+    ipc.testConnection.mockResolvedValue({
+      status: "connected",
+      version: "0.16.0",
+      hostName: "writer-server",
+      vault: "vault",
+      error: null,
+      agents: [],
+      gateway: { state: "off" },
+    });
+    ipc.logsTail.mockResolvedValue([
+      { ts: "2026-01-01T00:00:00Z", level: "info", target: "serve", message: "host started" },
+    ]);
+    render(<ServerSection />);
+    await flush();
+    const logs = container.querySelector<HTMLButtonElement>("[data-server-logs=h2]")!;
+    act(() => logs.click());
+    await flush();
+    expect(ipc.containerLogs).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("host started");
+    expect(container.querySelector("[data-server-container-log=h2]")).toBeNull();
   });
 
   it("runs Start and pair -> Agents install -> Logins forward -> Done", async () => {

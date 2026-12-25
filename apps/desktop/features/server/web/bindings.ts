@@ -168,7 +168,10 @@ export type HostRecord = {
 	lastSeen?: number | null,
 	/**  Docker context used to start/stop this host (optional; absent for a manually added host). */
 	context?: string | null,
-	/**  Docker container name (defaults to `writer-server` when absent). */
+	/**
+	 *  Docker container name this desktop started for the host; absent means the record carries
+	 *  no Docker metadata (a manually added host), never a default container.
+	 */
 	container?: string | null,
 	/**  Named data volume (defaults to `writer-data`), for "Remove host" with volume deletion. */
 	dataVolume?: string | null,
