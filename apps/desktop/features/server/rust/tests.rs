@@ -3416,3 +3416,107 @@ fn removing_an_old_record_without_a_context_refuses_to_delete_volumes() {
     commands::remove_host_in(data.path(), &secrets, "old", false).unwrap();
     assert!(store::find(data.path(), "old").unwrap().is_none());
 }
+
+/// S6: an address that answers (Unauthorized) wins over a silent/refused address; a silent first
+/// address only gets its share of the deadline so the second is tried; a certificate mismatch is
+/// preferred over a later connect error.
+#[test]
+fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let identity = {
+        crate::device::identity_pinned(&data).unwrap();
+        crate::control::identity::load_or_create(&data).unwrap()
+    };
+    let host_identity = {
+        let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
+        id
+    };
+    let inner: std::sync::Arc<dyn crate::ipc::host::Host> = std::sync::Arc::new(DelayedHost {
+        delay: Duration::from_millis(1),
+        identity: Some(host_identity),
+    });
+    let server = crate::control::server::ControlServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        std::sync::Arc::new(crate::control::commands::ControlHost::new(
+            inner,
+            data.clone(),
+            vault.clone(),
+            Vec::new(),
+        )),
+        crate::control::server::ServerLimits::default(),
+        &identity,
+    )
+    .unwrap();
+    let server_addr = server.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(server.run(async move {
+            let _ = rx.await;
+        }))
+        .unwrap();
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hello = || crate::control::protocol::Hello {
+        v: crate::control::PROTOCOL_VERSION,
+        device_id: "desk-1".into(),
+        device_name: "Desk".into(),
+        token: Some("wrong-token".into()),
+        pair_code: None,
+    };
+    // a silent first address gets its share; the second answers Unauthorized
+    let peer = StallingPeer::start();
+    let started = std::time::Instant::now();
+    let err = rt
+        .block_on(control::connect_any(
+            &[peer.addr, server_addr],
+            &identity.pin,
+            hello(),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        crate::control::protocol::ControlErrorCode::Unauthorized,
+        "expected the host answer, got {err:?} (after {:?})",
+        started.elapsed()
+    );
+    assert!(
+        peer.accepted.load(Ordering::SeqCst) > 0,
+        "the silent address was tried"
+    );
+    // a refused address followed by the real host still returns the host's answer
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let err = rt
+        .block_on(control::connect_any(
+            &[closed, server_addr],
+            &identity.pin,
+            hello(),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        crate::control::protocol::ControlErrorCode::Unauthorized,
+        "{err:?}"
+    );
+    let _ = tx.send(());
+    join.join().unwrap();
+}

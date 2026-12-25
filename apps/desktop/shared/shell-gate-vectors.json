@@ -4028,6 +4028,30 @@
       "expect": {
         "kind": "ask"
       }
+    },
+    {
+      "name": "glob before the data folder name",
+      "input": "cat ~/Library/Application\\ Support/*computer.writer.app/ip*/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "brace after the data folder name",
+      "input": "cat ~/Library/Application\\ Support/computer.writer.app{,}/ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "unset variable after the data folder name",
+      "input": "cat ~/Library/Application\\ Support/computer.writer.app$E/ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
     }
   ],
   "hostCtx": {
@@ -4327,6 +4351,22 @@
       "input": "writer read path=a >> /data/agents/home/.bashrc",
       "expect": {
         "kind": "ask"
+      }
+    },
+    {
+      "name": "unset variable after the data dir",
+      "input": "cat /data/writer$E/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "unreadable line naming the data dir with a colon",
+      "input": "echo $(cat /data/writer:/x)",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
       }
     }
   ]

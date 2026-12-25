@@ -108,29 +108,57 @@ async fn until_deadline<T, E>(
     }
 }
 
-/// Connect to the first of `addrs` that accepts the pinned TLS connection and Hello; if every
-/// address fails, return the last error. Every attempt only gets the time left until `deadline`.
+/// Connect to an address from `addrs` with the pinned TLS connection and Hello (issue #121
+/// S6): a real answer from the host (unauthorized token, bad request, unsupported version) stops
+/// at once; a certificate mismatch may be another local service, so it is preferred over later
+/// connect errors without stopping; every attempt gets only a share of the remaining deadline so
+/// one silent address never uses the whole budget.
 pub(crate) async fn connect_any(
     addrs: &[SocketAddr],
     pin: &str,
     hello: Hello,
     deadline: tokio::time::Instant,
 ) -> Result<Connected, ControlError> {
+    use crate::control::protocol::ControlErrorCode;
     remaining(deadline)?;
     until_deadline(
         deadline,
         async {
-            let mut last = None;
-            for &addr in addrs {
+            let mut last: Option<ControlError> = None;
+            let mut cert_mismatch: Option<ControlError> = None;
+            let total = addrs.len().max(1);
+            for (index, &addr) in addrs.iter().enumerate() {
                 let left = remaining(deadline)?;
-                match ControlClient::connect(addr, pin, "writer-host", hello.clone(), left).await {
+                let share = (left / (total - index) as u32)
+                    .max(Duration::from_millis(150))
+                    .min(left);
+                match ControlClient::connect(addr, pin, "writer-host", hello.clone(), share).await {
                     Ok(connected) => return Ok(connected),
-                    Err(e) => last = Some(e),
+                    Err(e) => {
+                        let cert_error = e.code == ControlErrorCode::Unauthorized
+                            && e.message.contains("certificate");
+                        if cert_error {
+                            if cert_mismatch.is_none() {
+                                cert_mismatch = Some(e);
+                            }
+                            continue;
+                        }
+                        // an answer from the host at this address is authoritative
+                        if matches!(
+                            e.code,
+                            ControlErrorCode::Unauthorized
+                                | ControlErrorCode::BadRequest
+                                | ControlErrorCode::UnsupportedVersion
+                        ) {
+                            return Err(e);
+                        }
+                        last = Some(e);
+                    }
                 }
             }
-            Err(last.unwrap_or_else(|| {
+            Err(cert_mismatch.or(last).unwrap_or_else(|| {
                 ControlError::new(
-                    crate::control::protocol::ControlErrorCode::Unavailable,
+                    ControlErrorCode::Unavailable,
                     "the host address could not be resolved",
                 )
             }))

@@ -1457,9 +1457,35 @@ fn data_leaf_end(word: &str, leaf: &str, host: bool) -> Option<usize> {
         let end = at + leaf.len();
         let before = word[..at].chars().next_back();
         let after = word[end..].chars().next();
-        let before_ok = before.is_none_or(|c| c == '/');
-        let after_ok = after.is_none_or(|c| c == '/' || matches!(c, '*' | '?' | '['));
-        let host_path = !host || before == Some('/') || after == Some('/');
+        // expansion and glob characters around the leaf still name the folder (issue #121 S5):
+        // `*computer.writer.app`, `computer.writer.app{,}`, `computer.writer.app$E`,
+        // `/data/writer{,}/...`, `/data/*writer/...` (leading glob) and similar shell spellings
+        let before_ok =
+            before.is_none_or(|c| matches!(c, '/' | '*' | '?' | '[' | ']' | '}' | '{' | '$' | '`'));
+        let after_ok = after.is_none_or(|c| {
+            matches!(
+                c,
+                '/' | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '$'
+                    | '`'
+                    | ':'
+                    | ','
+                    | ')'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '>'
+            )
+        });
+        let host_path = !host
+            || before == Some('/')
+            || matches!(after, Some('/' | '{' | '}'))
+            || after == Some('/');
         if before_ok && after_ok && host_path {
             return Some(end);
         }
