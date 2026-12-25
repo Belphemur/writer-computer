@@ -2659,6 +2659,36 @@ fn a_plaintext_reaction_only_allows_a_pending_card_once() {
     assert_eq!(h.agent.permissions().len(), 1);
 }
 
+#[test]
+fn a_non_shell_card_is_approvable_by_a_forged_check_with_command_approvals_off() {
+    // Pins the documented residual: with command-approvals off every shell request is denied
+    // before any card, but a non-shell permission card the configured permission mode posts is
+    // still approvable by a plaintext reaction from an allowlisted sender.
+    let mut h = pair_and_ready();
+    assert!(!h.engine.config().command_approvals);
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(
+        &chat_id,
+        AgentNotification::PermissionRequest {
+            request_id: "r-file".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "notes/a.md"}),
+            description: None,
+            shell: false,
+        },
+        T + 1,
+    );
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("Permission: Edit"), "{:?}", sent[0]);
+    let card_event = h.transport.last_event_id().unwrap();
+    h.push(Harness::reaction(&room, &card_event, "✅"), T + 2);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat_id, "r-file".into(), PermissionDecision::Allow)]
+    );
+}
+
 fn rf_wire(len: usize) -> usize {
     let plain =
         serde_json::json!({"type": "m.room.message", "room_id": "!abcdefghijklmnop:m.example"});

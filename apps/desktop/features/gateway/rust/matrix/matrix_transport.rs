@@ -113,14 +113,19 @@ fn clear_flow_if(v: &mut VerificationState, flow: &str) {
     }
 }
 
-/// Bounded on-disk replay guard (issue #121 G3, decision 5): a fingerprint of every decrypted
-/// message the bot accepted. matrix-sdk 0.21 discards the Megolm message index and the raw
-/// ciphertext by the time a decrypted event reaches a handler, so the fingerprint is the one
-/// unforgeable identity available: room + Megolm session + sender device + plaintext content
-/// hash (never the outer event id or timestamp, which a homeserver can rewrite around a
-/// replayed ciphertext). A homeserver replaying a ciphertext therefore collides with the first
-/// delivery and is dropped. Bounded FIFO, saved 0600 under `<data-dir>/gateway/matrix/`.
+/// Bounded on-disk replay guard (issue #121 G3, decision 5; replay identity corrected
+/// 2026-12-25): a fingerprint of every decrypted message the bot accepted. The key is the outer
+/// event id plus room + sender + plaintext content hash, so two distinct events carrying the
+/// same text both pass (a repeated `1` answer or `ok` in one chat room) while a re-delivered
+/// event is dropped. Residual: a homeserver that rewrites the outer event id around a replayed
+/// ciphertext defeats the guard (the same trust anchor as the plaintext reaction ruling).
+/// Bounded FIFO, saved 0600 under `<data-dir>/gateway/matrix/`.
 pub(crate) const REPLAY_SET_MAX: usize = 1024;
+
+/// The one replay fingerprint builder: event id, room, sender and the content hash.
+fn replay_fingerprint(event_id: &str, room_id: &str, sender: &str, content_hash: &str) -> String {
+    format!("{event_id}\u{1f}{room_id}\u{1f}{sender}\u{1f}{content_hash}")
+}
 
 #[derive(Default)]
 pub(crate) struct ReplaySet {
@@ -491,20 +496,16 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     }
                     let (sender, sender_device, device_verified) =
                         attribution(&client, &original.sender, info.as_ref()).await;
-                    // G3 replay guard: the fingerprint covers the authenticated plaintext and its
-                    // Megolm session, never the outer event id or timestamp a homeserver rewrites
+                    // G3 replay guard: the per-message identity (outer event id) plus the
+                    // authenticated plaintext hash; a homeserver that rewrites the event id is
+                    // the documented residual
                     let content = serde_json::to_string(&original.content).unwrap_or_default();
-                    let session = info
-                        .as_ref()
-                        .and_then(|i| i.session_id())
-                        .unwrap_or_default();
-                    let fingerprint = format!(
-                        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-                        room.room_id(),
-                        session,
-                        sender,
-                        sender_device.as_deref().unwrap_or_default(),
-                        crate::hash::sha256_hex(content.as_bytes()),
+                    let content_hash = crate::hash::sha256_hex(content.as_bytes());
+                    let fingerprint = replay_fingerprint(
+                        &original.event_id.to_string(),
+                        room.room_id().as_str(),
+                        &sender,
+                        &content_hash,
                     );
                     if !inner.replay.lock().record(fingerprint) {
                         log::info!(target: "gateway", "gateway: replayed event dropped");
@@ -2014,6 +2015,31 @@ mod tests {
         let mut reloaded = ReplaySet::from_saved(set.saved());
         let last = format!("k{}", REPLAY_SET_MAX + 9);
         assert!(!reloaded.record(last));
+    }
+
+    #[test]
+    fn identical_messages_from_distinct_events_are_admitted_and_a_redelivery_is_dropped() {
+        // two legitimate `1` answers in the same room are distinct events: both pass
+        let content_hash = crate::hash::sha256_hex(b"\"1\"");
+        let first = replay_fingerprint("$e1", "!room:m.example", "@alice:m.example", &content_hash);
+        let second =
+            replay_fingerprint("$e2", "!room:m.example", "@alice:m.example", &content_hash);
+        assert_ne!(first, second);
+        let mut set = ReplaySet::default();
+        assert!(set.record(first.clone()), "first message admitted");
+        assert!(
+            set.record(second.clone()),
+            "second identical message admitted"
+        );
+        assert!(!set.record(first), "same event id re-delivered is dropped");
+        assert!(
+            !set.record(second),
+            "second event id re-delivered is dropped"
+        );
+        // a replayed ciphertext under a rewritten event id is the documented residual
+        let rewritten =
+            replay_fingerprint("$e3", "!room:m.example", "@alice:m.example", &content_hash);
+        assert!(set.record(rewritten));
     }
 
     #[test]
