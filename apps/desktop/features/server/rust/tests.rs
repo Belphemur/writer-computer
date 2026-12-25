@@ -511,6 +511,8 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
         "unless-stopped",
         "--hostname",
         "writer-server",
+        "--stop-timeout",
+        &commands::docker_stop_timeout_secs().to_string(),
         "-p",
         "127.0.0.1:8443:8443",
         "-v",
@@ -552,7 +554,15 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
             "/data/writer"
         ]
     );
-    assert_eq!(commands::docker_stop_args("c1"), ["stop", "c1"]);
+    assert_eq!(
+        commands::docker_stop_args("c1"),
+        [
+            "stop",
+            "-t",
+            &commands::docker_stop_timeout_secs().to_string(),
+            "c1"
+        ]
+    );
     assert_eq!(commands::docker_remove_args("c1"), ["rm", "-f", "c1"]);
     assert_eq!(
         commands::docker_volume_rm_args("v1"),

@@ -147,6 +147,7 @@ impl Containment {
             pid: self.pid,
             at: recovery::now_ms(),
             setting: boundary.setting(),
+            run: recovery::run_id().to_string(),
         };
         let mut stack = self.inside.lock();
         if let Some(files) = &self.files {
@@ -175,6 +176,7 @@ impl Containment {
             pid: self.pid,
             at: recovery::now_ms(),
             setting: Some(setting.to_string()),
+            run: recovery::run_id().to_string(),
         });
         if let Some(files) = &self.files {
             files.write_active(&list);

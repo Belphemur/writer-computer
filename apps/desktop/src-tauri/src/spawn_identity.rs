@@ -220,6 +220,67 @@ fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Sends `signal` to `target` (a pid, or the process group `-pid` when negative). The host uid
+/// holds no `CAP_KILL` and its children run as the agent uid (1000), so on the host the signal
+/// is sent from a short-lived helper that takes the same agent identity through
+/// [`SpawnIdentity::apply`] (the existing seam, no new capability). Without an identity (the
+/// desktop / a bare host) the signal is sent directly. Returns the refusal (e.g. EPERM) so the
+/// caller can log it; never panics.
+#[cfg(unix)]
+pub fn send_signal(
+    identity: Option<&SpawnIdentity>,
+    target: i32,
+    signal: i32,
+) -> Result<(), String> {
+    let Some(identity) = identity else {
+        // SAFETY: kill(2) takes two integers and never dereferences memory.
+        let rc = unsafe { libc::kill(target, signal) };
+        return if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        };
+    };
+    let name = match signal {
+        libc::SIGKILL => "KILL",
+        libc::SIGTERM => "TERM",
+        libc::SIGINT => "INT",
+        libc::SIGHUP => "HUP",
+        other => return Err(format!("unsupported signal {other}")),
+    };
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("kill -s \"$1\" -- \"$2\"")
+        .arg("sh")
+        .arg(name)
+        .arg(target.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    identity.apply(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("the signal helper could not start ({})", e.kind()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        format!("the {name} signal was refused ({})", out.status)
+    } else {
+        stderr
+    })
+}
+
+#[cfg(not(unix))]
+pub fn send_signal(
+    _identity: Option<&SpawnIdentity>,
+    _target: i32,
+    _signal: i32,
+) -> Result<(), String> {
+    Err("signals are not supported on this system".into())
+}
+
 /// Clear the child's ambient, inheritable, permitted and effective capability sets before exec.
 #[cfg(target_os = "linux")]
 fn clear_capabilities() -> std::io::Result<()> {
@@ -606,6 +667,56 @@ mod tests {
             Some("00000000000000c0")
         );
         assert_eq!(capability_value(status, "CapBnd"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_signal_kills_a_child_through_the_identity_seam_and_reports_a_bad_target() {
+        let id = tests_support::identity_for_current_user(Path::new("/tmp/writer-test/writer"));
+        for identity in [None, Some(&id)] {
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 60")
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            send_signal(identity, pid, libc::SIGKILL).unwrap();
+            let status = child.wait().unwrap();
+            assert!(!status.success(), "{pid} was not killed through the helper");
+        }
+        let err = send_signal(None, i32::MAX, libc::SIGKILL).unwrap_err();
+        assert!(err.contains("No such process") || err.contains("os error"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_signal_kills_a_process_group_through_the_identity_seam() {
+        use std::os::unix::process::CommandExt;
+        let id = tests_support::identity_for_current_user(Path::new("/tmp/writer-test/writer"));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("sleep 60 & echo $!; wait");
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        {
+            use std::io::BufRead;
+            let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+            out.read_line(&mut line).unwrap();
+        }
+        let grandchild: i32 = line.trim().parse().unwrap();
+        send_signal(Some(&id), -(child.id() as i32), libc::SIGKILL).unwrap();
+        let _ = child.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // SAFETY: signal 0 only checks existence.
+            let alive = unsafe { libc::kill(grandchild, 0) } == 0;
+            if !alive || std::time::Instant::now() >= deadline {
+                assert!(!alive, "the grandchild outlived the group signal");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[cfg(not(target_os = "linux"))]

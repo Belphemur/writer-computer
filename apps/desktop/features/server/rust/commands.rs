@@ -940,11 +940,10 @@ fn capture_program(program: &Path, args: &[&str], timeout: Duration) -> Result<S
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let opts = crate::process_run::RunOptions::new(timeout).max_out(256 * 1024);
-    let out = crate::process_run::run_to_end(
+    let out = crate::process_run::run(
         &crate::features::scope::Spawner::detached(),
         cmd,
         &opts,
-        crate::process_run::Keep::Ends,
     )
     .map_err(|e| match e {
         crate::process_run::RunError::Absent => "the program was not found".to_string(),
@@ -952,10 +951,10 @@ fn capture_program(program: &Path, args: &[&str], timeout: Duration) -> Result<S
         crate::process_run::RunError::Cancelled => "the login command was stopped".to_string(),
         crate::process_run::RunError::Io(_) => "the login command could not start".to_string(),
     })?;
-    if !out.output.ok() {
+    if !out.ok() {
         return Err("the login command did not finish".into());
     }
-    Ok(out.output.stdout)
+    Ok(out.stdout)
 }
 
 #[cfg(test)]
@@ -1148,6 +1147,9 @@ pub(crate) fn docker_run_args(
     } else {
         format!("{bind}:{port}:8443")
     };
+    // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
+    // (`close::CLOSE_TOTAL`): give the container at least the host budget to drain.
+    let stop_timeout = docker_stop_timeout_secs().to_string();
     [
         "run",
         "-d",
@@ -1157,6 +1159,8 @@ pub(crate) fn docker_run_args(
         "unless-stopped",
         "--hostname",
         "writer-server",
+        "--stop-timeout",
+        &stop_timeout,
         "-p",
         &published,
         "-v",
@@ -1196,8 +1200,18 @@ pub(crate) fn docker_health_args(container: &str) -> Vec<String> {
     )
 }
 
+/// The Docker stop grace period aligned with the host's own shutdown budget (`close.rs`).
+pub(crate) fn docker_stop_timeout_secs() -> u64 {
+    crate::close::CLOSE_TOTAL.as_secs()
+}
+
 pub(crate) fn docker_stop_args(container: &str) -> Vec<String> {
-    vec!["stop".into(), container.into()]
+    vec![
+        "stop".into(),
+        "-t".into(),
+        docker_stop_timeout_secs().to_string(),
+        container.into(),
+    ]
 }
 
 pub(crate) fn docker_remove_args(container: &str) -> Vec<String> {
@@ -1777,6 +1791,17 @@ pub(crate) fn remove_host_in(
     // Docker is touched only when this record carries the Docker metadata it names: a
     // manually added host must never run `docker rm` against a default container name.
     if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
+        // Stop first so the host gets its shutdown budget instead of `rm -f`'s immediate SIGKILL.
+        let out = docker_run(
+            host.context.as_deref(),
+            &docker_stop_args(container),
+            Duration::from_secs(60),
+        )?;
+        if !docker_step_ok(&out, &["no such container"]) {
+            return Err(AppError::Refused(
+                "the server container could not be stopped".into(),
+            ));
+        }
         let out = docker_run(
             host.context.as_deref(),
             &docker_remove_args(container),

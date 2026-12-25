@@ -403,6 +403,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
         pid: other_pid(),
         at: 1,
         setting: Some("features.tables.enabled".into()),
+        run: "previous-run".into(),
     }]);
     files.write_inside(&Marker {
         id: "agent".into(),
@@ -410,6 +411,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
         pid: other_pid(),
         at: 2,
         setting: None,
+        run: "previous-run".into(),
     });
     let mut settings = settings_with(dir.path(), &[]);
     let booted = boot(dir.path(), &mut settings);

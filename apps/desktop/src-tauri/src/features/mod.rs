@@ -796,7 +796,7 @@ impl Boundary {
 pub fn boot(app_data_dir: &Path, settings: &mut Settings) -> Boot {
     let files = recovery::Files::new(app_data_dir);
     let found = files.read_all();
-    let plan = recovery::recover(&found, std::process::id(), &|key| {
+    let plan = recovery::recover(&found, recovery::run_id(), &|key| {
         settings
             .get_global_or_default(key)
             .and_then(|v| v.as_bool())

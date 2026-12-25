@@ -31,7 +31,7 @@
 //! The scope is Tauri-free except for [`FeatureScope::listen`]; the agent's pure core only sees
 //! [`Spawner`] and [`CancelToken`].
 
-use crate::spawn_identity::SpawnIdentity;
+use crate::spawn_identity::{send_signal, SpawnIdentity};
 use crate::watcher::{self, ObserverHandle, PathObserver};
 use parking_lot::{Condvar, Mutex};
 use std::any::{Any, TypeId};
@@ -250,21 +250,25 @@ impl Spawner {
                     .spawn(move || f(token))
                     .map(drop)
             }),
-            process: Arc::new(move |cmd| {
-                if let Some(id) = &for_child {
-                    id.apply(cmd);
+            process: Arc::new({
+                let identity = for_child.clone();
+                move |cmd| {
+                    if let Some(id) = &for_child {
+                        id.apply(cmd);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        cmd.process_group(0);
+                    }
+                    let child = cmd.spawn()?;
+                    let cell = Arc::new(ChildCell {
+                        pid: child.id(),
+                        done: AtomicBool::new(false),
+                        identity: identity.clone(),
+                    });
+                    Ok(ScopedChild { child, cell })
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt;
-                    cmd.process_group(0);
-                }
-                let child = cmd.spawn()?;
-                let cell = Arc::new(ChildCell {
-                    pid: child.id(),
-                    done: AtomicBool::new(false),
-                });
-                Ok(ScopedChild { child, cell })
             }),
             token: CancelToken::default(),
             identity,
@@ -274,27 +278,33 @@ impl Spawner {
 
 // ---------- processes ----------
 
+/// How long a kill waits for the child to be reaped before it gives up (a kill that could not
+/// be delivered, e.g. EPERM without the helper, must never hang the caller or the scope stop).
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
 #[cfg(unix)]
-fn kill_group(pid: u32) {
-    // SAFETY: signals the process group of a child this scope started with `process_group(0)`
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+fn kill_group(pid: u32, identity: Option<&SpawnIdentity>) {
+    // The group id is the child's pid (`process_group(0)`); the helper signals the whole group
+    // as the agent uid on the host.
+    if let Err(e) = send_signal(identity, -(pid as i32), libc::SIGKILL) {
+        log::warn!("could not kill the process group of child {pid}: {e}");
     }
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
+fn kill_group(_pid: u32, _identity: Option<&SpawnIdentity>) {}
 
 struct ChildCell {
     pid: u32,
     /// Reaped or dropped: its group id may be reused, so it is never signalled again.
     done: AtomicBool,
+    identity: Option<Arc<SpawnIdentity>>,
 }
 
 impl ChildCell {
     fn kill(&self) {
         if !self.done.load(Ordering::SeqCst) {
-            kill_group(self.pid);
+            kill_group(self.pid, self.identity.as_deref());
         }
     }
 }
@@ -352,11 +362,36 @@ impl ScopedChild {
         Ok(status)
     }
 
-    /// Kills the whole group and reaps the child.
+    /// Kills the whole group and reaps the child, waiting at most [`KILL_WAIT`] for the exit so
+    /// an undeliverable signal (EPERM) never hangs the caller or the scope stop; the failure is
+    /// logged by the group kill.
     pub fn kill(&mut self) {
         self.cell.kill();
-        let _ = self.child.kill();
-        let _ = self.wait();
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
+        let deadline = Instant::now() + KILL_WAIT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.cell.done.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    log::warn!(
+                        "child {} did not exit within {}s of the kill",
+                        self.cell.pid,
+                        KILL_WAIT.as_secs()
+                    );
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -533,6 +568,7 @@ impl FeatureScope {
         let cell = Arc::new(ChildCell {
             pid: child.id(),
             done: AtomicBool::new(false),
+            identity: self.0.identity.clone(),
         });
         parts.processes.retain(|c| !c.done.load(Ordering::SeqCst));
         parts.processes.push(Arc::clone(&cell));

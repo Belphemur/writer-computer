@@ -96,7 +96,7 @@ pub fn check_record(
     if !record.vault_open {
         return Err("the vault is not open".into());
     }
-    if record.pid <= 1 || !alive(record.pid) {
+    if record.pid == 0 || !alive(record.pid) {
         return Err("the host process is not running".into());
     }
     if now_ms.abs_diff(record.last_tick_ms) > FRESH_MS {
@@ -276,14 +276,16 @@ mod tests {
         assert!(check_record(&record(now + FRESH_MS + 1), now, |_| true)
             .unwrap_err()
             .contains("stale"));
-        // pid 0 (a process group on Unix) and pid 1 (init) are never the host.
-        for pid in [0, 1] {
-            let mut impossible = record(now);
-            impossible.pid = pid;
-            assert!(check_record(&impossible, now, |_| true)
-                .unwrap_err()
-                .contains("not running"));
-        }
+        // pid 0 (a process group on Unix) is never the host; pid 1 is the host in a container
+        // (`entrypoint.sh` execs `writer serve` as PID 1).
+        let mut impossible = record(now);
+        impossible.pid = 0;
+        assert!(check_record(&impossible, now, |_| true)
+            .unwrap_err()
+            .contains("not running"));
+        let mut init = record(now);
+        init.pid = 1;
+        assert!(check_record(&init, now, |_| true).is_ok());
     }
 
     #[test]

@@ -678,18 +678,18 @@ impl ProcManager {
         Ok(())
     }
 
-    fn signal_proc(p: &Proc, sig: Sig, group: bool) {
+    fn signal_proc(&self, p: &Proc, sig: Sig, group: bool) {
         let mut child = p.child.lock();
         // Only signal a child that has not been reaped: its pid is still ours.
         if matches!(child.try_wait(), Ok(None)) {
-            send_signal(&mut child, sig, group);
+            send_signal(&mut child, self.identity.as_deref(), sig, group);
         }
     }
 
     /// Signal one process (its whole group when `group`). The terminal event
     /// follows once it is gone. Unsupported signals are rejected before this.
     pub fn kill(&self, label: &str, id: u64, sig: Sig, group: bool) -> Result<(), String> {
-        self.with_proc(label, id, |p| Self::signal_proc(p, sig, group))
+        self.with_proc(label, id, |p| self.signal_proc(p, sig, group))
     }
 
     pub fn kill_window(&self, label: &str) {
@@ -707,7 +707,7 @@ impl ProcManager {
 
     fn kill_where(&self, pred: impl Fn(&Proc) -> bool) {
         for p in self.procs.lock().values().filter(|p| pred(p)) {
-            Self::signal_proc(p, Sig::Kill, true);
+            self.signal_proc(p, Sig::Kill, true);
         }
     }
 }
@@ -725,7 +725,12 @@ fn join_with_timeout(t: std::thread::JoinHandle<()>, limit: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn send_signal(child: &mut Child, sig: Sig, group: bool) {
+fn send_signal(
+    child: &mut Child,
+    identity: Option<&crate::spawn_identity::SpawnIdentity>,
+    sig: Sig,
+    group: bool,
+) {
     let signo = match sig {
         Sig::Term => libc::SIGTERM,
         Sig::Kill => libc::SIGKILL,
@@ -734,16 +739,22 @@ fn send_signal(child: &mut Child, sig: Sig, group: bool) {
     };
     // `process_group(0)` made the child its own group leader: pgid == pid.
     let pid = child.id() as i32;
-    unsafe {
-        libc::kill(if group { -pid } else { pid }, signo);
-    }
-    if sig == Sig::Kill {
-        let _ = child.kill();
+    let target = if group { -pid } else { pid };
+    if let Err(e) = crate::spawn_identity::send_signal(identity, target, signo) {
+        log::warn!("plugin child {pid}: could not send {signo}: {e}");
+        if sig == Sig::Kill {
+            let _ = child.kill();
+        }
     }
 }
 
 #[cfg(not(unix))]
-fn send_signal(child: &mut Child, _sig: Sig, _group: bool) {
+fn send_signal(
+    child: &mut Child,
+    _identity: Option<&crate::spawn_identity::SpawnIdentity>,
+    _sig: Sig,
+    _group: bool,
+) {
     let _ = child.kill();
 }
 

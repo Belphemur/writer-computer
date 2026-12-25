@@ -253,6 +253,23 @@ $good_opencode"
   probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-empty"
   [ "$skills" = "FAIL" ] ||
     fail "self-check: a missing SKILL.md passed the skills probe"
+  # B2 fixture: a pid that is gone passes the hang-clear check; a live pid fails it.
+  hang_tmp=$(mktemp -d)
+  trap 'rm -rf "$skills_tmp" "$probe_tmp" "$hang_tmp"' EXIT INT TERM
+  sh -c 'echo $$ > "'"$hang_tmp"'/hang.pid"'
+  check_hang_pid() {
+    [ ! -d "/proc/$1" ]
+  }
+  check_hang_pid "$(tr -d '\r\n ' < "$hang_tmp/hang.pid")" ||
+    fail "self-check: a reaped pid failed the hang-clear check"
+  sleep 30 &
+  live_pid=$!
+  if check_hang_pid "$live_pid"; then
+    kill "$live_pid" 2>/dev/null || true
+    fail "self-check: a live pid passed the hang-clear check"
+  fi
+  kill "$live_pid" 2>/dev/null || true
+  wait "$live_pid" 2>/dev/null || true
   echo "OK: verify-container self-check"
   exit 0
 fi
@@ -689,7 +706,7 @@ def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    raw = socket.create_connection(("127.0.0.1", port), timeout=20)
+    raw = socket.create_connection(("127.0.0.1", port), timeout=60)
     conn = ctx.wrap_socket(raw, server_hostname="writer-host")
     der = conn.getpeercert(binary_form=True)
     if hashlib.sha256(der).hexdigest() != pin:
@@ -730,6 +747,9 @@ def main():
         raise RuntimeError(f"host.info hostId {info.get('hostId')} != {expected_host}")
     if expected_device and info.get("deviceId") != expected_device:
         raise RuntimeError(f"host.info deviceId {info.get('deviceId')} != {expected_device}")
+    if mode == "hang":
+        print("HANG_OK")
+        return
     if mode == "token":
         print("TOKEN_OK")
         return
@@ -784,6 +804,24 @@ ok "control channel: probes, credentials.put import, credentials.status, agents.
 # capability sets, failed setuid(1001), got EACCES on /data/writer and never leaked the Claude token.
 probe_log=$(host_exec cat /data/vault/agent-probe.log)
 assert_agent_reports "$probe_log"
+
+# 9b. B2: a hanging agent CLI must be killed by the host (the host uid has no CAP_KILL; the
+# signal goes from a short-lived helper that took the agent uid). `host.info` returns on its
+# probe timeout and the hanging process is gone.
+agent_exec sh -c 'rm -f /data/agents/bin/opencode; printf "#!/bin/sh\necho \$\$ > /data/vault/hang.pid\nsleep 120\n" > /data/agents/bin/opencode; chmod 0755 /data/agents/bin/opencode'
+if ! python3 "$tmp/control.py" "$pin" "$port" hang "$token" "$host_id" > "$tmp/hang.out"; then
+  fail "host.info did not return while an agent CLI hung"
+fi
+grep -q '^HANG_OK$' "$tmp/hang.out" || fail "host.info hang check did not complete"
+hang_pid=$(host_exec cat /data/vault/hang.pid | tr -d '\r\n ')
+[ -n "$hang_pid" ] || fail "the hanging fake CLI did not record its pid"
+tries=0
+until host_exec sh -c "[ ! -d /proc/$hang_pid ]"; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 20 ]; then fail "the hanging agent CLI (pid $hang_pid) survived the probe timeout"; fi
+  sleep 0.5
+done
+ok "a hanging agent CLI is killed through the agent-uid helper and host.info returns"
 
 # 10. Identity is stable across a container recreate with the same volumes and hostname.
 device_id=$(host_exec cat /data/writer/device-id | first_line)

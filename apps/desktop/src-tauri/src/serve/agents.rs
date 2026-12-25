@@ -310,43 +310,50 @@ pub fn statuses(
 pub struct HostCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// Extra environment variables for the installer (the vendor script's install target).
-    pub env: Vec<(String, String)>,
 }
 
-/// The vendor installer's install-target environment variable for a backend.
-fn install_dir_env(backend: &str) -> Option<&'static str> {
-    match backend {
-        BACKEND_CLAUDE => Some("CLAUDE_INSTALL_DIR"),
-        BACKEND_OPENCODE => Some("OPENCODE_INSTALL_DIR"),
-        _ => None,
-    }
-}
-
-/// The pinned install-target env for an installer command (container mode only; on a bare-machine
-/// host the vendor installer keeps its own default target).
-fn install_env(identity: Option<&SpawnIdentity>, backend: &str) -> Vec<(String, String)> {
-    match (identity, install_dir_env(backend)) {
-        (Some(identity), Some(var)) => vec![(
-            var.to_string(),
-            identity.bin_dir.to_string_lossy().into_owned(),
-        )],
-        _ => Vec::new(),
-    }
-}
-
-/// An existing install of `backend` for this host: `identity.bin_dir/<name>` in container mode
-/// (only a binary already there counts as installed for the in-place updater), the normal program
-/// discovery on a bare-machine host.
+/// An existing install of `backend` for this host: the one program lookup (`find_program`)
+/// searches the host's bin dir and home folders (`$HOME/.local/bin`, `$HOME/.opencode/bin`),
+/// where the official vendor installers actually write; on a bare-machine host it is the normal
+/// program discovery.
 fn installed_binary(identity: Option<&SpawnIdentity>, backend: &str) -> Option<PathBuf> {
-    let program = program_for(backend)?;
-    match identity {
-        Some(identity) => {
-            let path = identity.bin_dir.join(program.name);
-            path.is_file().then_some(path)
-        }
-        None => find_program(None, backend),
+    find_program(identity, backend)
+}
+
+/// Makes a program the vendor installer placed under the agent home reachable at
+/// `/data/agents/bin/<name>` (the host's launcher and discovery folder) by linking it there.
+fn link_into_bin_dir(
+    identity: &SpawnIdentity,
+    backend: &str,
+    program: &Path,
+) -> Result<PathBuf, String> {
+    let name = program_for(backend)
+        .ok_or_else(|| "unknown backend".to_string())?
+        .name;
+    let target = identity.bin_dir.join(name);
+    if program == target {
+        return Ok(target);
     }
+    std::fs::create_dir_all(&identity.bin_dir)
+        .map_err(|e| format!("the agents bin folder could not be created ({})", e.kind()))?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => std::fs::remove_file(&target)
+            .map_err(|e| format!("the old agents bin link could not be replaced ({})", e.kind()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "the agents bin folder could not be read ({})",
+                e.kind()
+            ))
+        }
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(program, &target)
+        .map_err(|e| format!("the installed program could not be linked ({})", e.kind()))?;
+    #[cfg(not(unix))]
+    std::fs::copy(program, &target)
+        .map_err(|e| format!("the installed program could not be copied ({})", e.kind()))?;
+    Ok(target)
 }
 
 /// What the post-install check compares to reject a no-op update: size, mtime and inode.
@@ -383,26 +390,23 @@ pub fn install_command(
         return Err("unknown backend".into());
     }
     let existing = installed_binary(identity, backend);
-    let env = install_env(identity, backend);
     match backend {
         BACKEND_CLAUDE => {
             if let Some(program) = existing {
-                // the official CLI's own in-place installer/updater, pinned to the install dir
+                // the official CLI's own in-place installer/updater
                 return Ok(HostCommand {
                     program,
                     args: vec!["install".into()],
-                    env,
                 });
             }
-            // official install script, fetched with curl and run by bash; the install target is
-            // the host-visible /data/agents/bin (never the 0700 agent HOME)
+            // official install script, fetched with curl and run by bash; it installs under the
+            // agent home (`$HOME/.local/bin`), which `link_into_bin_dir` links into bin_dir
             Ok(HostCommand {
                 program: PathBuf::from("bash"),
                 args: vec![
                     "-c".into(),
                     "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash".into(),
                 ],
-                env,
             })
         }
         BACKEND_OPENCODE => {
@@ -410,20 +414,18 @@ pub fn install_command(
                 return Ok(HostCommand {
                     program,
                     args: vec!["upgrade".into()],
-                    env,
                 });
             }
             if update {
                 return Err("OpenCode is not installed".into());
             }
-            // official install script, output target /data/agents/bin
+            // official install script, installs under `$HOME/.opencode/bin`
             Ok(HostCommand {
                 program: PathBuf::from("bash"),
                 args: vec![
                     "-c".into(),
                     "set -o pipefail; curl -fsSL https://opencode.ai/install | bash".into(),
                 ],
-                env,
             })
         }
         _ => Err("unknown backend".into()),
@@ -458,50 +460,40 @@ pub fn install_or_update(
             &crate::plugin_env::login_path(),
             None,
         ))
-        .envs(spec.env.iter().cloned())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let opts = crate::process_run::RunOptions::new(INSTALL_TIMEOUT).max_out(64 * 1024);
-    let out = crate::process_run::run_to_end(&spawner, cmd, &opts, crate::process_run::Keep::Ends)
-        .map_err(|e| match e {
-            crate::process_run::RunError::Absent => {
-                "the installer program was not found".to_string()
-            }
-            crate::process_run::RunError::Timeout => "the installer timed out".to_string(),
-            crate::process_run::RunError::Cancelled => "the installer was stopped".to_string(),
-            crate::process_run::RunError::Io(_) => "the installer could not start".to_string(),
-        })?;
-    if !out.output.ok() {
+    let out = crate::process_run::run(&spawner, cmd, &opts).map_err(|e| match e {
+        crate::process_run::RunError::Absent => "the installer program was not found".to_string(),
+        crate::process_run::RunError::Timeout => "the installer timed out".to_string(),
+        crate::process_run::RunError::Cancelled => "the installer was stopped".to_string(),
+        crate::process_run::RunError::Io(_) => "the installer could not start".to_string(),
+    })?;
+    if !out.ok() {
         log::warn!(
             target: "serve",
             "agent install failed for {backend} (exit {})",
-            out.output.code.map_or("none".to_string(), |c| c.to_string())
+            out.code.map_or("none".to_string(), |c| c.to_string())
         );
         return Err("the installer failed".into());
     }
-    let installed = match identity {
-        Some(identity) => {
-            let path = identity
-                .bin_dir
-                .join(program_for(backend).expect("backend checked above").name);
-            path.is_file().then_some(path)
-        }
-        None => find_program(None, backend),
-    };
-    let Some(installed) = installed else {
-        log::warn!(target: "serve", "agent install finished without the binary in the agents bin folder");
+    let found = find_program(identity, backend);
+    let Some(found) = found else {
+        log::warn!(target: "serve", "agent install finished without the program installed");
         return Err(
             "the installer finished without placing the program in the agents bin folder".into(),
         );
     };
+    let installed = match identity {
+        Some(identity) => link_into_bin_dir(identity, backend, &found)?,
+        None => found,
+    };
     if let Some(before) = before_stamp {
         if binary_stamp(&installed) == Some(before) {
-            let where_ = identity
-                .map(|identity| format!(" in {}", identity.bin_dir.display()))
-                .unwrap_or_default();
-            log::warn!(target: "serve", "agent update did not replace the binary for {backend}");
-            return Err(format!("the update did not replace the binary{where_}"));
+            // The vendor updater exits 0 without touching the binary when it is already current:
+            // success with the current version (the login import below still runs).
+            log::info!(target: "serve", "agent update found {backend} already current");
         }
     }
     let info = detect_one(identity, secrets, backend);
@@ -577,6 +569,11 @@ pub fn import_opencode_auth(
             return Err("opencode auth import could not run".into());
         }
     };
+    if out.timed_out {
+        log::warn!(target: "serve", "opencode auth import timed out");
+        clear_opencode_imported(secrets);
+        return Err("opencode auth import timed out".into());
+    }
     if !out.output.ok() {
         log::warn!(target: "serve", "opencode auth import failed");
         clear_opencode_imported(secrets);
@@ -760,21 +757,21 @@ mod tests {
         );
     }
     #[test]
-    fn fresh_install_lands_in_the_host_bin_dir() {
-        for (backend, vendor, target_env, version) in [
-            ("claude", "claude", "CLAUDE_INSTALL_DIR", "2.1.325"),
-            ("opencode", "opencode", "OPENCODE_INSTALL_DIR", "2.6.4"),
+    fn fresh_install_lands_in_the_host_bin_dir_from_the_vendor_home_target() {
+        for (backend, vendor, home_dir, version) in [
+            ("claude", "claude", ".local/bin", "2.1.325"),
+            ("opencode", "opencode", ".opencode/bin", "2.6.4"),
         ] {
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let env_log = tmp.path().join(format!("{backend}.env"));
             let fake_curl = id.bin_dir.join("curl");
-            // the fake `curl` prints an installer script that records the target env and writes
-            // the fake vendor binary into that directory (no network)
+            // the vendors' official scripts ignore any install-dir override and write under the
+            // agent home; this fake does the same (no network)
             std::fs::write(
                 &fake_curl,
                 format!(
-                    "#!/bin/sh\nprintf '%s=%s\\n' {target_env} \"${{{target_env}}}\" > '{log}'\ncat <<'INSTALL'\n#!/bin/bash\nprintf 'installer=%s\\n' \"${{{target_env}}}\" >> '{log}'\nprintf '#!/bin/sh\\necho \"{version}\\n\"' > \"${{{target_env}}}/{vendor}\"\nchmod 0755 \"${{{target_env}}}/{vendor}\"\nINSTALL\n",
+                    "#!/bin/sh\nprintf 'claude_install_dir=%s\\nopencode_install_dir=%s\\n' \"${{CLAUDE_INSTALL_DIR:-unset}}\" \"${{OPENCODE_INSTALL_DIR:-unset}}\" > '{log}'\ncat <<'INSTALL'\n#!/bin/bash\nmkdir -p \"$HOME/{home_dir}\"\nprintf '#!/bin/sh\\necho \"{version}\\n\"' > \"$HOME/{home_dir}/{vendor}\"\nchmod 0755 \"$HOME/{home_dir}/{vendor}\"\nINSTALL\n",
                     log = env_log.display()
                 ),
             )
@@ -785,16 +782,19 @@ mod tests {
             assert_eq!(
                 find_program(Some(&id), backend),
                 Some(id.bin_dir.join(vendor)),
-                "{backend}: the binary landed in identity.bin_dir"
+                "{backend}: the installed program is reachable in identity.bin_dir"
+            );
+            assert!(
+                std::fs::read_to_string(id.bin_dir.join(vendor))
+                    .unwrap()
+                    .starts_with("#!/bin/sh"),
+                "{backend}: the bin_dir link resolves to the executable"
             );
             let env = std::fs::read_to_string(&env_log).unwrap();
             assert_eq!(
                 env.trim(),
-                format!(
-                    "{target_env}={bin}\ninstaller={bin}",
-                    bin = id.bin_dir.display()
-                ),
-                "{backend}"
+                "claude_install_dir=unset\nopencode_install_dir=unset",
+                "{backend}: the invented install-dir overrides are not passed"
             );
         }
     }
@@ -817,7 +817,10 @@ mod tests {
             format!(
                 r#"#!/bin/sh
 printf 'token=%s\n' "${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}" > '{log}'
-cat > '{bin}/claude' <<'CLAUDE'
+cat <<'SCRIPT'
+#!/bin/bash
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/claude" <<'CLAUDE'
 #!/bin/sh
 if [ "$1 $2" = "auth status" ]; then
   printf '%s' "${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}" > '{probe}'
@@ -826,12 +829,11 @@ if [ "$1 $2" = "auth status" ]; then
 fi
 echo '2.1.325 (Claude Code)'
 CLAUDE
-chmod 0755 '{bin}/claude'
-printf 'exit 0\n'
+chmod 0755 "$HOME/.local/bin/claude"
+SCRIPT
 "#,
                 log = env_log.display(),
                 probe = probe_log.display(),
-                bin = id.bin_dir.display(),
             ),
         )
         .unwrap();
@@ -921,16 +923,16 @@ printf 'exit 0\n'
         }
     }
 
-    /// M6: an existing binary's update pins the install dir and the post-check rejects a no-op
-    /// or wrong-place install (the binary did not change in identity.bin_dir).
+    /// B7: an "Update" on an already-current agent exits 0 without touching the binary; that is
+    /// success with the current version, not an error. A real update replaces the binary (here
+    /// in place) and the new version is reported.
     #[test]
-    fn existing_binary_update_pins_bin_dir_and_rejects_a_no_op_or_wrong_place_install() {
-        for (backend, vendor, install_arg, var, v1, v2, version2) in [
+    fn existing_binary_update_treats_a_no_op_as_success_and_reports_the_new_version() {
+        for (backend, vendor, install_arg, v1, v2, version2) in [
             (
                 "claude",
                 "claude",
                 "install",
-                "CLAUDE_INSTALL_DIR",
                 "2.1.325 (Claude Code)",
                 "2.1.326 (Claude Code)",
                 "2.1.326",
@@ -939,66 +941,40 @@ printf 'exit 0\n'
                 "opencode",
                 "opencode",
                 "upgrade",
-                "OPENCODE_INSTALL_DIR",
                 "2.6.4",
                 "2.6.5",
                 "2.6.5",
             ),
         ] {
-            // wrong place: the updater writes v2 under $HOME/.local/bin, v1 stays in bin_dir
+            // no-op: the updater exits 0 without touching the binary
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let v1_path = id.bin_dir.join(vendor);
-            let wrong_place = format!(
-                r#"#!/bin/sh
-if [ "$1" = "{install_arg}" ]; then
-  mkdir -p "$HOME/.local/bin"
-  printf '#!/bin/sh\necho "%s"\n' "{v2}" > "$HOME/.local/bin/{vendor}"
-  chmod 0755 "$HOME/.local/bin/{vendor}"
-  exit 0
-fi
-echo "{v1}"
-"#
-            );
-            std::fs::write(&v1_path, wrong_place).unwrap();
+            std::fs::write(
+                &v1_path,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"{install_arg}\" ]; then\n  exit 0\nfi\necho \"{v1}\"\n"
+                ),
+            )
+            .unwrap();
             std::fs::set_permissions(&v1_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let err = install_or_update(Some(&id), None, backend, true).unwrap_err();
-            assert!(
-                err.contains("did not replace the binary"),
-                "{backend}: {err}"
-            );
-            assert!(
-                err.contains(&id.bin_dir.display().to_string()),
-                "{backend}: {err}"
-            );
+            let version = install_or_update(Some(&id), None, backend, true).unwrap();
+            assert_eq!(version, v1.split_whitespace().next().unwrap(), "{backend}");
 
-            // right place: the updater honours the pinned install dir and replaces the binary
+            // in-place update: the updater replaces the binary with v2
             let tmp2 = host_test_tempdir();
             let id2 = current_identity_in(tmp2.path());
-            let env_log = tmp2.path().join(format!("{backend}.env"));
             let v1_path2 = id2.bin_dir.join(vendor);
-            let right_place = format!(
-                r#"#!/bin/sh
-if [ "$1" = "{install_arg}" ]; then
-  echo "{var}=${{{var}:-}}" > '{log}'
-  printf '#!/bin/sh\necho "%s"\n' "{v2}" > "${{{var}}}/{vendor}.new"
-  chmod 0755 "${{{var}}}/{vendor}.new"
-  mv "${{{var}}}/{vendor}.new" "${{{var}}}/{vendor}"
-  exit 0
-fi
-echo "{v1}"
-"#,
-                log = env_log.display()
-            );
-            std::fs::write(&v1_path2, right_place).unwrap();
+            std::fs::write(
+                &v1_path2,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"{install_arg}\" ]; then\n  printf '#!/bin/sh\\necho \"%s\"\\n' \"{v2}\" > \"$0.new\"\n  chmod 0755 \"$0.new\"\n  mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho \"{v1}\"\n"
+                ),
+            )
+            .unwrap();
             std::fs::set_permissions(&v1_path2, std::fs::Permissions::from_mode(0o755)).unwrap();
             let version = install_or_update(Some(&id2), None, backend, true).unwrap();
             assert_eq!(version, version2, "{backend}");
-            assert_eq!(
-                std::fs::read_to_string(&env_log).unwrap().trim(),
-                format!("{var}={}", id2.bin_dir.display()),
-                "{backend}: the existing-binary update pins identity.bin_dir"
-            );
             assert!(std::fs::read_to_string(&v1_path2).unwrap().contains(v2));
         }
     }
@@ -1155,35 +1131,27 @@ echo "{v1}"
 
     #[test]
     fn installer_failing_download_is_reported() {
-        for (backend, target_env) in [
-            ("claude", "CLAUDE_INSTALL_DIR"),
-            ("opencode", "OPENCODE_INSTALL_DIR"),
-        ] {
+        for backend in ["claude", "opencode"] {
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             std::fs::write(&fake_curl, "#!/bin/sh\nexit 22\n").unwrap();
             std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
             let err = install_or_update(Some(&id), None, backend, false).unwrap_err();
-            assert_eq!(err, "the installer failed", "{backend} ({target_env})");
+            assert_eq!(err, "the installer failed", "{backend}");
             assert_eq!(find_program(Some(&id), backend), None, "{backend}");
         }
     }
 
     #[test]
     fn installer_exiting_zero_without_a_binary_is_a_clear_error() {
-        for (backend, target_env) in [
-            ("claude", "CLAUDE_INSTALL_DIR"),
-            ("opencode", "OPENCODE_INSTALL_DIR"),
-        ] {
+        for backend in ["claude", "opencode"] {
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             std::fs::write(
                 &fake_curl,
-                format!(
-                    "#!/bin/sh\nprintf '%s=%s\\n' {target_env} \"${{{target_env}}}\"\ncat <<'INSTALL'\n#!/bin/bash\nexit 0\nINSTALL\n"
-                ),
+                "#!/bin/sh\ncat <<'INSTALL'\n#!/bin/bash\nexit 0\nINSTALL\n",
             )
             .unwrap();
             std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
