@@ -20,6 +20,7 @@ pub mod keys {
     pub const ENABLED: &str = "features.gateway.enabled";
 
     /// Every `gateway.*` key the schema fragment declares.
+    #[cfg(test)]
     pub const ALL: &[&str] = &[
         HOMESERVER,
         BOT_USER,
@@ -33,6 +34,7 @@ pub mod keys {
     ];
 
     /// Every `gateway.*` string setting (one `GatewayConfig` field each).
+    #[cfg(test)]
     pub const STRING_KEYS: &[&str] = &[
         HOMESERVER,
         BOT_USER,

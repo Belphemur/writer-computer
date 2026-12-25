@@ -1637,16 +1637,24 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
     std::fs::create_dir_all(root.join("Notes")).unwrap();
     std::fs::write(&unrelated, "note").unwrap();
     // unrelated notes never flag a reconcile, own-write or not
-    assert!(!rt.reconcile_on_paths(&root, &[unrelated.clone()], &[]));
-    assert!(!rt.reconcile_on_paths(&root, &[unrelated.clone()], &[unrelated.clone()]));
+    assert!(!rt.reconcile_on_paths(&root, std::slice::from_ref(&unrelated), &[]));
+    assert!(!rt.reconcile_on_paths(
+        &root,
+        std::slice::from_ref(&unrelated),
+        std::slice::from_ref(&unrelated)
+    ));
     rt.sync_pass(&engine, 100);
     assert_eq!(engine.lock().reconcile_calls(), 0);
     // a bound chat note changed outside Writer's own write reconciles
-    assert!(rt.reconcile_on_paths(&root, &[chat_path.clone()], &[]));
+    assert!(rt.reconcile_on_paths(&root, std::slice::from_ref(&chat_path), &[]));
     rt.sync_pass(&engine, 101);
     assert_eq!(engine.lock().reconcile_calls(), 1);
     // the gateway's own chat-note write does not trigger another reconcile
-    assert!(!rt.reconcile_on_paths(&root, &[chat_path.clone()], &[chat_path]));
+    assert!(!rt.reconcile_on_paths(
+        &root,
+        std::slice::from_ref(&chat_path),
+        std::slice::from_ref(&chat_path)
+    ));
     rt.sync_pass(&engine, 102);
     assert_eq!(engine.lock().reconcile_calls(), 1);
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;

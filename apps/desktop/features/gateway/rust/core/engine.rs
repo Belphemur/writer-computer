@@ -1153,7 +1153,7 @@ impl Engine {
                 }
             }
             (EngineAction::CreateRoom { hook, .. }, ActionResult::Room(result)) => {
-                self.apply_create_result(hook, result, now)
+                self.apply_create_result(*hook, result, now)
             }
             (EngineAction::JoinRoom { room, hook }, ActionResult::Joined(result)) => {
                 self.apply_join_result(room, hook, result, now)
@@ -1437,14 +1437,14 @@ impl Engine {
 
     fn apply_create_result(
         &mut self,
-        hook: Box<CreateHook>,
+        hook: CreateHook,
         result: Result<RoomId, TransportError>,
         now: u64,
     ) {
         match result {
             Ok(room) => {
                 self.counters.rooms_created += 1;
-                match *hook {
+                match hook {
                     CreateHook::New {
                         control_room,
                         project_name,
@@ -1506,7 +1506,7 @@ impl Engine {
                     e.kind.class()
                 );
                 self.last_error = Some(e.kind.class().to_string());
-                let control_room = match *hook {
+                let control_room = match hook {
                     CreateHook::New { control_room, .. }
                     | CreateHook::Open { control_room, .. } => control_room,
                 };

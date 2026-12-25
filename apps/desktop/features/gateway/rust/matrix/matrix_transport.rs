@@ -1208,6 +1208,10 @@ impl GatewayTransport for MatrixTransport {
         Ok(())
     }
 
+    // The exclusive lifecycle guard is intentionally held across the local store/client build
+    // awaits: every client operation takes the shared guard first, so no other client can touch
+    // the store while the swap installs (no lock ordering, no async lock needed).
+    #[allow(clippy::await_holding_lock)]
     fn login(&self, request: LoginRequest) -> Result<LoginInfo, TransportError> {
         let inner = Arc::clone(&self.inner);
         let homeserver = request.homeserver.trim().to_string();
