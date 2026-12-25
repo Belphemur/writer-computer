@@ -817,6 +817,24 @@ describe("server feature", () => {
     await flush();
   });
 
+  it("Show logs shows a failed start's stored reason", async () => {
+    ipc.dockerInfo.mockResolvedValue({ found: true, contexts: [] });
+    ipc.startAndPair.mockRejectedValue(new Error("the server image could not be pulled"));
+    ipc.containerLogs.mockResolvedValue("the server image could not be pulled");
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-show-logs]")!.click());
+    await flush();
+    expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", null, 80);
+    expect(container.querySelector("[data-test=server-container-logs]")!.textContent).toBe(
+      "the server image could not be pulled",
+    );
+    expect(container.textContent).not.toContain("Not available");
+  });
+
   it("Show logs shows a loading state and ignores a repeated click", async () => {
     let resolveLogs: (v: unknown) => void = () => {};
     ipc.dockerInfo.mockResolvedValue({ found: true, contexts: [] });

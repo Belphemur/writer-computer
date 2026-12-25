@@ -487,6 +487,40 @@ pub async fn server_info<R: Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn store_paired<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    paired: &control::Paired,
+    name: String,
+    address: String,
+    pin: String,
+    context: Option<String>,
+    container: Option<String>,
+    data_volume: Option<String>,
+    vault_volume: Option<String>,
+) -> Result<HostRecord, String> {
+    let mut record = HostRecord {
+        id: paired.host_id.clone(),
+        name,
+        address,
+        host_id: paired.host_id.clone(),
+        device_id: paired.host_device_id.clone(),
+        version: Some(paired.host_version.clone()),
+        last_seen: Some(crate::features::recovery::now_ms() as f64),
+        context,
+        container,
+        data_volume,
+        vault_volume,
+    };
+    // The paired host supplies these fields: apply the same trim + validation as every other
+    // record write before saving, so a malformed version/device id never lands in servers.json.
+    trim_record(&mut record);
+    validate_host_record(&record)?;
+    let secrets = secrets_of(app).map_err(|e| e.to_string())?;
+    let data = app_data(app).map_err(|e| e.to_string())?;
+    store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pair_and_store<R: Runtime>(
     app: &tauri::AppHandle<R>,
     name: String,
@@ -504,22 +538,17 @@ fn pair_and_store<R: Runtime>(
     if paired.host_id != expected_host_id {
         return Err("the host identity did not match the pairing output".into());
     }
-    let secrets = secrets_of(app).map_err(|e| e.to_string())?;
-    let data = app_data(app).map_err(|e| e.to_string())?;
-    let record = HostRecord {
-        id: paired.host_id.clone(),
+    store_paired(
+        app,
+        &paired,
         name,
         address,
-        host_id: paired.host_id,
-        device_id: paired.host_device_id,
-        version: Some(paired.host_version),
-        last_seen: Some(crate::features::recovery::now_ms() as f64),
+        pin,
         context,
         container,
         data_volume,
         vault_volume,
-    };
-    store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))
+    )
 }
 
 #[tauri::command]
@@ -596,6 +625,9 @@ pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
         }
         text.push_str(stderr);
     }
+    // Redact before the cap so a secret crossing the cut is still replaced; the cap then bounds
+    // the (possibly longer) redacted text.
+    let mut text = crate::logging::redact(&text);
     let cap = 64 * 1024;
     if text.len() > cap {
         let mut cut = cap;
@@ -608,9 +640,11 @@ pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
 }
 
 /// Store one failed start's bounded error reason when the container's own logs were not
-/// captured, so "Show logs" always tells the same truth as the error.
+/// captured, so "Show logs" always tells the same truth as the error. Redacted like every
+/// other shown/stored container log.
 fn store_failed_reason(data: &Path, context: Option<&str>, container: &str, reason: &str) {
-    let reason = bounded_tail(reason, 2048);
+    let redacted = crate::logging::redact(reason);
+    let reason = bounded_tail(&redacted, 2048);
     if reason.is_empty() {
         return;
     }
@@ -655,14 +689,8 @@ pub async fn server_container_logs<R: Runtime>(
                 return Err(AppError::Refused("the log line count is invalid".into()));
             }
         }
-        let args = docker_logs_args(&container, lines);
-        let live = docker_run(context_norm, &args, Duration::from_secs(30));
-        if let Ok(out) = &live {
-            if out.ok() {
-                return Ok(combined_log_text(out.stdout.clone(), &out.stderr));
-            }
-        }
-        // the failed-start container was removed: fall back to the logs captured before removal
+        // A failed start's stored logs/reason are that attempt's diagnosis: return them before
+        // any Docker call, so a pre-existing or unrelated container is never read for it.
         if let Ok(data) = app_data(&app) {
             if let Ok(Some(text)) = store::failed_logs(&data, &container, context_norm) {
                 if !text.is_empty() {
@@ -670,8 +698,14 @@ pub async fn server_container_logs<R: Runtime>(
                 }
             }
         }
+        let args = docker_logs_args(&container, lines);
+        let live = docker_run(context_norm, &args, Duration::from_secs(30));
+        if let Ok(out) = &live {
+            if out.ok() {
+                return Ok(combined_log_text(out.stdout.clone(), &out.stderr));
+            }
+        }
         match live {
-            Ok(out) if out.ok() => Ok(combined_log_text(out.stdout, &out.stderr)),
             Ok(_) => Err(AppError::Refused(
                 "the container logs are not available".into(),
             )),
@@ -1511,26 +1545,39 @@ pub async fn server_start_and_pair<R: Runtime>(
         let container = "writer-server".to_string();
         // A pre-existing container of that name is the user's (a running host, a stale record or
         // an unrelated container): refuse cleanly and never log or remove it.
-        let existed_before = container_exists(context.as_deref(), &container)?;
-        if existed_before {
-            return Err(AppError::Refused(docker_name_conflict(&container)));
+        if container_exists(context.as_deref(), &container)? {
+            let message = docker_name_conflict(&container);
+            store_failed_reason(&data, context.as_deref(), &container, &message);
+            return Err(AppError::Refused(message));
         }
         // image check / pull on Start
-        let inspect = docker_run(
+        let inspect = match docker_run(
             context.as_deref(),
             &["image".into(), "inspect".into(), image.clone()],
             Duration::from_secs(30),
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                store_failed_reason(&data, context.as_deref(), &container, &e.to_string());
+                return Err(e);
+            }
+        };
         if !inspect.ok() {
-            let pulled = docker_run(
+            let pulled = match docker_run(
                 context.as_deref(),
                 &["pull".into(), image.clone()],
                 Duration::from_secs(600),
-            )?;
+            ) {
+                Ok(out) => out,
+                Err(e) => {
+                    store_failed_reason(&data, context.as_deref(), &container, &e.to_string());
+                    return Err(e);
+                }
+            };
             if !pulled.ok() {
-                return Err(AppError::Refused(
-                    "the server image could not be pulled".into(),
-                ));
+                let message = "the server image could not be pulled".to_string();
+                store_failed_reason(&data, context.as_deref(), &container, &message);
+                return Err(AppError::Refused(message));
             }
         }
         let run_args =
@@ -1538,12 +1585,7 @@ pub async fn server_start_and_pair<R: Runtime>(
         let started = match docker_run(context.as_deref(), &run_args, Duration::from_secs(60)) {
             Ok(out) => out,
             Err(e) => {
-                let captured = if !existed_before {
-                    cleanup_failed_start(&data, context.as_deref(), &container)
-                } else {
-                    false
-                };
-                if !captured {
+                if !cleanup_failed_start(&data, context.as_deref(), &container) {
                     store_failed_reason(&data, context.as_deref(), &container, &e.to_string());
                 }
                 return Err(e);
@@ -1553,18 +1595,17 @@ pub async fn server_start_and_pair<R: Runtime>(
             // A race can create the name between the probe and `docker run`: Docker's own name
             // conflict is still a refusal, never a reason to remove that other container.
             if output_is_name_conflict(&started) {
-                return Err(AppError::Refused(docker_name_conflict(&container)));
+                let message = docker_name_conflict(&container);
+                store_failed_reason(&data, context.as_deref(), &container, &message);
+                return Err(AppError::Refused(message));
             }
-            let reason = bounded_tail(&started.stderr, 2048);
-            let captured = if !existed_before {
-                cleanup_failed_start(&data, context.as_deref(), &container)
-            } else {
-                false
-            };
+            let redacted = crate::logging::redact(&started.stderr);
+            let reason = bounded_tail(&redacted, 2048).to_string();
+            let captured = cleanup_failed_start(&data, context.as_deref(), &container);
             // When Docker refused before creating a container there are no container logs to show:
             // store Docker's own reason (bounded) so "Show logs" tells the same truth as the error.
             if !captured {
-                store_failed_reason(&data, context.as_deref(), &container, &started.stderr);
+                store_failed_reason(&data, context.as_deref(), &container, &reason);
             }
             let message = if reason.is_empty() {
                 "the server container could not start".to_string()

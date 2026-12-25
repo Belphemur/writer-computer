@@ -896,6 +896,93 @@ fn server_pair_trims_the_host_id_and_pairing_code_before_pairing() {
     join.join().unwrap();
 }
 
+/// LOW 3: pairing stores a validated record — a host-supplied host_id, device id or version
+/// that violates the HostRecord invariants is refused before anything is written.
+#[test]
+fn paired_record_validates_host_supplied_fields_before_storing() {
+    let _g = app_lock();
+    let app = app();
+    let paired = |host_id: &str, device_id: &str, version: &str| control::Paired {
+        token: "tok".into(),
+        host_device_id: device_id.into(),
+        host_id: host_id.into(),
+        host_version: version.into(),
+    };
+    let store = |p: &control::Paired| {
+        commands::store_paired(
+            app.handle(),
+            p,
+            "Studio".into(),
+            "127.0.0.1:8443".into(),
+            "pin".into(),
+            None,
+            Some("writer-server".into()),
+            Some("writer-data".into()),
+            Some("writer-vault".into()),
+        )
+    };
+    let id = "0123456789abcdef0123456789abcdef";
+    assert!(
+        store(&paired("bad\nid", id, "0.16.0"))
+            .unwrap_err()
+            .contains("host id"),
+        "an invalid host_id is refused"
+    );
+    let too_long_id = "a".repeat(65);
+    assert!(
+        store(&paired(&too_long_id, id, "0.16.0"))
+            .unwrap_err()
+            .contains("host id"),
+        "an over-long host_id is refused"
+    );
+    assert!(
+        store(&paired(id, "bad device", "0.16.0"))
+            .unwrap_err()
+            .contains("device id"),
+        "an invalid device id is refused"
+    );
+    let too_long_device = "d".repeat(65);
+    assert!(
+        store(&paired(id, &too_long_device, "0.16.0"))
+            .unwrap_err()
+            .contains("device id"),
+        "an over-long device id is refused"
+    );
+    assert!(
+        store(&paired(id, id, "0.16\n0"))
+            .unwrap_err()
+            .contains("version"),
+        "a control-character version is refused"
+    );
+    let too_long_version = "v".repeat(65);
+    assert!(
+        store(&paired(id, id, &too_long_version))
+            .unwrap_err()
+            .contains("version"),
+        "an over-long version is refused"
+    );
+    assert_eq!(
+        call(&app, "server_hosts_list", json!({})).unwrap(),
+        json!([]),
+        "no invalid record was written"
+    );
+
+    let saved = store(&paired(id, id, " 0.16.0 ")).unwrap();
+    assert_eq!(saved.id, id);
+    assert_eq!(saved.host_id, id);
+    assert_eq!(saved.device_id, id);
+    assert_eq!(saved.version.as_deref(), Some("0.16.0"));
+    assert_eq!(
+        call(&app, "server_hosts_list", json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    call(&app, "server_host_remove", json!({"id": id})).unwrap();
+}
+
 #[test]
 fn vault_target_keeps_a_bind_path_and_names_a_volume_for_a_blank_path() {
     assert_eq!(
@@ -1236,6 +1323,14 @@ exit 0
     assert_eq!(record["hostId"].as_str(), Some(identity.host_id.as_str()));
     assert_eq!(record["container"], "writer-server");
     assert!(run_succeeded.exists(), "the second docker run succeeded");
+    // a successful start leaves no stored failed log, so Show logs returns the live docker logs
+    let live = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    assert_eq!(live, json!("startup log sentinel\n"));
 
     call(&app, "server_host_remove", json!({"id": record["id"]})).unwrap();
     if let Ok(data) = app.path().app_data_dir() {
@@ -1441,21 +1536,19 @@ exit 0
     assert!(err.contains("could not be pulled"), "{err}");
     assert_eq!(
         store::failed_logs(&data, "writer-server", None).unwrap(),
-        None,
-        "the previous attempt's log is cleared before the probe/pull"
+        Some("the server image could not be pulled".to_string()),
+        "the previous attempt's log is cleared and the pull failure reason is stored"
     );
-    let err = call(
+    let shown = call(
         &app,
         "server_container_logs",
         json!({"container": "writer-server", "context": null, "lines": 80}),
     )
-    .expect_err("docker logs failed and no stored log is left");
-    assert!(
-        err.contains("the container logs are not available"),
-        "{err}"
-    );
-    assert!(!err.contains("earlier diagnosis"), "{err}");
-    assert!(!err.contains("No such container"), "{err}");
+    .unwrap();
+    let shown = shown.as_str().unwrap();
+    assert!(shown.contains("could not be pulled"), "{shown}");
+    assert!(!shown.contains("earlier diagnosis"), "{shown}");
+    assert!(!shown.contains("No such container"), "{shown}");
     let _ = store::set_failed_logs(&data, None);
 }
 
@@ -1658,9 +1751,25 @@ exit 0
     assert!(logged.lines().all(|l| !l.starts_with("logs")), "{logged}");
     assert!(!logged.contains("rm -f"), "{logged}");
     assert!(!ran.exists() && !logs.exists() && !removed.exists());
-    assert!(store::failed_logs(&data, "writer-server", None)
+    let stored = store::failed_logs(&data, "writer-server", None)
         .unwrap()
-        .is_none());
+        .expect("the refusal reason is stored for Show logs");
+    assert!(stored.contains("already exists"), "{stored}");
+    // Show logs returns the stored refusal reason without reading the pre-existing container
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    let shown = shown.as_str().unwrap();
+    assert!(shown.contains("already exists"), "{shown}");
+    assert!(!shown.contains("live host logs"), "{shown}");
+    assert!(
+        !logs.exists(),
+        "Show logs never reads the pre-existing container's logs"
+    );
+    let _ = store::set_failed_logs(&data, None);
 }
 
 /// H1 (b): the probe said absent but `docker run` reports a name conflict (a race): still a clean
@@ -1706,9 +1815,11 @@ exit 0
     );
     assert!(!logged.contains("rm -f"), "{logged}");
     assert!(!logs.exists() && !removed.exists());
-    assert!(store::failed_logs(&data, "writer-server", None)
+    let stored = store::failed_logs(&data, "writer-server", None)
         .unwrap()
-        .is_none());
+        .expect("the raced conflict refusal is stored for Show logs");
+    assert!(stored.contains("already exists"), "{stored}");
+    let _ = store::set_failed_logs(&data, None);
 }
 
 /// H1 (d): when the probe itself cannot reach Docker, the probe's error is returned and nothing
@@ -1848,6 +1959,111 @@ fn combined_log_text_truncates_on_a_char_boundary() {
     let cut = commands::combined_log_text(joined, "tail");
     assert_eq!(cut.len(), cap - 1);
     assert!(cut.is_char_boundary(cut.len()));
+}
+
+/// M1: container logs (stdout + stderr) are redacted before the 64 KiB cap, so a token crossing
+/// the cut never leaks and the returned text is bounded valid UTF-8.
+#[test]
+fn combined_log_text_redacts_secrets_before_the_cap() {
+    let cap = 64 * 1024;
+    let secret = "sk-ant-oat01-secret-secret-1234";
+    let bearer = "abcdef-token-that-must-not-leak";
+    let long = format!(
+        "Authorization: Bearer {bearer}\n{secret}\n{}\nend",
+        "é".repeat(cap / 2 + 100)
+    );
+    let cut = commands::combined_log_text(long, "");
+    assert_eq!(cut.len(), cap);
+    assert!(cut.is_char_boundary(cut.len()));
+    assert!(!cut.contains(bearer), "bearer leaked");
+    assert!(!cut.contains(secret), "sk token leaked");
+    assert!(cut.contains("Authorization: [redacted]"), "{cut:.120}");
+
+    let out = commands::combined_log_text(
+        "stdout line\n".into(),
+        &format!("Authorization: Bearer {bearer}\n{secret}\n"),
+    );
+    assert!(!out.contains(bearer) && !out.contains(secret), "{out}");
+    assert!(out.contains("[redacted]"), "{out}");
+    assert!(out.ends_with('\n'));
+}
+
+/// M1: live `docker logs` and the stored failed-start logs are redacted, never the raw token.
+#[test]
+fn container_logs_are_redacted_live_and_in_the_stored_failed_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let container = dir.path().join("container.exists");
+    let secret = "sk-ant-oat01-e2e-secret-1234";
+    let bearer = "e2e-bearer-token-secret";
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+if [ "$1" = "run" ]; then touch '{container}'; exit 0; fi
+if [ "$1" = "inspect" ]; then echo true; exit 0; fi
+case "$*" in
+  *"serve health"*) exit 0;;
+  *"serve pair"*) echo 'not a pairing line'; exit 0;;
+esac
+if [ "$1" = "logs" ]; then
+  echo 'startup log line'
+  echo 'Authorization: Bearer {bearer}' >&2
+  echo '{secret}' >&2
+  exit 0
+fi
+if [ "$1 $2" = "rm -f" ]; then rm -f '{container}'; exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            container = container.display(),
+            bearer = bearer,
+            secret = secret,
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let _ = store::set_failed_logs(&data, None);
+    let live = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    let live = live.as_str().unwrap();
+    assert!(live.contains("startup log line"), "{live}");
+    assert!(!live.contains(secret) && !live.contains(bearer), "{live}");
+    assert!(live.contains("[redacted]"), "{live}");
+
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("pairing output"), "{err}");
+    let stored = store::failed_logs(&data, "writer-server", None)
+        .unwrap()
+        .expect("the failed start captured the container logs");
+    assert!(
+        !stored.contains(secret) && !stored.contains(bearer),
+        "{stored}"
+    );
+    assert!(stored.contains("[redacted]"), "{stored}");
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    let shown = shown.as_str().unwrap();
+    assert!(
+        !shown.contains(secret) && !shown.contains(bearer),
+        "{shown}"
+    );
+    assert!(shown.contains("[redacted]"), "{shown}");
+    let _ = store::set_failed_logs(&data, None);
 }
 
 #[test]
