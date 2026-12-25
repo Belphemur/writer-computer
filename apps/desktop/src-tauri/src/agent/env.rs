@@ -141,7 +141,8 @@ fn child_env_on_with(
             // the host's operator-exported CLI credentials (CLAUDE_CODE_* / ANTHROPIC_* and the
             // rest of the CLI's secret family) never reach a host child: the host's own secret
             // store supplies them only through `injected` (SPECs/server-mode-spec.md §5.4)
-            let host_drops_cli_secret = identity.is_some() && cli_needs(&k);
+            let host_drops_cli_secret =
+                identity.is_some() && (cli_needs(&k) || k.starts_with("ANTHROPIC_"));
             if allowed(&k) && !host_drops_cli_secret {
                 out.push((k, v));
             }
@@ -329,6 +330,8 @@ mod tests {
             ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-operator-secret"),
             ("ANTHROPIC_API_KEY", "sk-ant-api-key"),
             ("ANTHROPIC_AUTH_TOKEN", "auth-token"),
+            ("ANTHROPIC_BASE_URL", "https://proxy.example"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: secret"),
             ("CLOUD_ML_REGION", "us-east5"),
             ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
             ("GOOGLE_APPLICATION_CREDENTIALS", "/g"),
@@ -353,6 +356,8 @@ mod tests {
             "CLAUDE_CODE_OAUTH_TOKEN",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
             "CLOUD_ML_REGION",
             "AWS_SECRET_ACCESS_KEY",
             "GOOGLE_APPLICATION_CREDENTIALS",
@@ -368,7 +373,10 @@ mod tests {
         // the explicit injected list is the one way a credential reaches a host child
         let injected = env(
             Some(&identity),
-            &[("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-injected")],
+            &[
+                ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-injected"),
+                ("ANTHROPIC_BASE_URL", "https://injected.example"),
+            ],
         );
         assert_eq!(
             injected
@@ -378,7 +386,16 @@ mod tests {
                 .1,
             "sk-ant-injected"
         );
+        assert_eq!(
+            injected
+                .iter()
+                .find(|(k, _)| k == "ANTHROPIC_BASE_URL")
+                .unwrap()
+                .1,
+            "https://injected.example"
+        );
         assert!(!names(&injected).contains(&"ANTHROPIC_API_KEY"));
+        assert!(!names(&injected).contains(&"ANTHROPIC_CUSTOM_HEADERS"));
         // the desktop (no identity) keeps its process environment as before
         let desktop = env(None, &[]);
         assert_eq!(

@@ -67,6 +67,7 @@ agent_field() {
 assert_agent_reports() {
   log_text="$1"
   printf '%s\n' "$log_text" | grep -q '^name=' || fail "no agent probes ran"
+  printf '%s\n' "$log_text" | grep -q '^name=opencode ' || fail "the OpenCode probe did not run"
   nl='
 '
   remaining="$log_text"
@@ -180,6 +181,9 @@ $good_opencode"
   fi
   if (assert_agent_reports "$(printf '%s\n' "$good_opencode")") 2>/dev/null; then
     fail "self-check: a log without a Claude token probe passed"
+  fi
+  if (assert_agent_reports "$(printf '%s\n' "$good_claude")") 2>/dev/null; then
+    fail "self-check: a log without an OpenCode probe passed"
   fi
   uuid_fixture='3f9c2b6e-7a41-4d8e-9a10-5b6c7d8e9f01'
   got=$(printf '%s\n%s\n%s\n' "$uuid_fixture" writer-server '' | first_line)
