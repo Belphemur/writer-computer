@@ -1,0 +1,569 @@
+//! Message rendering, splitting and cards (SPECs/server-mode-spec.md §6.6–§6.7). Pure: no IO.
+
+use crate::agent::events::Question;
+use serde_json::Value;
+
+/// The Matrix message size bound: messages over this are split at paragraph then line boundaries
+/// (16 KiB, safe under Matrix's 64 KiB event limit after encryption/base64 overhead).
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+/// The approval card cap in characters. Shell commands are never truncated; over this they are
+/// auto-denied with [`TOO_LONG_SHELL`].
+pub const APPROVAL_CARD_MAX_CHARS: usize = 8_000;
+/// The Changes block lists at most this many `+a −b path` lines.
+pub const CHANGES_LIST_MAX: usize = 10;
+/// A diff excerpt is included only when the turn's total changed lines are at most this.
+pub const CHANGES_EXCERPT_LIMIT: u32 = 60;
+/// The fenced diff excerpt is bounded to this many lines.
+pub const CHANGES_EXCERPT_LINES_MAX: usize = 24;
+
+pub const TOO_LONG_SHELL: &str = "Too long to approve from chat — run it on the desktop";
+pub const TRUNCATED_CARD: &str = "truncated — deny or use the desktop";
+pub const REVIEW_DESKTOP: &str = "Review the diff on the desktop.";
+pub const APPROVAL_ALLOW: &str = "✅";
+pub const APPROVAL_DENY: &str = "❌";
+
+/// One changed path of a turn, as the changes block shows it (never the file's contents).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangesBlock {
+    pub turn_id: String,
+    pub files: Vec<ChangeEntry>,
+}
+
+/// The compact Changes block appended to a turn's final message: `Changed N notes`, up to 10
+/// `+a −b path` lines, then either a bounded fenced excerpt (total changed lines ≤ 60) or one
+/// line pointing at the desktop.
+pub fn changes_text(changes: &ChangesBlock, excerpt: Option<&[String]>) -> Option<String> {
+    if changes.files.is_empty() {
+        return None;
+    }
+    let total: u32 = changes
+        .files
+        .iter()
+        .map(|f| f.added.saturating_add(f.removed))
+        .sum();
+    let mut out = String::new();
+    out.push_str(&format!("Changed {} notes\n", changes.files.len()));
+    for f in changes.files.iter().take(CHANGES_LIST_MAX) {
+        out.push_str(&format!("+{} −{} {}\n", f.added, f.removed, f.path));
+    }
+    if total <= CHANGES_EXCERPT_LIMIT {
+        if let Some(lines) = excerpt.filter(|l| !l.is_empty()) {
+            out.push_str("```diff\n");
+            for line in lines.iter().take(CHANGES_EXCERPT_LINES_MAX) {
+                out.push_str(line);
+                if !line.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            out.push_str("```\n");
+        }
+    } else {
+        out.push_str(REVIEW_DESKTOP);
+        out.push('\n');
+    }
+    Some(out.trim_end().to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCard {
+    pub body: String,
+    /// Can a verified reaction allow it? Truncated cards can only be denied.
+    pub approvable: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    Card(ApprovalCard),
+    /// A shell command over the cap: auto-deny, no approvable card; the bot posts this line.
+    TooLongShell,
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    format!("{head}…")
+}
+
+/// The approval card for a permission request. Shell tools are never truncated (over the cap is
+/// auto-denied); other tools over the cap show a bounded head marked truncated and take no
+/// approve reaction.
+pub fn approval_card(
+    tool: &str,
+    description: Option<&str>,
+    input: &Value,
+    shell: bool,
+) -> ApprovalOutcome {
+    let args_text = if shell {
+        match input.get("command").and_then(Value::as_str) {
+            Some(command) => command.to_string(),
+            None => serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string()),
+        }
+    } else {
+        serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
+    };
+    let over = args_text.chars().count() > APPROVAL_CARD_MAX_CHARS;
+    if shell && over {
+        return ApprovalOutcome::TooLongShell;
+    }
+    let mut body = String::new();
+    body.push_str(&format!("Permission: {tool}\n"));
+    if let Some(d) = description.filter(|d| !d.trim().is_empty()) {
+        body.push_str(&format!("{}\n", d.trim()));
+    }
+    if over {
+        let head = truncate_chars(&args_text, APPROVAL_CARD_MAX_CHARS);
+        body.push_str(&head);
+        body.push_str(&format!(
+            "\n\n{TRUNCATED_CARD}\nReact {APPROVAL_DENY} to deny."
+        ));
+        return ApprovalOutcome::Card(ApprovalCard {
+            body,
+            approvable: false,
+            truncated: true,
+        });
+    }
+    body.push_str(&args_text);
+    body.push_str(&format!(
+        "\n\nReact {APPROVAL_ALLOW} to allow once, {APPROVAL_DENY} to deny."
+    ));
+    ApprovalOutcome::Card(ApprovalCard {
+        body,
+        approvable: true,
+        truncated: false,
+    })
+}
+
+/// The numbered questions card: single question options are `1. label`, multiple questions use
+/// `<q><letter>` tokens (`1a`, `2b`).
+pub fn question_card(questions: &[Question]) -> String {
+    let mut out = String::new();
+    if questions.len() == 1 {
+        let q = &questions[0];
+        out.push_str(&format!("Question: {}\n{}\n", q.header, q.question));
+        for (i, opt) in q.options.iter().enumerate() {
+            out.push_str(&format!("{}. {}", i + 1, opt.label));
+            if !opt.description.trim().is_empty() {
+                out.push_str(&format!(" — {}", opt.description.trim()));
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "Reply with an option number ({}){}. No free text.",
+            if q.multi_select { "1 2" } else { "1" },
+            if q.multi_select { " or 1a 2b" } else { "" }
+        ));
+    } else {
+        for (qi, q) in questions.iter().enumerate() {
+            out.push_str(&format!("{}. {}: {}\n", qi + 1, q.header, q.question));
+            for (oi, opt) in q.options.iter().enumerate() {
+                let letter = (b'a' + oi as u8) as char;
+                out.push_str(&format!("   {}{}. {}", qi + 1, letter, opt.label));
+                if !opt.description.trim().is_empty() {
+                    out.push_str(&format!(" — {}", opt.description.trim()));
+                }
+                out.push('\n');
+            }
+        }
+        out.push_str("Reply with <question><letter> tokens (1a 2b). No free text.");
+    }
+    out
+}
+
+/// The secret-request line: the secret names only, never a value (§6.7).
+pub fn secret_request_text(names: &[String], host_name: &str) -> String {
+    let label = if names.is_empty() {
+        "a secret".to_string()
+    } else {
+        names.join(", ")
+    };
+    format!("Enter {label} on the desktop: Server → {host_name} → Secrets.")
+}
+
+fn fence_marker(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    for ch in ['`', '~'] {
+        let n = t.chars().take_while(|c| *c == ch).count();
+        if n >= 3 {
+            return Some(std::iter::repeat(ch).take(n).collect());
+        }
+    }
+    None
+}
+
+/// Split into paragraph blocks, never on blank lines inside a code fence. Blocks keep their own
+/// trailing newlines when present.
+fn split_blocks(text: &str) -> Vec<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut fence: Option<String> = None;
+    for line in text.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\n', '\r']);
+        let trimmed = stripped.trim();
+        if let Some(marker) = fence_marker(stripped) {
+            match &fence {
+                None => fence = Some(marker),
+                Some(open) if marker.starts_with(open.as_str()) && trimmed.starts_with(open) => {
+                    fence = None
+                }
+                Some(_) => {}
+            }
+        }
+        if trimmed.is_empty() && fence.is_none() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push_str(line);
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    blocks
+}
+
+fn marker_line(marker: &str) -> String {
+    format!("{marker}\n")
+}
+
+/// Split one oversized block at line boundaries, closing and reopening an open code fence at
+/// each split so no part ever breaks inside a fence. A single line longer than the budget is
+/// hard-cut at a UTF-8 character boundary.
+fn split_block_lines(block: &str, budget: usize, bodies: &mut Vec<String>, current: &mut String) {
+    let mut fence: Option<String> = None;
+    for line in block.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\n', '\r']);
+        let opens = fence_marker(stripped);
+        let is_fence_toggle = match (&fence, &opens) {
+            (None, Some(_)) => true,
+            (Some(open), Some(m)) => {
+                m.starts_with(open.as_str()) && stripped.trim().starts_with(open)
+            }
+            _ => false,
+        };
+        let line_len = line.len();
+        // How much room is left in the current body, reserving a closing fence if one is open.
+        let close_reserve = fence.as_ref().map_or(0, |m| marker_line(m).len());
+        let fits = !current.is_empty() && current.len() + line_len + close_reserve <= budget;
+        if !fits {
+            if !current.is_empty() {
+                if let Some(m) = &fence {
+                    current.push_str(&marker_line(m));
+                }
+                bodies.push(std::mem::take(current));
+                if let Some(m) = &fence {
+                    current.push_str(&marker_line(m));
+                }
+            } else if let Some(m) = &fence {
+                // current empty inside a fence: open it
+                current.push_str(&marker_line(m));
+            }
+        }
+        if line_len <= budget.saturating_sub(current.len() + close_reserve) {
+            current.push_str(line);
+            if is_fence_toggle {
+                fence = match &fence {
+                    None => opens,
+                    Some(_) => None,
+                };
+            }
+            continue;
+        }
+        // A single huge line: cut at char boundaries. Close/reopen fences around each cut.
+        let mut rest: &str = line;
+        while !rest.is_empty() {
+            let close_reserve = fence.as_ref().map_or(0, |m| marker_line(m).len());
+            let avail = budget.saturating_sub(current.len() + close_reserve).max(1);
+            let mut cut = 0usize;
+            for (idx, ch) in rest.char_indices() {
+                if idx + ch.len_utf8() > avail {
+                    break;
+                }
+                cut = idx + ch.len_utf8();
+            }
+            if cut == 0 {
+                cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            }
+            current.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            if !rest.is_empty() {
+                if let Some(m) = &fence {
+                    current.push_str(&marker_line(m));
+                }
+                bodies.push(std::mem::take(current));
+                if let Some(m) = &fence {
+                    current.push_str(&marker_line(m));
+                }
+            }
+        }
+        if is_fence_toggle {
+            fence = match &fence {
+                None => opens,
+                Some(_) => None,
+            };
+        }
+    }
+}
+
+/// Split `text` for Matrix when it exceeds `max_bytes`. Returns one part when it fits (no part
+/// markers); otherwise parts at paragraph then line boundaries, never inside a code fence, with
+/// `(i/n)` markers only when split.
+pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.len() <= max_bytes {
+        return vec![text.to_string()];
+    }
+    // reserve room for a `(100/100)\n` marker on every part
+    let budget = max_bytes.saturating_sub(16).max(32);
+    let mut bodies: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for block in split_blocks(text) {
+        let sep = if current.is_empty() { "" } else { "\n\n" };
+        let trimmed_block = block.trim_end_matches('\n');
+        if current.len() + sep.len() + trimmed_block.len() <= budget {
+            current.push_str(sep);
+            current.push_str(trimmed_block);
+        } else {
+            if !current.is_empty() {
+                bodies.push(std::mem::take(&mut current));
+            }
+            if trimmed_block.len() <= budget {
+                current.push_str(trimmed_block);
+            } else {
+                split_block_lines(&block, budget, &mut bodies, &mut current);
+            }
+        }
+    }
+    if !current.is_empty() {
+        bodies.push(current);
+    }
+    let n = bodies.len();
+    if n <= 1 {
+        return bodies;
+    }
+    bodies
+        .into_iter()
+        .enumerate()
+        .map(|(i, body)| format!("({}/{})\n{body}", i + 1, n))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::events::{Question, QuestionOption};
+    use serde_json::json;
+
+    #[test]
+    fn short_text_is_one_part_with_no_marker() {
+        assert_eq!(split_message("hello", MAX_MESSAGE_BYTES), vec!["hello"]);
+        let short = "a".repeat(MAX_MESSAGE_BYTES);
+        assert_eq!(split_message(&short, MAX_MESSAGE_BYTES).len(), 1);
+    }
+
+    #[test]
+    fn large_text_splits_at_paragraphs_and_marks_the_parts() {
+        let para = "x".repeat(600);
+        let text = (0..10)
+            .map(|_| para.clone())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let parts = split_message(&text, 1300);
+        assert!(parts.len() > 1);
+        for (i, p) in parts.iter().enumerate() {
+            assert!(p.starts_with(&format!("({}/{})\n", i + 1, parts.len())));
+            assert!(p.len() <= 1300 + 16, "{} > 1300", p.len());
+        }
+        // paragraphs are not broken mid-line: every body is whole paragraphs
+        for p in &parts {
+            let body = p.split_once('\n').unwrap().1;
+            for para in body.split("\n\n") {
+                assert!(!para.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_never_breaks_inside_a_code_fence() {
+        let code = (0..40)
+            .map(|i| format!("line {i} of the code\n"))
+            .collect::<String>();
+        let text = format!("Intro\n\n```rust\n{code}```\n\nOutro");
+        let parts = split_message(&text, 400);
+        assert!(parts.len() > 1);
+        let mut total_fences = 0;
+        for p in &parts {
+            let body = p.split_once('\n').unwrap().1;
+            let fences = body
+                .lines()
+                .filter(|l| l.trim_start().starts_with("```"))
+                .count();
+            assert_eq!(fences % 2, 0, "unbalanced fence in part:\n{body}");
+            total_fences += fences / 2;
+        }
+        assert!(total_fences >= 1);
+        // every code line is present exactly once
+        let all: String = parts
+            .iter()
+            .map(|p| p.split_once('\n').unwrap().1.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for i in 0..40 {
+            assert_eq!(all.matches(&format!("line {i} of the code")).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_single_huge_line_is_hard_cut() {
+        let line = "é".repeat(1000); // 2000 bytes
+        let parts = split_message(&line, 300);
+        assert!(parts.len() > 1);
+        let rebuilt: String = parts
+            .iter()
+            .map(|p| p.split_once('\n').unwrap().1.to_string())
+            .collect();
+        assert_eq!(rebuilt, line);
+    }
+
+    #[test]
+    fn changes_block_lists_up_to_10_lines_and_excerpt_or_desktop_line() {
+        let files: Vec<ChangeEntry> = (0..12)
+            .map(|i| ChangeEntry {
+                path: format!("Notes/{i}.md"),
+                added: 2,
+                removed: 1,
+            })
+            .collect();
+        let changes = ChangesBlock {
+            turn_id: "t1".into(),
+            files,
+        };
+        let text = changes_text(&changes, Some(&["+new line".into(), "-old line".into()])).unwrap();
+        assert!(text.starts_with("Changed 12 notes"));
+        assert_eq!(text.matches("Notes/").count(), 10);
+        assert!(text.contains("+2 −1 Notes/0.md"));
+        assert!(text.contains("```diff"));
+        assert!(text.contains("+new line"));
+        assert!(text.lines().filter(|l| l.starts_with(['+', '-'])).count() <= 12);
+
+        // total changed lines > 60: no excerpt, one desktop line
+        let big = ChangesBlock {
+            turn_id: "t2".into(),
+            files: vec![ChangeEntry {
+                path: "a.md".into(),
+                added: 40,
+                removed: 30,
+            }],
+        };
+        let text = changes_text(&big, Some(&["+x".into()])).unwrap();
+        assert!(text.contains("Changed 1 notes"));
+        assert!(text.ends_with("Review the diff on the desktop."));
+        assert!(!text.contains("```"));
+        // excerpt bounded to 24 lines
+        let small = ChangesBlock {
+            turn_id: "t3".into(),
+            files: vec![ChangeEntry {
+                path: "a.md".into(),
+                added: 1,
+                removed: 1,
+            }],
+        };
+        let lines: Vec<String> = (0..50).map(|i| format!("+{i}")).collect();
+        let text = changes_text(&small, Some(&lines)).unwrap();
+        let fenced = text.split("```diff\n").nth(1).unwrap();
+        let body = fenced.split("```").next().unwrap();
+        assert_eq!(body.lines().count(), 24);
+    }
+
+    #[test]
+    fn approval_card_never_truncates_shell_and_marks_other_truncated() {
+        let big = "a".repeat(APPROVAL_CARD_MAX_CHARS + 10);
+        let shell_input = json!({ "command": big });
+        assert_eq!(
+            approval_card("Bash", None, &shell_input, true),
+            ApprovalOutcome::TooLongShell
+        );
+        // the exact boundary fits
+        let at_cap = "a".repeat(APPROVAL_CARD_MAX_CHARS);
+        assert!(matches!(
+            approval_card("Bash", None, &json!({"command": at_cap}), true),
+            ApprovalOutcome::Card(ApprovalCard {
+                approvable: true,
+                truncated: false,
+                ..
+            })
+        ));
+
+        let other = json!({ "text": big });
+        match approval_card("Write", Some("Write a file"), &other, false) {
+            ApprovalOutcome::Card(card) => {
+                assert!(!card.approvable);
+                assert!(card.truncated);
+                assert!(card.body.contains(TRUNCATED_CARD));
+                assert!(card.body.contains("Permission: Write"));
+                assert!(card.body.chars().count() <= APPROVAL_CARD_MAX_CHARS + 200);
+            }
+            _ => panic!("expected a truncated card"),
+        }
+        let small = approval_card("Write", None, &json!({"file_path": "a.md"}), false);
+        match small {
+            ApprovalOutcome::Card(card) => {
+                assert!(card.approvable);
+                assert!(!card.truncated);
+                assert!(card.body.contains("✅"));
+                assert!(card.body.contains("❌"));
+            }
+            _ => panic!("expected a card"),
+        }
+    }
+
+    #[test]
+    fn question_card_numbers_options_and_shows_headers() {
+        let q = Question {
+            question: "Which fruit?".into(),
+            header: "Fruit".into(),
+            multi_select: false,
+            options: vec![
+                QuestionOption {
+                    label: "Apple".into(),
+                    description: "Red".into(),
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "Pear".into(),
+                    description: String::new(),
+                    preview: None,
+                },
+            ],
+        };
+        let text = question_card(&[q.clone()]);
+        assert!(text.contains("Fruit"));
+        assert!(text.contains("Which fruit?"));
+        assert!(text.contains("1. Apple — Red"));
+        assert!(text.contains("2. Pear"));
+        let two = question_card(&[q.clone(), q]);
+        assert!(two.contains("1a. Apple"));
+        assert!(two.contains("2b. Pear"));
+    }
+
+    #[test]
+    fn secret_line_names_only_the_secret_and_host() {
+        let line = secret_request_text(&["github-token".into()], "writer-server");
+        assert_eq!(
+            line,
+            "Enter github-token on the desktop: Server → writer-server → Secrets."
+        );
+    }
+}

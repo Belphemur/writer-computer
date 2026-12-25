@@ -1,0 +1,398 @@
+//! Host-local gateway files under `<data-dir>/gateway/` (0700; files 0600, atomic writes):
+//! `pairing.json` (one outstanding pairing code's SHA-256 + expiry) and `state.json` (room
+//! bindings). Neither lives in the vault, Git or a log. Never stores message text or secrets.
+
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PairingStore {
+    /// Lowercase hex SHA-256 of the normalised pairing code.
+    pub code_hash: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedPairingCode {
+    /// The one-time code (returned once to `gateway.pairing.code`, never stored in plaintext).
+    pub code: String,
+    pub expires_at_ms: u64,
+}
+
+fn unix_private_dir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("the gateway folder could not be created ({})", e.kind()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("the gateway folder is unreadable ({})", e.kind()))?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err("the gateway folder is not a plain directory".into());
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("the gateway folder could not be restricted ({})", e.kind()))?;
+    }
+    Ok(())
+}
+
+/// Write `bytes` atomically with mode 0600 (temp file in the same folder, then rename).
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        unix_private_dir(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("the gateway file could not be written ({})", e.kind()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("the gateway file could not be restricted ({})", e.kind()))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("the gateway file could not be replaced ({})", e.kind()))?;
+    Ok(())
+}
+
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Constant-time comparison of two equal-length byte slices.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// The pairing file's path in the gateway folder.
+pub fn pairing_path(gateway_dir: &Path) -> PathBuf {
+    gateway_dir.join("pairing.json")
+}
+
+/// The binding state file's path.
+pub fn state_path(gateway_dir: &Path) -> PathBuf {
+    gateway_dir.join("state.json")
+}
+
+pub fn ensure_gateway_dir(gateway_dir: &Path) -> Result<(), String> {
+    unix_private_dir(gateway_dir)
+}
+
+/// Load the pairing store: `None` when absent. A corrupt file is an explicit error (never
+/// silently replaced).
+pub fn load_pairing(gateway_dir: &Path) -> Result<Option<PairingStore>, String> {
+    let path = pairing_path(gateway_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("the pairing store is unreadable ({})", e.kind())),
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|_| "the pairing store is corrupt".to_string())
+}
+
+pub fn save_pairing(gateway_dir: &Path, store: &PairingStore) -> Result<(), String> {
+    let bytes = serde_json::to_vec(store).map_err(|_| "the pairing store could not be encoded")?;
+    write_private(&pairing_path(gateway_dir), &bytes)
+}
+
+pub fn clear_pairing(gateway_dir: &Path) -> Result<(), String> {
+    match std::fs::remove_file(pairing_path(gateway_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "the pairing store could not be cleared ({})",
+            e.kind()
+        )),
+    }
+}
+
+/// Generate an 8-character base32 code from 5 random bytes (40 bits).
+pub fn generate_pairing_code() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bytes = uuid::Uuid::new_v4();
+    let entropy = &bytes.as_bytes()[..5];
+    let mut out = String::with_capacity(8);
+    let mut buffer: u32 = 0;
+    let mut bits = 0u32;
+    for b in entropy {
+        buffer = (buffer << 8) | u32::from(*b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buffer >> bits) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    out
+}
+
+/// Issue a new one-time pairing code (10 min), replacing any outstanding one. Only the SHA-256 of
+/// the normalised code is stored.
+pub fn issue_pairing(gateway_dir: &Path, now_ms: u64) -> Result<IssuedPairingCode, String> {
+    ensure_gateway_dir(gateway_dir)?;
+    let code = generate_pairing_code();
+    let expires_at_ms =
+        now_ms.saturating_add(crate::features::gateway::core::policy::PAIRING_TTL_MS);
+    let store = PairingStore {
+        code_hash: sha256_hex_bytes(code.as_bytes()),
+        expires_at_ms,
+    };
+    save_pairing(gateway_dir, &store)?;
+    Ok(IssuedPairingCode {
+        code,
+        expires_at_ms,
+    })
+}
+
+/// The outstanding pairing code if present and unexpired (an expired store is removed).
+pub fn outstanding_pairing(
+    gateway_dir: &Path,
+    now_ms: u64,
+) -> Result<Option<PairingStore>, String> {
+    let Some(store) = load_pairing(gateway_dir)? else {
+        return Ok(None);
+    };
+    if now_ms >= store.expires_at_ms {
+        clear_pairing(gateway_dir)?;
+        return Ok(None);
+    }
+    Ok(Some(store))
+}
+
+/// Validate and consume a pairing code. A wrong or malformed/expired code leaves the store as it
+/// is (unless expired, which is cleared) and returns `Ok(false)`.
+pub fn consume_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<bool, String> {
+    let Some(store) = load_pairing(gateway_dir)? else {
+        return Ok(false);
+    };
+    if now_ms >= store.expires_at_ms {
+        clear_pairing(gateway_dir)?;
+        return Ok(false);
+    }
+    let normalized = crate::features::gateway::core::policy::normalize_pairing_code(code);
+    if !crate::features::gateway::core::policy::is_pairing_code_shape(&normalized) {
+        return Ok(false);
+    }
+    let submitted = sha256_hex_bytes(normalized.as_bytes());
+    if !constant_time_eq(submitted.as_bytes(), store.code_hash.as_bytes()) {
+        return Ok(false);
+    }
+    clear_pairing(gateway_dir)?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Binding state (`state.json`)
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatBinding {
+    #[serde(default)]
+    pub active_room: Option<String>,
+    #[serde(default)]
+    pub archived_rooms: Vec<String>,
+}
+
+/// `chat_id -> binds`, `user_id -> control room`, and the reverse `room_id -> chat_id` for chat
+/// rooms (control rooms are found by scanning `users`, which is tiny).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GatewayState {
+    #[serde(default)]
+    pub chats: BTreeMap<String, ChatBinding>,
+    #[serde(default)]
+    pub users: BTreeMap<String, String>,
+    #[serde(default)]
+    pub rooms: BTreeMap<String, String>,
+}
+
+impl GatewayState {
+    pub fn load(gateway_dir: &Path) -> Result<Self, String> {
+        let path = state_path(gateway_dir);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("the gateway state is unreadable ({})", e.kind())),
+        };
+        serde_json::from_str(&raw).map_err(|_| "the gateway state is corrupt".to_string())
+    }
+
+    pub fn save(&self, gateway_dir: &Path) -> Result<(), String> {
+        let bytes =
+            serde_json::to_vec(self).map_err(|_| "the gateway state could not be encoded")?;
+        write_private(&state_path(gateway_dir), &bytes)
+    }
+
+    pub fn active_room_of(&self, chat_id: &str) -> Option<&str> {
+        self.chats.get(chat_id)?.active_room.as_deref()
+    }
+
+    pub fn chat_of_room(&self, room_id: &str) -> Option<&str> {
+        self.rooms.get(room_id).map(String::as_str)
+    }
+
+    pub fn control_user_of(&self, room_id: &str) -> Option<&str> {
+        self.users
+            .iter()
+            .find(|(_, room)| room.as_str() == room_id)
+            .map(|(user, _)| user.as_str())
+    }
+
+    pub fn control_room_of(&self, user_id: &str) -> Option<&str> {
+        self.users.get(user_id).map(String::as_str)
+    }
+
+    pub fn bind_chat(&mut self, chat_id: &str, room_id: &str) {
+        if let Some(old) = self.chats.get(chat_id).and_then(|b| b.active_room.clone()) {
+            if old != room_id {
+                self.rooms.remove(&old);
+            }
+        }
+        let entry = self.chats.entry(chat_id.to_string()).or_default();
+        entry.active_room = Some(room_id.to_string());
+        self.rooms.insert(room_id.to_string(), chat_id.to_string());
+    }
+
+    pub fn bind_control(&mut self, user_id: &str, room_id: &str) {
+        self.users.insert(user_id.to_string(), room_id.to_string());
+    }
+
+    /// Move the chat's active room to `archived_rooms` and drop the reverse binding.
+    pub fn archive_active_room(&mut self, chat_id: &str) -> Option<String> {
+        let entry = self.chats.get_mut(chat_id)?;
+        let room = entry.active_room.take()?;
+        if !entry.archived_rooms.contains(&room) {
+            entry.archived_rooms.push(room.clone());
+        }
+        self.rooms.remove(&room);
+        Some(room)
+    }
+
+    /// Remove the chat's binding and any active reverse map (a deleted chat).
+    pub fn remove_chat(&mut self, chat_id: &str) {
+        if let Some(binding) = self.chats.remove(chat_id) {
+            if let Some(active) = binding.active_room {
+                self.rooms.remove(&active);
+            }
+            for room in binding.archived_rooms {
+                self.rooms.remove(&room);
+            }
+        }
+        self.rooms.retain(|_, c| c != chat_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn pairing_code_is_requested_once_and_consumed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = dir.path().join("gateway");
+        let issued = issue_pairing(&gw, 1_000).unwrap();
+        assert_eq!(issued.code.len(), 8);
+        assert_eq!(issued.expires_at_ms, 1_000 + 600_000);
+        let mode = std::fs::metadata(pairing_path(&gw))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "pairing.json is 0600");
+        let dir_mode = std::fs::metadata(&gw).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "gateway dir is 0700");
+        // the file never holds the plaintext code
+        let raw = std::fs::read_to_string(pairing_path(&gw)).unwrap();
+        assert!(!raw.contains(&issued.code));
+
+        // wrong code leaves the store untouched
+        assert!(!consume_pairing(&gw, "WRONG234", 2_000).unwrap());
+        assert!(outstanding_pairing(&gw, 2_000).unwrap().is_some());
+        // valid code consumes once
+        let lower = issued.code.to_ascii_lowercase();
+        assert!(consume_pairing(&gw, &lower, 3_000).unwrap());
+        assert!(!consume_pairing(&gw, &issued.code, 3_001).unwrap());
+        assert!(outstanding_pairing(&gw, 3_002).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_expired_code_is_refused_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = dir.path().join("gateway");
+        let issued = issue_pairing(&gw, 0).unwrap();
+        assert!(!consume_pairing(&gw, &issued.code, 600_000).unwrap());
+        assert!(outstanding_pairing(&gw, 600_001).unwrap().is_none());
+        assert!(!pairing_path(&gw).exists());
+    }
+
+    #[test]
+    fn state_round_trips_bindings_and_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = dir.path().join("gateway");
+        ensure_gateway_dir(&gw).unwrap();
+        let mut s = GatewayState::default();
+        s.bind_chat("chat-1", "!room1");
+        s.bind_control("@a:m", "!ctrl");
+        assert_eq!(s.chat_of_room("!room1"), Some("chat-1"));
+        assert_eq!(s.control_user_of("!ctrl"), Some("@a:m"));
+        assert_eq!(s.active_room_of("chat-1"), Some("!room1"));
+        s.save(&gw).unwrap();
+        let mode = std::fs::metadata(state_path(&gw))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = GatewayState::load(&gw).unwrap();
+        assert_eq!(loaded, s);
+
+        let mut a = loaded.clone();
+        assert_eq!(a.archive_active_room("chat-1"), Some("!room1".into()));
+        assert_eq!(a.active_room_of("chat-1"), None);
+        assert_eq!(a.chats["chat-1"].archived_rooms, ["!room1"]);
+        assert_eq!(a.chat_of_room("!room1"), None);
+        a.bind_chat("chat-1", "!room2");
+        assert_eq!(a.active_room_of("chat-1"), Some("!room2"));
+        assert_eq!(a.chats["chat-1"].archived_rooms, ["!room1"]);
+        a.remove_chat("chat-1");
+        assert!(!a.chats.contains_key("chat-1"));
+        assert_eq!(a.chat_of_room("!room2"), None);
+    }
+
+    #[test]
+    fn corrupt_files_are_explicit_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = dir.path().join("gateway");
+        ensure_gateway_dir(&gw).unwrap();
+        std::fs::write(pairing_path(&gw), "not json").unwrap();
+        assert!(load_pairing(&gw).is_err());
+        std::fs::write(state_path(&gw), "{bad").unwrap();
+        assert!(GatewayState::load(&gw).is_err());
+    }
+
+    #[test]
+    fn generated_codes_are_unique_base32() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            let code = generate_pairing_code();
+            assert!(crate::features::gateway::core::policy::is_pairing_code_shape(&code));
+            seen.insert(code);
+        }
+        assert!(seen.len() > 90);
+    }
+}

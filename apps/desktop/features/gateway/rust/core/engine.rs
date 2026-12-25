@@ -1,0 +1,1911 @@
+//! The gateway state machine (SPECs/server-mode-spec.md §6): one `Engine` owns the bindings,
+//! pairing room, approval/question cards, turn splitting and the Matrix policy. It is
+//! synchronous and deterministic: the feature glue's worker feeds it sync events, agent
+//! notifications, control calls and ticks, and tests drive it through the same methods with a
+//! fake transport and fake agent.
+
+use super::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink};
+use super::commands::{self, Command, Parsed};
+use super::config::{GatewayConfig, SettingsWriter};
+use super::policy::{
+    self, WindowCounter, PAIRING_ROOM_MAX_MS, PAIR_ATTEMPTS_MAX, PAIR_ATTEMPT_WINDOW_MS,
+    PAIR_JOINS_PER_SENDER, PAIR_JOIN_WINDOW_MS, USER_TURNS_PER_MINUTE, USER_TURN_WINDOW_MS,
+};
+use super::render::{
+    self, ChangesBlock, APPROVAL_ALLOW, APPROVAL_DENY, MAX_MESSAGE_BYTES, TOO_LONG_SHELL,
+};
+use super::store::{self, GatewayState};
+use super::transport::{
+    ConnectionMode, EventId, GatewayTransport, InviteEvent, LoginInfo, LoginRequest, MessageEvent,
+    ReactionEvent, RoomId, SasInfo, TransportEvent,
+};
+use crate::agent::chat_store::{
+    self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, Writes,
+};
+use crate::agent::events::{PermissionDecision, Question, QuestionAnswer};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// How long after `turn-finished` the engine waits for the turn's `TurnChanges` before sending
+/// its final message anyway.
+pub const TURN_FLUSH_MS: u64 = 150;
+/// How often `tick` reconciles the bound chats with the vault's notes (archive/delete mapping).
+pub const RECONCILE_INTERVAL_MS: u64 = 1000;
+
+/// What `/archive` and `/open` write as the chat note's owner helper. The gateway acts as the
+/// host device id; a note owned by another device is not driven.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewayCounters {
+    pub ignored: u64,
+    pub refused_unencrypted: u64,
+    pub unverified: u64,
+    pub rate_limited: u64,
+    pub pairing_paired: u64,
+    pub pairing_refused: u64,
+    pub approvals_allowed: u64,
+    pub approvals_denied: u64,
+    pub questions_answered: u64,
+    pub sends_failed: u64,
+    pub archived: u64,
+    pub deleted: u64,
+}
+
+/// The `gateway.status` facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayStatusData {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas: Option<SasInfo>,
+    pub allowlist: Vec<String>,
+    pub rooms: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+struct PendingApproval {
+    request_id: String,
+    chat_id: String,
+    room_id: String,
+    card_event_id: EventId,
+    body: String,
+    approvable: bool,
+    expires_at: u64,
+}
+
+struct PendingQuestion {
+    request_id: String,
+    chat_id: String,
+    room_id: String,
+    card_event_id: EventId,
+    body: String,
+    questions: Vec<Question>,
+    expires_at: u64,
+}
+
+struct PendingTurn {
+    chat_id: String,
+    room_id: String,
+    text: String,
+    changes: Option<ChangesBlock>,
+    excerpt: Option<Vec<String>>,
+    flush_at: u64,
+}
+
+#[derive(Clone)]
+struct LivePairingRoom {
+    room_id: RoomId,
+    user_id: String,
+    timeout_at: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomKind {
+    Pairing,
+    Chat,
+    Control,
+}
+
+/// The one note-write marker for chat notes the gateway creates or edits: the host window's
+/// own-write mark, so the watcher does not treat the gateway's write as a user change.
+struct GatewayWrites {
+    window: String,
+    on_write: Arc<dyn Fn(&Path) + Send + Sync>,
+}
+
+impl Writes for GatewayWrites {
+    fn wrote(&self, path: &Path) {
+        (self.on_write)(path);
+    }
+
+    fn window(&self) -> &str {
+        &self.window
+    }
+}
+
+pub struct Engine {
+    config: GatewayConfig,
+    gateway_dir: PathBuf,
+    root: PathBuf,
+    label: String,
+    device_id: String,
+    host_name: String,
+    transport: Arc<dyn GatewayTransport>,
+    agent: Arc<dyn AgentPort>,
+    settings: Option<Arc<dyn SettingsWriter>>,
+    on_write: Arc<dyn Fn(&Path) + Send + Sync>,
+    notify: Arc<dyn Fn(String, AgentNotification) + Send + Sync>,
+    state: GatewayState,
+    mode: ConnectionMode,
+    pairing_live: Option<LivePairingRoom>,
+    pair_attempts: WindowCounter,
+    pair_joins: WindowCounter,
+    turn_rate: WindowCounter,
+    pending_approvals: HashMap<String, PendingApproval>,
+    card_approvals: HashMap<(String, String), String>,
+    pending_questions: HashMap<String, PendingQuestion>,
+    card_questions: HashMap<(String, String), String>,
+    turn_text: HashMap<String, Vec<String>>,
+    turn_error: HashMap<String, String>,
+    pending_turns: HashMap<String, PendingTurn>,
+    opened: HashSet<String>,
+    pub counters: GatewayCounters,
+    last_error: Option<String>,
+    last_reconcile: u64,
+}
+
+impl Engine {
+    /// Build the engine, create `<data-dir>/gateway/` (0700) and load `state.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: GatewayConfig,
+        data_dir: &Path,
+        root: PathBuf,
+        label: String,
+        device_id: String,
+        host_name: String,
+        transport: Arc<dyn GatewayTransport>,
+        agent: Arc<dyn AgentPort>,
+        settings: Option<Arc<dyn SettingsWriter>>,
+        on_write: Arc<dyn Fn(&Path) + Send + Sync>,
+        notify: Arc<dyn Fn(String, AgentNotification) + Send + Sync>,
+    ) -> Result<Self, String> {
+        let gateway_dir = data_dir.join("gateway");
+        store::ensure_gateway_dir(&gateway_dir)?;
+        let state = GatewayState::load(&gateway_dir)?;
+        Ok(Self {
+            config,
+            gateway_dir,
+            root,
+            label,
+            device_id,
+            host_name,
+            transport,
+            agent,
+            settings,
+            on_write,
+            notify,
+            state,
+            mode: ConnectionMode::Idle,
+            pairing_live: None,
+            pair_attempts: WindowCounter::default(),
+            pair_joins: WindowCounter::default(),
+            turn_rate: WindowCounter::default(),
+            pending_approvals: HashMap::new(),
+            card_approvals: HashMap::new(),
+            pending_questions: HashMap::new(),
+            card_questions: HashMap::new(),
+            turn_text: HashMap::new(),
+            turn_error: HashMap::new(),
+            pending_turns: HashMap::new(),
+            opened: HashSet::new(),
+            counters: GatewayCounters::default(),
+            last_error: None,
+            last_reconcile: 0,
+        })
+    }
+
+    pub fn config(&self) -> &GatewayConfig {
+        &self.config
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn gateway_dir(&self) -> &Path {
+        &self.gateway_dir
+    }
+
+    pub fn state(&self) -> &GatewayState {
+        &self.state
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn pairing_live_room(&self) -> Option<&str> {
+        self.pairing_live.as_ref().map(|p| p.room_id.as_str())
+    }
+
+    pub fn mode(&self) -> ConnectionMode {
+        self.mode
+    }
+
+    /// The one masked failure: only the class goes to status and logs, never a Matrix body,
+    /// path, title or secret.
+    fn fail(&mut self, detail: impl Into<String>) {
+        let detail = detail.into();
+        log::warn!(target: "gateway", "gateway: {}", detail);
+        // keep a short class-level line for `gateway.status`
+        let short: String = detail
+            .chars()
+            .take(120)
+            .collect::<String>()
+            .split(['(', '.'])
+            .next()
+            .unwrap_or("error")
+            .trim()
+            .to_string();
+        self.last_error = Some(if short.is_empty() {
+            "error".into()
+        } else {
+            short
+        });
+    }
+
+    fn clear_error(&mut self) {
+        self.last_error = None;
+    }
+
+    fn writes(&self) -> GatewayWrites {
+        GatewayWrites {
+            window: self.label.clone(),
+            on_write: Arc::clone(&self.on_write),
+        }
+    }
+
+    fn save_state(&mut self) {
+        if let Err(e) = self.state.save(&self.gateway_dir) {
+            self.fail(e);
+        }
+    }
+
+    fn set_setting_string(&mut self, key: &str, value: &str) {
+        if let Some(w) = &self.settings {
+            if let Err(e) = w.set_string(key, value) {
+                self.fail(e);
+            }
+        }
+    }
+
+    fn set_setting_list(&mut self, key: &str, values: &[String]) {
+        if let Some(w) = &self.settings {
+            if let Err(e) = w.set_list(key, values) {
+                self.fail(e);
+            }
+        }
+    }
+
+    /// Replace the configuration (a host settings write) and recompute the connection mode.
+    pub fn set_config(&mut self, config: GatewayConfig, now: u64) {
+        self.config = config;
+        self.sync_mode(now);
+    }
+
+    // ---- connection mode / pairing code ------------------------------------------------
+
+    /// The mode the current configuration and pairing code call for.
+    pub fn desired_mode(&mut self, now: u64) -> ConnectionMode {
+        if !self.config.is_configured() {
+            return ConnectionMode::Idle;
+        }
+        let pairing = match store::outstanding_pairing(&self.gateway_dir, now) {
+            Ok(p) => p,
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        };
+        if self.config.allowlist.is_empty() {
+            if pairing.is_some() {
+                ConnectionMode::PairingOnly
+            } else {
+                ConnectionMode::Idle
+            }
+        } else {
+            ConnectionMode::Full
+        }
+    }
+
+    /// Ask the transport to match the desired mode; records the class of a failure.
+    pub fn sync_mode(&mut self, now: u64) -> ConnectionMode {
+        let mode = self.desired_mode(now);
+        if mode != self.mode {
+            match self.transport.set_mode(mode) {
+                Ok(()) => self.mode = mode,
+                Err(e) => {
+                    log::warn!(target: "gateway", "gateway: transport mode {} failed", e.kind.class());
+                    self.last_error = Some(e.kind.class().to_string());
+                }
+            }
+        }
+        mode
+    }
+
+    /// Issue a one-time pairing code (`gateway.pairing.code`). Replaces any outstanding code and
+    /// closes a live pairing room bound to the old one.
+    pub fn issue_pairing_code(&mut self, now: u64) -> Result<store::IssuedPairingCode, String> {
+        if let Some(live) = self.pairing_live.take() {
+            let _ = self.transport.leave_room(&live.room_id);
+        }
+        let issued = store::issue_pairing(&self.gateway_dir, now)?;
+        self.sync_mode(now);
+        Ok(issued)
+    }
+
+    /// Log the bot in (`gateway.login`). The password/token is passed to the transport only and
+    /// never stored or logged; the session lives in the SDK sqlite store.
+    pub fn login(&mut self, request: LoginRequest, now: u64) -> Result<LoginInfo, String> {
+        let request = LoginRequest {
+            homeserver: request.homeserver.trim().to_string(),
+            user: request.user.trim().to_string(),
+            password: request.password.filter(|p| !p.is_empty()),
+            access_token: request.access_token.filter(|t| !t.is_empty()),
+        };
+        if request.homeserver.is_empty() || request.user.is_empty() {
+            return Err("homeserver and user are required".into());
+        }
+        if request.password.is_none() && request.access_token.is_none() {
+            return Err("password or access token is required".into());
+        }
+        if request.homeserver != self.config.homeserver {
+            self.config.homeserver = request.homeserver.clone();
+            self.set_setting_string("gateway.homeserver", &request.homeserver);
+        }
+        if request.user != self.config.bot_user {
+            self.config.bot_user = request.user.clone();
+            self.set_setting_string("gateway.bot-user", &request.user);
+        }
+        let info = match self.transport.login(request) {
+            Ok(info) => info,
+            Err(e) => {
+                let class = e.kind.class();
+                log::warn!(target: "gateway", "gateway: login failed ({class})");
+                self.last_error = Some(class.to_string());
+                return Err(class.to_string());
+            }
+        };
+        self.clear_error();
+        self.sync_mode(now);
+        Ok(info)
+    }
+
+    pub fn accept_verification(&mut self) -> Result<(), String> {
+        self.transport.accept_verification().map_err(|e| {
+            self.last_error = Some(e.kind.class().to_string());
+            e.kind.class().to_string()
+        })
+    }
+
+    pub fn reject_verification(&mut self) -> Result<(), String> {
+        self.transport.reject_verification().map_err(|e| {
+            self.last_error = Some(e.kind.class().to_string());
+            e.kind.class().to_string()
+        })
+    }
+
+    pub fn status(&mut self, now: u64) -> GatewayStatusData {
+        let _ = self.sync_mode(now);
+        let transport_status = self.transport.status();
+        let state = if !self.config.is_configured() {
+            "unconfigured"
+        } else {
+            match self.mode {
+                ConnectionMode::Idle => "idle",
+                ConnectionMode::PairingOnly => "pairing",
+                ConnectionMode::Full => {
+                    if transport_status.logged_in {
+                        "connected"
+                    } else {
+                        "idle"
+                    }
+                }
+            }
+        };
+        GatewayStatusData {
+            state: state.to_string(),
+            sas: self.transport.pending_sas(),
+            allowlist: self.config.allowlist.clone(),
+            rooms: self.state.rooms.len() + self.state.users.len(),
+            last_error: self
+                .last_error
+                .clone()
+                .or_else(|| transport_status.last_error),
+        }
+    }
+
+    // ---- the worker's one sync pass ----------------------------------------------------
+
+    /// One sync pass: apply the mode, pull transport events (full or pairing-only, never idle),
+    /// feed them in order, then tick. Every failure is recorded by class only.
+    pub fn sync(&mut self, now: u64) {
+        self.sync_mode(now);
+        if self.mode == ConnectionMode::Idle {
+            self.tick(now);
+            return;
+        }
+        if !self.transport.status().logged_in {
+            self.tick(now);
+            return;
+        }
+        match self.transport.sync_once() {
+            Ok(events) => {
+                for event in events {
+                    self.handle_transport_event(event, now);
+                }
+            }
+            Err(e) => {
+                log::warn!(target: "gateway", "gateway: sync failed ({})", e.kind.class());
+                self.last_error = Some(e.kind.class().to_string());
+            }
+        }
+        self.tick(now);
+    }
+
+    /// Time-driven work: pairing-room/code timeout, approval/question timeouts, pending turn
+    /// flush, and the note reconcile (archive/delete).
+    pub fn tick(&mut self, now: u64) {
+        let _ = self.sync_mode(now);
+        // pairing room timeout or code expiry
+        if let Some(live) = &self.pairing_live {
+            let expired = now >= live.timeout_at
+                || matches!(store::outstanding_pairing(&self.gateway_dir, now), Ok(None));
+            if expired {
+                let room = live.room_id.clone();
+                self.pairing_live = None;
+                let _ = self.transport.leave_room(&room);
+            }
+        }
+        // approval timeouts resolve as Deny
+        let expired: Vec<String> = self
+            .pending_approvals
+            .iter()
+            .filter(|(_, p)| now >= p.expires_at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(p) = self.pending_approvals.remove(&id) {
+                self.card_approvals
+                    .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+                let _ = self
+                    .agent
+                    .permission(&p.chat_id, &p.request_id, PermissionDecision::Deny);
+                self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Denied");
+                self.counters.approvals_denied += 1;
+            }
+        }
+        // question timeouts resolve as skipped/denied
+        let expired: Vec<String> = self
+            .pending_questions
+            .iter()
+            .filter(|(_, p)| now >= p.expires_at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(p) = self.pending_questions.remove(&id) {
+                self.card_questions
+                    .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+                let _ = self.agent.answer_question(&p.chat_id, &p.request_id, None);
+                self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Skipped");
+            }
+        }
+        // pending turns whose TurnChanges did not arrive in time
+        let due: Vec<String> = self
+            .pending_turns
+            .iter()
+            .filter(|(_, p)| now >= p.flush_at)
+            .map(|(c, _)| c.clone())
+            .collect();
+        for chat_id in due {
+            self.flush_turn(&chat_id);
+        }
+        if now.saturating_sub(self.last_reconcile) >= RECONCILE_INTERVAL_MS {
+            self.last_reconcile = now;
+            self.reconcile_chats(now);
+        }
+    }
+
+    // ---- message delivery --------------------------------------------------------------
+
+    /// Send one message to a room, splitting at 16 KiB, retrying each part twice then posting
+    /// one-line failure. Returns whether every part was sent.
+    fn deliver(&mut self, room_id: &str, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let parts = render::split_message(text, MAX_MESSAGE_BYTES);
+        for part in parts {
+            let mut sent = false;
+            let mut last = None;
+            for attempt in 0..3 {
+                match self.transport.send_message(room_id, &part) {
+                    Ok(_) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last = Some(e);
+                        if attempt < 2 {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !sent {
+                if let Some(e) = last {
+                    log::warn!(target: "gateway", "gateway: send failed ({})", e.kind.class());
+                    self.last_error = Some(e.kind.class().to_string());
+                }
+                self.counters.sends_failed += 1;
+                let _ = self
+                    .transport
+                    .send_message(room_id, "That message could not be sent.");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn deliver_parts(&mut self, room_id: &str, text: &str) -> Option<EventId> {
+        let parts = render::split_message(text, MAX_MESSAGE_BYTES);
+        let mut first = None;
+        for part in parts {
+            let mut sent = None;
+            let mut last = None;
+            for attempt in 0..3 {
+                match self.transport.send_message(room_id, &part) {
+                    Ok(id) => {
+                        sent = Some(id);
+                        break;
+                    }
+                    Err(e) => {
+                        last = Some(e);
+                        if attempt < 2 {
+                            continue;
+                        }
+                    }
+                }
+            }
+            match sent {
+                Some(id) => {
+                    if first.is_none() {
+                        first = Some(id);
+                    }
+                }
+                None => {
+                    if let Some(e) = last {
+                        log::warn!(target: "gateway", "gateway: send failed ({})", e.kind.class());
+                        self.last_error = Some(e.kind.class().to_string());
+                    }
+                    self.counters.sends_failed += 1;
+                    let _ = self
+                        .transport
+                        .send_message(room_id, "That message could not be sent.");
+                    return None;
+                }
+            }
+        }
+        first
+    }
+
+    fn edit_card(&mut self, room_id: &str, event_id: &str, original: &str, status: &str) {
+        let body = format!("{original}\n\n{status}");
+        if let Err(e) = self.transport.edit_message(room_id, event_id, &body) {
+            log::warn!(target: "gateway", "gateway: card edit failed ({})", e.kind.class());
+        }
+    }
+
+    // ---- transport events --------------------------------------------------------------
+
+    pub fn handle_transport_event(&mut self, event: TransportEvent, now: u64) {
+        match event {
+            TransportEvent::Message(m) => self.handle_message(m, now),
+            TransportEvent::Reaction(r) => self.handle_reaction(r, now),
+            TransportEvent::Membership(m) => self.handle_membership(m),
+            TransportEvent::Invite(i) => self.handle_invite(i, now),
+        }
+    }
+
+    fn room_kind(&self, room_id: &str) -> Option<RoomKind> {
+        if self
+            .pairing_live
+            .as_ref()
+            .is_some_and(|p| p.room_id == room_id)
+        {
+            return Some(RoomKind::Pairing);
+        }
+        if self.state.chat_of_room(room_id).is_some() {
+            return Some(RoomKind::Chat);
+        }
+        if self.state.control_user_of(room_id).is_some() {
+            return Some(RoomKind::Control);
+        }
+        None
+    }
+
+    fn authorized(&mut self, sender: &str, device: Option<&str>, verified: bool) -> bool {
+        if policy::sender_allowed(&self.config, sender, device, verified) {
+            true
+        } else {
+            self.counters.unverified += 1;
+            self.counters.ignored += 1;
+            false
+        }
+    }
+
+    fn turn_rate_ok(&mut self, user: &str, now: u64) -> bool {
+        if self
+            .turn_rate
+            .allow(user, now, USER_TURNS_PER_MINUTE, USER_TURN_WINDOW_MS)
+        {
+            true
+        } else {
+            self.counters.rate_limited += 1;
+            false
+        }
+    }
+
+    fn handle_message(&mut self, m: MessageEvent, now: u64) {
+        if !m.encrypted {
+            self.counters.refused_unencrypted += 1;
+            self.counters.ignored += 1;
+            return;
+        }
+        let Some(kind) = self.room_kind(&m.room_id) else {
+            self.counters.ignored += 1;
+            return;
+        };
+        match kind {
+            RoomKind::Pairing => self.handle_pairing_message(&m, now),
+            RoomKind::Chat => {
+                let Some(chat_id) = self.state.chat_of_room(&m.room_id).map(str::to_string) else {
+                    return;
+                };
+                if !self.authorized(&m.sender, m.sender_device.as_deref(), m.device_verified) {
+                    return;
+                }
+                self.handle_chat_message(&chat_id, &m, now);
+            }
+            RoomKind::Control => {
+                let Some(user) = self.state.control_user_of(&m.room_id).map(str::to_string) else {
+                    return;
+                };
+                if m.sender != user
+                    || !self.authorized(&m.sender, m.sender_device.as_deref(), m.device_verified)
+                {
+                    self.counters.ignored += 1;
+                    return;
+                }
+                self.handle_control_message(&m, now);
+            }
+        }
+    }
+
+    fn handle_pairing_message(&mut self, m: &MessageEvent, now: u64) {
+        let Some(live) = &self.pairing_live else {
+            return;
+        };
+        if live.room_id != m.room_id || live.user_id != m.sender {
+            self.counters.ignored += 1;
+            return;
+        }
+        let Parsed::Command(Ok(Command::Pair { code })) = commands::parse(&m.body) else {
+            self.counters.ignored += 1;
+            return;
+        };
+        self.try_pair(m, &code, now);
+    }
+
+    fn try_pair(&mut self, m: &MessageEvent, code: &str, now: u64) {
+        let Some(live) = self.pairing_live.clone() else {
+            return;
+        };
+        if live.user_id != m.sender || live.room_id != m.room_id {
+            return;
+        }
+        if !self
+            .pair_attempts
+            .allow(&m.sender, now, PAIR_ATTEMPTS_MAX, PAIR_ATTEMPT_WINDOW_MS)
+        {
+            self.counters.ignored += 1;
+            return;
+        }
+        let paired = match store::consume_pairing(&self.gateway_dir, code, now) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        };
+        if !paired {
+            self.counters.pairing_refused += 1;
+            // wrong or expired code: leave the room, allowlist unchanged, no reply
+            self.pairing_live = None;
+            let _ = self.transport.leave_room(&live.room_id);
+            let _ = self.sync_mode(now);
+            return;
+        }
+        self.counters.pairing_paired += 1;
+        self.config.allow_once(&m.sender);
+        let allowlist = self.config.allowlist.clone();
+        self.set_setting_list("gateway.allowlist", &allowlist);
+        self.pairing_live = None;
+        // the DM pairing room becomes that user's control room
+        self.state.bind_control(&m.sender, &live.room_id);
+        self.save_state();
+        let _ = self
+            .transport
+            .set_room_tag(&live.room_id, "writer.control", true);
+        self.deliver(&live.room_id, "Paired.");
+        let _ = self.sync_mode(now);
+    }
+
+    fn handle_invite(&mut self, invite: InviteEvent, now: u64) {
+        if !invite.encrypted {
+            self.counters.refused_unencrypted += 1;
+            self.counters.ignored += 1;
+            return;
+        }
+        if self.config.allowed(&invite.sender) {
+            // an allowlisted user's encrypted room: the bot joins as their control room when
+            // they have none yet
+            if self.state.control_room_of(&invite.sender).is_none() {
+                match self.transport.join_room(&invite.room_id) {
+                    Ok(_) => {
+                        self.state.bind_control(&invite.sender, &invite.room_id);
+                        self.save_state();
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e.kind.class().to_string());
+                    }
+                }
+            }
+            return;
+        }
+        // unlisted sender: only a pairing room with an outstanding unexpired code
+        let pairing = match store::outstanding_pairing(&self.gateway_dir, now) {
+            Ok(p) => p,
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        };
+        let Some(code) = pairing else {
+            self.counters.ignored += 1;
+            return;
+        };
+        if self.pairing_live.is_some() {
+            // one live pairing room per outstanding code
+            self.counters.ignored += 1;
+            return;
+        }
+        if !self.pair_joins.allow(
+            &invite.sender,
+            now,
+            PAIR_JOINS_PER_SENDER,
+            PAIR_JOIN_WINDOW_MS,
+        ) {
+            self.counters.ignored += 1;
+            return;
+        }
+        let messages = match self.transport.join_room(&invite.room_id) {
+            Ok(messages) => messages,
+            Err(e) => {
+                self.last_error = Some(e.kind.class().to_string());
+                self.counters.ignored += 1;
+                return;
+            }
+        };
+        let timeout_at = now
+            .saturating_add(PAIRING_ROOM_MAX_MS)
+            .min(code.expires_at_ms);
+        self.pairing_live = Some(LivePairingRoom {
+            room_id: invite.room_id.clone(),
+            user_id: invite.sender.clone(),
+            timeout_at,
+        });
+        // only the room's newest events after the join, only `/pair`, nothing else
+        for msg in messages.into_iter().take(10) {
+            if self.pairing_live.is_none() {
+                break;
+            }
+            if msg.sender != invite.sender || msg.room_id != invite.room_id || !msg.encrypted {
+                continue;
+            }
+            let Parsed::Command(Ok(Command::Pair { code })) = commands::parse(&msg.body) else {
+                continue;
+            };
+            self.try_pair(&msg, &code, now);
+        }
+    }
+
+    fn handle_membership(&mut self, m: super::transport::MembershipEvent) {
+        // A user's own leave is not an archive (SPEC §6.9): the chat stays active and the bot
+        // stays. Unknown/uncrypted membership events are ignored (counts only).
+        if !m.encrypted {
+            self.counters.refused_unencrypted += 1;
+        }
+        self.counters.ignored += 1;
+        let _ = m.left;
+    }
+
+    fn handle_reaction(&mut self, r: ReactionEvent, now: u64) {
+        if !r.encrypted {
+            self.counters.refused_unencrypted += 1;
+            self.counters.ignored += 1;
+            return;
+        }
+        let Some(chat_id) = self.state.chat_of_room(&r.room_id).map(str::to_string) else {
+            self.counters.ignored += 1;
+            return;
+        };
+        if !self.authorized(&r.sender, r.sender_device.as_deref(), r.device_verified) {
+            return;
+        }
+        let Some(decision) = policy::approval_reaction(&r.key) else {
+            self.counters.ignored += 1;
+            return;
+        };
+        let key = (r.room_id.clone(), r.target_event_id.clone());
+        let Some(request_id) = self.card_approvals.get(&key).cloned() else {
+            self.counters.ignored += 1;
+            return;
+        };
+        let Some(pending) = self.pending_approvals.get(&request_id) else {
+            self.card_approvals.remove(&key);
+            return;
+        };
+        if decision == PermissionDecision::Allow && !pending.approvable {
+            // truncated cards take no approve reaction
+            self.counters.ignored += 1;
+            return;
+        }
+        let Some(p) = self.pending_approvals.remove(&request_id) else {
+            return;
+        };
+        self.card_approvals.remove(&key);
+        let result = self.agent.permission(&chat_id, &p.request_id, decision);
+        let status = match decision {
+            PermissionDecision::Allow => {
+                self.counters.approvals_allowed += 1;
+                "Allowed"
+            }
+            PermissionDecision::Deny => {
+                self.counters.approvals_denied += 1;
+                "Denied"
+            }
+        };
+        self.edit_card(&p.room_id, &p.card_event_id, &p.body, status);
+        if let Err(e) = result {
+            log::warn!(target: "gateway", "gateway: permission answer failed ({e})");
+        }
+        let _ = now;
+    }
+
+    // ---- chat room ---------------------------------------------------------------------
+
+    /// Check the chat note exists and is owned by this host. `None` when a reply was already sent
+    /// (deleted or owned elsewhere); `Some(meta)` when it is ours to drive.
+    fn chat_note_gate(&mut self, chat_id: &str, room_id: &str, now: u64) -> Option<ChatMeta> {
+        let text = match chat_store::load(&self.root, chat_id) {
+            Ok((_, text)) => text,
+            Err(ChatStoreError::NotFound(_)) => {
+                self.deleted_chat(chat_id, room_id);
+                return None;
+            }
+            Err(_) => {
+                self.deliver(room_id, "That chat's note could not be read.");
+                return None;
+            }
+        };
+        let meta = match chat_store::meta_from_text(&text) {
+            Ok(Some(meta)) => meta,
+            _ => {
+                self.deliver(room_id, "That chat's note could not be read.");
+                return None;
+            }
+        };
+        if meta.owner.as_deref() != Some(self.device_id.as_str()) {
+            let owner = meta.owner.as_deref().unwrap_or("another device");
+            self.deliver(
+                room_id,
+                &format!("Owned by {owner} — /take moves it to this host."),
+            );
+            return None;
+        }
+        let _ = now;
+        Some(meta)
+    }
+
+    fn ensure_agent_open(&mut self, chat_id: &str, meta: &ChatMeta) {
+        if self.opened.contains(chat_id) {
+            return;
+        }
+        let notify = Arc::clone(&self.notify);
+        let chat = chat_id.to_string();
+        let sink: AgentSink = Arc::new(move |n| notify(chat.clone(), n));
+        self.agent.open(
+            AgentOpen {
+                root: self.root.clone(),
+                label: self.label.clone(),
+                chat_id: chat_id.to_string(),
+                project_path: meta.project_path.clone(),
+                backend: meta.backend.clone(),
+                model: meta.model.clone(),
+            },
+            sink,
+        );
+        self.opened.insert(chat_id.to_string());
+    }
+
+    fn handle_chat_message(&mut self, chat_id: &str, m: &MessageEvent, now: u64) {
+        let parsed = commands::parse(&m.body);
+        if matches!(parsed, Parsed::NotCommand) {
+            // an open question card takes a plain reply as the answer
+            if self.pending_question_for_chat(chat_id).is_some() {
+                self.answer_pending_question(chat_id, &m.room_id, &m.body);
+                return;
+            }
+            if !self.turn_rate_ok(&m.sender, now) {
+                self.deliver(&m.room_id, "Too many messages; wait a minute.");
+                return;
+            }
+            let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+                return;
+            };
+            self.ensure_agent_open(chat_id, &meta);
+            // flush any finished turn waiting for its changes before starting a new one
+            self.flush_turn(chat_id);
+            self.turn_text.remove(chat_id);
+            self.turn_error.remove(chat_id);
+            if self.agent.send(chat_id, &m.body).is_err() {
+                self.deliver(&m.room_id, "Could not send the message.");
+            }
+            return;
+        }
+        let Parsed::Command(parsed) = parsed else {
+            return;
+        };
+        let command = match parsed {
+            Ok(c) => c,
+            Err(msg) => {
+                self.deliver(&m.room_id, &msg);
+                return;
+            }
+        };
+        match command {
+            Command::Help => {
+                let text = commands::help_text(false);
+                self.deliver(&m.room_id, &text);
+            }
+            Command::Stop => {
+                let Some(_) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+                    return;
+                };
+                if self.agent.cancel(chat_id).is_err() {
+                    self.deliver(&m.room_id, "Could not stop the turn.");
+                }
+                self.clear_chat_cards(chat_id);
+            }
+            Command::Model { id } => {
+                let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+                    return;
+                };
+                self.ensure_agent_open(chat_id, &meta);
+                match id {
+                    None => {
+                        let models = self.agent.list_models(meta.backend.as_deref());
+                        if models.is_empty() {
+                            self.deliver(&m.room_id, "No models listed.");
+                        } else {
+                            self.deliver(&m.room_id, &models.join("\n"));
+                        }
+                    }
+                    Some(id) if id.eq_ignore_ascii_case("default") => {
+                        match self.agent.set_model(chat_id, None) {
+                            Ok(()) => {
+                                self.deliver(&m.room_id, "Model reset to the agent default.");
+                            }
+                            Err(_) => {
+                                self.deliver(&m.room_id, "Could not set the model.");
+                            }
+                        }
+                    }
+                    Some(id) => match self.agent.set_model(chat_id, Some(&id)) {
+                        Ok(()) => {
+                            self.deliver(&m.room_id, &format!("Model set: {id}"));
+                        }
+                        Err(_) => {
+                            self.deliver(&m.room_id, "Could not set the model.");
+                        }
+                    },
+                }
+            }
+            Command::Archive => {
+                let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+                    return;
+                };
+                let expected = ExpectedWriter::from_meta(&meta);
+                let writes = self.writes();
+                let res = chat_store::action_with(
+                    &self.root,
+                    chat_id,
+                    chat_store::ChatAction::Archive,
+                    None,
+                    true,
+                    &expected,
+                    Some(&self.device_id),
+                    &writes,
+                );
+                match res {
+                    Ok(Some(_)) => {
+                        self.archive_chat(chat_id, &m.room_id);
+                    }
+                    Ok(None) => {
+                        self.deleted_chat(chat_id, &m.room_id);
+                    }
+                    Err(_) => {
+                        self.deliver(&m.room_id, "Could not archive the chat.");
+                    }
+                }
+            }
+            Command::Take => {
+                self.deliver(&m.room_id, "/take needs the desktop connection (phase 2).");
+            }
+            Command::Pair { .. } => {
+                // never answered outside a pairing room
+                self.counters.ignored += 1;
+            }
+            Command::New { .. }
+            | Command::Chats
+            | Command::Open { .. }
+            | Command::Project { .. }
+            | Command::Agent { .. } => {
+                self.deliver(&m.room_id, "That command works in the control room.");
+            }
+            Command::Unknown { .. } => {
+                let text = commands::help_text(false);
+                self.deliver(&m.room_id, &text);
+            }
+        }
+    }
+
+    fn pending_question_for_chat(&self, chat_id: &str) -> Option<String> {
+        self.pending_questions
+            .iter()
+            .find(|(_, p)| p.chat_id == chat_id)
+            .map(|(id, _)| id.clone())
+    }
+
+    fn answer_pending_question(&mut self, chat_id: &str, room_id: &str, body: &str) {
+        let Some((request_id, pending)) = self
+            .pending_questions
+            .iter()
+            .find(|(_, p)| p.chat_id == chat_id)
+            .map(|(id, p)| (id.clone(), p.questions.clone()))
+        else {
+            return;
+        };
+        let picks = match commands::parse_answers(&pending, body) {
+            Ok(p) => p,
+            Err(_) => {
+                self.deliver(
+                    room_id,
+                    "Reply with the option numbers shown, e.g. 1 or 1a 2b.",
+                );
+                return;
+            }
+        };
+        let answers: Vec<QuestionAnswer> = picks
+            .iter()
+            .map(|(qi, opts)| QuestionAnswer {
+                question: pending[*qi].question.clone(),
+                answers: opts
+                    .iter()
+                    .filter_map(|oi| pending[*qi].options.get(*oi).map(|o| o.label.clone()))
+                    .collect(),
+            })
+            .collect();
+        let Some(p) = self.pending_questions.remove(&request_id) else {
+            return;
+        };
+        self.card_questions
+            .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+        let _ = self
+            .agent
+            .answer_question(&p.chat_id, &p.request_id, Some(answers));
+        self.counters.questions_answered += 1;
+        self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Answered");
+    }
+
+    fn clear_chat_cards(&mut self, chat_id: &str) {
+        let approvals: Vec<String> = self
+            .pending_approvals
+            .iter()
+            .filter(|(_, p)| p.chat_id == chat_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in approvals {
+            if let Some(p) = self.pending_approvals.remove(&id) {
+                self.card_approvals
+                    .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+                self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Denied");
+            }
+        }
+        let questions: Vec<String> = self
+            .pending_questions
+            .iter()
+            .filter(|(_, p)| p.chat_id == chat_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in questions {
+            if let Some(p) = self.pending_questions.remove(&id) {
+                self.card_questions
+                    .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+                let _ = self.agent.answer_question(&p.chat_id, &p.request_id, None);
+                self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Skipped");
+            }
+        }
+    }
+
+    fn archive_chat(&mut self, chat_id: &str, room_id: &str) {
+        self.deliver(room_id, "Archived.");
+        let _ = self.transport.leave_room(room_id);
+        self.state.archive_active_room(chat_id);
+        self.save_state();
+        self.clear_chat_cards(chat_id);
+        self.opened.remove(chat_id);
+        self.pending_turns.remove(chat_id);
+        self.turn_text.remove(chat_id);
+        self.counters.archived += 1;
+    }
+
+    fn deleted_chat(&mut self, chat_id: &str, room_id: &str) {
+        self.deliver(room_id, "Deleted.");
+        let _ = self.transport.leave_room(room_id);
+        self.state.remove_chat(chat_id);
+        self.save_state();
+        self.clear_chat_cards(chat_id);
+        self.opened.remove(chat_id);
+        self.pending_turns.remove(chat_id);
+        self.turn_text.remove(chat_id);
+        self.counters.deleted += 1;
+    }
+
+    // ---- control room ------------------------------------------------------------------
+
+    fn handle_control_message(&mut self, m: &MessageEvent, now: u64) {
+        let room = &m.room_id;
+        let Parsed::Command(parsed) = commands::parse(&m.body) else {
+            self.counters.ignored += 1;
+            return;
+        };
+        let command = match parsed {
+            Ok(c) => c,
+            Err(msg) => {
+                self.deliver(room, &msg);
+                return;
+            }
+        };
+        match command {
+            Command::Help => {
+                let text = commands::help_text(true);
+                self.deliver(room, &text);
+            }
+            Command::Unknown { .. } => {
+                let text = commands::help_text(true);
+                self.deliver(room, &text);
+            }
+            Command::Pair { .. } => {
+                self.counters.ignored += 1;
+            }
+            Command::Stop | Command::Take | Command::Archive => {
+                self.deliver(room, "That command works in a chat room.");
+            }
+            Command::New { project, agent } => {
+                self.handle_new(room, &m.sender, project, agent, now);
+            }
+            Command::Chats => {
+                self.handle_chats(room);
+            }
+            Command::Open { id } => {
+                self.handle_open(room, &m.sender, &id, now);
+            }
+            Command::Project { name } => {
+                self.handle_project(room, name);
+            }
+            Command::Agent { id } => {
+                self.handle_agent(room, id);
+            }
+            Command::Model { id } => {
+                self.handle_control_model(room, id);
+            }
+        }
+    }
+
+    fn handle_new(
+        &mut self,
+        control_room: &str,
+        sender: &str,
+        project: Option<String>,
+        agent_arg: Option<String>,
+        now: u64,
+    ) {
+        // resolve the project (argument, then default-project, else the vault root)
+        let project_choice = match project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => match super::agent::resolve_project(&self.root, name) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    self.deliver(control_room, &e);
+                    return;
+                }
+            },
+            None => {
+                let def = self.config.default_project.trim();
+                if def.is_empty() {
+                    None
+                } else {
+                    match super::agent::resolve_project(&self.root, def) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            self.deliver(control_room, &e);
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        // resolve the agent backend
+        let backend = match agent_arg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => match self.match_agent(name) {
+                Some(id) => id,
+                None => {
+                    self.deliver(control_room, &format!("No such agent: {name}"));
+                    return;
+                }
+            },
+            None => {
+                let def = self.config.default_agent.trim();
+                if def.is_empty() {
+                    self.agent.default_agent()
+                } else {
+                    match self.match_agent(def) {
+                        Some(id) => id,
+                        None => self.agent.default_agent(),
+                    }
+                }
+            }
+        };
+        let model = (!self.config.default_model.trim().is_empty())
+            .then(|| self.config.default_model.trim().to_string());
+        // create the encrypted room first; failure leaves nothing behind
+        let room = match self.transport.create_encrypted_room("Writer chat", sender) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!(target: "gateway", "gateway: room create failed ({})", e.kind.class());
+                self.last_error = Some(e.kind.class().to_string());
+                self.deliver(control_room, "Could not create the room.");
+                return;
+            }
+        };
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let writes = self.writes();
+        let created = self.create_chat_note(
+            &chat_id,
+            Some(backend.as_str()),
+            project_choice.as_ref(),
+            model.as_deref(),
+            now,
+            &writes,
+        );
+        let meta = match created {
+            Ok(meta) => meta,
+            Err(_) => {
+                let _ = self.transport.leave_room(&room);
+                self.deliver(control_room, "Could not create the chat.");
+                return;
+            }
+        };
+        self.state.bind_chat(&chat_id, &room);
+        self.save_state();
+        self.ensure_agent_open(&chat_id, &meta);
+        self.deliver(control_room, &format!("https://matrix.to/#/{room}"));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_chat_note(
+        &mut self,
+        chat_id: &str,
+        backend: Option<&str>,
+        project: Option<&super::agent::ProjectChoice>,
+        model: Option<&str>,
+        now: u64,
+        writes: &dyn Writes,
+    ) -> Result<ChatMeta, String> {
+        let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+        let mut md = String::from("---\n");
+        md.push_str(&format!("writer-chat-id: {}\n", q(chat_id)));
+        md.push_str(&format!("writer-chat-title: {}\n", q("New chat")));
+        if let Some(b) = backend {
+            md.push_str(&format!("writer-chat-backend: {}\n", q(b)));
+        }
+        if let Some(p) = project {
+            md.push_str(&format!("writer-chat-project: {}\n", q(&p.name)));
+            if let Some(path) = &p.path {
+                md.push_str(&format!("writer-chat-project-path: {}\n", q(path)));
+            }
+        }
+        if let Some(m) = model {
+            md.push_str(&format!("writer-chat-model: {}\n", q(m)));
+        }
+        md.push_str("---\n");
+        let saved = chat_store::save_with(
+            &self.root,
+            chat_id,
+            &md,
+            Some("New chat"),
+            &ExpectedWriter::none(),
+            writes,
+        )
+        .map_err(|_| "the chat note could not be created".to_string())?;
+        let _ = saved;
+        let claimed =
+            chat_store::claim_if_unowned(&self.root, chat_id, &self.device_id, now as i64, writes)
+                .map_err(|_| "the chat note could not be claimed".to_string())?;
+        let _ = claimed;
+        let (_, text) = chat_store::load(&self.root, chat_id)
+            .map_err(|_| "the chat note could not be read".to_string())?;
+        chat_store::meta_from_text(&text)
+            .ok()
+            .flatten()
+            .ok_or_else(|| "the chat note is invalid".to_string())
+    }
+
+    fn match_agent(&self, name: &str) -> Option<String> {
+        let needle = name.trim().to_lowercase();
+        self.agent
+            .list_agents()
+            .into_iter()
+            .find(|id| id.to_lowercase() == needle)
+    }
+
+    fn handle_chats(&mut self, room: &str) {
+        let list = chat_store::list(
+            &self.root,
+            &ListOptions {
+                scope: ListScope::All,
+                include_archived: true,
+                query: None,
+            },
+        )
+        .unwrap_or_default();
+        let mut lines = Vec::new();
+        for s in list.into_iter().take(10) {
+            let archived = if s.archived { " (archived)" } else { "" };
+            let project = s
+                .project_path
+                .as_deref()
+                .map(|p| format!(" [{p}]"))
+                .unwrap_or_default();
+            let owner = match s.owner.as_deref() {
+                Some(o) if o == self.device_id => " (host)",
+                Some(_) => " (owned elsewhere)",
+                None => "",
+            };
+            lines.push(format!(
+                "{} {}{}{}{}",
+                chat_store::id8(&s.chat_id),
+                s.title,
+                project,
+                owner,
+                archived
+            ));
+        }
+        if lines.is_empty() {
+            self.deliver(room, "No chats.");
+        } else {
+            self.deliver(room, &lines.join("\n"));
+        }
+    }
+
+    fn handle_open(&mut self, control_room: &str, sender: &str, id: &str, _now: u64) {
+        let arg = id.trim().to_ascii_lowercase();
+        if arg.is_empty() {
+            self.deliver(control_room, "usage: /open <id>");
+            return;
+        }
+        let list = chat_store::list(
+            &self.root,
+            &ListOptions {
+                scope: ListScope::All,
+                include_archived: true,
+                query: None,
+            },
+        )
+        .unwrap_or_default();
+        let matches: Vec<_> = list
+            .into_iter()
+            .filter(|s| {
+                s.chat_id.to_ascii_lowercase() == arg
+                    || chat_store::id8(&s.chat_id).starts_with(&arg)
+            })
+            .collect();
+        if matches.is_empty() {
+            self.deliver(control_room, "NotFound");
+            return;
+        }
+        if matches.len() > 1 {
+            self.deliver(control_room, "Ambiguous chat id.");
+            return;
+        }
+        let summary = matches[0].clone();
+        let chat_id = summary.chat_id.clone();
+        let (_, text) = match chat_store::load(&self.root, &chat_id) {
+            Ok(v) => v,
+            Err(ChatStoreError::NotFound(_)) => {
+                self.deliver(control_room, "NotFound");
+                return;
+            }
+            Err(_) => {
+                self.deliver(control_room, "That chat's note could not be read.");
+                return;
+            }
+        };
+        let meta = match chat_store::meta_from_text(&text) {
+            Ok(Some(m)) => m,
+            _ => {
+                self.deliver(control_room, "That chat's note could not be read.");
+                return;
+            }
+        };
+        if meta.owner.as_deref() != Some(self.device_id.as_str()) {
+            let owner = meta.owner.as_deref().unwrap_or("another device");
+            self.deliver(
+                control_room,
+                &format!("Owned by {owner} — /take moves it to this host."),
+            );
+            return;
+        }
+        if summary.archived || meta.archived_at.is_some() {
+            let expected = ExpectedWriter::from_meta(&meta);
+            let writes = self.writes();
+            if chat_store::action_with(
+                &self.root,
+                &chat_id,
+                chat_store::ChatAction::Unarchive,
+                None,
+                true,
+                &expected,
+                Some(&self.device_id),
+                &writes,
+            )
+            .is_err()
+            {
+                self.deliver(control_room, "Could not unarchive the chat.");
+                return;
+            }
+        }
+        let room = match self.state.active_room_of(&chat_id).map(str::to_string) {
+            Some(room) => room,
+            None => {
+                let room = match self.transport.create_encrypted_room("Writer chat", sender) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.last_error = Some(e.kind.class().to_string());
+                        self.deliver(control_room, "Could not create the room.");
+                        return;
+                    }
+                };
+                self.state.bind_chat(&chat_id, &room);
+                self.save_state();
+                room
+            }
+        };
+        self.ensure_agent_open(&chat_id, &meta);
+        self.deliver(control_room, &format!("https://matrix.to/#/{room}"));
+    }
+
+    fn handle_project(&mut self, room: &str, name: Option<String>) {
+        match name {
+            None => {
+                let projects = super::agent::list_projects(&self.root);
+                if projects.is_empty() {
+                    self.deliver(room, "No projects.");
+                } else {
+                    self.deliver(room, &projects.join("\n"));
+                }
+            }
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    self.deliver(room, "usage: /project [name]");
+                    return;
+                }
+                match super::agent::resolve_project(&self.root, trimmed) {
+                    Ok(choice) => {
+                        self.config.default_project = choice.name.clone();
+                        self.set_setting_string("gateway.default-project", &choice.name);
+                        self.deliver(room, &format!("Default project: {}", choice.name));
+                    }
+                    Err(e) => {
+                        self.deliver(room, &e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_agent(&mut self, room: &str, id: Option<String>) {
+        match id {
+            None => {
+                let agents = self.agent.list_agents();
+                if agents.is_empty() {
+                    self.deliver(room, "No agents.");
+                } else {
+                    self.deliver(room, &agents.join("\n"));
+                }
+            }
+            Some(id) => match self.match_agent(&id) {
+                Some(canonical) => {
+                    self.config.default_agent = canonical.clone();
+                    self.set_setting_string("gateway.default-agent", &canonical);
+                    self.deliver(room, &format!("Default agent: {canonical}"));
+                }
+                None => {
+                    self.deliver(room, &format!("No such agent: {}", id.trim()));
+                }
+            },
+        }
+    }
+
+    fn handle_control_model(&mut self, room: &str, id: Option<String>) {
+        let backend = if self.config.default_agent.trim().is_empty() {
+            self.agent.default_agent()
+        } else {
+            self.config.default_agent.trim().to_string()
+        };
+        match id {
+            None => {
+                let models = self.agent.list_models(Some(&backend));
+                if models.is_empty() {
+                    self.deliver(room, "No models listed.");
+                } else {
+                    self.deliver(room, &models.join("\n"));
+                }
+            }
+            Some(id) => {
+                let trimmed = id.trim();
+                if trimmed.eq_ignore_ascii_case("default") {
+                    self.config.default_model.clear();
+                    self.set_setting_string("gateway.default-model", "");
+                    self.deliver(room, "Default model: agent default");
+                    return;
+                }
+                if trimmed.is_empty() {
+                    self.deliver(room, "usage: /model [id]");
+                    return;
+                }
+                let models = self.agent.list_models(Some(&backend));
+                if !models.is_empty() && !models.iter().any(|m| m == trimmed) {
+                    self.deliver(room, &format!("No such model: {trimmed}"));
+                    return;
+                }
+                self.config.default_model = trimmed.to_string();
+                self.set_setting_string("gateway.default-model", trimmed);
+                self.deliver(room, &format!("Default model: {trimmed}"));
+            }
+        }
+    }
+
+    // ---- agent notifications -----------------------------------------------------------
+
+    /// Feed one agent notification for `chat_id`.
+    pub fn on_agent_notification(
+        &mut self,
+        chat_id: &str,
+        notification: AgentNotification,
+        now: u64,
+    ) {
+        match notification {
+            AgentNotification::Text { text } => {
+                if !text.is_empty() {
+                    if self.pending_turns.contains_key(chat_id) {
+                        self.flush_turn(chat_id);
+                    }
+                    self.turn_text
+                        .entry(chat_id.to_string())
+                        .or_default()
+                        .push(text);
+                }
+            }
+            AgentNotification::TurnFinished {
+                is_error,
+                errors,
+                result,
+            } => {
+                let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
+                    self.turn_text.remove(chat_id);
+                    self.turn_error.remove(chat_id);
+                    return;
+                };
+                let mut text = self
+                    .turn_text
+                    .remove(chat_id)
+                    .unwrap_or_default()
+                    .join("\n\n");
+                if text.trim().is_empty() && !is_error {
+                    if let Some(r) = result.as_ref().filter(|r| !r.trim().is_empty()) {
+                        text = r.clone();
+                    }
+                }
+                if is_error {
+                    let stored = self.turn_error.remove(chat_id);
+                    let err_text = stored
+                        .filter(|e| !e.trim().is_empty())
+                        .or_else(|| {
+                            let joined = errors.join("\n");
+                            (!joined.trim().is_empty()).then_some(joined)
+                        })
+                        .or_else(|| result.filter(|r| !r.trim().is_empty()))
+                        .unwrap_or_else(|| "The agent reported an error.".into());
+                    self.pending_turns.insert(
+                        chat_id.to_string(),
+                        PendingTurn {
+                            chat_id: chat_id.to_string(),
+                            room_id: room,
+                            text: err_text,
+                            changes: None,
+                            excerpt: None,
+                            flush_at: now.saturating_add(TURN_FLUSH_MS),
+                        },
+                    );
+                } else {
+                    if text.trim().is_empty() && self.pending_turns.get(chat_id).is_none() {
+                        // nothing to send yet: still wait a moment for TurnChanges
+                    }
+                    self.pending_turns.insert(
+                        chat_id.to_string(),
+                        PendingTurn {
+                            chat_id: chat_id.to_string(),
+                            room_id: room,
+                            text,
+                            changes: None,
+                            excerpt: None,
+                            flush_at: now.saturating_add(TURN_FLUSH_MS),
+                        },
+                    );
+                }
+            }
+            AgentNotification::TurnChanges { turn_id, files } => {
+                let changes = ChangesBlock { turn_id, files };
+                let excerpt = if changes.files.is_empty() {
+                    None
+                } else {
+                    self.agent.changes_excerpt(chat_id, &changes.turn_id)
+                };
+                if let Some(turn) = self.pending_turns.get_mut(chat_id) {
+                    turn.changes = Some(changes);
+                    turn.excerpt = excerpt;
+                    self.flush_turn(chat_id);
+                }
+            }
+            AgentNotification::PermissionRequest {
+                request_id,
+                tool,
+                input,
+                description,
+                shell,
+            } => {
+                let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
+                    let _ = self
+                        .agent
+                        .permission(chat_id, &request_id, PermissionDecision::Deny);
+                    return;
+                };
+                match render::approval_card(&tool, description.as_deref(), &input, shell) {
+                    render::ApprovalOutcome::TooLongShell => {
+                        self.deliver(&room, TOO_LONG_SHELL);
+                        let _ =
+                            self.agent
+                                .permission(chat_id, &request_id, PermissionDecision::Deny);
+                        self.counters.approvals_denied += 1;
+                    }
+                    render::ApprovalOutcome::Card(card) => {
+                        match self.deliver_parts(&room, &card.body) {
+                            Some(card_event_id) => {
+                                self.card_approvals.insert(
+                                    (room.clone(), card_event_id.clone()),
+                                    request_id.clone(),
+                                );
+                                self.pending_approvals.insert(
+                                    request_id.clone(),
+                                    PendingApproval {
+                                        request_id,
+                                        chat_id: chat_id.to_string(),
+                                        room_id: room,
+                                        card_event_id,
+                                        body: card.body,
+                                        approvable: card.approvable,
+                                        expires_at: now
+                                            .saturating_add(self.config.approval_timeout_ms()),
+                                    },
+                                );
+                            }
+                            None => {
+                                let _ = self.agent.permission(
+                                    chat_id,
+                                    &request_id,
+                                    PermissionDecision::Deny,
+                                );
+                                self.counters.approvals_denied += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            AgentNotification::PermissionResolved {
+                request_id,
+                allowed,
+            } => {
+                if let Some(p) = self.pending_approvals.remove(&request_id) {
+                    self.card_approvals
+                        .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+                    self.edit_card(
+                        &p.room_id,
+                        &p.card_event_id,
+                        &p.body,
+                        if allowed { "Allowed" } else { "Denied" },
+                    );
+                }
+            }
+            AgentNotification::QuestionRequest {
+                request_id,
+                questions,
+            } => {
+                let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
+                    let _ = self.agent.answer_question(chat_id, &request_id, None);
+                    return;
+                };
+                let body = render::question_card(&questions);
+                match self.deliver_parts(&room, &body) {
+                    Some(card_event_id) => {
+                        self.card_questions
+                            .insert((room.clone(), card_event_id.clone()), request_id.clone());
+                        self.pending_questions.insert(
+                            request_id.clone(),
+                            PendingQuestion {
+                                request_id,
+                                chat_id: chat_id.to_string(),
+                                room_id: room,
+                                card_event_id,
+                                body,
+                                questions,
+                                expires_at: now.saturating_add(self.config.approval_timeout_ms()),
+                            },
+                        );
+                    }
+                    None => {
+                        let _ = self.agent.answer_question(chat_id, &request_id, None);
+                    }
+                }
+            }
+            AgentNotification::QuestionResolved {
+                request_id,
+                answered,
+            } => {
+                if let Some(p) = self.pending_questions.remove(&request_id) {
+                    self.card_questions
+                        .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+                    self.edit_card(
+                        &p.room_id,
+                        &p.card_event_id,
+                        &p.body,
+                        if answered { "Answered" } else { "Skipped" },
+                    );
+                }
+            }
+            AgentNotification::SecretRequest { request_id, names } => {
+                let _ = request_id;
+                if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
+                    let line = render::secret_request_text(&names, &self.host_name);
+                    self.deliver(&room, &line);
+                }
+            }
+            AgentNotification::SecretResolved { .. } => {}
+            AgentNotification::Error { message } => {
+                if !message.trim().is_empty() {
+                    self.turn_error.insert(chat_id.to_string(), message);
+                }
+            }
+        }
+    }
+
+    fn flush_turn(&mut self, chat_id: &str) {
+        let Some(turn) = self.pending_turns.remove(chat_id) else {
+            return;
+        };
+        let mut body = turn.text;
+        if let Some(changes) = &turn.changes {
+            if let Some(block) = render::changes_text(changes, turn.excerpt.as_deref()) {
+                if !body.trim().is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(&block);
+            }
+        }
+        if body.trim().is_empty() {
+            return;
+        }
+        let _ = turn.chat_id;
+        self.deliver(&turn.room_id, &body);
+    }
+
+    // ---- archive/delete reconciliation -------------------------------------------------
+
+    /// Reconcile every bound chat with its note: an archived note makes the room post
+    /// "Archived.", leave and move to `archived_rooms`; a deleted note posts "Deleted.", leaves
+    /// and removes the binding.
+    pub fn reconcile_chats(&mut self, now: u64) {
+        let _ = now;
+        let bindings: Vec<(String, String)> = self
+            .state
+            .chats
+            .iter()
+            .filter_map(|(chat, b)| b.active_room.clone().map(|r| (chat.clone(), r)))
+            .collect();
+        for (chat_id, room_id) in bindings {
+            let path = match chat_store::find(&self.root, &chat_id) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    self.deleted_chat(&chat_id, &room_id);
+                    continue;
+                }
+                Err(ChatStoreError::NotFound(_)) => {
+                    self.deleted_chat(&chat_id, &room_id);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let Ok(Some(meta)) = chat_store::meta_from_text(&text) else {
+                continue;
+            };
+            if meta.archived_at.is_some() {
+                self.archive_chat(&chat_id, &room_id);
+            }
+        }
+    }
+
+    /// Are there pending turns/approvals/questions or a pairing room still active? Used by the
+    /// feature glue to decide whether the worker must keep ticking.
+    pub fn has_live_state(&self) -> bool {
+        self.pairing_live.is_some()
+            || !self.pending_turns.is_empty()
+            || !self.pending_approvals.is_empty()
+            || !self.pending_questions.is_empty()
+    }
+}
+
+/// Helper for tests / status: approval reaction constants.
+pub const ALLOW_REACTION: &str = APPROVAL_ALLOW;
+pub const DENY_REACTION: &str = APPROVAL_DENY;

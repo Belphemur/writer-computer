@@ -1,0 +1,253 @@
+//! The transport seam (SPECs/server-mode-spec.md §6.1): the core never names Matrix; the
+//! adapter in `matrix/` implements this trait and the tests use a fake.
+//!
+//! Every event the adapter hands the core carries the facts the policy needs: the sender user
+//! id, the verified device id and whether that device is verified (read through the SDK's
+//! device state, never guessed), and whether the room/event was encrypted. Anything the adapter
+//! cannot attribute is delivered with `device_verified: false`, never dropped silently, so the
+//! core fails closed on it.
+
+use serde::{Deserialize, Serialize};
+
+pub type RoomId = String;
+pub type EventId = String;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageEvent {
+    pub room_id: RoomId,
+    pub event_id: EventId,
+    pub sender: String,
+    pub sender_device: Option<String>,
+    pub device_verified: bool,
+    pub encrypted: bool,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionEvent {
+    pub room_id: RoomId,
+    pub event_id: EventId,
+    pub target_event_id: EventId,
+    pub sender: String,
+    pub sender_device: Option<String>,
+    pub device_verified: bool,
+    pub encrypted: bool,
+    /// The reaction key (`✅`, `❌`, anything else is ignored).
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipEvent {
+    pub room_id: RoomId,
+    pub user_id: String,
+    pub left: bool,
+    pub sender: String,
+    pub sender_device: Option<String>,
+    pub device_verified: bool,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteEvent {
+    pub room_id: RoomId,
+    /// Who invited the bot.
+    pub sender: String,
+    /// The stripped invite state carried `m.room.encryption` with a supported algorithm.
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportEvent {
+    Message(MessageEvent),
+    Reaction(ReactionEvent),
+    Membership(MembershipEvent),
+    Invite(InviteEvent),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionMode {
+    /// No connection, no timers (off, unconfigured or no session).
+    #[default]
+    Idle,
+    /// Only the pairing room of an outstanding pairing code may be synced/joined.
+    PairingOnly,
+    /// The allowlisted users' rooms.
+    Full,
+}
+
+/// Why a transport call failed: the class is what logs and statuses carry, never the homeserver's
+/// text or a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportErrorKind {
+    Unconfigured,
+    Auth,
+    Network,
+    RateLimited,
+    Refused,
+    Internal,
+}
+
+impl TransportErrorKind {
+    pub fn class(self) -> &'static str {
+        match self {
+            TransportErrorKind::Unconfigured => "unconfigured",
+            TransportErrorKind::Auth => "auth",
+            TransportErrorKind::Network => "network",
+            TransportErrorKind::RateLimited => "rate_limited",
+            TransportErrorKind::Refused => "refused",
+            TransportErrorKind::Internal => "internal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportError {
+    pub kind: TransportErrorKind,
+    /// A short class-level detail that never carries a secret or a message body.
+    pub detail: String,
+}
+
+impl TransportError {
+    pub fn new(kind: TransportErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}({})", self.kind.class(), self.detail)
+    }
+}
+
+/// The login request. Debug redacts both secret fields.
+#[derive(Clone, Default)]
+pub struct LoginRequest {
+    pub homeserver: String,
+    pub user: String,
+    pub password: Option<String>,
+    pub access_token: Option<String>,
+}
+
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("homeserver", &self.homeserver)
+            .field("user", &self.user)
+            .field("password", &self.password.as_deref().map(|_| "<redacted>"))
+            .field(
+                "access_token",
+                &self.access_token.as_deref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginInfo {
+    pub user_id: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransportStatus {
+    pub logged_in: bool,
+    pub user_id: Option<String>,
+    pub device_id: Option<String>,
+    /// The class of the last failure (never a credential or server text).
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmojiEntry {
+    pub symbol: String,
+    pub description: String,
+}
+
+/// The SAS payload surfaced to `gateway.status` while a device verification is in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SasInfo {
+    pub emojis: Vec<EmojiEntry>,
+    pub decimals: [u16; 3],
+    #[serde(default)]
+    pub emoji_line: String,
+    #[serde(default)]
+    pub description_line: String,
+}
+
+/// The Matrix operations the gateway uses. Implementations keep the SDK client inside the
+/// adapter; the core is synchronous and calls these from its one worker thread (tests use a
+/// fake with no network).
+pub trait GatewayTransport: Send + Sync {
+    fn status(&self) -> TransportStatus;
+
+    /// Switch between idle, pairing-only and full mode. The adapter opens, closes or narrows its
+    /// sync connection accordingly; `Idle` closes it and starts no timer.
+    fn set_mode(&self, mode: ConnectionMode) -> Result<(), TransportError>;
+
+    /// Log in with a password or an access token; the session persists in the SDK store.
+    fn login(&self, request: LoginRequest) -> Result<LoginInfo, TransportError>;
+
+    /// One sync pass. In `Idle`/`PairingOnly` the adapter returns only what the mode admits
+    /// (nothing in `Idle`, only the pairing room in `PairingOnly`).
+    fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError>;
+
+    /// Create an encrypted room with `m.room.encryption` before inviting `invite`.
+    fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<RoomId, TransportError>;
+
+    /// Join an invited encrypted room and return its newest messages after the join (at most 10).
+    fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError>;
+
+    /// Leave a room the bot is in (idempotent).
+    fn leave_room(&self, room_id: &str) -> Result<(), TransportError>;
+
+    /// Send a message into an encrypted-room-gated room; returns the event id.
+    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError>;
+
+    /// Edit a message the bot sent (approval/question cards).
+    fn edit_message(&self, room_id: &str, event_id: &str, body: &str)
+        -> Result<(), TransportError>;
+
+    /// Set or clear a room tag (`m.tag`). Used for the bot's own room bookkeeping only.
+    fn set_room_tag(&self, room_id: &str, tag: &str, on: bool) -> Result<(), TransportError>;
+
+    /// The pending SAS emoji, if a device verification is in progress.
+    fn pending_sas(&self) -> Option<SasInfo>;
+
+    /// Confirm the bot side of the SAS (`gateway.verification.accept`).
+    fn accept_verification(&self) -> Result<(), TransportError>;
+
+    /// Cancel/mismatch the pending verification (`gateway.verification.reject`).
+    fn reject_verification(&self) -> Result<(), TransportError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_request_debug_never_prints_secrets() {
+        let req = LoginRequest {
+            homeserver: "https://m.example".into(),
+            user: "@bot:m.example".into(),
+            password: Some("sentinel-password".into()),
+            access_token: Some("sentinel-token".into()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("sentinel-password"));
+        assert!(!dbg.contains("sentinel-token"));
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("@bot:m.example"));
+    }
+
+    #[test]
+    fn error_classes_carry_only_the_class_and_a_short_detail() {
+        let e = TransportError::new(TransportErrorKind::Auth, "login refused");
+        assert_eq!(e.kind.class(), "auth");
+        assert_eq!(e.to_string(), "auth(login refused)");
+    }
+}
