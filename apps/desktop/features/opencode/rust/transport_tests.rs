@@ -3946,8 +3946,7 @@ fn always_allow_of_a_shell_request_is_never_an_opencode_saved_rule() {
 
 // ---- the gateway shell policy on OpenCode (SPECs/server-mode-spec.md §6.7) --------------------
 
-use crate::agent::session::SessionOrigin;
-use crate::agent::shell_gate::{GateData, GateSource, OriginGateSource};
+use crate::agent::shell_gate::{GateData, GateSource, ShellPolicy};
 
 struct GatewayPolicySource {
     approvals: bool,
@@ -3957,18 +3956,17 @@ impl GateSource for GatewayPolicySource {
     fn data(&self, _root: &std::path::Path) -> GateData {
         GateData {
             gateway_command_approvals: self.approvals,
+            policy: ShellPolicy::Gateway {
+                command_approvals: self.approvals,
+            },
             ..GateData::default()
         }
     }
 }
 
 fn gateway_gate(r: &Rig, approvals: bool) -> ShellGate {
-    let source = Arc::new(OriginGateSource {
-        inner: Arc::new(GatewayPolicySource { approvals }),
-        origin: SessionOrigin::HostGateway,
-    });
     ShellGate::new(
-        source,
+        Arc::new(GatewayPolicySource { approvals }),
         r.h.dir.path().canonicalize().unwrap(),
         r.cwd.clone(),
         true,
