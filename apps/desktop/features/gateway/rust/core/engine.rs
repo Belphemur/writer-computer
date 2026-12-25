@@ -41,6 +41,24 @@ const NOTICE_RETRY_MAX: u32 = 8;
 const NOTICE_BACKOFF_MS: u64 = 400;
 const NOTICE_BACKOFF_CAP_MS: u64 = 30_000;
 
+/// The short class-level line kept for `gateway.status` (never a Matrix body, path or secret).
+fn short_error(detail: &str) -> String {
+    let short: String = detail
+        .chars()
+        .take(120)
+        .collect::<String>()
+        .split(['(', '.'])
+        .next()
+        .unwrap_or("error")
+        .trim()
+        .to_string();
+    if short.is_empty() {
+        "error".into()
+    } else {
+        short
+    }
+}
+
 /// What `/archive` and `/open` write as the chat note's owner helper. The gateway acts as the
 /// host device id; a note owned by another device is not driven.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -179,7 +197,6 @@ pub(crate) enum CreateHook {
 /// succeeds, so the success reply never lies about the host settings).
 #[derive(Debug, Clone)]
 pub(crate) enum SettingFollow {
-    None,
     /// A regular command reply: `ok` on success, `err` on failure (no clear of last_error).
     Reply {
         room: String,
@@ -580,6 +597,9 @@ pub struct Engine {
     pub counters: GatewayCounters,
     logged_counters: GatewayCounters,
     last_error: Option<String>,
+    /// A failed host settings write stays visible in `gateway.status` until a later settings
+    /// write succeeds (independent of transport/sync errors, which clear on a good sync).
+    settings_error: Option<String>,
     last_reconcile: u64,
     /// Has a sync pass succeeded since the session started (status: connecting vs connected)?
     synced: bool,
@@ -653,6 +673,7 @@ impl Engine {
             counters: GatewayCounters::default(),
             logged_counters: GatewayCounters::default(),
             last_error: None,
+            settings_error: None,
             last_reconcile: 0,
             synced: false,
         };
@@ -708,21 +729,15 @@ impl Engine {
     fn fail(&mut self, detail: impl Into<String>) {
         let detail = detail.into();
         log::warn!(target: "gateway", "gateway: {}", detail);
-        // keep a short class-level line for `gateway.status`
-        let short: String = detail
-            .chars()
-            .take(120)
-            .collect::<String>()
-            .split(['(', '.'])
-            .next()
-            .unwrap_or("error")
-            .trim()
-            .to_string();
-        self.last_error = Some(if short.is_empty() {
-            "error".into()
-        } else {
-            short
-        });
+        self.last_error = Some(short_error(&detail));
+    }
+
+    /// A settings write failure keeps its own error provenance so a successful sync or plain
+    /// delivery cannot erase it; only a later successful settings write clears it.
+    fn fail_setting(&mut self, detail: impl Into<String>) {
+        let detail = detail.into();
+        log::warn!(target: "gateway", "gateway: {}", detail);
+        self.settings_error = Some(short_error(&detail));
     }
 
     fn clear_error(&mut self) {
@@ -805,7 +820,6 @@ impl Engine {
 
     fn finish_setting_ok(&mut self, follow: SettingFollow, now: u64) {
         match follow {
-            SettingFollow::None => {}
             SettingFollow::Reply { room, ok, .. } => self.deliver(&room, &ok),
             SettingFollow::Pair {
                 room_id,
@@ -836,7 +850,6 @@ impl Engine {
 
     fn finish_setting_fail(&mut self, follow: SettingFollow) {
         match follow {
-            SettingFollow::None => {}
             SettingFollow::Reply { room, err, .. } => self.queue_error_line(&room, &err),
             SettingFollow::Pair { room_id, .. } => {
                 // the code and pairing room stay live so the user can try `/pair` again
@@ -1526,6 +1539,7 @@ impl Engine {
                 },
                 ActionResult::Setting(Ok(())),
             ) => {
+                self.settings_error = None;
                 self.apply_setting_string_ok(&key, &value, now);
                 self.finish_setting_ok(follow, now);
             }
@@ -1535,6 +1549,7 @@ impl Engine {
                 },
                 ActionResult::Setting(Ok(())),
             ) => {
+                self.settings_error = None;
                 for (key, value) in &entries {
                     self.apply_setting_string_ok(key, value, now);
                 }
@@ -1549,6 +1564,7 @@ impl Engine {
                 },
                 ActionResult::Setting(Ok(())),
             ) => {
+                self.settings_error = None;
                 self.apply_setting_list_ok(&key, &values, now);
                 self.finish_setting_ok(follow, now);
             }
@@ -1575,7 +1591,7 @@ impl Engine {
                     self.transport.set_allowlist(&self.config.allowlist);
                     let _ = self.sync_mode(now);
                 }
-                self.fail(e);
+                self.fail_setting(e);
                 self.finish_setting_fail(follow);
             }
             (EngineAction::SettingString { .. }, _)
@@ -1701,14 +1717,36 @@ impl Engine {
     pub fn login(&mut self, request: LoginRequest, now: u64) -> Result<LoginInfo, String> {
         let (request, transport) = self.prepare_login(request)?;
         let result = transport.login(request.clone());
-        let applied = self.apply_login(result, &request, now);
-        self.pump_local(now);
-        applied
+        let info = match result {
+            Ok(info) => info,
+            Err(e) => return Err(self.record_login_failure(e)),
+        };
+        let entries = self.login_setting_entries(&info, &request);
+        if !entries.is_empty() {
+            let written = match self.settings.clone() {
+                Some(writer) => {
+                    let pairs: Vec<(&str, &str)> = entries
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    writer.set_strings(&pairs)
+                }
+                None => Ok(()),
+            };
+            if let Err(e) = written {
+                let _ = transport.rollback_login();
+                self.fail_login_settings(e);
+                return Err("settings".into());
+            }
+        }
+        transport.confirm_login();
+        self.finish_login(&info, &entries, now);
+        Ok(info)
     }
 
     /// Validate and normalise the login request. Nothing in the config, settings or session is
     /// touched here: the transport login runs outside the engine lock and only a successful
-    /// answer writes the homeserver/user through [`Engine::apply_login`].
+    /// answer writes the homeserver/user through [`Engine::finish_login`].
     pub fn prepare_login(
         &mut self,
         request: LoginRequest,
@@ -1728,48 +1766,57 @@ impl Engine {
         Ok((request, self.transport()))
     }
 
-    /// Apply the transport's login answer (class-only errors, never the server's text). On
-    /// failure the working config and settings are left as they were; on success the requested
-    /// homeserver/user take effect in the config and are queued to the host settings.
-    pub fn apply_login(
-        &mut self,
-        result: Result<LoginInfo, TransportError>,
+    /// The host settings entries a successful login changes (`gateway.homeserver` /
+    /// `gateway.bot-user`), written as one atomic host mutation.
+    pub fn login_setting_entries(
+        &self,
+        info: &LoginInfo,
         request: &LoginRequest,
-        now: u64,
-    ) -> Result<LoginInfo, String> {
-        let info = match result {
-            Ok(info) => info,
-            Err(e) => {
-                let class = e.kind.class();
-                log::warn!(target: "gateway", "gateway: login failed ({class})");
-                self.last_error = Some(class.to_string());
-                return Err(class.to_string());
-            }
-        };
+    ) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
         if request.homeserver != self.config.homeserver {
-            let rollback = self.config.clone();
-            self.config.homeserver = request.homeserver.clone();
-            self.set_setting_string(
-                "gateway.homeserver",
-                &request.homeserver,
-                Some(rollback),
-                SettingFollow::None,
-            );
+            entries.push(("gateway.homeserver".into(), request.homeserver.clone()));
         }
         if info.user_id != self.config.bot_user {
-            let rollback = self.config.clone();
-            self.config.bot_user = info.user_id.clone();
-            self.set_setting_string(
-                "gateway.bot-user",
-                &info.user_id,
-                Some(rollback),
-                SettingFollow::None,
-            );
+            entries.push(("gateway.bot-user".into(), info.user_id.clone()));
         }
+        entries
+    }
+
+    /// The host settings writer the login settings write goes through (outside the engine lock).
+    pub fn login_settings_writer(&self) -> Option<Arc<dyn SettingsWriter>> {
+        self.settings.clone()
+    }
+
+    /// Record a class-only transport login failure and return its class.
+    pub fn record_login_failure(&mut self, e: TransportError) -> String {
+        let class = e.kind.class();
+        log::warn!(target: "gateway", "gateway: login failed ({class})");
+        self.last_error = Some(class.to_string());
+        class.to_string()
+    }
+
+    /// Record a failed login settings write (the transport was rolled back).
+    pub fn fail_login_settings(&mut self, detail: impl Into<String>) {
+        self.fail_setting(detail);
+    }
+
+    /// Commit a successful login whose host settings are already saved: apply the entries to the
+    /// in-memory config and recompute the connection mode.
+    pub fn finish_login(
+        &mut self,
+        info: &LoginInfo,
+        entries: &[(String, String)],
+        now: u64,
+    ) {
+        let _ = info;
+        for (key, value) in entries {
+            self.apply_setting_string_ok(key, value, now);
+        }
+        self.settings_error = None;
         self.clear_error();
         self.synced = false;
         self.sync_mode(now);
-        Ok(info)
     }
 
     /// Record a class-only transport failure on the `gateway.status` error field.
@@ -1815,7 +1862,11 @@ impl Engine {
             sas,
             allowlist: self.config.allowlist.clone(),
             rooms: self.bounded_rooms(),
-            last_error: self.last_error.clone().or(transport_status.last_error),
+            last_error: self
+                .settings_error
+                .clone()
+                .or_else(|| self.last_error.clone())
+                .or(transport_status.last_error),
         }
     }
 

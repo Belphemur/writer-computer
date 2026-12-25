@@ -1249,6 +1249,119 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
 }
 
 #[test]
+fn a_failed_login_settings_write_answers_an_error_and_rolls_back_everything() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport, RecordingSettings};
+    use super::core::transport::{GatewayTransport, LoginRequest};
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::control::protocol::{ControlArgs, LoginArgs, SecretWire};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_login_user("@old:m.example");
+    let agent = Arc::new(FakeAgent::new());
+    let settings = Arc::new(RecordingSettings::default());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let notify = Arc::new(|_: String, _: AgentNotification| {});
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://old.example".into(),
+            bot_user: "@old:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        "serve".into(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        Some(settings.clone()),
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://old.example".into(),
+                user: "@old:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    transport.set_login_user("@new:m.example");
+    *settings.fail.lock() = true;
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(super::now_ms),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    let reply = super::handle_control_with(
+        &host,
+        Some(rt),
+        "gateway.login",
+        &ControlArgs::Login(LoginArgs {
+            homeserver: "https://new.example".into(),
+            user: "@new:m.example".into(),
+            password: Some(SecretWire::new("pw")),
+            access_token: None,
+        }),
+    )
+    .unwrap();
+    let err = reply.expect_err("a failed settings write must not answer ok");
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::Internal);
+    {
+        let mut eng = engine.lock();
+        assert_eq!(eng.config().homeserver, "https://old.example");
+        assert_eq!(eng.config().bot_user, "@old:m.example");
+        assert!(eng.status(2).last_error.is_some());
+    }
+    assert!(settings.strings.lock().is_empty());
+    assert_eq!(transport.status().user_id.as_deref(), Some("@old:m.example"));
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
 fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
     use super::core::config::GatewayConfig;
     use super::core::engine::Engine;

@@ -697,12 +697,44 @@ fn handle_control_with(
             };
             // the network login runs outside the engine lock
             let result = transport.login(request.clone());
-            let now = now_ms();
-            let info = {
+            let (info, entries, writer) = {
                 let mut eng = engine.lock();
-                eng.apply_login(result, &request, now)
+                let info = match result {
+                    Ok(info) => info,
+                    Err(e) => {
+                        let class = eng.record_login_failure(e);
+                        return Err(unavailable(format!("login failed: {class}")));
+                    }
+                };
+                let entries = eng.login_setting_entries(&info, &request);
+                let writer = eng.login_settings_writer();
+                (info, entries, writer)
+            };
+            // write the two login settings as one atomic host mutation before replying ok; a
+            // failed write rolls the transport back so config, settings and session stay equal
+            if !entries.is_empty() {
+                let written = match writer {
+                    Some(writer) => {
+                        let pairs: Vec<(&str, &str)> = entries
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        writer.set_strings(&pairs)
+                    }
+                    None => Ok(()),
+                };
+                if let Err(e) = written {
+                    let _ = transport.rollback_login();
+                    engine.lock().fail_login_settings(e);
+                    return Err(internal("the login settings could not be saved"));
+                }
             }
-            .map_err(|e| unavailable(format!("login failed: {e}")))?;
+            transport.confirm_login();
+            let now = now_ms();
+            {
+                let mut eng = engine.lock();
+                eng.finish_login(&info, &entries, now);
+            }
             if let Some(rt) = live.as_ref() {
                 rt.pump_if_idle(&engine, now);
                 rt.ensure_worker();

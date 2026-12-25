@@ -40,6 +40,8 @@ struct FakeTransportState {
     login_requests: Vec<LoginRequest>,
     login_fail: bool,
     login_user: Option<String>,
+    /// The working session before the last successful login (restored by `rollback_login`).
+    login_snapshot: Option<TransportStatus>,
     mode_history: Vec<ConnectionMode>,
     sync_calls: u32,
     sync_gate: Option<Arc<SyncGate>>,
@@ -299,10 +301,23 @@ impl GatewayTransport for FakeTransport {
             user_id: user_id.clone(),
             device_id: "BOTDEV".into(),
         };
+        g.login_snapshot = Some(g.status.clone());
         g.status.logged_in = true;
         g.status.user_id = Some(info.user_id.clone());
         g.status.device_id = Some(info.device_id.clone());
         Ok(info)
+    }
+
+    fn confirm_login(&self) {
+        self.inner.lock().login_snapshot = None;
+    }
+
+    fn rollback_login(&self) -> Result<(), TransportError> {
+        let mut g = self.inner.lock();
+        if let Some(previous) = g.login_snapshot.take() {
+            g.status = previous;
+        }
+        Ok(())
     }
 
     fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError> {

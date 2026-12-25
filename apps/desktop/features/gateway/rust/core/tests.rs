@@ -2511,6 +2511,78 @@ fn a_failed_login_keeps_the_working_session_settings_and_config() {
 }
 
 #[test]
+fn a_settings_write_failure_survives_sync_and_plain_delivery_until_a_later_write_succeeds() {
+    let mut h = pair_and_ready();
+    h.make_project("Projects/Demo", "Demo");
+    *h.settings.fail.lock() = true;
+    h.push(Harness::bound_message("!ctrl", ALICE, "/project demo"), T + 1);
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        "Could not set the default project."
+    );
+    assert!(h.engine.status(T + 2).last_error.is_some());
+    // a successful sync and a plain delivery must not clear the settings failure
+    assert!(h.engine.apply_sync(Ok(Vec::new()), T + 3));
+    assert!(h.engine.status(T + 4).last_error.is_some());
+    let (chat_id, room) = new_chat(&mut h, T + 5, "");
+    h.notify(&chat_id, rf_text("hello"), T + 6);
+    h.notify(&chat_id, rf_finished(false), T + 7);
+    h.tick(T + 7 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "hello");
+    assert!(h.engine.status(T + 8).last_error.is_some());
+    // a later successful settings write clears it
+    *h.settings.fail.lock() = false;
+    h.push(Harness::bound_message("!ctrl", ALICE, "/project demo"), T + 9);
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        "Default project: Demo"
+    );
+    assert_eq!(h.engine.status(T + 10).last_error, None);
+}
+
+#[test]
+fn a_login_settings_write_failure_rolls_the_transport_back_and_keeps_config_and_settings() {
+    use super::transport::{GatewayTransport, LoginRequest};
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://old.example".into(),
+        bot_user: "@old:m.example".into(),
+        ..Default::default()
+    });
+    h.transport.set_login_user("@old:m.example");
+    h.engine
+        .login(
+            LoginRequest {
+                homeserver: "https://old.example".into(),
+                user: "@old:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let old_config = h.engine.config().clone();
+    let old_strings = h.settings.strings.lock().clone();
+    *h.settings.fail.lock() = true;
+    let err = h
+        .engine
+        .login(
+            LoginRequest {
+                homeserver: "https://new.example".into(),
+                user: "@new:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            2,
+        )
+        .unwrap_err();
+    assert_eq!(err, "settings");
+    assert_eq!(h.engine.config(), &old_config);
+    assert_eq!(*h.settings.strings.lock(), old_strings);
+    assert_eq!(h.transport.status().user_id.as_deref(), Some("@old:m.example"));
+    assert!(h.engine.status(3).last_error.is_some());
+}
+
+#[test]
 fn last_error_clears_after_a_successful_sync_and_delivery() {
     use super::transport::{TransportError, TransportErrorKind};
     let mut h = pair_and_ready();

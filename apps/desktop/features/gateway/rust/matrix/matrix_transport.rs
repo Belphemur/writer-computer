@@ -219,6 +219,17 @@ impl ReplaySet {
     }
 }
 
+/// The pre-login state kept until the host settings write confirms a login, so a failed write
+/// can restore the working session/store/status.
+struct LoginBackup {
+    backup: PathBuf,
+    had_old_store: bool,
+    keep_store: bool,
+    old_homeserver: Option<Vec<u8>>,
+    old_session: Option<Vec<u8>>,
+    old_status: TransportStatus,
+}
+
 struct Inner {
     store_dir: PathBuf,
     session_file: PathBuf,
@@ -233,6 +244,7 @@ struct Inner {
     allowlist: Mutex<HashSet<String>>,
     verification: Mutex<VerificationState>,
     replay: Mutex<ReplaySet>,
+    login_backup: Mutex<Option<LoginBackup>>,
 }
 
 pub struct MatrixTransport {
@@ -970,6 +982,7 @@ impl MatrixTransport {
             allowlist: Mutex::new(HashSet::new()),
             verification: Mutex::new(VerificationState::default()),
             replay: Mutex::new(replay),
+            login_backup: Mutex::new(None),
         });
         // a symlinked store file makes the adapter unusable rather than following it
         if let Err(e) = refuse_matrix_store(&inner) {
@@ -1192,6 +1205,7 @@ impl GatewayTransport for MatrixTransport {
                 .join(format!("store.prev-{}", uuid::Uuid::new_v4()));
             let old_homeserver = std::fs::read(&inner.homeserver_file).ok();
             let old_session = std::fs::read(&inner.session_file).ok();
+            let old_status = inner.status.lock().clone();
             let had_old_store = real_store.exists();
             let keep_store = keep_session_store(old_session.as_deref(), &session, had_old_store);
             if keep_store {
@@ -1259,9 +1273,10 @@ impl GatewayTransport for MatrixTransport {
             register_handlers(&inner, &client);
             let old_client = inner.client.lock().replace(client);
             drop(old_client);
-            if had_old_store && !keep_store {
-                let _ = std::fs::remove_dir_all(&backup);
-            }
+            inner.events.lock().clear();
+            *inner.verification.lock() = VerificationState::default();
+            *inner.pairing_room.lock() = None;
+            inner.invite_ok.lock().clear();
             {
                 let mut st = inner.status.lock();
                 st.logged_in = true;
@@ -1269,8 +1284,80 @@ impl GatewayTransport for MatrixTransport {
                 st.device_id = Some(device_id.clone());
                 st.last_error = None;
             }
+            *inner.login_backup.lock() = Some(LoginBackup {
+                backup,
+                had_old_store,
+                keep_store,
+                old_homeserver,
+                old_session,
+                old_status,
+            });
             Ok(LoginInfo { user_id, device_id })
         })
+    }
+
+    fn confirm_login(&self) {
+        let inner = &self.inner;
+        let backup = inner.login_backup.lock().take();
+        if let Some(b) = backup {
+            if b.had_old_store && !b.keep_store {
+                let _ = std::fs::remove_dir_all(&b.backup);
+            }
+        }
+    }
+
+    fn rollback_login(&self) -> Result<(), TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let backup = inner.login_backup.lock().take();
+        let Some(b) = backup else {
+            return Ok(());
+        };
+        // stop using the new client before touching the store/session files
+        *inner.client.lock() = None;
+        let real_store = inner.store_dir.join("store");
+        if !b.keep_store {
+            let _ = std::fs::remove_dir_all(&real_store);
+            if b.had_old_store {
+                std::fs::rename(&b.backup, &real_store)
+                    .map_err(|_| err(TransportErrorKind::Internal, "matrix store rollback"))?;
+            }
+        } else if b.backup.exists() {
+            let _ = std::fs::remove_dir_all(&b.backup);
+        }
+        let had_old_homeserver = b.old_homeserver.is_some();
+        let had_old_session = b.old_session.is_some();
+        match b.old_homeserver {
+            Some(bytes) => {
+                write_private(&inner.homeserver_file, &bytes)
+                    .map_err(|_| err(TransportErrorKind::Internal, "homeserver rollback"))?;
+            }
+            None => {
+                let _ = std::fs::remove_file(&inner.homeserver_file);
+            }
+        }
+        match b.old_session {
+            Some(bytes) => {
+                write_private(&inner.session_file, &bytes)
+                    .map_err(|_| err(TransportErrorKind::Internal, "session rollback"))?;
+            }
+            None => {
+                let _ = std::fs::remove_file(&inner.session_file);
+            }
+        }
+        inner.events.lock().clear();
+        *inner.verification.lock() = VerificationState::default();
+        *inner.pairing_room.lock() = None;
+        inner.invite_ok.lock().clear();
+        if had_old_session && had_old_homeserver {
+            if let Err(e) = self.rt.block_on(ensure_client(&inner)) {
+                let mut st = inner.status.lock();
+                *st = b.old_status;
+                st.last_error = Some(e.kind.class().to_string());
+                return Err(e);
+            }
+        }
+        *inner.status.lock() = b.old_status;
+        Ok(())
     }
 
     fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError> {

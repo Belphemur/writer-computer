@@ -178,6 +178,13 @@ pub trait GatewayTransport: Send + Sync {
     /// Log in with a password or an access token; the session persists in the SDK store.
     fn login(&self, request: LoginRequest) -> Result<LoginInfo, TransportError>;
 
+    /// Commit a just-succeeded login once its host settings are saved (drop rollback state).
+    fn confirm_login(&self);
+
+    /// Undo a just-succeeded login whose host settings write failed, restoring the previous
+    /// session, store and status so the transport matches the rolled-back config.
+    fn rollback_login(&self) -> Result<(), TransportError>;
+
     /// One sync pass. In `Idle`/`PairingOnly` the adapter returns only what the mode admits
     /// (nothing in `Idle`, only the pairing room in `PairingOnly`).
     fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError>;

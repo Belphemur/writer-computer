@@ -404,13 +404,26 @@ pub fn names_vault_config_path(word: &str) -> bool {
 }
 
 /// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by
-/// the gateway policy: an unattended shell call must not change them.
+/// the gateway policy: an unattended shell call must not change them. Judged on the scanner's
+/// resolved words and redirect targets too, so literal variable concatenations and ANSI-C
+/// quoting (`${a}${b}/app.json`, `$'\x2eobsidian/app.json'`) cannot hide the folder.
 fn names_vault_config(command: &str) -> bool {
-    unquote_shell_words(command)
-        .split(|c: char| {
+    let split = |text: &str| {
+        text.split(|c: char| {
             c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '=')
         })
         .any(names_vault_config_path)
+    };
+    if split(&unquote_shell_words(command)) {
+        return true;
+    }
+    let Some(segments) = scan_gate(command) else {
+        return false;
+    };
+    super::shell_vars::resolve_literals_and_inspect(segments, command)
+        .1
+        .iter()
+        .any(|word| split(word))
 }
 
 /// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`.
@@ -3839,6 +3852,9 @@ mod tests {
             "printf x > '.obsidian/app.json'",
             "printf x > .\\obsidian/app.json",
             "printf x > .git/config",
+            "a=.obs; b=idian; printf x > ${a}${b}/app.json",
+            "a=.obs; b=idian; mkdir -p ${a}${b}",
+            "printf x > $'\\x2eobsidian/app.json'",
         ] {
             assert!(
                 matches!(gate.decide(command), Decision::Deny { .. }),
