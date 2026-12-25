@@ -95,6 +95,10 @@ impl GateSource for DiskGateSource {
                 }
             })
             .collect();
+        let gateway_command_approvals = protected_data_dir
+            && data_dir.as_deref().is_some_and(|dir| {
+                crate::config::read_global_bool(dir, "gateway.command-approvals").unwrap_or(false)
+            });
         GateData {
             data_dir,
             home,
@@ -105,6 +109,8 @@ impl GateSource for DiskGateSource {
                 .host_identity
                 .as_ref()
                 .map(|identity| identity.bin_dir.clone()),
+            gateway_command_approvals,
+            policy: crate::agent::shell_gate::ShellPolicy::Normal,
         }
     }
 }

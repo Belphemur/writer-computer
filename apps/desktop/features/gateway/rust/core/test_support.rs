@@ -60,10 +60,6 @@ impl FakeTransport {
         }
     }
 
-    pub fn push_event(&self, event: TransportEvent) {
-        self.inner.lock().events.push_back(event);
-    }
-
     pub fn set_join_messages(&self, room: &str, messages: Vec<MessageEvent>) {
         self.inner
             .lock()
@@ -120,10 +116,6 @@ impl FakeTransport {
         self.inner.lock().mode
     }
 
-    pub fn mode_history(&self) -> Vec<ConnectionMode> {
-        self.inner.lock().mode_history.clone()
-    }
-
     pub fn sync_calls(&self) -> u32 {
         self.inner.lock().sync_calls
     }
@@ -135,14 +127,6 @@ impl FakeTransport {
     pub fn verification(&self) -> (u32, u32) {
         let g = self.inner.lock();
         (g.verification_accepted, g.verification_rejected)
-    }
-
-    pub fn tags(&self) -> Vec<(String, String, bool)> {
-        self.inner.lock().tags.clone()
-    }
-
-    pub fn is_logged_in(&self) -> bool {
-        self.inner.lock().status.logged_in
     }
 }
 
@@ -337,10 +321,6 @@ impl FakeAgent {
             .models_list
             .insert(backend.to_string(), models);
     }
-
-    pub fn set_agents(&self, agents: Vec<String>) {
-        self.inner.lock().agents = agents;
-    }
 }
 
 impl AgentPort for FakeAgent {
@@ -453,8 +433,8 @@ pub struct Harness {
     pub agent: Arc<FakeAgent>,
     pub settings: Arc<RecordingSettings>,
     pub queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>>,
-    pub data: tempfile::TempDir,
-    pub vault: tempfile::TempDir,
+    _data: tempfile::TempDir,
+    _vault: tempfile::TempDir,
     pub root: PathBuf,
 }
 
@@ -493,8 +473,8 @@ impl Harness {
             agent,
             settings,
             queue,
-            data,
-            vault,
+            _data: data,
+            _vault: vault,
             root,
         }
     }

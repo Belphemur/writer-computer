@@ -108,6 +108,11 @@ pub trait Host: Send + Sync + 'static {
     fn chat_for_session(&self, _session: &str) -> Option<std::sync::Arc<dyn ChatHandle>> {
         None
     }
+    /// Route a `gateway.*` control command to the gateway feature through the feature registry
+    /// (`features::gateway_control`). `None` on a host without the gateway feature.
+    fn gateway_control(&self, _command: &str, _args: Value) -> Option<Result<Value, IpcError>> {
+        None
+    }
 }
 
 /// An online run that wants secrets, as the app observed it: what the approval card shows and what

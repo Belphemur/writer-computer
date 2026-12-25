@@ -454,6 +454,7 @@ impl Harness {
             denied_skills: Vec::new(),
             sources: None,
             sink: Arc::clone(&self.sink),
+            origin: crate::agent::session::SessionOrigin::Desktop,
         }
     }
 
@@ -8570,6 +8571,8 @@ impl super::shell_gate::GateSource for TestGate {
             network_on: true,
             protected_data_dir: false,
             agent_bin_dir: None,
+            gateway_command_approvals: false,
+            policy: super::shell_gate::ShellPolicy::Normal,
         }
     }
 }

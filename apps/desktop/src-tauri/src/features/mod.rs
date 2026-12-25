@@ -422,6 +422,17 @@ pub trait Feature: Send + Sync {
     /// under the settings lock: read `settings`, never write it.
     fn apply_settings(&self, _settings: &Settings) {}
 
+    /// The gateway's control surface (`gateway.*`): reached through the registry so the control
+    /// command table names no gateway internals. `None` for every feature but the gateway.
+    fn gateway_control(
+        &self,
+        _host: &dyn Host,
+        _command: &str,
+        _args: serde_json::Value,
+    ) -> Option<Result<serde_json::Value, crate::ipc::protocol::IpcError>> {
+        None
+    }
+
     /// `writer` CLI commands, appended to `cli::registry::COMMANDS`.
     fn cli_commands(&self) -> &'static [CommandSpec] {
         &[]
@@ -1207,6 +1218,53 @@ fn apply_settings_of(features: &[&'static dyn Feature], settings: &Settings, hos
 /// `initialize` answer and the shell deny (ADR 2026-12-01). Read for the desktop host.
 pub fn agent_guidance(data_dir: &Path, find: &guidance::Finder<'_>) -> guidance::Guidance {
     agent_guidance_of(registry(), data_dir, find, HostKind::Desktop)
+}
+
+/// [`agent_guidance`] for a headless host (`HostKind::Host`), over the live registry: what the
+/// host's agent sessions tell the agent about the features' tools.
+pub fn agent_guidance_host(host: &dyn Host) -> guidance::Guidance {
+    let Some(features) = host.features() else {
+        return guidance::Guidance::default();
+    };
+    let Some(dir) = host.app_data_dir() else {
+        return guidance::Guidance::default();
+    };
+    let live = runnable(features.all(), HostKind::Host);
+    let find = |n: &str| crate::plugin_env::which(n).ok().flatten();
+    guidance::collect(&live, &dir, &find)
+}
+
+/// Route one `gateway.*` control command to the feature that handles it (the gateway feature's
+/// `Feature::gateway_control`), under the feature boundary guard. `None` when no feature knows
+/// the command. The desktop never loads the gateway, so this is a host control path only.
+pub fn gateway_control(
+    host: &dyn Host,
+    command: &str,
+    args: serde_json::Value,
+) -> Option<Result<serde_json::Value, crate::ipc::protocol::IpcError>> {
+    let features = host.features();
+    for f in registry().iter().copied() {
+        let outcome = match &features {
+            Some(fs) => {
+                let id = f.manifest().map(|m| m.id).unwrap_or_default();
+                guard_with(fs, host, &id, Boundary::Command, || {
+                    f.gateway_control(host, command, args.clone())
+                })
+            }
+            None => Ok(f.gateway_control(host, command, args.clone())),
+        };
+        match outcome {
+            Ok(Some(result)) => return Some(result),
+            Ok(None) => continue,
+            Err(message) => {
+                return Some(Err(crate::ipc::protocol::IpcError::new(
+                    crate::ipc::protocol::ErrorCode::Internal,
+                    message,
+                )))
+            }
+        }
+    }
+    None
 }
 
 fn agent_guidance_of(

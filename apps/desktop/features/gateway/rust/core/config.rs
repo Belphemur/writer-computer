@@ -1,7 +1,7 @@
 //! The `gateway.*` settings as the core reads them (SPECs/server-mode-spec.md §7).
 //! No I/O: the feature glue reads each key through the one host/settings layer and builds this.
 
-use crate::config::{ConfigValue, Settings};
+use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
 /// Seconds an unanswered approval or question waits before it is denied (the schema default).
@@ -85,10 +85,6 @@ impl GatewayConfig {
             command_approvals: b("gateway.command-approvals"),
             approval_timeout_secs: n("gateway.approval-timeout"),
         }
-    }
-
-    pub fn from_settings(settings: &Settings) -> Self {
-        Self::from_lookup(|key| settings.get_global_or_default(key).cloned())
     }
 
     /// Has the bot account's homeserver and user id; without both the feature stays idle.

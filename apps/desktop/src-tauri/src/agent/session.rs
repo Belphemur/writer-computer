@@ -439,6 +439,16 @@ impl std::fmt::Display for ProjectBusy {
     }
 }
 
+/// Who drives a session: the desktop window, or a host chat driven over the Matrix gateway or
+/// the control channel. Carried into the shell gate so host chats get the gateway policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionOrigin {
+    #[default]
+    Desktop,
+    HostGateway,
+    HostControl,
+}
+
 pub struct StartParams {
     /// Tauri window label, the owner of the chat.
     pub label: String,
@@ -462,6 +472,8 @@ pub struct StartParams {
     /// stands in while it is `None` or not ready).
     pub sources: Option<Arc<dyn SourceIndex + Send + Sync>>,
     pub sink: Sink,
+    /// The desktop or a host chat (gateway/control): the shell gate's policy carrier.
+    pub origin: SessionOrigin,
 }
 
 impl AgentSessions {
@@ -847,7 +859,10 @@ impl AgentSessions {
         // the one decision about every shell call; Python is rewritten only while a Writer tool
         // replaces it (the features' denied commands name it)
         let shell_gate = super::shell_gate::ShellGate::new(
-            self.shared.ports.shell_gate(),
+            Arc::new(super::shell_gate::OriginGateSource {
+                inner: self.shared.ports.shell_gate(),
+                origin: p.origin,
+            }),
             p.root.clone(),
             cwd.to_path_buf(),
             guidance
@@ -1882,6 +1897,7 @@ mod tests {
             denied_skills: Vec::new(),
             sources: None,
             sink: Arc::new(|_| {}),
+            origin: SessionOrigin::Desktop,
         };
         let claude = crate::agent::backend::claude();
         let (claude_config, _) = sessions

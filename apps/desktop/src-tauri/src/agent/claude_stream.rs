@@ -1253,11 +1253,25 @@ pub fn encode_hook_answer(
     decision: &crate::agent::shell_gate::Decision,
     tool_input: &Value,
 ) -> String {
+    encode_hook_answer_with(request_id, decision, tool_input, false)
+}
+
+/// [`encode_hook_answer`] with the gateway policy: a host chat with command approvals on forces
+/// an explicit card on every shell call (`permissionDecision: "ask"`), whatever the CLI mode.
+pub fn encode_hook_answer_with(
+    request_id: &str,
+    decision: &crate::agent::shell_gate::Decision,
+    tool_input: &Value,
+    force_ask: bool,
+) -> String {
     use crate::agent::shell_gate::Decision;
     let output = match decision {
         // a plain ask decides nothing, like allow: the CLI's own rules apply and each permission
         // mode keeps its meaning (ADR 2026-12-02, addendum "a plain Ask leaves the mode alone")
-        Decision::Allow | Decision::Ask => json!({}),
+        Decision::Allow => json!({}),
+        Decision::Ask if force_ask => json!({"hookSpecificOutput":{
+            "hookEventName":"PreToolUse","permissionDecision":"ask"}}),
+        Decision::Ask => json!({}),
         Decision::Deny { reason, .. } => json!({"hookSpecificOutput":{
             "hookEventName":"PreToolUse","permissionDecision":"deny",
             "permissionDecisionReason":reason}}),

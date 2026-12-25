@@ -686,6 +686,7 @@ mod tests {
             denied_skills: Vec::new(),
             sources: None,
             sink,
+            origin: crate::agent::session::SessionOrigin::Desktop,
         };
         sessions.start(params).unwrap();
     }

@@ -24,11 +24,12 @@
 use super::binary::{can_run_hook, is_older_than_verified};
 use super::claude_adapter::ClaudeAdapter;
 use super::claude_stream::{
-    build_args, encode_cancel_queued, encode_control_error, encode_hook_answer, encode_initialize,
-    encode_interrupt, encode_mcp_response, encode_permission_allow, encode_permission_deny,
-    encode_queued_message, encode_set_model, encode_set_permission_mode, encode_steer_message,
-    encode_tool_hook_answer, encode_user_message, parse_cancel_queued_response, ClaudeSpawn,
-    ClaudeStreamMapper, HookCall, McpMessage, SessionRef, SHELL_GATE_CALLBACK, TOOL_GATE_CALLBACK,
+    build_args, encode_cancel_queued, encode_control_error, encode_hook_answer,
+    encode_hook_answer_with, encode_initialize, encode_interrupt, encode_mcp_response,
+    encode_permission_allow, encode_permission_deny, encode_queued_message, encode_set_model,
+    encode_set_permission_mode, encode_steer_message, encode_tool_hook_answer, encode_user_message,
+    parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, HookCall, McpMessage,
+    SessionRef, SHELL_GATE_CALLBACK, TOOL_GATE_CALLBACK,
 };
 use super::env;
 use super::events::*;
@@ -823,6 +824,7 @@ impl StdioTransport {
                 Self::read_only_caller(&st, &call),
             )
         };
+        let force_ask = gate.as_ref().is_some_and(|g| g.forces_ask());
         let command = call.tool_input.get("command").and_then(Value::as_str);
         let answer = match (gate, command) {
             (Some(gate), Some(command)) if call.callback_id == SHELL_GATE_CALLBACK => {
@@ -830,7 +832,7 @@ impl StdioTransport {
                 if read_only {
                     decision = super::read_only_role::confine(decision, command, &self.root);
                 }
-                encode_hook_answer(&call.request_id, &decision, &call.tool_input)
+                encode_hook_answer_with(&call.request_id, &decision, &call.tool_input, force_ask)
             }
             // a hook call with no command to run: nothing to decide
             (Some(_), None) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(

@@ -22,6 +22,8 @@ pub struct StartInput {
     pub denied_skills: Vec<String>,
     pub sources: Option<Arc<dyn SourceIndex + Send + Sync>>,
     pub sink: Sink,
+    /// The desktop or a host chat (gateway/control).
+    pub origin: crate::agent::session::SessionOrigin,
     /// Injected credential variables from the host's `CredentialsPort` (empty on desktop).
     pub credentials: Arc<dyn CredentialsPort>,
 }
@@ -45,6 +47,7 @@ pub fn assemble_start(
         denied_skills: input.denied_skills,
         sources: input.sources,
         sink: input.sink,
+        origin: input.origin,
     }
 }
 
@@ -133,6 +136,7 @@ mod tests {
                 denied_skills: Vec::new(),
                 sources: None,
                 sink: Arc::new(|_| {}),
+                origin: crate::agent::session::SessionOrigin::Desktop,
                 credentials: Arc::new(crate::agent::ports::NoCredentials),
             },
         );
@@ -195,6 +199,7 @@ mod tests {
                 denied_skills: Vec::new(),
                 sources: None,
                 sink: Arc::new(|_| {}),
+                origin: crate::agent::session::SessionOrigin::Desktop,
                 credentials: Arc::new(crate::agent::ports::NoCredentials),
             },
         );

@@ -158,6 +158,19 @@ pub struct SkillFolder {
 /// Reads a script's text (the packages its header declares).
 pub type ScriptText<'a> = dyn Fn(&Path) -> Option<String> + 'a;
 
+/// The shell policy a session's origin carries (SPECs/server-mode-spec.md §6.7):
+/// `Normal` is the desktop's own rules and permission modes; `Gateway { command_approvals }`
+/// is a host chat (Matrix gateway or control): every shell/command tool is denied before a
+/// permission request when approvals are off, or asked (a card) when on, whatever the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellPolicy {
+    #[default]
+    Normal,
+    Gateway {
+        command_approvals: bool,
+    },
+}
+
 /// What the gate knows. Plain data: the caller fills it from the app's state.
 #[derive(Default)]
 pub struct GateCtx<'a> {
@@ -184,6 +197,8 @@ pub struct GateCtx<'a> {
     pub denied: Vec<String>,
     /// The text of a skill's script, to name the `--with` packages its header does not declare.
     pub script_text: Option<&'a ScriptText<'a>>,
+    /// The session's shell policy (`Normal` desktop, `Gateway` host chats).
+    pub policy: ShellPolicy,
 }
 
 /// The Writer tool a refusal points at.
@@ -345,6 +360,19 @@ impl<'b> std::ops::Deref for Cx<'_, 'b> {
 /// Decide what to do with the shell command `command`. Logs the rule and the program, never the
 /// text.
 pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
+    match ctx.policy {
+        ShellPolicy::Normal => {}
+        ShellPolicy::Gateway { command_approvals } => {
+            if command_approvals {
+                return Decision::Ask;
+            }
+            return Decision::Deny {
+                reason: "Shell commands are disabled for unattended chats; run it on the desktop"
+                    .into(),
+                redirect: None,
+            };
+        }
+    }
     let cx = Cx {
         ctx,
         pinned: home_pinned(command, ctx),
@@ -374,6 +402,10 @@ pub struct GateData {
     pub protected_data_dir: bool,
     /// Host mode: the agents `bin` dir (`/data/agents/bin`) with the `writer` launcher symlink.
     pub agent_bin_dir: Option<PathBuf>,
+    /// The configured `gateway.command-approvals` (host settings), read at each call.
+    pub gateway_command_approvals: bool,
+    /// Set by the per-session origin wrapper: `Normal` on the desktop, `Gateway` on host chats.
+    pub policy: ShellPolicy,
 }
 
 /// Where [`ShellGate`] reads its [`GateData`] (the app answers it; the core has none).
@@ -388,6 +420,27 @@ pub struct NoGateData;
 impl GateSource for NoGateData {
     fn data(&self, _root: &Path) -> GateData {
         GateData::default()
+    }
+}
+
+/// A session's origin wrapper: turns the base facts into the origin's shell policy
+/// (`Desktop` keeps `Normal`; `HostGateway`/`HostControl` get the gateway policy).
+pub struct OriginGateSource {
+    pub inner: std::sync::Arc<dyn GateSource>,
+    pub origin: super::session::SessionOrigin,
+}
+
+impl GateSource for OriginGateSource {
+    fn data(&self, root: &Path) -> GateData {
+        let mut data = self.inner.data(root);
+        data.policy = match self.origin {
+            super::session::SessionOrigin::Desktop => ShellPolicy::Normal,
+            super::session::SessionOrigin::HostGateway
+            | super::session::SessionOrigin::HostControl => ShellPolicy::Gateway {
+                command_approvals: data.gateway_command_approvals,
+            },
+        };
+        data
     }
 }
 
@@ -573,6 +626,17 @@ impl ShellGate {
         self.python
     }
 
+    /// Does this gate's origin ask for an explicit card for every shell call (`Gateway` policy
+    /// with approvals on)? The Claude hook turns `Ask` into `permissionDecision: "ask"` then.
+    pub fn forces_ask(&self) -> bool {
+        matches!(
+            self.source.data(&self.root).policy,
+            ShellPolicy::Gateway {
+                command_approvals: true
+            }
+        )
+    }
+
     pub fn decide(&self, command: &str) -> Decision {
         let data = self.source.data(&self.root);
         let read = |p: &Path| {
@@ -594,6 +658,7 @@ impl ShellGate {
             network_on: data.network_on,
             denied: self.denied.clone(),
             script_text: Some(&read),
+            policy: data.policy,
         };
         decide(command, &ctx)
     }
@@ -3278,6 +3343,7 @@ mod tests {
             python: case.python.unwrap_or(v.ctx.python),
             denied: v.ctx.denied.clone(),
             script_text: Some(&read),
+            policy: ShellPolicy::Normal,
         };
         decide(&case.input, &ctx)
     }
@@ -3396,6 +3462,7 @@ mod tests {
                 python: case.python.unwrap_or(v.host_ctx.python),
                 denied: Vec::new(),
                 script_text: Some(&read),
+                policy: ShellPolicy::Normal,
             };
             let got = describe(&decide(&case.input, &ctx));
             let want = case.expect.as_ref().expect("expect");
@@ -3429,5 +3496,89 @@ mod tests {
             assert_eq!(got.rest, want.rest, "{}", case.name);
         }
         assert!(dump.is_empty(), "no expectation:\n{}", dump.join("\n"));
+    }
+    // ---- gateway shell policy (SPECs/server-mode-spec.md §6.7) ----
+
+    struct PolicySource {
+        approvals: bool,
+    }
+
+    impl GateSource for PolicySource {
+        fn data(&self, _root: &Path) -> GateData {
+            GateData {
+                gateway_command_approvals: self.approvals,
+                ..GateData::default()
+            }
+        }
+    }
+
+    fn policy_gate(origin: crate::agent::session::SessionOrigin, approvals: bool) -> ShellGate {
+        let source = std::sync::Arc::new(OriginGateSource {
+            inner: std::sync::Arc::new(PolicySource { approvals }),
+            origin,
+        });
+        ShellGate::new(
+            source,
+            PathBuf::from("/vault"),
+            PathBuf::from("/vault"),
+            false,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn gateway_origins_deny_every_shell_call_when_command_approvals_are_off() {
+        use crate::agent::session::SessionOrigin;
+        for origin in [SessionOrigin::HostGateway, SessionOrigin::HostControl] {
+            let gate = policy_gate(origin, false);
+            assert!(!gate.forces_ask());
+            for command in ["ls", "cat a.md", "rm a.md"] {
+                assert!(
+                    matches!(gate.decide(command), Decision::Deny { .. }),
+                    "{command} must be denied with command approvals off"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_origins_ask_for_every_shell_call_when_command_approvals_are_on() {
+        use crate::agent::session::SessionOrigin;
+        for origin in [SessionOrigin::HostGateway, SessionOrigin::HostControl] {
+            let gate = policy_gate(origin, true);
+            assert!(gate.forces_ask());
+            for command in ["ls", "cat a.md", "rm a.md"] {
+                assert_eq!(
+                    gate.decide(command),
+                    Decision::Ask,
+                    "{command} must ask with command approvals on"
+                );
+            }
+            let encoded = crate::agent::claude_stream::encode_hook_answer_with(
+                "req-1",
+                &Decision::Ask,
+                &serde_json::json!({"command": "ls"}),
+                true,
+            );
+            assert!(
+                encoded.contains("\"permissionDecision\":\"ask\""),
+                "{encoded}"
+            );
+            let plain = crate::agent::claude_stream::encode_hook_answer(
+                "req-1",
+                &Decision::Ask,
+                &serde_json::json!({"command": "ls"}),
+            );
+            assert!(!plain.contains("permissionDecision"), "{plain}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_origin_keeps_the_normal_gate_rules_even_with_gateway_approvals_on() {
+        use crate::agent::session::SessionOrigin;
+        let gate = policy_gate(SessionOrigin::Desktop, true);
+        assert!(!gate.forces_ask());
+        assert_eq!(gate.decide("ls"), Decision::Allow);
+        assert_eq!(gate.decide("rm a.md"), Decision::Ask);
     }
 }

@@ -13,15 +13,6 @@ const ALICE: &str = "@alice:m.example";
 const BOB: &str = "@bob:m.example";
 const T: u64 = 1_000;
 
-fn room_from_last_sent(h: &Harness, prefix: &str) -> Option<String> {
-    h.transport
-        .sent()
-        .iter()
-        .rev()
-        .find(|(_, body)| body.starts_with(prefix))
-        .map(|(_, body)| body.clone())
-}
-
 fn sent_in(h: &Harness, room: &str) -> Vec<String> {
     h.transport
         .sent()

@@ -2682,6 +2682,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         }],
         gateway: GatewayStatus {
             state: "off".into(),
+            ..GatewayStatus::default()
         },
         paired_devices: 2,
     };

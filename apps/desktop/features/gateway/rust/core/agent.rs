@@ -6,7 +6,6 @@ use crate::agent::events::{
     AgentEvent, PermissionDecision, Question, QuestionAnswer, TurnChangesSummary,
 };
 use crate::features::gateway::core::render::ChangeEntry;
-use crate::features::gateway::core::render::ChangesBlock;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -163,13 +162,6 @@ pub fn change_entries(summary: &TurnChangesSummary) -> Vec<ChangeEntry> {
         .collect()
 }
 
-pub fn changes_block_from(summary: &TurnChangesSummary) -> ChangesBlock {
-    ChangesBlock {
-        turn_id: summary.turn_id.clone(),
-        files: change_entries(summary),
-    }
-}
-
 /// What a named project resolves to for `/new` (`path` is vault-relative, forward slashes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectChoice {
@@ -241,11 +233,6 @@ pub trait AgentPort: Send + Sync {
 
     /// Known backend ids (for `/agent`).
     fn list_agents(&self) -> Vec<String>;
-
-    /// Is `id` a known backend?
-    fn known_agent(&self, id: &str) -> bool {
-        self.list_agents().iter().any(|a| a == id)
-    }
 
     /// Model ids a backend lists (for `/model`); empty when it lists none.
     fn list_models(&self, _backend: Option<&str>) -> Vec<String> {

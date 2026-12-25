@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod commands;
 pub mod config;
+pub mod control;
 pub mod engine;
 pub mod policy;
 pub mod render;

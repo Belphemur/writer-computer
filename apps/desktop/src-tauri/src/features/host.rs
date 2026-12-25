@@ -147,6 +147,12 @@ pub trait Host: Send + Sync + Any {
     fn index_registry(&self) -> Option<IndexRegistry> {
         None
     }
+    /// Write one global setting through the host's normal settings path (headless host only:
+    /// update the settings layer, apply it to features and reconcile switches). The desktop writes
+    /// settings through its own window command; a host without writable settings refuses.
+    fn write_global_setting(&self, _key: &str, _value: ConfigValue) -> Result<(), String> {
+        Err("settings are read-only on this host".into())
+    }
 }
 
 /// The `AppHandle<R>` behind a Tauri host, or `None` on a headless/test host. Only the feature

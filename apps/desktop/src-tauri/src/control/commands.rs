@@ -149,6 +149,14 @@ impl IpcHost for ControlHost {
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
         self.inner.chat_for_session(session)
     }
+
+    fn gateway_control(
+        &self,
+        command: &str,
+        args: serde_json::Value,
+    ) -> Option<Result<serde_json::Value, IpcError>> {
+        self.inner.gateway_control(command, args)
+    }
 }
 
 fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
@@ -195,7 +203,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 12] = [
+static TABLE: [&'static dyn Endpoint; 19] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
@@ -208,6 +216,13 @@ static TABLE: [&'static dyn Endpoint; 12] = [
     &CREDENTIALS_STATUS,
     &AGENTS_INSTALL,
     &AGENTS_UPDATE,
+    &GATEWAY_CONFIG_GET,
+    &GATEWAY_CONFIG_SET,
+    &GATEWAY_LOGIN,
+    &GATEWAY_PAIRING_CODE,
+    &GATEWAY_STATUS,
+    &GATEWAY_VERIFICATION_ACCEPT,
+    &GATEWAY_VERIFICATION_REJECT,
 ];
 
 pub fn table() -> &'static [&'static dyn Endpoint] {
@@ -243,11 +258,38 @@ pub struct HostInfo {
     pub paired_devices: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatus {
     #[serde(default)]
     pub state: String,
+    /// Pending SAS emoji while a device verification is in progress (never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas: Option<GatewaySas>,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub rooms: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewaySas {
+    pub emojis: Vec<GatewayEmoji>,
+    pub decimals: Vec<u16>,
+    #[serde(default)]
+    pub emoji_line: String,
+    #[serde(default)]
+    pub description_line: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayEmoji {
+    pub symbol: String,
+    pub description: String,
 }
 
 pub struct HostInfoCmd;
@@ -296,6 +338,13 @@ impl Rpc for HostInfoCmd {
                         points.as_ref(),
                     )
                 };
+                let gateway = gateway_call(&*host, "gateway.status", serde_json::json!({}))
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<GatewayStatus>(v).ok())
+                    .unwrap_or_else(|| GatewayStatus {
+                        state: "off".to_string(),
+                        ..GatewayStatus::default()
+                    });
                 Ok(HostInfo {
                     version,
                     host_id: identity.host_id,
@@ -304,9 +353,7 @@ impl Rpc for HostInfoCmd {
                     vault: vault_name(&root),
                     features,
                     agents: agent_status,
-                    gateway: GatewayStatus {
-                        state: "off".to_string(),
-                    },
+                    gateway,
                     paired_devices: paired.len(),
                 })
             })
@@ -897,6 +944,358 @@ static AGENTS_UPDATE: Adapted<AgentsInstallCmd> = Adapted::new(
     CommandDescriptor {
         vault: VaultRule::Optional,
         timeout: crate::serve::agents::INSTALL_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+// ----- gateway.* (SPECs/server-mode-spec.md §4.3, §6) -----
+
+fn gateway_call(
+    host: &dyn crate::ipc::host::Host,
+    command: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, IpcError> {
+    match host.gateway_control(command, args) {
+        Some(result) => result,
+        None => Err(IpcError::new(
+            ErrorCode::Unavailable,
+            "the gateway feature is not available",
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayConfigView {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub homeserver: String,
+    #[serde(default)]
+    pub bot_user: String,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub default_project: String,
+    #[serde(default)]
+    pub default_agent: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub command_approvals: bool,
+    #[serde(default)]
+    pub approval_timeout: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GatewayConfigSetArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homeserver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout: Option<u64>,
+}
+
+pub struct GatewayConfigGetCmd;
+
+impl Rpc for GatewayConfigGetCmd {
+    type Args = NoArgs;
+    type Reply = GatewayConfigView;
+
+    fn name(&self) -> &'static str {
+        "gateway.config.get"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let host = ctx.host.clone();
+            blocking(move || {
+                let v = gateway_call(&*host, "gateway.config.get", serde_json::json!({}))?;
+                serde_json::from_value(v).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the gateway config reply was invalid")
+                })
+            })
+            .await
+        })
+    }
+}
+
+static GATEWAY_CONFIG_GET: Adapted<GatewayConfigGetCmd> = Adapted::new(
+    GatewayConfigGetCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct GatewayConfigSetCmd;
+
+impl Rpc for GatewayConfigSetCmd {
+    type Args = GatewayConfigSetArgs;
+    type Reply = GatewayConfigView;
+
+    fn name(&self) -> &'static str {
+        "gateway.config.set"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: GatewayConfigSetArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let host = ctx.host.clone();
+            let value = serde_json::to_value(&args).map_err(|_| {
+                IpcError::new(ErrorCode::InvalidArgs, "the gateway config is invalid")
+            })?;
+            blocking(move || {
+                let v = gateway_call(&*host, "gateway.config.set", value)?;
+                serde_json::from_value(v).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the gateway config reply was invalid")
+                })
+            })
+            .await
+        })
+    }
+}
+
+static GATEWAY_CONFIG_SET: Adapted<GatewayConfigSetCmd> = Adapted::new(
+    GatewayConfigSetCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GatewayLoginArgs {
+    pub homeserver: String,
+    pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+}
+
+impl std::fmt::Debug for GatewayLoginArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayLoginArgs")
+            .field("homeserver", &self.homeserver)
+            .field("user", &self.user)
+            .field("password", &self.password.as_deref().map(|_| "<redacted>"))
+            .field(
+                "access_token",
+                &self.access_token.as_deref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayLoginReply {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+pub struct GatewayLoginCmd;
+
+impl Rpc for GatewayLoginCmd {
+    type Args = GatewayLoginArgs;
+    type Reply = GatewayLoginReply;
+
+    fn name(&self) -> &'static str {
+        "gateway.login"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: GatewayLoginArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let host = ctx.host.clone();
+            let value = serde_json::to_value(&args).map_err(|_| {
+                IpcError::new(ErrorCode::InvalidArgs, "the login arguments are invalid")
+            })?;
+            blocking(move || {
+                let v = gateway_call(&*host, "gateway.login", value)?;
+                serde_json::from_value(v).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the gateway login reply was invalid")
+                })
+            })
+            .await
+        })
+    }
+}
+
+static GATEWAY_LOGIN: Adapted<GatewayLoginCmd> = Adapted::new(
+    GatewayLoginCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: Duration::from_secs(30),
+        feature: None,
+        tools: &[],
+    },
+);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayPairingReply {
+    pub code: String,
+    pub expires_at: u64,
+}
+
+pub struct GatewayPairingCodeCmd;
+
+impl Rpc for GatewayPairingCodeCmd {
+    type Args = NoArgs;
+    type Reply = GatewayPairingReply;
+
+    fn name(&self) -> &'static str {
+        "gateway.pairing.code"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let host = ctx.host.clone();
+            blocking(move || {
+                let v = gateway_call(&*host, "gateway.pairing.code", serde_json::json!({}))?;
+                serde_json::from_value(v).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the gateway pairing reply was invalid")
+                })
+            })
+            .await
+        })
+    }
+}
+
+static GATEWAY_PAIRING_CODE: Adapted<GatewayPairingCodeCmd> = Adapted::new(
+    GatewayPairingCodeCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct GatewayStatusCmd;
+
+impl Rpc for GatewayStatusCmd {
+    type Args = NoArgs;
+    type Reply = GatewayStatus;
+
+    fn name(&self) -> &'static str {
+        "gateway.status"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let host = ctx.host.clone();
+            blocking(move || {
+                let v = gateway_call(&*host, "gateway.status", serde_json::json!({}))?;
+                serde_json::from_value(v).map_err(|_| {
+                    IpcError::new(ErrorCode::Internal, "the gateway status reply was invalid")
+                })
+            })
+            .await
+        })
+    }
+}
+
+static GATEWAY_STATUS: Adapted<GatewayStatusCmd> = Adapted::new(
+    GatewayStatusCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayOkReply {
+    pub ok: bool,
+}
+
+pub struct GatewayVerificationCmd {
+    pub name: &'static str,
+    pub command: &'static str,
+}
+
+impl Rpc for GatewayVerificationCmd {
+    type Args = NoArgs;
+    type Reply = GatewayOkReply;
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        let command = self.command;
+        Box::pin(async move {
+            let host = ctx.host.clone();
+            blocking(move || {
+                let v = gateway_call(&*host, command, serde_json::json!({}))?;
+                serde_json::from_value(v).map_err(|_| {
+                    IpcError::new(
+                        ErrorCode::Internal,
+                        "the gateway verification reply was invalid",
+                    )
+                })
+            })
+            .await
+        })
+    }
+}
+
+static GATEWAY_VERIFICATION_ACCEPT: Adapted<GatewayVerificationCmd> = Adapted::new(
+    GatewayVerificationCmd {
+        name: "gateway.verification.accept",
+        command: "gateway.verification.accept",
+    },
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+static GATEWAY_VERIFICATION_REJECT: Adapted<GatewayVerificationCmd> = Adapted::new(
+    GatewayVerificationCmd {
+        name: "gateway.verification.reject",
+        command: "gateway.verification.reject",
+    },
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: DEFAULT_CALL_TIMEOUT,
         feature: None,
         tools: &[],
     },

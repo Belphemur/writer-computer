@@ -260,6 +260,33 @@ impl Host for ServeHost {
     fn index_registry(&self) -> Option<IndexRegistry> {
         Some(self.inner.indices.clone())
     }
+
+    fn write_global_setting(&self, key: &str, value: ConfigValue) -> Result<(), String> {
+        let window = self
+            .inner
+            .state
+            .get(crate::serve::SERVE_LABEL)
+            .ok_or_else(|| "the host workspace is not open".to_string())?;
+        {
+            let mut guard = window.settings.write();
+            let settings = guard
+                .as_mut()
+                .ok_or_else(|| "the host settings are not loaded".to_string())?;
+            settings
+                .set_global(key, value)
+                .map_err(|e| format!("the setting could not be written ({})", e.kind()))?;
+        }
+        // apply and reconcile outside the settings lock
+        if let Ok(fresh) =
+            Settings::new_with_schema(self.inner.data_dir.clone(), crate::features::HostKind::Host)
+        {
+            crate::features::apply_settings_host(&fresh);
+        }
+        if let Some(features) = self.features_arc() {
+            crate::features::lifecycle::settings_written(&features, self, key);
+        }
+        Ok(())
+    }
 }
 
 impl IpcHost for ServeHost {
@@ -334,5 +361,9 @@ impl IpcHost for ServeHost {
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn ChatHandle>> {
         crate::ipc::chat::live_chat_for_session(self.features_arc().as_deref(), session)
+    }
+
+    fn gateway_control(&self, command: &str, args: Value) -> Option<Result<Value, IpcError>> {
+        crate::features::gateway_control(self, command, args)
     }
 }

@@ -10,7 +10,7 @@
 //! `EncryptionInfo.sender`/`sender_device` and `encryption().get_device(...).is_verified()`
 //! agree (never `verification_state`, which stayed Unverified after SAS in the phase-6 spike).
 
-use super::gate::{invite_encrypted, invite_sender};
+use super::gate::{invite_encrypted, invite_sender, require_encrypted};
 use super::sas::sas_info;
 use crate::features::gateway::core::store::write_private;
 use crate::features::gateway::core::transport::{
@@ -24,7 +24,6 @@ use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::encryption::verification::{
     SasVerification, VerificationRequest, VerificationRequestState,
 };
-use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
@@ -48,8 +47,6 @@ use std::time::Duration;
 const STORE_PASSPHRASE: &str = "writer-gateway-store-v1";
 /// How long one sync pass long-polls; the gateway worker ticks every couple of hundred ms.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long `join_room` waits for the post-join sync's handlers before collecting newest events.
-const JOIN_SETTLE: Duration = Duration::from_millis(120);
 
 struct VerificationState {
     incoming: Vec<(OwnedUserId, String)>,
@@ -169,14 +166,11 @@ async fn build_client(inner: &Arc<Inner>, homeserver: &str) -> Result<Client, Tr
 
 async fn room_is_encrypted(room: &Room) -> bool {
     match room.encryption_state() {
-        EncryptionState::Encrypted => true,
-        EncryptionState::NotEncrypted => false,
-        EncryptionState::Unknown => {
-            matches!(
-                room.latest_encryption_state().await,
-                Ok(EncryptionState::Encrypted)
-            )
-        }
+        EncryptionState::Unknown => room
+            .latest_encryption_state()
+            .await
+            .is_ok_and(require_encrypted),
+        state => require_encrypted(state),
     }
 }
 
@@ -559,18 +553,6 @@ impl MatrixTransport {
             let _ = rt.block_on(ensure_client(&inner));
         }
         Ok(Self { inner, rt })
-    }
-
-    fn save_session(&self, client: &Client) -> Result<(), TransportError> {
-        let session = client
-            .matrix_auth()
-            .session()
-            .ok_or_else(|| err(TransportErrorKind::Auth, "no session after login"))?;
-        let bytes = serde_json::to_vec(&session)
-            .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
-        write_private(&self.inner.session_file, &bytes)
-            .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
-        Ok(())
     }
 
     fn room(&self, room_id: &str) -> Result<Room, TransportError> {
@@ -967,13 +949,6 @@ fn self_save_session(inner: &Arc<Inner>, client: &Client) -> Result<(), Transpor
     write_private(&inner.session_file, &bytes)
         .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
     Ok(())
-}
-
-/// Keep `MessagesOptions` in the tree so the newest-window helper can use the SDK's paging type
-/// if a homeserver returns no timeline on the join sync.
-#[allow(dead_code)]
-fn _newest_options() -> MessagesOptions {
-    MessagesOptions::backward()
 }
 
 #[cfg(test)]

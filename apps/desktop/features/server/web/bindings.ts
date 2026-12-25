@@ -101,8 +101,25 @@ export type DockerInfo = {
 	contexts: DockerContext[],
 };
 
+export type GatewayEmoji = {
+	symbol: string,
+	description: string,
+};
+
+export type GatewaySas = {
+	emojis: GatewayEmoji[],
+	decimals: number[],
+	emojiLine?: string,
+	descriptionLine?: string,
+};
+
 export type GatewayStatus = {
 	state?: string,
+	/**  Pending SAS emoji while a device verification is in progress (never logged). */
+	sas?: GatewaySas | null,
+	allowlist?: string[],
+	rooms?: number,
+	lastError?: string | null,
 };
 
 /**

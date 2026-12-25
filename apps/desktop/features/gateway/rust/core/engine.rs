@@ -11,9 +11,7 @@ use super::policy::{
     self, WindowCounter, PAIRING_ROOM_MAX_MS, PAIR_ATTEMPTS_MAX, PAIR_ATTEMPT_WINDOW_MS,
     PAIR_JOINS_PER_SENDER, PAIR_JOIN_WINDOW_MS, USER_TURNS_PER_MINUTE, USER_TURN_WINDOW_MS,
 };
-use super::render::{
-    self, ChangesBlock, APPROVAL_ALLOW, APPROVAL_DENY, MAX_MESSAGE_BYTES, TOO_LONG_SHELL,
-};
+use super::render::{self, ChangesBlock, MAX_MESSAGE_BYTES, TOO_LONG_SHELL};
 use super::store::{self, GatewayState};
 use super::transport::{
     ConnectionMode, EventId, GatewayTransport, InviteEvent, LoginInfo, LoginRequest, MessageEvent,
@@ -207,32 +205,35 @@ impl Engine {
         })
     }
 
+    #[cfg(test)]
     pub fn config(&self) -> &GatewayConfig {
         &self.config
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
+    #[cfg(test)]
     pub fn gateway_dir(&self) -> &Path {
         &self.gateway_dir
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> &GatewayState {
         &self.state
     }
 
-    pub fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
-    }
-
+    #[cfg(test)]
     pub fn pairing_live_room(&self) -> Option<&str> {
         self.pairing_live.as_ref().map(|p| p.room_id.as_str())
     }
 
-    pub fn mode(&self) -> ConnectionMode {
-        self.mode
+    /// Does the engine have work for its worker thread: a logged-in connection whose desired
+    /// mode is not Idle, or pending cards/turns/pairing state? Unconfigured or logged-out with
+    /// nothing pending is `false` (no worker, no timers).
+    pub fn wants_worker(&mut self, now: u64) -> bool {
+        let desired = self.desired_mode(now);
+        let _ = self.sync_mode(now);
+        let logged = self.transport.status().logged_in;
+        (logged && (self.mode != ConnectionMode::Idle || desired != ConnectionMode::Idle))
+            || self.has_live_state()
     }
 
     /// The one masked failure: only the class goes to status and logs, never a Matrix body,
@@ -432,28 +433,33 @@ impl Engine {
 
     /// One sync pass: apply the mode, pull transport events (full or pairing-only, never idle),
     /// feed them in order, then tick. Every failure is recorded by class only.
-    pub fn sync(&mut self, now: u64) {
+    /// One sync pass, returning `false` when the transport call failed (the worker's reconnect
+    /// backoff). Idle/logged-out passes are `true` (no error).
+    pub fn sync(&mut self, now: u64) -> bool {
         self.sync_mode(now);
         if self.mode == ConnectionMode::Idle {
             self.tick(now);
-            return;
+            return true;
         }
         if !self.transport.status().logged_in {
             self.tick(now);
-            return;
+            return true;
         }
-        match self.transport.sync_once() {
+        let ok = match self.transport.sync_once() {
             Ok(events) => {
                 for event in events {
                     self.handle_transport_event(event, now);
                 }
+                true
             }
             Err(e) => {
                 log::warn!(target: "gateway", "gateway: sync failed ({})", e.kind.class());
                 self.last_error = Some(e.kind.class().to_string());
+                false
             }
-        }
+        };
         self.tick(now);
+        ok
     }
 
     /// Time-driven work: pairing-room/code timeout, approval/question timeouts, pending turn
@@ -1714,6 +1720,9 @@ impl Engine {
                 description,
                 shell,
             } => {
+                if self.pending_approvals.contains_key(&request_id) {
+                    return;
+                }
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
                     let _ = self
                         .agent
@@ -1780,6 +1789,9 @@ impl Engine {
                 request_id,
                 questions,
             } => {
+                if self.pending_questions.contains_key(&request_id) {
+                    return;
+                }
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
                     let _ = self.agent.answer_question(chat_id, &request_id, None);
                     return;
@@ -1905,7 +1917,3 @@ impl Engine {
             || !self.pending_questions.is_empty()
     }
 }
-
-/// Helper for tests / status: approval reaction constants.
-pub const ALLOW_REACTION: &str = APPROVAL_ALLOW;
-pub const DENY_REACTION: &str = APPROVAL_DENY;
