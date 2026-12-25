@@ -1442,7 +1442,11 @@ pub fn resolve_host_address(
 /// so a new host record pins a real context name (issue #121 S2 / decision 4). Blank output
 /// falls back to Docker's own `default` context.
 pub(crate) fn resolve_current_context() -> Result<String, AppError> {
-    let out = docker_run(None, &["context".into(), "show".into()], Duration::from_secs(10))?;
+    let out = docker_run(
+        None,
+        &["context".into(), "show".into()],
+        Duration::from_secs(10),
+    )?;
     let name = out.stdout.trim();
     if name.is_empty() {
         return Ok("default".into());

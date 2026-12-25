@@ -1604,7 +1604,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
     // The user's own deny rules, then the shell commands a Writer tool replaces
     // (`McpWiring::shell_denied`, ADR 2026-12-01): `Bash(<pattern>)`, the CLI's rule syntax, which
     // checks each part of a compound command.
-    let shell = ClaudeAdapter.tool_table().name_of(Role::Shell);
+    let shells = ClaudeAdapter.tool_table().names_of(Role::Shell);
     let denied: Vec<String> = spawn
         .settings
         .disallowed_tools
@@ -1614,7 +1614,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
             crate::agent::mcp_wiring::shell_deny_patterns(spawn.mcp)
                 .iter()
                 .filter(|p| !(spawn.gated && crate::agent::shell_gate::is_gated_pattern(p)))
-                .filter_map(|p| shell.map(|s| format!("{s}({p})"))),
+                .flat_map(|p| shells.iter().map(move |s| format!("{s}({p})"))),
         )
         .chain(
             spawn
@@ -4293,10 +4293,11 @@ mod tests {
                 .cloned()
                 .collect()
         };
-        // the keychain tools are always denied, with or without a wiring (ADR 2026-12-02, addendum 3)
+        // the keychain tools are always denied for every shell-role tool (Bash, Monitor), with
+        // or without a wiring (ADR 2026-12-02, addendum 3; issue #121 S4)
         let keychain: Vec<String> = crate::agent::mcp_wiring::KEYCHAIN_CLI_DENIED
             .iter()
-            .map(|p| format!("Bash({p})"))
+            .flat_map(|p| ["Bash", "Monitor"].map(|s| format!("{s}({p})")))
             .collect();
         let with_keychain = |head: &[&str]| -> Vec<String> {
             head.iter()
@@ -4315,15 +4316,15 @@ mod tests {
             "uv run *".into(),
         ]);
         let on = argv(&s, Some(&denied));
-        assert_eq!(
-            deny_of(&on),
-            with_keychain(&[
-                "WebFetch",
-                "Bash(python)",
-                "Bash(python *)",
-                "Bash(uv run *)"
-            ])
-        );
+        // user rules first, then the shell rules, then the keychain tools
+        let got = deny_of(&on);
+        let mut expected_ordered = vec!["WebFetch".to_string()];
+        for p in ["python", "python *", "uv run *"] {
+            expected_ordered.push(format!("Bash({p})"));
+            expected_ordered.push(format!("Monitor({p})"));
+        }
+        expected_ordered.extend(keychain.clone());
+        assert_eq!(got, expected_ordered);
         assert_eq!(on.iter().filter(|a| *a == "--disallowedTools").count(), 1);
         // no user rules: the flag is only ours; no wiring: no flag when the user has none
         s.disallowed_tools = vec![];

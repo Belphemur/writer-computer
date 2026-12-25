@@ -314,6 +314,7 @@ fn launch_config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
         user_skills: None,
         denied_skills: Vec::new(),
         shell_gate: None,
+        origin: crate::agent::session::SessionOrigin::Desktop,
         settings,
         restart_on_config_change: false,
         hook_answer_wait: Duration::from_secs(10),

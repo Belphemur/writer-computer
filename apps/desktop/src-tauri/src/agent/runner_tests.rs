@@ -8657,7 +8657,7 @@ fn a_python_call_in_the_shell_is_answered_with_the_rewrite() {
     let init = h.log("init.log");
     assert_eq!(init.lines().count(), 1, "one initialize request");
     assert!(
-        init.contains("writer-shell-gate") && init.contains("\"matcher\":\"Bash\""),
+        init.contains("writer-shell-gate") && init.contains("\"matcher\":\"Bash|Monitor\""),
         "{init}"
     );
     let reply = reply.expect("a reply");
@@ -10594,4 +10594,44 @@ fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on(
     let (_h, reply) = hook_round_gateway("cat /data/writer/secrets.json", true);
     let reply = reply.expect("a reply");
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
+}
+
+/// S3/S4: a host gateway chat on a CLI too old for the shell gate hook refuses to start (no
+/// ungated process is spawned); a capable CLI registers the hook matcher on every shell-role
+/// tool (Bash and Monitor).
+#[test]
+fn a_gateway_chat_without_a_hook_capable_cli_refuses_to_start() {
+    let mut h = Harness::new(&["ok-turn"], "ok");
+    std::fs::write(h.fdir.join("version.txt"), "2.1.325").unwrap();
+    h.sessions
+        .ports()
+        .set_shell_gate(Arc::new(GatewayTestGate { approvals: true }));
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    p.origin = super::session::SessionOrigin::HostGateway;
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    let err = h.next(CHAT, "a start error", |e| {
+        matches!(e, crate::agent::events::AgentEvent::Error { .. })
+    });
+    assert!(
+        format!("{err:?}").contains("shell gate"),
+        "the refusal names the missing gate: {err:?}"
+    );
+    assert!(
+        h.lines("argv.log").is_empty(),
+        "an ungated host chat started a process: {:?}",
+        h.lines("argv.log")
+    );
+}
+
+#[test]
+fn a_gateway_chat_registers_the_hook_on_every_shell_role_tool() {
+    let (h, reply) = hook_round_gateway("ls -la", false);
+    let init = h.log("init.log");
+    assert!(
+        init.contains("\"matcher\":\"Bash|Monitor\""),
+        "the hook matcher must cover every shell-role tool: {init}"
+    );
+    assert!(reply.is_some(), "the hook was not answered");
 }

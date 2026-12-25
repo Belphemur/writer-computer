@@ -197,6 +197,9 @@ pub struct LaunchConfig {
     /// The decision about every shell call (`shell_gate`), asked by the backend's own pre-run seam
     /// (Claude's `PreToolUse` hook, OpenCode's plugin). `None` in tests with no gate.
     pub shell_gate: Option<super::shell_gate::ShellGate>,
+    /// Who owns this session: a non-desktop (host) chat requires the shell gate to run (it
+    /// refuses to start without it) and never falls back to an ungated CLI.
+    pub origin: super::session::SessionOrigin,
     pub settings: AgentSettings,
     /// The backend's `RoleAdapter::restart_on_config_change`.
     pub restart_on_config_change: bool,

@@ -1073,6 +1073,19 @@ impl StdioTransport {
         };
         let hooks = can_run_hook(launch.cli_version.as_deref()) && !hook_failed;
         let gate = launch.shell_gate.clone().filter(|_| hooks);
+        let non_desktop = launch.origin != crate::agent::session::SessionOrigin::Desktop;
+        if non_desktop && gate.is_none() {
+            // a host chat never runs a shell-capable CLI without the gate (issue #121 S3):
+            // refuse to start (never an ungated shell, never an approvable card with no gate)
+            for name in ClaudeAdapter.tool_table().names_of(Role::Shell) {
+                if !settings.disallowed_tools.iter().any(|d| d == name) {
+                    settings.disallowed_tools.push(name.to_string());
+                }
+            }
+            return Err(SpawnError::Invalid(
+                "the shell gate is unavailable for this host chat".into(),
+            ));
+        }
         // Writer's server goes only with the hook that approves its tools: where it cannot run, or
         // where it did not start for an earlier process of the chat, the server is withheld and
         // the route is the shell (no argv rule stands in for it)
@@ -1183,9 +1196,10 @@ impl StdioTransport {
                 }
                 // register the shell gate's hook and name Writer's in-process server before the
                 // first message (the CLI asks the server's `initialize` before it answers)
-                let hook = gate
-                    .as_ref()
-                    .and_then(|_| ClaudeAdapter.tool_table().name_of(Role::Shell));
+                let hook = gate.as_ref().and_then(|_| {
+                    let names = ClaudeAdapter.tool_table().names_of(Role::Shell);
+                    (!names.is_empty()).then(|| names.join("|"))
+                });
                 let servers = match (&in_band, launch.mcp.as_ref()) {
                     (Some(_), Some(w)) => w.in_band_servers(),
                     _ => &[],
@@ -1200,7 +1214,7 @@ impl StdioTransport {
                     st.init_wait = Some(tx);
                     st.init_sent = Some(std::time::Instant::now());
                     log::info!(target: "agent", "agent: handshake sent (hook {}, {} server(s), {} held line(s))", hook.is_some(), servers.len(), st.held.as_ref().map_or(0, Vec::len));
-                    self.write(encode_initialize(&id, hook, servers));
+                    self.write(encode_initialize(&id, hook.as_deref(), servers));
                     let weak = self.me.clone();
                     let hook_wait = req.launch.hook_answer_wait;
                     let waiting = self.spawner.spawn("agent-hook-wait", move |_| {

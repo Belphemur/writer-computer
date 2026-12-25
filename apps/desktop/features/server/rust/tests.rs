@@ -3396,7 +3396,10 @@ fn removing_an_old_record_without_a_context_refuses_to_delete_volumes() {
     let docker = dir.path().join("fake-docker");
     std::fs::write(
         &docker,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", log.display()),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3413,4 +3416,3 @@ fn removing_an_old_record_without_a_context_refuses_to_delete_volumes() {
     commands::remove_host_in(data.path(), &secrets, "old", false).unwrap();
     assert!(store::find(data.path(), "old").unwrap().is_none());
 }
-
