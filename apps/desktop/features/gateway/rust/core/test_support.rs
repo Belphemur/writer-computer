@@ -46,6 +46,9 @@ struct FakeTransportState {
     sync_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     op_gate: Option<(BlockedOp, Arc<SyncGate>)>,
     allowlist: Vec<String>,
+    /// Test-controlled membership answers for `is_joined`: absent means joined (the default
+    /// state right after `/new` binds the room).
+    members: HashMap<(String, String), bool>,
 }
 
 /// A transport call a test can park on a barrier while another thread checks that no engine lock
@@ -255,6 +258,14 @@ impl FakeTransport {
         self.inner.lock().allowlist.clone()
     }
 
+    /// Set the answer `is_joined(room, user)` returns (`false`: the user left or never joined).
+    pub fn set_joined(&self, room: &str, user: &str, joined: bool) {
+        self.inner
+            .lock()
+            .members
+            .insert((room.to_string(), user.to_string()), joined);
+    }
+
     pub fn verification(&self) -> (u32, u32) {
         let g = self.inner.lock();
         (g.verification_accepted, g.verification_rejected)
@@ -321,6 +332,16 @@ impl GatewayTransport for FakeTransport {
         let room = format!("!r{}", g.next_room);
         g.created.push((name.to_string(), invite.to_string()));
         Ok(room)
+    }
+
+    fn is_joined(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError> {
+        Ok(self
+            .inner
+            .lock()
+            .members
+            .get(&(room_id.to_string(), user_id.to_string()))
+            .copied()
+            .unwrap_or(true))
     }
 
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {

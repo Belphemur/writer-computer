@@ -165,6 +165,14 @@ pub(crate) enum CreateHook {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct OpenHook {
+    pub control_room: String,
+    pub sender: String,
+    pub chat_id: String,
+    pub meta: Box<ChatMeta>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum JoinHook {
     Control {
         room_id: String,
@@ -205,6 +213,12 @@ pub(crate) enum EngineAction {
     LeaveRoom {
         room: String,
         notice: Option<String>,
+    },
+    /// Ask the transport whether `user` is a joined member of `room` (for `/open` reuse).
+    CheckJoined {
+        room: String,
+        user: String,
+        hook: OpenHook,
     },
     DeclineInvite {
         room: String,
@@ -285,6 +299,7 @@ pub(crate) enum ActionResult {
     Agent(Result<(), String>),
     Setting(Result<(), String>),
     Excerpt(Option<Vec<String>>),
+    Membership(Result<bool, TransportError>),
 }
 
 impl EngineIo {
@@ -306,6 +321,9 @@ impl EngineIo {
             }
             EngineAction::LeaveRoom { room, .. } => {
                 ActionResult::Leave(self.transport.leave_room(room))
+            }
+            EngineAction::CheckJoined { room, user, .. } => {
+                ActionResult::Membership(self.transport.is_joined(room, user))
             }
             EngineAction::DeclineInvite { room } => {
                 let _ = self.transport.decline_invite(room);
@@ -483,7 +501,12 @@ pub struct Engine {
     card_approvals: HashMap<(String, String), String>,
     pending_questions: HashMap<String, PendingQuestion>,
     pending_secrets: HashMap<String, PendingSecret>,
+    /// Pending archive/delete notices by chat: the chat's active room is not reusable until the
+    /// notice finishes (a new `/open` room binds beside it).
     pending_notices: HashMap<String, PendingNotice>,
+    /// Users a `MembershipEvent` showed as having left a bound room (local fail-closed memory; the
+    /// transport query is the second check).
+    membership_left: HashSet<(String, String)>,
     turn_text: HashMap<String, Vec<String>>,
     turn_error: HashMap<String, String>,
     pending_turns: HashMap<String, PendingTurn>,
@@ -542,6 +565,7 @@ impl Engine {
             pending_questions: HashMap::new(),
             pending_secrets: HashMap::new(),
             pending_notices: HashMap::new(),
+            membership_left: HashSet::new(),
             turn_text: HashMap::new(),
             turn_error: HashMap::new(),
             pending_turns: HashMap::new(),
@@ -995,11 +1019,27 @@ impl Engine {
                             if let Some(p) = self.pending_notices.remove(&chat_id) {
                                 match p.kind {
                                     ChatNoticeKind::Archived => {
-                                        self.state.archive_active_room(&chat_id);
+                                        if self.state.active_room_of(&chat_id)
+                                            == Some(room.as_str())
+                                        {
+                                            self.state.archive_active_room(&chat_id);
+                                        } else if let Some(binding) =
+                                            self.state.chats.get_mut(&chat_id)
+                                        {
+                                            // the chat was reopened in a new room while the
+                                            // leave was pending: record the old room only
+                                            if !binding.archived_rooms.contains(&room) {
+                                                binding.archived_rooms.push(room.clone());
+                                            }
+                                        }
                                         self.counters.archived += 1;
                                     }
                                     ChatNoticeKind::Deleted => {
-                                        self.state.remove_chat(&chat_id);
+                                        if self.state.active_room_of(&chat_id)
+                                            == Some(room.as_str())
+                                        {
+                                            self.state.remove_chat(&chat_id);
+                                        }
                                         self.counters.deleted += 1;
                                     }
                                 }
@@ -1025,6 +1065,30 @@ impl Engine {
                 }
             }
             (EngineAction::DeclineInvite { .. }, _) | (EngineAction::SetRoomTag { .. }, _) => {}
+            (EngineAction::CheckJoined { room, hook, .. }, ActionResult::Membership(result)) => {
+                let reuse = matches!(&result, Ok(true))
+                    && self.state.active_room_of(&hook.chat_id) == Some(room.as_str())
+                    && !self.pending_notices.contains_key(&hook.chat_id);
+                if reuse {
+                    self.ensure_agent_open(&hook.chat_id, &hook.meta);
+                    self.deliver(&hook.control_room, &format!("https://matrix.to/#/{room}"));
+                } else {
+                    if let Err(e) = &result {
+                        log::warn!(
+                            target: "gateway",
+                            "gateway: membership check failed ({})",
+                            e.kind.class()
+                        );
+                    }
+                    self.queue_leave(&room);
+                    self.queue_open_room(
+                        &hook.control_room,
+                        &hook.sender,
+                        &hook.chat_id,
+                        &hook.meta,
+                    );
+                }
+            }
             (EngineAction::CreateRoom { hook, .. }, ActionResult::Room(result)) => match result {
                 Ok(room) => {
                     self.counters.rooms_created += 1;
@@ -1784,12 +1848,22 @@ impl Engine {
 
     fn handle_membership(&mut self, m: super::transport::MembershipEvent) {
         // A user's own leave is not an archive (SPEC §6.9): the chat stays active and the bot
-        // stays. Unknown/uncrypted membership events are ignored (counts only).
+        // stays. Unknown/unencrypted membership events are ignored (counts only). Remember a
+        // leave or join of a bound room so `/open` does not hand back a room the user left.
         if !m.encrypted {
             self.counters.refused_unencrypted += 1;
         }
         self.counters.ignored += 1;
-        let _ = m.left;
+        if self.state.chat_of_room(&m.room_id).is_some()
+            || self.state.control_user_of(&m.room_id).is_some()
+        {
+            let key = (m.room_id, m.user_id);
+            if m.left {
+                self.membership_left.insert(key);
+            } else {
+                self.membership_left.remove(&key);
+            }
+        }
     }
 
     fn handle_reaction(&mut self, r: ReactionEvent, now: u64) {
@@ -1919,8 +1993,6 @@ impl Engine {
             self.ensure_agent_open(chat_id, &meta);
             // flush any finished turn waiting for its changes before starting a new one
             self.flush_turn(chat_id);
-            self.turn_text.remove(chat_id);
-            self.turn_error.remove(chat_id);
             self.outbox.push_back(EngineAction::SendAgent {
                 chat_id: chat_id.to_string(),
                 text: m.body.clone(),
@@ -2496,19 +2568,51 @@ impl Engine {
             }
         }
         let Some(room) = self.state.active_room_of(&chat_id).map(str::to_string) else {
-            self.outbox.push_back(EngineAction::CreateRoom {
-                name: "Writer chat".into(),
-                invite: sender.to_string(),
-                hook: Box::new(CreateHook::Open {
-                    control_room: control_room.to_string(),
-                    chat_id,
-                    meta: Box::new(meta),
-                }),
-            });
+            self.queue_open_room(control_room, sender, &chat_id, &meta);
             return;
         };
-        self.ensure_agent_open(&chat_id, &meta);
-        self.deliver(control_room, &format!("https://matrix.to/#/{room}"));
+        if self.pending_notices.contains_key(&chat_id)
+            || self
+                .membership_left
+                .contains(&(room.clone(), sender.to_string()))
+        {
+            // A pending archive/delete notice still owns the old room, or the user left it
+            // (rooms are invite-only): create a new room and leave the old one; the notice
+            // finishes on the old room and never clears the new binding.
+            if !self.pending_notices.contains_key(&chat_id) {
+                self.queue_leave(&room);
+            }
+            self.queue_open_room(control_room, sender, &chat_id, &meta);
+            return;
+        }
+        self.outbox.push_back(EngineAction::CheckJoined {
+            room: room.clone(),
+            user: sender.to_string(),
+            hook: OpenHook {
+                control_room: control_room.to_string(),
+                sender: sender.to_string(),
+                chat_id,
+                meta: Box::new(meta),
+            },
+        });
+    }
+
+    fn queue_open_room(
+        &mut self,
+        control_room: &str,
+        sender: &str,
+        chat_id: &str,
+        meta: &ChatMeta,
+    ) {
+        self.outbox.push_back(EngineAction::CreateRoom {
+            name: "Writer chat".into(),
+            invite: sender.to_string(),
+            hook: Box::new(CreateHook::Open {
+                control_room: control_room.to_string(),
+                chat_id: chat_id.to_string(),
+                meta: Box::new(meta.clone()),
+            }),
+        });
     }
 
     fn handle_project(&mut self, room: &str, name: Option<String>) {
@@ -2589,6 +2693,10 @@ impl Engine {
                 }
                 if trimmed.is_empty() {
                     self.deliver(room, "usage: /model [id]");
+                    return;
+                }
+                if !crate::agent::session::valid_model_name(trimmed) {
+                    self.deliver(room, "Could not set the model.");
                     return;
                 }
                 let models = self.agent.list_models(Some(&backend));

@@ -893,6 +893,218 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
 }
 
 #[test]
+fn a_queued_message_never_wipes_the_running_turns_text() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let now = T + 1;
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::Text {
+            text: "part one".into(),
+        },
+        now,
+    );
+    h.engine
+        .handle_transport_event(Harness::bound_message(&room, ALICE, "also check Y"), now);
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::Text {
+            text: "part two".into(),
+        },
+        now,
+    );
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+        },
+        now,
+    );
+    h.tick(now + super::engine::TURN_FLUSH_MS);
+    assert_eq!(h.agent.sends().len(), 1);
+    assert_eq!(h.agent.sends()[0].1, "also check Y");
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("part one") && sent[0].contains("part two"),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_queued_message_keeps_the_only_text_block_of_a_turn() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let now = T + 1;
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::Text {
+            text: "part one".into(),
+        },
+        now,
+    );
+    h.engine
+        .handle_transport_event(Harness::bound_message(&room, ALICE, "also check Y"), now);
+    // OpenCode's TurnFinished.result is always None: only the collected text remains
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+        },
+        now,
+    );
+    h.tick(now + super::engine::TURN_FLUSH_MS);
+    assert_eq!(sent_in(&h, &room), vec!["part one".to_string()]);
+}
+
+#[test]
+fn archive_clears_the_turns_pending_buffers() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let now = T + 1;
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::Text {
+            text: "discarded".into(),
+        },
+        now,
+    );
+    h.push(Harness::bound_message(&room, ALICE, "/archive"), now);
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+        },
+        now + 1,
+    );
+    h.tick(now + 2 + super::engine::TURN_FLUSH_MS);
+    assert!(!sent_in(&h, &room).iter().any(|b| b.contains("discarded")));
+}
+
+#[test]
+fn control_model_rejects_invalid_names_without_writing() {
+    let mut h = pair_and_ready();
+    h.push(Harness::bound_message("!ctrl", ALICE, "/model m2"), T + 1);
+    assert_eq!(h.engine.config().default_model, "m2");
+    let writes = h.settings.strings.lock().clone();
+    h.push(Harness::bound_message("!ctrl", ALICE, "/model -x"), T + 2);
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        "Could not set the model."
+    );
+    assert_eq!(h.engine.config().default_model, "m2");
+    assert_eq!(*h.settings.strings.lock(), writes);
+    // /new still creates a working chat with the kept default model
+    let (chat_id, _) = new_chat(&mut h, T + 3, "");
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(meta.model.as_deref(), Some("m2"));
+}
+
+#[test]
+fn open_after_the_user_left_the_room_creates_and_binds_a_new_room() {
+    let mut h = pair_and_ready();
+    let (chat_id, old_room) = new_chat(&mut h, T, "");
+    h.push(
+        TransportEvent::Membership(MembershipEvent {
+            room_id: old_room.clone(),
+            user_id: ALICE.into(),
+            left: true,
+            sender: ALICE.into(),
+            sender_device: Some("USERDEV".into()),
+            device_verified: true,
+            encrypted: true,
+        }),
+        T + 1,
+    );
+    let id8 = chat_store::id8(&chat_id);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, &format!("/open {id8}")),
+        T + 2,
+    );
+    let link = sent_in(&h, "!ctrl").last().unwrap().clone();
+    assert!(link.starts_with("https://matrix.to/#/"));
+    let new_room = h
+        .engine
+        .state()
+        .active_room_of(&chat_id)
+        .unwrap()
+        .to_string();
+    assert_ne!(new_room, old_room);
+    assert_eq!(link, format!("https://matrix.to/#/{new_room}"));
+    assert!(h
+        .transport
+        .created()
+        .iter()
+        .any(|(_, invite)| invite == ALICE));
+    assert!(h.transport.left().contains(&old_room));
+}
+
+#[test]
+fn open_reuses_the_active_room_only_when_the_user_is_joined() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let id8 = chat_store::id8(&chat_id);
+    h.transport.set_joined(&room, ALICE, true);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, &format!("/open {id8}")),
+        T + 1,
+    );
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        &format!("https://matrix.to/#/{room}")
+    );
+    assert_eq!(
+        h.engine.state().active_room_of(&chat_id),
+        Some(room.as_str())
+    );
+}
+
+#[test]
+fn open_while_an_archive_notice_is_pending_binds_a_new_room_and_keeps_it() {
+    let mut h = pair_and_ready();
+    let (chat_id, old_room) = new_chat(&mut h, T, "");
+    // make the archive notice fail to send once: the notice and binding stay pending
+    h.transport.fail_next_sends(3);
+    h.push(Harness::bound_message(&old_room, ALICE, "/archive"), T + 1);
+    assert_eq!(
+        h.engine.state().active_room_of(&chat_id),
+        Some(old_room.as_str())
+    );
+    let id8 = chat_store::id8(&chat_id);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, &format!("/open {id8}")),
+        T + 2,
+    );
+    let link = sent_in(&h, "!ctrl").last().unwrap().clone();
+    let new_room = h
+        .engine
+        .state()
+        .active_room_of(&chat_id)
+        .unwrap()
+        .to_string();
+    assert_ne!(new_room, old_room);
+    assert_eq!(link, format!("https://matrix.to/#/{new_room}"));
+    // the pending notice finishes on the old room; the new binding survives
+    h.tick(T + 3 + super::engine::RECONCILE_INTERVAL_MS);
+    assert!(sent_in(&h, &old_room).contains(&"Archived.".to_string()));
+    assert!(h.transport.left().contains(&old_room));
+    assert_eq!(
+        h.engine.state().active_room_of(&chat_id),
+        Some(new_room.as_str())
+    );
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert!(meta.archived_at.is_none());
+}
+
+#[test]
 fn agent_turns_send_final_text_once_with_changes_and_errors() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");

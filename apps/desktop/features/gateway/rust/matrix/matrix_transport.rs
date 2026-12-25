@@ -36,7 +36,7 @@ use matrix_sdk::ruma::events::{
     room::encryption::RoomEncryptionEventContent, AnyStrippedStateEvent, AnyToDeviceEvent,
     InitialStateEvent, SyncMessageLikeEvent,
 };
-use matrix_sdk::ruma::{OwnedDeviceId, OwnedEventId, OwnedUserId, UserId};
+use matrix_sdk::ruma::{OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId};
 use matrix_sdk::{Client, EncryptionState, Room, RoomState};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -100,6 +100,12 @@ impl std::fmt::Debug for MatrixTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MatrixTransport").finish_non_exhaustive()
     }
+}
+
+/// The membership join rule: only an explicit `join` member state counts as joined; absent
+/// or any other state (invite, leave, ban, knock) is not.
+fn member_is_joined(membership: Option<&MembershipState>) -> bool {
+    matches!(membership, Some(MembershipState::Join))
 }
 
 fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
@@ -935,6 +941,30 @@ impl GatewayTransport for MatrixTransport {
         })
     }
 
+    fn is_joined(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let room_id = room_id.to_string();
+        let user_id = user_id.to_string();
+        self.rt.block_on(async move {
+            let client = ensure_client(&inner).await?;
+            let rid: OwnedRoomId = room_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid room id"))?;
+            let uid: OwnedUserId = user_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+            let room = client
+                .get_room(&rid)
+                .ok_or_else(|| err(TransportErrorKind::Refused, "unknown room"))?;
+            let member = room.get_member(&uid).await.map_err(|e| {
+                let mapped = map_sdk(&e);
+                record_error(&inner, &mapped);
+                mapped
+            })?;
+            Ok(member_is_joined(member.as_ref().map(|m| m.membership())))
+        })
+    }
+
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
@@ -1143,6 +1173,16 @@ impl GatewayTransport for MatrixTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_is_joined_only_for_an_explicit_join() {
+        assert!(member_is_joined(Some(&MembershipState::Join)));
+        assert!(!member_is_joined(Some(&MembershipState::Invite)));
+        assert!(!member_is_joined(Some(&MembershipState::Leave)));
+        assert!(!member_is_joined(Some(&MembershipState::Ban)));
+        assert!(!member_is_joined(Some(&MembershipState::Knock)));
+        assert!(!member_is_joined(None));
+    }
 
     #[test]
     fn map_sdk_classifies_errors_without_leaking_messages() {

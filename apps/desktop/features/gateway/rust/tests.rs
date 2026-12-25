@@ -515,6 +515,30 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         .cloned()
         .expect("chat created");
     let room = engine.state().active_room_of(&chat_id).unwrap().to_string();
+    let room_sent = |transport: &FakeTransport, room: &str| -> Vec<String> {
+        transport
+            .sent()
+            .into_iter()
+            .filter(|(r, _)| r == room)
+            .map(|(_, b)| b)
+            .collect()
+    };
+    // /model with an invalid name is refused before mutating the open state or the note (no
+    // live session yet)
+    engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model -x"), 5);
+    engine.pump_local(5);
+    assert_eq!(
+        room_sent(&transport, &room).last().unwrap(),
+        "Could not set the model."
+    );
+    let before_hello = chat_store::load(&root, &chat_id).unwrap().1;
+    assert_eq!(
+        chat_store::meta_from_text(&before_hello)
+            .unwrap()
+            .unwrap()
+            .model,
+        None
+    );
     engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "hello"), 5);
     engine.pump_local(5);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -563,6 +587,44 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
             "/model m2 never reached the chat note: {text}"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+    // a bad model with a live session changes neither the open state nor the note, and the
+    // next send still runs on the kept model
+    engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model -x"), 6);
+    engine.pump_local(6);
+    assert_eq!(
+        room_sent(&transport, &room).last().unwrap(),
+        "Could not set the model."
+    );
+    assert_eq!(
+        host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
+        Some(Some(crate::agent::events::Effort::High))
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let after_bad = chat_store::load(&root, &chat_id).unwrap().1;
+    assert_eq!(
+        chat_store::meta_from_text(&after_bad)
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("m2")
+    );
+    engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "still-here"), 6);
+    engine.pump_local(6);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let t = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if t.contains("still-here") && t.matches("FAKE-CLAUDE-REPLY:").count() >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "next send after a rejected /model failed: {t}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
     // /model default clears the model choice the way the shared fold writes it
     engine.handle_transport_event(

@@ -182,6 +182,11 @@ pub trait GatewayTransport: Send + Sync {
     /// Create an encrypted room with `m.room.encryption` before inviting `invite`.
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<RoomId, TransportError>;
 
+    /// Is `user_id` a joined member of `room_id` (from the room's `m.room.member` state)?
+    /// Fail-closed: an unknown room, an unreadable member or an error answers `Err`, which the
+    /// engine treats as not joined (never reuse a room the user is not in).
+    fn is_joined(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError>;
+
     /// Join an invited encrypted room and return its newest messages after the join (at most 10).
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError>;
 

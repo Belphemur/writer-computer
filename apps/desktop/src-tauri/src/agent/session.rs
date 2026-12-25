@@ -476,6 +476,12 @@ pub struct StartParams {
     pub origin: SessionOrigin,
 }
 
+/// Is `name` a safe model name (the one predicate `set_model` and the spawn flags apply: no
+/// leading `-`, no NUL, no newline, non-empty)?
+pub fn valid_model_name(name: &str) -> bool {
+    super::claude_stream::is_safe_value(name)
+}
+
 impl AgentSessions {
     /// Over plain threads, for tests of this core (the app uses [`Self::with_spawner`]).
     pub fn with_timing(timing: Timing) -> Self {
@@ -1469,7 +1475,7 @@ impl AgentSessions {
         effort: Option<Effort>,
     ) -> Result<(), Rejected> {
         if let Some(m) = model.as_deref().filter(|m| !m.is_empty()) {
-            if !super::claude_stream::is_safe_value(m) {
+            if !valid_model_name(m) {
                 return Err(Rejected("invalid model name".into()));
             }
         }

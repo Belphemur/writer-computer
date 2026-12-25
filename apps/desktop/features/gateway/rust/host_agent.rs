@@ -511,6 +511,11 @@ impl AgentPort for HostAgent {
     }
 
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String> {
+        if let Some(m) = model.filter(|m| !m.is_empty()) {
+            if !crate::agent::session::valid_model_name(m) {
+                return Err("invalid model name".into());
+            }
+        }
         let open = {
             let mut opens = self.opens.lock();
             opens.get_mut(chat_id).map(|open| {
