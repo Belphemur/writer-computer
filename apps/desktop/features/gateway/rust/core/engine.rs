@@ -15,13 +15,13 @@ use super::render::{self, ChangesBlock, MAX_MESSAGE_BYTES, TOO_LONG_SHELL};
 use super::store::{self, GatewayState};
 use super::transport::{
     ConnectionMode, EventId, GatewayTransport, InviteEvent, LoginInfo, LoginRequest, MessageEvent,
-    ReactionEvent, RoomId, SasInfo, TransportError, TransportEvent, TransportStatus,
+    ReactionEvent, RoomId, TransportError, TransportEvent, TransportStatus,
 };
 use crate::agent::chat_store::{
     self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, Writes,
 };
 use crate::agent::events::{PermissionDecision, Question, QuestionAnswer, SecretOutcome};
-use serde::{Deserialize, Serialize};
+pub use crate::control::protocol::{GatewayStatusData, SasInfo};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,22 +55,6 @@ pub struct GatewayCounters {
     pub deleted: u64,
 }
 
-/// The `gateway.status` facts.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct GatewayStatusData {
-    #[serde(default)]
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sas: Option<SasInfo>,
-    #[serde(default)]
-    pub allowlist: Vec<String>,
-    #[serde(default)]
-    pub rooms: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
 struct PendingApproval {
     request_id: String,
     chat_id: String,
@@ -97,6 +81,8 @@ struct PendingTurn {
     text: String,
     changes: Option<ChangesBlock>,
     excerpt: Option<Vec<String>>,
+    /// The excerpt read is queued on the outbox; the tick will not flush before it lands.
+    excerpt_pending: bool,
     flush_at: u64,
 }
 
@@ -234,6 +220,10 @@ pub(crate) enum EngineAction {
         key: String,
         values: Vec<String>,
     },
+    FetchExcerpt {
+        chat_id: String,
+        turn_id: String,
+    },
 }
 
 /// The handles the caller uses to execute an [`EngineAction`] outside the engine lock.
@@ -257,6 +247,7 @@ pub(crate) enum ActionResult {
     Edit(Result<(), TransportError>),
     Agent(Result<(), String>),
     Setting(Result<(), String>),
+    Excerpt(Option<Vec<String>>),
 }
 
 impl EngineIo {
@@ -332,6 +323,9 @@ impl EngineIo {
                 Some(w) => ActionResult::Setting(w.set_list(key, values)),
                 None => ActionResult::Unit,
             },
+            EngineAction::FetchExcerpt { chat_id, turn_id } => {
+                ActionResult::Excerpt(self.agent.changes_excerpt(chat_id, turn_id))
+            }
         }
     }
 }
@@ -1111,6 +1105,15 @@ impl Engine {
                 self.fail(e);
             }
             (EngineAction::SettingString { .. }, _) | (EngineAction::SettingList { .. }, _) => {}
+            (EngineAction::FetchExcerpt { chat_id, turn_id }, ActionResult::Excerpt(excerpt)) => {
+                if let Some(turn) = self.pending_turns.get_mut(&chat_id) {
+                    if turn.changes.as_ref().is_some_and(|c| c.turn_id == turn_id) {
+                        turn.excerpt = excerpt;
+                        turn.excerpt_pending = false;
+                        self.flush_turn(&chat_id);
+                    }
+                }
+            }
             _ => {}
         }
         self.log_counter_deltas();
@@ -1401,7 +1404,7 @@ impl Engine {
         let due: Vec<String> = self
             .pending_turns
             .iter()
-            .filter(|(_, p)| now >= p.flush_at)
+            .filter(|(_, p)| !p.excerpt_pending && now >= p.flush_at)
             .map(|(c, _)| c.clone())
             .collect();
         for chat_id in due {
@@ -2469,6 +2472,7 @@ impl Engine {
                             text: err_text,
                             changes: None,
                             excerpt: None,
+                            excerpt_pending: false,
                             flush_at: now.saturating_add(TURN_FLUSH_MS),
                         },
                     );
@@ -2481,22 +2485,39 @@ impl Engine {
                             text,
                             changes: None,
                             excerpt: None,
+                            excerpt_pending: false,
                             flush_at: now.saturating_add(TURN_FLUSH_MS),
                         },
                     );
                 }
             }
             AgentNotification::TurnChanges { turn_id, files } => {
-                let changes = ChangesBlock { turn_id, files };
-                let excerpt = if changes.files.is_empty() {
-                    None
-                } else {
-                    self.agent.changes_excerpt(chat_id, &changes.turn_id)
+                let changes = ChangesBlock {
+                    turn_id: turn_id.clone(),
+                    files,
                 };
-                if let Some(turn) = self.pending_turns.get_mut(chat_id) {
-                    turn.changes = Some(changes);
-                    turn.excerpt = excerpt;
-                    self.flush_turn(chat_id);
+                let total: u32 = changes
+                    .files
+                    .iter()
+                    .map(|f| f.added.saturating_add(f.removed))
+                    .sum();
+                let needs_excerpt =
+                    !changes.files.is_empty() && total <= render::CHANGES_EXCERPT_LIMIT;
+                let pending = self.pending_turns.contains_key(chat_id);
+                if pending {
+                    if let Some(turn) = self.pending_turns.get_mut(chat_id) {
+                        turn.changes = Some(changes);
+                        turn.excerpt = None;
+                        turn.excerpt_pending = needs_excerpt;
+                    }
+                    if needs_excerpt {
+                        self.outbox.push_back(EngineAction::FetchExcerpt {
+                            chat_id: chat_id.to_string(),
+                            turn_id,
+                        });
+                    } else {
+                        self.flush_turn(chat_id);
+                    }
                 }
             }
             AgentNotification::PermissionRequest {

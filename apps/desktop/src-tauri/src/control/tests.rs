@@ -604,6 +604,52 @@ fn control_never_names_a_feature_id_literally() {
     }
 }
 
+/// The next module segment after each `crate::features::` that is not one of the neutral
+/// generic feature modules.
+fn named_feature_modules(source: &str) -> Vec<String> {
+    const ALLOWED: &[&str] = &[
+        "host",
+        "mod",
+        "points",
+        "scope",
+        "runtime",
+        "recovery",
+        "lifecycle",
+        "ipc",
+    ];
+    let mut out = Vec::new();
+    for segment in source.split("crate::features::").skip(1) {
+        let ident: String = segment
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let rest = &segment[ident.len()..];
+        if !ident.is_empty() && rest.starts_with("::") && !ALLOWED.contains(&ident.as_str()) {
+            out.push(ident);
+        }
+    }
+    out
+}
+
+#[test]
+fn control_never_names_a_feature_module() {
+    for path in production_files() {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let found = named_feature_modules(&source);
+        assert!(
+            found.is_empty(),
+            "{} names a feature module: {found:?}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        named_feature_modules("use crate::features::gateway::core::control::ConfigSet;"),
+        ["gateway"]
+    );
+    assert!(named_feature_modules("use crate::features::scope::Spawner;").is_empty());
+    assert!(named_feature_modules("crate::features::registry()").is_empty());
+}
+
 // ----- control server / client integration (loopback) -----
 
 use crate::control::client::{Connected, ControlClient};

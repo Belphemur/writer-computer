@@ -4,32 +4,17 @@
 //! command table reaches it only through the registry.
 
 use super::config::{approval_timeout_spec, GatewayConfig};
-use super::engine::GatewayStatusData;
 use super::store::IssuedPairingCode;
 use super::transport::LoginRequest;
 use crate::config::ConfigValue;
 use crate::control::protocol::LoginArgs;
-use serde::{Deserialize, Serialize};
+pub use crate::control::protocol::{ConfigSet, ConfigView, GatewayStatusData};
 use serde_json::{json, Value};
 
 /// The host settings the gateway control commands read and write (the normal settings path).
 pub trait SettingsIo {
     fn get(&self, key: &str) -> Option<ConfigValue>;
     fn set(&self, key: &str, value: ConfigValue) -> Result<(), String>;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigView {
-    pub enabled: bool,
-    pub homeserver: String,
-    pub bot_user: String,
-    pub allowlist: Vec<String>,
-    pub default_project: String,
-    pub default_agent: String,
-    pub default_model: String,
-    pub command_approvals: bool,
-    pub approval_timeout: u64,
 }
 
 impl ConfigView {
@@ -57,31 +42,6 @@ impl ConfigView {
 pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
     let view = ConfigView::read(io);
     serde_json::to_value(view).map_err(|_| "the gateway config could not be encoded".to_string())
-}
-
-/// The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused).
-/// The control command's `Args` and `config_set` share this one field list.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ConfigSet {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub homeserver: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_user: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowlist: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_approvals: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_timeout: Option<u64>,
 }
 
 /// Apply a partial `gateway.config.set` object (camelCase fields; unknown fields refused).

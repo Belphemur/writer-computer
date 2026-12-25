@@ -12,8 +12,7 @@
 
 use super::devices;
 use super::identity;
-use super::protocol::ControlArgs;
-use crate::features::gateway::core::control::{ConfigSet, ConfigView};
+use super::protocol::{ConfigSet, ConfigView, ControlArgs};
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{
@@ -272,9 +271,8 @@ pub struct HostInfo {
     pub paired_devices: usize,
 }
 
-/// The one `gateway.status` reply shape: the gateway core's `GatewayStatusData` (never a
-/// hand-kept copy).
-pub use crate::features::gateway::core::engine::GatewayStatusData as GatewayStatus;
+/// The one `gateway.status` reply shape: the neutral `GatewayStatusData` (never a hand-kept copy).
+pub use super::protocol::GatewayStatusData as GatewayStatus;
 
 pub struct HostInfoCmd;
 

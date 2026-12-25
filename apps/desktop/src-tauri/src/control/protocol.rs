@@ -187,6 +187,86 @@ pub struct LoginArgs {
     pub access_token: Option<SecretWire>,
 }
 
+/// The `gateway.config.get` / `gateway.config.set` reply shape (the one place the desktop, the
+/// gateway core and the protocol agree on the field list).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigView {
+    pub enabled: bool,
+    pub homeserver: String,
+    pub bot_user: String,
+    pub allowlist: Vec<String>,
+    pub default_project: String,
+    pub default_agent: String,
+    pub default_model: String,
+    pub command_approvals: bool,
+    pub approval_timeout: u64,
+}
+
+/// The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homeserver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EmojiEntry {
+    pub symbol: String,
+    pub description: String,
+}
+
+/// The SAS payload surfaced to `gateway.status` while a device verification is in progress.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SasInfo {
+    pub emojis: Vec<EmojiEntry>,
+    pub decimals: [u16; 3],
+    #[serde(default)]
+    pub emoji_line: String,
+    #[serde(default)]
+    pub description_line: String,
+    /// The user and device this verification flow is with (never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// The `gateway.status` facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayStatusData {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas: Option<SasInfo>,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub rooms: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// The arguments handed to the feature control seam: plain JSON for the config/status commands,
 /// a typed [`LoginArgs`] for the one secret-bearing command.
 pub enum ControlArgs {

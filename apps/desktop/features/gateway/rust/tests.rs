@@ -1045,6 +1045,8 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
     let rt = Arc::new(GatewayRuntime {
         host: host.clone_host(),
         spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        login_lock: Mutex::new(()),
         queue,
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
@@ -1197,6 +1199,8 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
     let rt = Arc::new(GatewayRuntime {
         host: host.clone_host(),
         spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        login_lock: Mutex::new(()),
         queue,
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
@@ -1792,7 +1796,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         "host-device-1".into(),
         "writer-server".into(),
         transport.clone(),
-        agent,
+        agent.clone(),
         None,
         on_write,
         notify,
@@ -1835,6 +1839,8 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     let rt = Arc::new(GatewayRuntime {
         host: host.clone_host(),
         spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
         reconcile_pending: AtomicBool::new(false),
         clock: {
@@ -1920,6 +1926,77 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     gate.release();
     worker.join().unwrap();
 
+    // changes_excerpt runs outside the engine lock: status/config.set answer while it parks
+    queue.lock().push_back((
+        chat_id.clone(),
+        AgentNotification::Text {
+            text: "excerpt".into(),
+        },
+    ));
+    queue.lock().push_back((
+        chat_id.clone(),
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+        },
+    ));
+    queue.lock().push_back((
+        chat_id.clone(),
+        AgentNotification::TurnChanges {
+            turn_id: "t-park".into(),
+            files: vec![ChangeEntry {
+                path: "a.md".into(),
+                added: 1,
+                removed: 1,
+            }],
+        },
+    ));
+    agent.set_excerpt(&chat_id, vec!["+x".into()]);
+    clock_val.store(350_000, std::sync::atomic::Ordering::SeqCst);
+    let excerpt_gate = agent.block_excerpt();
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 350_000));
+    excerpt_gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    excerpt_gate.release();
+    worker.join().unwrap();
+    assert!(agent.excerpt_calls().contains(&"t-park".to_string()));
+
+    // one pump drains FIFO: a parked delivery keeps a later action from running first
+    {
+        let mut eng = engine.lock();
+        eng.on_agent_notification(
+            &chat_id,
+            AgentNotification::SecretRequest {
+                request_id: "s-pump".into(),
+                names: vec!["GITHUB_TOKEN".into()],
+            },
+            360_000,
+        );
+    }
+    rt.sync_pass(&engine, 360_000);
+    assert!(agent.secret_rows().is_empty());
+    engine.lock().handle_transport_event(
+        FakeHarness::bound_message("!ctrl", ALICE, "/chats"),
+        360_001,
+    );
+    let gate = transport.block_op(BlockedOp::SendMessage);
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.pump(&eng2, 360_001));
+    gate.wait_entered();
+    let rt3 = Arc::clone(&rt);
+    let caller = std::thread::spawn(move || rt3.answer_secret("GITHUB_TOKEN"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        agent.secret_rows().is_empty(),
+        "a later action ran while the queued delivery was parked"
+    );
+    gate.release();
+    worker.join().unwrap();
+    assert!(caller.join().unwrap());
+    assert_eq!(agent.secret_rows().len(), 1);
+
     // leave_room parked: archiving posts "Archived." then parks on the leave
     clock_val.store(400_000, std::sync::atomic::Ordering::SeqCst);
     let gate = transport.block_op(BlockedOp::LeaveRoom);
@@ -1947,6 +2024,52 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     assert_login_answers(&rt, &host);
     gate.release();
     assert!(caller.join().unwrap().is_some());
+
+    // gateway.login is single-flight: a second login waits for the first to finish
+    let before_logins = transport.login_requests().len();
+    let gate = transport.block_op(BlockedOp::Login);
+    let rt2 = Arc::clone(&rt);
+    let host2 = host.clone();
+    let first = std::thread::spawn(move || {
+        super::handle_control_with(
+            &host2,
+            Some(rt2),
+            "gateway.login",
+            &ControlArgs::Login(LoginArgs {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some(SecretWire::new("pw")),
+                access_token: None,
+            }),
+        )
+    });
+    gate.wait_entered();
+    assert_eq!(transport.login_requests().len(), before_logins + 1);
+    let rt3 = Arc::clone(&rt);
+    let host3 = host.clone();
+    let second = std::thread::spawn(move || {
+        super::handle_control_with(
+            &host3,
+            Some(rt3),
+            "gateway.login",
+            &ControlArgs::Login(LoginArgs {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some(SecretWire::new("pw")),
+                access_token: None,
+            }),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        transport.login_requests().len(),
+        before_logins + 1,
+        "the second login waited for the first"
+    );
+    gate.release();
+    assert!(first.join().unwrap().is_some_and(|r| r.is_ok()));
+    assert!(second.join().unwrap().is_some_and(|r| r.is_ok()));
+    assert_eq!(transport.login_requests().len(), before_logins + 2);
 
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
@@ -2156,6 +2279,8 @@ fn a_permission_card_uses_the_post_sync_clock() {
     let rt = Arc::new(GatewayRuntime {
         host: host.clone_host(),
         spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(move || clock_for_rt.load(Ordering::SeqCst)),
@@ -2279,6 +2404,8 @@ fn a_leaving_worker_never_clears_a_replacement_worker() {
     let rt = Arc::new(GatewayRuntime {
         host: host.clone_host(),
         spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        login_lock: Mutex::new(()),
         queue,
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(|| 1_000),

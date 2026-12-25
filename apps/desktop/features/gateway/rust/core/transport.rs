@@ -7,8 +7,6 @@
 //! cannot attribute is delivered with `device_verified: false`, never dropped silently, so the
 //! core fails closed on it.
 
-use serde::{Deserialize, Serialize};
-
 pub type RoomId = String;
 pub type EventId = String;
 
@@ -162,29 +160,7 @@ pub struct TransportStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct EmojiEntry {
-    pub symbol: String,
-    pub description: String,
-}
-
-/// The SAS payload surfaced to `gateway.status` while a device verification is in progress.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct SasInfo {
-    pub emojis: Vec<EmojiEntry>,
-    pub decimals: [u16; 3],
-    #[serde(default)]
-    pub emoji_line: String,
-    #[serde(default)]
-    pub description_line: String,
-    /// The user and device this verification flow is with (never logged).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-}
+pub use crate::control::protocol::{EmojiEntry, SasInfo};
 
 /// The Matrix operations the gateway uses. Implementations keep the SDK client inside the
 /// adapter; the core is synchronous and calls these from its one worker thread (tests use a

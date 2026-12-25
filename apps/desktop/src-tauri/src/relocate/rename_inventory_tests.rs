@@ -58,11 +58,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "Move to .agents: a skill folder between two dot folders; links resolve by file name and no note links into a skill",
     ),
     (
-        "features/gateway/rust/core/store.rs",
-        1,
-        "atomic temp-file swap of the host-local gateway state/pairing file under <data-dir>/gateway (never a vault note)",
-    ),
-    (
         "features/gateway/rust/matrix/matrix_transport.rs",
         4,
         "the host-local Matrix store swap under <data-dir>/gateway/matrix on login success/rollback (never a vault note)",

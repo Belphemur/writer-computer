@@ -50,25 +50,20 @@ pub fn refuse_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Write `bytes` atomically with mode 0600 (temp file in the same folder, then rename).
+/// Write `bytes` atomically with mode 0600 through the app's one atomic-write helper (unique
+/// temp file + fsync + rename), after the gateway folder and target symlink checks.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        unix_private_dir(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
+    let dir = path
+        .parent()
+        .ok_or_else(|| "the gateway file has no folder".to_string())?;
+    unix_private_dir(dir)?;
     refuse_symlink(path)?;
-    refuse_symlink(&tmp)?;
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| format!("the gateway file could not be written ({})", e.kind()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("the gateway file could not be restricted ({})", e.kind()))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("the gateway file could not be replaced ({})", e.kind()))?;
-    Ok(())
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "the gateway file name is invalid".to_string())?;
+    crate::plugins::write_atomic_private(dir, name, bytes, 0o600)
+        .map_err(|e| format!("the gateway file could not be written: {e}"))
 }
 
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
@@ -429,12 +424,53 @@ mod tests {
         // state.json through a symlink is refused
         symlink(&outside, state_path(&gw)).unwrap();
         assert!(GatewayState::load(&gw).is_err());
-        // a symlinked temp path is refused before any write
-        std::fs::remove_file(pairing_path(&gw)).unwrap();
-        let tmp = pairing_path(&gw).with_extension("json.tmp");
-        symlink(&outside, &tmp).unwrap();
-        assert!(write_private(&pairing_path(&gw), b"{}").is_err());
-        assert!(std::fs::read_to_string(&outside).unwrap().contains("\"x\""));
+    }
+
+    #[test]
+    fn concurrent_gateway_writes_use_unique_temps_and_leave_whole_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = dir.path().join("gateway");
+        ensure_gateway_dir(&gw).unwrap();
+        let path = pairing_path(&gw);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8u64 {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let gw = gw.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = PairingStore {
+                    code_hash: format!("hash-{i}"),
+                    expires_at_ms: i + 1,
+                };
+                for _ in 0..10 {
+                    barrier.wait();
+                    save_pairing(&gw, &store).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let loaded = load_pairing(&gw)
+            .unwrap()
+            .expect("a whole document remains");
+        assert!(loaded.code_hash.starts_with("hash-"));
+        assert!(loaded.expires_at_ms >= 1 && loaded.expires_at_ms <= 8);
+        // the shared helper leaves no temp file behind
+        let leftovers: Vec<String> = std::fs::read_dir(&gw)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]

@@ -51,6 +51,7 @@ struct FakeTransportState {
 /// is held across the I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockedOp {
+    Login,
     SendMessage,
     CreateRoom,
     JoinRoom,
@@ -262,8 +263,9 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn login(&self, request: LoginRequest) -> Result<LoginInfo, TransportError> {
+        self.inner.lock().login_requests.push(request.clone());
+        self.park_op(BlockedOp::Login);
         let mut g = self.inner.lock();
-        g.login_requests.push(request.clone());
         if g.login_fail {
             return Err(TransportError::new(
                 TransportErrorKind::Auth,
@@ -419,6 +421,8 @@ struct FakeAgentState {
     secret_rows: Vec<(String, String, String, SecretOutcome)>,
     models: Vec<(String, Option<String>)>,
     excerpts: HashMap<String, Vec<String>>,
+    excerpt_calls: Vec<String>,
+    excerpt_gate: Option<Arc<SyncGate>>,
     agents: Vec<String>,
     default_agent: String,
     models_list: HashMap<String, Vec<String>>,
@@ -493,6 +497,18 @@ impl FakeAgent {
             .lock()
             .excerpts
             .insert(chat_id.to_string(), lines);
+    }
+
+    /// The turn ids whose excerpt was read (through the changes store).
+    pub fn excerpt_calls(&self) -> Vec<String> {
+        self.inner.lock().excerpt_calls.clone()
+    }
+
+    /// Park the next excerpt read on a barrier (proves the read runs outside the engine lock).
+    pub fn block_excerpt(&self) -> Arc<SyncGate> {
+        let gate = Arc::new(SyncGate::new());
+        self.inner.lock().excerpt_gate = Some(Arc::clone(&gate));
+        gate
     }
 
     pub fn set_models_list(&self, backend: &str, models: Vec<String>) {
@@ -581,7 +597,15 @@ impl AgentPort for FakeAgent {
         Ok(())
     }
 
-    fn changes_excerpt(&self, chat_id: &str, _turn_id: &str) -> Option<Vec<String>> {
+    fn changes_excerpt(&self, chat_id: &str, turn_id: &str) -> Option<Vec<String>> {
+        let gate = {
+            let mut g = self.inner.lock();
+            g.excerpt_calls.push(turn_id.to_string());
+            g.excerpt_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.park();
+        }
         self.inner.lock().excerpts.get(chat_id).cloned()
     }
 

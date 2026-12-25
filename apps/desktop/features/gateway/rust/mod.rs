@@ -56,6 +56,10 @@ pub struct GatewayRuntime {
     /// engine).
     reconcile_pending: AtomicBool,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// One pumper drains and applies the engine outbox at a time, preserving FIFO order.
+    pump_lock: Mutex<()>,
+    /// `gateway.login` is single-flight: concurrent logins wait for the one in progress.
+    login_lock: Mutex<()>,
     #[cfg(test)]
     worker_starts: AtomicU64,
     inner: Mutex<RuntimeInner>,
@@ -69,8 +73,9 @@ fn now_ms() -> u64 {
 }
 
 /// Execute the engine's queued I/O actions with the engine lock released around each transport,
-/// agent and settings call, then apply each result under a short lock in order.
-fn pump_engine(engine: &Arc<Mutex<Engine>>, now: u64) {
+/// agent and settings call, then apply each result under a short lock in order. The caller holds
+/// `pump_lock` (one pumper at a time), so results always apply in queue order.
+fn drain_engine(engine: &Arc<Mutex<Engine>>, now: u64) {
     let io = { engine.lock().io() };
     loop {
         let action = { engine.lock().pop_action() };
@@ -80,6 +85,12 @@ fn pump_engine(engine: &Arc<Mutex<Engine>>, now: u64) {
         let result = io.execute(&action);
         engine.lock().apply_action(action, result, now);
     }
+}
+
+/// Waits for the current pumper (if any) to finish, then drains the outbox FIFO.
+fn pump_engine(engine: &Arc<Mutex<Engine>>, pump_lock: &Mutex<()>, now: u64) {
+    let _guard = pump_lock.lock();
+    drain_engine(engine, now);
 }
 
 fn runtime(host: &dyn Host) -> Option<Arc<GatewayRuntime>> {
@@ -100,6 +111,8 @@ impl GatewayRuntime {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             reconcile_pending: AtomicBool::new(false),
             clock: Arc::new(now_ms),
+            pump_lock: Mutex::new(()),
+            login_lock: Mutex::new(()),
             #[cfg(test)]
             worker_starts: AtomicU64::new(0),
             inner: Mutex::new(RuntimeInner {
@@ -152,13 +165,25 @@ impl GatewayRuntime {
                 let mut eng = engine.lock();
                 eng.reconcile_chats(now);
             }
-            pump_engine(&engine, now);
+            self.pump(&engine, now);
         }
         self.ensure_worker();
     }
 
     fn engine(&self) -> Option<Arc<Mutex<Engine>>> {
         self.inner.lock().engine.clone()
+    }
+
+    fn pump(&self, engine: &Arc<Mutex<Engine>>, now: u64) {
+        pump_engine(engine, &self.pump_lock, now);
+    }
+
+    /// Drain if no other pumper is active; a busy pumper drains what we queued on its next loop
+    /// (so a control reply never waits on a parked transport call).
+    fn pump_if_idle(&self, engine: &Arc<Mutex<Engine>>, now: u64) {
+        if let Some(_guard) = self.pump_lock.try_lock() {
+            drain_engine(engine, now);
+        }
     }
 
     fn init_error(&self) -> Option<String> {
@@ -315,7 +340,7 @@ impl GatewayRuntime {
             }
             synced
         };
-        pump_engine(engine, after);
+        self.pump(engine, after);
         synced
     }
 
@@ -429,7 +454,7 @@ impl GatewayRuntime {
         };
         let queued = { engine.lock().request_answer_secret(name) };
         if queued {
-            pump_engine(&engine, now_ms());
+            self.pump(&engine, now_ms());
         }
         queued
     }
@@ -585,6 +610,7 @@ fn handle_control_with(
         }
         "gateway.login" => (|| -> Result<Value, IpcError> {
             let engine = control_engine(live.as_ref())?;
+            let _login_guard = live.as_ref().map(|rt| rt.login_lock.lock());
             let login = match args {
                 ControlArgs::Login(login) => login,
                 ControlArgs::Json(_) => return Err(invalid("login arguments must be typed")),
@@ -596,13 +622,14 @@ fn handle_control_with(
             };
             // the network login runs outside the engine lock
             let result = transport.login(request.clone());
+            let now = now_ms();
             let info = {
                 let mut eng = engine.lock();
-                eng.apply_login(result, &request, now_ms())
+                eng.apply_login(result, &request, now)
             }
             .map_err(|e| unavailable(format!("login failed: {e}")))?;
-            pump_engine(&engine, now_ms());
             if let Some(rt) = live.as_ref() {
+                rt.pump_if_idle(&engine, now);
                 rt.ensure_worker();
             }
             Ok(serde_json::json!({

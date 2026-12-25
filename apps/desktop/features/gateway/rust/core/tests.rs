@@ -792,6 +792,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     assert!(sent[0].contains("+1 −1 Notes/a.md"));
     assert!(sent[0].contains("```diff"));
     assert!(sent[0].contains("+added"));
+    assert_eq!(h.agent.excerpt_calls(), ["turn-1"]);
 
     // error turn sends the error text only (one message)
     h.notify(
@@ -835,7 +836,8 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     h.tick(T + 8 + super::engine::TURN_FLUSH_MS);
     assert_eq!(sent_in(&h, &room).last().unwrap(), "done");
 
-    // big turn (>60 changed lines): desktop line instead of excerpt
+    // big turn (>60 changed lines): desktop line instead of excerpt, no store read
+    let before_excerpts = h.agent.excerpt_calls();
     h.notify(
         &chat_id,
         AgentNotification::Text { text: "big".into() },
@@ -865,6 +867,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     let last = sent_in(&h, &room).last().unwrap().clone();
     assert!(last.contains("Review the diff on the desktop."));
     assert!(!last.contains("```"));
+    assert_eq!(h.agent.excerpt_calls(), before_excerpts);
 }
 
 #[test]
