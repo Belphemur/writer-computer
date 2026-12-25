@@ -8,6 +8,7 @@ use super::identity::ensure_control_dir;
 use super::sha256_hex;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const DEVICES_FILE: &str = "devices.json";
@@ -105,12 +106,67 @@ pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>
     Ok(matched)
 }
 
-/// Whether `device_id` is still paired (the live-session revocation check). A missing file is
-/// no devices; a malformed or symlinked file is an error.
-pub fn has_device(data_dir: &Path, device_id: &str) -> Result<bool, String> {
-    let _guard = DEVICES_LOCK.lock();
-    let doc = load_doc(data_dir)?;
-    Ok(doc.devices.iter().any(|r| r.device_id == device_id))
+/// Live-session watches: a revocation closes the device's authenticated sessions promptly, even
+/// one that stopped reading (the write deadline bounds it too).
+type WatchKey = (PathBuf, String);
+static WATCHERS: std::sync::OnceLock<Mutex<HashMap<WatchKey, Vec<(u64, tokio::sync::watch::Sender<bool>)>>>> =
+    std::sync::OnceLock::new();
+static NEXT_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn watchers() -> &'static Mutex<HashMap<WatchKey, Vec<(u64, tokio::sync::watch::Sender<bool>)>>> {
+    WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn notify_revoked(data_dir: &Path, device_id: &str) {
+    let key = (data_dir.to_path_buf(), device_id.to_string());
+    let removed = watchers().lock().remove(&key);
+    if let Some(list) = removed {
+        for (_, tx) in list {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Watch one device's live session: `changed()` resolves (and `is_revoked()` becomes true) once
+/// the device is revoked.
+pub struct DeviceWatch {
+    key: WatchKey,
+    id: u64,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl DeviceWatch {
+    pub fn is_revoked(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn changed(&mut self) {
+        let _ = self.rx.changed().await;
+    }
+}
+
+impl Drop for DeviceWatch {
+    fn drop(&mut self) {
+        let mut guard = watchers().lock();
+        if let Some(list) = guard.get_mut(&self.key) {
+            list.retain(|(id, _)| *id != self.id);
+            if list.is_empty() {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Register a live session for `device_id` so [`revoke`] closes it.
+pub fn watch(data_dir: &Path, device_id: &str) -> DeviceWatch {
+    let key = (data_dir.to_path_buf(), device_id.to_string());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let id = NEXT_WATCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut guard = watchers().lock();
+    let list = guard.entry(key.clone()).or_default();
+    list.retain(|(_, tx)| tx.receiver_count() > 0);
+    list.push((id, tx));
+    DeviceWatch { key, id, rx }
 }
 
 /// Whether `device_id` is still paired with exactly `token_hash` (the live-session check): a
@@ -167,6 +223,7 @@ pub fn revoke(data_dir: &Path, device_id: &str) -> Result<bool, String> {
         return Ok(false);
     }
     store_doc(data_dir, &doc)?;
+    notify_revoked(data_dir, device_id);
     Ok(true)
 }
 
@@ -208,8 +265,8 @@ mod tests {
             authenticate(dir.path(), &token).unwrap().unwrap().device_id,
             "d1"
         );
-        assert!(has_device(dir.path(), "d1").unwrap());
-        assert!(!has_device(dir.path(), "nope").unwrap());
+        assert!(list(dir.path()).unwrap().iter().any(|r| r.device_id == "d1"));
+        assert!(!list(dir.path()).unwrap().iter().any(|r| r.device_id == "nope"));
         let hash = token_hash(&token);
         assert!(device_matches(dir.path(), "d1", &hash).unwrap());
         assert!(!device_matches(dir.path(), "d1", &token_hash("other")).unwrap());
@@ -289,7 +346,7 @@ mod tests {
         symlink(&outside_control, &real_control).unwrap();
         assert!(list(dir.path()).is_err());
         assert!(authenticate(dir.path(), "tok").is_err());
-        assert!(has_device(dir.path(), "d1").is_err());
+        assert!(list(dir.path()).is_err());
         assert!(outside_control.join(DEVICES_FILE).exists());
     }
 }

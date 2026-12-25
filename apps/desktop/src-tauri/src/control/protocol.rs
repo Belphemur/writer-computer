@@ -614,7 +614,8 @@ impl ControlFrame {
             "unsubscribe" => Self::Unsubscribe(decode_body(body)?),
             "ping" => Self::Ping(decode_body(body)?),
             "pong" => Self::Pong(decode_body(body)?),
-            other => return Err(format!("unknown frame: {other}")),
+            // never echo peer text (no unbounded or attacker-controlled message in a refusal)
+            _ => return Err("unknown frame".to_string()),
         };
         Ok(frame)
     }
@@ -627,8 +628,15 @@ fn body_value<T: Serialize>(body: &T) -> Result<rmpv::Value, String> {
 }
 
 fn decode_body<T: serde::de::DeserializeOwned>(body: rmpv::Value) -> Result<T, String> {
-    let bytes = rmp_serde::to_vec_named(&body).map_err(|e| e.to_string())?;
-    rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
+    let bytes = rmp_serde::to_vec_named(&body).map_err(|_| "malformed frame".to_string())?;
+    rmp_serde::from_slice(&bytes).map_err(|e| {
+        let text = e.to_string();
+        if text.starts_with("unknown field") {
+            "unknown field".to_string()
+        } else {
+            "malformed frame".to_string()
+        }
+    })
 }
 
 impl Serialize for ControlFrame {
@@ -714,6 +722,34 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         .await
         .map_err(|_| ControlError::bad_request("the frame is not a full frame"))?;
     decode_payload(&payload).map(Some)
+}
+
+/// Bound any control operation (a frame write, a client call) by `timeout`: the one write/read
+/// deadline helper shared by the client and the server.
+pub async fn with_deadline<T>(
+    timeout: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, ControlError>>,
+) -> Result<T, ControlError> {
+    match tokio::time::timeout(timeout, fut).await {
+        Err(_) => Err(timed_out()),
+        Ok(result) => result,
+    }
+}
+
+pub(crate) fn timed_out() -> ControlError {
+    ControlError::new(ControlErrorCode::Timeout, "the host did not answer in time")
+}
+
+/// Write one frame under `timeout`; the server uses this so a peer that stops reading cannot
+/// hold its connection slot past the deadline.
+pub async fn write_frame_within<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &ControlFrame,
+    timeout: std::time::Duration,
+) -> bool {
+    with_deadline(timeout, write_frame(writer, frame))
+        .await
+        .is_ok()
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(

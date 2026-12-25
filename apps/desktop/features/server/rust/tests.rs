@@ -1048,6 +1048,7 @@ fn control_calls_time_out_near_the_one_overall_budget_against_a_stalled_handshak
         &pin,
         "desk-1",
         "Desk",
+        "host-id",
         "code",
         budget,
     ) {
@@ -1187,7 +1188,7 @@ fn paired_record_validates_host_supplied_fields_before_storing() {
         token: "tok".into(),
         host_device_id: device_id.into(),
         host_id: host_id.into(),
-        host_version: version.into(),
+        host_version: Some(version.into()),
     };
     let store = |p: &control::Paired| {
         commands::store_paired(
@@ -3163,4 +3164,83 @@ fn login_start_refuses_non_claude_backends() {
     )
     .unwrap_err();
     assert!(err.contains("unknown backend"), "{err}");
+}
+
+/// A6: the host stores the paired device before it writes `PairIssued`, so a host that closes
+/// right after `PairIssued` must still leave the desktop paired with the token stored.
+#[test]
+fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued() {
+    let _g = app_lock();
+    let app = app();
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = {
+        let _g = crate::device::lock_globals();
+        crate::device::identity_pinned(host_dir.path()).unwrap();
+        crate::control::identity::load_or_create(host_dir.path()).unwrap()
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let pin = identity.pin.clone();
+    let config = crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+    let token = "a".repeat(64);
+    let token_for_wire = token.clone();
+    let server = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let frame = crate::control::protocol::read_frame(
+                &mut tls,
+                crate::control::MAX_CONTROL_FRAME_BYTES,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(frame, crate::control::protocol::ControlFrame::Hello(_)));
+            crate::control::protocol::write_frame(
+                &mut tls,
+                &crate::control::protocol::ControlFrame::PairIssued(
+                    crate::control::protocol::PairIssued {
+                        token: token_for_wire,
+                        device_id: "host-device-1".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+            // drop immediately: no host.info answer
+        })
+    });
+    let stored = call(
+        &app,
+        "server_pair",
+        json!({
+            "name": "Studio",
+            "address": addr,
+            "pin": pin,
+            "hostId": "host-id-1",
+            "code": "PAIRCODE12345678"
+        }),
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(stored["id"], "host-id-1");
+    assert_eq!(stored["hostId"], "host-id-1");
+    assert_eq!(stored["deviceId"], "host-device-1");
+    let listed = call(&app, "server_hosts_list", json!({})).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let data = app.path().app_data_dir().unwrap();
+    let secrets = app.state::<PluginSecrets>();
+    let secret = crate::features::server::store::host_secret(&secrets, "host-id-1")
+        .unwrap()
+        .expect("the token was stored with the host record");
+    assert_eq!(secret.token, token);
+    assert_eq!(secret.pin, identity.pin);
+    let _ = data;
 }

@@ -2428,7 +2428,7 @@ fn per_peer_throttle_counts_failures_in_a_sliding_window_with_a_peer_cap() {
 }
 
 #[test]
-fn server_closes_a_peer_after_five_failed_auth_attempts() {
+fn server_limits_failed_pairing_attempts_but_never_locks_out_a_paired_device() {
     rt().block_on(async {
         let setup = setup().await;
         let token = devices::new_token();
@@ -2438,7 +2438,7 @@ fn server_closes_a_peer_after_five_failed_auth_attempts() {
                 setup.addr,
                 &setup.identity.pin,
                 &setup.identity.host_id,
-                Hello::with_token("desk-1", "Desk", "wrong-token"),
+                Hello::with_pair_code("new-device", "New", "AAAAAAAA-AAAAAAAA"),
                 Duration::from_secs(3),
             )
             .await
@@ -2446,8 +2446,21 @@ fn server_closes_a_peer_after_five_failed_auth_attempts() {
             assert_eq!(error.code, ControlErrorCode::Unauthorized);
             assert_eq!(error.message, "unauthorized");
         }
-        // the sixth connection from the same peer address is refused before authentication
+        // the sixth pairing attempt from the same peer address is refused (the throttle is
+        // on pairing codes only)
         let error = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("new-device", "New", "AAAAAAAA-AAAAAAAA"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        assert_eq!(error.message, "too many failed pairing attempts");
+        // an already-paired device behind the same address is NOT locked out
+        let Connected::Welcome { .. } = ControlClient::connect(
             setup.addr,
             &setup.identity.pin,
             &setup.identity.host_id,
@@ -2455,8 +2468,10 @@ fn server_closes_a_peer_after_five_failed_auth_attempts() {
             Duration::from_secs(3),
         )
         .await
-        .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        .unwrap()
+        else {
+            panic!("expected Welcome");
+        };
         setup.shutdown().await;
     });
 }
@@ -2830,7 +2845,7 @@ fn revoking_and_repairing_the_same_device_id_does_not_revive_the_old_session() {
 }
 
 #[test]
-fn the_fifth_failed_auth_is_counted_before_the_refusal_is_read() {
+fn the_fifth_failed_pairing_is_counted_before_the_refusal_is_read() {
     rt().block_on(async {
         let setup = setup().await;
         let token = devices::new_token();
@@ -2840,14 +2855,15 @@ fn the_fifth_failed_auth_is_counted_before_the_refusal_is_read() {
                 setup.addr,
                 &setup.identity.pin,
                 &setup.identity.host_id,
-                Hello::with_token("desk-1", "Desk", "wrong-token"),
+                Hello::with_pair_code("new-device", "New", "AAAAAAAA-AAAAAAAA"),
                 Duration::from_secs(3),
             )
             .await
             .unwrap_err();
             assert_eq!(error.code, ControlErrorCode::Unauthorized);
         }
-        // Send the 5th bad Hello and never read its refusal: the peer is blocked anyway.
+        // Send the 5th bad pairing Hello and never read its refusal: the peer is blocked
+        // for pairing anyway.
         let cfg = tls::client_config(&setup.identity.pin).unwrap();
         let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
         let mut stream = tokio_rustls::TlsConnector::from(cfg)
@@ -2856,7 +2872,11 @@ fn the_fifth_failed_auth_is_counted_before_the_refusal_is_read() {
             .unwrap();
         protocol::write_frame(
             &mut stream,
-            &ControlFrame::Hello(Hello::with_token("desk-1", "Desk", "wrong-token")),
+            &ControlFrame::Hello(Hello::with_pair_code(
+                "new-device",
+                "New",
+                "AAAAAAAA-AAAAAAAA",
+            )),
         )
         .await
         .unwrap();
@@ -2865,12 +2885,25 @@ fn the_fifth_failed_auth_is_counted_before_the_refusal_is_read() {
             setup.addr,
             &setup.identity.pin,
             &setup.identity.host_id,
-            Hello::with_token("desk-1", "Desk", &token),
+            Hello::with_pair_code("new-device", "New", "AAAAAAAA-AAAAAAAA"),
             Duration::from_secs(3),
         )
         .await
         .unwrap_err();
         assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        // the paired device token still connects
+        let Connected::Welcome { .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Welcome");
+        };
         drop(stream);
         setup.shutdown().await;
     });
@@ -2909,9 +2942,11 @@ async fn first_frame_refusal(setup: &Setup, frame: ControlFrame) -> ControlError
 }
 
 #[test]
-fn a_non_hello_first_frame_is_refused_and_counts_toward_the_throttle() {
+fn a_non_hello_first_frame_is_refused_without_tripping_the_pairing_throttle() {
     rt().block_on(async {
         let setup = setup().await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
         for _ in 0..5 {
             let error = first_frame_refusal(
                 &setup,
@@ -2921,22 +2956,37 @@ fn a_non_hello_first_frame_is_refused_and_counts_toward_the_throttle() {
             assert_eq!(error.code, ControlErrorCode::Unauthorized);
             assert_eq!(error.message, "unauthorized");
         }
+        // non-Hello frames do not count as pairing failures: a valid pairing still works and a
+        // wrong pairing code is the first counted failure (Unauthorized, not blocked)
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued { .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_pair_code("new-device", "New", &issued.code),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
         let error = ControlClient::connect(
             setup.addr,
             &setup.identity.pin,
             &setup.identity.host_id,
-            Hello::with_token("desk-1", "Desk", "any-token"),
+            Hello::with_pair_code("other-device", "Other", "AAAAAAAA-AAAAAAAA"),
             Duration::from_secs(3),
         )
         .await
         .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        assert_eq!(error.code, ControlErrorCode::Unauthorized, "{error:?}");
         setup.shutdown().await;
     });
 }
 
 #[test]
-fn a_malformed_hello_credential_shape_counts_toward_the_throttle() {
+fn a_malformed_hello_credential_shape_does_not_trip_the_pairing_throttle() {
     rt().block_on(async {
         let setup = setup().await;
         for i in 0..5 {
@@ -2956,16 +3006,20 @@ fn a_malformed_hello_credential_shape_counts_toward_the_throttle() {
             let error = first_frame_refusal(&setup, ControlFrame::Hello(hello)).await;
             assert_eq!(error.code, ControlErrorCode::InvalidArgs);
         }
-        let error = ControlClient::connect(
+        // no pairing failures were counted: a pairing code still works
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued { .. } = ControlClient::connect(
             setup.addr,
             &setup.identity.pin,
             &setup.identity.host_id,
-            Hello::with_token("desk-1", "Desk", "any-token"),
+            Hello::with_pair_code("new-device", "New", &issued.code),
             Duration::from_secs(3),
         )
         .await
-        .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
         setup.shutdown().await;
     });
 }
@@ -3320,6 +3374,147 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         .unwrap();
         assert_eq!(to_json(reply)["version"], "2.6.4");
         assert!(status().await);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn idle_tcp_connections_do_not_starve_a_paired_device() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            hello_timeout: Duration::from_millis(800),
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        // 16 idle TCP connections (no TLS, no Hello) must not take a session slot
+        let mut idle = Vec::new();
+        for _ in 0..16 {
+            idle.push(tokio::net::TcpStream::connect(setup.addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let Connected::Welcome { .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Welcome");
+        };
+        drop(idle);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_first_frame_over_the_pre_auth_cap_is_refused_before_its_payload_is_read() {
+    rt().block_on(async {
+        let setup = setup().await;
+        use tokio::io::AsyncWriteExt;
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        // declare a payload over the 4 KiB pre-auth cap and send no payload at all
+        stream
+            .write_all(&((PRE_AUTH_FRAME_BYTES + 1) as u32).to_le_bytes())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        .expect("the refusal arrives before the payload is read")
+        .unwrap()
+        .unwrap();
+        let ControlFrame::Reply(Reply {
+            outcome: Err(error),
+            ..
+        }) = reply
+        else {
+            panic!("expected an error reply");
+        };
+        assert_eq!(error.code, ControlErrorCode::TooLarge);
+        assert_eq!(error.message, "the frame is too large");
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn an_unread_large_reply_releases_the_slot_within_the_write_deadline_and_on_revoke() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            max_connections: 1,
+            write_timeout: Duration::from_millis(250),
+            ..ServerLimits::default()
+        };
+        // a large host.info version makes the reply larger than the socket buffers
+        let big_version = "v".repeat(1_000_000);
+        let setup = setup_with(limits, &big_version).await;
+        let token_a = devices::new_token();
+        let token_b = devices::new_token();
+        devices::add(&setup.data_dir, "desk-a", "A", &token_a, 1).unwrap();
+        devices::add(&setup.data_dir, "desk-b", "B", &token_b, 2).unwrap();
+        // desk-a authenticates, asks host.info and never reads the huge reply
+        let cfg = tls::client_config(&setup.identity.pin).unwrap();
+        let tcp = tokio::net::TcpStream::connect(setup.addr).await.unwrap();
+        let mut blocked = tokio_rustls::TlsConnector::from(cfg)
+            .connect(tls::server_name(&setup.identity.host_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        protocol::write_frame(
+            &mut blocked,
+            &ControlFrame::Hello(Hello::with_token("desk-a", "A", &token_a)),
+        )
+        .await
+        .unwrap();
+        let welcome = protocol::read_frame(&mut blocked, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(welcome, ControlFrame::Welcome(_)));
+        protocol::write_frame(
+            &mut blocked,
+            &ControlFrame::Call(super::protocol::Call {
+                id: 1,
+                cmd: "host.info".into(),
+                args: rmpv::Value::Map(Vec::new()),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // revoking the device frees its slot despite the unread reply
+        devices::revoke(&setup.data_dir, "desk-a").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let connected = loop {
+            match ControlClient::connect(
+                setup.addr,
+                &setup.identity.pin,
+                &setup.identity.host_id,
+                Hello::with_token("desk-b", "B", &token_b),
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                Ok(Connected::Welcome { .. }) => break true,
+                Ok(_) => break false,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(_) => break false,
+            }
+        };
+        assert!(connected, "the unread reply kept the only session slot after revoke");
+        drop(blocked);
         setup.shutdown().await;
     });
 }

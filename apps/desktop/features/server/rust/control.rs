@@ -252,21 +252,26 @@ pub(crate) fn decode_reply<T: DeserializeOwned>(value: rmpv::Value) -> Result<T,
     }
 }
 
-/// The result of pairing with a one-time code.
+/// The result of pairing with a one-time code: returned as soon as `PairIssued` arrives (the
+/// host has already stored the device, so the desktop stores the record + token now; `host.info`
+/// is a best-effort follow-up, never a reason to lose the token).
 pub struct Paired {
     pub token: String,
     pub host_device_id: String,
     pub host_id: String,
-    pub host_version: String,
+    /// `None` until the best-effort `host.info` reads the version (`HostRecord.version` is
+    /// optional).
+    pub host_version: Option<String>,
 }
 
-/// Send `Hello { pair_code }`, receive `PairIssued`, then call `host.info` on the same (now
-/// authenticated) connection.
+/// Send `Hello { pair_code }` and return the `PairIssued` token; the pin and the expected host
+/// id are already known from the pairing output.
 pub fn pair(
     address: &str,
     pin: &str,
     device_id: &str,
     device_name: &str,
+    expected_host_id: &str,
     code: &str,
     timeout: Duration,
 ) -> Result<Paired, String> {
@@ -287,18 +292,14 @@ pub fn pair(
                 let connected = connect_any(&addrs, pin, hello, deadline)
                     .await
                     .map_err(error_text)?;
-                let Connected::PairIssued { mut client, issued } = connected else {
+                let Connected::PairIssued { client: _client, issued } = connected else {
                     return Err("the host did not answer the pairing code".to_string());
                 };
-                let info_value = client.call_empty("host.info").await.map_err(error_text)?;
-                let info: HostInfo = from_value(info_value)
-                    .map_err(|_| "the host's answer could not be read".to_string())?;
-                let token = issued.token;
                 Ok(Paired {
-                    token,
+                    token: issued.token,
                     host_device_id: issued.device_id,
-                    host_id: info.host_id.clone(),
-                    host_version: info.version,
+                    host_id: expected_host_id.to_string(),
+                    host_version: None,
                 })
             },
             error_text(crate::control::client::timed_out()),

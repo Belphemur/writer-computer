@@ -504,7 +504,7 @@ pub(crate) fn store_paired<R: Runtime>(
         address,
         host_id: paired.host_id.clone(),
         device_id: paired.host_device_id.clone(),
-        version: Some(paired.host_version.clone()),
+        version: paired.host_version.clone(),
         last_seen: Some(crate::features::recovery::now_ms() as f64),
         context,
         container,
@@ -534,11 +534,21 @@ fn pair_and_store<R: Runtime>(
     vault_volume: Option<String>,
 ) -> Result<HostRecord, String> {
     let (device_id, device_name) = device_identity(app).map_err(|e| e.to_string())?;
-    let paired = control::pair(&address, &pin, &device_id, &device_name, &code, HOST_INFO)?;
+    let paired = control::pair(
+        &address,
+        &pin,
+        &device_id,
+        &device_name,
+        &expected_host_id,
+        &code,
+        HOST_INFO,
+    )?;
     if paired.host_id != expected_host_id {
         return Err("the host identity did not match the pairing output".into());
     }
-    store_paired(
+    // The host already stored the device and consumed the code: store the record and the token
+    // now, before anything that can fail (A6). `host.info` below is best effort only.
+    let saved = store_paired(
         app,
         &paired,
         name,
@@ -548,7 +558,29 @@ fn pair_and_store<R: Runtime>(
         container,
         data_volume,
         vault_volume,
-    )
+    )?;
+    if let Ok((host, token, pin, device_id, device_name)) = stored_connection(app, &saved.id) {
+        if let Ok(info) = control::call::<HostInfo, ()>(
+            &host.address,
+            &pin,
+            &token,
+            &device_id,
+            &device_name,
+            HOST_INFO,
+            "host.info",
+            None,
+        ) {
+            let data = app_data(app).map_err(|e| e.to_string())?;
+            let now = crate::features::recovery::now_ms() as f64;
+            if let Ok(Some(updated)) = store::update_host(&data, &saved.id, |h| {
+                h.version = Some(info.version.clone());
+                h.last_seen = Some(now);
+            }) {
+                return Ok(updated);
+            }
+        }
+    }
+    Ok(saved)
 }
 
 #[tauri::command]

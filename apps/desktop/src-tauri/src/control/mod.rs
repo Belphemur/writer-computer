@@ -20,6 +20,10 @@ pub mod tls;
 /// inside the MessagePack envelope (`SPECs/server-mode-spec.md` §4.2).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// The first (pre-authentication) frame is a `Hello`, far smaller than the chat-note frame cap:
+/// 4 KiB bounds the unauthenticated decode allocation (a Hello is well under 1 KiB).
+pub const PRE_AUTH_FRAME_BYTES: usize = 4 * 1024;
+
 /// The control protocol version both ends speak (`Hello.v` / `Welcome.v`). A mismatch refuses the
 /// connection with `unsupported_version` before any command is answered.
 pub const PROTOCOL_VERSION: u32 = 1;

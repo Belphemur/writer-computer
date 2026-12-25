@@ -5,8 +5,10 @@
 //! Rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list` /
 //! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
 //! `credentials.status` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
-//! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`), and
-//! `agents.install` / `agents.update`. Anything else is refused as `unknown_command`. The reply
+//! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
+//! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
+//! `gateway.config.set`, `gateway.login`, `gateway.pairing.code`, `gateway.status`,
+//! `gateway.verification.accept` / `.reject`). Anything else is refused as `unknown_command`. The reply
 //! shapes shared with the desktop `server` feature are `HostInfo`, `GatewayStatus`, `HostAgent`,
 //! `CredentialsStatusReply` and `AgentsInstallReply` (no second copy).
 

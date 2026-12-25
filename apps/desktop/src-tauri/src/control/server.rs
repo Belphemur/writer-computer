@@ -1,8 +1,11 @@
 //! The control listener (`SPECs/server-mode-spec.md` §4.1–4.2): TLS with the host's pinned
-//! certificate, then a `Hello` within 5 s, then authentication (device token or one-time pairing
-//! code), then typed `Call` dispatch with a per-command deadline and panic containment, `Ping`,
-//! and idle close after 90 s without frames. At most 16 concurrent connections; an excess
-//! connection is closed at once.
+//! certificate, then a `Hello` (bounded by its own small pre-auth frame cap) within 5 s, then
+//! authentication (device token or one-time pairing code), then typed `Call` dispatch with a
+//! per-command deadline and panic containment, `Ping`, and idle close after 90 s without frames.
+//! At most 16 authenticated sessions at once (session permits are taken only after
+//! `Welcome`/`PairIssued`); unauthenticated connections use a separate pre-auth pool so idle TCP
+//! connections cannot hold session slots. Every frame write is bounded by the server's write
+//! deadline, so a peer that stops reading cannot hold its slot past it.
 //!
 //! Every disk or lock operation a command does runs on the blocking pool; the server itself is
 //! async over tokio. Logs target `control` and never carry tokens, codes, arguments or paths.
@@ -12,10 +15,10 @@ use super::devices;
 use super::identity::ControlIdentity;
 use super::pairing;
 use super::protocol::{
-    Call, ControlError, ControlErrorCode, ControlFrame, PairIssued, Ping, Pong, Reply, ReplyTo,
-    Subscribe, Welcome,
+    write_frame_within, Call, ControlError, ControlErrorCode, ControlFrame, PairIssued, Ping,
+    Pong, Reply, ReplyTo, Subscribe, Welcome,
 };
-use super::{MAX_CONTROL_FRAME_BYTES, PROTOCOL_VERSION};
+use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
 use crate::ipc::host::Host as IpcHost;
 use crate::ipc::protocol::IpcError;
 use crate::ipc::registry::{Endpoint, Origin};
@@ -27,19 +30,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 /// Server limits (SPECs/server-mode-spec.md §4.1); tests shrink them.
 #[derive(Debug, Clone)]
 pub struct ServerLimits {
-    /// Concurrent connections accepted at once (16).
+    /// Concurrent authenticated sessions accepted at once (16).
     pub max_connections: usize,
     /// How long the first frame (`Hello`) may take after the TLS handshake (5 s).
     pub hello_timeout: Duration,
     /// Close a connection after this long without any frame (90 s).
     pub idle_timeout: Duration,
+    /// Bound on every server frame write: a peer that stops reading cannot hold its slot.
+    pub write_timeout: Duration,
 }
 
 impl Default for ServerLimits {
@@ -48,13 +53,14 @@ impl Default for ServerLimits {
             max_connections: 16,
             hello_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(90),
+            write_timeout: Duration::from_secs(10),
         }
     }
 }
 
-/// Failed pair/auth attempts allowed per peer inside one sliding minute.
+/// Failed pairing-code attempts allowed per peer inside one sliding minute.
 pub const THROTTLE_MAX_FAILURES: usize = 5;
-/// Sliding window for per-peer failed pair/auth attempts.
+/// Sliding window for per-peer failed pairing-code attempts.
 pub const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
 /// Most peers tracked at once (the least recently failing is evicted at the cap).
 pub const THROTTLE_MAX_PEERS: usize = 1024;
@@ -65,10 +71,12 @@ struct PeerFailures {
     last_seen: Instant,
 }
 
-/// Per-IP failed pair/auth accounting (`SPECs/server-mode-spec.md` §4.1): five failures inside a
-/// sliding minute block that peer IP address (all ports, so reconnecting does not reset it)
-/// until the old failures age out; a successful authentication clears the peer's record. The
-/// map is bounded (least recently failing peer evicted at [`THROTTLE_MAX_PEERS`]).
+/// Per-IP failed pairing-code accounting (`SPECs/server-mode-spec.md` §4.1): five failed
+/// pairing-code attempts inside a sliding minute block that peer IP address's further pairing
+/// attempts (all ports, so reconnecting does not reset it) until the old failures age out; a
+/// successful pairing or token authentication clears the peer's record. Token auth and non-pair
+/// frames are never counted, so a paired device behind a shared address is never locked out.
+/// The map is bounded (least recently failing peer evicted at [`THROTTLE_MAX_PEERS`]).
 #[derive(Debug)]
 pub struct Throttle {
     window: Duration,
@@ -87,7 +95,7 @@ impl Throttle {
         }
     }
 
-    /// Is `ip` blocked: at least `max_failures` failures inside the window at `now`?
+    /// Is `ip` blocked: at least `max_failures` pairing failures inside the window at `now`?
     pub fn is_blocked(&self, ip: IpAddr, now: Instant) -> bool {
         let Some(entry) = self.peers.get(&ip) else {
             return false;
@@ -100,8 +108,8 @@ impl Throttle {
             >= self.max_failures
     }
 
-    /// Record one failed pair/auth attempt; `true` when the peer has reached the limit and must
-    /// be refused/closed. Expired attempts are pruned first; at the peer cap the least recently
+    /// Record one failed pairing-code attempt; `true` when the peer has reached the limit and
+    /// must be refused. Expired attempts are pruned first; at the peer cap the least recently
     /// failing peer is evicted.
     pub fn record_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
         let window = self.window;
@@ -215,7 +223,17 @@ impl ControlServer {
         let listener = TcpListener::from_std(self.listener)
             .map_err(|e| format!("the control listener could not start ({})", e.kind()))?;
         log::info!(target: "control", "control listener listening on {}", self.local_addr);
-        let permits = Arc::new(Semaphore::new(self.limits.max_connections.max(1)));
+        // Authenticated sessions get the 16 permits; unauthenticated connections have a
+        // separate, wider pre-auth pool that never consumes a session slot, so idle TCP
+        // connections cannot starve paired desktops.
+        let session_permits = Arc::new(Semaphore::new(self.limits.max_connections.max(1)));
+        let pre_auth_permits = Arc::new(Semaphore::new(
+            self.limits
+                .max_connections
+                .max(1)
+                .saturating_mul(4)
+                .max(4),
+        ));
         let throttle = Arc::new(Mutex::new(Throttle::default()));
         let mut tasks: JoinSet<()> = JoinSet::new();
         tokio::pin!(shutdown);
@@ -233,25 +251,20 @@ impl ControlServer {
                     match accepted {
                         Ok((stream, peer)) => {
                             let peer_ip = peer.ip();
-                            if throttle.lock().is_blocked(peer_ip, Instant::now()) {
-                                log::debug!(target: "control", "connection refused: too many failed authentication attempts");
-                                drop(stream);
-                                continue;
-                            }
-                            match Arc::clone(&permits).try_acquire_owned() {
-                                Ok(permit) => {
+                            match Arc::clone(&pre_auth_permits).try_acquire_owned() {
+                                Ok(pending) => {
                                     let acceptor = self.acceptor.clone();
                                     let host = Arc::clone(&self.host);
                                     let public = self.public.clone();
                                     let limits = self.limits.clone();
                                     let throttle = Arc::clone(&throttle);
+                                    let session_permits = Arc::clone(&session_permits);
                                     tasks.spawn(async move {
-                                        let _permit = permit;
-                                        handle_connection(stream, acceptor, host, public, limits, peer_ip, throttle).await;
+                                        handle_connection(stream, acceptor, host, public, limits, peer_ip, throttle, pending, session_permits).await;
                                     });
                                 }
                                 Err(_) => {
-                                    log::debug!(target: "control", "connection refused: the connection limit is reached");
+                                    log::debug!(target: "control", "connection refused: the pre-auth connection limit is reached");
                                     drop(stream);
                                 }
                             }
@@ -274,28 +287,33 @@ async fn send_error(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     id: u64,
     error: ControlError,
-) {
+    write_timeout: Duration,
+) -> bool {
     let reply = ControlFrame::Reply(Reply {
         id,
         to: ReplyTo::Call,
         outcome: Err(error),
     });
-    let _ = super::protocol::write_frame(stream, &reply).await;
+    write_frame_within(stream, &reply, write_timeout).await
 }
 
-/// Count one failed pre-auth attempt (a refusal written before a session is authenticated) before
-/// writing the refusal, so the per-peer 5-failure bound is exact before the client can see the
-/// refusal and reconnect.
+/// Send one pre-auth refusal; never echoes peer text and is bounded by the write deadline.
 async fn refuse(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    throttle: &Arc<Mutex<Throttle>>,
-    peer_ip: IpAddr,
     error: ControlError,
+    write_timeout: Duration,
 ) {
-    throttle.lock().record_failure(peer_ip, Instant::now());
-    send_error(stream, 0, error).await;
+    let _ = send_error(stream, 0, error, write_timeout).await;
 }
 
+async fn shutdown_bounded(
+    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    write_timeout: Duration,
+) {
+    let _ = tokio::time::timeout(write_timeout, stream.shutdown()).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     acceptor: TlsAcceptor,
@@ -304,7 +322,10 @@ async fn handle_connection(
     limits: ServerLimits,
     peer_ip: IpAddr,
     throttle: Arc<Mutex<Throttle>>,
+    _pending_permit: OwnedSemaphorePermit,
+    session_permits: Arc<Semaphore>,
 ) {
+    let write_timeout = limits.write_timeout;
     let tls = match tokio::time::timeout(limits.hello_timeout, acceptor.accept(stream)).await {
         Err(_) => {
             log::debug!(target: "control", "TLS handshake timed out");
@@ -317,9 +338,10 @@ async fn handle_connection(
         Ok(Ok(tls)) => tls,
     };
     let mut stream = tls;
+    // only the small pre-auth cap bounds the first frame: a Hello fits in a few KiB
     let first = match tokio::time::timeout(
         limits.hello_timeout,
-        super::protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES),
+        super::protocol::read_frame(&mut stream, PRE_AUTH_FRAME_BYTES),
     )
     .await
     {
@@ -327,63 +349,61 @@ async fn handle_connection(
             log::debug!(target: "control", "connection closed: no Hello within the timeout");
             refuse(
                 &mut stream,
-                &throttle,
-                peer_ip,
                 ControlError::new(
                     ControlErrorCode::Timeout,
                     "the hello was not received in time",
                 ),
+                write_timeout,
             )
             .await;
-            let _ = stream.shutdown().await;
+            shutdown_bounded(&mut stream, write_timeout).await;
             return;
         }
         Ok(Err(error)) => {
-            refuse(&mut stream, &throttle, peer_ip, error).await;
-            let _ = stream.shutdown().await;
+            refuse(&mut stream, error, write_timeout).await;
+            shutdown_bounded(&mut stream, write_timeout).await;
             return;
         }
         Ok(Ok(None)) => return,
         Ok(Ok(Some(frame))) => frame,
     };
     let ControlFrame::Hello(hello) = first else {
-        refuse(
-            &mut stream,
-            &throttle,
-            peer_ip,
-            ControlError::unauthorized(),
-        )
-        .await;
-        let _ = stream.shutdown().await;
+        refuse(&mut stream, ControlError::unauthorized(), write_timeout).await;
+        shutdown_bounded(&mut stream, write_timeout).await;
         return;
     };
     if hello.v != PROTOCOL_VERSION {
         refuse(
             &mut stream,
-            &throttle,
-            peer_ip,
             ControlError::unsupported_version(),
+            write_timeout,
         )
         .await;
-        let _ = stream.shutdown().await;
+        shutdown_bounded(&mut stream, write_timeout).await;
         return;
     }
-    let auth = match authenticate(&hello, &host, &public, &mut stream, peer_ip, &throttle).await {
-        Some(auth) => {
-            throttle.lock().record_success(peer_ip);
-            auth
-        }
-        None => {
-            let _ = stream.shutdown().await;
-            return;
-        }
+    let Some((auth, session_permit)) = authenticate(
+        &hello,
+        &host,
+        &public,
+        &mut stream,
+        peer_ip,
+        &throttle,
+        write_timeout,
+        &session_permits,
+    )
+    .await
+    else {
+        shutdown_bounded(&mut stream, write_timeout).await;
+        return;
     };
-    session(stream, host, limits, auth).await;
+    let watch = devices::watch(host.data_dir_path(), &auth.device_id);
+    session(stream, host, limits, auth, session_permit, watch).await;
 }
 
 /// Why a pairing attempt did not create a device: an auth failure (generic `unauthorized`, logged
-/// with its reason and counted by the throttle), the device cap, or a device-store failure after
-/// the code verified (logged; the pairing code is restored so it stays usable).
+/// with its reason and counted by the pairing throttle), the device cap, or a device-store
+/// failure after the code verified (logged; the pairing code is restored so it stays usable).
 enum PairFailure {
     Auth(String),
     Cap,
@@ -393,7 +413,9 @@ enum PairFailure {
 /// Run the `Hello` authentication: send `Welcome` (token) or `PairIssued` (pairing code) and
 /// return the authenticated session binding; on failure send the one generic `unauthorized`
 /// refusal (auth/pairing failures and store read failures during auth; the cap and device-store
-/// write failures after a valid code stay distinct) and return `None`.
+/// write failures after a valid code stay distinct) and return `None`. Only pairing-code
+/// failures are counted by the per-peer throttle; a paired device with a valid token is never
+/// refused because its address made pairing mistakes.
 async fn authenticate(
     hello: &super::protocol::Hello,
     host: &Arc<ControlHost>,
@@ -401,11 +423,13 @@ async fn authenticate(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     peer_ip: IpAddr,
     throttle: &Arc<Mutex<Throttle>>,
-) -> Option<SessionAuth> {
+    write_timeout: Duration,
+    session_permits: &Arc<Semaphore>,
+) -> Option<(SessionAuth, OwnedSemaphorePermit)> {
     let data_dir = host.data_dir_path().to_path_buf();
     match hello.auth() {
         Err(error) => {
-            refuse(stream, throttle, peer_ip, error).await;
+            refuse(stream, error, write_timeout).await;
             None
         }
         Ok(super::protocol::HelloAuth::Token(token)) => {
@@ -417,14 +441,27 @@ async fn authenticate(
             let record = match found {
                 Ok(Ok(Some(record))) if record.device_id == hello.device_id => record,
                 Ok(Ok(Some(_))) | Ok(Ok(None)) => {
-                    refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
+                    refuse(stream, ControlError::unauthorized(), write_timeout).await;
                     return None;
                 }
                 _ => {
                     log::warn!(target: "control", "the device store could not be read during authentication");
-                    refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
+                    refuse(stream, ControlError::unauthorized(), write_timeout).await;
                     return None;
                 }
+            };
+            // a session permit is taken only after the credential is verified (an
+            // unauthenticated connection never consumes one of the 16 session slots)
+            let Ok(permit) = Arc::clone(session_permits).try_acquire_owned() else {
+                log::debug!(target: "control", "connection refused: the connection limit is reached");
+                let _ = send_error(
+                    stream,
+                    0,
+                    ControlError::unavailable("too many connections"),
+                    write_timeout,
+                )
+                .await;
+                return None;
             };
             let welcome = ControlFrame::Welcome(Welcome {
                 v: PROTOCOL_VERSION,
@@ -434,23 +471,47 @@ async fn authenticate(
                 device_id: public.device_id.clone(),
                 paired: true,
             });
-            if super::protocol::write_frame(stream, &welcome)
-                .await
-                .is_err()
-            {
+            if !write_frame_within(stream, &welcome, write_timeout).await {
                 return None;
             }
-            Some(SessionAuth {
-                device_id: record.device_id,
-                token_hash: record.token_hash,
-            })
+            throttle.lock().record_success(peer_ip);
+            Some((
+                SessionAuth {
+                    device_id: record.device_id,
+                    token_hash: record.token_hash,
+                },
+                permit,
+            ))
         }
         Ok(super::protocol::HelloAuth::PairCode(code)) => {
-            if !crate::device::valid_id(&hello.device_id) {
-                log::debug!(target: "control", "pairing refused: invalid device id");
-                refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
+            if throttle.lock().is_blocked(peer_ip, Instant::now()) {
+                log::debug!(target: "control", "pairing refused: too many failed pairing attempts");
+                let _ = send_error(
+                    stream,
+                    0,
+                    ControlError::unavailable("too many failed pairing attempts"),
+                    write_timeout,
+                )
+                .await;
                 return None;
             }
+            if !crate::device::valid_id(&hello.device_id) {
+                log::debug!(target: "control", "pairing refused: invalid device id");
+                throttle.lock().record_failure(peer_ip, Instant::now());
+                refuse(stream, ControlError::unauthorized(), write_timeout).await;
+                return None;
+            }
+            let Ok(permit) = Arc::clone(session_permits).try_acquire_owned() else {
+                log::debug!(target: "control", "connection refused: the connection limit is reached");
+                let _ = send_error(
+                    stream,
+                    0,
+                    ControlError::unavailable("too many connections"),
+                    write_timeout,
+                )
+                .await;
+                return None;
+            };
             let code = code.to_string();
             let data_dir = data_dir.clone();
             let device_id = hello.device_id.clone();
@@ -499,15 +560,17 @@ async fn authenticate(
                 Ok(Ok(())) => {}
                 Ok(Err(PairFailure::Auth(why))) => {
                     log::debug!(target: "control", "pairing refused: {why}");
-                    refuse(stream, throttle, peer_ip, ControlError::unauthorized()).await;
+                    throttle.lock().record_failure(peer_ip, Instant::now());
+                    refuse(stream, ControlError::unauthorized(), write_timeout).await;
                     return None;
                 }
                 Ok(Err(PairFailure::Cap)) => {
                     log::warn!(target: "control", "pairing refused: too many paired devices");
-                    send_error(
+                    let _ = send_error(
                         stream,
                         0,
                         ControlError::unavailable("too many paired devices"),
+                        write_timeout,
                     )
                     .await;
                     return None;
@@ -517,20 +580,22 @@ async fn authenticate(
                         target: "control",
                         "the paired device could not be stored: {why}"
                     );
-                    send_error(
+                    let _ = send_error(
                         stream,
                         0,
                         ControlError::internal("the device store is unavailable"),
+                        write_timeout,
                     )
                     .await;
                     return None;
                 }
                 Err(_) => {
                     log::error!(target: "control", "the pairing task did not finish");
-                    send_error(
+                    let _ = send_error(
                         stream,
                         0,
                         ControlError::internal("the device store is unavailable"),
+                        write_timeout,
                     )
                     .await;
                     return None;
@@ -540,13 +605,17 @@ async fn authenticate(
                 token,
                 device_id: public.device_id.clone(),
             });
-            if super::protocol::write_frame(stream, &issued).await.is_err() {
+            if !write_frame_within(stream, &issued, write_timeout).await {
                 return None;
             }
-            Some(SessionAuth {
-                device_id,
-                token_hash,
-            })
+            throttle.lock().record_success(peer_ip);
+            Some((
+                SessionAuth {
+                    device_id,
+                    token_hash,
+                },
+                permit,
+            ))
         }
     }
 }
@@ -556,20 +625,36 @@ async fn session(
     host: Arc<ControlHost>,
     limits: ServerLimits,
     auth: SessionAuth,
+    _session_permit: OwnedSemaphorePermit,
+    mut watch: devices::DeviceWatch,
 ) {
+    let write_timeout = limits.write_timeout;
     loop {
-        let read = tokio::time::timeout(
-            limits.idle_timeout,
-            super::protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES),
-        )
-        .await;
+        if watch.is_revoked() {
+            log::debug!(target: "control", "connection closed: the device was revoked");
+            let _ = send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
+            shutdown_bounded(&mut stream, write_timeout).await;
+            break;
+        }
+        let read = tokio::select! {
+            _ = watch.changed() => {
+                log::debug!(target: "control", "connection closed: the device was revoked");
+                let _ = send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
+                shutdown_bounded(&mut stream, write_timeout).await;
+                break;
+            }
+            r = tokio::time::timeout(
+                limits.idle_timeout,
+                super::protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES),
+            ) => r,
+        };
         let frame = match read {
             Err(_) => {
                 log::debug!(target: "control", "connection closed: idle timeout");
                 break;
             }
             Ok(Err(error)) => {
-                send_error(&mut stream, 0, error).await;
+                let _ = send_error(&mut stream, 0, error, write_timeout).await;
                 break;
             }
             Ok(Ok(None)) => break,
@@ -588,43 +673,58 @@ async fn session(
         match paired {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
-                send_error(&mut stream, 0, ControlError::unauthorized()).await;
-                let _ = stream.shutdown().await;
+                let _ = send_error(
+                    &mut stream,
+                    0,
+                    ControlError::unauthorized(),
+                    write_timeout,
+                )
+                .await;
+                shutdown_bounded(&mut stream, write_timeout).await;
                 break;
             }
             _ => {
                 log::error!(target: "control", "the device store could not be read");
-                send_error(
+                let _ = send_error(
                     &mut stream,
                     0,
                     ControlError::internal("the device store is unavailable"),
+                    write_timeout,
                 )
                 .await;
-                let _ = stream.shutdown().await;
+                shutdown_bounded(&mut stream, write_timeout).await;
                 break;
             }
         }
         let tag = frame.tag();
         match frame {
             ControlFrame::Ping(Ping { nonce }) => {
-                if super::protocol::write_frame(&mut stream, &ControlFrame::Pong(Pong { nonce }))
-                    .await
-                    .is_err()
+                if !write_frame_within(
+                    &mut stream,
+                    &ControlFrame::Pong(Pong { nonce }),
+                    write_timeout,
+                )
+                .await
                 {
                     break;
                 }
             }
             ControlFrame::Call(Call { id, cmd, args }) => {
-                let outcome = dispatch_call(&host, &auth.device_id, &cmd, args).await;
+                let outcome = tokio::select! {
+                    _ = watch.changed() => {
+                        log::debug!(target: "control", "connection closed: the device was revoked");
+                        let _ = send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
+                        shutdown_bounded(&mut stream, write_timeout).await;
+                        break;
+                    }
+                    outcome = dispatch_call(&host, &auth.device_id, &cmd, args) => outcome,
+                };
                 let reply = ControlFrame::Reply(Reply {
                     id,
                     to: ReplyTo::Call,
                     outcome: outcome.map_err(ControlError::from),
                 });
-                if super::protocol::write_frame(&mut stream, &reply)
-                    .await
-                    .is_err()
-                {
+                if !write_frame_within(&mut stream, &reply, write_timeout).await {
                     break;
                 }
             }
@@ -639,10 +739,7 @@ async fn session(
                         "no subscription topic",
                     )),
                 });
-                if super::protocol::write_frame(&mut stream, &reply)
-                    .await
-                    .is_err()
-                {
+                if !write_frame_within(&mut stream, &reply, write_timeout).await {
                     break;
                 }
             }
@@ -657,10 +754,11 @@ async fn session(
             }
             _ => {
                 log::debug!(target: "control", "unexpected frame {tag}");
-                send_error(
+                let _ = send_error(
                     &mut stream,
                     0,
                     ControlError::bad_request("unexpected frame"),
+                    write_timeout,
                 )
                 .await;
                 break;

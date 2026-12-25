@@ -133,15 +133,11 @@ impl ControlClient {
     }
 
     async fn write(&mut self, frame: ControlFrame) -> Result<(), ControlError> {
-        match tokio::time::timeout(
+        with_deadline(
             self.timeout,
             protocol::write_frame(&mut self.stream, &frame),
         )
         .await
-        {
-            Err(_) => Err(timed_out()),
-            Ok(result) => result,
-        }
     }
 
     async fn read(&mut self) -> Result<Option<ControlFrame>, ControlError> {
@@ -330,16 +326,5 @@ impl ControlClient {
     }
 }
 
-async fn with_deadline<T>(
-    timeout: Duration,
-    fut: impl std::future::Future<Output = Result<T, ControlError>>,
-) -> Result<T, ControlError> {
-    match tokio::time::timeout(timeout, fut).await {
-        Err(_) => Err(timed_out()),
-        Ok(result) => result,
-    }
-}
-
-pub(crate) fn timed_out() -> ControlError {
-    ControlError::new(ControlErrorCode::Timeout, "the host did not answer in time")
-}
+pub(crate) use super::protocol::timed_out;
+use super::protocol::with_deadline;

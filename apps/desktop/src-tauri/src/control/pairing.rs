@@ -74,7 +74,7 @@ pub fn normalize_code(input: &str) -> Option<String> {
 
 /// Lowercase hex SHA-256 of the canonical code bytes, `None` for a malformed code. The desktop
 /// hashes the same canonical string if it ever needs to (it normally just sends the code).
-pub fn hash_code(code: &str) -> Option<String> {
+pub(crate) fn hash_code(code: &str) -> Option<String> {
     normalize_code(code).map(|c| sha256_hex(c.as_bytes()))
 }
 
@@ -316,9 +316,7 @@ fn verify_claimed(path: &Path, code: &str, now_ms: u64) -> Result<(), String> {
     if doc.hash.len() != 64 || !doc.hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("the pairing file is unreadable".into());
     }
-    let canonical =
-        normalize_code(code).ok_or_else(|| "the pairing code is not valid".to_string())?;
-    let computed = sha256_hex(canonical.as_bytes());
+    let computed = hash_code(code).ok_or_else(|| "the pairing code is not valid".to_string())?;
     if !crate::ipc::protocol::token_matches(&doc.hash, &computed) {
         return Err("the pairing code is not valid".into());
     }
@@ -330,7 +328,9 @@ fn verify_claimed(path: &Path, code: &str, now_ms: u64) -> Result<(), String> {
 
 /// Verify `code` and consume it. A wrong, expired or malformed code (or a malformed/missing file)
 /// fails without consuming; a valid code deletes the claimed pairing file under the lock, and a
-/// second use fails. The comparison is constant time on the SHA-256 hex strings.
+/// second use fails. The comparison is constant time on the SHA-256 hex strings. Test-only: the
+/// control server consumes a code through [`claim`]/[`Claim::commit`].
+#[cfg(test)]
 pub fn verify_and_consume(data_dir: &Path, code: &str, now_ms: u64) -> Result<(), String> {
     claim(data_dir, code, now_ms)?.commit()
 }
