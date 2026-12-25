@@ -2853,21 +2853,7 @@ impl Engine {
                     return;
                 }
             },
-            None => {
-                let def = self.config.default_agent.trim();
-                let candidate = if def.is_empty() {
-                    self.agent.default_agent()
-                } else {
-                    match self.match_agent(def) {
-                        Some(id) => id,
-                        None => self.agent.default_agent(),
-                    }
-                };
-                // the resolved default must itself be a known backend, else the first message
-                // would fail; Claude is the core's own backend
-                self.match_agent(&candidate)
-                    .unwrap_or_else(|| "claude".to_string())
-            }
+            None => self.default_backend(),
         };
         // the default model is stored with its backend and applies only when they match (G15)
         let model = (!self.config.default_model.trim().is_empty()
@@ -2912,6 +2898,23 @@ impl Engine {
             &writes,
         )
         .map_err(|_| "the chat note could not be created".to_string())
+    }
+
+    /// The backend `/new` and `/model` resolve when no default agent is named: the configured
+    /// `gateway.default-agent` only when it is a live backend, else the agent core's default,
+    /// else Claude (the core's own backend). A stale saved default never binds a model.
+    pub(crate) fn default_backend(&self) -> String {
+        let def = self.config.default_agent.trim();
+        let candidate = if def.is_empty() {
+            self.agent.default_agent()
+        } else {
+            match self.match_agent(def) {
+                Some(id) => id,
+                None => self.agent.default_agent(),
+            }
+        };
+        self.match_agent(&candidate)
+            .unwrap_or_else(|| "claude".to_string())
     }
 
     fn match_agent(&self, name: &str) -> Option<String> {
@@ -3158,11 +3161,7 @@ impl Engine {
     }
 
     fn handle_control_model(&mut self, room: &str, id: Option<String>) {
-        let backend = if self.config.default_agent.trim().is_empty() {
-            self.agent.default_agent()
-        } else {
-            self.config.default_agent.trim().to_string()
-        };
+        let backend = self.default_backend();
         match id {
             None => {
                 let models = self.agent.list_models(Some(&backend));

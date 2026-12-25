@@ -628,13 +628,20 @@ fn handle_control_with(
     let result: Result<Value, IpcError> = match command {
         "gateway.config.get" => core::control::config_get(&io).map_err(internal),
         "gateway.config.set" => match args {
-            ControlArgs::Config(set) => core::control::config_set_typed(&io, set.clone())
-                .map_err(invalid)
-                .inspect(|_| {
-                    if let Some(rt) = live.as_ref() {
-                        rt.apply_config(host);
-                    }
-                }),
+            ControlArgs::Config(set) => {
+                let live_default = live
+                    .as_ref()
+                    .and_then(|rt| rt.engine())
+                    .map(|engine| engine.lock().default_backend())
+                    .unwrap_or_else(|| "claude".to_string());
+                core::control::config_set_typed(&io, set.clone(), &live_default)
+                    .map_err(invalid)
+                    .inspect(|_| {
+                        if let Some(rt) = live.as_ref() {
+                            rt.apply_config(host);
+                        }
+                    })
+            }
             _ => Err(invalid("config arguments must be typed")),
         },
         "gateway.status" => {

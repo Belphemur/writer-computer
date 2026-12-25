@@ -199,6 +199,7 @@ pub struct ConfigView {
     pub default_project: String,
     pub default_agent: String,
     pub default_model: String,
+    pub default_model_backend: String,
     pub command_approvals: bool,
     pub approval_timeout: u64,
 }
@@ -221,6 +222,8 @@ pub struct ConfigSet {
     pub default_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_approvals: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

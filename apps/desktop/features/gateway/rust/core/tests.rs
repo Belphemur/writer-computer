@@ -3148,3 +3148,96 @@ fn an_ignored_event_is_counted() {
         .handle_transport_event(TransportEvent::Ignored, T + 1);
     assert_eq!(h.engine.counters.ignored, before + 1);
 }
+
+#[test]
+fn config_set_default_model_binds_its_backend_and_clears_both() {
+    use super::control::SettingsIo;
+    struct MemIo(parking_lot::Mutex<std::collections::HashMap<String, crate::config::ConfigValue>>);
+    impl super::control::SettingsIo for MemIo {
+        fn get(&self, key: &str) -> Option<crate::config::ConfigValue> {
+            self.0.lock().get(key).cloned()
+        }
+        fn set(&self, key: &str, value: crate::config::ConfigValue) -> Result<(), String> {
+            self.0.lock().insert(key.to_string(), value);
+            Ok(())
+        }
+    }
+    let io = MemIo(Default::default());
+    io.set(
+        "gateway.homeserver",
+        crate::config::ConfigValue::String("https://m.example".into()),
+    )
+    .unwrap();
+    io.set(
+        "gateway.bot-user",
+        crate::config::ConfigValue::String("@bot:m.example".into()),
+    )
+    .unwrap();
+    io.set(
+        "gateway.allowlist",
+        crate::config::ConfigValue::List(vec![ALICE.into()]),
+    )
+    .unwrap();
+    let mut h = pair_and_ready();
+    let v = super::control::config_set_typed(
+        &io,
+        crate::control::protocol::ConfigSet {
+            default_model: Some("m2".into()),
+            default_agent: Some("claude".into()),
+            ..Default::default()
+        },
+        "claude",
+    )
+    .unwrap();
+    assert_eq!(v["defaultModel"], "m2");
+    assert_eq!(v["defaultModelBackend"], "claude");
+    h.engine
+        .set_config(GatewayConfig::from_lookup(|k| io.get(k)), T + 1);
+    let (chat_id, _) = new_chat(&mut h, T + 2, "");
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    assert!(text.contains("writer-chat-model: m2"), "{text}");
+    // clearing the default model clears both keys
+    let _ = super::control::config_set_typed(
+        &io,
+        crate::control::protocol::ConfigSet {
+            default_model: Some(String::new()),
+            ..Default::default()
+        },
+        "claude",
+    )
+    .unwrap();
+    assert_eq!(
+        io.get("gateway.default-model"),
+        Some(crate::config::ConfigValue::String(String::new()))
+    );
+    assert_eq!(
+        io.get("gateway.default-model-backend"),
+        Some(crate::config::ConfigValue::String(String::new()))
+    );
+    h.engine
+        .set_config(GatewayConfig::from_lookup(|k| io.get(k)), T + 3);
+    let (chat_cleared, _) = new_chat(&mut h, T + 4, "");
+    let (_, cleared) = chat_store::load(&h.root, &chat_cleared).unwrap();
+    assert!(!cleared.contains("writer-chat-model"), "{cleared}");
+    // a prior model is never re-bound to a new default agent
+    let _ = super::control::config_set_typed(
+        &io,
+        crate::control::protocol::ConfigSet {
+            default_model: Some("m2".into()),
+            default_agent: Some("claude".into()),
+            ..Default::default()
+        },
+        "claude",
+    )
+    .unwrap();
+    h.engine
+        .set_config(GatewayConfig::from_lookup(|k| io.get(k)), T + 5);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/agent opencode"),
+        T + 6,
+    );
+    let _ = new_chat(&mut h, T + 7, "");
+    let opened = h.agent.opened().pop().unwrap();
+    assert_eq!(opened.backend.as_deref(), Some("opencode"));
+    assert_eq!(opened.model, None);
+}

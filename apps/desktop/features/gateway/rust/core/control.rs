@@ -41,6 +41,7 @@ impl ConfigView {
             default_project: config.default_project,
             default_agent: config.default_agent,
             default_model: config.default_model,
+            default_model_backend: config.default_model_backend,
             command_approvals: config.command_approvals,
             approval_timeout: config.approval_timeout_secs,
         }
@@ -59,25 +60,32 @@ pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
 pub fn config_set(io: &dyn SettingsIo, value: &Value) -> Result<Value, String> {
     let set: ConfigSet = serde_json::from_value(value.clone())
         .map_err(|e| format!("invalid gateway config: {e}"))?;
-    config_set_typed(io, set)
+    config_set_typed(io, set, "claude")
 }
 
-/// Apply a typed [`ConfigSet`]: validate everything before writing anything.
-pub fn config_set_typed(io: &dyn SettingsIo, set: ConfigSet) -> Result<Value, String> {
+/// Apply a typed [`ConfigSet`]: validate everything before writing anything. A non-blank
+/// `defaultModel` is stored with the backend it belongs to (G15): the explicit
+/// `defaultModelBackend`, else `defaultAgent` / the resolved live default `live_default_backend`
+/// when omitted; a blank `defaultModel` clears both keys.
+pub fn config_set_typed(
+    io: &dyn SettingsIo,
+    set: ConfigSet,
+    live_default_backend: &str,
+) -> Result<Value, String> {
     let mut writes: Vec<(String, ConfigValue)> = Vec::new();
-    if let Some(s) = set.homeserver {
+    if let Some(s) = &set.homeserver {
         writes.push((
             "gateway.homeserver".into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
-    if let Some(s) = set.bot_user {
+    if let Some(s) = &set.bot_user {
         writes.push((
             "gateway.bot-user".into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
-    if let Some(entries) = set.allowlist {
+    if let Some(entries) = &set.allowlist {
         let mut list = Vec::new();
         for item in entries {
             let s = item.trim();
@@ -87,22 +95,48 @@ pub fn config_set_typed(io: &dyn SettingsIo, set: ConfigSet) -> Result<Value, St
         }
         writes.push(("gateway.allowlist".into(), ConfigValue::List(list)));
     }
-    if let Some(s) = set.default_project {
+    if let Some(s) = &set.default_project {
         writes.push((
             "gateway.default-project".into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
-    if let Some(s) = set.default_agent {
+    let agent_choice = set
+        .default_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(s) = &set.default_agent {
         writes.push((
             "gateway.default-agent".into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
-    if let Some(s) = set.default_model {
+    if let Some(model) = &set.default_model {
+        let trimmed = model.trim();
+        let backend = if trimmed.is_empty() {
+            String::new()
+        } else {
+            set.default_model_backend
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| agent_choice.map(str::to_string))
+                .unwrap_or_else(|| live_default_backend.trim().to_string())
+        };
         writes.push((
             "gateway.default-model".into(),
-            ConfigValue::String(s.trim().to_string()),
+            ConfigValue::String(trimmed.to_string()),
+        ));
+        writes.push((
+            "gateway.default-model-backend".into(),
+            ConfigValue::String(backend),
+        ));
+    } else if let Some(backend) = &set.default_model_backend {
+        writes.push((
+            "gateway.default-model-backend".into(),
+            ConfigValue::String(backend.trim().to_string()),
         ));
     }
     if let Some(on) = set.command_approvals {
@@ -277,6 +311,7 @@ mod tests {
                 bot_user: Some("@bot:m.example".into()),
                 ..Default::default()
             },
+            "claude",
         )
         .unwrap_err();
         assert!(!err.is_empty());
@@ -292,6 +327,7 @@ mod tests {
                 bot_user: Some("@bot:m.example".into()),
                 ..Default::default()
             },
+            "claude",
         )
         .unwrap();
         assert_eq!(ok["enabled"], true);
@@ -345,6 +381,11 @@ mod tests {
         .unwrap();
         io.set("gateway.approval-timeout", ConfigValue::Number(90.0))
             .unwrap();
+        io.set(
+            "gateway.default-model-backend",
+            ConfigValue::String("claude".into()),
+        )
+        .unwrap();
         let parsed = GatewayConfig::from_lookup(|k| io.get(k));
         let view = ConfigView::read(&io);
         assert_eq!(view.homeserver, parsed.homeserver);
@@ -352,6 +393,69 @@ mod tests {
         assert_eq!(view.allowlist, vec!["@a:m.example", "@b:m.example"]);
         assert_eq!(view.approval_timeout, parsed.approval_timeout_secs);
         assert_eq!(view.command_approvals, parsed.command_approvals);
+        assert_eq!(view.default_model_backend, parsed.default_model_backend);
+        assert_eq!(view.default_model_backend, "claude");
+    }
+
+    #[test]
+    fn config_view_and_set_carry_every_gateway_config_field() {
+        // The wire shapes are twins of GatewayConfig: every field serializes under the same
+        // name (the timeout loses the `_secs` suffix on the wire), so adding a config field
+        // without the wire shape fails here.
+        let mut value = serde_json::to_value(GatewayConfig::default()).unwrap();
+        let timeout = value
+            .as_object_mut()
+            .unwrap()
+            .remove("approvalTimeoutSecs")
+            .expect("GatewayConfig carries approvalTimeoutSecs");
+        value["enabled"] = json!(false);
+        value["approvalTimeout"] = timeout;
+        let view: ConfigView = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(view.default_model_backend, "");
+        let set: ConfigSet = serde_json::from_value(value).unwrap();
+        assert_eq!(set.default_model_backend, Some(String::new()));
+    }
+
+    #[test]
+    fn config_set_stores_the_default_model_with_its_backend_and_clears_both() {
+        let io = MemSettings::default();
+        // explicit default agent binds the model to that backend
+        let v = config_set(
+            &io,
+            &json!({"defaultModel": "m2", "defaultAgent": "claude"}),
+        )
+        .unwrap();
+        assert_eq!(v["defaultModel"], "m2");
+        assert_eq!(v["defaultModelBackend"], "claude");
+        // omitted backend falls back to the resolved live default (passed by the caller)
+        let io2 = MemSettings::default();
+        let v = config_set_typed(
+            &io2,
+            ConfigSet {
+                default_model: Some("m3".into()),
+                ..Default::default()
+            },
+            "opencode",
+        )
+        .unwrap();
+        assert_eq!(v["defaultModel"], "m3");
+        assert_eq!(v["defaultModelBackend"], "opencode");
+        // an explicit defaultModelBackend wins over the default agent
+        let io3 = MemSettings::default();
+        let v = config_set(
+            &io3,
+            &json!({"defaultModel": "m4", "defaultModelBackend": "claude", "defaultAgent": "opencode"}),
+        )
+        .unwrap();
+        assert_eq!(v["defaultModelBackend"], "claude");
+        // clearing the model clears both keys
+        let v = config_set(&io, &json!({"defaultModel": ""})).unwrap();
+        assert_eq!(v["defaultModel"], "");
+        assert_eq!(v["defaultModelBackend"], "");
+        assert_eq!(
+            io.get("gateway.default-model-backend"),
+            Some(ConfigValue::String(String::new()))
+        );
     }
 
     #[test]
