@@ -262,14 +262,11 @@ $good_opencode"
   }
   check_hang_pid "$(tr -d '\r\n ' < "$hang_tmp/hang.pid")" ||
     fail "self-check: a reaped pid failed the hang-clear check"
-  sleep 30 &
-  live_pid=$!
-  if check_hang_pid "$live_pid"; then
-    kill "$live_pid" 2>/dev/null || true
+  # Our own shell process is a guaranteed live pid: no background child to race or keep the
+  # caller's output pipe open after the script exits.
+  if check_hang_pid "$$"; then
     fail "self-check: a live pid passed the hang-clear check"
   fi
-  kill "$live_pid" 2>/dev/null || true
-  wait "$live_pid" 2>/dev/null || true
   echo "OK: verify-container self-check"
   exit 0
 fi
