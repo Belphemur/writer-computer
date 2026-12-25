@@ -546,7 +546,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     let content = serde_json::to_string(&original.content).unwrap_or_default();
                     let content_hash = crate::hash::sha256_hex(content.as_bytes());
                     let fingerprint = replay_fingerprint(
-                        &original.event_id.to_string(),
+                        original.event_id.as_ref(),
                         room.room_id().as_str(),
                         &sender,
                         &content_hash,
