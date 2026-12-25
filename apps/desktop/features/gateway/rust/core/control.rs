@@ -54,7 +54,8 @@ pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
 
 /// Apply a partial `gateway.config.set` object (camelCase fields; unknown fields refused).
 /// `features.gateway.enabled` is written last so the feature starts after its config is in
-/// place. Kept for tests; the control path calls [`config_set_typed`] directly.
+/// place. Test helper only: the control path feeds a typed [`ConfigSet`] to [`config_set_typed`].
+#[cfg(test)]
 pub fn config_set(io: &dyn SettingsIo, value: &Value) -> Result<Value, String> {
     let set: ConfigSet = serde_json::from_value(value.clone())
         .map_err(|e| format!("invalid gateway config: {e}"))?;
