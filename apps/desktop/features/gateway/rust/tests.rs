@@ -392,7 +392,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_RESUME_MISSING=result\nexec node '{}' \"$@\"\n",
+            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexport FAKE_CLAUDE_RESUME_MISSING=result\nexec node '{}' \"$@\"\n",
             log.display(),
             fake_home.display(),
             fake.display()

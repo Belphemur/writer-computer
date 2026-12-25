@@ -821,9 +821,22 @@ impl Harness {
     }
 
     pub fn bound_message(room: &str, sender: &str, body: &str) -> TransportEvent {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = format!("$m{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        Self::bound_message_with_id(room, sender, body, &id)
+    }
+
+    /// One bound message with a chosen event id (replay tests reuse the id across deliveries).
+    pub fn bound_message_with_id(
+        room: &str,
+        sender: &str,
+        body: &str,
+        event_id: &str,
+    ) -> TransportEvent {
         TransportEvent::Message(MessageEvent {
             room_id: room.into(),
-            event_id: "$in".into(),
+            event_id: event_id.into(),
             sender: sender.into(),
             sender_device: Some("USERDEV".into()),
             device_verified: true,
@@ -838,9 +851,22 @@ impl Harness {
             event_id: "$react".into(),
             target_event_id: target.into(),
             sender: "@alice:m.example".into(),
-            sender_device: Some("USERDEV".into()),
-            device_verified: true,
-            encrypted: true,
+            sender_device: None,
+            device_verified: false,
+            encrypted: false,
+            key: key.into(),
+        })
+    }
+
+    pub fn reaction_from(room: &str, target: &str, key: &str, sender: &str) -> TransportEvent {
+        TransportEvent::Reaction(ReactionEvent {
+            room_id: room.into(),
+            event_id: "$react".into(),
+            target_event_id: target.into(),
+            sender: sender.into(),
+            sender_device: None,
+            device_verified: false,
+            encrypted: false,
             key: key.into(),
         })
     }

@@ -15,6 +15,115 @@ pub const CHANGES_LIST_MAX: usize = 10;
 pub const CHANGES_EXCERPT_LIMIT: u32 = 60;
 /// The fenced diff excerpt is bounded to this many lines.
 pub const CHANGES_EXCERPT_LINES_MAX: usize = 24;
+/// The Matrix event budget (65,536 bytes) with headroom: an encrypted event is the JSON
+/// envelope (with base64 ciphertext) plus metadata. Parts and cards are bounded by an estimate
+/// of the serialized encrypted event, never by raw message bytes alone (issue #121 G18).
+pub const MATRIX_EVENT_BUDGET: usize = 65_000;
+/// A fence this long in the middle of prose is treated as plain text by the splitter, so a
+/// hostile run of backticks cannot turn every line into a fence marker (issue #121 G14).
+const FENCE_MARKER_MAX: usize = 64;
+/// Hard cap on the number of parts one message may become (issue #121 G14).
+pub const MAX_PARTS: usize = 64;
+
+/// Escape every Markdown-active ASCII punctuation so agent-controlled labels, descriptions and
+/// question text can never open raw HTML, a link, a fence or a heading on a card (issue #121 G2).
+pub fn escape_md(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '`'
+                | '*'
+                | '_'
+                | '~'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '&'
+                | '!'
+                | '|'
+                | '{'
+                | '}'
+                | '#'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The longest run of backticks in `text`.
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
+}
+
+/// Fence `text` with a run of backticks longer than any run inside it, so raw HTML or Markdown
+/// in it is rendered as literal code (the one helper behind cards, G2, and diff excerpts, G17).
+pub fn safe_fence(info: &str, text: &str) -> String {
+    let fence = "`".repeat((longest_backtick_run(text) + 1).max(3));
+    let mut out = format!("{fence}{info}\n{text}");
+    if !text.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&fence);
+    out.push('\n');
+    out
+}
+
+/// A conservative upper bound of the encrypted Matrix event bytes for one Markdown message:
+/// plain body JSON + the formatted (HTML) body (escaped characters and Markdown structure) +
+/// envelope, base64-expanded. Used to bound message parts and cards under the 64 KiB limit.
+pub fn estimated_event_bytes(text: &str) -> usize {
+    let mut escaped: usize = 0;
+    let mut punctuation: usize = 0;
+    let mut lines: usize = 1;
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines += 1;
+            escaped += 2; // "\n" in JSON
+            continue;
+        }
+        if ch.is_ascii_control() {
+            escaped += 6;
+            continue;
+        }
+        match ch {
+            '&' => escaped += 5,
+            '<' | '>' => escaped += 4,
+            '"' | '\\' => escaped += 2,
+            _ => escaped += ch.len_utf8(),
+        }
+        punctuation += match ch {
+            '*' | '_' | '~' | '[' | ']' | '(' | ')' | '!' | '|' | '#' | '-' | '+' => 6,
+            '`' => 3,
+            _ => 0,
+        };
+    }
+    let structure = lines.saturating_mul(32).saturating_add(punctuation);
+    let plain_json = 256 + escaped;
+    let formatted_json = 256 + escaped.saturating_add(structure);
+    let event = 512 + plain_json + formatted_json;
+    event.div_ceil(3) * 4
+}
+
+/// Whether one rendered message fits the Matrix event budget.
+fn fits_event_budget(text: &str) -> bool {
+    estimated_event_bytes(text) <= MATRIX_EVENT_BUDGET
+}
 
 pub const TOO_LONG_SHELL: &str = "Too long to approve from chat — run it on the desktop";
 pub const TRUNCATED_CARD: &str = "truncated — deny or use the desktop";
@@ -56,14 +165,14 @@ pub fn changes_text(changes: &ChangesBlock, excerpt: Option<&[String]>) -> Optio
     }
     if total <= CHANGES_EXCERPT_LIMIT {
         if let Some(lines) = excerpt.filter(|l| !l.is_empty()) {
-            out.push_str("```diff\n");
+            let mut body = String::new();
             for line in lines.iter().take(CHANGES_EXCERPT_LINES_MAX) {
-                out.push_str(line);
+                body.push_str(line);
                 if !line.ends_with('\n') {
-                    out.push('\n');
+                    body.push('\n');
                 }
             }
-            out.push_str("```\n");
+            out.push_str(&safe_fence("diff", &body));
         }
     } else {
         out.push_str(REVIEW_DESKTOP);
@@ -104,9 +213,11 @@ fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     format!("{}{ellipsis}", &s[..end])
 }
 
-/// The approval card for a permission request. Shell tools are never truncated (over the cap is
-/// auto-denied); other tools over the cap show a bounded head marked truncated and take no
-/// approve reaction. Every card fits one Matrix message (`MAX_MESSAGE_BYTES` bytes).
+/// The approval card for a permission request. Tool and description are escaped Markdown and
+/// the description is labelled as the agent's words; arguments sit in a fence longer than any
+/// backtick run inside them. Shell tools are never truncated (over the cap is auto-denied);
+/// other tools over the cap show a bounded head marked truncated and take no approve reaction.
+/// Every card fits one Matrix event (`MATRIX_EVENT_BUDGET`).
 pub fn approval_card(
     tool: &str,
     description: Option<&str>,
@@ -122,51 +233,59 @@ pub fn approval_card(
         serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
     };
     let over = args_text.chars().count() > APPROVAL_CARD_MAX_CHARS;
-    let header = format!("Permission: {tool}\n");
+    let safe_tool = escape_md(tool);
+    let header = format!("Permission: {safe_tool}\n");
     let desc = description.map(str::trim).filter(|d| !d.trim().is_empty());
-    let desc_block = desc.map(|d| format!("{d}\n")).unwrap_or_default();
-    let normal_footer =
-        format!("\n\nReact {APPROVAL_ALLOW} to allow once, {APPROVAL_DENY} to deny.");
-    let normal_len = header.len() + desc_block.len() + args_text.len() + normal_footer.len();
+    let desc_block = desc
+        .map(|d| format!("Agent's words:\n{}\n\n", escape_md(d)))
+        .unwrap_or_default();
+    let fenced_args = safe_fence("", &args_text);
+    let normal_footer = format!("\nReact {APPROVAL_ALLOW} to allow once, {APPROVAL_DENY} to deny.");
+    let normal_body = format!("{header}{desc_block}{fenced_args}{normal_footer}");
+    let normal_len = normal_body.len();
     if shell {
-        // shell commands are never truncated: over the character or byte cap is auto-denied
-        if over || normal_len > MAX_MESSAGE_BYTES {
+        // shell commands are never truncated: over the character, byte or event cap is auto-denied
+        if over || normal_len > MAX_MESSAGE_BYTES || !fits_event_budget(&normal_body) {
             return ApprovalOutcome::TooLongShell;
         }
-        let mut body = header;
-        body.push_str(&desc_block);
-        body.push_str(&args_text);
-        body.push_str(&normal_footer);
         return ApprovalOutcome::Card(ApprovalCard {
-            body,
+            body: normal_body,
             approvable: true,
             truncated: false,
         });
     }
-    if !over && normal_len <= MAX_MESSAGE_BYTES {
-        let mut body = header;
-        body.push_str(&desc_block);
-        body.push_str(&args_text);
-        body.push_str(&normal_footer);
+    if !over && normal_len <= MAX_MESSAGE_BYTES && fits_event_budget(&normal_body) {
         return ApprovalOutcome::Card(ApprovalCard {
-            body,
+            body: normal_body,
             approvable: true,
             truncated: false,
         });
     }
     let truncated_footer = format!("\n\n{TRUNCATED_CARD}\nReact {APPROVAL_DENY} to deny.");
-    let safe_header = format!("Permission: {}\n", truncate_bytes(tool, 200));
-    let available = MAX_MESSAGE_BYTES.saturating_sub(safe_header.len() + truncated_footer.len());
-    let desc_budget = available.min(2048);
-    let desc_block = desc
-        .map(|d| format!("{}\n", truncate_bytes(d, desc_budget)))
-        .unwrap_or_default();
-    let args_budget = available.saturating_sub(desc_block.len());
-    let args_head = truncate_bytes(&args_text, args_budget);
-    let mut body = safe_header;
-    body.push_str(&desc_block);
-    body.push_str(&args_head);
-    body.push_str(&truncated_footer);
+    let safe_header = format!("Permission: {}\n", escape_md(&truncate_bytes(tool, 200)));
+    let mut budget = MAX_MESSAGE_BYTES.saturating_sub(safe_header.len() + truncated_footer.len());
+    let mut body = String::new();
+    loop {
+        let desc_budget = budget.min(2048);
+        let desc_block = desc
+            .map(|d| {
+                format!(
+                    "Agent's words:\n{}\n\n",
+                    escape_md(&truncate_bytes(d, desc_budget))
+                )
+            })
+            .unwrap_or_default();
+        let args_budget = budget.saturating_sub(desc_block.len());
+        let args_head = truncate_bytes(&args_text, args_budget);
+        body = format!(
+            "{safe_header}{desc_block}{}{truncated_footer}",
+            safe_fence("", &args_head)
+        );
+        if (body.len() <= MAX_MESSAGE_BYTES && fits_event_budget(&body)) || budget <= 512 {
+            break;
+        }
+        budget = (budget * 3 / 4).max(512);
+    }
     debug_assert!(body.len() <= MAX_MESSAGE_BYTES);
     ApprovalOutcome::Card(ApprovalCard {
         body,
@@ -175,17 +294,28 @@ pub fn approval_card(
     })
 }
 
+/// The closing edit of an approval/question card: a short body (first line + status), never the
+/// whole card repeated, so closing edits always fit one event (issue #121 G18).
+pub fn card_edit_body(original: &str, status: &str) -> String {
+    let head = original.lines().next().unwrap_or("Card");
+    format!("{}\n\n{}", truncate_bytes(head, 512), escape_md(status))
+}
+
 /// The numbered questions card: single question options are `1. label`, multiple questions use
 /// `<q><letter>` tokens (`1a`, `2b`).
 pub fn question_card(questions: &[Question]) -> String {
     let mut out = String::new();
     if questions.len() == 1 {
         let q = &questions[0];
-        out.push_str(&format!("Question: {}\n{}\n", q.header, q.question));
+        out.push_str(&format!(
+            "Question: {}\n{}\n",
+            escape_md(&q.header),
+            escape_md(&q.question)
+        ));
         for (i, opt) in q.options.iter().enumerate() {
-            out.push_str(&format!("{}. {}", i + 1, opt.label));
+            out.push_str(&format!("{}. {}", i + 1, escape_md(&opt.label)));
             if !opt.description.trim().is_empty() {
-                out.push_str(&format!(" — {}", opt.description.trim()));
+                out.push_str(&format!(" — {}", escape_md(opt.description.trim())));
             }
             out.push('\n');
         }
@@ -196,23 +326,39 @@ pub fn question_card(questions: &[Question]) -> String {
         ));
     } else {
         for (qi, q) in questions.iter().enumerate() {
-            out.push_str(&format!("{}. {}: {}\n", qi + 1, q.header, q.question));
+            out.push_str(&format!(
+                "{}. {}: {}\n",
+                qi + 1,
+                escape_md(&q.header),
+                escape_md(&q.question)
+            ));
             for (oi, opt) in q.options.iter().enumerate() {
                 let letter = (b'a' + oi as u8) as char;
-                out.push_str(&format!("   {}{}. {}", qi + 1, letter, opt.label));
+                out.push_str(&format!(
+                    "   {}{}. {}",
+                    qi + 1,
+                    letter,
+                    escape_md(&opt.label)
+                ));
                 if !opt.description.trim().is_empty() {
-                    out.push_str(&format!(" — {}", opt.description.trim()));
+                    out.push_str(&format!(" — {}", escape_md(opt.description.trim())));
                 }
                 out.push('\n');
             }
         }
         out.push_str("Reply with <question><letter> tokens (1a 2b). No free text.");
     }
-    if out.len() > MAX_MESSAGE_BYTES {
+    if out.len() > MAX_MESSAGE_BYTES || !fits_event_budget(&out) {
         let marker = TRUNCATED_QUESTION;
-        let budget = MAX_MESSAGE_BYTES.saturating_sub(marker.len());
-        let head = truncate_bytes(&out, budget);
-        return format!("{head}{marker}");
+        let mut budget = MAX_MESSAGE_BYTES.saturating_sub(marker.len());
+        loop {
+            let head = truncate_bytes(&out, budget);
+            let card = format!("{head}{marker}");
+            if fits_event_budget(&card) || budget <= 512 {
+                return card;
+            }
+            budget = (budget * 3 / 4).max(512);
+        }
     }
     out
 }
@@ -231,7 +377,7 @@ fn fence_marker(line: &str) -> Option<String> {
     let t = line.trim_start();
     for ch in ['`', '~'] {
         let n = t.chars().take_while(|c| *c == ch).count();
-        if n >= 3 {
+        if (3..=FENCE_MARKER_MAX).contains(&n) {
             return Some(std::iter::repeat_n(ch, n).collect());
         }
     }
@@ -364,11 +510,39 @@ pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes && fits_event_budget(text) {
         return vec![text.to_string()];
     }
     // reserve room for a `(100/100)\n` marker on every part
-    let budget = max_bytes.saturating_sub(16).max(32);
+    let mut budget = max_bytes.saturating_sub(16).max(32);
+    loop {
+        let bodies = split_bodies(text, budget);
+        let n = bodies.len();
+        let marked: Vec<String> = if n <= 1 {
+            bodies
+        } else {
+            bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body)| format!("({}/{})\n{body}", i + 1, n))
+                .collect()
+        };
+        if marked.iter().all(|p| fits_event_budget(p)) || budget <= 128 {
+            // a hostile message cannot become unboundedly many parts (issue #121 G14)
+            if marked.len() <= MAX_PARTS {
+                return marked;
+            }
+            // merge the overflow tail into the last allowed part
+            let mut kept: Vec<String> = marked[..MAX_PARTS - 1].to_vec();
+            kept.push(marked[MAX_PARTS - 1..].join("\n"));
+            return kept;
+        }
+        budget = (budget * 3 / 4).max(64);
+    }
+}
+
+/// Split `text` into raw bodies (before part markers) at `budget` bytes.
+fn split_bodies(text: &str, budget: usize) -> Vec<String> {
     let mut bodies: Vec<String> = Vec::new();
     let mut current = String::new();
     for block in split_blocks(text) {
@@ -391,15 +565,8 @@ pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
     if !current.is_empty() {
         bodies.push(current);
     }
-    let n = bodies.len();
-    if n <= 1 {
-        return bodies;
-    }
+    let _ = budget;
     bodies
-        .into_iter()
-        .enumerate()
-        .map(|(i, body)| format!("({}/{})\n{body}", i + 1, n))
-        .collect()
 }
 
 #[cfg(test)]
@@ -695,5 +862,50 @@ mod tests {
         let card = question_card(&[q]);
         assert!(card.len() <= MAX_MESSAGE_BYTES, "{}", card.len());
         assert!(card.ends_with(TRUNCATED_QUESTION));
+    }
+
+    #[test]
+    fn a_hostile_backtick_run_does_not_explode_the_splitter() {
+        for (name, text) in [
+            (
+                "8184 ticks + 20000",
+                format!("{}\n{}\n", "`".repeat(8184), "x".repeat(20_000)),
+            ),
+            ("17000 ticks", format!("{}\n", "`".repeat(17_000))),
+            (
+                "17000 ticks + 100",
+                format!("{}\n{}\n", "`".repeat(17_000), "x".repeat(100)),
+            ),
+            (
+                "4000 ticks + 20000",
+                format!("{}\n{}\n", "`".repeat(4000), "x".repeat(20_000)),
+            ),
+        ] {
+            let parts = split_message(&text, MAX_MESSAGE_BYTES);
+            assert!(parts.len() <= MAX_PARTS, "{name}: {} parts", parts.len());
+            for part in &parts {
+                assert!(
+                    fits_event_budget(part) || part.len() <= 256,
+                    "{name}: a part exceeds the event budget ({} bytes)",
+                    part.len()
+                );
+            }
+        }
+        let parts = split_message(
+            &format!("{}\n{}\n", "`".repeat(8184), "x".repeat(20_000)),
+            MAX_MESSAGE_BYTES,
+        );
+        assert!(parts.len() < 10, "{} parts", parts.len());
+    }
+
+    #[test]
+    fn a_card_edit_is_short_and_fences_are_longer_than_any_run_inside() {
+        let body = safe_fence("", "a ``` b");
+        assert!(body.starts_with("````\n"));
+        assert!(body.trim_end().ends_with("````"));
+        let edit = card_edit_body("Permission: Bash\n\n```\nls\n```", "Allowed");
+        assert!(edit.ends_with("Allowed"));
+        assert!(edit.len() < 600);
+        assert!(!edit.contains("ls"));
     }
 }

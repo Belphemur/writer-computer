@@ -113,6 +113,63 @@ fn clear_flow_if(v: &mut VerificationState, flow: &str) {
     }
 }
 
+/// Bounded on-disk replay guard (issue #121 G3, decision 5): a fingerprint of every decrypted
+/// message the bot accepted. matrix-sdk 0.21 discards the Megolm message index and the raw
+/// ciphertext by the time a decrypted event reaches a handler, so the fingerprint is the one
+/// unforgeable identity available: room + Megolm session + sender device + plaintext content
+/// hash (never the outer event id or timestamp, which a homeserver can rewrite around a
+/// replayed ciphertext). A homeserver replaying a ciphertext therefore collides with the first
+/// delivery and is dropped. Bounded FIFO, saved 0600 under `<data-dir>/gateway/matrix/`.
+pub(crate) const REPLAY_SET_MAX: usize = 1024;
+
+#[derive(Default)]
+pub(crate) struct ReplaySet {
+    entries: HashSet<String>,
+    order: VecDeque<String>,
+    dirty: bool,
+}
+
+impl ReplaySet {
+    pub(crate) fn from_saved(saved: Vec<String>) -> Self {
+        let mut set = Self::default();
+        for key in saved {
+            if set.entries.insert(key.clone()) {
+                set.order.push_back(key);
+            }
+        }
+        while set.order.len() > REPLAY_SET_MAX {
+            if let Some(old) = set.order.pop_front() {
+                set.entries.remove(&old);
+            }
+        }
+        set
+    }
+
+    /// Record `key`; `true` when it was fresh (not seen before), `false` for a replay.
+    pub(crate) fn record(&mut self, key: String) -> bool {
+        if self.entries.contains(&key) {
+            return false;
+        }
+        self.entries.insert(key.clone());
+        self.order.push_back(key);
+        while self.order.len() > REPLAY_SET_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub(crate) fn saved(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
+
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+}
+
 struct Inner {
     store_dir: PathBuf,
     session_file: PathBuf,
@@ -126,6 +183,7 @@ struct Inner {
     pairing_room: Mutex<Option<String>>,
     allowlist: Mutex<HashSet<String>>,
     verification: Mutex<VerificationState>,
+    replay: Mutex<ReplaySet>,
 }
 
 pub struct MatrixTransport {
@@ -357,6 +415,25 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     }
                     let (sender, sender_device, device_verified) =
                         attribution(&client, &original.sender, info.as_ref()).await;
+                    // G3 replay guard: the fingerprint covers the authenticated plaintext and its
+                    // Megolm session, never the outer event id or timestamp a homeserver rewrites
+                    let content = serde_json::to_string(&original.content).unwrap_or_default();
+                    let session = info
+                        .as_ref()
+                        .and_then(|i| i.session_id())
+                        .unwrap_or_default();
+                    let fingerprint = format!(
+                        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                        room.room_id(),
+                        session,
+                        sender,
+                        sender_device.as_deref().unwrap_or_default(),
+                        crate::hash::sha256_hex(content.as_bytes()),
+                    );
+                    if !inner.replay.lock().record(fingerprint) {
+                        log::info!(target: "gateway", "gateway: replayed event dropped");
+                        return;
+                    }
                     inner
                         .events
                         .lock()
@@ -373,25 +450,29 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
             },
         );
     }
-    // reactions
+    // reactions: Matrix reactions are never encrypted (matrix-sdk 0.21 does not encrypt
+    // `m.reaction`). The owner ruling (issue #121 G1) keeps them as the approval gesture, so a
+    // plaintext reaction is accepted only inside an encrypted room and attributed by its sender
+    // user id against the allowlist (no device proof exists or is required; the residual risk is
+    // a homeserver forging/replaying a reaction from the allowlisted user id, recorded in the
+    // spec and ADR). Every other event kind still needs EncryptionInfo + a verified device.
     {
-        let inner = Arc::clone(inner);
-        let client_c = client.clone();
+        let inner = Arc::clone(&inner);
         client.add_event_handler(
-            move |ev: SyncMessageLikeEvent<ReactionEventContent>,
-                  info: Option<EncryptionInfo>,
-                  room: Room| {
+            move |ev: SyncMessageLikeEvent<ReactionEventContent>, room: Room| {
                 let inner = Arc::clone(&inner);
-                let client = client_c.clone();
                 async move {
                     let SyncMessageLikeEvent::Original(original) = ev else {
                         return;
                     };
-                    if info.is_none() || !room_is_encrypted(&room).await {
+                    if !room_is_encrypted(&room).await {
                         return;
                     }
-                    let (sender, sender_device, device_verified) =
-                        attribution(&client, &original.sender, info.as_ref()).await;
+                    let sender = original.sender.to_string();
+                    // allowlisted senders only: never let an unlisted account poke a card
+                    if !user_allowed(&inner.allowlist.lock(), &sender) {
+                        return;
+                    }
                     inner
                         .events
                         .lock()
@@ -400,9 +481,9 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                             event_id: original.event_id.to_string(),
                             target_event_id: original.content.relates_to.event_id.to_string(),
                             sender,
-                            sender_device,
-                            device_verified,
-                            encrypted: true,
+                            sender_device: None,
+                            device_verified: false,
+                            encrypted: false,
                             key: original.content.relates_to.key,
                         }));
                 }
@@ -672,7 +753,27 @@ async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
     drive_verification(inner, &client).await;
     // let async event handlers run before the caller drains the queue
     tokio::time::sleep(Duration::from_millis(10)).await;
+    flush_replay(inner);
     Ok(())
+}
+
+/// Persist the bounded replay set (0600, symlinks refused) when a message was newly recorded.
+fn flush_replay(inner: &Inner) {
+    let dirty = {
+        let mut r = inner.replay.lock();
+        r.take_dirty()
+    };
+    if !dirty {
+        return;
+    }
+    let saved = inner.replay.lock().saved();
+    let bytes = match serde_json::to_vec(&saved) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    if let Err(e) = write_private(&inner.store_dir.join("replay.json"), &bytes) {
+        log::warn!(target: "gateway", "gateway: replay store not saved ({e})");
+    }
 }
 
 fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
@@ -715,6 +816,16 @@ impl MatrixTransport {
             .thread_name("gateway-matrix")
             .build()
             .map_err(|_| "the matrix runtime could not be started".to_string())?;
+        let replay_path = store_dir.join("replay.json");
+        let replay = if replay_path.exists() {
+            let raw = std::fs::read(&replay_path)
+                .map_err(|_| "the replay store is unreadable".to_string())?;
+            let saved: Vec<String> = serde_json::from_slice(&raw)
+                .map_err(|_| "the replay store is corrupt".to_string())?;
+            ReplaySet::from_saved(saved)
+        } else {
+            ReplaySet::default()
+        };
         let inner = Arc::new(Inner {
             session_file: store_dir.join("session.json"),
             homeserver_file: store_dir.join("homeserver"),
@@ -728,6 +839,7 @@ impl MatrixTransport {
             pairing_room: Mutex::new(None),
             allowlist: Mutex::new(HashSet::new()),
             verification: Mutex::new(VerificationState::default()),
+            replay: Mutex::new(replay),
         });
         // a symlinked store file makes the adapter unusable rather than following it
         if let Err(e) = refuse_matrix_store(&inner) {
@@ -1779,5 +1891,24 @@ mod tests {
             Some("flow-a"),
             "a mismatched flow never clears the pending one"
         );
+    }
+
+    #[test]
+    fn the_replay_set_is_bounded_and_drops_a_repeated_fingerprint() {
+        let mut set = ReplaySet::default();
+        assert!(set.record("a".into()));
+        assert!(!set.record("a".into()));
+        for i in 0..REPLAY_SET_MAX + 10 {
+            assert!(set.record(format!("k{i}")));
+        }
+        assert_eq!(set.saved().len(), REPLAY_SET_MAX);
+        assert!(
+            !set.record("k30".into()),
+            "an entry inside the window stays"
+        );
+        // reloading the saved list keeps the same answers
+        let mut reloaded = ReplaySet::from_saved(set.saved());
+        let last = format!("k{}", REPLAY_SET_MAX + 9);
+        assert!(!reloaded.record(last));
     }
 }

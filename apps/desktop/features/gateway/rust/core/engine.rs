@@ -538,6 +538,10 @@ pub struct Engine {
     /// Users a `MembershipEvent` showed as having left a bound room (local fail-closed memory; the
     /// transport query is the second check).
     membership_left: HashSet<(String, String)>,
+    /// Bounded replay guard on message event ids (a replayed event id never runs twice; the
+    /// adapter additionally keeps the on-disk ciphertext-hash replay set, issue #121 G3).
+    seen_events: HashSet<(String, String)>,
+    seen_event_order: VecDeque<(String, String)>,
     turn_text: HashMap<String, Vec<String>>,
     turn_error: HashMap<String, String>,
     pending_turns: HashMap<String, PendingTurn>,
@@ -598,6 +602,8 @@ impl Engine {
             pending_secrets: HashMap::new(),
             pending_notices: HashMap::new(),
             membership_left: HashSet::new(),
+            seen_events: HashSet::new(),
+            seen_event_order: VecDeque::new(),
             turn_text: HashMap::new(),
             turn_error: HashMap::new(),
             pending_turns: HashMap::new(),
@@ -883,7 +889,7 @@ impl Engine {
     }
 
     fn queue_edit_card(&mut self, room: &str, event_id: &str, original: &str, status: &str) {
-        let body = format!("{original}\n\n{status}");
+        let body = render::card_edit_body(original, status);
         self.outbox.push_back(EngineAction::EditCard {
             room: room.to_string(),
             event_id: event_id.to_string(),
@@ -1851,6 +1857,19 @@ impl Engine {
     }
 
     fn handle_message(&mut self, m: MessageEvent, now: u64) {
+        if !m.event_id.is_empty() {
+            let key = (m.room_id.clone(), m.event_id.clone());
+            if !self.seen_events.insert(key.clone()) {
+                self.counters.ignored += 1;
+                return;
+            }
+            self.seen_event_order.push_back(key);
+            if self.seen_event_order.len() > 4096 {
+                if let Some(old) = self.seen_event_order.pop_front() {
+                    self.seen_events.remove(&old);
+                }
+            }
+        }
         if !m.encrypted {
             self.counters.refused_unencrypted += 1;
             self.counters.ignored += 1;
@@ -2058,16 +2077,17 @@ impl Engine {
     }
 
     fn handle_reaction(&mut self, r: ReactionEvent, now: u64) {
-        if !r.encrypted {
-            self.counters.refused_unencrypted += 1;
-            self.counters.ignored += 1;
-            return;
-        }
+        // Reactions are Matrix plaintext (never encrypted) and carry no device proof. The owner
+        // ruling (issue #121 G1) keeps them as the approval gesture: inside a bound chat room a
+        // reaction from an allowlisted user id is honoured, for a pending card targeted at that
+        // event id in that room, and only ✅/❌; nothing in the body is parsed as data.
         let Some(chat_id) = self.state.chat_of_room(&r.room_id).map(str::to_string) else {
             self.counters.ignored += 1;
             return;
         };
-        if !self.authorized(&r.sender, r.sender_device.as_deref(), r.device_verified) {
+        if !self.config.allowed(&r.sender) {
+            self.counters.unverified += 1;
+            self.counters.ignored += 1;
             return;
         }
         let Some(decision) = policy::approval_reaction(&r.key) else {
@@ -2083,6 +2103,10 @@ impl Engine {
             self.card_approvals.remove(&key);
             return;
         };
+        if pending.chat_id != chat_id || pending.room_id != r.room_id {
+            self.counters.ignored += 1;
+            return;
+        }
         if decision == PermissionDecision::Allow && !pending.approvable {
             // truncated cards take no approve reaction
             self.counters.ignored += 1;
