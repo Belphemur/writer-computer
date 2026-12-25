@@ -62,6 +62,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "atomic temp-file swap of the host-local gateway state/pairing file under <data-dir>/gateway (never a vault note)",
     ),
+    (
+        "features/gateway/rust/matrix/matrix_transport.rs",
+        4,
+        "the host-local Matrix store swap under <data-dir>/gateway/matrix on login success/rollback (never a vault note)",
+    ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
         "plugin_home_files.rs",

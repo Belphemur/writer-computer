@@ -137,7 +137,7 @@ pub(crate) enum CreateHook {
     Open {
         control_room: String,
         chat_id: String,
-        meta: ChatMeta,
+        meta: Box<ChatMeta>,
     },
 }
 
@@ -173,7 +173,7 @@ pub(crate) enum EngineAction {
     CreateRoom {
         name: String,
         invite: String,
-        hook: CreateHook,
+        hook: Box<CreateHook>,
     },
     JoinRoom {
         room: String,
@@ -906,7 +906,7 @@ impl Engine {
             (EngineAction::CreateRoom { hook, .. }, ActionResult::Room(result)) => match result {
                 Ok(room) => {
                     self.counters.rooms_created += 1;
-                    match hook {
+                    match *hook {
                         CreateHook::New {
                             control_room,
                             project_name,
@@ -961,7 +961,7 @@ impl Engine {
                         e.kind.class()
                     );
                     self.last_error = Some(e.kind.class().to_string());
-                    let control_room = match hook {
+                    let control_room = match *hook {
                         CreateHook::New { control_room, .. }
                         | CreateHook::Open { control_room, .. } => control_room,
                     };
@@ -1043,11 +1043,10 @@ impl Engine {
                 }
                 let _ = room;
             }
-            (EngineAction::Permission { .. }, ActionResult::Agent(result)) => {
-                if let Err(e) = result {
-                    log::warn!(target: "gateway", "gateway: permission answer failed ({e})");
-                }
+            (EngineAction::Permission { .. }, ActionResult::Agent(Err(e))) => {
+                log::warn!(target: "gateway", "gateway: permission answer failed ({e})");
             }
+            (EngineAction::Permission { .. }, ActionResult::Agent(Ok(()))) => {}
             (EngineAction::AnswerQuestion { .. }, ActionResult::Agent(_)) => {}
             (
                 EngineAction::FinishSecretRow {
@@ -2128,13 +2127,13 @@ impl Engine {
         self.outbox.push_back(EngineAction::CreateRoom {
             name: "Writer chat".into(),
             invite: sender.to_string(),
-            hook: CreateHook::New {
+            hook: Box::new(CreateHook::New {
                 control_room: control_room.to_string(),
                 project_name,
                 project_path,
                 backend,
                 model,
-            },
+            }),
         });
         let _ = now;
     }
@@ -2292,11 +2291,11 @@ impl Engine {
             self.outbox.push_back(EngineAction::CreateRoom {
                 name: "Writer chat".into(),
                 invite: sender.to_string(),
-                hook: CreateHook::Open {
+                hook: Box::new(CreateHook::Open {
                     control_room: control_room.to_string(),
                     chat_id,
-                    meta,
-                },
+                    meta: Box::new(meta),
+                }),
             });
             return;
         };

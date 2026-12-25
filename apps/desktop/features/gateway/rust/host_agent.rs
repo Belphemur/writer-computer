@@ -30,6 +30,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Builds the vault's chat-note writer on the first chat use.
+pub type NoteWriterFactory = Arc<dyn Fn() -> Arc<ChatNoteWriter> + Send + Sync>;
+
 /// The host vault's [`SourceIndex`]: a project chat resolves its source manifest through the
 /// open vault index (`Host::index_registry`, keyed by the window label), never the folder walk
 /// when the index is ready. `serves` is false while the index is absent or another vault's.
@@ -84,7 +87,7 @@ pub struct HostAgent {
     /// first chat operation (or installed directly by tests). `None` until then.
     writer: Mutex<Option<Arc<ChatNoteWriter>>>,
     /// Builds the writer on first use, so an idle/unconfigured gateway starts no writer thread.
-    writer_factory: Mutex<Option<Arc<dyn Fn() -> Arc<ChatNoteWriter> + Send + Sync>>>,
+    writer_factory: Mutex<Option<NoteWriterFactory>>,
 }
 
 /// The own-write marks for the host's window label: the watcher records the gateway's note
@@ -142,10 +145,7 @@ impl HostAgent {
 
     /// Install the factory that builds the vault's chat-note writer on first chat use: an idle
     /// gateway starts no writer thread. Replaces any previous writer after flushing it.
-    pub fn set_note_writer_factory(
-        &self,
-        factory: Arc<dyn Fn() -> Arc<ChatNoteWriter> + Send + Sync>,
-    ) {
+    pub fn set_note_writer_factory(&self, factory: NoteWriterFactory) {
         if let Some(old) = self.writer.lock().take() {
             old.shutdown();
         }

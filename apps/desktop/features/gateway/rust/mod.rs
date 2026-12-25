@@ -194,7 +194,7 @@ impl GatewayRuntime {
             let root = root.to_path_buf();
             let host_for_writes = host.clone_host();
             let device_id = device_id.clone();
-            host_agent.set_note_writer_factory(Arc::new(move || {
+            let factory: host_agent::NoteWriterFactory = Arc::new(move || {
                 Arc::new(
                     crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
                         spawner.clone(),
@@ -205,7 +205,8 @@ impl GatewayRuntime {
                         Some(device_id.clone()),
                     ),
                 )
-            }));
+            });
+            host_agent.set_note_writer_factory(factory);
         }
         let host_agent: Arc<dyn AgentPort> = host_agent;
         let settings = Arc::new(HostSettingsWriter {
