@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 /// Seconds an unanswered approval or question waits before it is denied (the schema default).
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+/// The `gateway.approval-timeout` bounds (the settings schema's `min`/`max`).
+pub const APPROVAL_TIMEOUT_MIN_SECS: u64 = 10;
+pub const APPROVAL_TIMEOUT_MAX_SECS: u64 = 3600;
 
 /// Writes the host settings a Matrix command changes (`/project`, `/agent`, `/model`, `/pair`).
 /// The feature glue writes through the host's normal settings path; tests record the calls.
@@ -55,7 +58,12 @@ impl GatewayConfig {
             get(key)
                 .and_then(|v| v.as_f64())
                 .filter(|n| n.is_finite())
-                .map(|n| n.max(1.0) as u64)
+                .map(|n| {
+                    n.clamp(
+                        APPROVAL_TIMEOUT_MIN_SECS as f64,
+                        APPROVAL_TIMEOUT_MAX_SECS as f64,
+                    ) as u64
+                })
                 .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS)
         };
         let allowlist = get("gateway.allowlist")

@@ -108,9 +108,13 @@ pub trait Host: Send + Sync + 'static {
     fn chat_for_session(&self, _session: &str) -> Option<std::sync::Arc<dyn ChatHandle>> {
         None
     }
-    /// Route a `gateway.*` control command to the gateway feature through the feature registry
-    /// (`features::gateway_control`). `None` on a host without the gateway feature.
-    fn gateway_control(&self, _command: &str, _args: Value) -> Option<Result<Value, IpcError>> {
+    /// Route a feature control command (`gateway.*`) through the feature registry
+    /// (`features::control_call`). `None` on a host without a feature that handles it.
+    fn control_call(
+        &self,
+        _command: &str,
+        _args: &crate::control::protocol::ControlArgs,
+    ) -> Option<Result<Value, IpcError>> {
         None
     }
 }

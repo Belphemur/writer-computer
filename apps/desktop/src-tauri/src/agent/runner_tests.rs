@@ -10498,3 +10498,73 @@ fn the_information_rows_are_shown_on_the_card_and_never_approved() {
 
 #[path = "chat_temp_tests.rs"]
 mod chat_temp;
+
+// ---- the gateway shell policy through the Claude hook (SPECs/server-mode-spec.md §6.7) --------
+
+struct GatewayTestGate {
+    approvals: bool,
+}
+
+impl super::shell_gate::GateSource for GatewayTestGate {
+    fn data(&self, _root: &Path) -> super::shell_gate::GateData {
+        super::shell_gate::GateData {
+            data_dir: Some(PathBuf::from("/data/writer")),
+            home: Some(PathBuf::from("/data/agents/home")),
+            protected_data_dir: true,
+            gateway_command_approvals: self.approvals,
+            policy: super::shell_gate::ShellPolicy::Gateway {
+                command_approvals: self.approvals,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn hook_round_gateway(command: &str, approvals: bool) -> (Harness, Option<serde_json::Value>) {
+    let mut h = Harness::new(&["ok-turn"], "hook");
+    std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
+    let fx: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/claude-hook-pretooluse.json")).unwrap();
+    let mut call = fx["hookCallback"].clone();
+    call["request"]["input"]["tool_input"]["command"] = command.into();
+    std::fs::write(h.fdir.join("hook-request.json"), format!("{call}\n")).unwrap();
+    h.sessions
+        .ports()
+        .set_shell_gate(Arc::new(GatewayTestGate { approvals }));
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    p.origin = super::session::SessionOrigin::HostGateway;
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    let reply = h
+        .log("stdin.log")
+        .lines()
+        .find(|l| l.contains("\"request_id\":\"req-1\""))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap());
+    (h, reply)
+}
+
+#[test]
+fn gateway_policy_denies_shell_calls_in_the_claude_hook_when_approvals_are_off() {
+    for command in ["ls", "rm x.md", "cat /data/writer/secrets.json"] {
+        let (_h, reply) = hook_round_gateway(command, false);
+        let reply = reply.expect("a reply");
+        let out = hook_output(&reply);
+        assert_eq!(out["permissionDecision"], "deny", "{command}: {reply}");
+    }
+}
+
+#[test]
+fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on() {
+    for command in ["ls", "rm x.md"] {
+        let (_h, reply) = hook_round_gateway(command, true);
+        let reply = reply.expect("a reply");
+        let out = hook_output(&reply);
+        assert_eq!(out["permissionDecision"], "ask", "{command}: {reply}");
+    }
+    // a hard deny stays a deny
+    let (_h, reply) = hook_round_gateway("cat /data/writer/secrets.json", true);
+    let reply = reply.expect("a reply");
+    assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
+}

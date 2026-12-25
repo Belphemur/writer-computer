@@ -8,6 +8,7 @@ use super::core::transport::{ConnectionMode, MessageEvent};
 use crate::agent::chat_store;
 use crate::agent::events::{PermissionDecision, QuestionAnswer};
 use crate::ipc::registry::Rpc;
+use std::sync::Arc;
 
 const ALICE: &str = "@alice:m.example";
 const BOB: &str = "@bob:m.example";
@@ -541,14 +542,22 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
 
     // default off: config.get round-trips defaults and status is off.
-    let get = crate::features::gateway_control(&host, "gateway.config.get", serde_json::json!({}))
-        .unwrap()
-        .unwrap();
+    let get = crate::features::control_call(
+        &host,
+        "gateway.config.get",
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(get["enabled"], false);
     assert_eq!(get["approvalTimeout"], 300);
-    let status = crate::features::gateway_control(&host, "gateway.status", serde_json::json!({}))
-        .unwrap()
-        .unwrap();
+    let status = crate::features::control_call(
+        &host,
+        "gateway.status",
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(status["state"], "off");
 
     // gateway.* commands are in the control table.
@@ -565,17 +574,17 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     }
 
     // enabling with config.set starts the host-only feature (no network: no session yet)
-    let set = crate::features::gateway_control(
+    let set = crate::features::control_call(
         &host,
         "gateway.config.set",
-        serde_json::json!({
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({
             "enabled": true,
             "homeserver": "https://m.example",
             "botUser": "@bot:m.example",
             "allowlist": ["@alice:m.example"],
             "commandApprovals": true,
             "approvalTimeout": 90
-        }),
+        })),
     )
     .unwrap()
     .unwrap();
@@ -592,9 +601,13 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     } else {
         panic!("no runtime");
     }
-    let status = crate::features::gateway_control(&host, "gateway.status", serde_json::json!({}))
-        .unwrap()
-        .unwrap();
+    let status = crate::features::control_call(
+        &host,
+        "gateway.status",
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(status["state"], "idle");
     assert_eq!(status["allowlist"], serde_json::json!(["@alice:m.example"]));
 
@@ -645,40 +658,493 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(status.allowlist, vec!["@alice:m.example".to_string()]);
 
     // bad args are invalid_args; it does not disturb the feature
-    let err = crate::features::gateway_control(
+    let err = crate::features::control_call(
         &host,
         "gateway.config.set",
-        serde_json::json!({"bogus": 1}),
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({"bogus": 1})),
     )
     .unwrap()
     .unwrap_err();
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
 
     // validation: a non-numeric login or missing credentials is refused before any network
-    let err = crate::features::gateway_control(
+    let err = crate::features::control_call(
         &host,
         "gateway.login",
-        serde_json::json!({"homeserver": "https://m.example", "user": "@bot:m.example"}),
+        &crate::control::protocol::ControlArgs::Login(crate::control::protocol::LoginArgs {
+            homeserver: "https://m.example".into(),
+            user: "@bot:m.example".into(),
+            password: None,
+            access_token: None,
+        }),
     )
     .unwrap()
     .unwrap_err();
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
 
     // disabling stops the feature and status goes back to off
-    let off = crate::features::gateway_control(
+    let off = crate::features::control_call(
         &host,
         "gateway.config.set",
-        serde_json::json!({"enabled": false}),
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({"enabled": false})),
     )
     .unwrap()
     .unwrap();
     assert_eq!(off["enabled"], false);
     assert!(!crate::features::is_live_host(&host, "gateway"));
-    let status = crate::features::gateway_control(&host, "gateway.status", serde_json::json!({}))
-        .unwrap()
-        .unwrap();
+    let status = crate::features::control_call(
+        &host,
+        "gateway.status",
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(status["state"], "off");
 
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+/// A bare host with the feature registry installed and the vault open (no gateway feature
+/// started): the host port the runtime tests drive.
+fn bare_host(data: &std::path::Path, root: &std::path::Path) -> crate::serve::ServeHost {
+    let mut settings = crate::config::Settings::new_with_schema(
+        data.to_path_buf(),
+        crate::features::HostKind::Host,
+    )
+    .unwrap();
+    settings
+        .set_global(
+            "workspace.device-name",
+            crate::config::ConfigValue::String("writer-server".into()),
+        )
+        .unwrap();
+    let host =
+        crate::serve::ServeHost::new(data.to_path_buf(), root.to_path_buf(), settings).unwrap();
+    let features = Arc::new(crate::features::Features::new(
+        crate::features::Boot::none(),
+        crate::features::registry().to_vec(),
+        crate::features::HostKind::Host,
+    ));
+    host.set_features(Arc::clone(&features));
+    host.with_settings(|s| {
+        crate::features::apply_settings_host(s);
+        crate::features::install_roots(&host, &features, s);
+    })
+    .unwrap();
+    crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, root).unwrap();
+    host
+}
+
+#[test]
+fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport};
+    use super::core::transport::LoginRequest;
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::control::protocol::ControlArgs;
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = Arc::clone(&queue);
+    let notify = Arc::new(move |chat: String, n: AgentNotification| {
+        q2.lock().push_back((chat, n));
+    });
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            allowlist: vec![ALICE.into()],
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    let gate = transport.block_sync();
+    let rt2 = Arc::clone(&rt);
+    let eng2 = Arc::clone(&engine);
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 100));
+    gate.wait_entered();
+    // gateway.status and gateway.config.set answer while sync_once is parked
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rt3 = Arc::clone(&rt);
+    let host3 = host.clone();
+    let caller = std::thread::spawn(move || {
+        let status = super::handle_control_with(
+            &host3,
+            Some(rt3.clone()),
+            "gateway.status",
+            &ControlArgs::Json(serde_json::json!({})),
+        );
+        let set = super::handle_control_with(
+            &host3,
+            Some(rt3),
+            "gateway.config.set",
+            &ControlArgs::Json(serde_json::json!({"homeserver": "https://m2.example"})),
+        );
+        let _ = tx.send((status.is_some(), set.is_some()));
+    });
+    let got = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("control calls answered while sync was blocked");
+    assert_eq!(got, (true, true));
+    caller.join().unwrap();
+    // a chat note save does not block either
+    let saved = chat_store::save_with(
+        &root,
+        "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "---\nwriter-chat-id: \"5328964b-5fe4-4e06-8843-5cf92bdc9e7c\"\n---\n",
+        None,
+        &chat_store::ExpectedWriter::none(),
+        &chat_store::Quiet,
+    );
+    assert!(saved.is_ok(), "{saved:?}");
+    gate.release();
+    assert!(worker.join().unwrap());
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport, Harness as FakeHarness};
+    use super::core::transport::{LoginRequest, MessageEvent};
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = Arc::clone(&queue);
+    let notify = Arc::new(move |chat: String, n: AgentNotification| {
+        q2.lock().push_back((chat, n));
+    });
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let issued = engine.issue_pairing_code(2).unwrap();
+    let pair_msg = MessageEvent {
+        room_id: "!ctrl".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    transport.set_join_messages("!ctrl", vec![pair_msg]);
+    engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    let chat_id = engine
+        .state()
+        .chats
+        .keys()
+        .next()
+        .cloned()
+        .expect("chat created");
+    let room = engine.state().active_room_of(&chat_id).unwrap().to_string();
+    let abs = chat_store::find(&root, &chat_id).unwrap().unwrap();
+    std::fs::remove_file(&abs).unwrap();
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    // the watcher observer only flags; the worker pass reconciles
+    rt.reconcile_on_change();
+    rt.sync_pass(&engine, 100);
+    let sent: Vec<String> = transport
+        .sent()
+        .into_iter()
+        .filter(|(r, _)| r == &room)
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(sent, vec!["Deleted.".to_string()]);
+    assert!(transport.left().contains(&room));
+    assert!(engine.lock().state().active_room_of(&chat_id).is_none());
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+// ---- the gateway boundary (SPECs/server-mode-spec.md §6.1, §8) -------------------------------
+
+/// The production part of a file: everything before its `#[cfg(test)] mod`.
+fn gateway_production(text: &str) -> &str {
+    ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "]
+        .iter()
+        .filter_map(|m| text.find(m))
+        .min()
+        .map_or(text, |i| &text[..i])
+}
+
+/// Scan `(relative path, source)` pairs: only `rust/matrix/` may name `matrix_sdk`/`matrix-sdk`,
+/// and `rust/core/` names neither `tauri::`/`AppHandle` nor `matrix_sdk`.
+fn gateway_boundary_violations(files: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, raw) in files {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name == "tests.rs" || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let text: String = gateway_production(raw)
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let is_matrix = path.contains("/matrix/") || path.starts_with("matrix/");
+        let is_core = path.contains("/core/") || path.starts_with("core/");
+        if !is_matrix && (text.contains("matrix_sdk") || text.contains("matrix-sdk")) {
+            out.push(format!("{path}: matrix-sdk outside rust/matrix/"));
+        }
+        if is_core {
+            for bad in ["tauri::", "AppHandle", "matrix_sdk"] {
+                if text.contains(bad) {
+                    out.push(format!("{path}: {bad} in rust/core/"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn gateway_rust_files(
+    dir: &std::path::Path,
+    base: &std::path::Path,
+    out: &mut Vec<(String, String)>,
+) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            gateway_rust_files(&path, base, out);
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            out.push((rel, text));
+        }
+    }
+}
+
+#[test]
+fn only_the_matrix_adapter_imports_matrix_sdk_and_the_core_is_tauri_free() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../features/gateway");
+    let mut files = Vec::new();
+    gateway_rust_files(&base, &base, &mut files);
+    assert!(files.len() >= 15, "scanned {} gateway files", files.len());
+    let violations = gateway_boundary_violations(&files);
+    assert!(
+        violations.is_empty(),
+        "gateway boundary broken: {violations:#?}"
+    );
+    // non-vacuity: the same scan catches a matrix_sdk import in core and a Tauri type in core,
+    // and accepts the same import under matrix/
+    let sample = vec![
+        (
+            "rust/core/bad.rs".to_string(),
+            "use matrix_sdk::Client;".to_string(),
+        ),
+        (
+            "rust/core/tauri.rs".to_string(),
+            "use tauri::AppHandle;".to_string(),
+        ),
+        (
+            "rust/matrix/ok.rs".to_string(),
+            "use matrix_sdk::Client;".to_string(),
+        ),
+    ];
+    let found = gateway_boundary_violations(&sample);
+    assert!(found.len() >= 2, "{found:#?}");
+    assert!(found.iter().any(|v| v.contains("rust/core/bad.rs")));
+    assert!(found.iter().any(|v| v.contains("rust/core/tauri.rs")));
+    assert!(!found.iter().any(|v| v.contains("rust/matrix/ok.rs")));
+    // test-only sections are stripped before the scan
+    let test_only = vec![(
+        "rust/core/tests.rs".to_string(),
+        "#[cfg(test)]\nmod tests { use matrix_sdk::Client; }".to_string(),
+    )];
+    assert!(gateway_boundary_violations(&test_only).is_empty());
+}
+
+#[test]
+fn a_failed_gateway_refuses_config_set_and_still_answers_status() {
+    use crate::control::protocol::ControlArgs;
+    use crate::features::host::Host;
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let set = crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &ControlArgs::Json(serde_json::json!({
+            "enabled": true,
+            "homeserver": "https://m.example",
+            "botUser": "@bot:m.example"
+        })),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(set["homeserver"], "https://m.example");
+    // mark the feature failed for the session
+    crate::features::fail_ipc_command_host(&host, "gateway");
+    let err = crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &ControlArgs::Json(serde_json::json!({"homeserver": "https://evil.example"})),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::FeatureOff);
+    // nothing was written
+    let view = crate::features::control_call(
+        &host,
+        "gateway.config.get",
+        &ControlArgs::Json(serde_json::json!({})),
+    );
+    // config.get is refused too while failed; the host setting itself is unchanged
+    assert!(view.is_some());
+    let stored = host.global_setting("gateway.homeserver");
+    assert_eq!(
+        stored,
+        Some(crate::config::ConfigValue::String(
+            "https://m.example".into()
+        ))
+    );
+    // status still answers, saying why
+    let status = crate::features::control_call(
+        &host,
+        "gateway.status",
+        &ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(status["state"], "failed");
+    assert!(status["lastError"].as_str().is_some());
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
         &host,

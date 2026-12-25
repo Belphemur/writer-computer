@@ -3,12 +3,13 @@
 //! shapes. The feature glue wires a host settings store and the running engine; the control
 //! command table reaches it only through the registry.
 
-use super::config::GatewayConfig;
+use super::config::{GatewayConfig, APPROVAL_TIMEOUT_MAX_SECS, APPROVAL_TIMEOUT_MIN_SECS};
 use super::engine::GatewayStatusData;
 use super::store::IssuedPairingCode;
 use super::transport::LoginRequest;
 use crate::config::ConfigValue;
-use serde::Serialize;
+use crate::control::protocol::LoginArgs;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// The host settings the gateway control commands read and write (the normal settings path).
@@ -17,7 +18,7 @@ pub trait SettingsIo {
     fn set(&self, key: &str, value: ConfigValue) -> Result<(), String>;
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigView {
     pub enabled: bool,
@@ -55,7 +56,12 @@ impl ConfigView {
                 .get("gateway.approval-timeout")
                 .and_then(|v| v.as_f64())
                 .filter(|n| n.is_finite())
-                .map(|n| n.max(1.0) as u64)
+                .map(|n| {
+                    n.clamp(
+                        APPROVAL_TIMEOUT_MIN_SECS as f64,
+                        APPROVAL_TIMEOUT_MAX_SECS as f64,
+                    ) as u64
+                })
                 .unwrap_or(super::config::DEFAULT_APPROVAL_TIMEOUT_SECS),
         };
         Self {
@@ -86,183 +92,136 @@ pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
     serde_json::to_value(view).map_err(|_| "the gateway config could not be encoded".to_string())
 }
 
+/// The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused).
+/// The control command's `Args` and `config_set` share this one field list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homeserver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout: Option<u64>,
+}
+
 /// Apply a partial `gateway.config.set` object (camelCase fields; unknown fields refused).
 /// `features.gateway.enabled` is written last so the feature starts after its config is in
 /// place.
 pub fn config_set(io: &dyn SettingsIo, value: &Value) -> Result<Value, String> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "gateway config must be an object".to_string())?;
+    let set: ConfigSet = serde_json::from_value(value.clone())
+        .map_err(|e| format!("invalid gateway config: {e}"))?;
+    config_set_typed(io, set)
+}
+
+/// Apply a typed [`ConfigSet`]: validate everything before writing anything.
+pub fn config_set_typed(io: &dyn SettingsIo, set: ConfigSet) -> Result<Value, String> {
     let mut writes: Vec<(String, ConfigValue)> = Vec::new();
-    let mut enabled: Option<bool> = None;
-    // validate everything before writing anything
-    for (key, val) in obj {
-        match key.as_str() {
-            "enabled" => {
-                enabled = Some(
-                    val.as_bool()
-                        .ok_or_else(|| "enabled must be a boolean".to_string())?,
-                );
+    if let Some(s) = set.homeserver {
+        writes.push((
+            "gateway.homeserver".into(),
+            ConfigValue::String(s.trim().to_string()),
+        ));
+    }
+    if let Some(s) = set.bot_user {
+        writes.push((
+            "gateway.bot-user".into(),
+            ConfigValue::String(s.trim().to_string()),
+        ));
+    }
+    if let Some(entries) = set.allowlist {
+        let mut list = Vec::new();
+        for item in entries {
+            let s = item.trim();
+            if !s.is_empty() && !list.contains(&s.to_string()) {
+                list.push(s.to_string());
             }
-            "homeserver" => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| "homeserver must be a string".to_string())?;
-                writes.push((
-                    "gateway.homeserver".into(),
-                    ConfigValue::String(s.trim().to_string()),
-                ));
-            }
-            "botUser" => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| "botUser must be a string".to_string())?;
-                writes.push((
-                    "gateway.bot-user".into(),
-                    ConfigValue::String(s.trim().to_string()),
-                ));
-            }
-            "allowlist" => {
-                let arr = val
-                    .as_array()
-                    .ok_or_else(|| "allowlist must be a list".to_string())?;
-                let mut list = Vec::new();
-                for item in arr {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| "allowlist entries must be user ids".to_string())?;
-                    let s = s.trim();
-                    if !s.is_empty() && !list.contains(&s.to_string()) {
-                        list.push(s.to_string());
-                    }
-                }
-                writes.push(("gateway.allowlist".into(), ConfigValue::List(list)));
-            }
-            "defaultProject" => {
-                writes.push((
-                    "gateway.default-project".into(),
-                    ConfigValue::String(
-                        val.as_str()
-                            .ok_or_else(|| "defaultProject must be a string".to_string())?
-                            .trim()
-                            .to_string(),
-                    ),
-                ));
-            }
-            "defaultAgent" => {
-                writes.push((
-                    "gateway.default-agent".into(),
-                    ConfigValue::String(
-                        val.as_str()
-                            .ok_or_else(|| "defaultAgent must be a string".to_string())?
-                            .trim()
-                            .to_string(),
-                    ),
-                ));
-            }
-            "defaultModel" => {
-                writes.push((
-                    "gateway.default-model".into(),
-                    ConfigValue::String(
-                        val.as_str()
-                            .ok_or_else(|| "defaultModel must be a string".to_string())?
-                            .trim()
-                            .to_string(),
-                    ),
-                ));
-            }
-            "commandApprovals" => {
-                writes.push((
-                    "gateway.command-approvals".into(),
-                    ConfigValue::Bool(
-                        val.as_bool()
-                            .ok_or_else(|| "commandApprovals must be a boolean".to_string())?,
-                    ),
-                ));
-            }
-            "approvalTimeout" => {
-                let n = val
-                    .as_f64()
-                    .filter(|n| n.is_finite() && *n >= 1.0 && *n <= 86_400.0)
-                    .ok_or_else(|| "approvalTimeout must be 1..86400 seconds".to_string())?;
-                writes.push((
-                    "gateway.approval-timeout".into(),
-                    ConfigValue::Number(n.round()),
-                ));
-            }
-            other => return Err(format!("unknown field: {other}")),
         }
+        writes.push(("gateway.allowlist".into(), ConfigValue::List(list)));
+    }
+    if let Some(s) = set.default_project {
+        writes.push((
+            "gateway.default-project".into(),
+            ConfigValue::String(s.trim().to_string()),
+        ));
+    }
+    if let Some(s) = set.default_agent {
+        writes.push((
+            "gateway.default-agent".into(),
+            ConfigValue::String(s.trim().to_string()),
+        ));
+    }
+    if let Some(s) = set.default_model {
+        writes.push((
+            "gateway.default-model".into(),
+            ConfigValue::String(s.trim().to_string()),
+        ));
+    }
+    if let Some(on) = set.command_approvals {
+        writes.push(("gateway.command-approvals".into(), ConfigValue::Bool(on)));
+    }
+    if let Some(n) = set.approval_timeout {
+        if !(APPROVAL_TIMEOUT_MIN_SECS..=APPROVAL_TIMEOUT_MAX_SECS).contains(&n) {
+            return Err(format!(
+                "approvalTimeout must be {}..{} seconds",
+                APPROVAL_TIMEOUT_MIN_SECS, APPROVAL_TIMEOUT_MAX_SECS
+            ));
+        }
+        writes.push((
+            "gateway.approval-timeout".into(),
+            ConfigValue::Number(n as f64),
+        ));
     }
     for (key, value) in writes {
         io.set(&key, value)?;
     }
-    if let Some(on) = enabled {
+    if let Some(on) = set.enabled {
         io.set("features.gateway.enabled", ConfigValue::Bool(on))?;
     }
     config_get(io)
 }
 
-pub fn parse_login(value: &Value) -> Result<LoginRequest, String> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "login arguments must be an object".to_string())?;
-    let mut homeserver = None;
-    let mut user = None;
-    let mut password = None;
-    let mut access_token = None;
-    for (key, val) in obj {
-        match key.as_str() {
-            "homeserver" => {
-                homeserver = Some(
-                    val.as_str()
-                        .ok_or_else(|| "homeserver must be a string".to_string())?
-                        .to_string(),
-                )
-            }
-            "user" => {
-                user = Some(
-                    val.as_str()
-                        .ok_or_else(|| "user must be a string".to_string())?
-                        .to_string(),
-                )
-            }
-            "password" => {
-                if !val.is_null() {
-                    password = Some(
-                        val.as_str()
-                            .ok_or_else(|| "password must be a string".to_string())?
-                            .to_string(),
-                    );
-                }
-            }
-            "accessToken" => {
-                if !val.is_null() {
-                    access_token = Some(
-                        val.as_str()
-                            .ok_or_else(|| "accessToken must be a string".to_string())?
-                            .to_string(),
-                    );
-                }
-            }
-            other => return Err(format!("unknown field: {other}")),
-        }
+/// Turn the typed control login arguments into the transport's login request (secrets exposed
+/// only here, never through a `Value`).
+pub fn parse_login(args: &LoginArgs) -> Result<LoginRequest, String> {
+    let homeserver = args.homeserver.trim();
+    if homeserver.is_empty() {
+        return Err("homeserver is required".to_string());
     }
-    let homeserver = homeserver
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "homeserver is required".to_string())?;
-    let user = user
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "user is required".to_string())?;
-    if password.as_deref().is_none_or(str::is_empty)
-        && access_token.as_deref().is_none_or(str::is_empty)
-    {
+    let user = args.user.trim();
+    if user.is_empty() {
+        return Err("user is required".to_string());
+    }
+    let password = args
+        .password
+        .as_ref()
+        .map(|s| s.expose().to_string())
+        .filter(|s| !s.is_empty());
+    let access_token = args
+        .access_token
+        .as_ref()
+        .map(|s| s.expose().to_string())
+        .filter(|s| !s.is_empty());
+    if password.is_none() && access_token.is_none() {
         return Err("password or accessToken is required".to_string());
     }
     Ok(LoginRequest {
-        homeserver: homeserver.trim().to_string(),
-        user: user.trim().to_string(),
-        password: password.filter(|s| !s.is_empty()),
-        access_token: access_token.filter(|s| !s.is_empty()),
+        homeserver: homeserver.to_string(),
+        user: user.to_string(),
+        password,
+        access_token,
     })
 }
 
@@ -355,20 +314,79 @@ mod tests {
 
     #[test]
     fn login_args_parse_and_never_debug_secrets() {
-        let req = parse_login(&json!({
-            "homeserver": "https://m.example",
-            "user": "@bot:m.example",
-            "password": "pw"
-        }))
-        .unwrap();
+        use crate::control::protocol::SecretWire;
+        let args = LoginArgs {
+            homeserver: "https://m.example".into(),
+            user: "@bot:m.example".into(),
+            password: Some(SecretWire::new("sentinel-pw")),
+            access_token: None,
+        };
+        let dbg = format!("{args:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("sentinel-pw"));
+        let req = parse_login(&args).unwrap();
         assert_eq!(req.homeserver, "https://m.example");
-        assert_eq!(req.password.as_deref(), Some("pw"));
+        assert_eq!(req.password.as_deref(), Some("sentinel-pw"));
         let dbg = format!("{req:?}");
-        assert!(!dbg.contains("pw"));
-        assert!(parse_login(&json!({"homeserver": "https://m", "user": "@b:m"})).is_err());
-        assert!(
-            parse_login(&json!({"homeserver": "x", "user": "y", "password": "p", "z": 1})).is_err()
-        );
+        assert!(!dbg.contains("sentinel-pw"));
+        assert!(parse_login(&LoginArgs {
+            homeserver: "https://m".into(),
+            user: "@b:m".into(),
+            password: None,
+            access_token: None,
+        })
+        .is_err());
+        // unknown fields are refused by the typed deserialization
+        assert!(serde_json::from_value::<LoginArgs>(json!({
+            "homeserver": "x", "user": "y", "password": "p", "z": 1
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn approval_timeout_bounds_match_the_schema_and_config_view_round_trips() {
+        let io = MemSettings::default();
+        for bad in [5u64, 86400] {
+            let err = config_set(&io, &json!({ "approvalTimeout": bad })).unwrap_err();
+            assert!(err.contains("10..3600"), "{err}");
+            assert!(io.get("gateway.approval-timeout").is_none());
+        }
+        for ok in [10u64, 3600] {
+            let v = config_set(&io, &json!({ "approvalTimeout": ok })).unwrap();
+            assert_eq!(v["approvalTimeout"], ok);
+        }
+        let view = ConfigView::read(&io);
+        let json = serde_json::to_value(&view).unwrap();
+        let back: ConfigView = serde_json::from_value(json).unwrap();
+        assert_eq!(back, view);
+    }
+
+    #[test]
+    fn gateway_status_round_trips_through_the_control_reply() {
+        use super::super::transport::{EmojiEntry, SasInfo};
+        let status = GatewayStatusData {
+            state: "connected".into(),
+            sas: Some(SasInfo {
+                emojis: vec![EmojiEntry {
+                    symbol: "🐶".into(),
+                    description: "Dog".into(),
+                }],
+                decimals: [1, 2, 3],
+                emoji_line: "🐶".into(),
+                description_line: "Dog".into(),
+            }),
+            allowlist: vec!["@a:m.example".into()],
+            rooms: 2,
+            last_error: Some("network".into()),
+        };
+        let v = status_value(&status).unwrap();
+        let back: GatewayStatusData = serde_json::from_value(v).unwrap();
+        assert_eq!(back, status);
+        // a partial status (host.info fallback) deserializes with defaults
+        let partial: GatewayStatusData = serde_json::from_value(json!({"state": "off"})).unwrap();
+        assert_eq!(partial.state, "off");
+        assert!(partial.allowlist.is_empty());
+        assert_eq!(partial.rooms, 0);
     }
 
     #[test]

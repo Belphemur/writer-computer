@@ -40,6 +40,49 @@ struct FakeTransportState {
     login_fail: bool,
     mode_history: Vec<ConnectionMode>,
     sync_calls: u32,
+    sync_gate: Option<Arc<SyncGate>>,
+}
+
+/// A barrier a test can park `sync_once` on (to prove the engine lock is not held across it).
+pub struct SyncGate {
+    entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl SyncGate {
+    fn new() -> Self {
+        Self {
+            entered: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        }
+    }
+
+    fn park(&self) {
+        {
+            let mut g = self.entered.0.lock().unwrap();
+            *g = true;
+            self.entered.1.notify_all();
+        }
+        let mut g = self.release.0.lock().unwrap();
+        while !*g {
+            g = self.release.1.wait(g).unwrap();
+        }
+    }
+
+    /// Wait until `sync_once` reached the barrier.
+    pub fn wait_entered(&self) {
+        let mut g = self.entered.0.lock().unwrap();
+        while !*g {
+            g = self.entered.1.wait(g).unwrap();
+        }
+    }
+
+    /// Let the parked `sync_once` continue.
+    pub fn release(&self) {
+        let mut g = self.release.0.lock().unwrap();
+        *g = true;
+        self.release.1.notify_all();
+    }
 }
 
 pub struct FakeTransport {
@@ -131,6 +174,13 @@ impl FakeTransport {
         self.inner.lock().sync_calls
     }
 
+    /// Park the next `sync_once` on a barrier until the returned gate is released.
+    pub fn block_sync(&self) -> Arc<SyncGate> {
+        let gate = Arc::new(SyncGate::new());
+        self.inner.lock().sync_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
     pub fn login_requests(&self) -> Vec<LoginRequest> {
         self.inner.lock().login_requests.clone()
     }
@@ -173,6 +223,10 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError> {
+        let gate = self.inner.lock().sync_gate.clone();
+        if let Some(gate) = gate {
+            gate.park();
+        }
         let mut g = self.inner.lock();
         g.sync_calls += 1;
         if g.mode == ConnectionMode::Idle {

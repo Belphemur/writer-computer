@@ -15,7 +15,7 @@ use super::render::{self, ChangesBlock, MAX_MESSAGE_BYTES, TOO_LONG_SHELL};
 use super::store::{self, GatewayState};
 use super::transport::{
     ConnectionMode, EventId, GatewayTransport, InviteEvent, LoginInfo, LoginRequest, MessageEvent,
-    ReactionEvent, RoomId, SasInfo, TransportEvent,
+    ReactionEvent, RoomId, SasInfo, TransportError, TransportEvent, TransportStatus,
 };
 use crate::agent::chat_store::{
     self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, Writes,
@@ -51,13 +51,16 @@ pub struct GatewayCounters {
 }
 
 /// The `gateway.status` facts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatusData {
+    #[serde(default)]
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sas: Option<SasInfo>,
+    #[serde(default)]
     pub allowlist: Vec<String>,
+    #[serde(default)]
     pub rooms: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -221,6 +224,11 @@ impl Engine {
         &self.config
     }
 
+    /// The transport handle, for the caller to do network I/O outside the engine lock.
+    pub fn transport(&self) -> Arc<dyn GatewayTransport> {
+        Arc::clone(&self.transport)
+    }
+
     #[cfg(test)]
     pub fn gateway_dir(&self) -> &Path {
         &self.gateway_dir
@@ -234,6 +242,11 @@ impl Engine {
     #[cfg(test)]
     pub fn pairing_live_room(&self) -> Option<&str> {
         self.pairing_live.as_ref().map(|p| p.room_id.as_str())
+    }
+
+    #[cfg(test)]
+    pub fn pair_attempt_count(&mut self, user: &str, now: u64) -> usize {
+        self.pair_attempts.count(user, now, PAIR_ATTEMPT_WINDOW_MS)
     }
 
     /// Does the engine have work for its worker thread: a logged-in connection whose desired
@@ -351,9 +364,19 @@ impl Engine {
     /// Issue a one-time pairing code (`gateway.pairing.code`). Replaces any outstanding code and
     /// closes a live pairing room bound to the old one.
     pub fn issue_pairing_code(&mut self, now: u64) -> Result<store::IssuedPairingCode, String> {
-        if let Some(live) = self.pairing_live.take() {
-            let _ = self.transport.leave_room(&live.room_id);
+        if let Some(room) = self.begin_pairing_code() {
+            let _ = self.transport.leave_room(&room);
         }
+        self.finish_pairing_code(now)
+    }
+
+    /// Take the live pairing room (if any) so the caller can leave it outside the engine lock.
+    pub fn begin_pairing_code(&mut self) -> Option<RoomId> {
+        self.pairing_live.take().map(|live| live.room_id)
+    }
+
+    /// Issue the new pairing code and apply the connection mode.
+    pub fn finish_pairing_code(&mut self, now: u64) -> Result<store::IssuedPairingCode, String> {
         let issued = store::issue_pairing(&self.gateway_dir, now)?;
         self.sync_mode(now);
         Ok(issued)
@@ -362,6 +385,17 @@ impl Engine {
     /// Log the bot in (`gateway.login`). The password/token is passed to the transport only and
     /// never stored or logged; the session lives in the SDK sqlite store.
     pub fn login(&mut self, request: LoginRequest, now: u64) -> Result<LoginInfo, String> {
+        let (request, transport) = self.prepare_login(request)?;
+        let result = transport.login(request);
+        self.apply_login(result, now)
+    }
+
+    /// Validate the login request and record its homeserver/user in the config; the transport
+    /// call itself is the caller's (outside the engine lock).
+    pub fn prepare_login(
+        &mut self,
+        request: LoginRequest,
+    ) -> Result<(LoginRequest, Arc<dyn GatewayTransport>), String> {
         let request = LoginRequest {
             homeserver: request.homeserver.trim().to_string(),
             user: request.user.trim().to_string(),
@@ -382,7 +416,16 @@ impl Engine {
             self.config.bot_user = request.user.clone();
             self.set_setting_string("gateway.bot-user", &request.user);
         }
-        let info = match self.transport.login(request) {
+        Ok((request, self.transport()))
+    }
+
+    /// Apply the transport's login answer (class-only errors, never the server's text).
+    pub fn apply_login(
+        &mut self,
+        result: Result<LoginInfo, TransportError>,
+        now: u64,
+    ) -> Result<LoginInfo, String> {
+        let info = match result {
             Ok(info) => info,
             Err(e) => {
                 let class = e.kind.class();
@@ -411,8 +454,20 @@ impl Engine {
     }
 
     pub fn status(&mut self, now: u64) -> GatewayStatusData {
-        let _ = self.sync_mode(now);
-        let transport_status = self.transport.status();
+        let transport = self.transport();
+        let transport_status = transport.status();
+        let sas = transport.pending_sas();
+        self.status_with(now, transport_status, sas)
+    }
+
+    /// The status facts from transport reads the caller already made outside the engine lock.
+    pub fn status_with(
+        &mut self,
+        now: u64,
+        transport_status: TransportStatus,
+        sas: Option<SasInfo>,
+    ) -> GatewayStatusData {
+        let _ = now;
         let state = if !self.config.is_configured() {
             "unconfigured"
         } else {
@@ -430,7 +485,7 @@ impl Engine {
         };
         GatewayStatusData {
             state: state.to_string(),
-            sas: self.transport.pending_sas(),
+            sas,
             allowlist: self.config.allowlist.clone(),
             rooms: self.state.rooms.len() + self.state.users.len(),
             last_error: self.last_error.clone().or(transport_status.last_error),
@@ -444,16 +499,32 @@ impl Engine {
     /// One sync pass, returning `false` when the transport call failed (the worker's reconnect
     /// backoff). Idle/logged-out passes are `true` (no error).
     pub fn sync(&mut self, now: u64) -> bool {
+        if !self.prepare_sync(now) {
+            self.tick(now);
+            return true;
+        }
+        let transport = self.transport();
+        let result = transport.sync_once();
+        self.apply_sync(result, now)
+    }
+
+    /// Decide whether a sync pass is needed (mode applied, logged in); the transport call itself
+    /// is the caller's, outside the engine lock.
+    pub fn prepare_sync(&mut self, now: u64) -> bool {
         self.sync_mode(now);
         if self.mode == ConnectionMode::Idle {
-            self.tick(now);
-            return true;
+            return false;
         }
-        if !self.transport.status().logged_in {
-            self.tick(now);
-            return true;
-        }
-        let ok = match self.transport.sync_once() {
+        self.transport.status().logged_in
+    }
+
+    /// Apply one sync pass's events (or class-only failure) and run the time-driven work.
+    pub fn apply_sync(
+        &mut self,
+        result: Result<Vec<TransportEvent>, TransportError>,
+        now: u64,
+    ) -> bool {
+        let ok = match result {
             Ok(events) => {
                 for event in events {
                     self.handle_transport_event(event, now);

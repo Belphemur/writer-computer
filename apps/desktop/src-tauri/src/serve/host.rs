@@ -363,7 +363,11 @@ impl IpcHost for ServeHost {
         crate::ipc::chat::live_chat_for_session(self.features_arc().as_deref(), session)
     }
 
-    fn gateway_control(&self, command: &str, args: Value) -> Option<Result<Value, IpcError>> {
-        crate::features::gateway_control(self, command, args)
+    fn control_call(
+        &self,
+        command: &str,
+        args: &crate::control::protocol::ControlArgs,
+    ) -> Option<Result<Value, IpcError>> {
+        crate::features::control_call(self, command, args)
     }
 }

@@ -195,7 +195,7 @@ mod dataview;
 #[path = "../../../features/excalidraw/rust/mod.rs"]
 mod excalidraw;
 #[path = "../../../features/gateway/rust/mod.rs"]
-mod gateway;
+pub(crate) mod gateway;
 #[path = "../../../features/git/rust/mod.rs"]
 pub(crate) mod git;
 #[path = "../../../features/graph/rust/mod.rs"]
@@ -422,15 +422,27 @@ pub trait Feature: Send + Sync {
     /// under the settings lock: read `settings`, never write it.
     fn apply_settings(&self, _settings: &Settings) {}
 
-    /// The gateway's control surface (`gateway.*`): reached through the registry so the control
-    /// command table names no gateway internals. `None` for every feature but the gateway.
-    fn gateway_control(
+    /// The feature's control surface (`gateway.*`): reached through the registry so the control
+    /// command table names no feature internals. `None` for every feature but the gateway.
+    fn control_call(
         &self,
         _host: &dyn Host,
         _command: &str,
-        _args: serde_json::Value,
+        _args: &crate::control::protocol::ControlArgs,
     ) -> Option<Result<serde_json::Value, crate::ipc::protocol::IpcError>> {
         None
+    }
+
+    /// Does this feature handle `command` on the control seam? Used to refuse a failed feature's
+    /// commands with `FeatureOff` without running its handler.
+    fn handles_control_command(&self, _command: &str) -> bool {
+        false
+    }
+
+    /// Does this feature still answer `command` when it failed this session (a read-only status
+    /// probe)? False for every mutating command.
+    fn control_call_when_failed(&self, _command: &str) -> bool {
+        false
     }
 
     /// `writer` CLI commands, appended to `cli::registry::COMMANDS`.
@@ -1234,24 +1246,41 @@ pub fn agent_guidance_host(host: &dyn Host) -> guidance::Guidance {
     guidance::collect(&live, &dir, &find)
 }
 
-/// Route one `gateway.*` control command to the feature that handles it (the gateway feature's
-/// `Feature::gateway_control`), under the feature boundary guard. `None` when no feature knows
-/// the command. The desktop never loads the gateway, so this is a host control path only.
-pub fn gateway_control(
+/// Route one feature control command (`gateway.*`) to the feature that handles it (its
+/// `Feature::control_call`), under the feature boundary guard. A feature that failed this
+/// session refuses every command except the read-only status probe with `FeatureOff` (nothing
+/// is written); a feature that is merely off still answers its config/status commands. `None`
+/// when no feature knows the command. The desktop never loads the gateway, so this is a host
+/// control path only.
+pub fn control_call(
     host: &dyn Host,
     command: &str,
-    args: serde_json::Value,
+    args: &crate::control::protocol::ControlArgs,
 ) -> Option<Result<serde_json::Value, crate::ipc::protocol::IpcError>> {
     let features = host.features();
     for f in registry() {
+        if let Some(fs) = &features {
+            let id = f.manifest().map(|m| m.id).unwrap_or_default();
+            if fs.containment.is_failed(&id) {
+                if !f.handles_control_command(command) {
+                    continue;
+                }
+                if !f.control_call_when_failed(command) {
+                    return Some(Err(crate::ipc::protocol::IpcError::new(
+                        crate::ipc::protocol::ErrorCode::FeatureOff,
+                        "the feature failed this session",
+                    )));
+                }
+            }
+        }
         let outcome = match &features {
             Some(fs) => {
                 let id = f.manifest().map(|m| m.id).unwrap_or_default();
                 guard_with(fs, host, &id, Boundary::Command, || {
-                    f.gateway_control(host, command, args.clone())
+                    f.control_call(host, command, args)
                 })
             }
-            None => Ok(f.gateway_control(host, command, args.clone())),
+            None => Ok(f.control_call(host, command, args)),
         };
         match outcome {
             Ok(Some(result)) => return Some(result),

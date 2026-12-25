@@ -5,13 +5,14 @@
 //! `matrix_sdk`; [`host_agent`] drives the agent core's `AgentSessions` from host ports; this
 //! file is the `Feature` glue and the runtime that owns the engine and its worker thread inside
 //! the feature scope. No desktop UI exists and the feature registers no Tauri commands:
-//! `gateway.*` control commands reach it through `Feature::gateway_control`.
+//! `gateway.*` control commands reach it through `Feature::control_call`.
 
 pub mod core;
 pub mod host_agent;
 pub mod matrix;
 
 use crate::config::ConfigValue;
+use crate::control::protocol::ControlArgs;
 use crate::features::host::Host;
 use crate::features::scope::{FeatureScope, Spawner};
 use crate::features::Feature;
@@ -22,6 +23,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +47,9 @@ pub struct GatewayRuntime {
     host: Arc<dyn Host>,
     spawner: Spawner,
     queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>>,
+    /// Set by the watcher observer; the worker checks it (never the watcher thread locks the
+    /// engine).
+    reconcile_pending: AtomicBool,
     inner: Mutex<RuntimeInner>,
 }
 
@@ -71,6 +76,7 @@ impl GatewayRuntime {
             host,
             spawner,
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            reconcile_pending: AtomicBool::new(false),
             inner: Mutex::new(RuntimeInner {
                 label: crate::serve::SERVE_LABEL.to_string(),
                 root: None,
@@ -228,6 +234,40 @@ impl GatewayRuntime {
         }
     }
 
+    /// One worker pass: transport sync outside the engine lock, then apply the events, drain the
+    /// agent notification queue and run the time-driven work under the lock.
+    fn sync_pass(&self, engine: &Arc<Mutex<Engine>>, now: u64) -> bool {
+        let (do_sync, transport) = {
+            let mut eng = engine.lock();
+            (eng.prepare_sync(now), eng.transport())
+        };
+        let result = if do_sync {
+            Some(transport.sync_once())
+        } else {
+            None
+        };
+        let items: Vec<(String, AgentNotification)> = {
+            let mut q = self.queue.lock();
+            q.drain(..).collect()
+        };
+        let reconcile = self.reconcile_pending.swap(false, Ordering::AcqRel);
+        let mut eng = engine.lock();
+        if reconcile {
+            eng.reconcile_chats(now);
+        }
+        let synced = match result {
+            Some(r) => eng.apply_sync(r, now),
+            None => {
+                eng.tick(now);
+                true
+            }
+        };
+        for (chat, n) in items {
+            eng.on_agent_notification(&chat, n, now);
+        }
+        synced
+    }
+
     fn worker_loop(&self, engine: Arc<Mutex<Engine>>, token: crate::features::scope::CancelToken) {
         let mut failures: u32 = 0;
         loop {
@@ -235,20 +275,7 @@ impl GatewayRuntime {
                 break;
             }
             let now = now_ms();
-            let synced = {
-                let mut eng = engine.lock();
-                eng.sync(now)
-            };
-            let items: Vec<(String, AgentNotification)> = {
-                let mut q = self.queue.lock();
-                q.drain(..).collect()
-            };
-            if !items.is_empty() {
-                let mut eng = engine.lock();
-                for (chat, n) in items {
-                    eng.on_agent_notification(&chat, n, now);
-                }
-            }
+            let synced = self.sync_pass(&engine, now);
             let keep = {
                 let mut inner = self.inner.lock();
                 if inner.stopped {
@@ -294,10 +321,9 @@ impl GatewayRuntime {
         self.ensure_worker();
     }
 
+    /// The watcher observer only flags a reconcile; the worker does it under the engine lock.
     fn reconcile_on_change(&self) {
-        if let Some(engine) = self.engine() {
-            engine.lock().reconcile_chats(now_ms());
-        }
+        self.reconcile_pending.store(true, Ordering::Release);
     }
 
     fn on_workspace_close(&self, label: &str) {
@@ -365,64 +391,124 @@ fn internal(msg: impl Into<String>) -> IpcError {
     IpcError::new(ErrorCode::Internal, msg)
 }
 
-fn handle_control(host: &dyn Host, command: &str, args: Value) -> Option<Result<Value, IpcError>> {
+fn json_args(args: &ControlArgs) -> Result<&Value, IpcError> {
+    match args {
+        ControlArgs::Json(v) => Ok(v),
+        ControlArgs::Login(_) => Err(invalid("unexpected login arguments")),
+    }
+}
+
+fn handle_control(
+    host: &dyn Host,
+    command: &str,
+    args: &ControlArgs,
+) -> Option<Result<Value, IpcError>> {
+    handle_control_with(host, runtime(host), command, args)
+}
+
+fn handle_control_with(
+    host: &dyn Host,
+    live: Option<Arc<GatewayRuntime>>,
+    command: &str,
+    args: &ControlArgs,
+) -> Option<Result<Value, IpcError>> {
     if !command.starts_with("gateway.") {
         return None;
     }
     let io = HostSettingsIo {
         host: host.clone_host(),
     };
-    let live = runtime(host);
+    let failed = host
+        .features()
+        .is_some_and(|f| f.containment.is_failed("gateway"));
+    if failed && command != "gateway.status" {
+        return Some(Err(IpcError::new(
+            ErrorCode::FeatureOff,
+            "the gateway failed this session",
+        )));
+    }
     let result: Result<Value, IpcError> = match command {
         "gateway.config.get" => core::control::config_get(&io).map_err(internal),
-        "gateway.config.set" => core::control::config_set(&io, &args)
-            .map_err(invalid)
+        "gateway.config.set" => json_args(args)
+            .and_then(|v| core::control::config_set(&io, v).map_err(invalid))
             .inspect(|_| {
-                if let Some(rt) = runtime(host) {
+                if let Some(rt) = live.as_ref() {
                     rt.apply_config(host);
                 }
             }),
-        "gateway.status" => match live.as_ref().and_then(|rt| rt.engine()) {
-            Some(engine) => {
-                let status = engine.lock().status(now_ms());
+        "gateway.status" => {
+            if failed {
+                let mut status = core::control::off_status(&io);
+                status.state = "failed".to_string();
+                status.last_error = Some("the gateway failed this session".to_string());
                 core::control::status_value(&status).map_err(internal)
+            } else {
+                match live.as_ref().and_then(|rt| rt.engine()) {
+                    Some(engine) => {
+                        // transport reads happen outside the engine lock
+                        let transport = engine.lock().transport();
+                        let tstatus = transport.status();
+                        let sas = transport.pending_sas();
+                        let status = engine.lock().status_with(now_ms(), tstatus, sas);
+                        core::control::status_value(&status).map_err(internal)
+                    }
+                    None => core::control::status_value(&core::control::off_status(&io))
+                        .map_err(internal),
+                }
             }
-            None => core::control::status_value(&core::control::off_status(&io)).map_err(internal),
-        },
-        "gateway.login" => match live.as_ref().and_then(|rt| rt.engine()) {
-            Some(engine) => core::control::parse_login(&args)
-                .map_err(invalid)
-                .and_then(|request| {
-                    let info = engine
-                        .lock()
-                        .login(request, now_ms())
-                        .map_err(|e| unavailable(format!("login failed: {e}")))?;
-                    Ok(serde_json::json!({
-                        "ok": true,
-                        "userId": info.user_id,
-                        "deviceId": info.device_id,
-                    }))
-                })
-                .inspect(|_| {
-                    if let Some(rt) = live.as_ref() {
-                        rt.ensure_worker();
-                    }
-                }),
-            None => Err(unavailable("the gateway is turned off")),
-        },
-        "gateway.pairing.code" => match live.as_ref().and_then(|rt| rt.engine()) {
-            Some(engine) => engine
-                .lock()
-                .issue_pairing_code(now_ms())
-                .map(|issued| core::control::pairing_reply(&issued))
-                .map_err(internal)
-                .inspect(|_| {
-                    if let Some(rt) = live.as_ref() {
-                        rt.ensure_worker();
-                    }
-                }),
-            None => Err(unavailable("the gateway is turned off")),
-        },
+        }
+        "gateway.login" => (|| -> Result<Value, IpcError> {
+            let engine = live
+                .as_ref()
+                .and_then(|rt| rt.engine())
+                .ok_or_else(|| unavailable("the gateway is turned off"))?;
+            let login = match args {
+                ControlArgs::Login(login) => login,
+                ControlArgs::Json(_) => return Err(invalid("login arguments must be typed")),
+            };
+            let request = core::control::parse_login(login).map_err(invalid)?;
+            let (request, transport) = {
+                let mut eng = engine.lock();
+                eng.prepare_login(request).map_err(invalid)?
+            };
+            // the network login runs outside the engine lock
+            let result = transport.login(request);
+            let info = {
+                let mut eng = engine.lock();
+                eng.apply_login(result, now_ms())
+            }
+            .map_err(|e| unavailable(format!("login failed: {e}")))?;
+            if let Some(rt) = live.as_ref() {
+                rt.ensure_worker();
+            }
+            Ok(serde_json::json!({
+                "ok": true,
+                "userId": info.user_id,
+                "deviceId": info.device_id,
+            }))
+        })(),
+        "gateway.pairing.code" => (|| -> Result<Value, IpcError> {
+            let engine = live
+                .as_ref()
+                .and_then(|rt| rt.engine())
+                .ok_or_else(|| unavailable("the gateway is turned off"))?;
+            let (room, transport) = {
+                let mut eng = engine.lock();
+                (eng.begin_pairing_code(), eng.transport())
+            };
+            if let Some(room) = room {
+                let _ = transport.leave_room(&room);
+            }
+            let issued = {
+                let mut eng = engine.lock();
+                eng.finish_pairing_code(now_ms())
+            }
+            .map_err(internal)?;
+            if let Some(rt) = live.as_ref() {
+                rt.ensure_worker();
+            }
+            Ok(core::control::pairing_reply(&issued))
+        })(),
         "gateway.verification.accept" => match live.as_ref().and_then(|rt| rt.engine()) {
             Some(engine) => engine
                 .lock()
@@ -501,13 +587,21 @@ impl Feature for Gateway {
 
     fn apply_settings(&self, _settings: &crate::config::Settings) {}
 
-    fn gateway_control(
+    fn control_call(
         &self,
         host: &dyn Host,
         command: &str,
-        args: Value,
+        args: &ControlArgs,
     ) -> Option<Result<Value, IpcError>> {
         handle_control(host, command, args)
+    }
+
+    fn handles_control_command(&self, command: &str) -> bool {
+        command.starts_with("gateway.")
+    }
+
+    fn control_call_when_failed(&self, command: &str) -> bool {
+        command == "gateway.status"
     }
 }
 

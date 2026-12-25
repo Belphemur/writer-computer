@@ -101,22 +101,15 @@ export type DockerInfo = {
 	contexts: DockerContext[],
 };
 
-export type GatewayEmoji = {
+export type EmojiEntry = {
 	symbol: string,
 	description: string,
 };
 
-export type GatewaySas = {
-	emojis: GatewayEmoji[],
-	decimals: number[],
-	emojiLine?: string,
-	descriptionLine?: string,
-};
-
-export type GatewayStatus = {
+/**  The `gateway.status` facts. */
+export type GatewayStatusData = {
 	state?: string,
-	/**  Pending SAS emoji while a device verification is in progress (never logged). */
-	sas?: GatewaySas | null,
+	sas?: SasInfo | null,
 	allowlist?: string[],
 	rooms?: number,
 	lastError?: string | null,
@@ -145,7 +138,7 @@ export type HostCheck = {
 	vault?: string | null,
 	error?: string | null,
 	agents?: HostAgent[],
-	gateway?: GatewayStatus,
+	gateway?: GatewayStatusData,
 };
 
 /**
@@ -163,7 +156,7 @@ export type HostInfo = {
 	features?: string[],
 	/**  Agent install/version/login status with the host directories and stored credentials. */
 	agents?: HostAgent[],
-	gateway?: GatewayStatus,
+	gateway?: GatewayStatusData,
 	pairedDevices?: number,
 };
 
@@ -216,6 +209,14 @@ export type LogLine = {
 	 *  `unknown` in the generated TypeScript.
 	 */
 	fields?: unknown | null,
+};
+
+/**  The SAS payload surfaced to `gateway.status` while a device verification is in progress. */
+export type SasInfo = {
+	emojis: EmojiEntry[],
+	decimals: [number, number, number],
+	emojiLine?: string,
+	descriptionLine?: string,
 };
 
 export type ServerDevice = {

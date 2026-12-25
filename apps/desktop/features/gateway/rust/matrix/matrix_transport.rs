@@ -992,6 +992,167 @@ mod tests {
         assert!(t.reject_verification().is_ok());
     }
 
+    fn sample_message(room: &str) -> TransportEvent {
+        TransportEvent::Message(MessageEvent {
+            room_id: room.into(),
+            event_id: "$e".into(),
+            sender: "@a:m.example".into(),
+            sender_device: None,
+            device_verified: false,
+            encrypted: true,
+            body: "x".into(),
+        })
+    }
+
+    fn sample_invite() -> TransportEvent {
+        TransportEvent::Invite(InviteEvent {
+            room_id: "!inv".into(),
+            sender: "@a:m.example".into(),
+            encrypted: true,
+            is_direct: true,
+        })
+    }
+
+    #[test]
+    fn drain_filtered_keeps_only_the_pairing_room_in_pairing_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        // Full keeps every event
+        *t.inner.mode.lock() = ConnectionMode::Full;
+        t.inner
+            .events
+            .lock()
+            .extend([sample_message("!a"), sample_message("!b"), sample_invite()]);
+        assert_eq!(drain_filtered(&t.inner).len(), 3);
+        // PairingOnly keeps only the pairing room's events and invites
+        *t.inner.mode.lock() = ConnectionMode::PairingOnly;
+        *t.inner.pairing_room.lock() = Some("!pair".into());
+        t.inner.events.lock().extend([
+            sample_message("!pair"),
+            sample_message("!other"),
+            sample_invite(),
+        ]);
+        let out = drain_filtered(&t.inner);
+        assert_eq!(out.len(), 2);
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Message(m) if m.room_id == "!pair")));
+        assert!(out.iter().any(|e| matches!(e, TransportEvent::Invite(_))));
+        // Idle drops non-invites
+        *t.inner.mode.lock() = ConnectionMode::Idle;
+        t.inner
+            .events
+            .lock()
+            .extend([sample_message("!pair"), sample_invite()]);
+        let out = drain_filtered(&t.inner);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], TransportEvent::Invite(_)));
+    }
+
+    fn raw_stripped(
+        value: serde_json::Value,
+    ) -> matrix_sdk::ruma::serde::Raw<AnyStrippedStateEvent> {
+        matrix_sdk::ruma::serde::Raw::from_json(serde_json::value::to_raw_value(&value).unwrap())
+    }
+
+    fn stripped_invite(
+        encrypted: bool,
+        direct: bool,
+        extra_member: bool,
+    ) -> Vec<matrix_sdk::ruma::serde::Raw<AnyStrippedStateEvent>> {
+        let mut events = vec![
+            raw_stripped(serde_json::json!({
+                "type": "m.room.member",
+                "state_key": "@bot:m.example",
+                "sender": "@alice:m.example",
+                "content": {"membership": "invite", "is_direct": direct}
+            })),
+            raw_stripped(serde_json::json!({
+                "type": "m.room.member",
+                "state_key": "@alice:m.example",
+                "sender": "@alice:m.example",
+                "content": {"membership": "join"}
+            })),
+        ];
+        if encrypted {
+            events.push(raw_stripped(serde_json::json!({
+                "type": "m.room.encryption",
+                "state_key": "",
+                "sender": "@alice:m.example",
+                "content": {"algorithm": "m.megolm.v1.aes-sha2"}
+            })));
+        }
+        if extra_member {
+            events.push(raw_stripped(serde_json::json!({
+                "type": "m.room.member",
+                "state_key": "@bob:m.example",
+                "sender": "@alice:m.example",
+                "content": {"membership": "invite"}
+            })));
+        }
+        events
+    }
+
+    #[test]
+    fn invite_from_stripped_reads_encryption_sender_and_directness() {
+        let events = stripped_invite(true, true, false);
+        let inv = invite_from_stripped("@bot:m.example", "!r", &events).unwrap();
+        assert!(inv.encrypted);
+        assert!(inv.is_direct);
+        assert_eq!(inv.sender, "@alice:m.example");
+        assert_eq!(inv.room_id, "!r");
+        // unencrypted invite: flagged, never accepted by the engine
+        let inv = invite_from_stripped(
+            "@bot:m.example",
+            "!r",
+            &stripped_invite(false, false, false),
+        )
+        .unwrap();
+        assert!(!inv.encrypted);
+        // a third member makes it a group room
+        let inv = invite_from_stripped("@bot:m.example", "!r", &stripped_invite(true, false, true))
+            .unwrap();
+        assert!(!inv.is_direct);
+        // no bot invite event: no sender, no event
+        let no_sender = vec![raw_stripped(serde_json::json!({
+            "type": "m.room.member",
+            "state_key": "@alice:m.example",
+            "sender": "@alice:m.example",
+            "content": {"membership": "join"}
+        }))];
+        assert!(invite_from_stripped("@bot:m.example", "!r", &no_sender).is_none());
+    }
+
+    #[test]
+    fn attribution_fields_take_the_decrypted_sender_or_fail_closed() {
+        use matrix_sdk::deserialized_responses::{
+            AlgorithmInfo, EncryptionInfo, VerificationLevel, VerificationState,
+        };
+        let fallback: OwnedUserId = "@fallback:m.example".parse().unwrap();
+        let (sender, device) = attribution_fields(&fallback, None);
+        assert_eq!(sender, fallback);
+        assert!(
+            device.is_none(),
+            "no encryption info: no device, fail closed"
+        );
+        let info = EncryptionInfo {
+            sender: "@alice:m.example".parse().unwrap(),
+            sender_device: Some("DEV".into()),
+            forwarder: None,
+            algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                curve25519_key: String::new(),
+                sender_claimed_keys: Default::default(),
+                session_id: None,
+            },
+            verification_state: VerificationState::Unverified(
+                VerificationLevel::UnverifiedIdentity,
+            ),
+        };
+        let (sender, device) = attribution_fields(&fallback, Some(&info));
+        assert_eq!(sender, "@alice:m.example");
+        assert_eq!(device.map(|d| d.to_string()), Some("DEV".to_string()));
+    }
+
     #[test]
     fn declining_an_invite_clears_the_invite_bookkeeping() {
         let dir = tempfile::tempdir().unwrap();

@@ -173,6 +173,27 @@ impl std::fmt::Debug for SecretWire {
     }
 }
 
+/// The typed `gateway.login` control arguments (SPECs/server-mode-spec.md §4.2, §6.2): the
+/// secret fields use [`SecretWire`] (redacted `Debug`, no `Clone`) and never round-trip through
+/// a `serde_json::Value`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoginArgs {
+    pub homeserver: String,
+    pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<SecretWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<SecretWire>,
+}
+
+/// The arguments handed to the feature control seam: plain JSON for the config/status commands,
+/// a typed [`LoginArgs`] for the one secret-bearing command.
+pub enum ControlArgs {
+    Json(serde_json::Value),
+    Login(LoginArgs),
+}
+
 /// How a connection authenticates in its `Hello`: exactly one of a paired device token or a
 /// one-time pairing code.
 #[derive(Clone, PartialEq, Eq)]

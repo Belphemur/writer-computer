@@ -12,6 +12,8 @@
 
 use super::devices;
 use super::identity;
+use super::protocol::ControlArgs;
+use crate::features::gateway::core::control::{ConfigSet, ConfigView};
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{
@@ -150,12 +152,12 @@ impl IpcHost for ControlHost {
         self.inner.chat_for_session(session)
     }
 
-    fn gateway_control(
+    fn control_call(
         &self,
         command: &str,
-        args: serde_json::Value,
+        args: &ControlArgs,
     ) -> Option<Result<serde_json::Value, IpcError>> {
-        self.inner.gateway_control(command, args)
+        self.inner.control_call(command, args)
     }
 }
 
@@ -258,39 +260,9 @@ pub struct HostInfo {
     pub paired_devices: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct GatewayStatus {
-    #[serde(default)]
-    pub state: String,
-    /// Pending SAS emoji while a device verification is in progress (never logged).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sas: Option<GatewaySas>,
-    #[serde(default)]
-    pub allowlist: Vec<String>,
-    #[serde(default)]
-    pub rooms: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct GatewaySas {
-    pub emojis: Vec<GatewayEmoji>,
-    pub decimals: Vec<u16>,
-    #[serde(default)]
-    pub emoji_line: String,
-    #[serde(default)]
-    pub description_line: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct GatewayEmoji {
-    pub symbol: String,
-    pub description: String,
-}
+/// The one `gateway.status` reply shape: the gateway core's `GatewayStatusData` (never a
+/// hand-kept copy).
+pub use crate::features::gateway::core::engine::GatewayStatusData as GatewayStatus;
 
 pub struct HostInfoCmd;
 
@@ -338,13 +310,17 @@ impl Rpc for HostInfoCmd {
                         points.as_ref(),
                     )
                 };
-                let gateway = gateway_call(&*host, "gateway.status", serde_json::json!({}))
-                    .ok()
-                    .and_then(|v| serde_json::from_value::<GatewayStatus>(v).ok())
-                    .unwrap_or_else(|| GatewayStatus {
-                        state: "off".to_string(),
-                        ..GatewayStatus::default()
-                    });
+                let gateway = gateway_call(
+                    &*host,
+                    "gateway.status",
+                    &ControlArgs::Json(serde_json::json!({})),
+                )
+                .ok()
+                .and_then(|v| serde_json::from_value::<GatewayStatus>(v).ok())
+                .unwrap_or_else(|| GatewayStatus {
+                    state: "off".to_string(),
+                    ..GatewayStatus::default()
+                });
                 Ok(HostInfo {
                     version,
                     host_id: identity.host_id,
@@ -954,9 +930,9 @@ static AGENTS_UPDATE: Adapted<AgentsInstallCmd> = Adapted::new(
 fn gateway_call(
     host: &dyn crate::ipc::host::Host,
     command: &str,
-    args: serde_json::Value,
+    args: &ControlArgs,
 ) -> Result<serde_json::Value, IpcError> {
-    match host.gateway_control(command, args) {
+    match host.control_call(command, args) {
         Some(result) => result,
         None => Err(IpcError::new(
             ErrorCode::Unavailable,
@@ -965,57 +941,11 @@ fn gateway_call(
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GatewayConfigView {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub homeserver: String,
-    #[serde(default)]
-    pub bot_user: String,
-    #[serde(default)]
-    pub allowlist: Vec<String>,
-    #[serde(default)]
-    pub default_project: String,
-    #[serde(default)]
-    pub default_agent: String,
-    #[serde(default)]
-    pub default_model: String,
-    #[serde(default)]
-    pub command_approvals: bool,
-    #[serde(default)]
-    pub approval_timeout: u64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GatewayConfigSetArgs {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub homeserver: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_user: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowlist: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_approvals: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_timeout: Option<u64>,
-}
-
 pub struct GatewayConfigGetCmd;
 
 impl Rpc for GatewayConfigGetCmd {
     type Args = NoArgs;
-    type Reply = GatewayConfigView;
+    type Reply = ConfigView;
 
     fn name(&self) -> &'static str {
         "gateway.config.get"
@@ -1025,7 +955,11 @@ impl Rpc for GatewayConfigGetCmd {
         Box::pin(async move {
             let host = ctx.host.clone();
             blocking(move || {
-                let v = gateway_call(&*host, "gateway.config.get", serde_json::json!({}))?;
+                let v = gateway_call(
+                    &*host,
+                    "gateway.config.get",
+                    &ControlArgs::Json(serde_json::json!({})),
+                )?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the gateway config reply was invalid")
                 })
@@ -1048,8 +982,8 @@ static GATEWAY_CONFIG_GET: Adapted<GatewayConfigGetCmd> = Adapted::new(
 pub struct GatewayConfigSetCmd;
 
 impl Rpc for GatewayConfigSetCmd {
-    type Args = GatewayConfigSetArgs;
-    type Reply = GatewayConfigView;
+    type Args = ConfigSet;
+    type Reply = ConfigView;
 
     fn name(&self) -> &'static str {
         "gateway.config.set"
@@ -1058,7 +992,7 @@ impl Rpc for GatewayConfigSetCmd {
     fn call(
         &self,
         ctx: Call,
-        args: GatewayConfigSetArgs,
+        args: ConfigSet,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             let host = ctx.host.clone();
@@ -1066,7 +1000,7 @@ impl Rpc for GatewayConfigSetCmd {
                 IpcError::new(ErrorCode::InvalidArgs, "the gateway config is invalid")
             })?;
             blocking(move || {
-                let v = gateway_call(&*host, "gateway.config.set", value)?;
+                let v = gateway_call(&*host, "gateway.config.set", &ControlArgs::Json(value))?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the gateway config reply was invalid")
                 })
@@ -1086,30 +1020,9 @@ static GATEWAY_CONFIG_SET: Adapted<GatewayConfigSetCmd> = Adapted::new(
     },
 );
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GatewayLoginArgs {
-    pub homeserver: String,
-    pub user: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_token: Option<String>,
-}
-
-impl std::fmt::Debug for GatewayLoginArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GatewayLoginArgs")
-            .field("homeserver", &self.homeserver)
-            .field("user", &self.user)
-            .field("password", &self.password.as_deref().map(|_| "<redacted>"))
-            .field(
-                "access_token",
-                &self.access_token.as_deref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
+/// The typed login arguments: the core `LoginArgs` with `SecretWire` fields (redacted `Debug`,
+/// no `Clone`).
+pub use super::protocol::LoginArgs as GatewayLoginArgs;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1139,11 +1052,9 @@ impl Rpc for GatewayLoginCmd {
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             let host = ctx.host.clone();
-            let value = serde_json::to_value(&args).map_err(|_| {
-                IpcError::new(ErrorCode::InvalidArgs, "the login arguments are invalid")
-            })?;
+            let args = ControlArgs::Login(args);
             blocking(move || {
-                let v = gateway_call(&*host, "gateway.login", value)?;
+                let v = gateway_call(&*host, "gateway.login", &args)?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the gateway login reply was invalid")
                 })
@@ -1184,7 +1095,11 @@ impl Rpc for GatewayPairingCodeCmd {
         Box::pin(async move {
             let host = ctx.host.clone();
             blocking(move || {
-                let v = gateway_call(&*host, "gateway.pairing.code", serde_json::json!({}))?;
+                let v = gateway_call(
+                    &*host,
+                    "gateway.pairing.code",
+                    &ControlArgs::Json(serde_json::json!({})),
+                )?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the gateway pairing reply was invalid")
                 })
@@ -1218,7 +1133,11 @@ impl Rpc for GatewayStatusCmd {
         Box::pin(async move {
             let host = ctx.host.clone();
             blocking(move || {
-                let v = gateway_call(&*host, "gateway.status", serde_json::json!({}))?;
+                let v = gateway_call(
+                    &*host,
+                    "gateway.status",
+                    &ControlArgs::Json(serde_json::json!({})),
+                )?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(ErrorCode::Internal, "the gateway status reply was invalid")
                 })
@@ -1246,7 +1165,6 @@ pub struct GatewayOkReply {
 
 pub struct GatewayVerificationCmd {
     pub name: &'static str,
-    pub command: &'static str,
 }
 
 impl Rpc for GatewayVerificationCmd {
@@ -1258,11 +1176,11 @@ impl Rpc for GatewayVerificationCmd {
     }
 
     fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
-        let command = self.command;
+        let command = self.name;
         Box::pin(async move {
             let host = ctx.host.clone();
             blocking(move || {
-                let v = gateway_call(&*host, command, serde_json::json!({}))?;
+                let v = gateway_call(&*host, command, &ControlArgs::Json(serde_json::json!({})))?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(
                         ErrorCode::Internal,
@@ -1278,7 +1196,6 @@ impl Rpc for GatewayVerificationCmd {
 static GATEWAY_VERIFICATION_ACCEPT: Adapted<GatewayVerificationCmd> = Adapted::new(
     GatewayVerificationCmd {
         name: "gateway.verification.accept",
-        command: "gateway.verification.accept",
     },
     CommandDescriptor {
         vault: VaultRule::Optional,
@@ -1291,7 +1208,6 @@ static GATEWAY_VERIFICATION_ACCEPT: Adapted<GatewayVerificationCmd> = Adapted::n
 static GATEWAY_VERIFICATION_REJECT: Adapted<GatewayVerificationCmd> = Adapted::new(
     GatewayVerificationCmd {
         name: "gateway.verification.reject",
-        command: "gateway.verification.reject",
     },
     CommandDescriptor {
         vault: VaultRule::Optional,

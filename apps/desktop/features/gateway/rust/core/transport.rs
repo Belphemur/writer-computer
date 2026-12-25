@@ -162,7 +162,7 @@ pub struct TransportStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct EmojiEntry {
     pub symbol: String,
@@ -170,7 +170,7 @@ pub struct EmojiEntry {
 }
 
 /// The SAS payload surfaced to `gateway.status` while a device verification is in progress.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SasInfo {
     pub emojis: Vec<EmojiEntry>,

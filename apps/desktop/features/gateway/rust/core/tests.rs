@@ -289,28 +289,12 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
     assert!(h.engine.pairing_live_room().is_none());
     // the code file still has the original code (a wrong attempt does not overwrite it)
     assert!(h.engine.gateway_dir().join("pairing.json").exists());
+    assert_eq!(h.engine.pair_attempt_count(ALICE, T), 1);
 
-    // burst of wrong /pair codes from one sender is throttled (5/min)
+    // one joined pairing room fed 10 wrong /pair messages: the first 5 attempts count, the rest
+    // are dropped by the per-sender throttle (no reply, no extra leave)
     let issued2 = h.engine.issue_pairing_code(T + 1).unwrap();
-    let msgs: Vec<MessageEvent> = (0..8)
-        .map(|i| MessageEvent {
-            room_id: format!("!p{i}"),
-            event_id: "$p".into(),
-            sender: ALICE.into(),
-            sender_device: None,
-            device_verified: false,
-            encrypted: true,
-            body: format!("/pair WRONG{:03}", i),
-        })
-        .collect();
-    for (i, m) in msgs.iter().take(1).enumerate() {
-        h.transport
-            .set_join_messages(&format!("!p{i}"), vec![m.clone()]);
-    }
-    // only the first /pair attempt in the room was consumed; keep using fresh rooms?
-    // Re-arm a room with a burst via one join (the join returns newest 10 messages).
-    h.engine.issue_pairing_code(T + 2).unwrap();
-    let burst: Vec<MessageEvent> = (0..8)
+    let burst: Vec<MessageEvent> = (0..10)
         .map(|i| MessageEvent {
             room_id: "!burst".into(),
             event_id: format!("$p{i}"),
@@ -322,10 +306,119 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
         })
         .collect();
     h.transport.set_join_messages("!burst", burst);
-    h.push(Harness::invite("!burst", ALICE, true), T + 3);
-    // wrong attempts leave the room; only the first 5 attempts counted
+    h.push(Harness::invite("!burst", ALICE, true), T + 2);
     assert!(h.engine.config().allowlist.is_empty());
-    let _ = issued2;
+    assert_eq!(h.engine.counters.pairing_refused, 5);
+    assert_eq!(h.engine.pair_attempt_count(ALICE, T + 2), 5);
+    assert_eq!(
+        h.transport
+            .left()
+            .into_iter()
+            .filter(|r| r == "!burst")
+            .count(),
+        1,
+        "the wrong-code batch leaves the room once"
+    );
+    assert!(!h.transport.sent().iter().any(|(_, b)| b == "Paired."));
+    // a sixth attempt in a fresh room within the minute is dropped with no leave and no reply
+    let left_before = h.transport.left().len();
+    let ignored_before = h.engine.counters.ignored;
+    let issued3 = h.engine.issue_pairing_code(T + 3).unwrap();
+    assert_ne!(issued2.code, issued3.code);
+    let msg6 = MessageEvent {
+        room_id: "!sixth".into(),
+        event_id: "$p6".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: "/pair WRONG602".into(),
+    };
+    h.transport.set_join_messages("!sixth", vec![msg6]);
+    h.push(Harness::invite("!sixth", ALICE, true), T + 4);
+    assert_eq!(h.engine.counters.pairing_refused, 5);
+    assert_eq!(h.engine.pair_attempt_count(ALICE, T + 4), 5);
+    assert_eq!(h.transport.left().len(), left_before);
+    assert!(h.engine.counters.ignored > ignored_before);
+    assert!(!h.transport.sent().iter().any(|(_, b)| b == "Paired."));
+}
+
+#[test]
+fn the_per_sender_join_cap_refuses_the_fourth_invite_not_a_live_pairing_room() {
+    let mut h = Harness::configured();
+    h.login();
+    for i in 0..3u64 {
+        let _ = h.engine.issue_pairing_code(T + i * 2).unwrap();
+        h.push(
+            Harness::invite(&format!("!j{i}"), ALICE, true),
+            T + i * 2 + 1,
+        );
+        assert_eq!(h.transport.joined().len(), i as usize + 1);
+        assert!(h.engine.pairing_live_room().is_some());
+    }
+    // a new code closes the live room; the 4th invite is refused by the per-sender join cap
+    let _ = h.engine.issue_pairing_code(T + 20).unwrap();
+    assert!(h.engine.pairing_live_room().is_none());
+    h.push(Harness::invite("!j3", ALICE, true), T + 21);
+    assert_eq!(h.transport.joined().len(), 3);
+    assert!(h.engine.pairing_live_room().is_none());
+    assert!(h.transport.declined().contains(&"!j3".to_string()));
+}
+
+#[test]
+fn take_is_refused_with_the_phase_two_line() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "/take"), T + 1);
+    assert_eq!(
+        sent_in(&h, &room).last().unwrap(),
+        "/take needs the desktop connection (phase 2)."
+    );
+    let _ = chat_id;
+}
+
+#[test]
+fn two_allowlisted_users_have_isolated_control_rooms() {
+    let mut h = Harness::configured();
+    h.login();
+    // pair alice in !alice
+    let issued = h.engine.issue_pairing_code(T).unwrap();
+    let msg = MessageEvent {
+        room_id: "!alice".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    h.transport.set_join_messages("!alice", vec![msg]);
+    h.push(Harness::invite("!alice", ALICE, true), T + 1);
+    // pair bob in !bob
+    let issued = h.engine.issue_pairing_code(T + 2).unwrap();
+    let msg = MessageEvent {
+        room_id: "!bob".into(),
+        event_id: "$pair".into(),
+        sender: BOB.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    h.transport.set_join_messages("!bob", vec![msg]);
+    h.push(Harness::invite("!bob", BOB, true), T + 3);
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!alice"));
+    assert_eq!(h.engine.state().control_room_of(BOB), Some("!bob"));
+    // bob in alice's control room is ignored; alice in bob's is ignored
+    h.push(Harness::bound_message("!alice", BOB, "/new"), T + 4);
+    h.push(Harness::bound_message("!bob", ALICE, "/new"), T + 5);
+    assert!(h.transport.created().is_empty());
+    assert!(sent_in(&h, "!alice").iter().all(|b| b != "No chats."));
+    // each user's own control room works
+    h.push(Harness::bound_message("!alice", ALICE, "/new"), T + 6);
+    assert_eq!(h.transport.created().len(), 1);
+    h.push(Harness::bound_message("!bob", BOB, "/new"), T + 7);
+    assert_eq!(h.transport.created().len(), 2);
 }
 
 #[test]
