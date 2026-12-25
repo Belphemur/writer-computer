@@ -162,6 +162,8 @@ Chosen options: **Headless 1, Persistence 1, Ownership 1, Control 1, Gateway 1, 
 
 No Docker client crate, HTTP server/framework crate, SSH crate or WebSocket crate is added: Docker/agents are invoked as CLIs through `process_run.rs`, and the control channel uses the existing MessagePack codec + typed registry over `tokio`/`rustls`.
 
+Toolchain note (2026-12-24): the current toolchain is Rust 1.101.0 (MSRV 1.96 ≤ 1.101.0); the 1.99.1 wording above reflects the decision date.
+
 ## Decision log (DRY > SOLID > KISS)
 
 - **Feature composition root (headless runner):** DRY wins. A host port shared by the desktop and the headless host keeps one registry, one lifecycle, one points implementation and one containment/recovery path. The losing options: windowless Tauri would be KISS today (no refactor) but runs WebKitGTK/GTK and a Tauri event loop in a headless container and splits no logic yet depends on a window; a separate `writer-core` crate would be SOLID at the crate boundary but either duplicates the composition root/registry or forces a workspace split now for a benefit (image size) that is not yet blocking. Revisit the crate split if the Docker image size becomes a problem; the host port survives that split.

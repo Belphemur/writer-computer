@@ -1792,6 +1792,104 @@ exit 0
     let _ = store::set_failed_logs(&data, None);
 }
 
+/// LOW 3: a refused Start against a managed host (a host record owns the container name) never
+/// stores a failed log under that name, so Settings > Server keeps showing the host's live logs.
+#[test]
+fn start_conflict_refusal_against_a_managed_host_keeps_its_live_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let ran = dir.path().join("ran");
+    let removed = dir.path().join("removed");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "ps" ]; then echo 'live-container-id'; exit 0; fi
+if [ "$1" = "run" ]; then touch '{ran}'; exit 0; fi
+if [ "$1" = "logs" ]; then echo 'live host logs'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+exit 0
+"#,
+            log = log.display(),
+            ran = ran.display(),
+            removed = removed.display(),
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    store::upsert(&data, record_with("host-live", Some("writer-server"), None)).unwrap();
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(
+        err.contains("a container named writer-server already exists"),
+        "{err}"
+    );
+    assert!(
+        store::failed_logs(&data, "writer-server", None)
+            .unwrap()
+            .is_none(),
+        "the refusal must not shadow the managed host's logs"
+    );
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    assert_eq!(shown, json!("live host logs\n"));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("logs --tail 80 writer-server"), "{logged}");
+    assert!(!logged.contains(" run "), "{logged}");
+    assert!(!logged.contains("rm -f"), "{logged}");
+    assert!(!ran.exists() && !removed.exists());
+}
+
+/// LOW 3: a pull failure while a host record owns the container stores nothing, so the host's
+/// live logs still show.
+#[test]
+fn pull_failure_under_a_managed_host_keeps_its_live_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_in(
+        dir.path(),
+        "fake-docker",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 1; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+if [ "$1" = "pull" ]; then echo 'pull access denied' >&2; exit 1; fi
+if [ "$1" = "logs" ]; then echo 'live host logs'; exit 0; fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    store::upsert(&data, record_with("host-live", Some("writer-server"), None)).unwrap();
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("could not be pulled"), "{err}");
+    assert!(
+        store::failed_logs(&data, "writer-server", None)
+            .unwrap()
+            .is_none(),
+        "the pull failure must not shadow the managed host's logs"
+    );
+    let shown = call(
+        &app,
+        "server_container_logs",
+        json!({"container": "writer-server", "context": null, "lines": 80}),
+    )
+    .unwrap();
+    assert_eq!(shown, json!("live host logs\n"));
+}
+
 /// H1 (b): the probe said absent but `docker run` reports a name conflict (a race): still a clean
 /// refusal, never logs or removes the container the other process created.
 #[test]

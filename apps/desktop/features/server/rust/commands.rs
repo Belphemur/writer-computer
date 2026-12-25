@@ -639,10 +639,32 @@ pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
     text
 }
 
+/// A Docker context as the server commands compare it: trimmed, blank is none.
+fn normalized_context(context: Option<&str>) -> Option<&str> {
+    context.map(str::trim).filter(|c| !c.is_empty())
+}
+
+/// Whether a stored host record already owns `(container, context)`: a refused Start or an
+/// aborted setup never stores a diagnosis under a managed host's name, which would shadow its
+/// live logs.
+fn container_is_managed(data: &Path, container: &str, context: Option<&str>) -> bool {
+    let context = normalized_context(context);
+    store::load(data).is_ok_and(|hosts| {
+        hosts.iter().any(|host| {
+            host.container.as_deref().map(str::trim) == Some(container)
+                && normalized_context(host.context.as_deref()) == context
+        })
+    })
+}
+
 /// Store one failed start's bounded error reason when the container's own logs were not
 /// captured, so "Show logs" always tells the same truth as the error. Redacted like every
-/// other shown/stored container log.
+/// other shown/stored container log; skipped when a host record owns the same container and
+/// context (the managed host keeps its live logs).
 fn store_failed_reason(data: &Path, context: Option<&str>, container: &str, reason: &str) {
+    if container_is_managed(data, container, context) {
+        return;
+    }
     let redacted = crate::logging::redact(reason);
     let reason = bounded_tail(&redacted, 2048);
     if reason.is_empty() {
@@ -652,7 +674,7 @@ fn store_failed_reason(data: &Path, context: Option<&str>, container: &str, reas
         data,
         Some(store::FailedContainerLogs {
             container: container.to_string(),
-            context: context.map(str::to_string),
+            context: normalized_context(context).map(str::to_string),
             text: reason.to_string(),
         }),
     );
@@ -680,7 +702,7 @@ pub async fn server_container_logs<R: Runtime>(
 ) -> Result<String, AppError> {
     blocking(move || {
         validate_container_name(&container).map_err(AppError::Refused)?;
-        let context_norm = context.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        let context_norm = normalized_context(context.as_deref());
         if let Some(ctx) = context_norm {
             validate_context(ctx).map_err(AppError::Refused)?;
         }
