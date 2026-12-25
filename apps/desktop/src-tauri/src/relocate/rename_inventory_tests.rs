@@ -59,8 +59,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "features/gateway/rust/matrix/matrix_transport.rs",
-        4,
-        "the host-local Matrix store swap under <data-dir>/gateway/matrix on login success/rollback (never a vault note)",
+        5,
+        "the host-local Matrix store swap and rollback under <data-dir>/gateway/matrix on login (never a vault note)",
     ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
